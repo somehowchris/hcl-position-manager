@@ -35,6 +35,9 @@ const METHOD: &str = "eth_getBalance";
 /// still passes one in ten requests on to such a node and then names it in a header, so 20 requests
 /// miss it in about 1 of 8 surveys, or fewer if there are several such nodes.
 const QUESTIONS: u64 = 20;
+/// As above, once a survey found a node with the state although another node lacked it. The first
+/// one is then unlikely to miss, and later ones miss it in fewer than 1 of 600,000.
+const QUESTIONS_IF_MIXED: u64 = 60;
 /// The rate limits in the shipped gateway configuration allow this, although eRPC asks a node twice.
 const QUESTIONS_AT_ONCE: usize = 4;
 /// Wait before a question is repeated. It doubles up to [`MAX_WAIT`].
@@ -44,8 +47,9 @@ const MAX_WAIT: Duration = Duration::from_secs(1);
 const MAX_ATTEMPTS: u32 = 4;
 /// How long a confirmed lack of state counts. A gateway may be given another node later.
 const PRUNED_VALID_FOR: Duration = Duration::from_secs(60);
-/// How much faster than its clock a chain may drop old state.
-const PRUNING_JITTER: Duration = Duration::from_secs(60);
+/// A state that was read less than this ago cannot be pruned by now. That is only wrong for a node
+/// that dropped it just then, and part of the values of that block are missing in that case.
+const STATE_LASTS: Duration = Duration::from_secs(60);
 /// How long a node that gave no answer is missed: as long as an analysis may take.
 const SILENCE_VALID_FOR: Duration = Duration::from_hours(1);
 /// As above, once eRPC finds that all nodes answer. It took up to a quarter of a minute to ask a node
@@ -84,11 +88,11 @@ struct StateRead {
 }
 
 impl StateRead {
-    /// Timestamp of the oldest block that a node with a sliding window of states still has if it had
-    /// this one when it was read.
+    /// Timestamp of the oldest block that a node still has if it had this one when it was read. A
+    /// full node drops one old state per new block.
     fn oldest_kept(self) -> u64 {
-        self.block_timestamp
-            .saturating_add(self.seen.elapsed().as_secs())
+        let dropped = self.seen.elapsed().saturating_sub(STATE_LASTS);
+        self.block_timestamp.saturating_add(dropped.as_secs())
     }
 }
 
@@ -96,6 +100,8 @@ impl StateRead {
 #[derive(Default)]
 struct Findings {
     endpoint: Endpoint,
+    /// Some nodes have a state that others lack.
+    is_mixed: bool,
     oldest_read: Option<StateRead>,
     /// Newest block whose state all nodes lack, and when they said so.
     confirmed: Option<(u64, Instant)>,
@@ -117,11 +123,10 @@ impl Findings {
 
     /// Whether a single node cannot lack the state of `header`, given what it answered before.
     fn is_refuted(&self, header: &SnapshotHeader) -> bool {
-        let jitter = PRUNING_JITTER.as_secs();
         self.endpoint == Endpoint::Plain
             && self
                 .oldest_read
-                .is_some_and(|read| header.timestamp > read.oldest_kept().saturating_add(jitter))
+                .is_some_and(|read| header.timestamp >= read.oldest_kept())
     }
 
     fn confirm(&mut self, block: u64) {
@@ -164,7 +169,7 @@ impl Pruning {
     /// Remembers that the state of `header` was read.
     pub(crate) async fn note_state(&self, header: &SnapshotHeader) {
         let mut found = self.findings.entry_async(header.chain).await.or_default();
-        let is_older = |read: StateRead| header.timestamp < read.oldest_kept();
+        let is_older = |read: StateRead| header.timestamp <= read.oldest_kept();
         if found.oldest_read.is_none_or(is_older) {
             found.oldest_read = Some(StateRead {
                 block_timestamp: header.timestamp,
@@ -302,7 +307,7 @@ impl ErpcClient {
         Ok(Endpoint::Gateway(lacking))
     }
 
-    /// Asks for the balances of [`QUESTIONS`] accounts at `header`. Returns how many nodes lack its
+    /// Asks for the balances of [`QUESTIONS`] or more accounts at `header`. Returns how many nodes lack its
     /// state, if the endpoint tells. Fails as soon as one has it or gave no answer.
     ///
     /// The accounts are random, since eRPC sends equal requests only once and caches results.
@@ -317,8 +322,17 @@ impl ErpcClient {
         header: &SnapshotHeader,
     ) -> Result<Option<u32>, Doubt> {
         let pruning = &self.evidence().pruning;
+        let findings = &pruning.findings;
+        let is_mixed = findings
+            .read_async(&header.chain, |_, found| found.is_mixed)
+            .await;
+        let questions = if is_mixed == Some(true) {
+            QUESTIONS_IF_MIXED
+        } else {
+            QUESTIONS
+        };
         let first = RandomState::new().build_hasher().finish();
-        let mut replies = stream::iter(0..QUESTIONS)
+        let mut replies = stream::iter(0..questions)
             .map(|question| {
                 let account = first.wrapping_add(question).to_be_bytes();
                 ask(http, url, header, Address::left_padding_from(&account))
@@ -329,6 +343,8 @@ impl ErpcClient {
             match reply {
                 Reply::HasState => {
                     pruning.note_state(header).await;
+                    let mut found = findings.entry_async(header.chain).await.or_default();
+                    found.is_mixed = true;
                     return Err(Doubt::MayExist);
                 }
                 Reply::Silent(nodes) => {
@@ -533,18 +549,21 @@ mod tests {
         let pruning = Pruning::default();
         confirm(&pruning, Endpoint::Plain, &block(100)).await;
         pruning.note_state(&block(1000)).await;
-        assert_eq!(pruning.known_verdict(&block(100)).await, Some(true));
-        assert_eq!(pruning.known_verdict(&block(900)).await, None);
-        assert_eq!(pruning.known_verdict(&block(1060)).await, None);
-        assert_eq!(pruning.known_verdict(&block(1061)).await, Some(false));
-        assert_eq!(withdrawn(&pruning).await, 0);
+        let pruning = &pruning;
+        let verdict = |number| async move { pruning.known_verdict(&block(number)).await };
+        assert_eq!(verdict(100).await, Some(true));
+        assert_eq!(verdict(999).await, None);
+        assert_eq!(verdict(1000).await, Some(false));
+        assert_eq!(withdrawn(pruning).await, 0);
         // A full node drops a block per block.
-        tokio::time::advance(Duration::from_secs(100)).await;
-        assert_eq!(pruning.known_verdict(&block(1160)).await, None);
-        assert_eq!(pruning.known_verdict(&block(1161)).await, Some(false));
+        tokio::time::advance(STATE_LASTS + Duration::from_secs(100)).await;
+        assert_eq!(verdict(1099).await, None);
+        assert_eq!(verdict(1100).await, Some(false));
         // Newer than what a node must still have, so nothing new.
         pruning.note_state(&block(1200)).await;
-        assert_eq!(pruning.known_verdict(&block(1161)).await, Some(false));
+        assert_eq!(verdict(1100).await, Some(false));
+        pruning.note_state(&block(1050)).await;
+        assert_eq!(verdict(1050).await, Some(false));
     }
 
     #[tokio::test(start_paused = true)]
