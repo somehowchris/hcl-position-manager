@@ -1243,6 +1243,54 @@ fn historical_summary_matches_export_including_intermediate_errors() {
 }
 
 #[test]
+fn historical_summary_and_export_keep_the_last_of_tied_checkpoints() {
+    let opening = make_mwr_cp(0, 1, Some(U256::from(100)), SignedU256::ZERO);
+    let mut earlier = make_mwr_cp(86_400, 2, Some(U256::from(90)), SignedU256::ZERO);
+    let mut closing = make_mwr_cp(86_400, 3, Some(U256::from(120)), SignedU256::ZERO);
+    let mut layer = build_acct003_checkpoints(0, 86_400)
+        .into_iter()
+        .flat_map(|cp| cp.position_layers)
+        .next()
+        .expect("fixture layer");
+    layer.protocol = String::from("Vault, \"β\"");
+    earlier.position_layers.push(layer.clone());
+    closing.position_layers.push(layer);
+
+    // Sorting moves both portfolio rows ahead of the tied positions. Only
+    // the last portfolio row in input order receives the window MWR.
+    let full = compare_historical_outputs(&[opening, earlier, closing]).expect("tied rows");
+    let mwr = full.summary.cumulative_mwr_bps.expect("priced endpoints");
+    assert_eq!(full.summary.cumulative_twr_bps, Some(2_000));
+    let order: Vec<_> = full
+        .series
+        .iter()
+        .map(|r| {
+            (
+                r.block_number,
+                r.position_id.is_some(),
+                r.cumulative_mwr_bps,
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (1, false, None),
+            (2, false, None),
+            (3, false, Some(mwr)),
+            (2, true, None),
+            (3, true, None),
+        ]
+    );
+    assert_eq!(
+        export_historical_csv(&full)
+            .matches("\"Vault, \"\"β\"\"\"")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn historical_summary_checks_zero_and_extreme_marks_across_a_gap() {
     let cp = |ts, nav| make_mwr_cp(ts, ts, nav, SignedU256::ZERO);
     let mut gap = cp(2, None);

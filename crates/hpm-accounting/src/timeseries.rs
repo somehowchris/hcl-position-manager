@@ -326,6 +326,33 @@ enum TwrState {
     Incomplete,
 }
 
+// Accounting cannot branch on the output format. All fallible work must happen
+// before handing a row to the sink, even when the caller only wants a summary.
+trait RowSink {
+    fn reserve_for(&mut self, checkpoints: &[HistoricalCheckpointInput]);
+    fn push_row(&mut self, render: impl FnOnce() -> HistoricalCheckpointRow);
+}
+
+struct SummaryOnly;
+
+impl RowSink for SummaryOnly {
+    fn reserve_for(&mut self, _: &[HistoricalCheckpointInput]) {}
+    fn push_row(&mut self, _: impl FnOnce() -> HistoricalCheckpointRow) {}
+}
+
+impl RowSink for Vec<HistoricalCheckpointRow> {
+    fn reserve_for(&mut self, checkpoints: &[HistoricalCheckpointInput]) {
+        let total_rows = checkpoints.iter().fold(checkpoints.len(), |total, cp| {
+            total.saturating_add(cp.position_layers.len())
+        });
+        self.reserve_exact(total_rows);
+    }
+
+    fn push_row(&mut self, render: impl FnOnce() -> HistoricalCheckpointRow) {
+        self.push(render());
+    }
+}
+
 struct SeriesAcc {
     twr_wealth: U256,
     peak_wealth: U256,
@@ -354,7 +381,7 @@ impl SeriesAcc {
         &mut self,
         idx: usize,
         cp: &HistoricalCheckpointInput,
-        mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
+        rows: &mut impl RowSink,
     ) -> Result<Option<i64>, AccountingError> {
         let nav_opt = cp.performance_nav();
         let cf = cp.external_cashflow_base;
@@ -396,17 +423,13 @@ impl SeriesAcc {
         // terminal portfolio row and callers needing a full prefix curve call
         // `compute_prefix_mwr_series` on demand.
         let spread = spread_bps(cp.onchain_mark_base, cp.swap_realizable_base)?;
-        if let Some(rows) = &mut rows {
-            rows.push(build_portfolio_row(cp, row_twr_bps, spread));
-        }
+        rows.push_row(|| build_portfolio_row(cp, row_twr_bps, spread));
         for layer in &cp.position_layers {
             let spread = HistoricalPositionCheckpoint::validate_layer(
                 layer.onchain_mark_base,
                 layer.swap_realizable_base,
             )?;
-            if let Some(rows) = &mut rows {
-                rows.push(build_layer_row(cp, layer, spread));
-            }
+            rows.push_row(|| build_layer_row(cp, layer, spread));
         }
         Ok(row_twr_bps)
     }
@@ -550,11 +573,28 @@ pub fn build_historical_analytics_export(
     checkpoints: &[HistoricalCheckpointInput],
 ) -> Result<HistoricalAnalyticsExport, AccountingError> {
     let mut series = Vec::new();
+    let window = historical_performance(checkpoints, &mut series)?;
+    Ok(assemble_export(
+        address,
+        base_currency,
+        cost_basis_method,
+        window,
+        series,
+    ))
+}
+
+fn assemble_export(
+    address: Address,
+    base_currency: AssetId,
+    cost_basis_method: CostBasisMethod,
+    window: PerformanceWindow,
+    mut series: Vec<HistoricalCheckpointRow>,
+) -> HistoricalAnalyticsExport {
     let PerformanceWindow {
         from_unix_secs,
         to_unix_secs,
         summary,
-    } = historical_performance(checkpoints, Some(&mut series))?;
+    } = window;
 
     // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
     series.sort_by(|a, b| {
@@ -575,7 +615,7 @@ pub fn build_historical_analytics_export(
         terminal_row.cumulative_mwr_bps = Some(mwr_bps);
     }
 
-    Ok(HistoricalAnalyticsExport {
+    HistoricalAnalyticsExport {
         schema_version: SCHEMA_VERSION.to_owned(),
         address,
         base_currency,
@@ -584,7 +624,7 @@ pub fn build_historical_analytics_export(
         to_unix_secs,
         summary,
         series,
-    })
+    }
 }
 
 /// Computes the same window summary as [`build_historical_analytics_export`] without
@@ -596,7 +636,7 @@ pub fn build_historical_analytics_export(
 pub fn build_historical_performance_summary(
     checkpoints: &[HistoricalCheckpointInput],
 ) -> Result<HistoricalPerformanceSummary, AccountingError> {
-    Ok(historical_performance(checkpoints, None)?.summary)
+    Ok(historical_performance(checkpoints, &mut SummaryOnly)?.summary)
 }
 
 struct PerformanceWindow {
@@ -607,7 +647,7 @@ struct PerformanceWindow {
 
 fn historical_performance(
     checkpoints: &[HistoricalCheckpointInput],
-    mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
+    rows: &mut impl RowSink,
 ) -> Result<PerformanceWindow, AccountingError> {
     // A timestamp error anywhere in the window takes precedence over arithmetic
     // errors, including an overflowing prefix before the out-of-order checkpoint.
@@ -626,17 +666,12 @@ fn historical_performance(
     }
     let to_unix_secs = last.block_ref.timestamp;
 
-    if let Some(rows) = &mut rows {
-        let total_rows = checkpoints.iter().fold(checkpoints.len(), |total, cp| {
-            total.saturating_add(cp.position_layers.len())
-        });
-        rows.reserve_exact(total_rows);
-    }
+    rows.reserve_for(checkpoints);
     let mut acc = SeriesAcc::new(checkpoints.len());
     let mut window_twr_bps = None;
     for (idx, cp) in checkpoints.iter().enumerate() {
         // Keep the exact final prefix, even if an unpriced flow made it unavailable.
-        window_twr_bps = acc.process_checkpoint(idx, cp, rows.as_deref_mut())?;
+        window_twr_bps = acc.process_checkpoint(idx, cp, rows)?;
     }
 
     let first_nav_opt = first.performance_nav();
@@ -2843,10 +2878,15 @@ pub fn export_historical_csv(export: &HistoricalAnalyticsExport) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`AccountingError::Serialization`] if header metadata serialization fails.
+/// The `Result` is retained for SDK compatibility. Rendering an existing export
+/// is infallible. Checkpoint validation belongs in the shared accounting pass.
 pub fn export_historical_json(
     export: &HistoricalAnalyticsExport,
 ) -> Result<String, AccountingError> {
+    Ok(render_historical_json(export))
+}
+
+fn render_historical_json(export: &HistoricalAnalyticsExport) -> String {
     const HEADER_CAPACITY: usize = 512;
     const ROW_CAPACITY_ESTIMATE: usize = 928;
 
@@ -2887,7 +2927,7 @@ pub fn export_historical_json(
 
     if export.series.is_empty() {
         out.push_str("[]\n}");
-        return Ok(out);
+        return out;
     }
 
     out.push_str("[\n");
@@ -2898,7 +2938,7 @@ pub fn export_historical_json(
         write_historical_row_json(&mut out, row);
     }
     out.push_str("\n  ]\n}");
-    Ok(out)
+    out
 }
 
 #[inline]
