@@ -50,6 +50,9 @@ const PRUNED_VALID_FOR: Duration = Duration::from_secs(60);
 /// A state that was read less than this ago cannot be pruned by now. That is only wrong for a node
 /// that dropped it just then, and part of the values of that block are missing in that case.
 const STATE_LASTS: Duration = Duration::from_secs(60);
+/// How long a state that was read contradicts a node that lacks it. The node that had it may be gone
+/// for good.
+const READ_VALID_FOR: Duration = Duration::from_mins(10);
 /// How long a node that gave no answer is missed: as long as an analysis may take.
 const SILENCE_VALID_FOR: Duration = Duration::from_hours(1);
 /// As above, once eRPC finds that all nodes answer. It took up to a quarter of a minute to ask a node
@@ -88,6 +91,10 @@ struct StateRead {
 }
 
 impl StateRead {
+    fn is_recent(self) -> bool {
+        self.seen.elapsed() < READ_VALID_FOR
+    }
+
     /// Timestamp of the oldest block that a node still has if it had this one when it was read. A
     /// full node drops one old state per new block.
     fn oldest_kept(self) -> u64 {
@@ -126,7 +133,7 @@ impl Findings {
         self.endpoint == Endpoint::Plain
             && self
                 .oldest_read
-                .is_some_and(|read| header.timestamp >= read.oldest_kept())
+                .is_some_and(|read| read.is_recent() && header.timestamp >= read.oldest_kept())
     }
 
     fn confirm(&mut self, block: u64) {
@@ -169,7 +176,8 @@ impl Pruning {
     /// Remembers that the state of `header` was read.
     pub(crate) async fn note_state(&self, header: &SnapshotHeader) {
         let mut found = self.findings.entry_async(header.chain).await.or_default();
-        let is_older = |read: StateRead| header.timestamp <= read.oldest_kept();
+        let is_older =
+            |read: StateRead| !read.is_recent() || header.timestamp <= read.oldest_kept();
         if found.oldest_read.is_none_or(is_older) {
             found.oldest_read = Some(StateRead {
                 block_timestamp: header.timestamp,
@@ -575,6 +583,10 @@ mod tests {
         assert_eq!(verdict(1100).await, Some(false));
         pruning.note_state(&block(1050)).await;
         assert_eq!(verdict(1050).await, Some(false));
+        tokio::time::advance(READ_VALID_FOR).await;
+        assert_eq!(verdict(5000).await, None);
+        pruning.note_state(&block(4000)).await;
+        assert_eq!(verdict(5000).await, Some(false));
     }
 
     #[tokio::test(start_paused = true)]

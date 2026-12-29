@@ -1058,6 +1058,31 @@ async fn a_state_that_turns_up_later_fails_what_was_built_without_it() {
     }
 }
 
+/// The nodes need not be asked again to know that.
+#[tokio::test]
+async fn a_later_read_of_a_state_withdraws_that_it_is_pruned() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const FIRST: &[Reply] = &{
+        let mut replies = [MISSING; SURVEY + 2];
+        replies[SURVEY + 1] = Reply::Good;
+        replies
+    };
+    let (client, node) = node(SHORT, Script(FIRST, MISSING)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    for is_read in [false, true] {
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert_eq!(read.is_ok(), is_read, "{read:?}");
+    }
+    let error = client
+        .newest_pruned_since(CHAIN, mark, 0)
+        .await
+        .unwrap_err();
+    assert!(!error.is_chain_answer(), "{error}");
+    assert_eq!(node.reads.load(Ordering::SeqCst), FIRST.len());
+}
+
 /// eRPC sends 429 if one of its nodes was rate limited, with the text of the others.
 #[tokio::test]
 async fn a_refused_range_is_narrowed_at_once_even_with_the_status_of_a_rate_limit() {
