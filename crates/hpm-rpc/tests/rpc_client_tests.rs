@@ -4206,6 +4206,7 @@ enum FaultScript {
 // tested without depending on how quickly the loopback server responds.
 struct CodeReplyGate {
     hold_first: Option<Address>,
+    reorg_status: Option<u16>,
     drop_once: AtomicBool,
     arrived: Semaphore,
     resume: Semaphore,
@@ -4214,7 +4215,7 @@ struct CodeReplyGate {
 }
 
 impl CodeReplyGate {
-    async fn drop_connection(&self, req: &Value) -> bool {
+    async fn finish_connection(&self, req: &Value, stream: &mut tokio::net::TcpStream) -> bool {
         let first = req
             .as_array()
             .and_then(|items| items.first())
@@ -4235,6 +4236,15 @@ impl CodeReplyGate {
         self.arrived.add_permits(1);
         let _permit = self.resume.acquire().await;
         self.active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(status) = self.reorg_status {
+            let body = "batch rejected: block is not canonical";
+            let reply = format!(
+                "HTTP/1.1 {status} Rejected\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            return true;
+        }
         self.drop_once.swap(false, Ordering::SeqCst)
     }
 }
@@ -4279,6 +4289,7 @@ impl BatchFaultServerState {
             max_batch_items: AtomicUsize::new(cap),
             code_gate: Some(CodeReplyGate {
                 hold_first: None,
+                reorg_status: None,
                 drop_once: AtomicBool::new(false),
                 arrived: Semaphore::new(0),
                 resume: Semaphore::new(0),
@@ -4509,7 +4520,7 @@ async fn handle_batch_fault_connection(
             continue;
         }
         if let Some(gate) = &state.code_gate
-            && gate.drop_connection(&req).await
+            && gate.finish_connection(&req, reader.get_mut()).await
         {
             return;
         }
@@ -4708,9 +4719,18 @@ async fn get_codes_pinned_batch_split_propagates_errors_and_purges_successes_on_
 async fn get_codes_pinned_batch_split_prefers_reorg_then_address_order_over_arrival() {
     let chain = Chain::EthereumMainnet;
     let [first, left, right, last] = [1, 2, 3, 4].map(numbered_address);
-    for late_error in [Some("block is not canonical"), Some("left failed"), None] {
+    for (late_error, reorg_status) in [
+        (Some("block is not canonical"), None),
+        (Some("left failed"), None),
+        (None, None),
+        (None, Some(400)),
+        (None, Some(413)),
+        (None, Some(503)),
+    ] {
         let mut state = BatchFaultServerState::gated_code(2);
-        state.code_gate.as_mut().unwrap().hold_first = Some(first);
+        let gate = state.code_gate.as_mut().unwrap();
+        gate.hold_first = Some(first);
+        gate.reorg_status = reorg_status;
         state.code_errors.insert(last, "right failed");
         if let Some(message) = late_error {
             state.code_errors.insert(left, message);
@@ -4734,7 +4754,10 @@ async fn get_codes_pinned_batch_split_prefers_reorg_then_address_order_over_arri
             while client.telemetry().code_cache_misses == 0 {
                 tokio::task::yield_now().await;
             }
-            gate.drop_once.store(late_error.is_none(), Ordering::SeqCst);
+            gate.drop_once.store(
+                late_error.is_none() && reorg_status.is_none(),
+                Ordering::SeqCst,
+            );
             gate.resume.add_permits(1);
         };
         let addresses = [last, right, left, first];
@@ -4752,7 +4775,8 @@ async fn get_codes_pinned_batch_split_prefers_reorg_then_address_order_over_arri
             "no retry after failure"
         );
         let err = result.unwrap_err();
-        if late_error == Some("block is not canonical") {
+        assert!(client.is_json_rpc_batch_supported(chain));
+        if reorg_status.is_some() || late_error == Some("block is not canonical") {
             assert!(
                 matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
             );
