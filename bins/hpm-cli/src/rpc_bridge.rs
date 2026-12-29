@@ -718,14 +718,14 @@ fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
             })
         })
         .unwrap_or_else(|| {
+            let throttled = |text: &str| {
+                let text = text.to_ascii_lowercase();
+                names_throttling(&text) || text.contains("rate-limit") || text.contains("-32005")
+            };
             // Parsing and printing again resolves escapes such as `\u0020`.
-            let text = serde_json::from_slice::<serde_json::Value>(body)
-                .map_or_else(
-                    |_| String::from_utf8_lossy(body).into_owned(),
-                    |v| v.to_string(),
-                )
-                .to_ascii_lowercase();
-            names_throttling(&text) || text.contains("rate-limit") || text.contains("-32005")
+            throttled(&String::from_utf8_lossy(body))
+                || serde_json::from_slice::<serde_json::Value>(body)
+                    .is_ok_and(|value| throttled(&value.to_string()))
         })
 }
 
@@ -763,13 +763,12 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
         "payload too large",
     ];
     // These can pass on the next try, even if the message also describes the query.
-    const TEMPORARY: [&str; 7] = [
+    const TEMPORARY: [&str; 6] = [
         "timeout",
         "timed out",
         "deadline",
         "temporar",
         "unavailable",
-        "try again",
         "later",
     ];
 
@@ -1040,7 +1039,14 @@ mod tests {
                 "block range temporarily unavailable; retry later",
                 true,
             ),
+            (-32005, "temporary block range failure", true),
+            (-32005, "block range not served now, try again later", true),
             (-32005, "query too large", false),
+            (
+                -32005,
+                "block range too large; try again with a smaller range",
+                false,
+            ),
             (-32005, "project ID request rate exceeded", true),
             (
                 -32005,
@@ -1133,6 +1139,11 @@ mod tests {
             (r#"{"id":1,"error":{"message":"see -32005"}}"#, true),
             // A gateway's own reply around a null result.
             (r#"{"result":null,"message":"Too Many Requests"}"#, true),
+            // Parsing keeps only the last of two equal keys.
+            (
+                r#"{"message":"Too Many Requests","message":"backend error"}"#,
+                true,
+            ),
             // Escapes are resolved even if another member is malformed.
             (
                 r#"[{},{"id":1,"error":{"code":-32603,"message":"Too many\u0020requests"}}]"#,
