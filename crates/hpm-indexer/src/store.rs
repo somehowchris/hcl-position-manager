@@ -2171,6 +2171,16 @@ impl IndexerStore {
             .read_sync(&chain, |_, v| Arc::clone(v))
     }
 
+    /// Checks for the exact, already validated snapshot under the publication lock.
+    /// A writer can replace it during the header RPC, even at the same block hash.
+    pub(crate) fn is_still_active(&self, chain: Chain, snapshot: &Arc<PoolSnapshot>) -> bool {
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        self.active_snapshots
+            .read_sync(&chain, |_, active| Arc::ptr_eq(active, snapshot))
+            .unwrap_or(false)
+    }
+
     /// Publishes an in-memory `Arc<PoolSnapshot>` into the lock-free `scc::HashMap` without
     /// writing a new disk file (used after `RedbJournal::rollback_snapshot_to_block` has already
     /// durably persisted the rolled-back generation file).

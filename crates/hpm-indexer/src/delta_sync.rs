@@ -240,6 +240,30 @@ pub struct DeltaSyncReport {
     pub snapshot: Arc<PoolSnapshot>,
 }
 
+impl DeltaSyncReport {
+    fn without_forward_blocks(
+        chain: Chain,
+        snapshot: Arc<PoolSnapshot>,
+        reorg_recovery: Option<ReorgRecoveryReport>,
+    ) -> Self {
+        let tip = snapshot.header.block_number;
+        Self {
+            chain,
+            synced_from_block: tip,
+            synced_to_block: tip,
+            blocks_applied: 0,
+            logs_processed: 0,
+            uni_v2_updates: 0,
+            clmm_updates: 0,
+            auxiliary_pool_updates: 0,
+            factory_pool_creations: Vec::new(),
+            reorg_recovery,
+            published_snapshot_path: None,
+            snapshot,
+        }
+    }
+}
+
 /// Canonical factory pool-creation `topic0` event set spanning all factory-deployed AMM/market
 /// families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`, `Balancer`, `Pendle`).
 #[must_use]
@@ -448,32 +472,34 @@ impl<'a> DeltaSyncEngine<'a> {
             .store
             .reconcile_snapshot_with_journal(chain)?
             .ok_or(IndexerError::MissingActiveSnapshot(chain))?;
-        let mut working = PoolSnapshot::clone(active.as_ref());
-
         // Seed baseline header into RedbJournal if this is the very first sync after hydration.
-        self.ensure_baseline_journaled(chain, &working)?;
+        self.ensure_baseline_journaled(chain, &active)?;
 
-        // Check whether current local tip is still on the canonical chain; if diverged, unwind!
-        let mut reorg_recovery = self.detect_and_recover_reorg(chain, &mut working).await?;
+        let diverged = self.tip_diverged(chain, &active).await?;
+        if !diverged
+            && target_block <= active.header.block_number
+            && self.store.is_still_active(chain, &active)
+        {
+            return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
+        }
 
-        let start_tip = working.header.block_number;
-        if target_block <= start_tip {
-            // Even if target_block == start_tip after rollback, ensure scc::HashMap holds latest.
+        let mut working = PoolSnapshot::clone(active.as_ref());
+        let mut reorg_recovery = if diverged {
+            Some(
+                self.rollback_to_common_ancestor(chain, &mut working)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if target_block <= working.header.block_number {
+            // Publish the rollback or restore the reconciled baseline if a writer replaced it.
             let published = self.store.set_active_snapshot_in_memory(chain, working)?;
-            return Ok(DeltaSyncReport {
+            return Ok(DeltaSyncReport::without_forward_blocks(
                 chain,
-                synced_from_block: start_tip,
-                synced_to_block: start_tip,
-                blocks_applied: 0,
-                logs_processed: 0,
-                uni_v2_updates: 0,
-                clmm_updates: 0,
-                auxiliary_pool_updates: 0,
-                factory_pool_creations: Vec::new(),
+                published,
                 reorg_recovery,
-                published_snapshot_path: None,
-                snapshot: published,
-            });
+            ));
         }
 
         let factory_watch = self.factory_watch(chain, &working).await?;
@@ -867,8 +893,9 @@ impl<'a> DeltaSyncEngine<'a> {
 
             if let Some((expected, observed)) = post_scan_reorg {
                 if attempt == 0 {
-                    if let Some(rec) = self.detect_and_recover_reorg(chain, working).await? {
-                        *reorg_recovery = Some(rec);
+                    if self.tip_diverged(chain, working).await? {
+                        *reorg_recovery =
+                            Some(self.rollback_to_common_ancestor(chain, working).await?);
                     }
                     continue;
                 }
@@ -933,30 +960,23 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(())
     }
 
-    async fn detect_and_recover_reorg(
+    async fn tip_diverged(
         &self,
         chain: Chain,
-        working: &mut PoolSnapshot,
-    ) -> Result<Option<ReorgRecoveryReport>, IndexerError> {
-        let local_tip_num = working.header.block_number;
-        let local_tip_hash = working.header.block_hash.to_b256();
+        snapshot: &PoolSnapshot,
+    ) -> Result<bool, IndexerError> {
+        let local_tip_num = snapshot.header.block_number;
+        let local_tip_hash = snapshot.header.block_hash.to_b256();
         let canonical_at_tip = self
             .client
             .fetch_snapshot_header(chain, BlockNumberOrTag::Number(local_tip_num))
             .await;
 
-        let tip_diverged = match canonical_at_tip {
-            Ok(hdr) => hdr.block_hash != local_tip_hash,
-            Err(hpm_rpc::RpcError::BlockNotFound { .. }) => true,
-            Err(err) => return Err(IndexerError::Rpc(err)),
-        };
-
-        if !tip_diverged {
-            return Ok(None);
+        match canonical_at_tip {
+            Ok(hdr) => Ok(hdr.block_hash != local_tip_hash),
+            Err(hpm_rpc::RpcError::BlockNotFound { .. }) => Ok(true),
+            Err(err) => Err(IndexerError::Rpc(err)),
         }
-
-        let report = self.rollback_to_common_ancestor(chain, working).await?;
-        Ok(Some(report))
     }
 
     async fn rollback_to_common_ancestor(
