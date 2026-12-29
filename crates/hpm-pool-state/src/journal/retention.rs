@@ -8,7 +8,7 @@ use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::Align;
 
@@ -83,6 +83,91 @@ impl JournalRetention {
 /// a backlog without unlinking an entire directory under the global journal writer.
 const MAX_UNLINKS: usize = 4;
 const KEEP_OLDER: usize = 4;
+
+// Keep at most 64 KiB of identity values per chain, including across restarts.
+// An overwritten slot loses permission to prune the old file. Never infer ownership
+// from a directory scan, even for a valid snapshot with the expected chain and name.
+const FILE_SLOTS: u64 = 1_024;
+type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+type FileRecord = (u64, FileIdentity);
+type FileTable<'a> = redb::Table<'a, (u64, u64), FileRecord>;
+const FILES: TableDefinition<'static, (u64, u64), FileRecord> =
+    TableDefinition::new("rollback_snapshot_files_v1");
+
+// A table with an unfamiliar layout cannot authorize cleanup. Leave it untouched
+// without blocking a rollback or reset. Actual database write failures still abort.
+fn file_table(txn: &redb::WriteTransaction) -> Result<Option<FileTable<'_>>, PoolStateError> {
+    match txn.open_table(FILES) {
+        Ok(table) => Ok(Some(table)),
+        Err(
+            redb::TableError::TableTypeMismatch(_)
+            | redb::TableError::TypeDefinitionChanged(_)
+            | redb::TableError::TableIsMultimap(_),
+        ) => Ok(None),
+        Err(e) => Err(PoolStateError::Journal(e.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn identity(file: &Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    (file.is_file() && file.ino() != 0 && file.nlink() == 1).then(|| {
+        (
+            file.dev(),
+            file.ino(),
+            file.len(),
+            file.mtime(),
+            file.mtime_nsec(),
+            file.ctime(),
+            file.ctime_nsec(),
+        )
+    })
+}
+
+#[cfg(not(unix))]
+const fn identity(_: &Metadata) -> Option<FileIdentity> {
+    None
+}
+
+/// Register only a file durably published by this rollback, in its existing transaction.
+/// A failed transaction leaves no record authorizing deletion of the orphaned file.
+#[cfg(unix)]
+pub(super) fn record_snapshot_file(
+    txn: &redb::WriteTransaction,
+    cid: u64,
+    generation: u64,
+    path: &Path,
+) -> Result<(), PoolStateError> {
+    let Some(file) = path.symlink_metadata().ok().and_then(|m| identity(&m)) else {
+        return Ok(());
+    };
+    if let Some(mut files) = file_table(txn)? {
+        files
+            .insert((cid, generation % FILE_SLOTS), (generation, file))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn forget_snapshot_files(
+    txn: &redb::WriteTransaction,
+    cid: u64,
+) -> Result<(), PoolStateError> {
+    // Older and non-participating journals need no new table on reset.
+    if !txn
+        .list_tables()
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        .any(|table| table.name() == FILES.name())
+    {
+        return Ok(());
+    }
+    if let Some(mut files) = file_table(txn)? {
+        files
+            .retain_in((cid, 0)..=(cid, u64::MAX), |_, _| false)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    }
+    Ok(())
+}
 
 /// A matching generation can exist in two independent stores. Anchor cleanup to
 /// the original directory before any scans. On Unix the open handle also prevents
@@ -169,8 +254,8 @@ impl SnapshotCleanup<'_> {
 
     /// Best-effort cleanup. Skip contention, resets, changed pins and uncertain files.
     ///
-    /// Rollback deletion requires Unix device, inode and link-count checks. The
-    /// creation-time check used for block-versioned files cannot identify a generation.
+    /// Only Unix files recorded by a successful rollback are eligible. Legacy,
+    /// replaced and unrecorded files are neither removed nor counted as backups.
     pub fn prune(self) {
         if !cfg!(unix)
             || self.newest.len() <= KEEP_OLDER
@@ -183,8 +268,21 @@ impl SnapshotCleanup<'_> {
         if self.observed.snapshot_file != filename(self.observed.generation) {
             return;
         }
+        let Ok(read) = self.journal.db.begin_read() else {
+            return;
+        };
+        let Ok(files) = read.open_table(FILES) else {
+            return;
+        };
+        let recorded = |n: u64, path: &Path| {
+            let (number, saved) = files.get((cid, n % FILE_SLOTS)).ok()??.value();
+            if number != n || !unchanged(path, saved) {
+                return None;
+            }
+            Some((snapshot_header(path, cid, saved)?, saved))
+        };
         let pin = self.directory.join(&self.observed.snapshot_file);
-        let Some((header, pinned_file)) = snapshot_header(&pin, cid) else {
+        let Some((header, pinned_file)) = recorded(self.observed.generation, &pin) else {
             return;
         };
         if header.block_number != self.observed.tip_block_number
@@ -198,8 +296,10 @@ impl SnapshotCleanup<'_> {
             .newest
             .iter()
             .rev()
-            .map(|&n| self.directory.join(filename(n)))
-            .filter_map(|path| snapshot_header(&path, cid).map(|(_, file)| (path, file)))
+            .filter_map(|&n| {
+                let path = self.directory.join(filename(n));
+                recorded(n, &path).map(|(_, file)| (path, file))
+            })
             .skip(KEEP_OLDER)
             .take(MAX_UNLINKS)
             .collect();
@@ -212,8 +312,8 @@ impl SnapshotCleanup<'_> {
             if self.journal.resets_started.load(Ordering::Acquire) != self.completed_resets
                 || !matches!(self.journal.current_generation(self.chain), Ok(Some(pin)) if pin == self.observed)
                 || !self.journal.can_prune_snapshots_in(self.directory)
-                || !unchanged(&pin, &pinned_file)
-                || !unchanged(&path, &file)
+                || !unchanged(&pin, pinned_file)
+                || !unchanged(&path, file)
             {
                 return;
             }
@@ -224,39 +324,22 @@ impl SnapshotCleanup<'_> {
     }
 }
 
-fn unchanged(path: &Path, previous: &Metadata) -> bool {
-    let Some(current) = regular_file(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (current.dev(), current.ino()) != (previous.dev(), previous.ino()) {
-            return false;
-        }
-    }
-    current.len() == previous.len()
-        && matches!((current.modified(), previous.modified()), (Ok(a), Ok(b)) if a == b)
-}
-
-fn regular_file(path: &Path) -> Option<Metadata> {
-    let metadata = path.symlink_metadata().ok()?;
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
-        return None;
-    }
-    metadata.is_file().then_some(metadata)
+fn unchanged(path: &Path, previous: FileIdentity) -> bool {
+    path.symlink_metadata().ok().and_then(|m| identity(&m)) == Some(previous)
 }
 
 /// Check the fixed-size header at the start of the archive root at EOF. Recovery
 /// still validates the entire snapshot.
-fn snapshot_header(path: &Path, cid: u64) -> Option<(PoolSnapshotHeader, Metadata)> {
+fn snapshot_header(path: &Path, cid: u64, saved: FileIdentity) -> Option<PoolSnapshotHeader> {
     const HEADER: usize = offset_of!(ArchivedPoolSnapshotArchive, header);
     const VERSION: usize = offset_of!(ArchivedPoolSnapshotArchive, format_version);
     let size = u64::try_from(size_of::<ArchivedPoolSnapshotArchive>()).ok()?;
-    let metadata = regular_file(path)?;
-    let root = metadata.len().checked_sub(size)?;
     let mut file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if identity(&metadata)? != saved {
+        return None;
+    }
+    let root = metadata.len().checked_sub(size)?;
     file.seek(SeekFrom::Start(root)).ok()?;
     let mut bytes = Align([0; HEADER + size_of::<ArchivedPoolSnapshotHeader>()]);
     file.read_exact(&mut bytes.0).ok()?;
@@ -264,7 +347,7 @@ fn snapshot_header(path: &Path, cid: u64) -> Option<(PoolSnapshotHeader, Metadat
         rkyv::api::high::access_pos::<rkyv::Archived<u32>, RkyvError>(&bytes.0, VERSION).ok()?;
     let header = rkyv::from_bytes::<PoolSnapshotHeader, RkyvError>(bytes.0.get(HEADER..)?).ok()?;
     (version.to_native() == PoolSnapshot::FORMAT_VERSION && header.chain_id == cid)
-        .then_some((header, metadata))
+        .then_some(header)
 }
 
 impl RedbJournal {

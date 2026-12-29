@@ -811,6 +811,7 @@ impl RedbJournal {
         clear_chain_u64_table(write_txn, BLOCKS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, DELTAS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, AUX_DELTAS_TABLE, cid)?;
+        retention::forget_snapshot_files(write_txn, cid)?;
 
         let mut ts_table = write_txn
             .open_table(TS_TO_BLOCK_TABLE)
@@ -1019,7 +1020,12 @@ impl RedbJournal {
 
         // Phase 3: durably publish staged snapshot file BEFORE committing journal tip truncation.
         let snapshot_file = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
-        staged_snapshot.write_rkyv_file(&snapshot_publish_dir.join(&snapshot_file))?;
+        let path = snapshot_publish_dir.join(&snapshot_file);
+        staged_snapshot.write_rkyv_file(&path)?;
+        #[cfg(unix)]
+        if self.can_prune_snapshots_in(snapshot_publish_dir) {
+            retention::record_snapshot_file(&write_txn, cid, next_gen_num, &path)?;
+        }
 
         let generation = JournalGeneration {
             generation: next_gen_num,

@@ -652,6 +652,10 @@ async fn failed_latest_rename_keeps_rollback_history_until_a_successful_publish(
 
     std::fs::remove_dir(&latest).unwrap();
     std::fs::rename(stale, &latest).unwrap();
+    // Even an exact copy at the old name is a different file after a restore.
+    let replacement = snapshots.join("restored-copy");
+    std::fs::copy(generation(1), &replacement).unwrap();
+    std::fs::rename(replacement, generation(1)).unwrap();
     let reopened = open(dir.path()).unwrap();
     let expected = snapshot_at(tip - 6).unwrap();
     assert_eq!(
@@ -666,9 +670,101 @@ async fn failed_latest_rename_keeps_rollback_history_until_a_successful_publish(
     let node = forked_node(tip - 7, tip - 7).await.unwrap();
     let engine = DeltaSyncEngine::new(&node, &reopened, config(16));
     let _ = engine.sync_to_head(CHAIN).await.unwrap();
-    for n in 1..=7 {
-        assert_eq!(generation(n).is_file(), !cfg!(unix) || n >= 3);
+    assert!(generation(1).is_file(), "removed the restored copy");
+    assert_eq!(generation(2).is_file(), !cfg!(unix));
+    assert!((3..=7).all(|n| generation(n).is_file()));
+}
+
+#[test]
+fn a_restart_does_not_adopt_untracked_generations_for_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let snapshots = store.snapshot_dir().to_owned();
+    append(&store, START, START + 12).unwrap();
+    drop(store);
+    // Produce a legacy journal with a valid generation pin but no file identities.
+    let plain = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
+    for tip in (START + 7..=START + 12).rev() {
+        plain
+            .rollback_snapshot_to_block(
+                CHAIN,
+                &mut snapshot_at(tip).unwrap(),
+                tip - 1,
+                B256Bytes::from(hash(tip - 1, u64::MAX)),
+                &snapshots,
+            )
+            .unwrap();
     }
+    drop(plain);
+    let store = open(dir.path()).unwrap();
+    assert_eq!(
+        store.active_snapshot(CHAIN).unwrap().header.block_number,
+        START + 6
+    );
+    for tip in (START + 1..=START + 6).rev() {
+        rollback_one(&store, tip).unwrap();
+    }
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    let mut scan = store
+        .journal()
+        .snapshot_cleanup(CHAIN, &snapshots)
+        .unwrap()
+        .unwrap();
+    for n in 1..=12 {
+        scan.consider(n);
+    }
+    scan.prune();
+    for n in 1..=12 {
+        let path = snapshots.join(format!("snapshot-chain-8453-gen-{n}.rkyv"));
+        assert_eq!(path.exists(), !cfg!(unix) || n != 7, "generation {n}");
+    }
+}
+
+#[test]
+fn unknown_cleanup_table_cannot_authorize_deletion_or_block_recovery() {
+    use redb::{ReadableDatabase, ReadableTable};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("index.redb");
+    let unknown = redb::TableDefinition::<u64, u64>::new("rollback_snapshot_files_v1");
+    {
+        let db = redb::Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(unknown).unwrap().insert(1, 123).unwrap();
+        txn.commit().unwrap();
+    }
+    let store = open(dir.path()).unwrap();
+    append(&store, START, START + 6).unwrap();
+    for n in 0..6 {
+        rollback_one(&store, START + 6 - n).unwrap();
+    }
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    assert_eq!(
+        store.active_snapshot(CHAIN).unwrap().header.block_number,
+        START
+    );
+    let mut scan = store
+        .journal()
+        .snapshot_cleanup(CHAIN, store.snapshot_dir())
+        .unwrap()
+        .unwrap();
+    for n in 1..=6 {
+        scan.consider(n);
+    }
+    scan.prune();
+    assert!(
+        store
+            .snapshot_dir()
+            .join("snapshot-chain-8453-gen-1.rkyv")
+            .is_file()
+    );
+    store.reset_chain_state_for_rehydrate(CHAIN).unwrap();
+    drop(store);
+    let db = redb::Database::open(path).unwrap();
+    let table = db.begin_read().unwrap().open_table(unknown).unwrap();
+    assert_eq!(table.get(1).unwrap().unwrap().value(), 123);
 }
 
 #[test]
@@ -843,7 +939,17 @@ fn a_busy_writer_or_a_reset_invalidates_generation_cleanup() {
     snapshot_at(tip).unwrap().write_rkyv_file(&pinned).unwrap();
     scan().prune();
     assert!(reused.is_file(), "the pinned header must match the journal");
+    snapshot_at(tip - 6)
+        .unwrap()
+        .write_rkyv_file(&pinned)
+        .unwrap();
+    scan().prune();
+    assert!(
+        reused.is_file(),
+        "a matching header alone cannot authorize cleanup"
+    );
     std::fs::rename(moved, &pinned).unwrap();
+    rollback_one(&store, tip - 6).unwrap();
     scan().prune();
     assert_eq!(reused.exists(), !cfg!(unix));
     assert!(pinned.is_file());
@@ -851,7 +957,7 @@ fn a_busy_writer_or_a_reset_invalidates_generation_cleanup() {
     let reopened = open(dir.path()).unwrap();
     assert_eq!(
         reopened.active_snapshot(CHAIN).unwrap().header.block_number,
-        tip - 6
+        tip - 7
     );
 }
 
