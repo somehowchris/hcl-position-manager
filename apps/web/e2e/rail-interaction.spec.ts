@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { buildReviewLatestFixture, FROZEN_UNIX_SECS, installFixtureRoutes } from "./fixtures/scenarios";
+import { buildReviewLatestFixture, installFixtureRoutes } from "./fixtures/scenarios";
 
 async function keepPlanStationary(page: Page) {
   // Keep the plan stationary. Reconnecting the finite fixture stream can refit it mid-gesture.
@@ -40,7 +40,7 @@ test("a clock-only refresh keeps the map in place and expires the warm Review De
   await expect(last).toHaveAttribute("aria-pressed", "true");
 
   const expired = buildReviewLatestFixture("clean");
-  expired.server_unix_secs = FROZEN_UNIX_SECS + 120;
+  expired.server_unix_secs = Number(expired.server_unix_secs) + 120;
   let reads = 0;
   await page.route("**/api/hpm/v1/review/latest", (route) => {
     reads++;
