@@ -1015,16 +1015,43 @@ impl FlowDagArena {
         Ok(arena)
     }
 
-    /// Computes a deterministic canonical topological ordering via Kahn's algorithm (smallest
-    /// `GraphIdx` tie-breaking), validates the rank certificate via [`hpm_kernel::verify_topo_order`],
-    /// and extracts the minimal canonical cycle via Tarjan's SCC algorithm if a cycle exists.
+    /// Computes a topological order choosing the smallest ready `GraphIdx` first. Uses arena
+    /// order for forward edges and Kahn's algorithm otherwise. Validates the rank certificate
+    /// via [`hpm_kernel::verify_topo_order`] and extracts the minimal canonical cycle via
+    /// Tarjan's SCC algorithm if a cycle exists.
     ///
     /// # Errors
     ///
     /// Returns [`FlowGraphError::CycleDetected`] with the minimal canonical cycle path on any
-    /// cycle, [`FlowGraphError::InvalidNode`] on corrupted edge handles, or
+    /// cycle, [`FlowGraphError::InvalidNode`] on corrupted edge handles,
+    /// [`FlowGraphError::CapacityExceeded`] on counter overflow, or
     /// [`FlowGraphError::TopoVerificationFailed`] if kernel rank validation fails.
     pub fn topo_order_verified(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
+        // With from < to < n, the smallest remaining index is always ready.
+        // Leave possible u32 indegree overflow and invalid handles to Kahn's
+        // original validation order.
+        if let Ok(n) = u32::try_from(self.vertices.len())
+            && u32::try_from(self.edges.len()).is_ok()
+            && self
+                .edges
+                .iter()
+                .all(|edge| edge.from < edge.to && edge.to.0 < n)
+        {
+            let edge_pairs: Vec<_> = self
+                .edges
+                .iter()
+                .map(|edge| (edge.from.0, edge.to.0))
+                .collect();
+            let ranks: Vec<_> = (0..n).collect();
+            if !verify_topo_order(&edge_pairs, &ranks) {
+                return Err(FlowGraphError::TopoVerificationFailed);
+            }
+            return Ok(ranks.into_iter().map(GraphIdx).collect());
+        }
+        self.topo_order_kahn()
+    }
+
+    fn topo_order_kahn(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
         let n = self.vertices.len();
         let edge_count = self.edges.len();
         let mut indegree = vec![0u32; n];
@@ -3057,6 +3084,42 @@ mod tests {
             pre_async_safety: PreAsyncSafetyFlags::default(),
             payload: FlowNodePayload::Generic,
             source_span: None,
+        }
+    }
+
+    #[test]
+    fn topo_order_verified_matches_kahn_on_small_graphs_and_corrupted_edges() {
+        // All ordered pairs of edges, including parallel edges, self-loops,
+        // two-node cycles and two distinct invalid handles to check error order.
+        let edge = |from, to| FlowGraphEdge {
+            from: GraphIdx(from),
+            to: GraphIdx(to),
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+        for n in 0..=3 {
+            let mut arena = FlowDagArena::new();
+            for _ in 0..n {
+                arena
+                    .push_vertex(test_vertex("v", Address::ZERO, SmallVec::new()))
+                    .expect("vertex");
+            }
+            assert_eq!(arena.topo_order_verified(), arena.topo_order_kahn());
+            let endpoints: Vec<_> = (0..n + 2)
+                .flat_map(|u| (0..n + 2).map(move |v| (u, v)))
+                .collect();
+            for &(a, b) in &endpoints {
+                for &(c, d) in &endpoints {
+                    arena.edges = vec![edge(a, b), edge(c, d)];
+                    assert_eq!(
+                        arena.topo_order_verified(),
+                        arena.topo_order_kahn(),
+                        "n={n}, {a}->{b}, {c}->{d}"
+                    );
+                }
+            }
         }
     }
 

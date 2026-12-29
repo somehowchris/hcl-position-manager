@@ -480,14 +480,27 @@ impl ActionGraph {
         Ok(())
     }
 
-    /// Computes a deterministic topological order via Kahn's algorithm over a flat 2-`Vec` CSR
-    /// adjacency layout (smallest `NodeId` tie-breaking, zero panics, zero unchecked indexing,
-    /// zero per-node heap allocations).
+    /// Computes a topological order choosing the smallest ready `NodeId` first. Uses arena
+    /// order for forward edges and Kahn's algorithm over flat CSR adjacency otherwise.
     ///
     /// # Errors
     ///
-    /// Returns [`IrError::CycleDetected`] if any directed cycle exists.
+    /// Returns [`IrError::CycleDetected`] for a cycle, [`IrError::InvalidNode`] for a corrupted
+    /// endpoint, or [`IrError::CapacityExceeded`] on counter overflow.
     pub fn topo_order(&self) -> Result<Vec<NodeId>, IrError> {
+        // With from < to < n, after 0..i every predecessor of i has been emitted,
+        // so i is the smallest ready node. Bound the edge count so parallel edges
+        // cannot overflow Kahn's u32 indegree counters.
+        if let Ok(n) = u32::try_from(self.nodes.len())
+            && u32::try_from(self.edges.len()).is_ok()
+            && self
+                .edges
+                .iter()
+                .all(|edge| edge.from < edge.to && edge.to.0 < n)
+        {
+            return Ok((0..n).map(NodeId).collect());
+        }
+
         let n = self.nodes.len();
         if n == 0 {
             if let Some(edge) = self.edges.first() {
@@ -1136,6 +1149,51 @@ mod tests {
             return Err(IrError::CycleDetected(n.saturating_sub(order.len())));
         }
         Ok(order)
+    }
+
+    #[test]
+    fn topo_order_forward_fan_in_matches_sorted_reference() {
+        // Three inputs per call, as in a compiled sweep. Reverse edge insertion
+        // and add parallel dependencies without changing the ready order.
+        for n in [0, 1, 4, 64, 4000] {
+            let mut graph = ActionGraph::new();
+            for _ in 0..n {
+                graph.push_node(dummy_node("node")).expect("node");
+            }
+            for to in (3..n).step_by(4).rev() {
+                for from in (to - 3..to).rev() {
+                    graph
+                        .push_edge(NodeId(from), NodeId(to), DependencyKind::TokenFlow)
+                        .expect("input");
+                }
+                graph
+                    .push_edge(NodeId(to - 1), NodeId(to), DependencyKind::ResourceOrder)
+                    .expect("parallel");
+            }
+            assert_eq!(
+                graph.topo_order(),
+                reference_sorted_topo_order(&graph),
+                "n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn topo_order_rejects_corrupt_forward_endpoints_in_input_order() {
+        let mut graph = ActionGraph::new();
+        let edge = |from, to| super::IrEdge {
+            from: NodeId(from),
+            to: NodeId(to),
+            kind: DependencyKind::TokenFlow,
+        };
+        graph.edges = vec![edge(0, 1), edge(1, 3), edge(4, 5)];
+        assert_eq!(graph.topo_order(), Err(IrError::InvalidNode(NodeId(0), 0)));
+        for _ in 0..2 {
+            graph.push_node(dummy_node("node")).expect("node");
+        }
+        assert_eq!(graph.topo_order(), Err(IrError::InvalidNode(NodeId(3), 2)));
+        graph.edges.reverse();
+        assert_eq!(graph.topo_order(), Err(IrError::InvalidNode(NodeId(4), 2)));
     }
 
     #[test]
