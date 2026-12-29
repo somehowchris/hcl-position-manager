@@ -468,17 +468,34 @@ pub(crate) struct WalletLogFootprint {
 
 /// One history attempt's causal probe maps. Both ledgers keep their original order
 /// within a block, so the last NFT transfer determines ownership at that height.
-#[derive(Clone)]
 pub(crate) struct CheckpointFootprints<'a> {
     source: &'a WalletLogFootprint,
     ordered: bool,
-    interactions: std::iter::Peekable<std::slice::Iter<'a, DiscoveredInteraction>>,
-    transfers: std::iter::Peekable<std::slice::Iter<'a, NftTransferRecord>>,
+    interactions: &'a [DiscoveredInteraction],
+    transfers: &'a [NftTransferRecord],
     through: u64,
     current: Arc<WalletLogFootprint>,
 }
 
+/// Consume a prefix without storing a peeked element in the checkpoint cursor.
+fn take_if<'a, T>(remaining: &mut &'a [T], accepts: impl FnOnce(&T) -> bool) -> Option<&'a T> {
+    let (first, rest) = remaining.split_first()?;
+    if !accepts(first) {
+        return None;
+    }
+    *remaining = rest;
+    Some(first)
+}
+
 impl CheckpointFootprints<'_> {
+    /// Copy the two unconsumed slices and share the current maps until a write.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            current: Arc::clone(&self.current),
+            ..*self
+        }
+    }
+
     /// The footprint fingerprint depends only on contract membership and NFT
     /// ownership. After all emitters appear, keep repeat touches pending for
     /// future probes and continue advancing the NFT transfer ledger.
@@ -503,12 +520,13 @@ impl CheckpointFootprints<'_> {
         // height matters even when the cache fingerprint stays the same.
         let mut touches = std::iter::from_fn(|| {
             let limit = contract_limit?;
-            self.interactions.next_if(|i| i.block_number <= limit)
+            take_if(&mut self.interactions, |i| i.block_number <= limit)
         })
         .filter(|i| i.is_contract_touch())
         .peekable();
         let mut transfers =
-            std::iter::from_fn(|| self.transfers.next_if(|ev| ev.block_number <= block)).peekable();
+            std::iter::from_fn(|| take_if(&mut self.transfers, |ev| ev.block_number <= block))
+                .peekable();
         if touches.peek().is_some() || transfers.peek().is_some() {
             let current = Arc::make_mut(&mut self.current);
             for inter in touches {
@@ -540,8 +558,8 @@ impl WalletLogFootprint {
             source: self,
             ordered: self.interactions.is_sorted_by_key(|i| i.block_number)
                 && self.nft_transfers.is_sorted_by_key(|ev| ev.block_number),
-            interactions: self.interactions.iter().peekable(),
-            transfers: self.nft_transfers.iter().peekable(),
+            interactions: &self.interactions,
+            transfers: &self.nft_transfers,
             through: 0,
             current: Arc::default(),
         }

@@ -2609,10 +2609,10 @@ async fn reconstruct_wallet_history_core(
                     raw_positions,
                 });
             } else {
-                // Clone only the iterator positions and one shared snapshot. Later
+                // Share the snapshot and copy only the remaining slices. Later
                 // warm checks can advance independently of pending cold probes.
                 let plan = cold_plan.get_or_insert_with(|| ColdCheckpointPlan {
-                    sweep: cache_sweep.clone(),
+                    sweep: cache_sweep.fork(),
                     headers: Vec::new(),
                     probe_fingerprint,
                     scan_from,
@@ -4804,7 +4804,7 @@ mod tests {
             Arc::ptr_eq(&complete, &repeated),
             "no new key or NFT transfer"
         );
-        let mut cold = cache.clone();
+        let mut cold = cache.fork();
         for block in [5, 6, 2, 6] {
             let actual = cache.for_fingerprint(block);
             let expected = ledger.at_block(block);
@@ -4971,7 +4971,7 @@ mod tests {
         let mut cache = fp.checkpoint_footprints();
         cache.for_fingerprint(0);
         let mut plan = ColdCheckpointPlan {
-            sweep: cache.clone(),
+            sweep: cache.fork(),
             headers: Vec::new(),
             probe_fingerprint: [7; 32],
             scan_from: 0,
@@ -5179,7 +5179,7 @@ mod tests {
                             );
                         } else {
                             let plan = cold.get_or_insert_with(|| ColdCheckpointPlan {
-                                sweep: sweep.clone(),
+                                sweep: sweep.fork(),
                                 headers: Vec::new(),
                                 probe_fingerprint: [9; 32],
                                 scan_from: 100,
