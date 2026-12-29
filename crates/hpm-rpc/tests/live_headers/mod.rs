@@ -24,7 +24,12 @@ impl LiveWire {
     }
 
     pub(super) fn http_response(&self, request: &Value, mut reply: Value) -> String {
-        if self.throttle_singles && !request.is_array() {
+        if !request.is_array()
+            && self
+                .throttle_singles
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
             return super::fault_http_response(FaultScript::Http429Once)
                 .unwrap_or_default()
                 .to_owned();
@@ -403,30 +408,39 @@ fn drop_middle_array() -> BatchFaultServerState {
 }
 
 #[tokio::test]
-async fn isolated_disconnect_recovers_when_singles_are_throttled() {
-    let mut config = drop_middle_array();
-    config.live.throttle_singles = true;
-    config.live.delay = Duration::from_millis(5);
-    let (client, state) = start(config).await.unwrap();
+async fn isolated_disconnect_recovers_once_then_probes_one_throttled_single() {
     let schedule = headers(512);
-    let started = std::time::Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        client.verify_headers_canonical(&schedule),
-    )
-    .await
-    .unwrap();
-    let (posts, batches, items) = counts(&state);
-    eprintln!(
-        "middle elapsed_us={} posts={posts} batches={batches} items={items} checks={} outcome={result:?}",
-        started.elapsed().as_micros(),
-        client.telemetry().canonical_checks
-    );
-    result.unwrap();
-    assert_eq!((posts, batches, items), (12, 12, 562));
-    assert_eq!(state.live.dropped.load(SeqCst), 1);
-    assert_eq!(client.telemetry().canonical_checks, 512);
-    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    for (drops, mut config) in [(1, drop_middle_array()), (2, two_isolated_drops())] {
+        config.live.throttle_singles = usize::MAX.into();
+        config.live.delay = Duration::from_millis(5);
+        let (client, state) = start(config).await.unwrap();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.verify_headers_canonical(&schedule),
+        )
+        .await
+        .unwrap();
+        let (posts, batches, items) = counts(&state);
+        let checks = client.telemetry().canonical_checks;
+        eprintln!(
+            "drops={drops} elapsed_us={} posts={posts} batches={batches} items={items} checks={checks} outcome={result:?}",
+            started.elapsed().as_micros()
+        );
+        assert_eq!(state.live.dropped.load(SeqCst), drops);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+        if drops == 1 {
+            result.unwrap();
+            assert_eq!((posts, batches, items, checks), (12, 12, 562, 512));
+        } else {
+            // One attempt was spent in the second lost array. Only its first slot
+            // gets the remaining three attempts until we know singles work again.
+            assert!(
+                matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("429"))
+            );
+            assert_eq!((posts, batches, items, checks), (13, 10, 469, 416));
+        }
+    }
 }
 
 #[tokio::test]
@@ -444,8 +458,7 @@ async fn isolated_drop_cannot_mask_a_sibling_or_replayed_reorg() {
     }
 }
 
-#[tokio::test]
-async fn only_one_array_replay_is_allowed_across_waves() {
+fn two_isolated_drops() -> BatchFaultServerState {
     let mut config = drop_middle_array();
     config.live.drop_when = Some(|req, n| {
         matches!(
@@ -453,7 +466,12 @@ async fn only_one_array_replay_is_allowed_across_waves() {
             (0, Some(545)) | (1, Some(345))
         )
     });
-    let (client, state) = start(config).await.unwrap();
+    config
+}
+
+#[tokio::test]
+async fn only_one_array_replay_is_allowed_across_waves() {
+    let (client, state) = start(two_isolated_drops()).await.unwrap();
     client
         .verify_headers_canonical(&headers(512))
         .await
@@ -465,10 +483,46 @@ async fn only_one_array_replay_is_allowed_across_waves() {
 }
 
 #[tokio::test]
+async fn last_single_attempt_still_checks_the_dropped_header_and_discovery_pin() {
+    // The first fallback is height 345. Height 612 is a separate discovery pin
+    // appended after all 512 schedule entries, just as in history.
+    for (stale, expected_counts, checks) in [
+        (None, (65, 13, 615), 513),
+        (Some(345), (13, 10, 469), 416),
+        (Some(612), (65, 13, 615), 513),
+    ] {
+        let mut config = two_isolated_drops();
+        config.live.throttle_singles = 2.into();
+        let mut schedule = headers(513);
+        schedule.rotate_left(1);
+        if let Some(height) = stale {
+            let header = schedule
+                .iter_mut()
+                .find(|h| h.block_number == height)
+                .unwrap();
+            header.block_hash = B256::ZERO;
+        }
+        let (client, state) = start(config).await.unwrap();
+        let result = client.verify_headers_canonical(&schedule).await;
+        if let Some(height) = stale {
+            assert!(
+                matches!(result, Err(RpcError::ReorgDetected { expected, observed, .. })
+                    if expected == B256::ZERO && observed == hash_for_block(height))
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(counts(&state), expected_counts);
+        assert_eq!(state.live.dropped.load(SeqCst), 2);
+        assert_eq!(client.telemetry().canonical_checks, checks);
+    }
+}
+
+#[tokio::test]
 async fn second_disconnect_leaves_only_two_single_attempts() {
     let mut config = drop_middle_array();
     config.live.drop_when = Some(|req, _| first_batch_height(req) == Some(345));
-    config.live.throttle_singles = true;
+    config.live.throttle_singles = usize::MAX.into();
     let (client, state) = start(config).await.unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(5),

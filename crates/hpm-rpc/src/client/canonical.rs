@@ -128,10 +128,12 @@ impl ErpcClient {
                 .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
             let recovering = !pending.is_empty();
             let mut pending = pending.into_iter();
-            // Probe one slot before exposing a full window of singles to an outage.
+            // Probe one slot after a failed replay or a later disconnect that can
+            // no longer be replayed. Singles may be throttled even when arrays work.
+            let probe_after_drop = dropped.is_some() && !replay_available;
             if recovering
                 && !rejected
-                && (attempts == 2 || (wave.len() > BATCH_SIZE && pending.len() == wave.len()))
+                && (probe_after_drop || (wave.len() > BATCH_SIZE && pending.len() == wave.len()))
             {
                 self.verify_live_singles(pending.next(), attempts).await?;
             }

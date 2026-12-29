@@ -4198,7 +4198,7 @@ mod live_headers;
 struct LiveWire {
     edit: Option<fn(&mut Value)>,
     drop_when: Option<fn(&Value, usize) -> bool>,
-    throttle_singles: bool,
+    throttle_singles: AtomicUsize,
     dropped: AtomicUsize,
     status: Option<&'static str>,
     delay: std::time::Duration,
