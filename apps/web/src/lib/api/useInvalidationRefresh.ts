@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
+import { clockSample, elapsedMs, type ClockSample } from "@/lib/domain/certificate";
 import {
+  flushPendingWorkbenchSse,
   hasWorkbenchSseDisconnected,
   onWorkbenchDisconnect,
   onWorkbenchEvent,
@@ -15,9 +17,10 @@ const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
 export type CanDisplay = (result: ApiResult<unknown>) => boolean;
 type Read = (signal: AbortSignal, canDisplay: CanDisplay, version: number) => Promise<void>;
-type ReadOwner = "view" | "cache";
+type ReadOwner = "view" | { invalidate: () => void };
 
 interface ActiveRead {
+  readonly version: number;
   readonly controller: AbortController;
   pending: { version: number; sustained: boolean; longestGap: number } | null;
 }
@@ -26,6 +29,7 @@ interface ActiveRead {
 export function createInvalidationRefresh(getVersion: () => number, read: Read, owner: ReadOwner) {
   const initialVersion = getVersion();
   let current: ActiveRead | null = null;
+  let hidden: { since: ClockSample; retry: boolean } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastStart = -Infinity;
   let lastEvent = -Infinity;
@@ -35,6 +39,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   let grace = MAX_WAIT_MS;
 
   function reset(invalidated = false) {
+    if (!invalidated) hidden = null;
     clearTimeout(timer);
     timer = undefined;
     lastStart = -Infinity;
@@ -54,12 +59,16 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     clearTimeout(timer);
     timer = undefined;
     lastStart = performance.now();
-    const request: ActiveRead = { controller: new AbortController(), pending: null };
-    current = request;
     const version = getVersion();
+    const request: ActiveRead = { version, controller: new AbortController(), pending: null };
+    current = request;
     let offline = false;
     const canDisplay: CanDisplay = (result) => {
       if (current !== request || request.controller.signal.aborted) return false;
+      if (hidden) {
+        checkHiddenWork();
+        if (current !== request) return false;
+      }
       const latest = getVersion();
       if (version === latest) return true;
       if (!burst || request.pending?.version !== latest || performance.now() >= due) return false;
@@ -105,6 +114,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   }
 
   function invalidate() {
+    if (hidden) {
+      hidden.retry = true;
+      reset(true);
+      return;
+    }
     const now = performance.now();
     const gap = now - lastEvent;
     lastEvent = now;
@@ -150,13 +164,43 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     return start();
   }
 
-  function mount(shouldFetch: boolean) {
-    // Navigation can invalidate a warm snapshot between render and subscribe.
-    if (shouldFetch) void refresh();
-    else if (getVersion() !== initialVersion) invalidate();
+  function checkHiddenWork() {
+    // A queued SSE frame may have invalidated this read, even if the browser
+    // delivers the fetch completion before the visibility event.
+    flushPendingWorkbenchSse();
+    if (!hidden || elapsedMs(hidden.since, clockSample()) < MAX_GRACE_MS) return;
+    if (streamDown) hidden.retry = true;
+    if (!current) return;
+    const expiredVersion = current.version;
+    invalidate();
+    // Detach the shared promise before retrying. A transport can ignore abort
+    // and the portfolio cache resolves before the view's display guard.
+    if (owner !== "view" && expiredVersion === getVersion()) owner.invalidate();
   }
 
-  return { mount, refresh, invalidate, connectionChanged, reset };
+  function visibilityChanged(isHidden: boolean) {
+    if (isHidden) {
+      hidden ??= { since: clockSample(), retry: false };
+      if (timer !== undefined) invalidate();
+      return;
+    }
+    if (hidden) checkHiddenWork();
+    const retry = hidden?.retry;
+    hidden = null;
+    // Don't wait for a throttled timer to fire after the page is visible.
+    if (retry || (timer !== undefined && performance.now() >= due)) {
+      reset(true);
+      void start();
+    }
+  }
+
+  function mount(shouldFetch: boolean) {
+    // Navigation can invalidate a warm snapshot between render and subscribe.
+    if (shouldFetch && !hidden) void refresh();
+    else if (shouldFetch || getVersion() !== initialVersion) invalidate();
+  }
+
+  return { mount, refresh, invalidate, connectionChanged, visibilityChanged, reset };
 }
 
 export function useInvalidationRefresh(
@@ -177,8 +221,12 @@ export function useInvalidationRefresh(
     const unsubscribeResync = onWorkbenchEvent("stream.resync_required", () =>
       scheduler.connectionChanged("resync"),
     );
+    const onVisibility = () => scheduler.visibilityChanged(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    onVisibility();
     scheduler.mount(shouldFetch);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       unsubscribe();
       unsubscribeDisconnect();
       unsubscribeReconnect();

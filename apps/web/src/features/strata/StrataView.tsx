@@ -38,6 +38,7 @@ import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
   fetchPortfolioCached,
   getPortfolioCacheVersion,
+  invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
@@ -53,6 +54,8 @@ import {
   humanizeStrataFlag,
 } from "./StrataRow";
 import "./strata.css";
+
+const portfolioCache = { invalidate: invalidatePortfolioCache };
 
 /** Render small tables directly (SSR/SEO/CUJ parity); virtualize larger claim graphs. */
 const VIRTUALIZE_THRESHOLD = 80;
@@ -268,7 +271,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
     subscribePortfolioInvalidation,
     getPortfolioCacheVersion,
     read,
-    "cache",
+    portfolioCache,
   );
 
   const treeControlPrefix = useId();

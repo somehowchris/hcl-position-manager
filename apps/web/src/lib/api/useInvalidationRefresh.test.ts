@@ -32,7 +32,7 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
       });
       if (canDisplay(result)) applied.push(result.ok ? result.data : String(result.status));
     },
-    owner,
+    owner === "cache" ? { invalidate: () => { version++; } } : owner,
   );
   return {
     ...scheduler,
@@ -275,6 +275,59 @@ test("a delayed timer cannot let a late interim snapshot appear after the stream
   s.tick(0);
   await s.reads[2]!.finish("current");
   assert.deepEqual(s.applied, ["current"]);
+});
+
+test("returning to a throttled tab drains overdue work once without waiting for the timer", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(0);
+  s.event();
+  s.elapseWithoutRunningTimers(60_000);
+  s.visibilityChanged(false);
+  assert.deepEqual(s.reads.map((r) => r.version), [1, 2]);
+  s.visibilityChanged(false);
+  s.tick(60_000);
+  assert.equal(s.reads.length, 2);
+  await s.reads[1]!.finish("current");
+  await s.reads[0]!.finish("abandoned");
+  assert.deepEqual(s.applied, ["current"]);
+});
+
+test("a hidden disconnect and reconnect coalesce into a single foreground read", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(0);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.reconnect();
+  s.event();
+  s.tick(60_000);
+  assert.equal(s.reads[0]!.signal.aborted, true);
+  assert.equal(s.reads.length, 1);
+  s.visibilityChanged(false);
+  assert.equal(s.reads[1]!.version, 4);
+  await s.reads[0]!.finish("pre-disconnect");
+  await s.reads[1]!.finish("reconnected");
+  assert.deepEqual(s.applied, ["reconnected"]);
+});
+
+test("a short switch preserves a valid read, but a late hidden success is discarded", async (t) => {
+  const s = setup(t);
+  s.mount(true);
+  s.visibilityChanged(true);
+  s.tick(100);
+  s.visibilityChanged(false);
+  assert.equal(s.reads[0]!.signal.aborted, false);
+  await s.reads[0]!.finish("valid");
+  s.event();
+  s.tick(0);
+  s.visibilityChanged(true);
+  s.elapseWithoutRunningTimers(60_000);
+  await s.reads[1]!.finish("expired");
+  assert.deepEqual(s.applied, ["valid"]);
+  s.visibilityChanged(false);
+  await s.reads[2]!.finish("fresh");
+  assert.deepEqual(s.applied, ["valid", "fresh"]);
 });
 
 test("slow reads progress during sustained invalidations, then catch up to the final generation", async (t) => {
