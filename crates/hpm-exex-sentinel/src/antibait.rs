@@ -1208,11 +1208,39 @@ impl PositionChargeBucket {
     }
 }
 
+/// Position count threshold above which [`AntiGriefingLedger`] promotes its contiguous
+/// `(max_block, pos)` rollback trail index so reorg rollbacks scale as `O(K)` instead of `O(P)`.
+const ROLLBACK_INDEX_PROMOTE_THRESHOLD: usize = 32;
+
+/// Hysteresis threshold at or below which [`AntiGriefingLedger`] releases its rollback index after
+/// a deep reorg shrinks the active position set.
+const ROLLBACK_INDEX_DEMOTE_THRESHOLD: usize = 16;
+
+/// Maximum unsorted out-of-order / post-reorg survivor tail length before folding back into the
+/// sorted contiguous trail.
+const ROLLBACK_UNSORTED_TAIL_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+struct RollbackTrailIndex {
+    /// Contiguous `(block, position_key)` trail maintained in ascending `block` order.
+    sorted_trail: Vec<(u64, B256)>,
+    /// Bounded unsorted tail for out-of-order updates and post-reorg survivors (`<= 64` entries).
+    unsorted_tail: Vec<(u64, B256)>,
+}
+
 /// Layer-4 stateful anti-griefing ledger enforcing per-position cooldowns, rolling 24-hour
 /// cumulative protection cost caps (`E9112`), and reorg rollback (`SPEC-14 §3.5`).
 #[derive(Clone, Debug, Default)]
 pub struct AntiGriefingLedger {
     charges_by_position: HashMap<B256, PositionChargeBucket>,
+    /// Exact maximum `block_number` across all active buckets (`0` when empty), enabling `O(1)`
+    /// no-op reorg checks.
+    global_max_block: u64,
+    /// Lazily promoted contiguous `(bucket.max_block, position_key)` rollback trail active
+    /// whenever `charges_by_position.len() > ROLLBACK_INDEX_PROMOTE_THRESHOLD`. May hold stale
+    /// entries skipped on pop/sync and compacted in `O(P log P)` whenever total entries exceed
+    /// `charges_by_position.len() * 2 + 64`.
+    positions_by_max_block: Option<RollbackTrailIndex>,
 }
 
 impl AntiGriefingLedger {
@@ -1228,13 +1256,101 @@ impl AntiGriefingLedger {
     pub fn from_charges(charges: impl IntoIterator<Item = GriefingCostCharge>) -> Self {
         let mut ledger = Self::new();
         for charge in charges {
+            let block_number = charge.block_number;
             ledger
                 .charges_by_position
                 .entry(charge.position_key)
                 .or_default()
                 .push_entry(charge);
+            ledger.global_max_block = ledger.global_max_block.max(block_number);
+        }
+        if ledger.charges_by_position.len() > ROLLBACK_INDEX_PROMOTE_THRESHOLD {
+            ledger.build_rollback_index();
         }
         ledger
+    }
+
+    fn build_rollback_index(&mut self) {
+        let len = self.charges_by_position.len();
+        let cap = len.saturating_add(len / 4).saturating_add(64);
+        let mut sorted_trail = Vec::with_capacity(cap);
+        let mut global_max: u64 = 0;
+        for (&position_key, bucket) in &self.charges_by_position {
+            global_max = global_max.max(bucket.max_block);
+            sorted_trail.push((bucket.max_block, position_key));
+        }
+        sorted_trail.sort_unstable_by_key(|&(block, _)| block);
+        self.global_max_block = global_max;
+        self.positions_by_max_block = Some(RollbackTrailIndex {
+            sorted_trail,
+            unsorted_tail: Vec::new(),
+        });
+    }
+
+    fn maybe_compact_rollback_index(&mut self) {
+        let total_limit = self
+            .charges_by_position
+            .len()
+            .saturating_mul(2)
+            .saturating_add(64);
+        let needs_compact = self.positions_by_max_block.as_ref().is_some_and(|index| {
+            index.unsorted_tail.len() > ROLLBACK_UNSORTED_TAIL_LIMIT
+                || index
+                    .sorted_trail
+                    .len()
+                    .saturating_add(index.unsorted_tail.len())
+                    > total_limit
+        });
+        if needs_compact {
+            self.build_rollback_index();
+        }
+    }
+
+    fn push_rollback_entry(index: &mut RollbackTrailIndex, block: u64, position_key: B256) {
+        if index
+            .sorted_trail
+            .last()
+            .is_none_or(|&(last_block, _)| block >= last_block)
+        {
+            index.sorted_trail.push((block, position_key));
+        } else {
+            index.unsorted_tail.push((block, position_key));
+        }
+    }
+
+    fn sync_global_max_block(&mut self) {
+        if let Some(index) = self.positions_by_max_block.as_mut() {
+            let mut max_block: u64 = 0;
+            while let Some(&(block, position_key)) = index.sorted_trail.last() {
+                if self
+                    .charges_by_position
+                    .get(&position_key)
+                    .is_some_and(|bucket| bucket.max_block == block)
+                {
+                    max_block = block;
+                    break;
+                }
+                let _ = index.sorted_trail.pop();
+            }
+            index.unsorted_tail.retain(|&(block, position_key)| {
+                let live = self
+                    .charges_by_position
+                    .get(&position_key)
+                    .is_some_and(|bucket| bucket.max_block == block);
+                if live {
+                    max_block = max_block.max(block);
+                }
+                live
+            });
+            self.global_max_block = max_block;
+            return;
+        }
+        self.global_max_block = self
+            .charges_by_position
+            .values()
+            .map(|bucket| bucket.max_block)
+            .max()
+            .unwrap_or(0);
     }
 
     /// Checks whether `position_key` has satisfied its per-position exit cooldown (`cooldown_secs`).
@@ -1312,20 +1428,120 @@ impl AntiGriefingLedger {
 
     /// Records a newly emitted protection exit charge and prunes records older than 24 hours.
     pub fn record_charge(&mut self, charge: GriefingCostCharge) {
-        self.charges_by_position
-            .entry(charge.position_key)
-            .or_default()
-            .record_charge(charge);
+        let position_key = charge.position_key;
+        match self.charges_by_position.entry(position_key) {
+            hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                let bucket = occupied.get_mut();
+                let old_max = bucket.max_block;
+                bucket.record_charge(charge);
+                let new_max = bucket.max_block;
+                if new_max != old_max {
+                    if let Some(index) = self.positions_by_max_block.as_mut() {
+                        Self::push_rollback_entry(index, new_max, position_key);
+                    }
+                    if new_max >= self.global_max_block {
+                        self.global_max_block = new_max;
+                    } else if old_max == self.global_max_block {
+                        self.sync_global_max_block();
+                    }
+                    self.maybe_compact_rollback_index();
+                }
+            }
+            hashbrown::hash_map::Entry::Vacant(vacant) => {
+                let mut bucket = PositionChargeBucket::default();
+                bucket.record_charge(charge);
+                let new_max = bucket.max_block;
+                vacant.insert(bucket);
+                self.global_max_block = self.global_max_block.max(new_max);
+                if let Some(index) = self.positions_by_max_block.as_mut() {
+                    Self::push_rollback_entry(index, new_max, position_key);
+                    self.maybe_compact_rollback_index();
+                } else if self.charges_by_position.len() > ROLLBACK_INDEX_PROMOTE_THRESHOLD {
+                    self.build_rollback_index();
+                }
+            }
+        }
     }
 
     /// Rolls back all recorded charges belonging to orphaned canonical blocks strictly above
     /// `reverted_to_block` after a chain reorg or revert.
     pub fn rollback_orphaned_blocks(&mut self, reverted_to_block: u64) -> usize {
+        if self.charges_by_position.is_empty() || reverted_to_block >= self.global_max_block {
+            return 0;
+        }
+
+        if let Some(mut index) = self.positions_by_max_block.take() {
+            let mut removed: usize = 0;
+
+            let mut tail_idx: usize = 0;
+            while tail_idx < index.unsorted_tail.len() {
+                let Some(&(block, position_key)) = index.unsorted_tail.get(tail_idx) else {
+                    break;
+                };
+                if block <= reverted_to_block {
+                    tail_idx = tail_idx.saturating_add(1);
+                    continue;
+                }
+                let _ = index.unsorted_tail.swap_remove(tail_idx);
+                if let hashbrown::hash_map::Entry::Occupied(mut occupied) =
+                    self.charges_by_position.entry(position_key)
+                {
+                    let bucket = occupied.get_mut();
+                    if bucket.max_block != block {
+                        continue;
+                    }
+                    removed = removed.saturating_add(bucket.rollback_above(reverted_to_block));
+                    if bucket.is_empty() {
+                        occupied.remove();
+                    } else {
+                        index.unsorted_tail.push((bucket.max_block, position_key));
+                    }
+                }
+            }
+
+            while let Some(&(block, position_key)) = index.sorted_trail.last() {
+                if block <= reverted_to_block {
+                    break;
+                }
+                let _ = index.sorted_trail.pop();
+                if let hashbrown::hash_map::Entry::Occupied(mut occupied) =
+                    self.charges_by_position.entry(position_key)
+                {
+                    let bucket = occupied.get_mut();
+                    if bucket.max_block != block {
+                        continue;
+                    }
+                    removed = removed.saturating_add(bucket.rollback_above(reverted_to_block));
+                    if bucket.is_empty() {
+                        occupied.remove();
+                    } else {
+                        index.unsorted_tail.push((bucket.max_block, position_key));
+                    }
+                }
+            }
+
+            if self.charges_by_position.len() > ROLLBACK_INDEX_DEMOTE_THRESHOLD {
+                self.positions_by_max_block = Some(index);
+                self.sync_global_max_block();
+                self.maybe_compact_rollback_index();
+            } else {
+                self.sync_global_max_block();
+            }
+            return removed;
+        }
+
         let mut removed: usize = 0;
+        let mut new_global_max: u64 = 0;
         self.charges_by_position.retain(|_, bucket| {
             removed = removed.saturating_add(bucket.rollback_above(reverted_to_block));
-            !bucket.is_empty()
+            if bucket.is_empty() {
+                false
+            } else {
+                new_global_max = new_global_max.max(bucket.max_block);
+                true
+            }
         });
+        self.global_max_block = new_global_max;
         removed
     }
 
@@ -2983,6 +3199,182 @@ mod tests {
             (0x10a5_0003, FuzzRegime::SaturationStress, 220),
             (0x10a5_0004, FuzzRegime::WrapAroundChurn, 220),
         ]);
+    }
+
+    fn assert_rollback_index_invariants(ledger: &AntiGriefingLedger) {
+        let expected_global_max = ledger
+            .charges_by_position
+            .values()
+            .map(|b| b.max_block)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            ledger.global_max_block, expected_global_max,
+            "global_max_block must stay exact"
+        );
+        for bucket in ledger.charges_by_position.values() {
+            assert!(
+                !bucket.is_empty(),
+                "empty buckets must never remain in charges_by_position"
+            );
+        }
+        if let Some(index) = ledger.positions_by_max_block.as_ref() {
+            assert!(
+                index.sorted_trail.is_sorted_by_key(|&(block, _)| block),
+                "sorted_trail must stay sorted ascending by block"
+            );
+            assert!(
+                index.unsorted_tail.len() <= ROLLBACK_UNSORTED_TAIL_LIMIT,
+                "unsorted_tail len {} must stay bounded by {ROLLBACK_UNSORTED_TAIL_LIMIT}",
+                index.unsorted_tail.len()
+            );
+            let max_allowed = ledger
+                .charges_by_position
+                .len()
+                .saturating_mul(2)
+                .saturating_add(64);
+            let total_entries = index
+                .sorted_trail
+                .len()
+                .saturating_add(index.unsorted_tail.len());
+            assert!(
+                total_entries <= max_allowed,
+                "rollback trail len {total_entries} must stay bounded by {max_allowed}"
+            );
+            let entries: hashbrown::HashSet<(u64, B256)> = index
+                .sorted_trail
+                .iter()
+                .chain(index.unsorted_tail.iter())
+                .copied()
+                .collect();
+            for (&pos, bucket) in &ledger.charges_by_position {
+                assert!(
+                    entries.contains(&(bucket.max_block, pos)),
+                    "missing rollback trail entry for active position {pos}"
+                );
+            }
+        } else {
+            assert!(
+                ledger.charges_by_position.len() <= ROLLBACK_INDEX_PROMOTE_THRESHOLD,
+                "ledgers above promotion threshold must maintain rollback index"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_indexed_rollback_differential_across_promotion_demotion_and_reorgs() {
+        let mut prng = SplitMixPrng::new(0x48a5_0099);
+        let positions: Vec<B256> = (0..80u32)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = 0x77;
+                bytes[28..32].copy_from_slice(&i.to_be_bytes());
+                B256::from(bytes)
+            })
+            .collect();
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+        let mut cur_ts = 1_700_000_000u64;
+        let mut cur_blk = 20_000u64;
+
+        // Phase 1: Populate 80 positions across monotonic + out-of-order + same-block charges
+        // to cross promotion threshold (> 32) and verify exact index invariants.
+        for step in 0..400usize {
+            let op = prng.range(20);
+            if op < 14 {
+                let idx = usize::try_from(prng.range(80)).unwrap_or(0);
+                let position_key = positions.get(idx).copied().unwrap_or(B256::ZERO);
+                let regime = if step % 3 == 0 {
+                    FuzzRegime::OutOfOrderChaos
+                } else {
+                    FuzzRegime::Monotonic
+                };
+                let (block_number, timestamp_secs) =
+                    next_fuzz_coords(&mut prng, regime, &mut cur_blk, &mut cur_ts);
+                let c = charge(
+                    position_key,
+                    block_number,
+                    timestamp_secs,
+                    pick_fuzz_cost(&mut prng, regime),
+                );
+                actual.record_charge(c);
+                expected.record_charge(c);
+            } else if op < 18 {
+                let target_blk = match prng.range(6) {
+                    0 => cur_blk.saturating_add(50),
+                    1 => cur_blk.saturating_sub(prng.range(5)),
+                    2 => cur_blk.saturating_sub(prng.range(60)),
+                    3 => cur_blk.saturating_sub(500),
+                    4 => u64::MAX,
+                    _ => 0,
+                };
+                assert_eq!(
+                    actual.rollback_orphaned_blocks(target_blk),
+                    expected.rollback_orphaned_blocks(target_blk),
+                    "indexed rollback mismatch at step {step}"
+                );
+            } else if op == 18 {
+                let snapshot: Vec<GriefingCostCharge> = expected.all_charges().copied().collect();
+                actual = AntiGriefingLedger::from_charges(snapshot.iter().copied());
+                expected = NaiveAntiGriefingLedger::from_charges(snapshot);
+            } else {
+                let cloned_actual = actual.clone();
+                assert_rollback_index_invariants(&cloned_actual);
+                assert_ledgers_identical(
+                    &cloned_actual,
+                    &expected,
+                    positions.get(..8).unwrap_or(&[]),
+                    &[cur_ts, cur_ts.saturating_add(43_200)],
+                );
+            }
+            assert_rollback_index_invariants(&actual);
+        }
+
+        // Phase 2: Explicit 2,000-position shallow, no-op, partial, and full reorg verification
+        // (including same-block collisions and demotion back to unindexed mode).
+        let mut big_actual = AntiGriefingLedger::new();
+        let mut big_expected = NaiveAntiGriefingLedger::new();
+        let mut big_positions = Vec::with_capacity(2_000);
+        for i in 0..2_000u32 {
+            let mut bytes = [0u8; 32];
+            bytes[0] = 0x99;
+            bytes[28..32].copy_from_slice(&i.to_be_bytes());
+            let pk = B256::from(bytes);
+            big_positions.push(pk);
+            let base_blk = 10_000u64.saturating_add(u64::from(i / 4));
+            let c1 = charge(pk, base_blk, 1_700_000_000, U256::from(100u64));
+            big_actual.record_charge(c1);
+            big_expected.record_charge(c1);
+            if i < 5 {
+                let c2 = charge(pk, 20_005, 1_700_000_120, U256::from(250u64));
+                big_actual.record_charge(c2);
+                big_expected.record_charge(c2);
+            }
+        }
+        assert!(big_actual.positions_by_max_block.is_some());
+        assert_rollback_index_invariants(&big_actual);
+
+        // No-op reorg above tip.
+        assert_eq!(big_actual.rollback_orphaned_blocks(20_005), 0);
+        assert_eq!(big_expected.rollback_orphaned_blocks(20_005), 0);
+        assert_rollback_index_invariants(&big_actual);
+
+        // Shallow reorg hitting only the 5 tip-active positions (leaving their base_blk charges intact).
+        assert_eq!(big_actual.rollback_orphaned_blocks(20_000), 5);
+        assert_eq!(big_expected.rollback_orphaned_blocks(20_000), 5);
+        assert_rollback_index_invariants(&big_actual);
+        assert_ledgers_identical(
+            &big_actual,
+            &big_expected,
+            big_positions.get(..16).unwrap_or(&[]),
+            &[1_700_000_200],
+        );
+
+        // Full reorg to block 0 demotes the rollback index cleanly.
+        assert_eq!(big_actual.rollback_orphaned_blocks(0), 2_000);
+        assert_eq!(big_expected.rollback_orphaned_blocks(0), 2_000);
+        assert!(big_actual.positions_by_max_block.is_none());
+        assert_rollback_index_invariants(&big_actual);
     }
 
     #[test]
