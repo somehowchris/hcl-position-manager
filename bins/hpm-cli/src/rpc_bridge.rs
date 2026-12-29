@@ -499,12 +499,14 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let send_res = http
+            let mut forward = http
                 .post(upstream.as_str())
-                .header("content-type", "application/json")
-                .body(bytes::Bytes::clone(&body))
-                .send()
-                .await;
+                .header("content-type", "application/json");
+            if !keep_alive {
+                // The client wants the next request to reach another node of a load balancer.
+                forward = forward.header("connection", "close");
+            }
+            let send_res = forward.body(bytes::Bytes::clone(&body)).send().await;
 
             match send_res {
                 Ok(resp) => {
@@ -1350,6 +1352,59 @@ mod tests {
                 return Err(format!("{status} {reply}: {got}"));
             }
         }
+        Ok(())
+    }
+
+    /// A load balancer that picks a node per connection must see one connection per question.
+    #[tokio::test]
+    async fn relay_asks_on_a_new_connection_if_the_client_does() -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let idle = std::time::Duration::from_secs(5);
+                    while let Ok(super::RelayReadOutcome::Request { .. }) =
+                        super::read_http_request(&mut stream, &mut buf, idle).await
+                    {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle = std::time::Duration::from_secs(60);
+        let (port, stop) = spawn_instrumented_relay(upstream, idle, accepts).await?;
+        let client = reqwest::Client::new();
+        for (is_new, expected) in [(false, 1), (true, 5)] {
+            for _ in 0..4 {
+                let mut request = client
+                    .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+                    .body(r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#);
+                if is_new {
+                    request = request.header("connection", "close");
+                }
+                let reply = request.send().await.map_err(|e| format!("send: {e}"))?;
+                let _ = reply.bytes().await.map_err(|e| format!("read: {e}"))?;
+            }
+            let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
+            // The first new request may still use the open connection.
+            if count > expected || count < expected - usize::from(is_new) {
+                return Err(format!("{count} connections, expected {expected}"));
+            }
+        }
+        let _ = stop.send(());
         Ok(())
     }
 
