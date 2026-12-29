@@ -3086,7 +3086,8 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     );
     assert_eq!(cp3.completeness, ValuationCompleteness::Partial);
 
-    // Verify repeat call hits BOTH ts_to_block cache AND redb historical_checkpoints cache (0 Multicall3 RPCs)!
+    // Verify repeat call hits BOTH ts_to_block cache AND redb historical_checkpoints cache (0 Multicall3 RPCs),
+    // except for block 300, whose state this node lacks: another node or a later run may have it.
     let mc_before = state.read().multicall_calls.load(Ordering::SeqCst);
     let report_cached = reconstruct_wallet_history(&client, &registry, &store, &req)
         .await
@@ -3095,11 +3096,30 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     assert_eq!(mc_before, mc_after);
     assert_eq!(report_cached.cached_timestamp_resolutions, 4);
     assert_eq!(report_cached.rpc_timestamp_resolutions, 0);
-    assert!(
+    assert_eq!(
         report_cached
             .checkpoints
             .iter()
-            .all(|c| c.origin == CacheOrigin::RedbCache)
+            .map(|c| c.origin)
+            .collect::<Vec<_>>(),
+        vec![
+            CacheOrigin::RedbCache,
+            CacheOrigin::RedbCache,
+            CacheOrigin::RpcArchive,
+            CacheOrigin::RedbCache,
+        ]
+    );
+    assert_eq!(
+        report_cached
+            .checkpoints
+            .iter()
+            .map(|c| (&c.total_mark_base, &c.balances))
+            .collect::<Vec<_>>(),
+        report
+            .checkpoints
+            .iter()
+            .map(|c| (&c.total_mark_base, &c.balances))
+            .collect::<Vec<_>>()
     );
 
     // Bridge directly into hpm-accounting!
@@ -4405,6 +4425,7 @@ async fn erc721_self_transfer_stays_active_and_history_slices_footprint_causally
             protocols: vec![ProtocolId::UniswapV3, ProtocolId::Weth],
             extra_tokens: Vec::new(),
             initial_log_chunk_size: 32,
+            unanswered_balances: hpm_indexer::UnansweredBalances::MarkUnavailable,
         },
     )
     .await

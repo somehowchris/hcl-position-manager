@@ -1326,14 +1326,11 @@ async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation(
                 continue;
             };
             let _ = stream.set_nonblocking(false);
-            let mut buf = [0u8; 16_384];
-            let Ok(n) = stream.read(&mut buf) else {
+            let Some(body) = read_http_request_body(&mut stream) else {
                 continue;
             };
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
             let req_v: serde_json::Value =
-                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
             let id = req_v
                 .get("id")
                 .cloned()
@@ -1377,7 +1374,8 @@ async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation(
                 }
                 "eth_getLogs" => serde_json::json!([]),
                 "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
-                "eth_call" => serde_json::json!(format!("0x{:064x}", 0u64)),
+                // No Multicall3 at this block.
+                "eth_call" | "eth_getCode" => serde_json::json!("0x"),
                 _ => serde_json::json!(null),
             };
             let resp_body = serde_json::json!({
@@ -1575,14 +1573,11 @@ fn spawn_gated_archive_mock(
                 continue;
             };
             let _ = stream.set_nonblocking(false);
-            let mut buf = [0u8; 16_384];
-            let Ok(n) = stream.read(&mut buf) else {
+            let Some(body) = read_http_request_body(&mut stream) else {
                 continue;
             };
-            let raw = String::from_utf8_lossy(&buf[..n]);
             let req: serde_json::Value =
-                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}"))
-                    .unwrap_or(serde_json::Value::Null);
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
             let result = match req["method"].as_str().unwrap_or("") {
                 "eth_getBlockByNumber" => {
                     let param = req["params"][0].as_str().unwrap_or("latest");
@@ -1618,7 +1613,8 @@ fn spawn_gated_archive_mock(
                 }
                 "eth_getLogs" => serde_json::json!([]),
                 "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
-                "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
+                // No Multicall3 at this block.
+                "eth_call" | "eth_getCode" => serde_json::json!("0x"),
                 _ => serde_json::Value::Null,
             };
             let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
@@ -2798,6 +2794,8 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
+    let is_refusing = Arc::new(AtomicBool::new(true));
+    let is_refusing_srv = Arc::clone(&is_refusing);
 
     let owner_topic = format!(
         "0x000000000000000000000000{}",
@@ -2895,6 +2893,13 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
                     } else {
                         50_000_000_000
                     };
+                    if data.contains("b3596f07") && is_refusing_srv.load(Ordering::SeqCst) {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "node-7 refused the parameters" }
+                        });
+                    }
                     if to == format!("{CANONICAL_MULTICALL3:#x}").to_ascii_lowercase()
                         && data.starts_with("0x82ad56cb")
                     {
@@ -3021,6 +3026,16 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
         "rpc_url": format!("http://127.0.0.1:{port}")
     });
 
+    // On a server of its own, since a finished analysis may be reused.
+    let unpriced = build_router(build_test_state(ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        ..test_api_config()
+    }))
+    .oneshot(authed_post("/v1/analyze", payload.clone()))
+    .await
+    .unwrap();
+    is_refusing.store(false, Ordering::SeqCst);
+
     let resp = app
         .clone()
         .oneshot(authed_post("/v1/analyze", payload.clone()))
@@ -3033,6 +3048,13 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
 
     stop.store(true, Ordering::SeqCst);
     let _ = srv.join();
+
+    // Prices that nobody answered for fail the request and are not reported as unknown.
+    assert_eq!(unpriced.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let problem = String::from_utf8(read_body_bytes(unpriced).await).unwrap();
+    assert!(problem.contains("HPM-E6002"), "{problem}");
+    assert!(problem.contains("got no answer"), "{problem}");
+    assert!(!problem.contains("node-7"), "names no upstream: {problem}");
 
     let status = resp.status();
     let body = read_body_bytes(resp).await;
@@ -3852,6 +3874,41 @@ fn mock_pinned_op_stack_fee(calldata: &[u8]) -> Option<[u8; 32]> {
     Some(U256::from(fee).to_be_bytes())
 }
 
+/// The reply of a contract function that answers `word`: most return one word, but
+/// `getUserAccountData` returns seven, `readTokens` and `getAccountLiquidity` return three, and
+/// `poolFactories` and `getOutstandingRewardsForUser` return an array, empty here.
+fn mock_contract_reply(calldata: &[u8], word: [u8; 32]) -> Vec<u8> {
+    let is =
+        |signature: &str| calldata.starts_with(&hpm_lowering::swap_batch::selector_of(signature));
+    if is("getUserAccountData(address)") {
+        word.repeat(7)
+    } else if is("readTokens()") || is("getAccountLiquidity(address)") {
+        vec![0; 96]
+    } else if is("poolFactories()") || is("getOutstandingRewardsForUser(address)") {
+        let mut empty_array = vec![0; 64];
+        empty_array[31] = 32;
+        empty_array
+    } else {
+        word.to_vec()
+    }
+}
+
+/// Encodes `(bool success, bytes returnData)[]`; every `returnData` is made of whole words.
+fn encode_mock_results(results: &[(bool, Vec<u8>)]) -> Vec<u8> {
+    let word = |value: usize| U256::from(value).to_be_bytes::<32>();
+    let mut out = [word(32), word(results.len())].concat();
+    let mut offset = results.len() * 32;
+    for (_, data) in results {
+        out.extend_from_slice(&word(offset));
+        offset += 96 + data.len();
+    }
+    for (ok, data) in results {
+        out.extend_from_slice(&[word(usize::from(*ok)), word(64), word(data.len())].concat());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
 fn mock_multicall3_aggregate3_with_calldata<F>(calldata: &[u8], mut handler: F) -> Vec<u8>
 where
     F: FnMut(&str, &[u8]) -> (bool, [u8; 32]),
@@ -3860,7 +3917,7 @@ where
         return Vec::new();
     }
     let count = usize::try_from(U256::from_be_slice(&calldata[36..68])).unwrap_or(0);
-    let mut results: Vec<(bool, [u8; 32])> = Vec::with_capacity(count);
+    let mut results: Vec<(bool, Vec<u8>)> = Vec::with_capacity(count);
     for i in 0..count {
         let off_pos = 68 + i * 32;
         if off_pos + 32 > calldata.len() {
@@ -3870,7 +3927,7 @@ where
             usize::try_from(U256::from_be_slice(&calldata[off_pos..off_pos + 32])).unwrap_or(0);
         let elem_start = 68 + elem_off;
         if elem_start + 96 > calldata.len() {
-            results.push((false, [0u8; 32]));
+            results.push((false, Vec::new()));
             continue;
         }
         let target_hex = format!(
@@ -3895,25 +3952,11 @@ where
         } else {
             &[]
         };
-        results.push(handler(&target_hex, inner));
+        let (ok, word) = handler(&target_hex, inner);
+        results.push((ok, mock_contract_reply(inner, word)));
     }
 
-    // Encode `(bool success, bytes returnData)[]` where every `returnData` is 32 bytes.
-    let n = results.len();
-    let mut out = Vec::with_capacity(64 + n * 160);
-    out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
-    out.extend_from_slice(&U256::from(n).to_be_bytes::<32>());
-    for i in 0..n {
-        let rel_offset = n * 32 + i * 128;
-        out.extend_from_slice(&U256::from(rel_offset).to_be_bytes::<32>());
-    }
-    for (ok, word) in results {
-        out.extend_from_slice(&U256::from(u64::from(ok)).to_be_bytes::<32>());
-        out.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
-        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
-        out.extend_from_slice(&word);
-    }
-    out
+    encode_mock_results(&results)
 }
 
 fn read_http_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {

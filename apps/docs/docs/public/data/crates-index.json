@@ -910,7 +910,7 @@
       "name": "hpm-indexer",
       "public_api_counts": {
         "consts": 13,
-        "enums": 21,
+        "enums": 22,
         "functions": 32,
         "structs": 54,
         "traits": 0,
@@ -1342,10 +1342,12 @@
         "decode_aggregate3_output",
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
+        "excerpt",
         "is_log_limit_error",
         "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
+        "shortest_reply",
         "validate_erpc_url"
       ],
       "key_structs": [
@@ -1354,6 +1356,7 @@
         "ErpcClient",
         "ErpcConfig",
         "ErpcTelemetry",
+        "KnownReplies",
         "LogScanRequest",
         "MulticallRequest",
         "MulticallResult",
@@ -1363,10 +1366,10 @@
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 15,
+        "consts": 16,
         "enums": 6,
-        "functions": 10,
-        "structs": 11,
+        "functions": 12,
+        "structs": 12,
         "traits": 0,
         "type_aliases": 0
       },

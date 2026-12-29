@@ -1055,9 +1055,22 @@ async fn fetch_pinned_block_asset_prices(
     base_currency: AssetId,
     base_decimals: u8,
 ) -> BTreeMap<AssetId, AssetBasePrice> {
-    let report =
-        fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, base_decimals)
-            .await;
+    let report = match fetch_canonical_block_pricing(
+        erpc,
+        registry,
+        &[header],
+        base_currency,
+        base_decimals,
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            let error = error.to_string();
+            tracing::warn!(block = header.block_number, error = %hpm_rpc::excerpt(&error), "simulating without oracle prices");
+            return BTreeMap::new();
+        }
+    };
     let wad = U256::from(1_000_000_000_000_000_000u128);
     let mut prices = BTreeMap::new();
     for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {

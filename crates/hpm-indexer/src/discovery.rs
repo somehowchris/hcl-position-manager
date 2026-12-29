@@ -35,8 +35,9 @@ use hpm_protocols::discovery::{
 use hpm_registry::ContractRegistry;
 use hpm_rpc::multicall::getEthBalanceCall;
 use hpm_rpc::{
-    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MULTICALL3_ADDRESS,
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, KnownReplies, LogScanRequest, MULTICALL3_ADDRESS,
     MulticallFailurePolicy, MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
+    shortest_reply,
 };
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext, univ2_ext};
@@ -226,6 +227,25 @@ pub struct WalletDiscoveryRequest {
     pub initial_log_chunk_size: u64,
     /// Optional additional ERC-20 / receipt contracts to probe alongside manifest + log footprint.
     pub extra_tokens: Vec<Address>,
+    /// What to do about balances that no node answered for.
+    pub unanswered_balances: UnansweredBalances,
+}
+
+/// Treatment of balance probes that stay unanswered after every retry.
+///
+/// That is a rate budget, failed consensus, a timeout or a dropped connection. A node that lacks
+/// the state has answered, and is reported as [`Known::Unavailable`] either way.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed choice between failing and marking"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnansweredBalances {
+    /// Report them as [`Known::Unavailable`] ([`UnavailableReason::RpcTimeout`]) and
+    /// [`PositionActivityStatus::Unverified`]. For callers that show balances one by one.
+    MarkUnavailable,
+    /// Fail. For callers that compute totals from the balances.
+    Fail,
 }
 
 impl WalletDiscoveryRequest {
@@ -242,6 +262,7 @@ impl WalletDiscoveryRequest {
             protocols: Vec::new(),
             initial_log_chunk_size: DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS,
             extra_tokens: Vec::new(),
+            unanswered_balances: UnansweredBalances::MarkUnavailable,
         }
     }
 }
@@ -672,10 +693,25 @@ pub async fn discover_wallet_positions(
 
     let (native_balance, positions, failed_probe_count) = if header.block_number < req.to_block {
         let sliced = footprint.at_block(header.block_number);
-        execute_pinned_discovery_probes(client, &header, &spec, &sliced, &req.extra_tokens).await?
+        execute_pinned_discovery_probes(
+            client,
+            &header,
+            &spec,
+            &sliced,
+            &req.extra_tokens,
+            req.unanswered_balances,
+        )
+        .await?
     } else {
-        execute_pinned_discovery_probes(client, &header, &spec, &footprint, &req.extra_tokens)
-            .await?
+        execute_pinned_discovery_probes(
+            client,
+            &header,
+            &spec,
+            &footprint,
+            &req.extra_tokens,
+            req.unanswered_balances,
+        )
+        .await?
     };
 
     Ok(WalletDiscoveryReport {
@@ -753,8 +789,8 @@ pub(crate) async fn scan_wallet_log_footprint(
     // Resolve concrete ERC-4626 underlying `asset()` addresses AND concrete DEX pool token pairs
     // (`token0`/`token1` / Curve `coins`) concurrently via EIP-1898-pinned Multicall3 (`R3-M6` / `R4-M3`).
     let (erc4626_assets, swap_tokens) = tokio::try_join!(
-        resolve_erc4626_underlying_assets(client, &bounds.pin_header, &deduped),
-        resolve_dex_swap_tokens(client, &bounds.pin_header, deduped.values()),
+        resolve_erc4626_underlying_assets(client, registry, &bounds.pin_header, &deduped),
+        resolve_dex_swap_tokens(client, registry, &bounds.pin_header, deduped.values()),
     )?;
 
     // Persist resumable watermark in redb when store is provided.
@@ -875,6 +911,7 @@ pub(crate) async fn scan_wallet_log_footprint(
     // opposing-token transfer pair (`R3-M6` / `R4-M3`).
     fetch_corroborating_counterparty_swaps(
         client,
+        registry,
         &bounds.pin_header,
         spec.chain,
         spec.owner,
@@ -1085,15 +1122,38 @@ async fn fetch_native_balance_pinned(
     client: &ErpcClient,
     header: &SnapshotHeader,
     owner: Address,
+    unanswered: UnansweredBalances,
 ) -> Result<Known<U256>, IndexerError> {
-    match client.get_balance_pinned(header, owner).await {
+    match client.get_balance_pinned_retrying(header, owner).await {
         Ok(bal) => Ok(Known::Known(bal)),
         Err(err @ RpcError::ReorgDetected { .. }) => Err(IndexerError::Rpc(err)),
+        Err(err) if unanswered == UnansweredBalances::Fail && !err.is_chain_answer() => {
+            Err(IndexerError::Rpc(err))
+        }
         Err(err) => Ok(Known::Unavailable(
             err.unavailable_reason()
                 .unwrap_or(UnavailableReason::RpcTimeout),
         )),
     }
+}
+
+/// Bytes that a manifest probe of `function` returns at least.
+fn shortest_probe_reply(function: [u8; 4]) -> usize {
+    const LONGER_THAN_A_WORD: [([u8; 4], usize); 6] = [
+        reply_of::<aave_v3_abi::getUserAccountDataCall>(),
+        reply_of::<aave_v4_abi::getUserAccountDataCall>(),
+        reply_of::<moonwell_abi::getAccountLiquidityCall>(),
+        reply_of::<moonwell_abi::getOutstandingRewardsForUserCall>(),
+        reply_of::<pendle_abi::readTokensCall>(),
+        reply_of::<solidly_v2_abi::poolFactoriesCall>(),
+    ];
+    const fn reply_of<C: SolCall>() -> ([u8; 4], usize) {
+        (C::SELECTOR, shortest_reply::<C>())
+    }
+    LONGER_THAN_A_WORD
+        .into_iter()
+        .find_map(|(selector, bytes)| (selector == function).then_some(bytes))
+        .unwrap_or(32)
 }
 
 /// Executes batched EIP-1898-pinned `Multicall3` probes (folding `Multicall3.getEthBalance(owner)`
@@ -1109,6 +1169,7 @@ pub(crate) async fn execute_pinned_discovery_probes(
     spec: &DiscoveryProbeSpec,
     footprint: &WalletLogFootprint,
     extra_tokens: &[Address],
+    unanswered: UnansweredBalances,
 ) -> Result<(Known<U256>, Vec<DiscoveredPosition>, usize), IndexerError> {
     // 1. Combine manifest probes + log-discovered ERC-20/vault contracts + extra tokens + NFTs.
     let mut probes: Vec<MulticallProbeCall> = Vec::with_capacity(
@@ -1171,7 +1232,8 @@ pub(crate) async fn execute_pinned_discovery_probes(
     }
 
     if probes.is_empty() {
-        let native_balance = fetch_native_balance_pinned(client, header, spec.owner).await?;
+        let native_balance =
+            fetch_native_balance_pinned(client, header, spec.owner, unanswered).await?;
         return Ok((native_balance, closed_nfts, 0));
     }
 
@@ -1195,14 +1257,30 @@ pub(crate) async fn execute_pinned_discovery_probes(
         Bytes::from(getEthBalanceCall { addr: spec.owner }.abi_encode()),
     ));
 
-    let results = match client.multicall3_pinned(header, &mc_requests).await {
+    // Only contracts from the manifest: one from the logs may return junk every time, and anybody
+    // could then break the analysis of a wallet by sending it such a token. Multicall3 is not listed
+    // because `eth_getBalance` replaces a damaged `getEthBalance`.
+    let mut manifest_contracts = KnownReplies::new();
+    for probe in &spec.multicall_probes {
+        if let Some(&function) = probe.calldata.first_chunk::<4>() {
+            manifest_contracts.insert(probe.target, function, shortest_probe_reply(function));
+        }
+    }
+    let results = match client
+        .multicall3_pinned_retrying_known(header, &mc_requests, &manifest_contracts)
+        .await
+    {
         Ok(res) => res,
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
+        Err(err) if unanswered == UnansweredBalances::Fail && !err.is_chain_answer() => {
+            return Err(IndexerError::Rpc(err));
+        }
         Err(err) => {
             // Whole-batch failure (e.g., archive state unavailable at historical block or
             // pre-Multicall3 block): fall back to `get_balance_pinned` for native balance and
             // return honest `Known::Unavailable` for every tracked position instead of fabricating 0!
-            let native_balance = fetch_native_balance_pinned(client, header, spec.owner).await?;
+            let native_balance =
+                fetch_native_balance_pinned(client, header, spec.owner, unanswered).await?;
             let reason = err
                 .unavailable_reason()
                 .unwrap_or(UnavailableReason::RpcTimeout);
@@ -1218,7 +1296,7 @@ pub(crate) async fn execute_pinned_discovery_probes(
         .and_then(|res| getEthBalanceCall::abi_decode_returns(res.return_data.as_ref()).ok())
     {
         Some(bal) => Known::Known(bal),
-        None => fetch_native_balance_pinned(client, header, spec.owner).await?,
+        None => fetch_native_balance_pinned(client, header, spec.owner, unanswered).await?,
     };
     let probe_results = results.get(..probes.len()).unwrap_or(&results);
 
@@ -2323,8 +2401,29 @@ fn all_dex_swap_topic0s() -> Vec<B256> {
     ]
 }
 
+/// What the contracts among `requests` return that our manifest knows. The others come from logs.
+/// All the calls return one address.
+fn known_contracts(
+    registry: &ContractRegistry,
+    chain: Chain,
+    requests: &[MulticallRequest],
+) -> KnownReplies {
+    let mut known = KnownReplies::new();
+    for request in requests {
+        if let Some(&function) = request.call_data.first_chunk::<4>()
+            && registry
+                .get_by_address(chain.chain_id(), request.target)
+                .is_some()
+        {
+            known.insert(request.target, function, 32);
+        }
+    }
+    known
+}
+
 async fn resolve_erc4626_underlying_assets(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     pin_header: &SnapshotHeader,
     deduped: &BTreeMap<(u64, u64, u64), Log>,
 ) -> Result<BTreeMap<Address, Address>, IndexerError> {
@@ -2353,10 +2452,16 @@ async fn resolve_erc4626_underlying_assets(
         })
         .collect();
 
-    let results = match client.multicall3_pinned(pin_header, &reqs).await {
+    // Without the `asset()` address a deposit's transfer counts as an external cashflow, so only
+    // the node's own answer may leave it out.
+    let known = known_contracts(registry, pin_header.chain, &reqs);
+    let results = match client
+        .multicall3_pinned_retrying_known(pin_header, &reqs, &known)
+        .await
+    {
         Ok(batch_results) => batch_results,
-        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
-        Err(_) => return Ok(BTreeMap::new()),
+        Err(err) if err.is_chain_answer() => return Ok(BTreeMap::new()),
+        Err(err) => return Err(IndexerError::Rpc(err)),
     };
 
     let mut resolved = BTreeMap::new();
@@ -2383,6 +2488,7 @@ struct ResolvedDexSwapTokens {
 
 async fn resolve_dex_swap_tokens<'a, I>(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     pin_header: &SnapshotHeader,
     logs: I,
 ) -> Result<ResolvedDexSwapTokens, IndexerError>
@@ -2466,10 +2572,16 @@ where
         });
     }
 
-    let batch_results = match client.multicall3_pinned(pin_header, &reqs).await {
+    // Without the pool's tokens both sides of a swap count as external cashflows, so only the
+    // node's own answer may leave them out.
+    let known = known_contracts(registry, pin_header.chain, &reqs);
+    let batch_results = match client
+        .multicall3_pinned_retrying_known(pin_header, &reqs, &known)
+        .await
+    {
         Ok(res_vec) => res_vec,
-        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
-        Err(_) => return Ok(ResolvedDexSwapTokens::default()),
+        Err(err) if err.is_chain_answer() => return Ok(ResolvedDexSwapTokens::default()),
+        Err(err) => return Err(IndexerError::Rpc(err)),
     };
 
     Ok(decode_resolved_dex_swap_tokens(
@@ -2844,6 +2956,7 @@ fn collect_counterparty_swap_lookups(
 
 async fn fetch_corroborating_counterparty_swaps(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     pin_header: &SnapshotHeader,
     chain: Chain,
     owner: Address,
@@ -2907,8 +3020,13 @@ async fn fetch_corroborating_counterparty_swaps(
     }
     matched_logs.sort_by_key(|m| m.sort_key);
 
-    let extra_tokens =
-        resolve_dex_swap_tokens(client, pin_header, matched_logs.iter().map(|m| &m.log)).await?;
+    let extra_tokens = resolve_dex_swap_tokens(
+        client,
+        registry,
+        pin_header,
+        matched_logs.iter().map(|m| &m.log),
+    )
+    .await?;
     for matched in matched_logs {
         if let Some(ev) =
             extract_dex_swap_evidence(owner, matched.log.address(), &matched.log, &extra_tokens)

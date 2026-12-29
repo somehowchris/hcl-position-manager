@@ -32,7 +32,7 @@ use hpm_indexer::history::{
 };
 use hpm_indexer::{
     CheckpointCacheMode, CheckpointCadence, HistoricalPricingTable, IndexerStore,
-    WalletDiscoveryRequest, WalletHistoryRequest, discover_wallet_positions,
+    UnansweredBalances, WalletDiscoveryRequest, WalletHistoryRequest, discover_wallet_positions,
     reconstruct_wallet_history, resolve_block_by_timestamp_cached,
 };
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
@@ -49,7 +49,10 @@ use crate::dto::{
     HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
     SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
-use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error, problem_response};
+use crate::error::{
+    ApiError, ProblemDetailsDto, describe_indexer_error, describe_rpc_error, map_runtime_error,
+    problem_response,
+};
 use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
@@ -1191,7 +1194,7 @@ fn map_timestamp_resolution_err(
         other => ApiError::Unprocessable {
             diag_code: DiagCode::E6002,
             title: "Archive Block Window Unresolvable",
-            detail: format!("{other}"),
+            detail: describe_indexer_error(&other, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
             diagnostics: Vec::new(),
@@ -1226,7 +1229,7 @@ async fn resolve_exact_analyze_window(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Failed Resolving Chain Head For Archive Bracketing",
-            detail: format!("{err}"),
+            detail: describe_rpc_error(&err, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })?;
@@ -1382,6 +1385,7 @@ fn build_analyze_runtime_request(
     discovery.snapshot_header = Some(window.end_header);
     discovery.initial_log_chunk_size = 5_000;
     discovery.extra_tokens.extend_from_slice(&token_addrs);
+    discovery.unanswered_balances = UnansweredBalances::Fail;
 
     let mut history = WalletHistoryRequest::new(
         chain,
