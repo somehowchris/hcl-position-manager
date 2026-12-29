@@ -693,7 +693,7 @@ async fn rollback_history_protects_recovery_and_future_files_across_restart() {
     let dir = TempDir::new().unwrap();
     let tip = START + 400;
     let store = pruned_store(dir.path(), tip).unwrap();
-    let snapshots = store.snapshot_dir();
+    let snapshots = store.snapshot_dir().to_owned();
     let generation = |n: u64| snapshots.join(format!("snapshot-chain-8453-gen-{n}.rkyv"));
     let untouched = [
         "snapshot-chain-1-gen-1.rkyv",
