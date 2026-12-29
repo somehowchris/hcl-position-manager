@@ -605,39 +605,6 @@ pub enum WatchError {
     },
 }
 
-struct BoundedVecWriter<'a> {
-    buf: &'a mut Vec<u8>,
-    limit: usize,
-    overflowed: bool,
-}
-
-impl std::io::Write for BoundedVecWriter<'_> {
-    #[inline]
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            self.overflowed = true;
-            return Err(std::io::Error::other("watch snapshot size limit exceeded"));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    #[inline]
-    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            self.overflowed = true;
-            return Err(std::io::Error::other("watch snapshot size limit exceeded"));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
-    }
-
-    #[inline]
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Strictly conservative lower bound on the compact JSON byte length of `snapshot`.
 ///
 /// Exact minimal serialized lengths:
@@ -650,7 +617,7 @@ impl std::io::Write for BoundedVecWriter<'_> {
 ///
 /// Because this bound never overestimates, whenever `min_json_bytes_lower_bound(self) > 16,384`,
 /// the unpruned snapshot is guaranteed to exceed [`WATCH_SNAPSHOT_MAX_BYTES`] and skips directly
-/// to pruning without allocating or serializing the oversized payload.
+/// to pruning without allocating or scanning the oversized alert/saga collections.
 #[inline]
 const fn min_json_bytes_lower_bound(snapshot: &WatchSnapshotV1) -> usize {
     const ROOT_MIN_BYTES: usize = 346;
@@ -666,9 +633,6 @@ const fn min_json_bytes_lower_bound(snapshot: &WatchSnapshotV1) -> usize {
 }
 
 /// Provable upper bound on the compact JSON byte length of `snapshot`.
-///
-/// Every UTF-8 byte in a JSON string expands to at most 6 bytes (`\u00XX`), so when this upper
-/// bound is `<= limit` we can serialize directly into `Vec<u8>` without per-token bounds checks.
 #[inline]
 fn max_json_bytes_upper_bound(snapshot: &WatchSnapshotV1) -> usize {
     const ROOT_OVERHEAD: usize = 512;
@@ -703,30 +667,744 @@ fn max_json_bytes_upper_bound(snapshot: &WatchSnapshotV1) -> usize {
     sum
 }
 
-fn try_encode_json_bounded(
-    snapshot: &WatchSnapshotV1,
-    buf: &mut Vec<u8>,
-    limit: usize,
-) -> Result<bool, WatchError> {
-    if buf
-        .len()
-        .saturating_add(max_json_bytes_upper_bound(snapshot))
-        <= limit
+const ALERT_FIXED_JSON_BYTES: usize = 92;
+const SAGA_FIXED_JSON_BYTES: usize = 97;
+const SNAPSHOT_FIXED_JSON_BYTES: usize = 325;
+
+#[inline]
+const fn hex_nibble_lower(nibble: u8) -> u8 {
+    let n = nibble & 0x0f;
+    if n < 10 {
+        b'0'.wrapping_add(n)
+    } else {
+        b'a'.wrapping_add(n.wrapping_sub(10))
+    }
+}
+
+#[inline]
+const fn dec_len_u64(n: u64) -> usize {
+    if n < 10_000_000_000 {
+        if n < 100_000 {
+            if n < 100 {
+                if n < 10 { 1 } else { 2 }
+            } else if n < 1_000 {
+                3
+            } else if n < 10_000 {
+                4
+            } else {
+                5
+            }
+        } else if n < 10_000_000 {
+            if n < 1_000_000 { 6 } else { 7 }
+        } else if n < 100_000_000 {
+            8
+        } else if n < 1_000_000_000 {
+            9
+        } else {
+            10
+        }
+    } else if n < 1_000_000_000_000_000 {
+        if n < 1_000_000_000_000 {
+            if n < 100_000_000_000 { 11 } else { 12 }
+        } else if n < 10_000_000_000_000 {
+            13
+        } else if n < 100_000_000_000_000 {
+            14
+        } else {
+            15
+        }
+    } else if n < 100_000_000_000_000_000 {
+        if n < 10_000_000_000_000_000 { 16 } else { 17 }
+    } else if n < 1_000_000_000_000_000_000 {
+        18
+    } else if n < 10_000_000_000_000_000_000 {
+        19
+    } else {
+        20
+    }
+}
+
+#[inline]
+const fn word_needs_json_escape(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SP: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const SLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    let lt_space = w.wrapping_sub(SP) & !w & HI;
+    let xq = w ^ QUOTE;
+    let has_quote = xq.wrapping_sub(LO) & !xq & HI;
+    let xs = w ^ SLASH;
+    let has_slash = xs.wrapping_sub(LO) & !xs & HI;
+    (lt_space | has_quote | has_slash) != 0
+}
+
+#[inline]
+fn bytes_need_json_escape(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &arr in chunks {
+        if word_needs_json_escape(u64::from_ne_bytes(arr)) {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+#[cold]
+fn escaped_extra_bytes(bytes: &[u8]) -> usize {
+    let mut extra = 0usize;
+    for &b in bytes {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            let add = match b {
+                0x08 | 0x09 | 0x0A | 0x0C | 0x0D | b'"' | b'\\' => 1usize,
+                _ => 5usize,
+            };
+            extra = extra.saturating_add(add);
+        }
+    }
+    extra
+}
+
+#[inline]
+fn json_str_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut len = 2usize.saturating_add(bytes.len());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &arr in chunks {
+        if word_needs_json_escape(u64::from_ne_bytes(arr)) {
+            len = len.saturating_add(escaped_extra_bytes(&arr));
+        }
+    }
+    if rem.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        len = len.saturating_add(escaped_extra_bytes(rem));
+    }
+    len
+}
+
+#[inline]
+fn json_str_len_up_to(s: &str, max_len: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut len = 2usize.saturating_add(bytes.len());
+    if len > max_len {
+        return None;
+    }
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &arr in chunks {
+        if word_needs_json_escape(u64::from_ne_bytes(arr)) {
+            len = len.saturating_add(escaped_extra_bytes(&arr));
+            if len > max_len {
+                return None;
+            }
+        }
+    }
+    if rem.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        len = len.saturating_add(escaped_extra_bytes(rem));
+        if len > max_len {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+#[inline]
+fn write_u64_dec(out: &mut Vec<u8>, mut n: u64) {
+    if n < 10 {
+        out.push(b'0'.wrapping_add(u8::try_from(n).unwrap_or(0)));
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    while n > 0 {
+        pos = pos.saturating_sub(1);
+        let rem = u8::try_from(n % 10).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0'.wrapping_add(rem);
+        }
+        n /= 10;
+    }
+    if let Some(slice) = digits.get(pos..) {
+        out.extend_from_slice(slice);
+    }
+}
+
+#[inline]
+fn write_opt_u64_json(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(v) => write_u64_dec(out, v),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.push(b'"');
+    if !bytes_need_json_escape(bytes) {
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    }
+    write_json_str_escaped(out, bytes);
+    out.push(b'"');
+}
+
+#[cold]
+fn write_json_str_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if idx > start
+                && let Some(chunk) = bytes.get(start..idx)
+            {
+                out.extend_from_slice(chunk);
+            }
+            match b {
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x09 => out.extend_from_slice(b"\\t"),
+                0x0A => out.extend_from_slice(b"\\n"),
+                0x0C => out.extend_from_slice(b"\\f"),
+                0x0D => out.extend_from_slice(b"\\r"),
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                _ => out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex_nibble_lower(b >> 4),
+                    hex_nibble_lower(b),
+                ]),
+            }
+            start = idx.saturating_add(1);
+        }
+    }
+    if start < bytes.len()
+        && let Some(tail) = bytes.get(start..)
     {
-        serde_json::to_writer(&mut *buf, snapshot)
-            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
-        return Ok(buf.len() <= limit);
+        out.extend_from_slice(tail);
     }
-    let mut writer = BoundedVecWriter {
-        buf,
-        limit,
-        overflowed: false,
+}
+
+#[inline]
+fn write_opt_json_str(out: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => write_json_str(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BorrowedWatchAlert<'a> {
+    event_id: &'a str,
+    chain_label: &'a str,
+    trigger_kind: &'a str,
+    severity: u8,
+    avoided_loss_bps: Option<u32>,
+    acknowledged: bool,
+}
+
+impl<'a> BorrowedWatchAlert<'a> {
+    const EMPTY: Self = Self {
+        event_id: "",
+        chain_label: "",
+        trigger_kind: "",
+        severity: 0,
+        avoided_loss_bps: None,
+        acknowledged: false,
     };
-    match serde_json::to_writer(&mut writer, snapshot) {
-        Ok(()) => Ok(true),
-        Err(_) if writer.overflowed => Ok(false),
-        Err(e) => Err(WatchError::Codec(format!("json encode failed: {e}"))),
+
+    #[inline]
+    const fn from_owned(alert: &'a WatchAlertSummary) -> Self {
+        let WatchAlertSummary {
+            event_id,
+            chain_label,
+            trigger_kind,
+            severity,
+            avoided_loss_bps,
+            acknowledged,
+        } = alert;
+        Self {
+            event_id: event_id.as_str(),
+            chain_label: chain_label.as_str(),
+            trigger_kind: trigger_kind.as_str(),
+            severity: *severity,
+            avoided_loss_bps: *avoided_loss_bps,
+            acknowledged: *acknowledged,
+        }
     }
+
+    #[inline]
+    fn from_pruned(alert: &'a WatchAlertSummary) -> Self {
+        let WatchAlertSummary {
+            event_id,
+            chain_label,
+            trigger_kind,
+            severity,
+            avoided_loss_bps,
+            acknowledged,
+        } = alert;
+        Self {
+            event_id: truncate_str(event_id, 48),
+            chain_label: truncate_str(chain_label, 16),
+            trigger_kind: truncate_str(trigger_kind, 48),
+            severity: *severity,
+            avoided_loss_bps: *avoided_loss_bps,
+            acknowledged: *acknowledged,
+        }
+    }
+
+    #[inline]
+    fn exact_json_len(self) -> usize {
+        let Self {
+            event_id,
+            chain_label,
+            trigger_kind,
+            severity,
+            avoided_loss_bps,
+            acknowledged,
+        } = self;
+        ALERT_FIXED_JSON_BYTES
+            .saturating_add(json_str_len(event_id))
+            .saturating_add(json_str_len(chain_label))
+            .saturating_add(json_str_len(trigger_kind))
+            .saturating_add(dec_len_u64(u64::from(severity)))
+            .saturating_add(avoided_loss_bps.map_or(4, |v| dec_len_u64(u64::from(v))))
+            .saturating_add(if acknowledged { 4 } else { 5 })
+    }
+
+    #[inline]
+    fn write_json(self, out: &mut Vec<u8>) {
+        let Self {
+            event_id,
+            chain_label,
+            trigger_kind,
+            severity,
+            avoided_loss_bps,
+            acknowledged,
+        } = self;
+        out.extend_from_slice(br#"{"event_id":"#);
+        write_json_str(out, event_id);
+        out.extend_from_slice(br#","chain_label":"#);
+        write_json_str(out, chain_label);
+        out.extend_from_slice(br#","trigger_kind":"#);
+        write_json_str(out, trigger_kind);
+        out.extend_from_slice(br#","severity":"#);
+        write_u64_dec(out, u64::from(severity));
+        out.extend_from_slice(br#","avoided_loss_bps":"#);
+        write_opt_u64_json(out, avoided_loss_bps.map(u64::from));
+        out.extend_from_slice(br#","acknowledged":"#);
+        out.extend_from_slice(if acknowledged { b"true" } else { b"false" });
+        out.push(b'}');
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BorrowedWatchSaga<'a> {
+    saga_id_short: &'a str,
+    route_label: &'a str,
+    phase_index: u8,
+    phase_label: &'a str,
+    eta_secs: u64,
+    confirmations_text: &'a str,
+}
+
+impl<'a> BorrowedWatchSaga<'a> {
+    const EMPTY: Self = Self {
+        saga_id_short: "",
+        route_label: "",
+        phase_index: 0,
+        phase_label: "",
+        eta_secs: 0,
+        confirmations_text: "",
+    };
+
+    #[inline]
+    const fn from_owned(saga: &'a WatchSagaSummary) -> Self {
+        let WatchSagaSummary {
+            saga_id_short,
+            route_label,
+            phase_index,
+            phase_label,
+            eta_secs,
+            confirmations_text,
+        } = saga;
+        Self {
+            saga_id_short: saga_id_short.as_str(),
+            route_label: route_label.as_str(),
+            phase_index: *phase_index,
+            phase_label: phase_label.as_str(),
+            eta_secs: *eta_secs,
+            confirmations_text: confirmations_text.as_str(),
+        }
+    }
+
+    #[inline]
+    fn from_pruned(saga: &'a WatchSagaSummary) -> Self {
+        let WatchSagaSummary {
+            saga_id_short,
+            route_label,
+            phase_index,
+            phase_label,
+            eta_secs,
+            confirmations_text,
+        } = saga;
+        Self {
+            saga_id_short: truncate_str(saga_id_short, 12),
+            route_label: truncate_str(route_label, 40),
+            phase_index: *phase_index,
+            phase_label: truncate_str(phase_label, 32),
+            eta_secs: *eta_secs,
+            confirmations_text: truncate_str(confirmations_text, 16),
+        }
+    }
+
+    #[inline]
+    fn exact_json_len(self) -> usize {
+        let Self {
+            saga_id_short,
+            route_label,
+            phase_index,
+            phase_label,
+            eta_secs,
+            confirmations_text,
+        } = self;
+        SAGA_FIXED_JSON_BYTES
+            .saturating_add(json_str_len(saga_id_short))
+            .saturating_add(json_str_len(route_label))
+            .saturating_add(dec_len_u64(u64::from(phase_index)))
+            .saturating_add(json_str_len(phase_label))
+            .saturating_add(dec_len_u64(eta_secs))
+            .saturating_add(json_str_len(confirmations_text))
+    }
+
+    #[inline]
+    fn write_json(self, out: &mut Vec<u8>) {
+        let Self {
+            saga_id_short,
+            route_label,
+            phase_index,
+            phase_label,
+            eta_secs,
+            confirmations_text,
+        } = self;
+        out.extend_from_slice(br#"{"saga_id_short":"#);
+        write_json_str(out, saga_id_short);
+        out.extend_from_slice(br#","route_label":"#);
+        write_json_str(out, route_label);
+        out.extend_from_slice(br#","phase_index":"#);
+        write_u64_dec(out, u64::from(phase_index));
+        out.extend_from_slice(br#","phase_label":"#);
+        write_json_str(out, phase_label);
+        out.extend_from_slice(br#","eta_secs":"#);
+        write_u64_dec(out, eta_secs);
+        out.extend_from_slice(br#","confirmations_text":"#);
+        write_json_str(out, confirmations_text);
+        out.push(b'}');
+    }
+}
+
+struct BorrowedSnapshotHeader<'a> {
+    schema_version: u16,
+    generated_at_unix_ms: u64,
+    stale_after_unix_ms: u64,
+    privacy_redacted: bool,
+    base_currency: &'a str,
+    net_realizable_display: &'a str,
+    delta_24h_display: &'a str,
+    exit_gap_bps: u32,
+    min_health_factor_bps: Option<u32>,
+    sentinel_severity: u8,
+    sentinel_summary: &'a str,
+    active_signing_digest_tail: Option<&'a str>,
+    pause_capability_nonce: Option<u64>,
+}
+
+impl<'a> BorrowedSnapshotHeader<'a> {
+    #[inline]
+    fn from_owned(snapshot: &'a WatchSnapshotV1) -> Self {
+        let WatchSnapshotV1 {
+            schema_version,
+            generated_at_unix_ms,
+            stale_after_unix_ms,
+            privacy_redacted,
+            base_currency,
+            net_realizable_display,
+            delta_24h_display,
+            exit_gap_bps,
+            min_health_factor_bps,
+            sentinel_severity,
+            sentinel_summary,
+            active_alerts: _,
+            active_sagas: _,
+            active_signing_digest_tail,
+            pause_capability_nonce,
+        } = snapshot;
+        Self {
+            schema_version: *schema_version,
+            generated_at_unix_ms: *generated_at_unix_ms,
+            stale_after_unix_ms: *stale_after_unix_ms,
+            privacy_redacted: *privacy_redacted,
+            base_currency: base_currency.as_str(),
+            net_realizable_display: net_realizable_display.as_str(),
+            delta_24h_display: delta_24h_display.as_str(),
+            exit_gap_bps: *exit_gap_bps,
+            min_health_factor_bps: *min_health_factor_bps,
+            sentinel_severity: *sentinel_severity,
+            sentinel_summary: sentinel_summary.as_str(),
+            active_signing_digest_tail: active_signing_digest_tail.as_deref(),
+            pause_capability_nonce: *pause_capability_nonce,
+        }
+    }
+
+    #[inline]
+    fn from_pruned(snapshot: &'a WatchSnapshotV1) -> Self {
+        let WatchSnapshotV1 {
+            schema_version,
+            generated_at_unix_ms,
+            stale_after_unix_ms,
+            privacy_redacted,
+            base_currency,
+            net_realizable_display,
+            delta_24h_display,
+            exit_gap_bps,
+            min_health_factor_bps,
+            sentinel_severity,
+            sentinel_summary,
+            active_alerts: _,
+            active_sagas: _,
+            active_signing_digest_tail,
+            pause_capability_nonce,
+        } = snapshot;
+        Self {
+            schema_version: *schema_version,
+            generated_at_unix_ms: *generated_at_unix_ms,
+            stale_after_unix_ms: *stale_after_unix_ms,
+            privacy_redacted: *privacy_redacted,
+            base_currency: truncate_str(base_currency, 16),
+            net_realizable_display: truncate_str(net_realizable_display, 48),
+            delta_24h_display: truncate_str(delta_24h_display, 48),
+            exit_gap_bps: *exit_gap_bps,
+            min_health_factor_bps: *min_health_factor_bps,
+            sentinel_severity: *sentinel_severity,
+            sentinel_summary: truncate_str(sentinel_summary, WATCH_MAX_SUMMARY_CHARS),
+            active_signing_digest_tail: active_signing_digest_tail
+                .as_deref()
+                .map(|t| truncate_str(t, 12)),
+            pause_capability_nonce: *pause_capability_nonce,
+        }
+    }
+
+    #[inline]
+    fn exact_json_len(&self) -> usize {
+        let Self {
+            schema_version,
+            generated_at_unix_ms,
+            stale_after_unix_ms,
+            privacy_redacted,
+            base_currency,
+            net_realizable_display,
+            delta_24h_display,
+            exit_gap_bps,
+            min_health_factor_bps,
+            sentinel_severity,
+            sentinel_summary,
+            active_signing_digest_tail,
+            pause_capability_nonce,
+        } = self;
+        SNAPSHOT_FIXED_JSON_BYTES
+            .saturating_add(dec_len_u64(u64::from(*schema_version)))
+            .saturating_add(dec_len_u64(*generated_at_unix_ms))
+            .saturating_add(dec_len_u64(*stale_after_unix_ms))
+            .saturating_add(if *privacy_redacted { 4 } else { 5 })
+            .saturating_add(json_str_len(base_currency))
+            .saturating_add(json_str_len(net_realizable_display))
+            .saturating_add(json_str_len(delta_24h_display))
+            .saturating_add(dec_len_u64(u64::from(*exit_gap_bps)))
+            .saturating_add(min_health_factor_bps.map_or(4, |v| dec_len_u64(u64::from(v))))
+            .saturating_add(dec_len_u64(u64::from(*sentinel_severity)))
+            .saturating_add(json_str_len(sentinel_summary))
+            .saturating_add(active_signing_digest_tail.map_or(4, json_str_len))
+            .saturating_add(pause_capability_nonce.map_or(4, dec_len_u64))
+    }
+
+    #[inline]
+    fn write_prefix_before_alerts(&self, out: &mut Vec<u8>) {
+        let Self {
+            schema_version,
+            generated_at_unix_ms,
+            stale_after_unix_ms,
+            privacy_redacted,
+            base_currency,
+            net_realizable_display,
+            delta_24h_display,
+            exit_gap_bps,
+            min_health_factor_bps,
+            sentinel_severity,
+            sentinel_summary,
+            active_signing_digest_tail: _,
+            pause_capability_nonce: _,
+        } = self;
+        out.extend_from_slice(br#"{"schema_version":"#);
+        write_u64_dec(out, u64::from(*schema_version));
+        out.extend_from_slice(br#","generated_at_unix_ms":"#);
+        write_u64_dec(out, *generated_at_unix_ms);
+        out.extend_from_slice(br#","stale_after_unix_ms":"#);
+        write_u64_dec(out, *stale_after_unix_ms);
+        out.extend_from_slice(br#","privacy_redacted":"#);
+        out.extend_from_slice(if *privacy_redacted { b"true" } else { b"false" });
+        out.extend_from_slice(br#","base_currency":"#);
+        write_json_str(out, base_currency);
+        out.extend_from_slice(br#","net_realizable_display":"#);
+        write_json_str(out, net_realizable_display);
+        out.extend_from_slice(br#","delta_24h_display":"#);
+        write_json_str(out, delta_24h_display);
+        out.extend_from_slice(br#","exit_gap_bps":"#);
+        write_u64_dec(out, u64::from(*exit_gap_bps));
+        out.extend_from_slice(br#","min_health_factor_bps":"#);
+        write_opt_u64_json(out, min_health_factor_bps.map(u64::from));
+        out.extend_from_slice(br#","sentinel_severity":"#);
+        write_u64_dec(out, u64::from(*sentinel_severity));
+        out.extend_from_slice(br#","sentinel_summary":"#);
+        write_json_str(out, sentinel_summary);
+        out.extend_from_slice(br#","active_alerts":["#);
+    }
+
+    #[inline]
+    fn write_suffix_after_sagas(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#"],"active_signing_digest_tail":"#);
+        write_opt_json_str(out, self.active_signing_digest_tail);
+        out.extend_from_slice(br#","pause_capability_nonce":"#);
+        write_opt_u64_json(out, self.pause_capability_nonce);
+        out.push(b'}');
+    }
+}
+
+/// Computes the exact compact JSON byte length of `snapshot` without allocating.
+#[inline]
+fn exact_json_len(snapshot: &WatchSnapshotV1) -> usize {
+    let mut len = BorrowedSnapshotHeader::from_owned(snapshot).exact_json_len();
+    for (idx, alert) in snapshot.active_alerts.iter().enumerate() {
+        if idx > 0 {
+            len = len.saturating_add(1);
+        }
+        len = len.saturating_add(BorrowedWatchAlert::from_owned(alert).exact_json_len());
+    }
+    for (idx, saga) in snapshot.active_sagas.iter().enumerate() {
+        if idx > 0 {
+            len = len.saturating_add(1);
+        }
+        len = len.saturating_add(BorrowedWatchSaga::from_owned(saga).exact_json_len());
+    }
+    len
+}
+
+/// Fast non-scanning byte-length hint assuming unescaped ASCII strings (exact when no escapes).
+#[inline]
+fn unescaped_json_len_hint(snapshot: &WatchSnapshotV1) -> usize {
+    let mut len = 400usize
+        .saturating_add(snapshot.base_currency.len())
+        .saturating_add(snapshot.net_realizable_display.len())
+        .saturating_add(snapshot.delta_24h_display.len())
+        .saturating_add(snapshot.sentinel_summary.len())
+        .saturating_add(
+            snapshot
+                .active_signing_digest_tail
+                .as_deref()
+                .map_or(0, str::len),
+        );
+    for a in &snapshot.active_alerts {
+        len = len
+            .saturating_add(120)
+            .saturating_add(a.event_id.len())
+            .saturating_add(a.chain_label.len())
+            .saturating_add(a.trigger_kind.len());
+    }
+    for s in &snapshot.active_sagas {
+        len = len
+            .saturating_add(128)
+            .saturating_add(s.saga_id_short.len())
+            .saturating_add(s.route_label.len())
+            .saturating_add(s.phase_label.len())
+            .saturating_add(s.confirmations_text.len());
+    }
+    len
+}
+
+/// Computes exact compact JSON byte length while it remains `<= limit`, returning `None`
+/// immediately upon crossing `limit` (including mid-string on control-char floods).
+#[inline]
+fn exact_json_len_up_to(snapshot: &WatchSnapshotV1, limit: usize) -> Option<usize> {
+    let header = BorrowedSnapshotHeader::from_owned(snapshot);
+    let mut len = SNAPSHOT_FIXED_JSON_BYTES
+        .saturating_add(dec_len_u64(u64::from(header.schema_version)))
+        .saturating_add(dec_len_u64(header.generated_at_unix_ms))
+        .saturating_add(dec_len_u64(header.stale_after_unix_ms))
+        .saturating_add(if header.privacy_redacted { 4 } else { 5 })
+        .saturating_add(dec_len_u64(u64::from(header.exit_gap_bps)))
+        .saturating_add(
+            header
+                .min_health_factor_bps
+                .map_or(4, |v| dec_len_u64(u64::from(v))),
+        )
+        .saturating_add(dec_len_u64(u64::from(header.sentinel_severity)))
+        .saturating_add(header.pause_capability_nonce.map_or(4, dec_len_u64));
+    if len > limit {
+        return None;
+    }
+    for field in [
+        header.base_currency,
+        header.net_realizable_display,
+        header.delta_24h_display,
+        header.sentinel_summary,
+    ] {
+        len = len.saturating_add(json_str_len_up_to(field, limit.saturating_sub(len))?);
+    }
+    len = len.saturating_add(match header.active_signing_digest_tail {
+        Some(tail) => json_str_len_up_to(tail, limit.saturating_sub(len))?,
+        None => 4,
+    });
+    if len > limit {
+        return None;
+    }
+    for (idx, alert) in snapshot.active_alerts.iter().enumerate() {
+        if idx > 0 {
+            len = len.saturating_add(1);
+        }
+        len = len.saturating_add(BorrowedWatchAlert::from_owned(alert).exact_json_len());
+        if len > limit {
+            return None;
+        }
+    }
+    for (idx, saga) in snapshot.active_sagas.iter().enumerate() {
+        if idx > 0 {
+            len = len.saturating_add(1);
+        }
+        len = len.saturating_add(BorrowedWatchSaga::from_owned(saga).exact_json_len());
+        if len > limit {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+/// Writes `snapshot` directly as compact RFC 8259 JSON matching `serde_json::to_vec` byte-for-byte.
+fn write_watch_snapshot_json(snapshot: &WatchSnapshotV1, out: &mut Vec<u8>) {
+    let header = BorrowedSnapshotHeader::from_owned(snapshot);
+    header.write_prefix_before_alerts(out);
+    for (idx, alert) in snapshot.active_alerts.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        BorrowedWatchAlert::from_owned(alert).write_json(out);
+    }
+    out.extend_from_slice(br#"],"active_sagas":["#);
+    for (idx, saga) in snapshot.active_sagas.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        BorrowedWatchSaga::from_owned(saga).write_json(out);
+    }
+    header.write_suffix_after_sagas(out);
 }
 
 impl WatchSnapshotV1 {
@@ -737,8 +1415,26 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] or [`WatchError::Codec`].
     pub fn encode_json_strict(&self) -> Result<Vec<u8>, WatchError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
+        if min_json_bytes_lower_bound(self) > WATCH_SNAPSHOT_MAX_BYTES {
+            return Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: exact_json_len(self),
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            });
+        }
+        let cap = if max_json_bytes_upper_bound(self) <= WATCH_SNAPSHOT_MAX_BYTES {
+            unescaped_json_len_hint(self)
+        } else {
+            let exact_len = exact_json_len(self);
+            if exact_len > WATCH_SNAPSHOT_MAX_BYTES {
+                return Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: exact_len,
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                });
+            }
+            exact_len
+        };
+        let mut bytes = Vec::with_capacity(cap);
+        write_watch_snapshot_json(self, &mut bytes);
         if bytes.len() > WATCH_SNAPSHOT_MAX_BYTES {
             return Err(WatchError::WatchSnapshotTooLarge {
                 actual_bytes: bytes.len(),
@@ -755,80 +1451,93 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] if even a pruned snapshot exceeds `16,384` bytes.
     pub fn encode_json_pruned(&self) -> Result<Vec<u8>, WatchError> {
-        let mut buf = if min_json_bytes_lower_bound(self) <= WATCH_SNAPSHOT_MAX_BYTES {
-            let mut fast_buf = Vec::with_capacity(
-                min_json_bytes_lower_bound(self).clamp(512, WATCH_SNAPSHOT_MAX_BYTES),
-            );
-            if try_encode_json_bounded(self, &mut fast_buf, WATCH_SNAPSHOT_MAX_BYTES)? {
+        if min_json_bytes_lower_bound(self) <= WATCH_SNAPSHOT_MAX_BYTES {
+            if max_json_bytes_upper_bound(self) <= WATCH_SNAPSHOT_MAX_BYTES {
+                let mut fast_buf = Vec::with_capacity(unescaped_json_len_hint(self));
+                write_watch_snapshot_json(self, &mut fast_buf);
                 return Ok(fast_buf);
             }
-            fast_buf
-        } else {
-            Vec::new()
-        };
-        let mut pruned = Self {
-            schema_version: self.schema_version,
-            generated_at_unix_ms: self.generated_at_unix_ms,
-            stale_after_unix_ms: self.stale_after_unix_ms,
-            privacy_redacted: self.privacy_redacted,
-            base_currency: truncate_chars(&self.base_currency, 16),
-            net_realizable_display: truncate_chars(&self.net_realizable_display, 48),
-            delta_24h_display: truncate_chars(&self.delta_24h_display, 48),
-            exit_gap_bps: self.exit_gap_bps,
-            min_health_factor_bps: self.min_health_factor_bps,
-            sentinel_severity: self.sentinel_severity,
-            sentinel_summary: truncate_chars(&self.sentinel_summary, WATCH_MAX_SUMMARY_CHARS),
-            active_alerts: self
-                .active_alerts
-                .iter()
-                .take(WATCH_MAX_ALERTS)
-                .map(|a| WatchAlertSummary {
-                    event_id: truncate_chars(&a.event_id, 48),
-                    chain_label: truncate_chars(&a.chain_label, 16),
-                    trigger_kind: truncate_chars(&a.trigger_kind, 48),
-                    severity: a.severity,
-                    avoided_loss_bps: a.avoided_loss_bps,
-                    acknowledged: a.acknowledged,
-                })
-                .collect(),
-            active_sagas: self
-                .active_sagas
-                .iter()
-                .take(WATCH_MAX_SAGAS)
-                .map(|s| WatchSagaSummary {
-                    saga_id_short: truncate_chars(&s.saga_id_short, 12),
-                    route_label: truncate_chars(&s.route_label, 40),
-                    phase_index: s.phase_index,
-                    phase_label: truncate_chars(&s.phase_label, 32),
-                    eta_secs: s.eta_secs,
-                    confirmations_text: truncate_chars(&s.confirmations_text, 16),
-                })
-                .collect(),
-            active_signing_digest_tail: self
-                .active_signing_digest_tail
-                .as_deref()
-                .map(|t| truncate_chars(t, 12)),
-            pause_capability_nonce: self.pause_capability_nonce,
-        };
-
-        if buf.capacity() == 0 {
-            buf.reserve(min_json_bytes_lower_bound(&pruned).clamp(512, WATCH_SNAPSHOT_MAX_BYTES));
+            if let Some(exact_len) = exact_json_len_up_to(self, WATCH_SNAPSHOT_MAX_BYTES) {
+                let mut fast_buf = Vec::with_capacity(exact_len);
+                write_watch_snapshot_json(self, &mut fast_buf);
+                return Ok(fast_buf);
+            }
         }
 
+        // Stack-resident zero-copy pruned view: single-pass write without intermediate Strings.
+        // Because pruned field char caps bound the worst-case escaped output well below 16 KiB
+        // (max ~6.9 KiB with 4 alerts + 3 sagas), the single-pass write succeeds immediately
+        // without a separate pre-scan pass.
+        let header = BorrowedSnapshotHeader::from_pruned(self);
+        let mut alerts = [BorrowedWatchAlert::EMPTY; WATCH_MAX_ALERTS];
+        let mut alerts_len = 0usize;
+        let mut est_cap = 400usize
+            .saturating_add(header.base_currency.len())
+            .saturating_add(header.net_realizable_display.len())
+            .saturating_add(header.delta_24h_display.len())
+            .saturating_add(header.sentinel_summary.len())
+            .saturating_add(header.active_signing_digest_tail.map_or(0, str::len));
+        for alert in self.active_alerts.iter().take(WATCH_MAX_ALERTS) {
+            let borrowed = BorrowedWatchAlert::from_pruned(alert);
+            est_cap = est_cap
+                .saturating_add(120)
+                .saturating_add(borrowed.event_id.len())
+                .saturating_add(borrowed.chain_label.len())
+                .saturating_add(borrowed.trigger_kind.len());
+            if let Some(slot) = alerts.get_mut(alerts_len) {
+                *slot = borrowed;
+            }
+            alerts_len = alerts_len.saturating_add(1);
+        }
+
+        let mut sagas = [BorrowedWatchSaga::EMPTY; WATCH_MAX_SAGAS];
+        let mut sagas_len = 0usize;
+        for saga in self.active_sagas.iter().take(WATCH_MAX_SAGAS) {
+            let borrowed = BorrowedWatchSaga::from_pruned(saga);
+            est_cap = est_cap
+                .saturating_add(128)
+                .saturating_add(borrowed.saga_id_short.len())
+                .saturating_add(borrowed.route_label.len())
+                .saturating_add(borrowed.phase_label.len())
+                .saturating_add(borrowed.confirmations_text.len());
+            if let Some(slot) = sagas.get_mut(sagas_len) {
+                *slot = borrowed;
+            }
+            sagas_len = sagas_len.saturating_add(1);
+        }
+
+        let mut buf = Vec::with_capacity(est_cap.min(WATCH_SNAPSHOT_MAX_BYTES));
         loop {
             buf.clear();
-            if try_encode_json_bounded(&pruned, &mut buf, WATCH_SNAPSHOT_MAX_BYTES)? {
+            header.write_prefix_before_alerts(&mut buf);
+            for (idx, alert) in alerts.iter().take(alerts_len).enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                alert.write_json(&mut buf);
+            }
+            buf.extend_from_slice(br#"],"active_sagas":["#);
+            for (idx, saga) in sagas.iter().take(sagas_len).enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                saga.write_json(&mut buf);
+            }
+            header.write_suffix_after_sagas(&mut buf);
+            if buf.len() <= WATCH_SNAPSHOT_MAX_BYTES {
                 return Ok(buf);
             }
-            if !pruned.active_sagas.is_empty() {
-                let _ = pruned.active_sagas.pop();
-            } else if !pruned.active_alerts.is_empty() {
-                let _ = pruned.active_alerts.pop();
+            if sagas_len > 0 {
+                sagas_len = sagas_len.saturating_sub(1);
+            } else if alerts_len > 0 {
+                alerts_len = alerts_len.saturating_sub(1);
             } else {
-                break;
+                return Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: buf.len(),
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                });
             }
         }
-        pruned.encode_json_strict()
     }
 
     /// Encodes this snapshot into the compact tagged binary frame (`HPMW` + version + length +
@@ -838,29 +1547,52 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] or [`WatchError::Codec`].
     pub fn encode_binary(&self) -> Result<Vec<u8>, WatchError> {
-        let body_limit = WATCH_SNAPSHOT_MAX_BYTES.saturating_sub(WATCH_BIN_CHECKSUM_LEN);
-        let mut frame = Vec::with_capacity(
-            min_json_bytes_lower_bound(self)
-                .saturating_add(WATCH_BIN_HEADER_LEN)
-                .saturating_add(WATCH_BIN_CHECKSUM_LEN)
-                .clamp(512, WATCH_SNAPSHOT_MAX_BYTES),
-        );
-        frame.extend_from_slice(&WATCH_BIN_MAGIC);
-        frame.extend_from_slice(&self.schema_version.to_le_bytes());
-        frame.extend_from_slice(&[0u8; 4]);
-        if !try_encode_json_bounded(self, &mut frame, body_limit)? {
-            // Only compute exact serialized length on the rare oversized error path.
-            let payload = serde_json::to_vec(self)
-                .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
+        let max_payload = WATCH_SNAPSHOT_MAX_BYTES
+            .saturating_sub(WATCH_BIN_HEADER_LEN)
+            .saturating_sub(WATCH_BIN_CHECKSUM_LEN);
+        if min_json_bytes_lower_bound(self) > max_payload {
             let total_len = WATCH_BIN_HEADER_LEN
-                .saturating_add(payload.len())
+                .saturating_add(exact_json_len(self))
                 .saturating_add(WATCH_BIN_CHECKSUM_LEN);
             return Err(WatchError::WatchSnapshotTooLarge {
                 actual_bytes: total_len,
                 max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
             });
         }
+        let est_payload = if max_json_bytes_upper_bound(self) <= max_payload {
+            unescaped_json_len_hint(self)
+        } else {
+            let payload_len = exact_json_len(self);
+            let total_len = WATCH_BIN_HEADER_LEN
+                .saturating_add(payload_len)
+                .saturating_add(WATCH_BIN_CHECKSUM_LEN);
+            if total_len > WATCH_SNAPSHOT_MAX_BYTES {
+                return Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: total_len,
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                });
+            }
+            payload_len
+        };
+        let mut frame = Vec::with_capacity(
+            WATCH_BIN_HEADER_LEN
+                .saturating_add(est_payload)
+                .saturating_add(WATCH_BIN_CHECKSUM_LEN),
+        );
+        frame.extend_from_slice(&WATCH_BIN_MAGIC);
+        frame.extend_from_slice(&self.schema_version.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 4]);
+        write_watch_snapshot_json(self, &mut frame);
         let payload_len = frame.len().saturating_sub(WATCH_BIN_HEADER_LEN);
+        let total_len = WATCH_BIN_HEADER_LEN
+            .saturating_add(payload_len)
+            .saturating_add(WATCH_BIN_CHECKSUM_LEN);
+        if total_len > WATCH_SNAPSHOT_MAX_BYTES {
+            return Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: total_len,
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            });
+        }
         let payload_len_u32 = u32::try_from(payload_len)
             .map_err(|_| WatchError::Codec(String::from("payload length exceeds u32")))?;
         if let Some(len_slot) = frame.get_mut(6..10) {
@@ -966,12 +1698,10 @@ pub fn project_watch_snapshot(
     let generated = snapshot.shell.now_unix_ms;
     let stale_after = generated.saturating_add(15 * 60 * 1_000);
 
-    let active_alerts = snapshot
-        .sentinel
-        .alerts
-        .iter()
-        .take(WATCH_MAX_ALERTS)
-        .map(|a| WatchAlertSummary {
+    let alert_cap = snapshot.sentinel.alerts.len().min(WATCH_MAX_ALERTS);
+    let mut active_alerts = Vec::with_capacity(alert_cap);
+    for a in snapshot.sentinel.alerts.iter().take(WATCH_MAX_ALERTS) {
+        active_alerts.push(WatchAlertSummary {
             event_id: truncate_chars(&a.event_id, 48),
             chain_label: truncate_chars(&a.chain_label, 16),
             trigger_kind: truncate_chars(&a.trigger_kind, 48),
@@ -982,30 +1712,36 @@ pub fn project_watch_snapshot(
                 Some(a.avoided_loss_bps)
             },
             acknowledged: a.acknowledged,
-        })
-        .collect();
+        });
+    }
 
-    let active_sagas = snapshot
+    let mut active_sagas = Vec::new();
+    for s in snapshot
         .saga
         .sagas
         .iter()
         .filter(|s| s.state.is_active())
         .take(WATCH_MAX_SAGAS)
-        .map(|s| WatchSagaSummary {
+    {
+        if active_sagas.capacity() == 0 {
+            active_sagas.reserve_exact(snapshot.saga.sagas.len().min(WATCH_MAX_SAGAS));
+        }
+        active_sagas.push(WatchSagaSummary {
             saga_id_short: truncate_chars(&s.saga_id_short, 12),
-            route_label: truncate_chars(
-                &format!(
-                    "{}\u{2192}{} \u{00b7} {}",
-                    s.src_chain_label, s.dst_chain_label, s.asset_symbol
-                ),
-                40,
+            route_label: format_route_label(
+                &s.src_chain_label,
+                &s.dst_chain_label,
+                &s.asset_symbol,
             ),
             phase_index: s.state.phase_index(),
             phase_label: String::from(s.state.label()),
             eta_secs: s.eta_p50_secs,
-            confirmations_text: format!("{}/{}", s.current_confirmations, s.target_confirmations),
-        })
-        .collect();
+            confirmations_text: format_confirmations_text(
+                s.current_confirmations,
+                s.target_confirmations,
+            ),
+        });
+    }
 
     let active_signing_digest_tail = snapshot
         .signing_handoff
@@ -1033,8 +1769,65 @@ pub fn project_watch_snapshot(
     }
 }
 
+#[inline]
+fn truncate_str(input: &str, max_chars: usize) -> &str {
+    if input.len() <= max_chars {
+        return input;
+    }
+    if let Some(prefix) = input.as_bytes().get(..max_chars)
+        && prefix.is_ascii()
+    {
+        return input.get(..max_chars).unwrap_or(input);
+    }
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => input.get(..byte_idx).unwrap_or(input),
+        None => input,
+    }
+}
+
+#[inline]
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    input.chars().take(max_chars).collect()
+    String::from(truncate_str(input, max_chars))
+}
+
+fn format_route_label(src: &str, dst: &str, asset: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let mut out = String::with_capacity(
+        src.len()
+            .saturating_add(dst.len())
+            .saturating_add(asset.len())
+            .saturating_add(7)
+            .min(MAX_CHARS.saturating_mul(4)),
+    );
+    let mut remaining = MAX_CHARS;
+    for part in [src, "\u{2192}", dst, " \u{00b7} ", asset] {
+        if remaining == 0 {
+            break;
+        }
+        let chunk = truncate_str(part, remaining);
+        out.push_str(chunk);
+        let taken = if chunk.is_ascii() {
+            chunk.len()
+        } else {
+            chunk.chars().count()
+        };
+        remaining = remaining.saturating_sub(taken);
+    }
+    out
+}
+
+fn format_confirmations_text(current: u32, target: u32) -> String {
+    let cur_u64 = u64::from(current);
+    let tgt_u64 = u64::from(target);
+    let mut bytes = Vec::with_capacity(
+        dec_len_u64(cur_u64)
+            .saturating_add(1)
+            .saturating_add(dec_len_u64(tgt_u64)),
+    );
+    write_u64_dec(&mut bytes, cur_u64);
+    bytes.push(b'/');
+    write_u64_dec(&mut bytes, tgt_u64);
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1046,8 +1839,9 @@ mod watch_encode_parity_tests {
     use super::{
         WATCH_BIN_CHECKSUM_LEN, WATCH_BIN_HEADER_LEN, WATCH_BIN_MAGIC, WATCH_MAX_ALERTS,
         WATCH_MAX_SAGAS, WATCH_MAX_SUMMARY_CHARS, WATCH_SNAPSHOT_MAX_BYTES, WatchAlertSummary,
-        WatchError, WatchSagaSummary, WatchSnapshotV1, max_json_bytes_upper_bound,
-        min_json_bytes_lower_bound, truncate_chars,
+        WatchError, WatchSagaSummary, WatchSnapshotV1, exact_json_len, format_confirmations_text,
+        format_route_label, max_json_bytes_upper_bound, min_json_bytes_lower_bound, truncate_chars,
+        truncate_str,
     };
 
     /// Reference implementation of `encode_json_pruned` (pre-optimization baseline).
@@ -1386,6 +2180,187 @@ mod watch_encode_parity_tests {
             let expected = ref_encode_json_pruned(&big).map_err(|e| e.to_string())?;
             assert_eq!(got, expected, "parity for {n_alerts}a/{n_sagas}s");
             assert!(got.len() <= WATCH_SNAPSHOT_MAX_BYTES);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_json_encoder_matches_serde_json_across_all_bytes_utf8_and_options()
+    -> Result<(), String> {
+        let mut all_ascii = String::with_capacity(128);
+        for b in 0u8..=127u8 {
+            all_ascii.push(char::from(b));
+        }
+        let utf8_mix =
+            String::from("ETH\u{2192}Base \u{00b7} caf\u{00e9} /\u{2028}\u{2029}\u{1f680}");
+        let snapshots = [
+            minimal_snapshot(),
+            sample_tiny_snapshot(),
+            WatchSnapshotV1 {
+                schema_version: u16::MAX,
+                generated_at_unix_ms: u64::MAX,
+                stale_after_unix_ms: 999_999_999_999_999_999,
+                privacy_redacted: true,
+                base_currency: all_ascii.clone(),
+                net_realizable_display: utf8_mix.clone(),
+                delta_24h_display: String::from("\"\n\r\t\\"),
+                exit_gap_bps: u32::MAX,
+                min_health_factor_bps: None,
+                sentinel_severity: u8::MAX,
+                sentinel_summary: format!("{all_ascii}{utf8_mix}"),
+                active_alerts: vec![
+                    WatchAlertSummary {
+                        event_id: all_ascii.clone(),
+                        chain_label: utf8_mix.clone(),
+                        trigger_kind: String::from("a\"b\\c/d"),
+                        severity: 3,
+                        avoided_loss_bps: None,
+                        acknowledged: false,
+                    },
+                    WatchAlertSummary {
+                        event_id: String::from("e2"),
+                        chain_label: String::from("OP"),
+                        trigger_kind: String::from("k2"),
+                        severity: 0,
+                        avoided_loss_bps: Some(u32::MAX),
+                        acknowledged: true,
+                    },
+                ],
+                active_sagas: vec![
+                    WatchSagaSummary {
+                        saga_id_short: all_ascii,
+                        route_label: utf8_mix,
+                        phase_index: 4,
+                        phase_label: String::from("Finalize"),
+                        eta_secs: u64::MAX,
+                        confirmations_text: format_confirmations_text(u32::MAX, 0),
+                    },
+                    minimal_saga(),
+                ],
+                active_signing_digest_tail: None,
+                pause_capability_nonce: None,
+            },
+        ];
+
+        for (idx, snap) in snapshots.iter().enumerate() {
+            let expected = serde_json::to_vec(snap).map_err(|e| e.to_string())?;
+            assert_eq!(exact_json_len(snap), expected.len(), "exact_len #{idx}");
+            let strict = snap.encode_json_strict().map_err(|e| e.to_string())?;
+            assert_eq!(strict, expected, "strict json parity #{idx}");
+            let pruned = snap.encode_json_pruned().map_err(|e| e.to_string())?;
+            assert_eq!(pruned, expected, "pruned json parity #{idx}");
+            let bin = snap.encode_binary().map_err(|e| e.to_string())?;
+            assert_eq!(
+                bin,
+                ref_encode_binary(snap).map_err(|e| e.to_string())?,
+                "binary parity #{idx}"
+            );
+            if snap.schema_version == super::WATCH_SNAPSHOT_SCHEMA_VERSION {
+                assert_eq!(
+                    WatchSnapshotV1::decode_binary(&bin).map_err(|e| e.to_string())?,
+                    *snap,
+                    "decode roundtrip #{idx}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        WatchSnapshotV1::decode_binary(&bin),
+                        Err(WatchError::FrameIntegrity(_))
+                    ),
+                    "unsupported schema version must fail decode #{idx}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borderline_control_char_expansion_and_truncate_utf8_parity() -> Result<(), String> {
+        // Control chars expand 1 byte -> 6 bytes in JSON, so lower_bound <= 16,384 while exact
+        // JSON length exceeds 16,384 bytes (borderline overflow path).
+        let mut borderline = minimal_snapshot();
+        borderline.schema_version = 1;
+        borderline.sentinel_summary = String::from(char::from(0u8)).repeat(2_800);
+        assert!(min_json_bytes_lower_bound(&borderline) <= WATCH_SNAPSHOT_MAX_BYTES);
+        let serde_bytes = serde_json::to_vec(&borderline).map_err(|e| e.to_string())?;
+        assert!(serde_bytes.len() > WATCH_SNAPSHOT_MAX_BYTES);
+        assert_eq!(exact_json_len(&borderline), serde_bytes.len());
+        assert_eq!(
+            borderline.encode_json_strict(),
+            Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: serde_bytes.len(),
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            })
+        );
+        assert_eq!(
+            borderline.encode_binary(),
+            Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: WATCH_BIN_HEADER_LEN + serde_bytes.len() + WATCH_BIN_CHECKSUM_LEN,
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            })
+        );
+        assert_eq!(
+            borderline.encode_json_pruned().map_err(|e| e.to_string())?,
+            ref_encode_json_pruned(&borderline).map_err(|e| e.to_string())?
+        );
+
+        // Exhaustive UTF-8 truncation & route-label parity across char boundaries.
+        let samples = [
+            "",
+            "ascii-only-text-0123456789",
+            "caf\u{00e9}-ETH\u{2192}Base \u{00b7} \u{1f680}\u{1f680}\u{1f680}",
+            "\u{1f680}\u{1f680}\u{1f680}\u{1f680}\u{1f680}",
+        ];
+        for s in samples {
+            for max_chars in [0usize, 1, 2, 3, 4, 5, 10, 40, 100] {
+                let ref_trunc: String = s.chars().take(max_chars).collect();
+                assert_eq!(truncate_str(s, max_chars), ref_trunc.as_str());
+                assert_eq!(truncate_chars(s, max_chars), ref_trunc);
+            }
+        }
+        for (src, dst, asset) in [
+            ("ETH", "Base", "USDC"),
+            (
+                "Arbitrum One Long Chain Name",
+                "Optimism Superchain",
+                "Wrapped Ether",
+            ),
+            (
+                "ETH\u{1f680}\u{1f680}\u{1f680}\u{1f680}\u{1f680}",
+                "Base\u{00e9}\u{00e9}\u{00e9}\u{00e9}",
+                "cbBTC\u{1f680}\u{1f680}\u{1f680}",
+            ),
+        ] {
+            let expected: String = format!("{src}\u{2192}{dst} \u{00b7} {asset}")
+                .chars()
+                .take(40)
+                .collect();
+            assert_eq!(format_route_label(src, dst, asset), expected);
+        }
+        for (c, t) in [(0u32, 0u32), (4, 6), (9, 10), (u32::MAX, u32::MAX)] {
+            assert_eq!(format_confirmations_text(c, t), format!("{c}/{t}"));
+        }
+
+        // Verify 8-byte SWAR escape predicate has zero false positives or false negatives across
+        // every byte value (0x00..=0xFF) in every lane (0..8) with boundary neighbor bytes.
+        for fill in [0x20u8, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0x80, 0xff] {
+            assert!(!super::word_needs_json_escape(u64::from_ne_bytes(
+                [fill; 8]
+            )));
+            for lane in 0..8usize {
+                for b in 0u8..=255u8 {
+                    let mut arr = [fill; 8];
+                    if let Some(slot) = arr.get_mut(lane) {
+                        *slot = b;
+                    }
+                    let expected = b < 0x20 || b == b'"' || b == b'\\';
+                    assert_eq!(
+                        super::word_needs_json_escape(u64::from_ne_bytes(arr)),
+                        expected,
+                        "SWAR mismatch fill={fill:#x} lane={lane} b={b:#x}"
+                    );
+                }
+            }
         }
         Ok(())
     }
