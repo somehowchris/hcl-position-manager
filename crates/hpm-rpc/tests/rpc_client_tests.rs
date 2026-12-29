@@ -4465,14 +4465,14 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
 
 /// eRPC stops waiting for more votes soon after the first answer by default. With nodes of unequal
 /// speed the second vote then comes too late and the call fails, although two nodes would agree.
+/// Compose runs a newer eRPC, where repeating such a call works and waiting only takes longer.
 #[test]
-fn shipped_gateways_wait_a_second_for_slower_votes() {
+fn kubernetes_gateways_wait_a_second_for_slower_votes() {
     for path in [
-        "infra/erpc/erpc.yaml",
         "infra/k8s/base/03-erpc.yaml",
         "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
-        let config = shipped_config(path);
+        let config = shipped_config(path).expect("shipped eRPC config readable");
         // The local two-node smoke network in the Helm template has no slower third vote.
         let votes: Vec<&str> = config
             .split("maxParticipants: 3")
