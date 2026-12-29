@@ -500,6 +500,29 @@ impl MorphoWatchIndex {
     }
 }
 
+/// Compact serializable extended-protocol metadata persisted in `EXEX_SUBSYSTEM_META_TABLE` while
+/// large lending, vault, gauge, oracle, and timelock maps live in O(delta) keyed `redb` tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct ProtocolMetaSnapshot {
+    pub(crate) chain_id: u64,
+    pub(crate) block_number: u64,
+    pub(crate) block_hash: B256Bytes,
+    pub(crate) morpho_watched_markets: Vec<(AddressBytes, B256Bytes)>,
+}
+
+/// O(delta) redo record for fail-closed in-place reorg unwind of [`ProtocolStateIndexer`].
+#[derive(Debug)]
+pub(crate) struct ProtocolUnwindRedo {
+    lending_markets: Vec<(B256, Option<LendingMarketState>)>,
+    vaults: Vec<(Address, Option<VaultProtocolState>)>,
+    staking_gauges: Vec<(Address, Option<StakingGaugeState>)>,
+    oracles: Vec<(B256, Option<OracleFeedState>)>,
+    timelock_ops: Vec<(B256, Option<TimelockOperationState>)>,
+    prev_block_number: u64,
+    prev_block_hash: B256Bytes,
+    prev_state_epoch: u64,
+}
+
 /// Extended protocol state indexer maintaining lending markets, vaults, staking gauges, oracles,
 /// and governance timelocks with exact reorg unwind and `lane_id = 0` risk alert generation.
 #[derive(Clone, Debug)]
@@ -552,6 +575,283 @@ impl ProtocolStateIndexer {
     pub const fn set_head(&mut self, block_number: u64, block_hash: B256Bytes) {
         self.block_number = block_number;
         self.block_hash = block_hash;
+    }
+
+    #[must_use]
+    pub(crate) fn lending_by_key(&self, key: B256) -> Option<LendingMarketState> {
+        self.lending_markets.get(&key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn vault_by_addr(&self, addr: Address) -> Option<VaultProtocolState> {
+        self.vaults.get(&addr).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn gauge_by_addr(&self, addr: Address) -> Option<StakingGaugeState> {
+        self.staking_gauges.get(&addr).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn oracle_by_key(&self, key: B256) -> Option<OracleFeedState> {
+        self.oracles.get(&key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn timelock_by_key(&self, key: B256) -> Option<TimelockOperationState> {
+        self.timelock_ops.get(&key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn meta_snapshot(&self) -> ProtocolMetaSnapshot {
+        ProtocolMetaSnapshot {
+            chain_id: self.chain.chain_id().0,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            morpho_watched_markets: self
+                .morpho_watched_markets
+                .iter()
+                .map(|(addr, id, _)| (AddressBytes::from(*addr), B256Bytes::from(*id)))
+                .collect(),
+        }
+    }
+
+    /// Catches up a recycled `ProtocolStateSnapshot` in-place in O(delta log N) using the exact
+    /// sorted key order of all five protocol `BTreeMap`s. Returns `false` if a fallback full
+    /// snapshot rebuild is required.
+    #[must_use]
+    pub(crate) fn catchup_snapshot_in_place(
+        &self,
+        snap: &mut ProtocolStateSnapshot,
+        lending_keys: &[B256],
+        vault_addrs: &[Address],
+        gauge_addrs: &[Address],
+        oracle_keys: &[B256],
+        timelock_keys: &[B256],
+    ) -> bool {
+        if snap.chain_id != self.chain.chain_id().0 {
+            return false;
+        }
+        snap.block_number = self.block_number;
+        snap.block_hash = self.block_hash;
+
+        for &key in lending_keys {
+            let pos = snap.lending_markets.binary_search_by_key(&key, |m| {
+                lending_key(
+                    m.market_address.to_address(),
+                    m.market_id.map(B256Bytes::to_b256),
+                    m.asset.to_address(),
+                )
+            });
+            match (self.lending_markets.get(&key).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.lending_markets.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.lending_markets.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.lending_markets.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        for &addr in vault_addrs {
+            let pos = snap
+                .vaults
+                .binary_search_by_key(&addr, |v| v.vault.to_address());
+            match (self.vaults.get(&addr).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.vaults.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.vaults.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.vaults.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        for &addr in gauge_addrs {
+            let pos = snap
+                .staking_gauges
+                .binary_search_by_key(&addr, |g| g.gauge_or_escrow.to_address());
+            match (self.staking_gauges.get(&addr).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.staking_gauges.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.staking_gauges.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.staking_gauges.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        for &key in oracle_keys {
+            let pos = snap.oracles.binary_search_by_key(&key, |o| {
+                oracle_key(o.contract.to_address(), o.feed_id.map(B256Bytes::to_b256))
+            });
+            match (self.oracles.get(&key).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.oracles.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.oracles.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.oracles.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        for &key in timelock_keys {
+            let pos = snap.timelock_ops.binary_search_by_key(&key, |t| {
+                timelock_key(t.timelock.to_address(), t.op_id.to_b256())
+            });
+            match (self.timelock_ops.get(&key).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.timelock_ops.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.timelock_ops.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.timelock_ops.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        snap.lending_markets.len() == self.lending_markets.len()
+            && snap.vaults.len() == self.vaults.len()
+            && snap.staking_gauges.len() == self.staking_gauges.len()
+            && snap.oracles.len() == self.oracles.len()
+            && snap.timelock_ops.len() == self.timelock_ops.len()
+    }
+
+    pub(crate) fn capture_unwind_redo(
+        &self,
+        undos: impl Iterator<Item = impl core::borrow::Borrow<ProtocolBlockUndo>>,
+    ) -> ProtocolUnwindRedo {
+        let mut seen_lending: HashSet<B256> = HashSet::new();
+        let mut seen_vaults: HashSet<Address> = HashSet::new();
+        let mut seen_gauges: HashSet<Address> = HashSet::new();
+        let mut seen_oracles: HashSet<B256> = HashSet::new();
+        let mut seen_timelocks: HashSet<B256> = HashSet::new();
+
+        let mut lending_markets = Vec::new();
+        let mut vaults = Vec::new();
+        let mut staking_gauges = Vec::new();
+        let mut oracles = Vec::new();
+        let mut timelock_ops = Vec::new();
+
+        for undo_item in undos {
+            let undo = undo_item.borrow();
+            for (k_b, _) in &undo.lending_diffs {
+                let k = k_b.to_b256();
+                if seen_lending.insert(k) {
+                    lending_markets.push((k, self.lending_markets.get(&k).copied()));
+                }
+            }
+            for (a_b, _) in &undo.vault_diffs {
+                let a = a_b.to_address();
+                if seen_vaults.insert(a) {
+                    vaults.push((a, self.vaults.get(&a).copied()));
+                }
+            }
+            for (a_b, _) in &undo.gauge_diffs {
+                let a = a_b.to_address();
+                if seen_gauges.insert(a) {
+                    staking_gauges.push((a, self.staking_gauges.get(&a).copied()));
+                }
+            }
+            for (k_b, _) in &undo.oracle_diffs {
+                let k = k_b.to_b256();
+                if seen_oracles.insert(k) {
+                    oracles.push((k, self.oracles.get(&k).copied()));
+                }
+            }
+            for (k_b, _) in &undo.timelock_diffs {
+                let k = k_b.to_b256();
+                if seen_timelocks.insert(k) {
+                    timelock_ops.push((k, self.timelock_ops.get(&k).copied()));
+                }
+            }
+        }
+
+        ProtocolUnwindRedo {
+            lending_markets,
+            vaults,
+            staking_gauges,
+            oracles,
+            timelock_ops,
+            prev_block_number: self.block_number,
+            prev_block_hash: self.block_hash,
+            prev_state_epoch: self.state_epoch,
+        }
+    }
+
+    pub(crate) fn apply_unwind_redo(&mut self, redo: ProtocolUnwindRedo) {
+        for (k, v) in redo.lending_markets {
+            match v {
+                Some(val) => {
+                    self.lending_markets.insert(k, val);
+                }
+                None => {
+                    self.lending_markets.remove(&k);
+                }
+            }
+        }
+        for (a, v) in redo.vaults {
+            match v {
+                Some(val) => {
+                    self.vaults.insert(a, val);
+                }
+                None => {
+                    self.vaults.remove(&a);
+                }
+            }
+        }
+        for (a, v) in redo.staking_gauges {
+            match v {
+                Some(val) => {
+                    self.staking_gauges.insert(a, val);
+                }
+                None => {
+                    self.staking_gauges.remove(&a);
+                }
+            }
+        }
+        for (k, v) in redo.oracles {
+            match v {
+                Some(val) => {
+                    self.oracles.insert(k, val);
+                }
+                None => {
+                    self.oracles.remove(&k);
+                }
+            }
+        }
+        for (k, v) in redo.timelock_ops {
+            match v {
+                Some(val) => {
+                    self.timelock_ops.insert(k, val);
+                }
+                None => {
+                    self.timelock_ops.remove(&k);
+                }
+            }
+        }
+        self.block_number = redo.prev_block_number;
+        self.block_hash = redo.prev_block_hash;
+        self.state_epoch = redo.prev_state_epoch;
     }
 
     /// Looks up the latest tracked [`VaultProtocolState`] for `vault`.
@@ -1648,7 +1948,7 @@ fn extract_selector_4(data: &[u8]) -> [u8; 4] {
         .unwrap_or([0u8; 4])
 }
 
-fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256 {
+pub(crate) fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"hpm.exex.proto.lending.v1");
     hasher.update(market.as_slice());
@@ -1662,7 +1962,7 @@ fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256
     B256::new(*hasher.finalize().as_bytes())
 }
 
-fn oracle_key(contract: Address, feed_id: Option<B256>) -> B256 {
+pub(crate) fn oracle_key(contract: Address, feed_id: Option<B256>) -> B256 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"hpm.exex.proto.oracle.v1");
     hasher.update(contract.as_slice());
@@ -1675,7 +1975,7 @@ fn oracle_key(contract: Address, feed_id: Option<B256>) -> B256 {
     B256::new(*hasher.finalize().as_bytes())
 }
 
-fn timelock_key(timelock: Address, op_id: B256) -> B256 {
+pub(crate) fn timelock_key(timelock: Address, op_id: B256) -> B256 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"hpm.exex.proto.timelock.v1");
     hasher.update(timelock.as_slice());

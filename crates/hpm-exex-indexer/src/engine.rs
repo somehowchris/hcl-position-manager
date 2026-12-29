@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Bytes};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     BlockStateDeltaHeader, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader,
@@ -32,7 +32,9 @@ use rkyv::util::AlignedVec;
 use crate::bridges::{BridgeStateIndexer, BridgeStateSnapshot};
 use crate::discovery::{InitialLiquidity, UniversalDiscoveryEngine};
 use crate::error::{ExExIndexerError, ExExIndexerWarning};
-use crate::extract::{ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, ThreeChannelExtractor};
+use crate::extract::{
+    ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, PriorOverlayProvider, ThreeChannelExtractor,
+};
 use crate::materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, PoolSnapshotMutator, SlotDecoderRegistry, build_pool_addr_index,
 };
@@ -41,8 +43,9 @@ use crate::publisher::{
     PoolValidationState, SnapshotDiskPolicy, SnapshotPublisher, SnapshotPublisherConfig,
 };
 use crate::wal::{
-    DEFAULT_EXEX_UNDO_DEPTH, ExExSubsystemStateSnapshot, ExExUndoWal, FinishedHeightBarrier,
-    PoolBlockUndoRecord, WalBlockCommitInput, WalDurabilityPolicy, block_header_to_snapshot_header,
+    DEFAULT_EXEX_UNDO_DEPTH, ExExSubsystemMetaSnapshot, ExExSubsystemStateSnapshot, ExExUndoWal,
+    FinishedHeightBarrier, PoolBlockUndoRecord, WalBlockCommitInput, WalDurabilityPolicy,
+    WalSubsystemDelta, WalSubsystemWrite, block_header_to_snapshot_header,
     snapshot_header_to_block_header,
 };
 
@@ -144,7 +147,6 @@ struct SparePoolCatchupEntry {
 pub struct ExExIndexerEngine {
     chain: Chain,
     enable_channel3_replay: bool,
-    protocol_risk_thresholds: ProtocolRiskThresholds,
     state_reader: Option<CanonicalStateReader>,
     wal: ExExUndoWal,
     publisher: Arc<SnapshotPublisher>,
@@ -159,12 +161,24 @@ pub struct ExExIndexerEngine {
     pending_spare_deltas: Vec<SparePoolCatchupEntry>,
     working_bridges: Option<(u64, Arc<BridgeStateSnapshot>)>,
     spare_bridges: Option<(u64, Arc<BridgeStateSnapshot>)>,
+    pending_spare_bridge_keys: PendingBridgeSpareKeys,
     working_protocols: Option<(u64, Arc<ProtocolStateSnapshot>)>,
     spare_protocols: Option<(u64, Arc<ProtocolStateSnapshot>)>,
+    pending_spare_protocol_keys: PendingProtocolSpareKeys,
     pool_addr_index: HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
     checkpoint: ExExCheckpoint,
     watchlist_revision: u64,
     last_persisted_subsystem_epochs: (u64, u64, u64),
+    tracked_subsystem_epochs: (u64, u64, u64),
+    last_persisted_disc_meta_epoch: u64,
+    pending_full_subsystem_sync: bool,
+    pending_subsystem_dirty: PendingSubsystemDirtyKeys,
+}
+
+impl Drop for ExExIndexerEngine {
+    fn drop(&mut self) {
+        let _ = self.flush_durable_block();
+    }
 }
 
 impl ExExIndexerEngine {
@@ -236,11 +250,12 @@ impl ExExIndexerEngine {
             bridges.state_epoch(),
             protocols.state_epoch(),
         );
+        let last_persisted_disc_meta_epoch = discovery.meta_epoch();
+        let pending_full_subsystem_sync = !wal.has_keyed_subsystem_state(chain)?;
 
         Ok(Self {
             chain,
             enable_channel3_replay: config.enable_channel3_replay,
-            protocol_risk_thresholds: config.protocol_risk_thresholds,
             state_reader,
             wal,
             publisher,
@@ -255,13 +270,208 @@ impl ExExIndexerEngine {
             pending_spare_deltas: Vec::new(),
             working_bridges: None,
             spare_bridges: None,
+            pending_spare_bridge_keys: PendingBridgeSpareKeys::default(),
             working_protocols: None,
             spare_protocols: None,
+            pending_spare_protocol_keys: PendingProtocolSpareKeys::default(),
             pool_addr_index,
             checkpoint,
             watchlist_revision,
             last_persisted_subsystem_epochs,
+            tracked_subsystem_epochs: last_persisted_subsystem_epochs,
+            last_persisted_disc_meta_epoch,
+            pending_full_subsystem_sync,
+            pending_subsystem_dirty: PendingSubsystemDirtyKeys::default(),
         })
+    }
+
+    #[inline]
+    const fn current_subsystem_epochs(&self) -> (u64, u64, u64) {
+        (
+            self.discovery.state_epoch(),
+            self.bridges.state_epoch(),
+            self.protocols.state_epoch(),
+        )
+    }
+
+    #[inline]
+    const fn sync_tracked_subsystem_epochs(&mut self) {
+        self.tracked_subsystem_epochs = self.current_subsystem_epochs();
+    }
+
+    fn detect_out_of_band_subsystem_mutations(&mut self) {
+        let cur = self.current_subsystem_epochs();
+        if cur != self.tracked_subsystem_epochs {
+            self.pending_full_subsystem_sync = true;
+            if cur.1 != self.tracked_subsystem_epochs.1 {
+                self.spare_bridges = None;
+                self.pending_spare_bridge_keys.clear();
+            }
+            if cur.2 != self.tracked_subsystem_epochs.2 {
+                self.spare_protocols = None;
+                self.pending_spare_protocol_keys.clear();
+            }
+            self.tracked_subsystem_epochs = cur;
+        }
+    }
+
+    fn acquire_next_bridges_arc(
+        &mut self,
+        tip_block_number: u64,
+        tip_block_hash: B256Bytes,
+        batch_corridors: &[B256],
+        batch_messages: &[B256],
+    ) -> Arc<BridgeStateSnapshot> {
+        let bridge_epoch = self.bridges.state_epoch();
+        let taken = self.spare_bridges.take();
+        if let Some((ep, mut spare)) = taken
+            && let Some(spare_mut) = Arc::get_mut(&mut spare)
+        {
+            if ep == bridge_epoch && batch_corridors.is_empty() && batch_messages.is_empty() {
+                spare_mut.block_number = tip_block_number;
+                spare_mut.block_hash = tip_block_hash;
+                self.pending_spare_bridge_keys.clear();
+                return spare;
+            }
+            let total_keys = self
+                .pending_spare_bridge_keys
+                .total_len()
+                .saturating_add(batch_corridors.len())
+                .saturating_add(batch_messages.len());
+            if total_keys <= MAX_SPARE_SUBSYSTEM_CATCHUP_KEYS {
+                let mut corridors = core::mem::take(&mut self.pending_spare_bridge_keys.corridors);
+                corridors.extend_from_slice(batch_corridors);
+                let mut messages = core::mem::take(&mut self.pending_spare_bridge_keys.messages);
+                messages.extend_from_slice(batch_messages);
+                if self
+                    .bridges
+                    .catchup_snapshot_in_place(spare_mut, &corridors, &messages)
+                {
+                    spare_mut.block_number = tip_block_number;
+                    spare_mut.block_hash = tip_block_hash;
+                    return spare;
+                }
+            }
+        }
+        self.pending_spare_bridge_keys.clear();
+        Arc::new(self.bridges.snapshot())
+    }
+
+    fn acquire_next_protocols_arc(
+        &mut self,
+        tip_block_number: u64,
+        tip_block_hash: B256Bytes,
+        batch_keys: &PendingProtocolSpareKeys,
+    ) -> Arc<ProtocolStateSnapshot> {
+        let protocol_epoch = self.protocols.state_epoch();
+        let taken = self.spare_protocols.take();
+        if let Some((ep, mut spare)) = taken
+            && let Some(spare_mut) = Arc::get_mut(&mut spare)
+        {
+            if ep == protocol_epoch && batch_keys.is_empty() {
+                spare_mut.block_number = tip_block_number;
+                spare_mut.block_hash = tip_block_hash;
+                self.pending_spare_protocol_keys.clear();
+                return spare;
+            }
+            let total_keys = self
+                .pending_spare_protocol_keys
+                .total_len()
+                .saturating_add(batch_keys.total_len());
+            if total_keys <= MAX_SPARE_SUBSYSTEM_CATCHUP_KEYS {
+                let mut lending = core::mem::take(&mut self.pending_spare_protocol_keys.lending);
+                lending.extend_from_slice(&batch_keys.lending);
+                let mut vaults = core::mem::take(&mut self.pending_spare_protocol_keys.vaults);
+                vaults.extend_from_slice(&batch_keys.vaults);
+                let mut gauges = core::mem::take(&mut self.pending_spare_protocol_keys.gauges);
+                gauges.extend_from_slice(&batch_keys.gauges);
+                let mut oracles = core::mem::take(&mut self.pending_spare_protocol_keys.oracles);
+                oracles.extend_from_slice(&batch_keys.oracles);
+                let mut timelocks =
+                    core::mem::take(&mut self.pending_spare_protocol_keys.timelocks);
+                timelocks.extend_from_slice(&batch_keys.timelocks);
+                if self.protocols.catchup_snapshot_in_place(
+                    spare_mut, &lending, &vaults, &gauges, &oracles, &timelocks,
+                ) {
+                    spare_mut.block_number = tip_block_number;
+                    spare_mut.block_hash = tip_block_hash;
+                    return spare;
+                }
+            }
+        }
+        self.pending_spare_protocol_keys.clear();
+        Arc::new(self.protocols.snapshot())
+    }
+
+    fn flush_durable_block_internal(&mut self) -> Result<Option<(u64, B256)>, ExExIndexerError> {
+        self.detect_out_of_band_subsystem_mutations();
+        let cur_epochs = self.current_subsystem_epochs();
+        let need_sub_write = self.pending_full_subsystem_sync
+            || !self.pending_subsystem_dirty.is_empty()
+            || cur_epochs != self.last_persisted_subsystem_epochs
+            || self.discovery.meta_epoch() != self.last_persisted_disc_meta_epoch;
+        let tip_num = self.checkpoint.block_number;
+        let tip_hash = self.checkpoint.block_hash;
+
+        let res = if need_sub_write {
+            if self.pending_full_subsystem_sync {
+                let full = build_subsystem_state_snapshot(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let meta = build_subsystem_meta_snapshot(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let write = WalSubsystemWrite::FullKeyed {
+                    full: &full,
+                    meta: &meta,
+                };
+                self.wal
+                    .flush_durable_with_subsystem_write(self.chain, Some(&write))?
+            } else {
+                let delta = build_wal_subsystem_delta(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                    &self.pending_subsystem_dirty,
+                    None,
+                );
+                let write = WalSubsystemWrite::Incremental(&delta);
+                self.wal
+                    .flush_durable_with_subsystem_write(self.chain, Some(&write))?
+            }
+        } else {
+            self.wal
+                .flush_durable_with_subsystem_write(self.chain, None)?
+        };
+
+        if let Some((ckpt, barrier)) = res {
+            self.checkpoint = ckpt;
+            if need_sub_write {
+                self.pending_subsystem_dirty.clear();
+                self.pending_full_subsystem_sync = false;
+                self.last_persisted_subsystem_epochs = cur_epochs;
+                self.last_persisted_disc_meta_epoch = self.discovery.meta_epoch();
+            }
+            self.publisher
+                .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+            self.publisher
+                .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+            return Ok(Some((barrier.block_number(), barrier.block_hash_b256())));
+        }
+        Ok(None)
     }
 
     /// Forces an explicit [`redb::Durability::Immediate`] `fdatasync` barrier on the underlying
@@ -283,15 +493,7 @@ impl ExExIndexerEngine {
     ///
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) on WAL storage failure.
     pub fn flush_durable_block(&mut self) -> Result<Option<(u64, B256)>, ExExIndexerError> {
-        if let Some((ckpt, barrier)) = self.wal.flush_durable(self.chain)? {
-            self.checkpoint = ckpt;
-            self.publisher
-                .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
-            self.publisher
-                .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
-            return Ok(Some((barrier.block_number(), barrier.block_hash_b256())));
-        }
-        Ok(None)
+        self.flush_durable_block_internal()
     }
 
     /// Returns the active [`Chain`] owned by this engine.
@@ -446,10 +648,73 @@ impl ExExIndexerEngine {
         }
         self.watch_sets.apply_watchlist_sync(sync);
         self.watchlist_revision = self.watchlist_revision.max(sync.watchlist_revision);
-        let updated_ckpt = self
-            .wal
-            .persist_watchlist_revision(self.chain, self.watchlist_revision)?;
+        self.detect_out_of_band_subsystem_mutations();
+        let cur_epochs = self.current_subsystem_epochs();
+        let need_sub_write = self.pending_full_subsystem_sync
+            || !self.pending_subsystem_dirty.is_empty()
+            || cur_epochs != self.last_persisted_subsystem_epochs
+            || self.discovery.meta_epoch() != self.last_persisted_disc_meta_epoch;
+        let tip_num = self.checkpoint.block_number;
+        let tip_hash = self.checkpoint.block_hash;
+        let updated_ckpt = if need_sub_write {
+            if self.pending_full_subsystem_sync {
+                let full = build_subsystem_state_snapshot(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let meta = build_subsystem_meta_snapshot(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let write = WalSubsystemWrite::FullKeyed {
+                    full: &full,
+                    meta: &meta,
+                };
+                self.wal.persist_watchlist_revision_with_subsystem_write(
+                    self.chain,
+                    self.watchlist_revision,
+                    Some(&write),
+                )?
+            } else {
+                let delta = build_wal_subsystem_delta(
+                    self.chain,
+                    tip_num,
+                    tip_hash,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                    &self.pending_subsystem_dirty,
+                    None,
+                );
+                let write = WalSubsystemWrite::Incremental(&delta);
+                self.wal.persist_watchlist_revision_with_subsystem_write(
+                    self.chain,
+                    self.watchlist_revision,
+                    Some(&write),
+                )?
+            }
+        } else {
+            self.wal.persist_watchlist_revision_with_subsystem_write(
+                self.chain,
+                self.watchlist_revision,
+                None,
+            )?
+        };
         self.checkpoint = updated_ckpt;
+        if need_sub_write {
+            self.pending_subsystem_dirty.clear();
+            self.pending_full_subsystem_sync = false;
+            self.last_persisted_subsystem_epochs = cur_epochs;
+            self.last_persisted_disc_meta_epoch = self.discovery.meta_epoch();
+        }
 
         let ack = WatchlistAck {
             chain_id: sync.chain_id,
@@ -534,7 +799,7 @@ impl ExExIndexerEngine {
             return self.process_committed_transitions_batched_immediate(transitions);
         }
 
-        let mut prior_overlay: Option<CoWStateDelta> = None;
+        let mut prior_overlay = LazyPriorOverlay::new();
         let last_idx = transitions.len().saturating_sub(1);
         for (idx, transition) in transitions.iter().enumerate() {
             if transition.frame.header.chain != self.chain {
@@ -546,19 +811,15 @@ impl ExExIndexerEngine {
                     observed_parent: transition.frame.header.parent_hash,
                 });
             }
-            let step = self.apply_committed_block_with_overlay(
+            let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                 &transition.frame,
                 &transition.diff,
-                prior_overlay.as_ref(),
+                &mut prior_overlay,
             )?;
-            // Carry forward this block's committed state diff ONLY when another block follows in
-            // the same batch (avoids a full CoWStateDelta allocation on every single-block commit).
+            // Carry forward this block's committed state diff lazily ONLY when another block
+            // follows in the same batch (avoids O(diffs) CoWStateDelta builds on Tier-A bursts!).
             if idx < last_idx {
-                let block_delta = transition.diff.to_cow_state_delta();
-                match prior_overlay.as_mut() {
-                    Some(acc) => acc.merge_owned(block_delta),
-                    None => prior_overlay = Some(block_delta),
-                }
+                prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
             }
             accumulate_step_outcome(&mut combined, step);
         }
@@ -591,7 +852,7 @@ impl ExExIndexerEngine {
             .rkyv_checkpoint_cadence_blocks
             .max(1);
         let last_idx = transitions.len().saturating_sub(1);
-        let mut prior_overlay: Option<CoWStateDelta> = None;
+        let mut prior_overlay = LazyPriorOverlay::new();
 
         let mut cursor = 0usize;
         while cursor < transitions.len() {
@@ -610,22 +871,20 @@ impl ExExIndexerEngine {
                         observed_parent: transition.frame.header.parent_hash,
                     });
                 }
-                let step = self.apply_committed_block_with_overlay(
+                let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                     &transition.frame,
                     &transition.diff,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 )?;
                 if cursor < last_idx {
-                    let block_delta = transition.diff.to_cow_state_delta();
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(block_delta),
-                        None => prior_overlay = Some(block_delta),
-                    }
+                    prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
                 }
                 accumulate_step_outcome(&mut combined, step);
                 cursor = cursor.saturating_add(1);
                 continue;
             }
+
+            self.detect_out_of_band_subsystem_mutations();
 
             // Acquire working PoolSnapshot copy ONCE for this contiguous non-structural run.
             let mut next_pools_arc = if let Some(mut spare) = self.spare_pools.take() {
@@ -653,6 +912,9 @@ impl ExExIndexerEngine {
             let mut batch_warnings = Vec::new();
             let mut batch_ch3_traces: usize = 0;
             let mut batch_digest_hasher = blake3::Hasher::new();
+            let mut batch_dirty = PendingSubsystemDirtyKeys::default();
+            let mut batch_bridge_spare = PendingBridgeSpareKeys::default();
+            let mut batch_proto_spare = PendingProtocolSpareKeys::default();
 
             let mut expected_block =
                 self.checkpoint.block_number.checked_add(1).ok_or_else(|| {
@@ -689,12 +951,12 @@ impl ExExIndexerEngine {
                 } else {
                     None
                 };
-                let mut extracted = match self.extractor.extract_block_with_overlay(
+                let mut extracted = match self.extractor.extract_block_with_lazy_overlay(
                     frame,
                     diff,
                     &self.watch_sets,
                     ch3_reader,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 ) {
                     Ok(ext) => ext,
                     Err(err) => {
@@ -702,7 +964,7 @@ impl ExExIndexerEngine {
                         break;
                     }
                 };
-                let discovery_outcome = match self.discovery.process_block(
+                let mut discovery_outcome = match self.discovery.process_block(
                     frame,
                     diff,
                     &extracted,
@@ -715,16 +977,37 @@ impl ExExIndexerEngine {
                     }
                 };
 
-                let has_structural_amm_admission = discovery_outcome
-                    .records
-                    .iter()
-                    .any(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }));
+                let mut block_overlay: Option<CoWStateDelta> = None;
+                let has_amm_candidate = PoolSnapshotMutator::has_admissible_amm_candidate(
+                    &discovery_outcome.records,
+                    &self.pool_addr_index,
+                );
+                let has_structural_amm_admission = if has_amm_candidate {
+                    let overlay = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+                    let prior_ref = prior_overlay.ensure_materialized();
+                    hydrate_discovered_amm_records_with_reader(
+                        self.state_reader.as_ref(),
+                        prior_ref,
+                        overlay,
+                        &next_pools_arc,
+                        frame,
+                        &mut discovery_outcome.records,
+                    );
+                    PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+                        &next_pools_arc,
+                        &discovery_outcome.records,
+                        &self.pool_addr_index,
+                    )
+                } else {
+                    false
+                };
                 if has_structural_amm_admission {
                     // Revert this block's discovery mutation, flush preceding non-structural blocks
                     // atomically, then run this structural block through the full single-block path
                     // (without leaking its warnings, risk signals, or CH3 trace count into the
                     // preceding batch!).
                     let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                    self.sync_tracked_subsystem_epochs();
                     structural_stop_idx = Some(idx);
                     break;
                 }
@@ -769,7 +1052,6 @@ impl ExExIndexerEngine {
                     structural_swap: None,
                 };
                 let mut touched_pool_ids = Vec::new();
-                let mut block_overlay: Option<CoWStateDelta> = None;
 
                 let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
                     let (touched_pools, touched_storage) =
@@ -782,7 +1064,7 @@ impl ExExIndexerEngine {
                         if let Some(reader) = self.state_reader.as_ref() {
                             materialize_touched_pools_for_block(
                                 reader,
-                                prior_overlay.as_ref(),
+                                &mut prior_overlay,
                                 &mut block_overlay,
                                 diff,
                                 &touched_pools,
@@ -804,7 +1086,7 @@ impl ExExIndexerEngine {
                             );
                             materialize_touched_pools_for_block(
                                 &fallback_base,
-                                prior_overlay.as_ref(),
+                                &mut prior_overlay,
                                 &mut block_overlay,
                                 diff,
                                 &touched_pools,
@@ -838,6 +1120,7 @@ impl ExExIndexerEngine {
                     Ok(hdr) => hdr,
                     Err(err) => {
                         let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                        self.sync_tracked_subsystem_epochs();
                         run_err = Some(err);
                         break;
                     }
@@ -852,7 +1135,6 @@ impl ExExIndexerEngine {
                             &mut watch_set_undo,
                         );
                     }
-                    self.watch_sets.rebuild_addr_flags();
                 }
                 batch_discovered_events.extend(discovery_outcome.events);
 
@@ -890,14 +1172,16 @@ impl ExExIndexerEngine {
                 let block_digest = compute_fast_delta_digest(&block_delta, &aux_delta_rkyv);
                 batch_digest_hasher.update(&block_digest);
 
-                // Reuse `block_overlay` directly into `prior_overlay` when more blocks follow
-                // (avoids calling `diff.to_cow_state_delta()` twice per block!).
+                batch_dirty.record_undos(
+                    &discovery_outcome.undo,
+                    &bridge_outcome.undo,
+                    &protocol_outcome.undo,
+                );
+                batch_bridge_spare.record_undo(&bridge_outcome.undo);
+                batch_proto_spare.record_undo(&protocol_outcome.undo);
+
                 if idx < last_idx {
-                    let owned_delta = block_overlay.unwrap_or_else(|| diff.to_cow_state_delta());
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(owned_delta),
-                        None => prior_overlay = Some(owned_delta),
-                    }
+                    prior_overlay.push_diff(diff, block_overlay, &self.pool_addr_index);
                 }
 
                 let header_record = BlockHeaderRecord {
@@ -961,31 +1245,18 @@ impl ExExIndexerEngine {
                 let tip_block_hash = tip_blk.header_record.block_hash;
 
                 let bridge_epoch = self.bridges.state_epoch();
-                let next_bridges_arc = match self.spare_bridges.take() {
-                    Some((ep, mut spare)) if ep == bridge_epoch => {
-                        if let Some(spare_mut) = Arc::get_mut(&mut spare) {
-                            spare_mut.block_number = tip_block_number;
-                            spare_mut.block_hash = tip_block_hash;
-                            spare
-                        } else {
-                            Arc::new(self.bridges.snapshot())
-                        }
-                    }
-                    _ => Arc::new(self.bridges.snapshot()),
-                };
+                let next_bridges_arc = self.acquire_next_bridges_arc(
+                    tip_block_number,
+                    tip_block_hash,
+                    &batch_bridge_spare.corridors,
+                    &batch_bridge_spare.messages,
+                );
                 let protocol_epoch = self.protocols.state_epoch();
-                let next_protocols_arc = match self.spare_protocols.take() {
-                    Some((ep, mut spare)) if ep == protocol_epoch => {
-                        if let Some(spare_mut) = Arc::get_mut(&mut spare) {
-                            spare_mut.block_number = tip_block_number;
-                            spare_mut.block_hash = tip_block_hash;
-                            spare
-                        } else {
-                            Arc::new(self.protocols.snapshot())
-                        }
-                    }
-                    _ => Arc::new(self.protocols.snapshot()),
-                };
+                let next_protocols_arc = self.acquire_next_protocols_arc(
+                    tip_block_number,
+                    tip_block_hash,
+                    &batch_proto_spare,
+                );
 
                 let batch_digest = batch_digest_hasher.finalize();
                 let staged = match self.publisher.stage_publication_with_delta_digest(
@@ -1012,22 +1283,12 @@ impl ExExIndexerEngine {
                     }
                 };
 
-                let current_subsystem_epochs = (
-                    self.discovery.state_epoch(),
-                    self.bridges.state_epoch(),
-                    self.protocols.state_epoch(),
-                );
-                let subsystem_snapshot_opt =
-                    (current_subsystem_epochs != self.last_persisted_subsystem_epochs).then(|| {
-                        build_subsystem_state_snapshot(
-                            self.chain,
-                            tip_block_number,
-                            tip_block_hash,
-                            &self.discovery,
-                            &self.bridges,
-                            &self.protocols,
-                        )
-                    });
+                let current_subsystem_epochs = self.current_subsystem_epochs();
+                let need_sub_write = self.pending_full_subsystem_sync
+                    || !self.pending_subsystem_dirty.is_empty()
+                    || !batch_dirty.is_empty()
+                    || current_subsystem_epochs != self.last_persisted_subsystem_epochs
+                    || self.discovery.meta_epoch() != self.last_persisted_disc_meta_epoch;
 
                 let rkyv_path = staged.header().rkyv_snapshot_path.as_str();
                 let wal_inputs: Vec<WalBlockCommitInput<'_>> = staged_blocks
@@ -1044,28 +1305,78 @@ impl ExExIndexerEngine {
                     })
                     .collect();
 
-                let (committed_ckpt, barrier) =
-                    match self.wal.commit_blocks_batch_atomic_with_subsystem_state(
-                        &wal_inputs,
-                        subsystem_snapshot_opt.as_ref(),
-                    ) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            for blk in staged_blocks.iter().rev() {
-                                self.rollback_uncommitted_subsystems(
-                                    &blk.discovery_undo,
-                                    &blk.bridge_undo,
-                                    &blk.protocol_undo,
-                                    PoolIndexRollback::Preserve,
-                                );
-                            }
-                            rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
-                            return Err(err);
+                let wal_res = if need_sub_write {
+                    if self.pending_full_subsystem_sync {
+                        let full = build_subsystem_state_snapshot(
+                            self.chain,
+                            tip_block_number,
+                            tip_block_hash,
+                            &self.discovery,
+                            &self.bridges,
+                            &self.protocols,
+                        );
+                        let meta = build_subsystem_meta_snapshot(
+                            self.chain,
+                            tip_block_number,
+                            tip_block_hash,
+                            &self.discovery,
+                            &self.bridges,
+                            &self.protocols,
+                        );
+                        let write = WalSubsystemWrite::FullKeyed {
+                            full: &full,
+                            meta: &meta,
+                        };
+                        self.wal.commit_blocks_batch_atomic_with_subsystem_write(
+                            &wal_inputs,
+                            Some(&write),
+                        )
+                    } else {
+                        let delta = build_wal_subsystem_delta(
+                            self.chain,
+                            tip_block_number,
+                            tip_block_hash,
+                            &self.discovery,
+                            &self.bridges,
+                            &self.protocols,
+                            &self.pending_subsystem_dirty,
+                            Some(&batch_dirty),
+                        );
+                        let write = WalSubsystemWrite::Incremental(&delta);
+                        self.wal.commit_blocks_batch_atomic_with_subsystem_write(
+                            &wal_inputs,
+                            Some(&write),
+                        )
+                    }
+                } else {
+                    self.wal
+                        .commit_blocks_batch_atomic_with_subsystem_write(&wal_inputs, None)
+                };
+
+                let (committed_ckpt, barrier) = match wal_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        for blk in staged_blocks.iter().rev() {
+                            self.rollback_uncommitted_subsystems(
+                                &blk.discovery_undo,
+                                &blk.bridge_undo,
+                                &blk.protocol_undo,
+                                PoolIndexRollback::Preserve,
+                            );
                         }
-                    };
+                        rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
+                        return Err(err);
+                    }
+                };
 
                 self.checkpoint = committed_ckpt;
-                self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+                self.sync_tracked_subsystem_epochs();
+                if need_sub_write {
+                    self.pending_subsystem_dirty.clear();
+                    self.pending_full_subsystem_sync = false;
+                    self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+                    self.last_persisted_disc_meta_epoch = self.discovery.meta_epoch();
+                }
                 self.publisher
                     .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
                 self.publisher
@@ -1108,10 +1419,20 @@ impl ExExIndexerEngine {
                     .working_bridges
                     .replace((bridge_epoch, next_bridges_arc));
                 self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+                if self.spare_bridges.is_some() {
+                    self.pending_spare_bridge_keys = batch_bridge_spare;
+                } else {
+                    self.pending_spare_bridge_keys.clear();
+                }
                 let old_protocols = self
                     .working_protocols
                     .replace((protocol_epoch, next_protocols_arc));
                 self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+                if self.spare_protocols.is_some() {
+                    self.pending_spare_protocol_keys = batch_proto_spare;
+                } else {
+                    self.pending_spare_protocol_keys.clear();
+                }
 
                 let step = IndexerStepOutcome {
                     finished_height_to_emit: Some(barrier.block_number()),
@@ -1134,17 +1455,13 @@ impl ExExIndexerEngine {
             if let Some(struct_idx) = structural_stop_idx
                 && let Some(transition) = transitions.get(struct_idx)
             {
-                let step = self.apply_committed_block_with_overlay(
+                let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                     &transition.frame,
                     &transition.diff,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 )?;
                 if struct_idx < last_idx {
-                    let block_delta = transition.diff.to_cow_state_delta();
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(block_delta),
-                        None => prior_overlay = Some(block_delta),
-                    }
+                    prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
                 }
                 accumulate_step_outcome(&mut combined, step);
                 cursor = struct_idx.saturating_add(1);
@@ -1238,7 +1555,9 @@ impl ExExIndexerEngine {
 
         if blocks.len() == 1 {
             if let Some(frame) = blocks.first() {
-                let step = self.apply_committed_block_with_overlay(frame, diff, None)?;
+                let mut empty_prior = LazyPriorOverlay::new();
+                let (step, _) =
+                    self.apply_committed_block_with_lazy_overlay(frame, diff, &mut empty_prior)?;
                 accumulate_step_outcome(&mut combined, step);
             }
             return Ok(combined);
@@ -1269,7 +1588,9 @@ impl ExExIndexerEngine {
         };
         for frame in blocks {
             plan.fill_for_block(frame.header.number, &mut scoped);
-            let step = self.apply_committed_block_with_overlay(frame, &scoped, None)?;
+            let mut empty_prior = LazyPriorOverlay::new();
+            let (step, _) =
+                self.apply_committed_block_with_lazy_overlay(frame, &scoped, &mut empty_prior)?;
             accumulate_step_outcome(&mut combined, step);
         }
         Ok(combined)
@@ -1341,14 +1662,14 @@ impl ExExIndexerEngine {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> hydrate & materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & ordered IPC"
+        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> two-stage AMM pre-filter -> hydrate & materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & ordered IPC"
     )]
-    fn apply_committed_block_with_overlay(
+    fn apply_committed_block_with_lazy_overlay<'t>(
         &mut self,
         frame: &CanonicalBlockFrame,
-        diff: &BundleDiffView,
-        prior_overlay: Option<&CoWStateDelta>,
-    ) -> Result<IndexerStepOutcome, ExExIndexerError> {
+        diff: &'t BundleDiffView,
+        prior_overlay: &mut LazyPriorOverlay<'t>,
+    ) -> Result<(IndexerStepOutcome, Option<CoWStateDelta>), ExExIndexerError> {
         let block_number = frame.header.number;
         let expected_block = self.checkpoint.block_number.checked_add(1).ok_or_else(|| {
             ExExIndexerError::WalOrCheckpointCorrupt("checkpoint block_number overflow".to_owned())
@@ -1365,6 +1686,8 @@ impl ExExIndexerEngine {
             });
         }
 
+        self.detect_out_of_band_subsystem_mutations();
+
         // 1. 3-Channel Extraction (Channel 1 deep logs, Channel 2 BundleState diffs, Channel 3
         //    sequential bounded selective evm2 HpmInspector replay <= 32 txs/block).
         let ch3_reader = if self.enable_channel3_replay {
@@ -1372,7 +1695,7 @@ impl ExExIndexerEngine {
         } else {
             None
         };
-        let mut extracted = self.extractor.extract_block_with_overlay(
+        let mut extracted = self.extractor.extract_block_with_lazy_overlay(
             frame,
             diff,
             &self.watch_sets,
@@ -1406,11 +1729,35 @@ impl ExExIndexerEngine {
 
         // 3. Hybrid Tier-A / Tier-B PoolSnapshot v8 Materialization using lock-free double
         //    buffering (`working_pools` + `spare_pools`) to eliminate per-block 2.6 MiB clones!
+        //    Pre-filter AMM discovery records BEFORE incurring the 3 MiB pre-block `.rkyv`
+        //    snapshot, spare-pool invalidation, full-graph invariant validation, and ForceWrite
+        //    disk fsync so unsupported kinds (`UniV4`, `Balancer`, `CurveNg`, `Pendle`),
+        //    duplicates, and unhydrated Tier-2 heuristics stay on the O(delta) fast path.
         let prev_header = self.working_pools.header;
-        let has_structural_amm_admission = discovery_outcome
-            .records
-            .iter()
-            .any(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }));
+        let mut block_overlay: Option<CoWStateDelta> = None;
+        let has_amm_candidate = PoolSnapshotMutator::has_admissible_amm_candidate(
+            &discovery_outcome.records,
+            &self.pool_addr_index,
+        );
+        let has_structural_amm_admission = if has_amm_candidate {
+            let overlay = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+            let prior_ref = prior_overlay.ensure_materialized();
+            hydrate_discovered_amm_records_with_reader(
+                self.state_reader.as_ref(),
+                prior_ref,
+                overlay,
+                &self.working_pools,
+                frame,
+                &mut discovery_outcome.records,
+            );
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+                &self.working_pools,
+                &discovery_outcome.records,
+                &self.pool_addr_index,
+            )
+        } else {
+            false
+        };
         let pre_block_snapshot_rkyv = if has_structural_amm_admission {
             Some(self.working_pools.to_rkyv_bytes()?.into_vec())
         } else {
@@ -1461,50 +1808,11 @@ impl ExExIndexerEngine {
         };
         let mut touched_pool_ids = Vec::new();
 
-        // Defer `diff.to_cow_state_delta()` until structural admission or touched-pool
-        // materialization actually needs post-state reads.
-        let mut block_overlay = has_structural_amm_admission.then(|| diff.to_cow_state_delta());
-
-        // Hydrate real venue parameters (fee, tick_spacing, stable flag, token decimals) before
-        // admitting newly discovered AMM pools (`D1-12`), and roll back discovery/index fail-closed
-        // if admission, materialization, or invariant validation fails (`D1-13`).
+        // Admit hydrated newly discovered AMM pools (`D1-12`) and roll back discovery/index
+        // fail-closed if admission, materialization, or invariant validation fails (`D1-13`).
         let mut pool_addr_index_mutated = false;
         let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
             if has_structural_amm_admission {
-                if let Some(overlay) = block_overlay.as_ref() {
-                    if let Some(reader) = self.state_reader.as_ref() {
-                        let post_state = LayeredOverlayDb::with_layers(
-                            reader,
-                            prior_overlay,
-                            None,
-                            Some(overlay),
-                        );
-                        hydrate_discovered_amm_records(
-                            next_pools,
-                            frame,
-                            &post_state,
-                            &mut discovery_outcome.records,
-                        );
-                    } else {
-                        let fallback_base = OfflineWitnessDb::new(
-                            OfflineWitnessSnapshot::new(),
-                            WitnessMissPolicy::AllowEmptyAccountLookup,
-                        );
-                        let post_state = LayeredOverlayDb::with_layers(
-                            &fallback_base,
-                            prior_overlay,
-                            None,
-                            Some(overlay),
-                        );
-                        hydrate_discovered_amm_records(
-                            next_pools,
-                            frame,
-                            &post_state,
-                            &mut discovery_outcome.records,
-                        );
-                    }
-                }
-
                 let batch_records: Vec<(&crate::discovery::DiscoveredEntityRecord, Option<_>)> =
                     discovery_outcome
                         .records
@@ -1597,6 +1905,7 @@ impl ExExIndexerEngine {
                 // D1-13: Fail closed cleanly without leaving partial discovery/index mutations or
                 // advancing the snapshot header / WAL checkpoint!
                 let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                self.sync_tracked_subsystem_epochs();
                 if pool_addr_index_mutated {
                     self.pool_addr_index = build_pool_addr_index(&self.working_pools);
                 }
@@ -1604,13 +1913,17 @@ impl ExExIndexerEngine {
             }
         };
 
-        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets only after
-        // admission & materialization succeeded.
+        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets in O(1) only
+        // after admission & materialization succeeded.
+        let mut watch_set_undo: Vec<(WatchSetBucket, Address)> = Vec::new();
         if !discovery_outcome.records.is_empty() {
             for (_key, rec) in &discovery_outcome.records {
-                watch_discovered_entity(&mut self.watch_sets, &rec.entity);
+                watch_discovered_entity_recorded(
+                    &mut self.watch_sets,
+                    &rec.entity,
+                    &mut watch_set_undo,
+                );
             }
-            self.watch_sets.rebuild_addr_flags();
         }
 
         // 4. Bridge & Extended Protocol Indexing.
@@ -1635,6 +1948,7 @@ impl ExExIndexerEngine {
         let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
             Ok(bytes) => bytes.into_vec(),
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1654,32 +1968,20 @@ impl ExExIndexerEngine {
             SnapshotDiskPolicy::OnCadence
         };
         let block_hash_bytes = B256Bytes::from(frame.header.hash);
+        let mut block_bridge_spare = PendingBridgeSpareKeys::default();
+        block_bridge_spare.record_undo(&bridge_outcome.undo);
         let bridge_epoch = self.bridges.state_epoch();
-        let next_bridges_arc = match self.spare_bridges.take() {
-            Some((ep, mut spare)) if ep == bridge_epoch => {
-                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
-                    spare_mut.block_number = block_number;
-                    spare_mut.block_hash = block_hash_bytes;
-                    spare
-                } else {
-                    Arc::new(self.bridges.snapshot())
-                }
-            }
-            _ => Arc::new(self.bridges.snapshot()),
-        };
+        let next_bridges_arc = self.acquire_next_bridges_arc(
+            block_number,
+            block_hash_bytes,
+            &block_bridge_spare.corridors,
+            &block_bridge_spare.messages,
+        );
+        let mut block_proto_spare = PendingProtocolSpareKeys::default();
+        block_proto_spare.record_undo(&protocol_outcome.undo);
         let protocol_epoch = self.protocols.state_epoch();
-        let next_protocols_arc = match self.spare_protocols.take() {
-            Some((ep, mut spare)) if ep == protocol_epoch => {
-                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
-                    spare_mut.block_number = block_number;
-                    spare_mut.block_hash = block_hash_bytes;
-                    spare
-                } else {
-                    Arc::new(self.protocols.snapshot())
-                }
-            }
-            _ => Arc::new(self.protocols.snapshot()),
-        };
+        let next_protocols_arc =
+            self.acquire_next_protocols_arc(block_number, block_hash_bytes, &block_proto_spare);
 
         let staged = match self.publisher.stage_publication_with_delta_digest(
             self.chain,
@@ -1692,6 +1994,7 @@ impl ExExIndexerEngine {
         ) {
             Ok(s) => s,
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1702,28 +2005,12 @@ impl ExExIndexerEngine {
             }
         };
 
-        // 6. Single-transaction redb WAL commit (+ atomic subsystem state whenever discovery,
-        //    bridge, or protocol state changed, `D1-05`) -> FinishedHeightBarrier (honoring policy)!
-        let current_subsystem_epochs = (
-            self.discovery.state_epoch(),
-            self.bridges.state_epoch(),
-            self.protocols.state_epoch(),
-        );
-        let subsystem_snapshot_opt =
-            (current_subsystem_epochs != self.last_persisted_subsystem_epochs).then(|| {
-                build_subsystem_state_snapshot(
-                    self.chain,
-                    block_number,
-                    B256Bytes::from(frame.header.hash),
-                    &self.discovery,
-                    &self.bridges,
-                    &self.protocols,
-                )
-            });
-
+        // 6. Single-transaction redb WAL commit (+ atomic keyed O(delta) subsystem state ONLY on
+        //    durable commits, skipping intermediate GroupCommit serialization waste, `D1-05`) ->
+        //    FinishedHeightBarrier (honoring policy)!
         let header_record = BlockHeaderRecord {
             block_number,
-            block_hash: B256Bytes::from(frame.header.hash),
+            block_hash: block_hash_bytes,
             parent_hash: B256Bytes::from(frame.header.parent_hash),
             state_root: B256Bytes::from(frame.header.state_root),
             timestamp: frame.header.timestamp,
@@ -1749,22 +2036,88 @@ impl ExExIndexerEngine {
             || risk_signals
                 .iter()
                 .any(|sig| sig.severity == RiskSeverity::Critical);
-        let commit_res = if force_durable {
+        let will_flush = force_durable || self.wal.will_flush_next_policy_commit(self.chain);
+        let current_subsystem_epochs = self.current_subsystem_epochs();
+        let block_has_sub_delta = !is_disc_undo_empty(&discovery_outcome.undo)
+            || !bridge_outcome.undo.corridor_diffs.is_empty()
+            || !bridge_outcome.undo.message_diffs.is_empty()
+            || !is_proto_undo_empty(&protocol_outcome.undo);
+        let need_sub_write = will_flush
+            && (self.pending_full_subsystem_sync
+                || !self.pending_subsystem_dirty.is_empty()
+                || block_has_sub_delta
+                || current_subsystem_epochs != self.last_persisted_subsystem_epochs
+                || self.discovery.meta_epoch() != self.last_persisted_disc_meta_epoch);
+
+        let commit_res = if need_sub_write {
+            if self.pending_full_subsystem_sync {
+                let full = build_subsystem_state_snapshot(
+                    self.chain,
+                    block_number,
+                    block_hash_bytes,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let meta = build_subsystem_meta_snapshot(
+                    self.chain,
+                    block_number,
+                    block_hash_bytes,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                );
+                let write = WalSubsystemWrite::FullKeyed {
+                    full: &full,
+                    meta: &meta,
+                };
+                if force_durable {
+                    self.wal
+                        .commit_block_atomic_with_subsystem_write(&wal_input, Some(&write))
+                        .map(|(ckpt, barrier)| (ckpt, Some(barrier)))
+                } else {
+                    self.wal
+                        .commit_block_with_policy_and_subsystem_write(&wal_input, Some(&write))
+                }
+            } else {
+                let mut block_dirty = PendingSubsystemDirtyKeys::default();
+                block_dirty.record_undos(
+                    &discovery_outcome.undo,
+                    &bridge_outcome.undo,
+                    &protocol_outcome.undo,
+                );
+                let delta = build_wal_subsystem_delta(
+                    self.chain,
+                    block_number,
+                    block_hash_bytes,
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                    &self.pending_subsystem_dirty,
+                    Some(&block_dirty),
+                );
+                let write = WalSubsystemWrite::Incremental(&delta);
+                if force_durable {
+                    self.wal
+                        .commit_block_atomic_with_subsystem_write(&wal_input, Some(&write))
+                        .map(|(ckpt, barrier)| (ckpt, Some(barrier)))
+                } else {
+                    self.wal
+                        .commit_block_with_policy_and_subsystem_write(&wal_input, Some(&write))
+                }
+            }
+        } else if force_durable {
             self.wal
-                .commit_block_atomic_with_subsystem_state(
-                    &wal_input,
-                    subsystem_snapshot_opt.as_ref(),
-                )
+                .commit_block_atomic_with_subsystem_write(&wal_input, None)
                 .map(|(ckpt, barrier)| (ckpt, Some(barrier)))
         } else {
-            self.wal.commit_block_with_policy_and_subsystem_state(
-                &wal_input,
-                subsystem_snapshot_opt.as_ref(),
-            )
+            self.wal
+                .commit_block_with_policy_and_subsystem_write(&wal_input, None)
         };
         let (committed_ckpt, barrier_opt) = match commit_res {
             Ok(pair) => pair,
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1775,7 +2128,21 @@ impl ExExIndexerEngine {
             }
         };
         self.checkpoint = committed_ckpt;
-        self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+        self.sync_tracked_subsystem_epochs();
+        if barrier_opt.is_some() {
+            if need_sub_write {
+                self.pending_subsystem_dirty.clear();
+                self.pending_full_subsystem_sync = false;
+                self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+                self.last_persisted_disc_meta_epoch = self.discovery.meta_epoch();
+            }
+        } else if block_has_sub_delta {
+            self.pending_subsystem_dirty.record_undos(
+                &discovery_outcome.undo,
+                &bridge_outcome.undo,
+                &protocol_outcome.undo,
+            );
+        }
 
         // D1-06: Always pin active checkpoint snapshot; advance durable checkpoint pin ONLY when
         // a Durability::Immediate barrier was achieved!
@@ -1797,7 +2164,7 @@ impl ExExIndexerEngine {
             &discovery_outcome.events,
             core::iter::once((
                 block_number,
-                B256Bytes::from(frame.header.hash),
+                block_hash_bytes,
                 B256Bytes::from(frame.header.parent_hash),
                 touched_pool_ids,
                 &pool_undo.block_delta,
@@ -1824,22 +2191,36 @@ impl ExExIndexerEngine {
             .working_bridges
             .replace((bridge_epoch, next_bridges_arc));
         self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        if self.spare_bridges.is_some() {
+            self.pending_spare_bridge_keys = block_bridge_spare;
+        } else {
+            self.pending_spare_bridge_keys.clear();
+        }
         let old_protocols = self
             .working_protocols
             .replace((protocol_epoch, next_protocols_arc));
         self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        if self.spare_protocols.is_some() {
+            self.pending_spare_protocol_keys = block_proto_spare;
+        } else {
+            self.pending_spare_protocol_keys.clear();
+        }
 
-        Ok(IndexerStepOutcome {
-            finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
-            finished_block_to_emit: barrier_opt.map(|b| (b.block_number(), b.block_hash_b256())),
-            checkpoint: copy_checkpoint(&self.checkpoint),
-            published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
-            discovered_entities: discovery_outcome.events,
-            risk_signals,
-            warnings,
-            reorged_entity_keys: Vec::new(),
-            ch3_traces_executed,
-        })
+        Ok((
+            IndexerStepOutcome {
+                finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
+                finished_block_to_emit: barrier_opt
+                    .map(|b| (b.block_number(), b.block_hash_b256())),
+                checkpoint: copy_checkpoint(&self.checkpoint),
+                published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
+                discovered_entities: discovery_outcome.events,
+                risk_signals,
+                warnings,
+                reorged_entity_keys: Vec::new(),
+                ch3_traces_executed,
+            },
+            block_overlay,
+        ))
     }
 
     fn rollback_uncommitted_subsystems(
@@ -1852,6 +2233,7 @@ impl ExExIndexerEngine {
         let _ = self.discovery.apply_undo(discovery_undo);
         self.bridges.apply_undo(bridge_undo);
         self.protocols.apply_undo(protocol_undo);
+        self.sync_tracked_subsystem_epochs();
         if matches!(pool_index_rollback, PoolIndexRollback::Rebuild) {
             self.pool_addr_index = build_pool_addr_index(&self.working_pools);
         }
@@ -1859,7 +2241,7 @@ impl ExExIndexerEngine {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "two-phase crash-atomic revert: read-only WAL plan -> stage & fsync ancestor .rkyv FIRST -> single ACID WAL revert + subsystem snapshot -> swap & activate"
+        reason = "two-phase crash-atomic revert: read-only WAL plan -> O(delta) in-place subsystem unwind with redo guard -> stage & fsync ancestor .rkyv FIRST -> single ACID prepared WAL revert + keyed delta -> swap & activate"
     )]
     fn unwind_to_ancestor(
         &mut self,
@@ -1873,6 +2255,15 @@ impl ExExIndexerEngine {
         ),
         ExExIndexerError,
     > {
+        struct RevertCommitOutcome {
+            next_pools_arc: Arc<PoolSnapshot>,
+            next_bridges_arc: Arc<BridgeStateSnapshot>,
+            next_protocols_arc: Arc<ProtocolStateSnapshot>,
+            staged: crate::publisher::StagedPublication,
+            committed_ckpt: ExExCheckpoint,
+            wrote_sub: bool,
+        }
+
         // Phase 1 (D1-04): Read-only WAL validation & descending undo extraction WITHOUT deleting
         // any undo rows or moving the WAL checkpoint yet!
         let plan = self.wal.prepare_revert_blocks(
@@ -1880,27 +2271,65 @@ impl ExExIndexerEngine {
             target_block_number,
             expected_target_hash,
         )?;
+        self.detect_out_of_band_subsystem_mutations();
 
-        // Phase 2: Compute the exact unwound ancestor snapshots on staging copies without mutating
-        // `self.working_pools` (or subsystem state) until both `.rkyv` files AND the WAL revert
-        // transaction succeed! Avoids the full `rkyv` serialize+deserialize round-trip clone by
-        // reusing double-buffered `spare_pools` in-place when available or direct in-memory CoW
-        // `Arc::make_mut` otherwise.
-        let mut next_discovery = UniversalDiscoveryEngine::for_chain(self.chain);
-        next_discovery.restore_from_state_snapshot(self.discovery.state_snapshot());
-        let mut next_bridges = BridgeStateIndexer::for_chain(self.chain);
-        next_bridges.restore_from_full_state(self.bridges.full_state_snapshot());
-        let mut next_protocols =
-            ProtocolStateIndexer::new(self.chain, self.protocol_risk_thresholds);
-        next_protocols.restore_from_full_state(&self.protocols.full_state_snapshot());
+        // Phase 2: Compute unwound ancestor state with ZERO full-subsystem clones!
+        // Capture O(delta) redo records for any subsystem touched by `plan.entries_desc`, apply
+        // undos in-place, and roll back bit-for-bit on any Phase 2/3/4 error.
+        let disc_touched = plan
+            .entries_desc
+            .iter()
+            .any(|e| !is_disc_undo_empty(&e.discovery_undo));
+        let bridges_touched = plan.entries_desc.iter().any(|e| {
+            !e.bridge_undo.corridor_diffs.is_empty() || !e.bridge_undo.message_diffs.is_empty()
+        });
+        let protocols_touched = plan
+            .entries_desc
+            .iter()
+            .any(|e| !is_proto_undo_empty(&e.protocol_undo));
+
+        let disc_redo = disc_touched.then(|| {
+            self.discovery
+                .capture_unwind_redo(plan.entries_desc.iter().map(|e| &e.discovery_undo))
+        });
+        let bridge_redo = self
+            .bridges
+            .capture_unwind_redo(plan.entries_desc.iter().map(|e| &e.bridge_undo));
+        let proto_redo = self
+            .protocols
+            .capture_unwind_redo(plan.entries_desc.iter().map(|e| &e.protocol_undo));
 
         let mut reorged_entity_keys = Vec::new();
+        let mut revert_dirty = PendingSubsystemDirtyKeys::default();
+        let mut revert_bridge_spare = PendingBridgeSpareKeys::default();
+        let mut revert_proto_spare = PendingProtocolSpareKeys::default();
         for entry in &plan.entries_desc {
-            let disc_keys = next_discovery.apply_undo(&entry.discovery_undo);
-            reorged_entity_keys.extend(disc_keys);
-            next_bridges.apply_undo(&entry.bridge_undo);
-            next_protocols.apply_undo(&entry.protocol_undo);
+            if disc_touched {
+                let disc_keys = self.discovery.apply_undo(&entry.discovery_undo);
+                reorged_entity_keys.extend(disc_keys);
+            }
+            if bridges_touched {
+                self.bridges.apply_undo(&entry.bridge_undo);
+            }
+            if protocols_touched {
+                self.protocols.apply_undo(&entry.protocol_undo);
+            }
+            revert_dirty.record_undos(
+                &entry.discovery_undo,
+                &entry.bridge_undo,
+                &entry.protocol_undo,
+            );
+            revert_bridge_spare.record_undo(&entry.bridge_undo);
+            revert_proto_spare.record_undo(&entry.protocol_undo);
         }
+        self.bridges.set_head(
+            plan.restored_header.block_number,
+            plan.restored_header.block_hash,
+        );
+        self.protocols.set_head(
+            plan.restored_header.block_number,
+            plan.restored_header.block_hash,
+        );
 
         let expected_snap_header =
             block_header_to_snapshot_header(self.chain, plan.restored_header);
@@ -1911,84 +2340,56 @@ impl ExExIndexerEngine {
         let structural_unwound = last_structural_idx.is_some();
         let mut touched_revert_pids: Vec<PoolId> = Vec::new();
 
-        let mut next_pools_arc: Arc<PoolSnapshot> = if let Some(struct_idx) = last_structural_idx {
-            let pre_bytes = plan
-                .entries_desc
-                .get(struct_idx)
-                .and_then(|e| e.pool_undo.pre_block_snapshot_rkyv.as_deref())
-                .ok_or_else(|| {
-                    ExExIndexerError::WalOrCheckpointCorrupt(
-                        "missing structural pre-block snapshot bytes".to_owned(),
-                    )
-                })?;
-            let mut pools = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
-            for entry in plan.entries_desc.iter().skip(struct_idx.saturating_add(1)) {
-                apply_reverse_deltas(
-                    &mut pools,
-                    core::slice::from_ref(&entry.pool_undo.block_delta),
-                )?;
-                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                reverse_aux_delta_onto_snapshot(&mut pools, &aux)?;
-                pools.header = entry.pool_undo.prev_header;
-            }
-            Arc::new(pools)
-        } else if plan.entries_desc.is_empty() {
-            Arc::clone(&self.working_pools)
-        } else {
-            let mut reused_spare = false;
-            let mut pools_arc = if let Some(mut spare) = self.spare_pools.take() {
-                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
-                    let pending_len = self.pending_spare_deltas.len();
-                    let spare_block = spare_mut.header.block_number;
-                    if pending_len > 0
-                        && pending_len <= plan.entries_desc.len()
-                        && spare_block >= target_block_number
-                        && plan
-                            .entries_desc
-                            .get(pending_len.saturating_sub(1))
-                            .is_some_and(|e| e.pool_undo.prev_header == spare_mut.header)
-                    {
-                        for entry in plan.entries_desc.iter().take(pending_len) {
-                            let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                            collect_delta_touched_pool_ids(
-                                spare_mut,
-                                &entry.pool_undo.block_delta,
-                                &aux,
-                                &mut touched_revert_pids,
-                            );
-                        }
-                        for entry in plan.entries_desc.iter().skip(pending_len) {
-                            apply_reverse_deltas(
-                                spare_mut,
-                                core::slice::from_ref(&entry.pool_undo.block_delta),
-                            )?;
-                            let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                            reverse_aux_delta_onto_snapshot(spare_mut, &aux)?;
-                            collect_delta_touched_pool_ids(
-                                spare_mut,
-                                &entry.pool_undo.block_delta,
-                                &aux,
-                                &mut touched_revert_pids,
-                            );
-                            spare_mut.header = entry.pool_undo.prev_header;
-                        }
-                        self.pending_spare_deltas.clear();
-                        reused_spare = true;
-                        spare
-                    } else {
-                        let mut caught_up = true;
-                        for catchup in self.pending_spare_deltas.drain(..) {
-                            if apply_forward_delta(spare_mut, &catchup.block_delta).is_err()
-                                || forward_aux_delta_onto_snapshot(spare_mut, &catchup.aux_delta)
-                                    .is_err()
-                            {
-                                caught_up = false;
-                                break;
+        let revert_commit_res: Result<RevertCommitOutcome, ExExIndexerError> = (|| {
+            let mut next_pools_arc: Arc<PoolSnapshot> = if let Some(struct_idx) =
+                last_structural_idx
+            {
+                let pre_bytes = plan
+                    .entries_desc
+                    .get(struct_idx)
+                    .and_then(|e| e.pool_undo.pre_block_snapshot_rkyv.as_deref())
+                    .ok_or_else(|| {
+                        ExExIndexerError::WalOrCheckpointCorrupt(
+                            "missing structural pre-block snapshot bytes".to_owned(),
+                        )
+                    })?;
+                let mut pools = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
+                for entry in plan.entries_desc.iter().skip(struct_idx.saturating_add(1)) {
+                    apply_reverse_deltas(
+                        &mut pools,
+                        core::slice::from_ref(&entry.pool_undo.block_delta),
+                    )?;
+                    let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                    reverse_aux_delta_onto_snapshot(&mut pools, &aux)?;
+                    pools.header = entry.pool_undo.prev_header;
+                }
+                Arc::new(pools)
+            } else if plan.entries_desc.is_empty() {
+                Arc::clone(&self.working_pools)
+            } else {
+                let mut reused_spare = false;
+                let mut pools_arc = if let Some(mut spare) = self.spare_pools.take() {
+                    if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                        let pending_len = self.pending_spare_deltas.len();
+                        let spare_block = spare_mut.header.block_number;
+                        if pending_len > 0
+                            && pending_len <= plan.entries_desc.len()
+                            && spare_block >= target_block_number
+                            && plan
+                                .entries_desc
+                                .get(pending_len.saturating_sub(1))
+                                .is_some_and(|e| e.pool_undo.prev_header == spare_mut.header)
+                        {
+                            for entry in plan.entries_desc.iter().take(pending_len) {
+                                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                                collect_delta_touched_pool_ids(
+                                    spare_mut,
+                                    &entry.pool_undo.block_delta,
+                                    &aux,
+                                    &mut touched_revert_pids,
+                                );
                             }
-                            spare_mut.header = catchup.next_header;
-                        }
-                        if caught_up && spare_mut.header == self.working_pools.header {
-                            for entry in &plan.entries_desc {
+                            for entry in plan.entries_desc.iter().skip(pending_len) {
                                 apply_reverse_deltas(
                                     spare_mut,
                                     core::slice::from_ref(&entry.pool_undo.block_delta),
@@ -2003,115 +2404,243 @@ impl ExExIndexerEngine {
                                 );
                                 spare_mut.header = entry.pool_undo.prev_header;
                             }
+                            self.pending_spare_deltas.clear();
                             reused_spare = true;
                             spare
                         } else {
-                            self.pending_spare_deltas.clear();
-                            Arc::clone(&self.working_pools)
+                            let mut caught_up = true;
+                            for catchup in self.pending_spare_deltas.drain(..) {
+                                if apply_forward_delta(spare_mut, &catchup.block_delta).is_err()
+                                    || forward_aux_delta_onto_snapshot(
+                                        spare_mut,
+                                        &catchup.aux_delta,
+                                    )
+                                    .is_err()
+                                {
+                                    caught_up = false;
+                                    break;
+                                }
+                                spare_mut.header = catchup.next_header;
+                            }
+                            if caught_up && spare_mut.header == self.working_pools.header {
+                                for entry in &plan.entries_desc {
+                                    apply_reverse_deltas(
+                                        spare_mut,
+                                        core::slice::from_ref(&entry.pool_undo.block_delta),
+                                    )?;
+                                    let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                                    reverse_aux_delta_onto_snapshot(spare_mut, &aux)?;
+                                    collect_delta_touched_pool_ids(
+                                        spare_mut,
+                                        &entry.pool_undo.block_delta,
+                                        &aux,
+                                        &mut touched_revert_pids,
+                                    );
+                                    spare_mut.header = entry.pool_undo.prev_header;
+                                }
+                                reused_spare = true;
+                                spare
+                            } else {
+                                self.pending_spare_deltas.clear();
+                                Arc::clone(&self.working_pools)
+                            }
                         }
+                    } else {
+                        self.pending_spare_deltas.clear();
+                        Arc::clone(&self.working_pools)
                     }
                 } else {
                     self.pending_spare_deltas.clear();
                     Arc::clone(&self.working_pools)
+                };
+
+                if !reused_spare {
+                    let pools_mut = Arc::make_mut(&mut pools_arc);
+                    for entry in &plan.entries_desc {
+                        apply_reverse_deltas(
+                            pools_mut,
+                            core::slice::from_ref(&entry.pool_undo.block_delta),
+                        )?;
+                        let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                        reverse_aux_delta_onto_snapshot(pools_mut, &aux)?;
+                        collect_delta_touched_pool_ids(
+                            pools_mut,
+                            &entry.pool_undo.block_delta,
+                            &aux,
+                            &mut touched_revert_pids,
+                        );
+                        pools_mut.header = entry.pool_undo.prev_header;
+                    }
                 }
-            } else {
-                self.pending_spare_deltas.clear();
-                Arc::clone(&self.working_pools)
+                pools_arc
             };
 
-            if !reused_spare {
-                let pools_mut = Arc::make_mut(&mut pools_arc);
-                for entry in &plan.entries_desc {
-                    apply_reverse_deltas(
-                        pools_mut,
-                        core::slice::from_ref(&entry.pool_undo.block_delta),
-                    )?;
-                    let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                    reverse_aux_delta_onto_snapshot(pools_mut, &aux)?;
-                    collect_delta_touched_pool_ids(
-                        pools_mut,
-                        &entry.pool_undo.block_delta,
-                        &aux,
-                        &mut touched_revert_pids,
-                    );
-                    pools_mut.header = entry.pool_undo.prev_header;
-                }
+            if structural_unwound {
+                PoolSnapshotMutator::finalize_and_validate(
+                    Arc::make_mut(&mut next_pools_arc),
+                    expected_snap_header,
+                )?;
+            } else if !plan.entries_desc.is_empty() {
+                PoolSnapshotMutator::finalize_and_validate_incremental(
+                    Arc::make_mut(&mut next_pools_arc),
+                    expected_snap_header,
+                    &touched_revert_pids,
+                )?;
             }
-            pools_arc
+
+            let next_bridges_arc = self.acquire_next_bridges_arc(
+                plan.restored_header.block_number,
+                plan.restored_header.block_hash,
+                &revert_bridge_spare.corridors,
+                &revert_bridge_spare.messages,
+            );
+            let next_protocols_arc = self.acquire_next_protocols_arc(
+                plan.restored_header.block_number,
+                plan.restored_header.block_hash,
+                &revert_proto_spare,
+            );
+
+            // Phase 3 (D1-04): Stage & fsync the NEW ancestor `.rkyv` files to disk FIRST!
+            let staged = self.publisher.stage_publication_with_delta_digest(
+                self.chain,
+                Arc::clone(&next_pools_arc),
+                Arc::clone(&next_bridges_arc),
+                Arc::clone(&next_protocols_arc),
+                SnapshotDiskPolicy::ForceWrite,
+                PoolValidationState::Validated,
+                None,
+            )?;
+
+            // Phase 4 (D1-04 + D1-05): Commit ONE Durability::Immediate WAL transaction reusing
+            // the already-validated `plan` (zero double WAL decode!) and persisting only O(delta)
+            // keyed subsystem rows!
+            let need_sub_write = self.pending_full_subsystem_sync
+                || !self.pending_subsystem_dirty.is_empty()
+                || !revert_dirty.is_empty()
+                || self.current_subsystem_epochs() != self.last_persisted_subsystem_epochs
+                || self.discovery.meta_epoch() != self.last_persisted_disc_meta_epoch;
+            let committed_ckpt = if need_sub_write {
+                if self.pending_full_subsystem_sync {
+                    let full = build_subsystem_state_snapshot(
+                        self.chain,
+                        plan.restored_header.block_number,
+                        plan.restored_header.block_hash,
+                        &self.discovery,
+                        &self.bridges,
+                        &self.protocols,
+                    );
+                    let meta = build_subsystem_meta_snapshot(
+                        self.chain,
+                        plan.restored_header.block_number,
+                        plan.restored_header.block_hash,
+                        &self.discovery,
+                        &self.bridges,
+                        &self.protocols,
+                    );
+                    let write = WalSubsystemWrite::FullKeyed {
+                        full: &full,
+                        meta: &meta,
+                    };
+                    self.wal.commit_prepared_revert_with_subsystem_write(
+                        self.chain,
+                        &plan,
+                        expected_target_hash,
+                        &staged.header().rkyv_snapshot_path,
+                        Some(&write),
+                    )?
+                } else {
+                    let delta = build_wal_subsystem_delta(
+                        self.chain,
+                        plan.restored_header.block_number,
+                        plan.restored_header.block_hash,
+                        &self.discovery,
+                        &self.bridges,
+                        &self.protocols,
+                        &self.pending_subsystem_dirty,
+                        Some(&revert_dirty),
+                    );
+                    let write = WalSubsystemWrite::Incremental(&delta);
+                    self.wal.commit_prepared_revert_with_subsystem_write(
+                        self.chain,
+                        &plan,
+                        expected_target_hash,
+                        &staged.header().rkyv_snapshot_path,
+                        Some(&write),
+                    )?
+                }
+            } else {
+                self.wal.commit_prepared_revert_with_subsystem_write(
+                    self.chain,
+                    &plan,
+                    expected_target_hash,
+                    &staged.header().rkyv_snapshot_path,
+                    None,
+                )?
+            };
+
+            Ok(RevertCommitOutcome {
+                next_pools_arc,
+                next_bridges_arc,
+                next_protocols_arc,
+                staged,
+                committed_ckpt,
+                wrote_sub: need_sub_write,
+            })
+        })();
+
+        let RevertCommitOutcome {
+            next_pools_arc,
+            next_bridges_arc,
+            next_protocols_arc,
+            staged,
+            committed_ckpt,
+            wrote_sub,
+        } = match revert_commit_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(redo) = disc_redo {
+                    self.discovery.apply_unwind_redo(redo);
+                }
+                self.bridges.apply_unwind_redo(bridge_redo);
+                self.protocols.apply_unwind_redo(proto_redo);
+                self.sync_tracked_subsystem_epochs();
+                return Err(err);
+            }
         };
-
-        if structural_unwound {
-            PoolSnapshotMutator::finalize_and_validate(
-                Arc::make_mut(&mut next_pools_arc),
-                expected_snap_header,
-            )?;
-        } else if !plan.entries_desc.is_empty() {
-            PoolSnapshotMutator::finalize_and_validate_incremental(
-                Arc::make_mut(&mut next_pools_arc),
-                expected_snap_header,
-                &touched_revert_pids,
-            )?;
-        }
-        next_bridges.set_head(
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-        );
-        next_protocols.set_head(
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-        );
-
-        let unwound_subsystems = build_subsystem_state_snapshot(
-            self.chain,
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-            &next_discovery,
-            &next_bridges,
-            &next_protocols,
-        );
-
-        // Phase 3 (D1-04): Stage & fsync the NEW ancestor `.rkyv` files to disk FIRST!
-        // If a crash happens before Phase 4, the WAL still points to the old tip (pinned by D1-06)
-        // with all undo rows intact!
-        let staged = self.publisher.stage_publication_with_delta_digest(
-            self.chain,
-            Arc::clone(&next_pools_arc),
-            Arc::new(next_bridges.snapshot()),
-            Arc::new(next_protocols.snapshot()),
-            SnapshotDiskPolicy::ForceWrite,
-            PoolValidationState::Validated,
-            None,
-        )?;
-
-        // Phase 4 (D1-04 + D1-05): Commit ONE Durability::Immediate WAL transaction deleting the
-        // reverted undo rows, updating exex_checkpoints to the already-fsynced ancestor `.rkyv`
-        // path, AND persisting the unwound subsystem state!
-        let bundle = self.wal.revert_blocks_atomic_with_subsystem_state(
-            self.chain,
-            target_block_number,
-            expected_target_hash,
-            &staged.header().rkyv_snapshot_path,
-            Some(&unwound_subsystems),
-        )?;
 
         // Phase 5: Commit in-memory state, pin the durable ancestor snapshot path, activate live
         // readers, and broadcast non-droppable EntityReorged on lane_id = 0!
         self.spare_pools = None;
         self.pending_spare_deltas.clear();
-        self.working_bridges = None;
-        self.spare_bridges = None;
-        self.working_protocols = None;
-        self.spare_protocols = None;
         self.working_pools = next_pools_arc;
-        self.discovery = next_discovery;
-        self.bridges = next_bridges;
-        self.protocols = next_protocols;
-        self.checkpoint = bundle.checkpoint;
-        self.last_persisted_subsystem_epochs = (
-            self.discovery.state_epoch(),
-            self.bridges.state_epoch(),
-            self.protocols.state_epoch(),
-        );
+        let bridge_epoch = self.bridges.state_epoch();
+        let old_bridges = self
+            .working_bridges
+            .replace((bridge_epoch, next_bridges_arc));
+        self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        if self.spare_bridges.is_some() {
+            self.pending_spare_bridge_keys = revert_bridge_spare;
+        } else {
+            self.pending_spare_bridge_keys.clear();
+        }
+        let protocol_epoch = self.protocols.state_epoch();
+        let old_protocols = self
+            .working_protocols
+            .replace((protocol_epoch, next_protocols_arc));
+        self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        if self.spare_protocols.is_some() {
+            self.pending_spare_protocol_keys = revert_proto_spare;
+        } else {
+            self.pending_spare_protocol_keys.clear();
+        }
+        self.checkpoint = committed_ckpt;
+        self.sync_tracked_subsystem_epochs();
+        if wrote_sub {
+            self.pending_subsystem_dirty.clear();
+            self.pending_full_subsystem_sync = false;
+            self.last_persisted_subsystem_epochs = self.tracked_subsystem_epochs;
+            self.last_persisted_disc_meta_epoch = self.discovery.meta_epoch();
+        }
         if structural_unwound {
             self.pool_addr_index = build_pool_addr_index(&self.working_pools);
         }
@@ -2126,8 +2655,8 @@ impl ExExIndexerEngine {
         event_entity_keys.extend_from_slice(&reorged_entity_keys);
         let reorg_event = IndexerIpcEvent::EntityReorged {
             chain_id: self.chain.chain_id().0,
-            reverted_to_block: bundle.restored_header.block_number,
-            reverted_to_hash: bundle.restored_header.block_hash,
+            reverted_to_block: plan.restored_header.block_number,
+            reverted_to_hash: plan.restored_header.block_hash,
             entity_keys: event_entity_keys,
         };
         let _ = self.publisher.broadcast_event(&Arc::new(reorg_event));
@@ -2285,6 +2814,370 @@ fn accumulate_step_outcome(combined: &mut IndexerStepOutcome, step: IndexerStepO
     combined.ch3_traces_executed = combined
         .ch3_traces_executed
         .saturating_add(step.ch3_traces_executed);
+}
+
+const MAX_SPARE_SUBSYSTEM_CATCHUP_KEYS: usize = 64;
+
+#[derive(Debug, Default)]
+struct PendingBridgeSpareKeys {
+    corridors: Vec<B256>,
+    messages: Vec<B256>,
+}
+
+impl PendingBridgeSpareKeys {
+    fn record_undo(&mut self, undo: &crate::bridges::BridgeBlockUndo) {
+        for (k, _) in &undo.corridor_diffs {
+            self.corridors.push(k.to_b256());
+        }
+        for (k, _) in &undo.message_diffs {
+            self.messages.push(k.to_b256());
+        }
+    }
+
+    const fn total_len(&self) -> usize {
+        self.corridors.len().saturating_add(self.messages.len())
+    }
+
+    fn clear(&mut self) {
+        self.corridors.clear();
+        self.messages.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingProtocolSpareKeys {
+    lending: Vec<B256>,
+    vaults: Vec<Address>,
+    gauges: Vec<Address>,
+    oracles: Vec<B256>,
+    timelocks: Vec<B256>,
+}
+
+impl PendingProtocolSpareKeys {
+    fn record_undo(&mut self, undo: &crate::protocols::ProtocolBlockUndo) {
+        for (k, _) in &undo.lending_diffs {
+            self.lending.push(k.to_b256());
+        }
+        for (a, _) in &undo.vault_diffs {
+            self.vaults.push(a.to_address());
+        }
+        for (a, _) in &undo.gauge_diffs {
+            self.gauges.push(a.to_address());
+        }
+        for (k, _) in &undo.oracle_diffs {
+            self.oracles.push(k.to_b256());
+        }
+        for (k, _) in &undo.timelock_diffs {
+            self.timelocks.push(k.to_b256());
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.lending.is_empty()
+            && self.vaults.is_empty()
+            && self.gauges.is_empty()
+            && self.oracles.is_empty()
+            && self.timelocks.is_empty()
+    }
+
+    const fn total_len(&self) -> usize {
+        self.lending
+            .len()
+            .saturating_add(self.vaults.len())
+            .saturating_add(self.gauges.len())
+            .saturating_add(self.oracles.len())
+            .saturating_add(self.timelocks.len())
+    }
+
+    fn clear(&mut self) {
+        self.lending.clear();
+        self.vaults.clear();
+        self.gauges.clear();
+        self.oracles.clear();
+        self.timelocks.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingSubsystemDirtyKeys {
+    disc_entities: HashSet<B256>,
+    disc_rejected: HashSet<Address>,
+    bridge_corridors: HashSet<B256>,
+    bridge_messages: HashSet<B256>,
+    proto_lending: HashSet<B256>,
+    proto_vaults: HashSet<Address>,
+    proto_gauges: HashSet<Address>,
+    proto_oracles: HashSet<B256>,
+    proto_timelocks: HashSet<B256>,
+    meta_dirty: bool,
+}
+
+impl PendingSubsystemDirtyKeys {
+    fn is_empty(&self) -> bool {
+        !self.meta_dirty
+            && self.disc_entities.is_empty()
+            && self.disc_rejected.is_empty()
+            && self.bridge_corridors.is_empty()
+            && self.bridge_messages.is_empty()
+            && self.proto_lending.is_empty()
+            && self.proto_vaults.is_empty()
+            && self.proto_gauges.is_empty()
+            && self.proto_oracles.is_empty()
+            && self.proto_timelocks.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.disc_entities.clear();
+        self.disc_rejected.clear();
+        self.bridge_corridors.clear();
+        self.bridge_messages.clear();
+        self.proto_lending.clear();
+        self.proto_vaults.clear();
+        self.proto_gauges.clear();
+        self.proto_oracles.clear();
+        self.proto_timelocks.clear();
+        self.meta_dirty = false;
+    }
+
+    fn record_undos(
+        &mut self,
+        disc: &crate::discovery::DiscoveryBlockUndo,
+        bridge: &crate::bridges::BridgeBlockUndo,
+        proto: &crate::protocols::ProtocolBlockUndo,
+    ) {
+        for k in &disc.inserted_entity_keys {
+            self.disc_entities.insert(k.to_b256());
+        }
+        for (k, _) in &disc.overwritten_entities {
+            self.disc_entities.insert(k.to_b256());
+        }
+        for a in &disc.inserted_rejections {
+            self.disc_rejected.insert(a.to_address());
+        }
+        if !disc.inserted_factories.is_empty() || !disc.overwritten_proxy_bindings.is_empty() {
+            self.meta_dirty = true;
+        }
+        for (k, _) in &bridge.corridor_diffs {
+            self.bridge_corridors.insert(k.to_b256());
+        }
+        for (k, _) in &bridge.message_diffs {
+            self.bridge_messages.insert(k.to_b256());
+        }
+        for (k, _) in &proto.lending_diffs {
+            self.proto_lending.insert(k.to_b256());
+        }
+        for (a, _) in &proto.vault_diffs {
+            self.proto_vaults.insert(a.to_address());
+        }
+        for (a, _) in &proto.gauge_diffs {
+            self.proto_gauges.insert(a.to_address());
+        }
+        for (k, _) in &proto.oracle_diffs {
+            self.proto_oracles.insert(k.to_b256());
+        }
+        for (k, _) in &proto.timelock_diffs {
+            self.proto_timelocks.insert(k.to_b256());
+        }
+    }
+}
+
+#[inline]
+const fn is_disc_undo_empty(u: &crate::discovery::DiscoveryBlockUndo) -> bool {
+    u.inserted_entity_keys.is_empty()
+        && u.overwritten_entities.is_empty()
+        && u.inserted_factories.is_empty()
+        && u.inserted_rejections.is_empty()
+        && u.overwritten_proxy_bindings.is_empty()
+}
+
+#[inline]
+const fn is_proto_undo_empty(u: &crate::protocols::ProtocolBlockUndo) -> bool {
+    u.lending_diffs.is_empty()
+        && u.vault_diffs.is_empty()
+        && u.gauge_diffs.is_empty()
+        && u.oracle_diffs.is_empty()
+        && u.timelock_diffs.is_empty()
+}
+
+fn build_subsystem_meta_snapshot(
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256Bytes,
+    discovery: &UniversalDiscoveryEngine,
+    bridges: &BridgeStateIndexer,
+    protocols: &ProtocolStateIndexer,
+) -> ExExSubsystemMetaSnapshot {
+    ExExSubsystemMetaSnapshot {
+        chain_id: chain.chain_id().0,
+        block_number,
+        block_hash,
+        discovery: discovery.meta_snapshot(),
+        bridges: bridges.meta_snapshot(),
+        protocols: protocols.meta_snapshot(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "materializes borrowed O(delta) keyed subsystem upserts/deletes from pending + current dirty key sets"
+)]
+fn build_wal_subsystem_delta<'a>(
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256Bytes,
+    discovery: &'a UniversalDiscoveryEngine,
+    bridges: &BridgeStateIndexer,
+    protocols: &ProtocolStateIndexer,
+    pending: &PendingSubsystemDirtyKeys,
+    extra: Option<&PendingSubsystemDirtyKeys>,
+) -> WalSubsystemDelta<'a> {
+    let mut delta = WalSubsystemDelta {
+        meta: Some(build_subsystem_meta_snapshot(
+            chain,
+            block_number,
+            block_hash,
+            discovery,
+            bridges,
+            protocols,
+        )),
+        ..WalSubsystemDelta::default()
+    };
+
+    let mut seen_b256: HashSet<B256> = HashSet::new();
+    let mut seen_addr: HashSet<Address> = HashSet::new();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.disc_entities {
+            if seen_b256.insert(k) {
+                match discovery.entity_record(k) {
+                    Some(rec) => delta.disc_entities_upserts.push((k.0, rec)),
+                    None => delta.disc_entities_deletes.push(k.0),
+                }
+            }
+        }
+    }
+    seen_b256.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &a in &src.disc_rejected {
+            if seen_addr.insert(a) {
+                match discovery.rejected_record(a) {
+                    Some(rec) => delta.disc_rejected_upserts.push((a.0.0, rec)),
+                    None => delta.disc_rejected_deletes.push(a.0.0),
+                }
+            }
+        }
+    }
+    seen_addr.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.bridge_corridors {
+            if seen_b256.insert(k) {
+                match bridges.corridor_by_key(k) {
+                    Some(val) => delta.bridge_corridors_upserts.push((k.0, val)),
+                    None => delta.bridge_corridors_deletes.push(k.0),
+                }
+            }
+        }
+    }
+    seen_b256.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.bridge_messages {
+            if seen_b256.insert(k) {
+                match bridges.message_by_key(k) {
+                    Some(val) => delta.bridge_messages_upserts.push((k.0, val)),
+                    None => delta.bridge_messages_deletes.push(k.0),
+                }
+            }
+        }
+    }
+    seen_b256.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.proto_lending {
+            if seen_b256.insert(k) {
+                match protocols.lending_by_key(k) {
+                    Some(val) => delta.proto_lending_upserts.push((k.0, val)),
+                    None => delta.proto_lending_deletes.push(k.0),
+                }
+            }
+        }
+    }
+    seen_b256.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &a in &src.proto_vaults {
+            if seen_addr.insert(a) {
+                match protocols.vault_by_addr(a) {
+                    Some(val) => delta.proto_vaults_upserts.push((a.0.0, val)),
+                    None => delta.proto_vaults_deletes.push(a.0.0),
+                }
+            }
+        }
+    }
+    seen_addr.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &a in &src.proto_gauges {
+            if seen_addr.insert(a) {
+                match protocols.gauge_by_addr(a) {
+                    Some(val) => delta.proto_gauges_upserts.push((a.0.0, val)),
+                    None => delta.proto_gauges_deletes.push(a.0.0),
+                }
+            }
+        }
+    }
+    seen_addr.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.proto_oracles {
+            if seen_b256.insert(k) {
+                match protocols.oracle_by_key(k) {
+                    Some(val) => delta.proto_oracles_upserts.push((k.0, val)),
+                    None => delta.proto_oracles_deletes.push(k.0),
+                }
+            }
+        }
+    }
+    seen_b256.clear();
+
+    for src in core::iter::once(pending).chain(extra) {
+        for &k in &src.proto_timelocks {
+            if seen_b256.insert(k) {
+                match protocols.timelock_by_key(k) {
+                    Some(val) => delta.proto_timelocks_upserts.push((k.0, val)),
+                    None => delta.proto_timelocks_deletes.push(k.0),
+                }
+            }
+        }
+    }
+
+    delta
+}
+
+fn hydrate_discovered_amm_records_with_reader(
+    reader: Option<&CanonicalStateReader>,
+    prior_overlay: Option<&CoWStateDelta>,
+    block_overlay: &CoWStateDelta,
+    snapshot: &PoolSnapshot,
+    frame: &CanonicalBlockFrame,
+    records: &mut [(B256, crate::discovery::DiscoveredEntityRecord)],
+) {
+    if let Some(state_reader) = reader {
+        let post_state =
+            LayeredOverlayDb::with_layers(state_reader, prior_overlay, None, Some(block_overlay));
+        hydrate_discovered_amm_records(snapshot, frame, &post_state, records);
+    } else {
+        let fallback_base = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let post_state =
+            LayeredOverlayDb::with_layers(&fallback_base, prior_overlay, None, Some(block_overlay));
+        hydrate_discovered_amm_records(snapshot, frame, &post_state, records);
+    }
 }
 
 fn build_subsystem_state_snapshot(
@@ -2566,35 +3459,35 @@ fn watch_discovered_entity_recorded(
             ..
         } => {
             let addr = address.to_address();
-            if watch_sets.watched_pools.insert(addr) {
+            if watch_sets.insert_watched_pool(addr) {
                 undo_log.push((WatchSetBucket::Pool, addr));
             }
-            if singleton_pool_id.is_some() && watch_sets.transient_singletons.insert(addr) {
+            if singleton_pool_id.is_some() && watch_sets.insert_transient_singleton(addr) {
                 undo_log.push((WatchSetBucket::TransientSingleton, addr));
             }
         }
         DiscoveredEntityKind::BridgeContract { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_bridges.insert(addr) {
+            if watch_sets.insert_watched_bridge(addr) {
                 undo_log.push((WatchSetBucket::Bridge, addr));
             }
         }
         DiscoveredEntityKind::LendingMarket { market_address, .. } => {
             let addr = market_address.to_address();
-            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+            if watch_sets.insert_watched_protocol_or_proxy(addr) {
                 undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
             }
         }
         DiscoveredEntityKind::VaultContract { address, .. }
         | DiscoveredEntityKind::GovernanceOrTimelock { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+            if watch_sets.insert_watched_protocol_or_proxy(addr) {
                 undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
             }
         }
         DiscoveredEntityKind::OracleFeed { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_oracles.insert(addr) {
+            if watch_sets.insert_watched_oracle(addr) {
                 undo_log.push((WatchSetBucket::Oracle, addr));
             }
         }
@@ -2615,23 +3508,22 @@ fn rollback_watch_set_insertions(
     for &(bucket, addr) in slice.iter().rev() {
         match bucket {
             WatchSetBucket::Pool => {
-                watch_sets.watched_pools.remove(&addr);
+                watch_sets.remove_watched_pool(addr);
             }
             WatchSetBucket::TransientSingleton => {
-                watch_sets.transient_singletons.remove(&addr);
+                watch_sets.remove_transient_singleton(addr);
             }
             WatchSetBucket::Bridge => {
-                watch_sets.watched_bridges.remove(&addr);
+                watch_sets.remove_watched_bridge(addr);
             }
             WatchSetBucket::ProtocolOrProxy => {
-                watch_sets.watched_protocols_and_proxies.remove(&addr);
+                watch_sets.remove_watched_protocol_or_proxy(addr);
             }
             WatchSetBucket::Oracle => {
-                watch_sets.watched_oracles.remove(&addr);
+                watch_sets.remove_watched_oracle(addr);
             }
         }
     }
-    watch_sets.rebuild_addr_flags();
 }
 
 fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &DiscoveredEntityKind) {
@@ -2641,33 +3533,218 @@ fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &Discov
             singleton_pool_id,
             ..
         } => {
-            watch_sets.watched_pools.insert(address.to_address());
+            let addr = address.to_address();
+            let _ = watch_sets.insert_watched_pool(addr);
             if singleton_pool_id.is_some() {
-                watch_sets.transient_singletons.insert(address.to_address());
+                let _ = watch_sets.insert_transient_singleton(addr);
             }
         }
         DiscoveredEntityKind::BridgeContract { address, .. } => {
-            watch_sets.watched_bridges.insert(address.to_address());
+            let _ = watch_sets.insert_watched_bridge(address.to_address());
         }
         DiscoveredEntityKind::LendingMarket { market_address, .. } => {
-            watch_sets
-                .watched_protocols_and_proxies
-                .insert(market_address.to_address());
+            let _ = watch_sets.insert_watched_protocol_or_proxy(market_address.to_address());
         }
         DiscoveredEntityKind::VaultContract { address, .. }
         | DiscoveredEntityKind::GovernanceOrTimelock { address, .. } => {
-            watch_sets
-                .watched_protocols_and_proxies
-                .insert(address.to_address());
+            let _ = watch_sets.insert_watched_protocol_or_proxy(address.to_address());
         }
         DiscoveredEntityKind::OracleFeed { address, .. } => {
-            watch_sets.watched_oracles.insert(address.to_address());
+            let _ = watch_sets.insert_watched_oracle(address.to_address());
         }
     }
 }
 
 type PoolIndexEntry = (PoolKindTag, u32, PoolId);
 type TouchedStorageMap = HashMap<(Address, alloy_primitives::U256), alloy_primitives::U256>;
+
+/// Cumulative multi-block prior-state overlay that avoids building/merging full-block
+/// [`CoWStateDelta`] maps across non-pool contracts on Tier-A bursts.
+///
+/// Maintains exact EIP-161 / `Destroyed*` / latest-write-wins state for addresses in
+/// `pool_addr_index` plus deployed bytecode references, and materializes the full cumulative
+/// [`CoWStateDelta`] lazily ONLY if a subsequent block triggers Channel-3 replay, Tier-B EVM
+/// materialization, or structural AMM hydration.
+struct LazyPriorOverlay<'t> {
+    materialized: Option<CoWStateDelta>,
+    pending_diffs: Vec<&'t BundleDiffView>,
+    all_diffs: Vec<&'t BundleDiffView>,
+    pool_accounts: HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
+    pool_wiped_storage: HashSet<Address>,
+    pool_storage: HashMap<Address, HashMap<alloy_primitives::U256, alloy_primitives::U256>>,
+    deployed_code_refs: Vec<(usize, usize)>,
+}
+
+impl<'t> LazyPriorOverlay<'t> {
+    fn new() -> Self {
+        Self {
+            materialized: None,
+            pending_diffs: Vec::new(),
+            all_diffs: Vec::new(),
+            pool_accounts: HashMap::new(),
+            pool_wiped_storage: HashSet::new(),
+            pool_storage: HashMap::new(),
+            deployed_code_refs: Vec::new(),
+        }
+    }
+
+    fn push_diff(
+        &mut self,
+        diff: &'t BundleDiffView,
+        already_built: Option<CoWStateDelta>,
+        pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+    ) {
+        use hpm_exex_core::AccountTransitionKind;
+        use hpm_sim::SimAccountInfo;
+
+        if let Some(acc) = self.materialized.as_mut() {
+            let owned = already_built.unwrap_or_else(|| diff.to_cow_state_delta());
+            acc.merge_owned(owned);
+            return;
+        }
+        if let Some(delta) = already_built {
+            if self.pending_diffs.is_empty() {
+                self.materialized = Some(delta);
+            } else {
+                let _ = self.ensure_materialized();
+                if let Some(acc) = self.materialized.as_mut() {
+                    acc.merge_owned(delta);
+                } else {
+                    self.materialized = Some(delta);
+                }
+            }
+            return;
+        }
+
+        let diff_idx = self.all_diffs.len();
+        self.all_diffs.push(diff);
+        self.pending_diffs.push(diff);
+
+        for code_idx in 0..diff.deployed_codes.len() {
+            self.deployed_code_refs.push((diff_idx, code_idx));
+        }
+
+        for acct in &diff.account_diffs {
+            if !pool_addr_index.contains_key(&AddressBytes::from(acct.address)) {
+                continue;
+            }
+            match acct.status {
+                AccountTransitionKind::Destroyed | AccountTransitionKind::DestroyedAgain => {
+                    self.pool_accounts.insert(acct.address, None);
+                    self.pool_wiped_storage.insert(acct.address);
+                    self.pool_storage.remove(&acct.address);
+                }
+                AccountTransitionKind::DestroyedChanged => {
+                    self.pool_wiped_storage.insert(acct.address);
+                    self.pool_storage.remove(&acct.address);
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        self.pool_accounts.insert(acct.address, None);
+                    } else {
+                        self.pool_accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+                AccountTransitionKind::Changed | AccountTransitionKind::Created => {
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        self.pool_accounts.insert(acct.address, None);
+                        self.pool_wiped_storage.insert(acct.address);
+                        self.pool_storage.remove(&acct.address);
+                    } else {
+                        self.pool_accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+
+        for slot in &diff.storage_diffs {
+            if !pool_addr_index.contains_key(&AddressBytes::from(slot.address)) {
+                continue;
+            }
+            self.pool_storage
+                .entry(slot.address)
+                .or_default()
+                .insert(slot.slot, slot.next_value);
+        }
+    }
+
+    fn ensure_materialized(&mut self) -> Option<&CoWStateDelta> {
+        if !self.pending_diffs.is_empty() {
+            for diff in self.pending_diffs.drain(..) {
+                let block_delta = diff.to_cow_state_delta();
+                match self.materialized.as_mut() {
+                    Some(acc) => acc.merge_owned(block_delta),
+                    None => self.materialized = Some(block_delta),
+                }
+            }
+            self.pool_accounts.clear();
+            self.pool_wiped_storage.clear();
+            self.pool_storage.clear();
+            self.deployed_code_refs.clear();
+            self.all_diffs.clear();
+        }
+        self.materialized.as_ref()
+    }
+
+    fn as_ref(&self) -> PriorOverlayRef<'_> {
+        self.materialized.as_ref().map_or_else(
+            || {
+                if self.pending_diffs.is_empty() {
+                    PriorOverlayRef::None
+                } else {
+                    PriorOverlayRef::PoolScoped {
+                        accounts: &self.pool_accounts,
+                        wiped_storage: &self.pool_wiped_storage,
+                        storage: &self.pool_storage,
+                        all_diffs: &self.all_diffs,
+                        deployed_code_refs: &self.deployed_code_refs,
+                    }
+                }
+            },
+            PriorOverlayRef::Full,
+        )
+    }
+}
+
+impl PriorOverlayProvider for LazyPriorOverlay<'_> {
+    fn materialize_prior_overlay(&mut self) -> Option<&CoWStateDelta> {
+        self.ensure_materialized()
+    }
+}
+
+enum PriorOverlayRef<'a> {
+    None,
+    Full(&'a CoWStateDelta),
+    PoolScoped {
+        accounts: &'a HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
+        wiped_storage: &'a HashSet<Address>,
+        storage: &'a HashMap<Address, HashMap<alloy_primitives::U256, alloy_primitives::U256>>,
+        all_diffs: &'a [&'a BundleDiffView],
+        deployed_code_refs: &'a [(usize, usize)],
+    },
+}
 
 /// Lightweight block-scoped post-state overlay covering strictly the tracked pools touched in the
 /// current block (`Tier-A` fast path).
@@ -2680,10 +3757,10 @@ type TouchedStorageMap = HashMap<(Address, alloy_primitives::U256), alloy_primit
 /// already built `block_overlay`), callers fall back cleanly to the full `CoWStateDelta`.
 struct TierATouchedOverlay<'a, B: SimStateRead> {
     base: &'a B,
-    prior_overlay: Option<&'a CoWStateDelta>,
+    prior_overlay: PriorOverlayRef<'a>,
     deployed_codes: &'a [hpm_exex_core::DeployedCodeDiff],
     accounts: HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
-    wiped_storage: hashbrown::HashSet<Address>,
+    wiped_storage: HashSet<Address>,
     storage: TouchedStorageMap,
 }
 
@@ -2719,7 +3796,7 @@ fn is_touched_pool_address(
 impl<'a, B: SimStateRead> TierATouchedOverlay<'a, B> {
     fn new(
         base: &'a B,
-        prior_overlay: Option<&'a CoWStateDelta>,
+        prior_overlay: PriorOverlayRef<'a>,
         diff: &'a BundleDiffView,
         touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
         storage: TouchedStorageMap,
@@ -2729,7 +3806,7 @@ impl<'a, B: SimStateRead> TierATouchedOverlay<'a, B> {
         use hpm_sim::SimAccountInfo;
 
         let mut accounts: HashMap<Address, Option<SimAccountInfo>> = HashMap::new();
-        let mut wiped_storage: hashbrown::HashSet<Address> = hashbrown::HashSet::new();
+        let mut wiped_storage: HashSet<Address> = HashSet::new();
 
         for acct in &diff.account_diffs {
             if !is_touched_pool_address(acct.address, touched_pools, pool_addr_index) {
@@ -2802,10 +3879,18 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
         if let Some(entry) = self.accounts.get(&address) {
             return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
         }
-        if let Some(prior) = self.prior_overlay
-            && let Some(entry) = prior.accounts.get(&address)
-        {
-            return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(entry) = prior.accounts.get(&address) {
+                    return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+                }
+            }
+            PriorOverlayRef::PoolScoped { accounts, .. } => {
+                if let Some(entry) = accounts.get(&address) {
+                    return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+                }
+            }
         }
         self.base.basic_account(address)
     }
@@ -2823,10 +3908,31 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
                 )));
             }
         }
-        if let Some(prior) = self.prior_overlay
-            && let Some(code) = prior.contracts.get(&code_hash)
-        {
-            return Ok(code.share());
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(code) = prior.contracts.get(&code_hash) {
+                    return Ok(code.share());
+                }
+            }
+            PriorOverlayRef::PoolScoped {
+                all_diffs,
+                deployed_code_refs,
+                ..
+            } => {
+                for &(diff_idx, code_idx) in deployed_code_refs.iter().rev() {
+                    if let Some(deployed) = all_diffs
+                        .get(diff_idx)
+                        .and_then(|d| d.deployed_codes.get(code_idx))
+                        && deployed.codehash == code_hash
+                        && alloy_primitives::keccak256(deployed.bytecode.as_ref()) == code_hash
+                    {
+                        return Ok(hpm_sim::SimBytecode::from_stored(Bytes::copy_from_slice(
+                            &deployed.bytecode,
+                        )));
+                    }
+                }
+            }
         }
         self.base.code_by_hash(code_hash)
     }
@@ -2845,24 +3951,46 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
         if !self.accounts.is_empty() && matches!(self.accounts.get(&address), Some(None)) {
             return Ok(alloy_primitives::U256::ZERO);
         }
-        if let Some(prior) = self.prior_overlay {
-            if let Some(acct_storage) = prior.storage.get(&address) {
-                if let Some(&value) = acct_storage.slots.get(&slot) {
-                    return Ok(value);
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(acct_storage) = prior.storage.get(&address) {
+                    if let Some(&value) = acct_storage.slots.get(&slot) {
+                        return Ok(value);
+                    }
+                    if acct_storage.wiped {
+                        return Ok(alloy_primitives::U256::ZERO);
+                    }
                 }
-                if acct_storage.wiped {
+                if !prior.accounts.is_empty() && matches!(prior.accounts.get(&address), Some(None))
+                {
                     return Ok(alloy_primitives::U256::ZERO);
                 }
             }
-            if !prior.accounts.is_empty() && matches!(prior.accounts.get(&address), Some(None)) {
-                return Ok(alloy_primitives::U256::ZERO);
+            PriorOverlayRef::PoolScoped {
+                accounts,
+                wiped_storage,
+                storage,
+                ..
+            } => {
+                if let Some(slots) = storage.get(&address)
+                    && let Some(&value) = slots.get(&slot)
+                {
+                    return Ok(value);
+                }
+                if wiped_storage.contains(&address) {
+                    return Ok(alloy_primitives::U256::ZERO);
+                }
+                if !accounts.is_empty() && matches!(accounts.get(&address), Some(None)) {
+                    return Ok(alloy_primitives::U256::ZERO);
+                }
             }
         }
         self.base.storage_at(address, slot)
     }
 
     fn block_hash(&self, number: u64) -> Result<B256, hpm_sim::SimError> {
-        if let Some(prior) = self.prior_overlay
+        if let PriorOverlayRef::Full(prior) = self.prior_overlay
             && let Some(&hash) = prior.block_hashes.get(&number)
         {
             return Ok(hash);
@@ -2902,7 +4030,7 @@ fn touched_pools_need_tier_b<B: SimStateRead>(
 )]
 fn materialize_touched_pools_for_block<B: SimStateRead>(
     base: &B,
-    prior_overlay: Option<&CoWStateDelta>,
+    prior_overlay: &mut LazyPriorOverlay<'_>,
     block_overlay: &mut Option<CoWStateDelta>,
     diff: &BundleDiffView,
     touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
@@ -2918,8 +4046,8 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
     touched_pool_ids: &mut Vec<u32>,
 ) -> Result<(), ExExIndexerError> {
     if let Some(overlay_ref) = block_overlay.as_ref() {
-        let post_state =
-            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        let prior_ref = prior_overlay.ensure_materialized();
+        let post_state = LayeredOverlayDb::with_layers(base, prior_ref, None, Some(overlay_ref));
         return materialize_touched_pools(
             decoders,
             discovery,
@@ -2936,7 +4064,7 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
 
     let tier_a_overlay = TierATouchedOverlay::new(
         base,
-        prior_overlay,
+        prior_overlay.as_ref(),
         diff,
         touched_pools,
         touched_storage,
@@ -2950,9 +4078,9 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
         frame.header.number,
     ) {
         drop(tier_a_overlay);
+        let prior_ref = prior_overlay.ensure_materialized();
         let overlay_ref = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
-        let post_state =
-            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        let post_state = LayeredOverlayDb::with_layers(base, prior_ref, None, Some(overlay_ref));
         return materialize_touched_pools(
             decoders,
             discovery,
@@ -3321,6 +4449,7 @@ fn decode_aligned_aux_delta(bytes: &[u8]) -> Result<ReversibleAuxiliaryDelta, Ex
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "startup recovery/initialization restoring pools, discovery, bridges, protocols, watch sets, and durable pins together"
 )]
 fn recover_or_init_pools(
@@ -3421,12 +4550,24 @@ fn recover_or_init_pools(
             bridges,
             protocols,
         );
-        let (ckpt, _barrier) = wal.commit_genesis_checkpoint_with_subsystem_state(
+        let initial_meta = build_subsystem_meta_snapshot(
+            chain,
+            anchor_header.block_number,
+            anchor_header.block_hash,
+            discovery,
+            bridges,
+            protocols,
+        );
+        let initial_write = WalSubsystemWrite::FullKeyed {
+            full: &initial_subsystems,
+            meta: &initial_meta,
+        };
+        let (ckpt, _barrier) = wal.commit_genesis_checkpoint_with_subsystem_write(
             chain,
             anchor_header,
             &staged.header().rkyv_snapshot_path,
             0,
-            Some(&initial_subsystems),
+            Some(&initial_write),
         )?;
         publisher.pin_durable_checkpoint_path(&ckpt.rkyv_snapshot_file);
         publisher.pin_active_checkpoint_path(&ckpt.rkyv_snapshot_file);
@@ -6420,5 +7561,470 @@ mod tests {
         let flushed = engine.flush_durable().expect("flush durable");
         assert_eq!(flushed, Some(101));
         assert_eq!(engine.checkpoint().finished_height, 101);
+    }
+
+    #[test]
+    fn univ4_discovery_skips_structural_snapshot_penalty_and_keeps_watch_sets_synced() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let genesis_hash = B256::repeat_byte(0x11);
+        let initial = build_baseline_snapshot(chain, 100, genesis_hash);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::GroupCommit {
+            fsync_every_blocks: 16,
+        };
+        cfg.enable_channel3_replay = false;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 64;
+
+        let mut engine = ExExIndexerEngine::open(cfg.clone(), initial.clone(), None).expect("open");
+        // Canonical Base Uniswap v4 PoolManager is pre-registered from AMM_VENUES.
+        let v4_pm = address!("498581ff718922c3f8e6a244956af099b2652b2b");
+        engine.watch_sets_mut().watch_pool(v4_pm);
+
+        // Emit a genuine UniV4 Initialize log on block 101 under GroupCommit(16).
+        let init_topic = alloy_primitives::keccak256(
+            b"Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)",
+        );
+        let pool_id = B256::repeat_byte(0x77);
+        let mut t0_topic = [0u8; 32];
+        t0_topic[12..32].copy_from_slice(TOKEN0.as_slice());
+        let mut t1_topic = [0u8; 32];
+        t1_topic[12..32].copy_from_slice(TOKEN1.as_slice());
+        let mut init_data = vec![0u8; 160];
+        init_data
+            .get_mut(28..32)
+            .expect("fee word")
+            .copy_from_slice(&3_000u32.to_be_bytes());
+        init_data
+            .get_mut(60..64)
+            .expect("tick spacing word")
+            .copy_from_slice(&60i32.to_be_bytes());
+        *init_data.get_mut(116).expect("sqrtPrice byte") = 1;
+
+        let h101 = B256::repeat_byte(0x21);
+        let frame101 = mk_frame(chain, 101, genesis_hash, h101, 1_750_000_002);
+        let diff101 = BundleDiffView {
+            first_block: 101,
+            receipt_logs: vec![CommittedReceiptLog {
+                block_number: 101,
+                tx_index: 0,
+                tx_hash: B256::repeat_byte(0x91),
+                log_index: 0,
+                address: v4_pm,
+                topics: vec![
+                    init_topic,
+                    pool_id,
+                    B256::new(t0_topic),
+                    B256::new(t1_topic),
+                ]
+                .into(),
+                data: Bytes::from(init_data),
+            }],
+            ..BundleDiffView::default()
+        };
+        let out = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![frame101],
+                diff: Arc::new(diff101),
+            })
+            .expect("commit UniV4 discovery");
+
+        // UniV4 is NOT structurally admitted into CSR -> MUST stay on fast non-structural path:
+        // - Does NOT force an early GroupCommit barrier!
+        // - Does NOT capture a 3 MiB pre_block_snapshot_rkyv!
+        // - Still records the discovered entity & updates watch_sets incrementally in O(1)!
+        assert_eq!(out.finished_height_to_emit, None);
+        assert_eq!(out.discovered_entities.len(), 1);
+        assert_eq!(engine.discovery().entities().len(), 1);
+        assert!(engine.watch_sets().transient_singletons.contains(&v4_pm));
+        assert!(engine.watch_sets().is_any_watched(v4_pm));
+
+        let plan = engine
+            .wal()
+            .prepare_revert_blocks(chain, 100, genesis_hash)
+            .expect("plan 100");
+        assert_eq!(plan.entries_desc.len(), 1);
+        assert!(
+            plan.entries_desc
+                .first()
+                .expect("entry 101")
+                .pool_undo
+                .pre_block_snapshot_rkyv
+                .is_none(),
+            "non-admissible UniV4 discovery must not capture pre_block_snapshot_rkyv"
+        );
+
+        // Drop engine WITHOUT calling flush_durable -> Drop impl flushes keyed subsystem state!
+        let expected_sub = build_subsystem_state_snapshot(
+            chain,
+            101,
+            B256Bytes::from(h101),
+            engine.discovery(),
+            engine.bridges(),
+            engine.protocols(),
+        );
+        drop(engine);
+
+        let restarted = ExExIndexerEngine::open(cfg, initial, None).expect("warm restart");
+        assert_eq!(restarted.checkpoint().block_number, 101);
+        assert_eq!(restarted.checkpoint().finished_height, 101);
+        assert_eq!(restarted.discovery().entities().len(), 1);
+        let persisted = restarted
+            .wal()
+            .load_subsystem_state(chain)
+            .expect("load keyed")
+            .expect("some subsystem state");
+        assert_eq!(persisted.discovery, expected_sub.discovery);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end multi-block LazyPriorOverlay Tier-A and Destroyed-wipe parity test"
+    )]
+    fn lazy_prior_overlay_matches_full_cow_across_multi_block_wipe_and_tier_a() {
+        let dir_a = tempdir().expect("dir_a");
+        let chain = Chain::Base;
+        let genesis_hash = B256::repeat_byte(0x31);
+        let initial = build_baseline_snapshot(chain, 200, genesis_hash);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir_a.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+        cfg.enable_channel3_replay = false;
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 64;
+
+        let mut witness = OfflineWitnessSnapshot::new();
+        let pool_code: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+        let pool_codehash = alloy_primitives::keccak256(pool_code);
+        let _ = witness.insert_contract(UNIV2_POOL_ADDR, pool_code, U256::ZERO, 1);
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        let mut engine = ExExIndexerEngine::open(cfg, initial, Some(reader)).expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // Warm 1 block so generation > 0 (activates batched multi-block Immediate path).
+        let h201 = B256::repeat_byte(0x32);
+        let _ = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 201, genesis_hash, h201, 1_750_000_001)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 201,
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("warm 201");
+
+        // Block 202 writes slot 8 on UNIV2_POOL_ADDR + 128 unrelated noise diffs.
+        // Block 203 performs DestroyedChanged on UNIV2_POOL_ADDR (wiping prior slot 8!) and writes
+        // a brand-new slot 8; Block 204 updates slot 8 again!
+        let h202 = B256::repeat_byte(0x33);
+        let h203 = B256::repeat_byte(0x34);
+        let h204 = B256::repeat_byte(0x35);
+        let w202 = crate::materialize::encode_univ2_slot8(5_000_000, 6_000_000, 100);
+        let w203 = crate::materialize::encode_univ2_slot8(7_777_000, 8_888_000, 200);
+        let w204 = crate::materialize::encode_univ2_slot8(9_111_000, 9_222_000, 300);
+
+        let mut noise_slots = Vec::new();
+        for i in 0..128u32 {
+            noise_slots.push(StorageSlotDiff {
+                address: Address::from_slice(&[0xEE; 20]),
+                slot: U256::from(i),
+                prev_value: U256::ZERO,
+                next_value: U256::from(i.saturating_add(1)),
+            });
+        }
+
+        let mut d202 = BundleDiffView {
+            first_block: 202,
+            storage_diffs: noise_slots,
+            ..BundleDiffView::default()
+        };
+        d202.storage_diffs.push(StorageSlotDiff {
+            address: UNIV2_POOL_ADDR,
+            slot: U256::from(8u64),
+            prev_value: U256::ZERO,
+            next_value: w202,
+        });
+
+        let d203 = BundleDiffView {
+            first_block: 203,
+            account_diffs: vec![AccountDiff {
+                address: UNIV2_POOL_ADDR,
+                status: AccountTransitionKind::DestroyedChanged,
+                prev_balance: U256::ZERO,
+                next_balance: U256::from(1u64),
+                prev_nonce: 1,
+                next_nonce: 1,
+                prev_codehash: pool_codehash,
+                next_codehash: pool_codehash,
+            }],
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: w202,
+                next_value: w203,
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let d204 = BundleDiffView {
+            first_block: 204,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: w203,
+                next_value: w204,
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let transitions = vec![
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 202, h201, h202, 1_750_000_002),
+                diff: Arc::new(d202),
+            },
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 203, h202, h203, 1_750_000_003),
+                diff: Arc::new(d203),
+            },
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 204, h203, h204, 1_750_000_004),
+                diff: Arc::new(d204),
+            },
+        ];
+
+        let out = engine
+            .process_committed_transitions(&transitions)
+            .expect("3-block burst");
+        assert_eq!(out.checkpoint.block_number, 204);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first(),
+            Some(&9_111_000)
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first(),
+            Some(&9_222_000)
+        );
+
+        // Direct unit check on LazyPriorOverlay Destroyed wipe + EIP-161 empty-account parity.
+        let mut lazy = LazyPriorOverlay::new();
+        let pool_index = build_pool_addr_index(engine.working_pools());
+        let diff_a = BundleDiffView {
+            first_block: 300,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(99u64),
+                prev_value: U256::ZERO,
+                next_value: U256::from(42u64),
+            }],
+            ..BundleDiffView::default()
+        };
+        let diff_b = BundleDiffView {
+            first_block: 301,
+            account_diffs: vec![AccountDiff {
+                address: UNIV2_POOL_ADDR,
+                status: AccountTransitionKind::Destroyed,
+                prev_balance: U256::from(1u64),
+                next_balance: U256::ZERO,
+                prev_nonce: 1,
+                next_nonce: 0,
+                prev_codehash: alloy_primitives::KECCAK256_EMPTY,
+                next_codehash: alloy_primitives::KECCAK256_EMPTY,
+            }],
+            ..BundleDiffView::default()
+        };
+        lazy.push_diff(&diff_a, None, &pool_index);
+        lazy.push_diff(&diff_b, None, &pool_index);
+
+        let empty_base = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let empty_diff = BundleDiffView::default();
+        let tier_a = TierATouchedOverlay::new(
+            &empty_base,
+            lazy.as_ref(),
+            &empty_diff,
+            &[(UNIV2_POOL_ADDR, PoolKindTag::UniV2, 0, PoolId(0))],
+            HashMap::new(),
+            &pool_index,
+        );
+        assert_eq!(
+            tier_a
+                .storage_at(UNIV2_POOL_ADDR, U256::from(99u64))
+                .expect("storage"),
+            U256::ZERO,
+            "Destroyed in block 301 must wipe block 300 slot 99 in PoolScoped LazyPriorOverlay"
+        );
+        assert!(
+            tier_a
+                .basic_account(UNIV2_POOL_ADDR)
+                .expect("acct")
+                .is_none(),
+            "Destroyed in block 301 must report None account"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end keyed subsystem persistence, OOB full sync, spare catchup, in-place unwind, and warm-restart parity test"
+    )]
+    fn keyed_subsystem_persistence_incremental_reorg_oob_and_legacy_migration() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let genesis_hash = B256::repeat_byte(0x51);
+        let initial = build_baseline_snapshot(chain, 400, genesis_hash);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+        cfg.enable_channel3_replay = false;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 64;
+
+        let mut engine = ExExIndexerEngine::open(cfg.clone(), initial.clone(), None).expect("open");
+        assert!(
+            engine
+                .wal()
+                .has_keyed_subsystem_state(chain)
+                .expect("keyed genesis"),
+            "cold start must initialize keyed subsystem persistence"
+        );
+
+        // Out-of-band mutation via protocols_mut() must trigger automatic FullKeyed sync!
+        engine
+            .protocols_mut()
+            .register_oracle(crate::protocols::OracleFeedState {
+                oracle_kind: crate::protocols::ORACLE_KIND_CHAINLINK,
+                contract: AddressBytes::from(ORACLE_ADDR),
+                feed_id: None,
+                decimals: 8,
+                answer: I256Bytes::from(
+                    alloy_primitives::I256::try_from(200_000_000_000_i64).expect("i256"),
+                ),
+                confidence_bps: 0,
+                updated_at_secs: 1_750_000_000,
+                heartbeat_secs: 3_600,
+                min_answer: I256Bytes::from(
+                    alloy_primitives::I256::try_from(1_000_000_000_i64).expect("i256"),
+                ),
+                max_answer: I256Bytes::from(
+                    alloy_primitives::I256::try_from(10_000_000_000_000_i64).expect("i256"),
+                ),
+            });
+        engine.watch_sets_mut().watched_oracles.insert(ORACLE_ADDR);
+        engine.watch_sets_mut().rebuild_addr_flags();
+
+        let make_oracle_log = |blk: u64, price: i64, round: u64, ts: u64| {
+            let ev = AnswerUpdated {
+                current: alloy_primitives::I256::try_from(price).expect("i256"),
+                roundId: U256::from(round),
+                updatedAt: U256::from(ts),
+            };
+            let log_data = ev.encode_log_data();
+            CommittedReceiptLog {
+                block_number: blk,
+                tx_index: 0,
+                tx_hash: B256::repeat_byte(u8::try_from(blk % 250).unwrap_or(1)),
+                log_index: 0,
+                address: ORACLE_ADDR,
+                topics: log_data.topics().to_vec().into(),
+                data: log_data.data,
+            }
+        };
+
+        // Block 401: syncs OOB oracle + updates answer to 201_000_000_000.
+        let h401 = B256::repeat_byte(0x52);
+        let _ = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 401, genesis_hash, h401, 1_750_000_010)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 401,
+                    receipt_logs: vec![make_oracle_log(401, 201_000_000_000, 2, 1_750_000_010)],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("blk 401");
+
+        // Block 402: pure incremental keyed write (answer -> 202_000_000_000) + O(delta) spare catchup.
+        let h402 = B256::repeat_byte(0x53);
+        let _ = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 402, h401, h402, 1_750_000_020)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 402,
+                    receipt_logs: vec![make_oracle_log(402, 202_000_000_000, 3, 1_750_000_020)],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("blk 402");
+
+        // Verify published ProtocolStateSnapshot caught up in-place to 202_000_000_000!
+        let latest_pub = engine.publisher().latest_for_chain(chain).expect("pub");
+        assert_eq!(
+            latest_pub
+                .protocols
+                .oracles
+                .first()
+                .map(|o| o.answer.to_i256()),
+            Some(alloy_primitives::I256::try_from(202_000_000_000_i64).expect("i256"))
+        );
+        drop(latest_pub);
+
+        // Revert block 402 -> 401 using O(delta) in-place unwind + prepared WAL revert!
+        let ref401 = BlockRef {
+            chain,
+            number: 401,
+            hash: h401,
+            parent_hash: genesis_hash,
+            state_root: B256::repeat_byte(u8::try_from(401 % 251).unwrap_or(1)),
+            timestamp: 1_750_000_010,
+        };
+        let _ = engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: vec![mk_frame(chain, 402, h401, h402, 1_750_000_020).header],
+                reverted_to: ref401,
+            })
+            .expect("revert 402 -> 401");
+
+        let expected_after_revert = build_subsystem_state_snapshot(
+            chain,
+            401,
+            B256Bytes::from(h401),
+            engine.discovery(),
+            engine.bridges(),
+            engine.protocols(),
+        );
+        assert_eq!(
+            expected_after_revert
+                .protocols
+                .oracles
+                .first()
+                .map(|o| o.answer.to_i256()),
+            Some(alloy_primitives::I256::try_from(201_000_000_000_i64).expect("i256"))
+        );
+        drop(engine);
+
+        // Warm restart must recover bit-exact reverted subsystem state from keyed redb tables!
+        let restarted = ExExIndexerEngine::open(cfg, initial, None).expect("warm restart");
+        let loaded = restarted
+            .wal()
+            .load_subsystem_state(chain)
+            .expect("load")
+            .expect("some");
+        assert_eq!(loaded, expected_after_revert);
     }
 }

@@ -577,6 +577,34 @@ impl DiscoveryStateSnapshot {
     }
 }
 
+/// Compact serializable discovery metadata snapshot (config, registries, factories, proxy/beacon
+/// bindings, and verified codehashes) persisted in `EXEX_SUBSYSTEM_META_TABLE` while large
+/// `entities` and `rejected` maps live in O(delta) keyed `redb` tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct DiscoveryMetaSnapshot {
+    pub(crate) chain_id: u64,
+    pub(crate) factories: Vec<FactoryWatchRecord>,
+    pub(crate) proxy_impl_bindings: Vec<(AddressBytes, AddressBytes, B256Bytes)>,
+    pub(crate) beacon_reverse_index: Vec<(AddressBytes, Vec<AddressBytes>)>,
+    pub(crate) explicitly_allowlisted_pools: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    pub(crate) authorized_solidly_registries: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    pub(crate) authorized_curve_registries: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    pub(crate) verified_codehashes: Vec<(B256Bytes, u8)>,
+}
+
+/// O(delta) redo record capturing only the pre-unwind discovery keys touched by a reorg plan so
+/// `unwind_to_ancestor` can mutate `UniversalDiscoveryEngine` in-place with zero full-map clone
+/// while rolling back bit-for-bit on error.
+#[derive(Debug)]
+pub(crate) struct DiscoveryUnwindRedo {
+    entities: Vec<(B256, Option<DiscoveredEntityRecord>)>,
+    factories: Vec<(Address, Option<FactoryWatchRecord>)>,
+    rejected: Vec<(Address, Option<RejectedContractRecord>)>,
+    proxy_impl_bindings: Vec<(Address, Option<(Address, B256)>)>,
+    prev_state_epoch: u64,
+    prev_meta_epoch: u64,
+}
+
 /// Universal 2-tier exchange, bridge, and protocol discovery engine with anti-honeypot quarantine.
 #[derive(Clone, Debug)]
 pub struct UniversalDiscoveryEngine {
@@ -594,6 +622,7 @@ pub struct UniversalDiscoveryEngine {
     verified_codehashes: HashMap<B256, u8>,
     code_analysis_cache: HashMap<B256, (bool, SelectorFingerprint)>,
     state_epoch: u64,
+    meta_epoch: u64,
 }
 
 impl UniversalDiscoveryEngine {
@@ -638,6 +667,7 @@ impl UniversalDiscoveryEngine {
             verified_codehashes: HashMap::new(),
             code_analysis_cache: HashMap::new(),
             state_epoch: 0,
+            meta_epoch: 0,
         }
     }
 
@@ -663,6 +693,7 @@ impl UniversalDiscoveryEngine {
             }
         }
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
         self
     }
 
@@ -677,12 +708,14 @@ impl UniversalDiscoveryEngine {
     pub fn allowlist_pool(&mut self, pool: Address, tier: DiscoveryTrustTier) {
         self.explicitly_allowlisted_pools.insert(pool, tier);
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
     }
 
     /// Registers a custom verified factory/singleton watch record (useful for tests & new deploys).
     pub fn register_factory(&mut self, record: FactoryWatchRecord) {
         self.factories.insert(record.address.to_address(), record);
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
     }
 
     /// Authorizes an authentic Solidly / Aero.xyz `FactoryRegistry` address whose `Approve` logs
@@ -695,6 +728,7 @@ impl UniversalDiscoveryEngine {
         self.authorized_solidly_registries
             .insert(address, trust_tier);
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
     }
 
     /// Authorizes an authentic Curve `AddressProviderNG` address whose `AddressModified` logs may
@@ -706,6 +740,7 @@ impl UniversalDiscoveryEngine {
     ) {
         self.authorized_curve_registries.insert(address, trust_tier);
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
     }
 
     fn insert_beacon_proxy_inner(&mut self, beacon: Address, proxy: Address) -> bool {
@@ -735,6 +770,7 @@ impl UniversalDiscoveryEngine {
     pub fn register_beacon_proxy(&mut self, beacon: Address, proxy: Address) {
         if self.insert_beacon_proxy_inner(beacon, proxy) {
             self.state_epoch = self.state_epoch.saturating_add(1);
+            self.meta_epoch = self.meta_epoch.saturating_add(1);
         }
     }
 
@@ -742,6 +778,173 @@ impl UniversalDiscoveryEngine {
     #[must_use]
     pub const fn state_epoch(&self) -> u64 {
         self.state_epoch
+    }
+
+    #[must_use]
+    pub(crate) const fn meta_epoch(&self) -> u64 {
+        self.meta_epoch
+    }
+
+    #[must_use]
+    pub(crate) fn entity_record(&self, key: B256) -> Option<&DiscoveredEntityRecord> {
+        self.entities.get(&key)
+    }
+
+    #[must_use]
+    pub(crate) fn rejected_record(&self, addr: Address) -> Option<&RejectedContractRecord> {
+        self.rejected.get(&addr)
+    }
+
+    #[must_use]
+    pub(crate) fn meta_snapshot(&self) -> DiscoveryMetaSnapshot {
+        DiscoveryMetaSnapshot {
+            chain_id: self.chain.chain_id().0,
+            factories: self.factories.values().copied().collect(),
+            proxy_impl_bindings: self
+                .proxy_impl_bindings
+                .iter()
+                .map(|(&proxy, &(impl_addr, codehash))| {
+                    (
+                        AddressBytes::from(proxy),
+                        AddressBytes::from(impl_addr),
+                        B256Bytes::from(codehash),
+                    )
+                })
+                .collect(),
+            beacon_reverse_index: self
+                .beacon_reverse_index
+                .iter()
+                .map(|(&beacon, children)| {
+                    (
+                        AddressBytes::from(beacon),
+                        children.iter().copied().map(AddressBytes::from).collect(),
+                    )
+                })
+                .collect(),
+            explicitly_allowlisted_pools: self
+                .explicitly_allowlisted_pools
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            authorized_solidly_registries: self
+                .authorized_solidly_registries
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            authorized_curve_registries: self
+                .authorized_curve_registries
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            verified_codehashes: self
+                .verified_codehashes
+                .iter()
+                .map(|(&hash, &flags)| (B256Bytes::from(hash), flags))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn capture_unwind_redo(
+        &self,
+        undos: impl Iterator<Item = impl core::borrow::Borrow<DiscoveryBlockUndo>>,
+    ) -> DiscoveryUnwindRedo {
+        let mut seen_entities: HashSet<B256> = HashSet::new();
+        let mut seen_factories: HashSet<Address> = HashSet::new();
+        let mut seen_rejected: HashSet<Address> = HashSet::new();
+        let mut seen_proxies: HashSet<Address> = HashSet::new();
+
+        let mut entities = Vec::new();
+        let mut factories = Vec::new();
+        let mut rejected = Vec::new();
+        let mut proxy_impl_bindings = Vec::new();
+
+        for undo_item in undos {
+            let undo = undo_item.borrow();
+            for key_b in &undo.inserted_entity_keys {
+                let k = key_b.to_b256();
+                if seen_entities.insert(k) {
+                    entities.push((k, self.entities.get(&k).map(copy_discovered_record)));
+                }
+            }
+            for (key_b, _) in &undo.overwritten_entities {
+                let k = key_b.to_b256();
+                if seen_entities.insert(k) {
+                    entities.push((k, self.entities.get(&k).map(copy_discovered_record)));
+                }
+            }
+            for f in &undo.inserted_factories {
+                let addr = f.to_address();
+                if seen_factories.insert(addr) {
+                    factories.push((addr, self.factories.get(&addr).copied()));
+                }
+            }
+            for r in &undo.inserted_rejections {
+                let addr = r.to_address();
+                if seen_rejected.insert(addr) {
+                    rejected.push((addr, self.rejected.get(&addr).map(copy_rejected_record)));
+                }
+            }
+            for (p, _) in &undo.overwritten_proxy_bindings {
+                let addr = p.to_address();
+                if seen_proxies.insert(addr) {
+                    proxy_impl_bindings.push((addr, self.proxy_impl_bindings.get(&addr).copied()));
+                }
+            }
+        }
+
+        DiscoveryUnwindRedo {
+            entities,
+            factories,
+            rejected,
+            proxy_impl_bindings,
+            prev_state_epoch: self.state_epoch,
+            prev_meta_epoch: self.meta_epoch,
+        }
+    }
+
+    pub(crate) fn apply_unwind_redo(&mut self, redo: DiscoveryUnwindRedo) {
+        for (k, rec_opt) in redo.entities {
+            match rec_opt {
+                Some(rec) => {
+                    self.entities.insert(k, rec);
+                }
+                None => {
+                    self.entities.remove(&k);
+                }
+            }
+        }
+        for (addr, f_opt) in redo.factories {
+            match f_opt {
+                Some(f) => {
+                    self.factories.insert(addr, f);
+                }
+                None => {
+                    self.factories.remove(&addr);
+                }
+            }
+        }
+        for (addr, r_opt) in redo.rejected {
+            match r_opt {
+                Some(r) => {
+                    self.rejected.insert(addr, r);
+                }
+                None => {
+                    self.rejected.remove(&addr);
+                }
+            }
+        }
+        for (addr, b_opt) in redo.proxy_impl_bindings {
+            match b_opt {
+                Some(b) => {
+                    self.proxy_impl_bindings.insert(addr, b);
+                }
+                None => {
+                    self.proxy_impl_bindings.remove(&addr);
+                }
+            }
+        }
+        self.state_epoch = redo.prev_state_epoch;
+        self.meta_epoch = redo.prev_meta_epoch;
     }
 
     /// Captures a complete serializable [`DiscoveryStateSnapshot`] of this engine.
@@ -850,6 +1053,7 @@ impl UniversalDiscoveryEngine {
             self.verified_codehashes.insert(hash.to_b256(), flags);
         }
         self.state_epoch = self.state_epoch.saturating_add(1);
+        self.meta_epoch = self.meta_epoch.saturating_add(1);
     }
 
     /// Returns all currently watched factory/singleton addresses.
@@ -1272,6 +1476,11 @@ impl UniversalDiscoveryEngine {
             self.insert_entity_reversible(entity_key, record, &mut outcome);
         }
 
+        if !outcome.undo.inserted_factories.is_empty()
+            || !outcome.undo.overwritten_proxy_bindings.is_empty()
+        {
+            self.meta_epoch = self.meta_epoch.saturating_add(1);
+        }
         if !outcome.undo.inserted_entity_keys.is_empty()
             || !outcome.undo.overwritten_entities.is_empty()
             || !outcome.undo.inserted_factories.is_empty()
@@ -1318,6 +1527,9 @@ impl UniversalDiscoveryEngine {
                     self.proxy_impl_bindings.remove(&proxy_addr);
                 }
             }
+        }
+        if !undo.inserted_factories.is_empty() || !undo.overwritten_proxy_bindings.is_empty() {
+            self.meta_epoch = self.meta_epoch.saturating_add(1);
         }
         if !undo.inserted_entity_keys.is_empty()
             || !undo.overwritten_entities.is_empty()
@@ -1518,6 +1730,7 @@ impl UniversalDiscoveryEngine {
                                 clone_hash,
                                 SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT | SAFETY_FLAG_NON_7702,
                             );
+                            self.meta_epoch = self.meta_epoch.saturating_add(1);
                         }
                     }
                     safety_flags |= SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;
@@ -1547,6 +1760,7 @@ impl UniversalDiscoveryEngine {
                             codehash,
                             SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT | SAFETY_FLAG_NON_7702,
                         );
+                        self.meta_epoch = self.meta_epoch.saturating_add(1);
                     }
                 }
                 safety_flags |= SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;

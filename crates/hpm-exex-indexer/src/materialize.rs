@@ -1787,6 +1787,80 @@ impl PoolSnapshotMutator {
         Ok(Some(new_pid))
     }
 
+    /// Returns `true` iff at least one discovered record is a newly seen AMM pool of a
+    /// structurally admissible kind (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`) with two distinct
+    /// tokens that is not already indexed in `pool_addr_index`.
+    ///
+    /// Used before hydration/structural admission so unsupported kinds (`UniV4`, `Balancer`,
+    /// `CurveNg`, `Pendle`, `DiscreteBin`) and duplicate discoveries bypass the 3 MiB pre-block
+    /// `.rkyv` snapshot & full-graph invariant rebuild completely.
+    #[must_use]
+    pub(crate) fn has_admissible_amm_candidate(
+        records: &[(B256, DiscoveredEntityRecord)],
+        pool_addr_index: &HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
+    ) -> bool {
+        records.iter().any(|(_, record)| {
+            let hpm_exex_core::DiscoveredEntityKind::AmmPool {
+                address,
+                pool_kind_tag,
+                tokens,
+                ..
+            } = &record.entity
+            else {
+                return false;
+            };
+            let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
+                return false;
+            };
+            if !is_supported_amm_admission_kind(kind) || tokens.len() < 2 {
+                return false;
+            }
+            let (Some(&tok0), Some(&tok1)) = (tokens.first(), tokens.get(1)) else {
+                return false;
+            };
+            tok0 != tok1 && !pool_addr_index.contains_key(address)
+        })
+    }
+
+    /// Returns `true` iff at least one discovered record will actually be admitted by
+    /// [`Self::admit_discovered_amm_pools_batch`] against `snapshot` after venue parameter
+    /// hydration (`D1-11`, `D1-12`).
+    #[must_use]
+    pub(crate) fn has_resolved_admissible_amm_pool(
+        snapshot: &PoolSnapshot,
+        records: &[(B256, DiscoveredEntityRecord)],
+        pool_addr_index: &HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
+    ) -> bool {
+        records.iter().any(|(_, record)| {
+            let hpm_exex_core::DiscoveredEntityKind::AmmPool {
+                address,
+                pool_kind_tag,
+                tokens,
+                ..
+            } = &record.entity
+            else {
+                return false;
+            };
+            let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
+                return false;
+            };
+            if !is_supported_amm_admission_kind(kind) || tokens.len() < 2 {
+                return false;
+            }
+            let (Some(&tok0), Some(&tok1)) = (tokens.first(), tokens.get(1)) else {
+                return false;
+            };
+            if tok0 == tok1
+                || pool_addr_index.contains_key(address)
+                || !has_admissible_kind_params(kind, &record.pool_params)
+            {
+                return false;
+            }
+            resolve_admissible_pool_params(snapshot, None, kind, tok0, tok1, &record.pool_params)
+                .is_some()
+        })
+    }
+
     /// Structurally admits a batch of newly discovered AMM pools (`UniV2`, `AeroV2`, `UniV3`,
     /// `AeroCl`) in ONE incremental CSR append, ONE incremental [`PoolBitmaps`] update, and ONE
     /// [`PoolSnapshot::validate_invariants`] check, pre-filtering unadmissible/duplicate records

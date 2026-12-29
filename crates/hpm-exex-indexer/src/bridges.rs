@@ -443,6 +443,27 @@ pub struct BridgeIndexerStateSnapshot {
     pub reserved_receipts: Vec<(B256Bytes, B256Bytes)>,
 }
 
+/// Compact serializable bridge indexer metadata persisted in `EXEX_SUBSYSTEM_META_TABLE` while
+/// large `corridors` and `messages` maps live in O(delta) keyed `redb` tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct BridgeMetaSnapshot {
+    pub(crate) chain_id: u64,
+    pub(crate) block_number: u64,
+    pub(crate) block_hash: B256Bytes,
+    pub(crate) contract_protocols: Vec<(AddressBytes, u8)>,
+    pub(crate) reserved_receipts: Vec<(B256Bytes, B256Bytes)>,
+}
+
+/// O(delta) redo record for fail-closed in-place reorg unwind of [`BridgeStateIndexer`].
+#[derive(Debug)]
+pub(crate) struct BridgeUnwindRedo {
+    corridors: Vec<(B256, Option<BridgeCorridorState>)>,
+    messages: Vec<(B256, Option<InFlightBridgeMessage>)>,
+    prev_block_number: u64,
+    prev_block_hash: B256Bytes,
+    prev_state_epoch: u64,
+}
+
 /// Live cross-chain bridge state indexer maintaining corridor liquidity/pauses/challenge windows,
 /// deposit->fill correlation, `ConfirmationPolicy` finality gating, and monotonic `receipt_res`
 /// CAS.
@@ -577,6 +598,156 @@ impl BridgeStateIndexer {
     pub const fn set_head(&mut self, block_number: u64, block_hash: B256Bytes) {
         self.block_number = block_number;
         self.block_hash = block_hash;
+    }
+
+    #[must_use]
+    pub(crate) fn corridor_by_key(&self, key: B256) -> Option<BridgeCorridorState> {
+        self.corridors.get(&key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn message_by_key(&self, key: B256) -> Option<InFlightBridgeMessage> {
+        self.messages.get(&key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn meta_snapshot(&self) -> BridgeMetaSnapshot {
+        BridgeMetaSnapshot {
+            chain_id: self.chain.chain_id().0,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            contract_protocols: self
+                .contract_protocols
+                .iter()
+                .map(|(&addr, &proto)| (AddressBytes::from(addr), proto.as_u8()))
+                .collect(),
+            reserved_receipts: self
+                .reserved_receipts
+                .iter()
+                .map(|(&k, &v)| (B256Bytes::from(k), B256Bytes::from(v)))
+                .collect(),
+        }
+    }
+
+    /// Catches up a recycled `BridgeStateSnapshot` in-place in O(delta log N) using the exact
+    /// sorted key order of `self.corridors` and `self.messages`. Returns `false` if a fallback
+    /// full snapshot rebuild is required.
+    #[must_use]
+    pub(crate) fn catchup_snapshot_in_place(
+        &self,
+        snap: &mut BridgeStateSnapshot,
+        corridor_keys: &[B256],
+        message_keys: &[B256],
+    ) -> bool {
+        if snap.chain_id != self.chain.chain_id().0 {
+            return false;
+        }
+        snap.block_number = self.block_number;
+        snap.block_hash = self.block_hash;
+
+        for &key in corridor_keys {
+            let pos = snap.corridors.binary_search_by_key(&key, |c| {
+                corridor_key(
+                    c.protocol_tag,
+                    c.contract.to_address(),
+                    c.token.to_address(),
+                )
+            });
+            match (self.corridors.get(&key).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.corridors.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.corridors.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.corridors.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        for &key in message_keys {
+            let pos = snap
+                .in_flight_messages
+                .binary_search_by_key(&key, |m| m.correlation_key.to_b256());
+            match (self.messages.get(&key).copied(), pos) {
+                (Some(val), Ok(idx)) => {
+                    if let Some(slot) = snap.in_flight_messages.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+                (Some(val), Err(idx)) => snap.in_flight_messages.insert(idx, val),
+                (None, Ok(idx)) => {
+                    snap.in_flight_messages.remove(idx);
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        let corridors_match = snap.corridors.len() == self.corridors.len();
+        let messages_match = snap.in_flight_messages.len() == self.messages.len();
+        corridors_match && messages_match
+    }
+
+    pub(crate) fn capture_unwind_redo(
+        &self,
+        undos: impl Iterator<Item = impl core::borrow::Borrow<BridgeBlockUndo>>,
+    ) -> BridgeUnwindRedo {
+        let mut seen_corridors: hashbrown::HashSet<B256> = hashbrown::HashSet::new();
+        let mut seen_messages: hashbrown::HashSet<B256> = hashbrown::HashSet::new();
+        let mut corridors = Vec::new();
+        let mut messages = Vec::new();
+
+        for undo_item in undos {
+            let undo = undo_item.borrow();
+            for (k_b, _) in &undo.corridor_diffs {
+                let k = k_b.to_b256();
+                if seen_corridors.insert(k) {
+                    corridors.push((k, self.corridors.get(&k).copied()));
+                }
+            }
+            for (k_b, _) in &undo.message_diffs {
+                let k = k_b.to_b256();
+                if seen_messages.insert(k) {
+                    messages.push((k, self.messages.get(&k).copied()));
+                }
+            }
+        }
+
+        BridgeUnwindRedo {
+            corridors,
+            messages,
+            prev_block_number: self.block_number,
+            prev_block_hash: self.block_hash,
+            prev_state_epoch: self.state_epoch,
+        }
+    }
+
+    pub(crate) fn apply_unwind_redo(&mut self, redo: BridgeUnwindRedo) {
+        for (k, val_opt) in redo.corridors {
+            match val_opt {
+                Some(v) => {
+                    self.corridors.insert(k, v);
+                }
+                None => {
+                    self.corridors.remove(&k);
+                }
+            }
+        }
+        for (k, val_opt) in redo.messages {
+            match val_opt {
+                Some(v) => {
+                    self.messages.insert(k, v);
+                }
+                None => {
+                    self.messages.remove(&k);
+                }
+            }
+        }
+        self.block_number = redo.prev_block_number;
+        self.block_hash = redo.prev_block_hash;
+        self.state_epoch = redo.prev_state_epoch;
     }
 
     /// Captures a complete serializable [`BridgeIndexerStateSnapshot`] including registered
