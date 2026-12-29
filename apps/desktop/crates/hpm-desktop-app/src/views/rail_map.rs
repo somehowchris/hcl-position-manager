@@ -3,6 +3,7 @@
 //! Renders the vector pan/zoom execution DAG canvas alongside zoom controls, atomic bundle chips,
 //! and a synchronized accessible Steps Table (`hpm.railmap.steps-grid`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -133,92 +134,317 @@ fn rail_map_graph_cache_store() -> &'static Mutex<HashMap<usize, CachedRailMapGr
     RAIL_MAP_GRAPH_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn build_shared_rail_map_graph(rm: &RailMapSlice, glow_live: bool) -> Arc<SharedRailMapGraph> {
-    let mut per_lane_col: Vec<usize> = vec![0; rm.chains.len().max(1)];
-    let mut live_assigned = false;
-    let nodes: Vec<RailNodeItem> = rm
-        .nodes
-        .iter()
-        .map(|n| {
-            let lane = rm
-                .chains
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(&n.chain))
-                .unwrap_or(0);
-            let col = usize::from(n.wave).max(per_lane_col.get(lane).copied().unwrap_or(0));
-            if let Some(slot) = per_lane_col.get_mut(lane) {
-                *slot = col + 1;
+const INLINE_LANE_CAP: usize = 16;
+const INLINE_ASYNC_CAP: usize = 8;
+
+#[inline]
+fn resolve_edge_dedup_label<'a>(amount_display: &str, raw_label: &'a str) -> &'a str {
+    let trimmed_label = raw_label.trim();
+    amount_display
+        .split_whitespace()
+        .last()
+        .and_then(|unit| {
+            trimmed_label
+                .strip_prefix(unit)
+                .filter(|rest| rest.is_empty() || !rest.starts_with(char::is_alphanumeric))
+                .map(str::trim)
+        })
+        .unwrap_or(trimmed_label)
+}
+
+#[inline]
+fn format_u16_stack(mut v: u16, buf: &mut [u8; 5]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos = pos.saturating_sub(1);
+        let digit = u8::try_from(v % 10).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    buf.get(pos..)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("0")
+}
+
+fn eq_humanize_snake_words(target: &str, raw: &str) -> bool {
+    let mut target_chars = target.chars();
+    let mut wrote_any = false;
+    for word in raw.split(['_', '-']).filter(|w| !w.is_empty()) {
+        if wrote_any && target_chars.next() != Some(' ') {
+            return false;
+        }
+        let mut word_chars = word.chars();
+        if let Some(first) = word_chars.next() {
+            if wrote_any {
+                if target_chars.next() != Some(first) {
+                    return false;
+                }
+            } else {
+                for uc in first.to_uppercase() {
+                    if target_chars.next() != Some(uc) {
+                        return false;
+                    }
+                }
             }
-            let is_live_glow = if glow_live
-                && !live_assigned
-                && matches!(n.tone, hpm_app_core::StatusTone::Active)
-            {
+            for ch in word_chars {
+                if target_chars.next() != Some(ch) {
+                    return false;
+                }
+            }
+            wrote_any = true;
+        }
+    }
+    if wrote_any {
+        target_chars.next().is_none()
+    } else {
+        target == raw
+    }
+}
+
+#[inline]
+fn known_chain_label(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("ethereum") || trimmed.eq_ignore_ascii_case("eth") {
+        Some("Ethereum")
+    } else if trimmed.eq_ignore_ascii_case("base") {
+        Some("Base")
+    } else if trimmed.eq_ignore_ascii_case("arbitrum") || trimmed.eq_ignore_ascii_case("arb") {
+        Some("Arbitrum")
+    } else if trimmed.eq_ignore_ascii_case("optimism") || trimmed.eq_ignore_ascii_case("op") {
+        Some("Optimism")
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn known_protocol_label(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("aave_v3") || trimmed.eq_ignore_ascii_case("aave-v3") {
+        Some("Aave v3")
+    } else if trimmed.eq_ignore_ascii_case("across_v3") || trimmed.eq_ignore_ascii_case("across-v3")
+    {
+        Some("Across v3")
+    } else if trimmed.eq_ignore_ascii_case("aerodrome") {
+        Some("Aerodrome")
+    } else if trimmed.eq_ignore_ascii_case("hpm_guard") {
+        Some("GuardV2")
+    } else if trimmed.eq_ignore_ascii_case("pendle_v4") || trimmed.eq_ignore_ascii_case("pendle-v4")
+    {
+        Some("Pendle v4")
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn eq_chain(target: &str, raw: &str) -> bool {
+    known_chain_label(raw).map_or_else(
+        || eq_humanize_snake_words(target, raw),
+        |known| target == known,
+    )
+}
+
+#[inline]
+fn eq_node_subtitle(target: &str, protocol: &str, wave: u16) -> bool {
+    let mut wave_buf = [0u8; 5];
+    let wave_str = format_u16_stack(wave, &mut wave_buf);
+    let Some(before_wave) = target.strip_suffix(wave_str) else {
+        return false;
+    };
+    let Some(proto_part) = before_wave.strip_suffix(" · Wave ") else {
+        return false;
+    };
+    known_protocol_label(protocol).map_or_else(
+        || eq_humanize_snake_words(proto_part, protocol),
+        |known| proto_part == known,
+    )
+}
+
+#[inline]
+fn eq_edge_label(target: &str, amount_display: &str, raw_label: &str) -> bool {
+    let dedup = resolve_edge_dedup_label(amount_display, raw_label);
+    if dedup.is_empty() {
+        target == amount_display
+    } else if amount_display.trim().is_empty() {
+        target == dedup
+    } else {
+        target
+            .strip_prefix(amount_display)
+            .and_then(|rest| rest.strip_prefix(' '))
+            == Some(dedup)
+    }
+}
+
+/// Zero-allocation full equality verification between a cached [`SharedRailMapGraph`] and a live
+/// [`RailMapSlice`] (used when `rail_map_rev` bumps for non-structural changes like
+/// `SelectRailNode` or status updates so the entire graph & pre-indexed layout reuse `O(1)`).
+fn graph_matches_slice(graph: &SharedRailMapGraph, rm: &RailMapSlice, glow_live: bool) -> bool {
+    let cached_nodes = graph.nodes();
+    let cached_edges = graph.edges();
+    if cached_nodes.len() != rm.nodes.len() || cached_edges.len() != rm.edges.len() {
+        return false;
+    }
+    let mut lane_inline = [0usize; INLINE_LANE_CAP];
+    let mut lane_overflow: Vec<usize> = if rm.chains.len() > INLINE_LANE_CAP {
+        vec![0; rm.chains.len()]
+    } else {
+        Vec::new()
+    };
+    let per_lane_col: &mut [usize] = if lane_overflow.is_empty() {
+        &mut lane_inline
+    } else {
+        &mut lane_overflow
+    };
+    let mut live_assigned = false;
+    for (n, cn) in rm.nodes.iter().zip(cached_nodes.iter()) {
+        let lane = rm
+            .chains
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&n.chain))
+            .unwrap_or(0);
+        let col = usize::from(n.wave).max(per_lane_col.get(lane).copied().unwrap_or(0));
+        if let Some(slot) = per_lane_col.get_mut(lane) {
+            *slot = col.saturating_add(1);
+        }
+        let is_live_glow =
+            if glow_live && !live_assigned && matches!(n.tone, hpm_app_core::StatusTone::Active) {
                 live_assigned = true;
                 true
             } else {
                 false
             };
-            let symbol = if n.is_async_boundary {
-                GlacierSymbol::BridgeAttested
-            } else {
-                HpmDesktopApp::symbol_for_tone(n.tone)
-            };
-            RailNodeItem {
-                id: n.id.clone(),
-                title: n.label.clone(),
-                subtitle: format!("{} · Wave {}", humanize_protocol_cow(&n.protocol), n.wave),
-                chain: humanize_chain(&n.chain),
-                lane,
-                column: col,
-                symbol,
-                is_bridge: n.is_async_boundary,
-                bundle_id: n.bundle_id.clone(),
-                is_live_glow,
-            }
-        })
-        .collect();
+        let symbol = if n.is_async_boundary {
+            GlacierSymbol::BridgeAttested
+        } else {
+            HpmDesktopApp::symbol_for_tone(n.tone)
+        };
+        if cn.lane != lane
+            || cn.column != col
+            || cn.is_live_glow != is_live_glow
+            || cn.symbol != symbol
+            || cn.is_bridge != n.is_async_boundary
+            || cn.id != n.id
+            || cn.title != n.label
+            || cn.bundle_id != n.bundle_id
+            || !eq_chain(&cn.chain, &n.chain)
+            || !eq_node_subtitle(&cn.subtitle, &n.protocol, n.wave)
+        {
+            return false;
+        }
+    }
+    // Since every node `(id, is_async_boundary)` matched verbatim, `async_node_ids` is identical,
+    // so checking `(from_id, to_id, label)` guarantees `ce.is_async` is bit-exact too.
+    for (e, ce) in rm.edges.iter().zip(cached_edges.iter()) {
+        if ce.from_id != e.from_id
+            || ce.to_id != e.to_id
+            || !eq_edge_label(&ce.label, &e.amount_display, &e.label)
+        {
+            return false;
+        }
+    }
+    true
+}
 
-    let async_node_ids: HashSet<&str> = rm
-        .nodes
-        .iter()
-        .filter(|n| n.is_async_boundary)
-        .map(|n| n.id.as_str())
-        .collect();
+fn build_shared_rail_map_graph(rm: &RailMapSlice, glow_live: bool) -> Arc<SharedRailMapGraph> {
+    let mut lane_inline = [0usize; INLINE_LANE_CAP];
+    let mut lane_overflow: Vec<usize> = if rm.chains.len() > INLINE_LANE_CAP {
+        vec![0; rm.chains.len()]
+    } else {
+        Vec::new()
+    };
+    let per_lane_col: &mut [usize] = if lane_overflow.is_empty() {
+        &mut lane_inline
+    } else {
+        &mut lane_overflow
+    };
+    let mut live_assigned = false;
+    let mut async_inline = [""; INLINE_ASYNC_CAP];
+    let mut async_inline_len = 0usize;
+    let mut async_overflow: Option<HashSet<&str>> = None;
 
-    let edges: Vec<RailEdgeItem> = rm
-        .edges
-        .iter()
-        .map(|e| {
-            let is_async = !async_node_ids.is_empty()
-                && (async_node_ids.contains(e.from_id.as_str())
-                    || async_node_ids.contains(e.to_id.as_str()));
-            let trimmed_label = e.label.trim();
-            let dedup_label = e
-                .amount_display
-                .split_whitespace()
-                .last()
-                .and_then(|unit| {
-                    trimmed_label
-                        .strip_prefix(unit)
-                        .filter(|rest| rest.is_empty() || !rest.starts_with(char::is_alphanumeric))
-                        .map(str::trim)
-                })
-                .unwrap_or(trimmed_label);
-            let label = if dedup_label.is_empty() {
-                e.amount_display.clone()
-            } else if e.amount_display.trim().is_empty() {
-                dedup_label.to_owned()
+    let mut nodes = Vec::with_capacity(rm.nodes.len());
+    for n in &rm.nodes {
+        let lane = rm
+            .chains
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&n.chain))
+            .unwrap_or(0);
+        let col = usize::from(n.wave).max(per_lane_col.get(lane).copied().unwrap_or(0));
+        if let Some(slot) = per_lane_col.get_mut(lane) {
+            *slot = col.saturating_add(1);
+        }
+        let is_live_glow =
+            if glow_live && !live_assigned && matches!(n.tone, hpm_app_core::StatusTone::Active) {
+                live_assigned = true;
+                true
             } else {
-                format!("{} {dedup_label}", e.amount_display)
+                false
             };
-            RailEdgeItem {
-                from_id: e.from_id.clone(),
-                to_id: e.to_id.clone(),
-                label,
-                is_async,
+        let symbol = if n.is_async_boundary {
+            if let Some(set) = async_overflow.as_mut() {
+                set.insert(n.id.as_str());
+            } else if let Some(slot) = async_inline.get_mut(async_inline_len) {
+                *slot = n.id.as_str();
+                async_inline_len = async_inline_len.saturating_add(1);
+            } else {
+                let mut set = HashSet::with_capacity(INLINE_ASYNC_CAP.saturating_mul(2));
+                for &id in &async_inline {
+                    set.insert(id);
+                }
+                set.insert(n.id.as_str());
+                async_overflow = Some(set);
             }
-        })
-        .collect();
+            GlacierSymbol::BridgeAttested
+        } else {
+            HpmDesktopApp::symbol_for_tone(n.tone)
+        };
+        nodes.push(RailNodeItem {
+            id: n.id.clone(),
+            title: n.label.clone(),
+            subtitle: format!("{} · Wave {}", humanize_protocol_cow(&n.protocol), n.wave),
+            chain: humanize_chain(&n.chain),
+            lane,
+            column: col,
+            symbol,
+            is_bridge: n.is_async_boundary,
+            bundle_id: n.bundle_id.clone(),
+            is_live_glow,
+        });
+    }
+
+    let async_slice = async_inline.get(..async_inline_len).unwrap_or(&[]);
+    let is_async_node = |id: &str| -> bool {
+        if let Some(set) = async_overflow.as_ref() {
+            set.contains(id)
+        } else {
+            !async_slice.is_empty() && async_slice.contains(&id)
+        }
+    };
+
+    let mut edges = Vec::with_capacity(rm.edges.len());
+    for e in &rm.edges {
+        let is_async = is_async_node(e.from_id.as_str()) || is_async_node(e.to_id.as_str());
+        let dedup_label = resolve_edge_dedup_label(&e.amount_display, &e.label);
+        let label = if dedup_label.is_empty() {
+            e.amount_display.clone()
+        } else if e.amount_display.trim().is_empty() {
+            dedup_label.to_owned()
+        } else {
+            format!("{} {dedup_label}", e.amount_display)
+        };
+        edges.push(RailEdgeItem {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label,
+            is_async,
+        });
+    }
 
     let lanes = if rm.chains.is_empty() {
         vec!["Ethereum".to_owned(), "Base".to_owned()]
@@ -251,16 +477,12 @@ fn cached_shared_rail_map_graph(app: &HpmDesktopApp, glow_live: bool) -> Arc<Sha
     let key = Arc::as_ptr(&app.core).addr();
 
     {
-        let map = rail_map_graph_cache_store().lock();
-        if let Some(entry) = map.get(&key)
-            && entry.rail_map_rev == rail_map_rev
+        let mut map = rail_map_graph_cache_store().lock();
+        if let Some(entry) = map.get_mut(&key)
             && entry.glow_live == glow_live
             && entry.layout_hash == rm.layout_hash
-            && entry.chains_ptr == chains_ptr
             && entry.chains == rm.chains
-            && entry.nodes_ptr == nodes_ptr
             && entry.nodes_len == nodes_len
-            && entry.edges_ptr == edges_ptr
             && entry.edges_len == edges_len
             && node_sig_matches(entry.first_node.as_ref(), first_node)
             && node_sig_matches(entry.mid_node.as_ref(), mid_node)
@@ -269,7 +491,20 @@ fn cached_shared_rail_map_graph(app: &HpmDesktopApp, glow_live: bool) -> Arc<Sha
             && edge_sig_matches(entry.mid_edge.as_ref(), mid_edge)
             && edge_sig_matches(entry.last_edge.as_ref(), last_edge)
         {
-            return Arc::clone(&entry.graph);
+            if entry.rail_map_rev == rail_map_rev
+                && entry.chains_ptr == chains_ptr
+                && entry.nodes_ptr == nodes_ptr
+                && entry.edges_ptr == edges_ptr
+            {
+                return Arc::clone(&entry.graph);
+            }
+            if graph_matches_slice(&entry.graph, rm, glow_live) {
+                entry.rail_map_rev = rail_map_rev;
+                entry.chains_ptr = chains_ptr;
+                entry.nodes_ptr = nodes_ptr;
+                entry.edges_ptr = edges_ptr;
+                return Arc::clone(&entry.graph);
+            }
         }
     }
 
@@ -312,7 +547,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let zoom_controls = row![
         status_badge(
             GlacierSymbol::AtomicBundle,
-            humanize_async_strategy(&rm.async_strategy),
+            humanize_async_strategy_cow(&rm.async_strategy),
             BadgeTone::Neutral,
             theme,
         ),
@@ -407,22 +642,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let redacted = app.snapshot.shell.privacy == PrivacyMode::Redacted;
     for n in visible_steps {
         let selected = rm.selected_node_id.as_deref() == Some(n.id.as_str());
-        let abi_display = if redacted {
-            redact_monetary_tokens(&n.abi_summary)
+        let abi_display: Cow<'a, str> = if redacted {
+            Cow::Owned(redact_monetary_tokens(&n.abi_summary))
         } else {
-            n.abi_summary.clone()
+            Cow::Borrowed(n.abi_summary.as_str())
         };
         let step_row = button(
             row![
                 column![
-                    text(n.label.clone())
+                    text(n.label.as_str())
                         .size(theme.type_scale.body_px)
                         .font(font_sans_medium())
                         .color(ink_c),
                     text(format!(
                         "{} · {}",
                         humanize_protocol_cow(&n.protocol),
-                        humanize_snake_words(&n.kind)
+                        humanize_kind_cow(&n.kind)
                     ))
                     .size(theme.type_scale.axis_tick_px)
                     .font(font_sans())
@@ -445,7 +680,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     } else {
                         HpmDesktopApp::symbol_for_tone(n.tone)
                     },
-                    humanize_node_status_cow(&n.status).into_owned(),
+                    humanize_node_status_cow(&n.status),
                     map_status_tone(n.tone),
                     theme,
                 ))
@@ -559,50 +794,46 @@ fn visible_rail_steps(app: &HpmDesktopApp) -> &[hpm_app_core::RailNodeView] {
     nodes.get(win_start..win_end).unwrap_or(&[])
 }
 
-fn humanize_async_strategy(raw: &str) -> String {
+fn humanize_async_strategy_cow(raw: &str) -> Cow<'static, str> {
     match raw.trim() {
-        "parallel_pre_async" => "Parallel pre-async".to_owned(),
-        "sequential_source_first" => "Sequential source-first".to_owned(),
-        other => humanize_snake_words(other),
+        "parallel_pre_async" => Cow::Borrowed("Parallel pre-async"),
+        "sequential_source_first" => Cow::Borrowed("Sequential source-first"),
+        other => Cow::Owned(humanize_snake_words(other)),
     }
 }
 
-fn humanize_chain_cow(raw: &str) -> std::borrow::Cow<'static, str> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("ethereum") || trimmed.eq_ignore_ascii_case("eth") {
-        std::borrow::Cow::Borrowed("Ethereum")
-    } else if trimmed.eq_ignore_ascii_case("base") {
-        std::borrow::Cow::Borrowed("Base")
-    } else if trimmed.eq_ignore_ascii_case("arbitrum") || trimmed.eq_ignore_ascii_case("arb") {
-        std::borrow::Cow::Borrowed("Arbitrum")
-    } else if trimmed.eq_ignore_ascii_case("optimism") || trimmed.eq_ignore_ascii_case("op") {
-        std::borrow::Cow::Borrowed("Optimism")
-    } else {
-        std::borrow::Cow::Owned(humanize_snake_words(raw))
+#[cfg(test)]
+fn humanize_async_strategy(raw: &str) -> String {
+    humanize_async_strategy_cow(raw).into_owned()
+}
+
+fn humanize_kind_cow(raw: &str) -> Cow<'static, str> {
+    match raw {
+        "position" => Cow::Borrowed("Position"),
+        "swap" => Cow::Borrowed("Swap"),
+        "bridge" => Cow::Borrowed("Bridge"),
+        "guard" => Cow::Borrowed("Guard"),
+        "call" => Cow::Borrowed("Call"),
+        "swap_and_deposit" => Cow::Borrowed("Swap and deposit"),
+        "approve" => Cow::Borrowed("Approve"),
+        "deposit" => Cow::Borrowed("Deposit"),
+        "withdraw" => Cow::Borrowed("Withdraw"),
+        "rebalance" => Cow::Borrowed("Rebalance"),
+        "harvest" => Cow::Borrowed("Harvest"),
+        _ => Cow::Owned(humanize_snake_words(raw)),
     }
+}
+
+fn humanize_chain_cow(raw: &str) -> Cow<'static, str> {
+    known_chain_label(raw).map_or_else(|| Cow::Owned(humanize_snake_words(raw)), Cow::Borrowed)
 }
 
 fn humanize_chain(raw: &str) -> String {
     humanize_chain_cow(raw).into_owned()
 }
 
-fn humanize_protocol_cow(raw: &str) -> std::borrow::Cow<'static, str> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("aave_v3") || trimmed.eq_ignore_ascii_case("aave-v3") {
-        std::borrow::Cow::Borrowed("Aave v3")
-    } else if trimmed.eq_ignore_ascii_case("across_v3") || trimmed.eq_ignore_ascii_case("across-v3")
-    {
-        std::borrow::Cow::Borrowed("Across v3")
-    } else if trimmed.eq_ignore_ascii_case("aerodrome") {
-        std::borrow::Cow::Borrowed("Aerodrome")
-    } else if trimmed.eq_ignore_ascii_case("hpm_guard") {
-        std::borrow::Cow::Borrowed("GuardV2")
-    } else if trimmed.eq_ignore_ascii_case("pendle_v4") || trimmed.eq_ignore_ascii_case("pendle-v4")
-    {
-        std::borrow::Cow::Borrowed("Pendle v4")
-    } else {
-        std::borrow::Cow::Owned(humanize_snake_words(raw))
-    }
+fn humanize_protocol_cow(raw: &str) -> Cow<'static, str> {
+    known_protocol_label(raw).map_or_else(|| Cow::Owned(humanize_snake_words(raw)), Cow::Borrowed)
 }
 
 #[cfg(test)]
@@ -914,5 +1145,123 @@ mod tests {
             g_edge_mut.edges().first().map(|e| e.label.as_str()),
             Some("25,000 USDC")
         );
+    }
+
+    #[test]
+    fn rev_bump_selection_reuses_cached_graph_and_detects_middle_mutations() {
+        let mut app = make_steps_app(300, Some("step-0"));
+        if let Some(n) = app.snapshot.rail_map.nodes.get_mut(10) {
+            n.is_async_boundary = true;
+        }
+        if let Some(n) = app.snapshot.rail_map.nodes.get_mut(20) {
+            n.protocol = "custom_dex_v2".to_owned();
+            n.chain = "custom_l2".to_owned();
+        }
+        app.snapshot.rail_map.edges = (0..299)
+            .map(|i| RailEdgeView {
+                id: format!("edge-{i}"),
+                from_id: format!("step-{i}"),
+                to_id: format!("step-{}", i + 1),
+                label: if i % 3 == 0 {
+                    "USDC bridge".to_owned()
+                } else {
+                    String::new()
+                },
+                amount_display: format!("{} USDC", 1_000 + i),
+            })
+            .collect();
+
+        let g0 = cached_shared_rail_map_graph(&app, false);
+        assert_eq!(
+            g0.as_ref(),
+            build_shared_rail_map_graph(&app.snapshot.rail_map, false).as_ref()
+        );
+
+        // Simulate SelectRailNode: rev bumps + Vec reallocation via clone, graph data identical.
+        app.snapshot.slice_revs.rail_map_rev = app.snapshot.slice_revs.rail_map_rev.wrapping_add(1);
+        app.snapshot.rail_map.selected_node_id = Some("step-123".to_owned());
+        app.snapshot.rail_map.nodes = app.snapshot.rail_map.nodes.clone();
+        app.snapshot.rail_map.edges = app.snapshot.rail_map.edges.clone();
+        let g1 = cached_shared_rail_map_graph(&app, false);
+        assert!(
+            Arc::ptr_eq(&g0, &g1),
+            "rev-bump selection with unchanged graph must reuse Arc<SharedRailMapGraph>"
+        );
+
+        // Middle-index node mutation on rev bump (not first/mid/last sentinel!) must invalidate.
+        app.snapshot.slice_revs.rail_map_rev = app.snapshot.slice_revs.rail_map_rev.wrapping_add(1);
+        if let Some(n) = app.snapshot.rail_map.nodes.get_mut(77) {
+            n.wave = 9;
+        }
+        let g2 = cached_shared_rail_map_graph(&app, false);
+        assert!(!Arc::ptr_eq(&g1, &g2));
+        assert_eq!(
+            g2.as_ref(),
+            build_shared_rail_map_graph(&app.snapshot.rail_map, false).as_ref()
+        );
+
+        // Middle-index async boundary flip on rev bump must invalidate edge is_async too.
+        app.snapshot.slice_revs.rail_map_rev = app.snapshot.slice_revs.rail_map_rev.wrapping_add(1);
+        if let Some(n) = app.snapshot.rail_map.nodes.get_mut(77) {
+            n.is_async_boundary = true;
+        }
+        let g3 = cached_shared_rail_map_graph(&app, false);
+        assert!(!Arc::ptr_eq(&g2, &g3));
+        assert_eq!(
+            g3.as_ref(),
+            build_shared_rail_map_graph(&app.snapshot.rail_map, false).as_ref()
+        );
+
+        // Middle-index edge mutation on rev bump must invalidate.
+        app.snapshot.slice_revs.rail_map_rev = app.snapshot.slice_revs.rail_map_rev.wrapping_add(1);
+        if let Some(e) = app.snapshot.rail_map.edges.get_mut(77) {
+            e.label = "ETH".to_owned();
+        }
+        let g4 = cached_shared_rail_map_graph(&app, false);
+        assert!(!Arc::ptr_eq(&g3, &g4));
+        assert_eq!(
+            g4.as_ref(),
+            build_shared_rail_map_graph(&app.snapshot.rail_map, false).as_ref()
+        );
+    }
+
+    #[test]
+    fn eq_humanize_snake_words_and_async_spillover_match_reference() {
+        for raw in [
+            "",
+            "___",
+            "aave_v3",
+            "swap_and_deposit",
+            "__leading-and--double__",
+            " custom_chain ",
+            "straße_v2",
+            "polygon_zkevm",
+        ] {
+            let expected = humanize_snake_words(raw);
+            assert!(eq_humanize_snake_words(&expected, raw), "raw={raw:?}");
+            assert!(!eq_humanize_snake_words(&format!("{expected}!"), raw));
+        }
+
+        // Verify inline (<= 8) and spilled (> 8) async boundary node sets match identically.
+        for async_count in [0usize, 1, 8, 9, 14] {
+            let mut app = make_steps_app(20, None);
+            for node in app.snapshot.rail_map.nodes.iter_mut().take(async_count) {
+                node.is_async_boundary = true;
+            }
+            app.snapshot.rail_map.edges = (0..19)
+                .map(|i| RailEdgeView {
+                    id: format!("e-{i}"),
+                    from_id: format!("step-{i}"),
+                    to_id: format!("step-{}", i + 1),
+                    label: String::new(),
+                    amount_display: "100 USDC".to_owned(),
+                })
+                .collect();
+            let g = build_shared_rail_map_graph(&app.snapshot.rail_map, false);
+            for (i, edge) in g.edges().iter().enumerate() {
+                let want_async = i < async_count || (i + 1) < async_count;
+                assert_eq!(edge.is_async, want_async, "async_count={async_count} i={i}");
+            }
+        }
     }
 }
