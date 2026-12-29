@@ -1,5 +1,16 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { buildStrataPositionsFixture, installFixtureRoutes } from "./fixtures/scenarios";
+import {
+  buildReviewLatestFixture,
+  buildStrataPositionsFixture,
+  buildUnsignedExecuteFixture,
+  FROZEN_ISO,
+  installFixtureRoutes,
+} from "./fixtures/scenarios";
 
 async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.goto(route, { waitUntil: "domcontentloaded" });
@@ -390,4 +401,400 @@ test("Browser Back to /fleet preserves newer SSE-updated portfolio over restored
   await page.goBack();
   await expect(page).toHaveURL(/\/fleet$/);
   await expect(page.getByTestId("fleet-virtual-list")).toContainText("91,000.00");
+});
+
+type HeldStreams = { holdStreams: boolean; settleStream: (verdict: "onopen" | "onerror") => void };
+
+/** Each stream opens by itself unless `holdStreams` is set. Then `settleStream()` decides. */
+async function installHeldStreams(page: Page) {
+  await page.addInitScript(() => {
+    const tab = window as unknown as HeldStreams;
+    class HeldStream extends EventTarget {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        super();
+        tab.settleStream = verdict => this[verdict]?.();
+        if (!tab.holdStreams) queueMicrotask(() => this.onopen?.());
+      }
+      close() { this.onopen = this.onerror = null; }
+    }
+    Object.defineProperty(window, "EventSource", { value: HeldStream });
+  });
+}
+
+const setHidden = (page: Page, hidden: boolean) => page.evaluate(value => {
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
+
+for (const next of ["/fleet", "/positions"] as const) {
+  test(`a change missed while hidden is shown after the return on ${next}, despite the navigation cache`, async ({ page }) => {
+    await installHeldStreams(page);
+    await installFixtureRoutes(page, { positionsKind: "strata" });
+    let current = buildStrataPositionsFixture();
+    let requests = 0;
+    await page.route("**/api/hpm/v1/positions", route => {
+      requests++;
+      return route.fulfill({ json: current });
+    });
+    await openPortfolio(page, "/fleet");
+    await expect(page.getByTestId("fleet-virtual-list")).toContainText("Pendle");
+    expect(requests).toBe(1);
+
+    await setHidden(page, true);
+    current = buildStrataPositionsFixture();
+    const { positions } = current.portfolio as { positions: { dual_valuation: Record<string, unknown> }[] };
+    Object.assign(positions[1]!.dual_valuation, { swap_realizable_base: "93000000000", onchain_mark_base: "93100000000" });
+    await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
+    await setHidden(page, false);
+    if (next === "/positions") {
+      // The user moves on before the stream is back, so only the emptied cache can tell.
+      await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+      await expect(page.getByTestId("strata-treegrid")).toContainText("93,000.00");
+    }
+    await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onopen"));
+    await expect(page.getByTestId(next === "/fleet" ? "fleet-virtual-list" : "strata-treegrid")).toContainText("93,000.00");
+    await page.waitForTimeout(200);
+    expect(requests).toBeLessThanOrEqual(next === "/fleet" ? 2 : 3);
+  });
+}
+
+test("Fleet shown again refetches once even if its stream does not open", async ({ page }) => {
+  await installHeldStreams(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+  const ledger = page.getByTestId("fleet-virtual-list");
+  await expect(ledger).toContainText("Aave");
+  let requests = 0;
+  await page.route("**/api/hpm/v1/positions", route => {
+    requests++;
+    return route.fulfill({ json: buildStrataPositionsFixture() });
+  });
+  await setHidden(page, true);
+  await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
+  await setHidden(page, false);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
+    await expect(ledger).toContainText("Pendle");
+    await page.waitForTimeout(1_200);
+  }
+  expect(requests).toBe(1);
+});
+
+test("Fleet refetches after a late return, even if its new stream fails", async ({ page }) => {
+  await page.clock.install();
+  await installHeldStreams(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+  const ledger = page.getByTestId("fleet-virtual-list");
+  await expect(ledger).toContainText("Aave");
+  await page.clock.runFor(5_100); // From now on, hiding the tab keeps its stream for a while.
+  let requests = 0;
+  await page.route("**/api/hpm/v1/positions", route => {
+    requests++;
+    return route.fulfill({ json: buildStrataPositionsFixture() });
+  });
+  await setHidden(page, true);
+  await expect(page.getByTestId("sse-mode-label")).toHaveText("Live stream");
+  await page.evaluate(() => {
+    // The tab was frozen: time has passed, but no timer fired and no event arrived.
+    const now = Date.now;
+    Date.now = () => now() + 6_000;
+    (window as unknown as HeldStreams).holdStreams = true;
+  });
+  await setHidden(page, false);
+  await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
+  await expect.poll(() => requests).toBe(1);
+});
+
+test("Fleet waits a second for its stream after a return, but no longer", async ({ page }) => {
+  await page.clock.install();
+  await installHeldStreams(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+  const ledger = page.getByTestId("fleet-virtual-list");
+  await expect(ledger).toContainText("Aave");
+  let requests = 0;
+  await page.route("**/api/hpm/v1/positions", route => {
+    requests++;
+    return route.fulfill({ json: buildStrataPositionsFixture() });
+  });
+  await setHidden(page, true);
+  await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
+  await page.clock.pauseAt(Date.now() + 60_000);
+  await setHidden(page, false);
+  await page.clock.runFor(900);
+  expect(requests).toBe(0);
+  await page.clock.runFor(200);
+  await expect(ledger).toContainText("Pendle");
+  expect(requests).toBe(1);
+});
+
+for (const verdict of ["onopen", "onerror"] as const) {
+  test(`Fleet opened in the background downloads once, when it is shown (${verdict})`, async ({ page }) => {
+    await installHeldStreams(page);
+    await installFixtureRoutes(page, { positionsKind: "fleet" });
+    let requests = 0;
+    page.on("request", request => { if (request.url().endsWith("/v1/positions")) requests++; });
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+    await openPortfolio(page, "/fleet");
+    await page.waitForTimeout(300);
+    expect(requests).toBe(0);
+    await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
+    await setHidden(page, false);
+    await page.waitForFunction(() => "settleStream" in window);
+    await page.evaluate(value => (window as unknown as HeldStreams).settleStream(value), verdict);
+    await expect(page.getByTestId("fleet-virtual-list")).toContainText("Aave");
+    expect(requests).toBe(1);
+  });
+}
+
+test("Fleet loads even if the tab is hidden for a moment just as it appears", async ({ page }) => {
+  await page.clock.install();
+  await installHeldStreams(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await page.goto("/score");
+  await expect(page.getByTestId("sse-mode-label")).toHaveText("Live stream");
+  await page.clock.runFor(5_100); // From now on, hiding the tab keeps its stream for a while.
+  await page.evaluate(() => {
+    const hide = (value: boolean) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    // Runs after React has put the page up, but before its effects.
+    new MutationObserver((_, observer) => {
+      if (!document.querySelector('a[href="/fleet"][aria-current="page"]')) return;
+      observer.disconnect();
+      hide(true);
+      window.setTimeout(() => hide(false), 1_000);
+    }).observe(document.body, { attributes: true, subtree: true });
+  });
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+  await expect(page).toHaveURL(/\/fleet$/);
+  await page.clock.runFor(2_000);
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("Aave");
+});
+
+test("Fleet cancels its download when the tab is hidden and refetches when it is shown", async ({ page }) => {
+  await installHeldStreams(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+  const ledger = page.getByTestId("fleet-virtual-list");
+  await expect(ledger).toContainText("Aave");
+  let requests = 0;
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/hpm/v1/positions", async route => {
+    if (++requests === 1) await held;
+    await route.fulfill({ json: buildStrataPositionsFixture() }).catch(() => {});
+  });
+
+  await setHidden(page, true);
+  await setHidden(page, false);
+  await expect.poll(() => requests).toBe(1);
+  const cancelled = page.waitForEvent("requestfailed", request => request.url().endsWith("/v1/positions"));
+  await setHidden(page, true);
+  expect((await cancelled).failure()?.errorText).toContain("ERR_ABORTED");
+  await expect(ledger).toContainText("Aave");
+  await setHidden(page, false);
+  await expect.poll(() => requests).toBe(2);
+  await expect(ledger).toContainText("Pendle");
+  release();
+});
+
+/** Only a real `next start` shows whether the proxy passes a browser's disconnect on. */
+test("hiding the tab closes its stream and download at the API, but cancels no simulation", async ({ page }) => {
+  const open = new Map<string, number>();
+  let holdPositions = false;
+  const upstream = http.createServer((req, res) => {
+    const route = `${req.method} ${req.url}`;
+    open.set(route, (open.get(route) ?? 0) + 1);
+    res.on("close", () => open.set(route, open.get(route)! - 1));
+    if (route === "GET /v1/events") res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": open\n\n");
+    else if (route === "GET /v1/positions" && !holdPositions) res.end(JSON.stringify(buildStrataPositionsFixture()));
+    else if (route === "GET /v1/positions" || route === "POST /v1/simulate") req.resume();
+    else res.writeHead(404).end();
+  });
+  const listen = (server: http.Server) =>
+    new Promise<number>(resolve => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+  const placeholder = http.createServer();
+  const port = await listen(placeholder);
+  await new Promise(resolve => placeholder.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const web = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", String(port)], {
+    cwd: path.resolve(__dirname, ".."),
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      HPM_API_INTERNAL_URL: `http://127.0.0.1:${await listen(upstream)}`,
+      HPM_ALLOWED_ORIGINS: origin,
+      HPM_SESSION_TOKEN: "e2e-root-token-0123456789abcdef0123456789abcdef",
+      HPM_SESSION_COOKIE_SECRET: "e2e-cookie-secret-0123456789abcdef0123456789abcdef",
+    },
+  });
+  // Shorter than every deadline of the proxy, so none of them can be what closed the connection.
+  const soon = { timeout: 3_000 };
+  try {
+    await expect.poll(() => fetch(`${origin}/fleet`).then(res => res.ok, () => false), { timeout: 20_000 }).toBe(true);
+    await page.goto(`${origin}/fleet`);
+    await expect(page.getByTestId("sse-mode-label")).toHaveText("Live stream");
+    holdPositions = true;
+    await setHidden(page, true);
+    await expect.poll(() => open.get("GET /v1/events"), soon).toBe(0);
+    await setHidden(page, false);
+    await expect.poll(() => [open.get("GET /v1/events"), open.get("GET /v1/positions")]).toEqual([1, 1]);
+    await setHidden(page, true);
+    await expect.poll(() => [open.get("GET /v1/events"), open.get("GET /v1/positions")], soon).toEqual([0, 0]);
+
+    // Score drops its request when the user moves on to Review, which then shows the result.
+    await page.evaluate(() => {
+      const leave = new AbortController();
+      Object.assign(window, { leave });
+      void fetch("/api/hpm/v1/simulate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal: leave.signal }).catch(() => {});
+    });
+    await expect.poll(() => open.get("POST /v1/simulate")).toBe(1);
+    await page.evaluate(() => (window as unknown as { leave: AbortController }).leave.abort());
+    await page.waitForTimeout(1_500);
+    expect(open.get("POST /v1/simulate")).toBe(1);
+  } finally {
+    web.kill();
+    upstream.closeAllConnections();
+    upstream.close();
+  }
+});
+
+type Wire = Record<string, unknown>;
+type StreamState = { opened: boolean; closed: boolean };
+type TabWindow = Window & { streams: (EventTarget & StreamState & { settle(verdict: "onopen" | "onerror"): void })[]; holdStreams: boolean };
+
+const NEWER_EXECUTION = "0x" + "ab".repeat(32);
+/** A second simulation, just as signable as the first. */
+const newerReview = () => {
+  const first = buildReviewLatestFixture("clean");
+  return JSON.parse(JSON.stringify(first)
+    .replaceAll((first.simulation as Wire).execution_id as string, NEWER_EXECUTION)) as Wire;
+};
+
+test.describe("Review and hidden tabs", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.clock.setFixedTime(new Date(FROZEN_ISO));
+    await page.addInitScript(() => {
+      const tab = window as unknown as TabWindow;
+      tab.streams = [];
+      class TrackedStream extends EventTarget {
+        onopen: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        opened = false;
+        closed = false;
+        constructor() {
+          super();
+          tab.streams.push(this);
+          if (!tab.holdStreams) queueMicrotask(() => this.settle("onopen"));
+        }
+        settle(verdict: "onopen" | "onerror") {
+          if (this.closed) return;
+          this.opened = verdict === "onopen";
+          this[verdict]?.();
+        }
+        close() { this.closed = true; }
+      }
+      Object.defineProperty(window, "EventSource", { value: TrackedStream });
+    });
+    await installFixtureRoutes(page);
+    // The API still releases an older execution when it is asked for it.
+    await page.route("**/api/hpm/v1/execute", route => {
+      const { execution_id: executionId } = route.request().postDataJSON() as { execution_id: string };
+      return route.fulfill({ json: buildUnsignedExecuteFixture({ executionId }) });
+    });
+  });
+
+  const streams = (page: Page): Promise<StreamState[]> => page.evaluate(() =>
+    (window as unknown as TabWindow).streams.map(({ opened, closed }) => ({ opened, closed })));
+  const open = { opened: true, closed: false };
+  const visit = (page: Page, href: string) =>
+    page.locator(`nav[aria-label="Primary workstation views"] a[href="${href}"]`).first().click();
+
+  test("Review keeps its stream while hidden, so an export after the return is the newer one", async ({ page }) => {
+    await page.goto("/");
+    const download = page.getByTestId("download-unsigned-btn");
+    await expect(download).toBeEnabled();
+    await setHidden(page, true);
+    expect(await streams(page)).toEqual([open]);
+    let reviews = 0;
+    await page.route("**/api/hpm/v1/review/latest", route => { reviews++; return route.fulfill({ json: newerReview() }); });
+    await page.evaluate(() => (window as unknown as TabWindow).streams[0]!
+      .dispatchEvent(new MessageEvent("simulation.completed", { data: '{"seq":2}' })));
+    await expect.poll(() => reviews).toBe(1);
+    await setHidden(page, false);
+    await expect(download).toBeEnabled();
+    const [item] = await Promise.all([page.waitForEvent("download"), download.click()]);
+    expect(fs.readFileSync(await item.path(), "utf8")).toContain(NEWER_EXECUTION);
+    expect(await streams(page)).toEqual([open]);
+  });
+
+  for (const path of ["/history", "/analytics/history"]) {
+    test(`${path} can export as well and keeps its stream while hidden`, async ({ page }) => {
+      await page.goto(path);
+      await expect(page.getByTestId("sse-mode-label")).toHaveText("Live stream");
+      await setHidden(page, true);
+      expect(await streams(page)).toEqual([open]);
+    });
+  }
+
+  test("Review opened in the background is connected there", async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+    await page.goto("/");
+    await expect(page.getByTestId("download-unsigned-btn")).toBeEnabled();
+    expect(await streams(page)).toEqual([open]);
+  });
+
+  test("a returning Fleet tab that moves on to Review before its stream is back loads fresh evidence first", async ({ page }) => {
+    await page.goto("/");
+    const download = page.getByTestId("download-unsigned-btn");
+    await expect(download).toBeEnabled(); // Fills the navigation cache.
+    await visit(page, "/fleet");
+    await expect(page).toHaveURL(/\/fleet$/);
+    await setHidden(page, true);
+    expect(await streams(page)).toEqual([{ opened: true, closed: true }]);
+
+    let reviews = 0;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/api/hpm/v1/review/latest", async route => {
+      reviews++;
+      await held;
+      await route.fulfill({ json: newerReview() });
+    });
+    await page.evaluate(() => { (window as unknown as TabWindow).holdStreams = true; });
+    await setHidden(page, false);
+    await visit(page, "/");
+    await expect.poll(() => reviews).toBeGreaterThan(0);
+    await expect(page.locator('[data-testid="download-unsigned-btn"]:enabled, [data-testid="sign-execute-btn"]:enabled')).toHaveCount(0);
+    release();
+    await expect(download).toBeEnabled();
+    const beforeReconnect = reviews;
+    await setHidden(page, true); // Now on Review: the connection attempt must survive this.
+    await page.evaluate(() => (window as unknown as TabWindow).streams.at(-1)!.settle("onopen"));
+    await expect.poll(() => reviews).toBeGreaterThan(beforeReconnect);
+    expect((await streams(page)).at(-1)).toEqual(open);
+    await setHidden(page, false);
+    await expect(download).toBeEnabled();
+    const [item] = await Promise.all([page.waitForEvent("download"), download.click()]);
+    expect(fs.readFileSync(await item.path(), "utf8")).toContain(NEWER_EXECUTION);
+  });
+
+  test("a navigation to Review that finishes while the tab is hidden reconnects right there", async ({ page }) => {
+    await page.goto("/fleet");
+    await page.locator('[data-app-ready="true"]').waitFor();
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url => url.pathname === "/", async route => { await held; await route.continue(); });
+    await visit(page, "/");
+    await setHidden(page, true);
+    expect(await streams(page)).toEqual([{ opened: true, closed: true }]);
+    release();
+    await expect(page.getByTestId("download-unsigned-btn")).toBeEnabled();
+    expect(await streams(page)).toEqual([{ opened: true, closed: true }, open]);
+  });
 });
