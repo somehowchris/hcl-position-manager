@@ -26,7 +26,7 @@ use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
 use tokio::runtime::{Handle as TokioHandle, Id as TokioRuntimeId};
-use tokio::sync::{OnceCell, Semaphore, watch};
+use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use url::Url;
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
@@ -2808,7 +2808,7 @@ impl ErpcClient {
         if leaders.is_empty() {
             return Ok(Vec::new());
         }
-        let call_budget = Semaphore::new(concurrency);
+        let call_budget = CodeBatchBudget::new(concurrency);
         if !self.is_json_rpc_batch_supported(header.chain) || leaders.len() <= 1 {
             return self
                 .fetch_code_leaders_single(header, leaders, concurrency, &call_budget)
@@ -2858,7 +2858,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         mut chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
-        call_budget: &Semaphore,
+        call_budget: &CodeBatchBudget,
     ) -> Result<CodeBatchOutcome, RpcError> {
         if chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
             match self
@@ -2886,7 +2886,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
-        call_budget: &Semaphore,
+        call_budget: &CodeBatchBudget,
     ) -> Result<CodeBatchOutcome, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
@@ -2911,19 +2911,20 @@ impl ErpcClient {
             }
 
             let send_res = {
-                let Ok(_budget_permit) = call_budget.acquire().await else {
+                let Ok(_budget_permit) = call_budget.permits.acquire().await else {
                     return Ok(CodeBatchOutcome::Stopped);
                 };
-                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                let Some(permit) = call_budget.while_open(self.rpc_semaphore.acquire()).await
+                else {
+                    return Ok(CodeBatchOutcome::Stopped);
+                };
+                let _permit = permit.map_err(|e| {
                     BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
                         method: METHOD,
                         detail: format!("rpc concurrency semaphore closed: {e}"),
                     })
                 })?;
-                if call_budget.is_closed() {
-                    return Ok(CodeBatchOutcome::Stopped);
-                }
                 batch.send().await
             };
 
@@ -2938,8 +2939,13 @@ impl ErpcClient {
                     }
                     if attempt < MAX_TRANSIENT_READ_RETRIES {
                         let delay = self.transient_retry_delay(kind, attempt);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
+                        if !delay.is_zero()
+                            && call_budget
+                                .while_open(tokio::time::sleep(delay))
+                                .await
+                                .is_none()
+                        {
+                            return Ok(CodeBatchOutcome::Stopped);
                         }
                         continue;
                     }
@@ -2981,7 +2987,7 @@ impl ErpcClient {
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         waiters: Vec<Waiter<AlloyBytes>>,
         fallback_concurrency: usize,
-        call_budget: &Semaphore,
+        call_budget: &CodeBatchBudget,
     ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
@@ -3081,7 +3087,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         leaders: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         concurrency: usize,
-        call_budget: &Semaphore,
+        call_budget: &CodeBatchBudget,
     ) -> Result<Vec<(Address, Bytes)>, RpcError> {
         let mut out = Vec::with_capacity(leaders.len());
         let mut failure = None;
@@ -3090,7 +3096,7 @@ impl ErpcClient {
                 .map(|(key, guard)| async move {
                     // The scheduler closes admission only when it already has a terminal
                     // error. A skipped fallback must not mask it with a semaphore error.
-                    let Ok(_budget_permit) = call_budget.acquire().await else {
+                    let Ok(_budget_permit) = call_budget.permits.acquire().await else {
                         return None;
                     };
                     Some((
@@ -5836,11 +5842,48 @@ enum CodeBatchOutcome {
     Stopped,
 }
 
+struct CodeBatchBudget {
+    permits: Semaphore,
+    stopped: Notify,
+}
+
+impl CodeBatchBudget {
+    fn new(concurrency: usize) -> Self {
+        Self {
+            permits: Semaphore::new(concurrency),
+            stopped: Notify::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.permits.is_closed()
+    }
+
+    fn close(&self) {
+        self.permits.close();
+        self.stopped.notify_waiters();
+    }
+
+    // A permit wait or retry delay cannot reveal a reorg. Only race those waits
+    // against shutdown, never the request or its response once dispatched.
+    async fn while_open<F: Future>(&self, wait: F) -> Option<F::Output> {
+        let stopped = self.stopped.notified();
+        if self.permits.is_closed() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = stopped => None,
+            value = wait => Some(value),
+        }
+    }
+}
+
 // Stop admission on the first failure. Only a reorg can end the drain early.
 // Disjoint chunks are sorted by address, so their first keys give a stable order
 // even when the corresponding HTTP requests finish in the opposite order.
 fn record_code_failure(
-    budget: &Semaphore,
+    budget: &CodeBatchBudget,
     failure: &mut Option<(Address, RpcError)>,
     first: Address,
     err: RpcError,
@@ -7696,6 +7739,65 @@ mod tests {
             TimestampProbeStrategy::Secant,
         );
         assert_eq!(huge, (u64::MAX - 1) / 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn code_batch_failure_wakes_retry_and_rpc_permit_waiters() {
+        let chain = Chain::EthereumMainnet;
+        let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
+        let mut client = unit_client(chain, url);
+        client.rpc_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let busy = client.rpc_semaphore.acquire().await.unwrap();
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let mut chunk = Vec::new();
+        for address in [Address::repeat_byte(1), Address::repeat_byte(2)] {
+            let key = CodeCacheKey {
+                chain,
+                block_hash: header.block_hash,
+                address,
+            };
+            let claim = client.claim_code_flight(key).await;
+            if let super::CodeFlightClaim::Leader(guard) = claim {
+                chunk.push((key, guard));
+            }
+        }
+        assert_eq!(chunk.len(), 2);
+
+        let budget = super::CodeBatchBudget::new(2);
+        let start = tokio::time::Instant::now();
+        let mut failure = None;
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let err = RpcError::RpcCallFailed {
+                chain: Chain::EthereumMainnet,
+                method: "eth_getCode",
+                detail: "terminal sibling error".to_owned(),
+            };
+            super::record_code_failure(&budget, &mut failure, Address::ZERO, err).unwrap();
+        };
+        let waits = async {
+            tokio::join!(
+                budget.while_open(tokio::time::sleep(Duration::from_millis(200))),
+                client.fetch_code_batch_chunk(&header, chunk, 2, &budget),
+                stop,
+            )
+        };
+        let (retry, outcome, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
+            .await
+            .unwrap();
+        assert!(retry.is_none());
+        assert!(matches!(outcome, Ok(super::CodeBatchOutcome::Stopped)));
+        assert!(client.code_coalescer.is_empty());
+        assert_eq!(start.elapsed(), Duration::from_millis(5));
+        drop(busy);
+        assert!(
+            budget
+                .while_open(client.rpc_semaphore.acquire())
+                .await
+                .is_none()
+        );
+        assert_eq!(client.rpc_semaphore.available_permits(), 1);
+        assert!(failure.is_some());
     }
 
     #[test]
