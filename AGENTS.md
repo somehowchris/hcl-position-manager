@@ -82,8 +82,16 @@ After a merge or rebase, run `./scripts/check-rust-conflicts.sh` before a
 long Cargo build. It checks tracked Rust files, including markers that
 were committed earlier. Run the usual verification commands once it passes.
 
+For a one-off test on a cold target with no usable warm start, try
+`cargo test --locked --profile lean -p hpm-hcl --lib`. This opt-in profile
+keeps debug assertions and overflow checks, skips dependency optimization
+and omits debug info and incremental artifacts. It writes to `target/lean`.
+Use the normal test profile for repeated edits, debugging and CPU-heavy
+tests. Switching profiles builds a separate set of dependencies.
+Use the standard gates below for final verification.
+
 For a focused check on a cold target, use `cargo policy check-signer-isolation`,
-`cargo policy no-dyn`, `cargo policy verify-models`, or
+`cargo policy check-heldout`, `cargo policy no-dyn`, `cargo policy verify-models`, or
 `cargo policy alloc-budget --fail-on-regression`. These run the same checks
 with a smaller, locked build of xtask in a separate Cargo profile. Use the
 standard commands below for the full suite or when xtask is already built.
