@@ -2487,15 +2487,22 @@ async fn prefetch_coalesced_factory_logs(
                     }
                     Ok(routed)
                 }
-                Err(hpm_rpc::RpcError::RpcCallFailed { .. }) => {
+                Err(
+                    err @ (hpm_rpc::RpcError::RpcCallFailed { .. }
+                    | hpm_rpc::RpcError::ChunkLimitExhausted { .. }),
+                ) => {
                     if group.members.len() == 1 {
+                        if matches!(err, hpm_rpc::RpcError::ChunkLimitExhausted { .. }) {
+                            return Err(IndexerError::Rpc(err));
+                        }
                         if let Some(&member) = group.members.first() {
                             let _ = routed.insert(member, Err(()));
                         }
                         return Ok(routed);
                     }
                     // Multi-factory fallback: scan each member individually so a single failing
-                    // factory never taints healthy factories in the coalesced group.
+                    // factory or combined multi-factory log/payload limit exhaustion never breaks
+                    // or taints healthy factories that fit individually.
                     let singles = crate::discovery::run_bounded_indexed(
                         COALESCED_LOG_SCAN_CONCURRENCY,
                         group
@@ -10171,6 +10178,256 @@ mod tests {
         assert!(
             routed_fb.get(&(f_bad, topic)).unwrap().is_err(),
             "failing factory must remain isolated as Err(()) without poisoning healthy siblings"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC regression test proving multi-factory ChunkLimitExhausted falls back to per-factory scans while single-factory exhaustion fails closed"
+    )]
+    async fn coalesced_factory_log_scan_falls_back_to_per_factory_on_chunk_limit_exhausted() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::{ActiveVenuePlan, prefetch_coalesced_factory_logs};
+        use crate::IndexerError;
+
+        let f1 = address!("000000000000000000000000000000000000F201");
+        let f2 = address!("000000000000000000000000000000000000F202");
+        let pair1 = address!("000000000000000000000000000000000000A201");
+        let pair2 = address!("000000000000000000000000000000000000A202");
+        let topic = uni_v2_abi::PairCreated::SIGNATURE_HASH;
+        let bh = B256::repeat_byte(0x88);
+
+        let multi_addr_calls = Arc::new(AtomicUsize::new(0));
+        let single_addr_calls = Arc::new(AtomicUsize::new(0));
+        let exhaust_f2_single = Arc::new(AtomicBool::new(false));
+
+        let ev1 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair1,
+            _3: U256::from(1u64),
+        }
+        .encode_log_data();
+        let ev2 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair2,
+            _3: U256::from(2u64),
+        }
+        .encode_log_data();
+
+        let seeded = Arc::new(vec![
+            (50_000u64, f1, ev1.topics().to_vec(), ev1.data.to_vec()),
+            (50_000u64, f2, ev2.topics().to_vec(), ev2.data.to_vec()),
+        ]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let multi_srv = Arc::clone(&multi_addr_calls);
+        let single_srv = Arc::clone(&single_addr_calls);
+        let exhaust_f2_srv = Arc::clone(&exhaust_f2_single);
+        let seeded_srv = Arc::clone(&seeded);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mc = Arc::clone(&multi_srv);
+                let sc = Arc::clone(&single_srv);
+                let ef2 = Arc::clone(&exhaust_f2_srv);
+                let logs = Arc::clone(&seeded_srv);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or(&[]));
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, b)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if b.len() >= len {
+                                break b.get(..len).unwrap_or("").to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let flt = params.first().cloned().unwrap_or_else(|| json!({}));
+                    let addrs: Vec<Address> = match flt.get("address") {
+                        Some(Value::String(s)) => s.parse().ok().into_iter().collect(),
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let is_multi = addrs.len() > 1;
+                    if is_multi {
+                        mc.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let over_limit =
+                        is_multi || (ef2.load(Ordering::SeqCst) && addrs.contains(&f2));
+                    let reply = if over_limit {
+                        // Upstream log-result limit error that forces `get_logs_adaptive` to halve
+                        // down to 1 block and return `RpcError::ChunkLimitExhausted`.
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32005,
+                                "message": "query returned more than 10000 results"
+                            }
+                        })
+                    } else {
+                        let matched: Vec<Value> = logs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, addr, _, _))| addrs.is_empty() || addrs.contains(addr))
+                            .map(|(idx, (blk, addr, topics, data))| {
+                                json!({
+                                    "address": format!("{addr:#x}"),
+                                    "topics": topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                                    "data": format!("{}", AlloyBytes::from(data.clone())),
+                                    "blockNumber": format!("{blk:#x}"),
+                                    "blockHash": format!("{bh:#x}"),
+                                    "transactionHash": format!("{:#x}", B256::repeat_byte(0xCC)),
+                                    "transactionIndex": "0x0",
+                                    "logIndex": format!("{idx:#x}"),
+                                    "removed": false
+                                })
+                            })
+                            .collect();
+                        json!({ "jsonrpc": "2.0", "id": id, "result": matched })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let client = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::Base, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mk_venue = |factory: Address| super::ComposedDiscoveryVenue {
+            protocol_id: hpm_domain::ProtocolId::UniswapV2,
+            version: hpm_domain::ProtocolVersion::V2,
+            chain: Chain::Base,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: hpm_domain::SwapWireAbi::UniV2,
+            discovery_adapter: hpm_protocols::amm_registry::DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: factory,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let v1 = mk_venue(f1);
+        let v2 = mk_venue(f2);
+        let plans = vec![
+            ActiveVenuePlan {
+                venue: &v1,
+                persisted_wm: None,
+                scan_from: 50_000,
+                index_start: None,
+                effective_state_view: None,
+            },
+            ActiveVenuePlan {
+                venue: &v2,
+                persisted_wm: None,
+                scan_from: 50_000,
+                index_start: None,
+                effective_state_view: None,
+            },
+        ];
+
+        // 1. Combined 2-factory filter hits `RpcError::ChunkLimitExhausted` even for a 1-block
+        //    range, while each individual factory fits under the limit: must fall back to
+        //    per-factory scans and succeed with every factory's logs intact!
+        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
+            .await
+            .expect("multi-factory ChunkLimitExhausted must fall back to per-factory scans");
+        assert!(
+            multi_addr_calls.load(Ordering::SeqCst) >= 1,
+            "coalesced multi-factory probe must have been attempted first"
+        );
+        assert_eq!(
+            single_addr_calls.load(Ordering::SeqCst),
+            2,
+            "per-factory fallback must scan both factories individually"
+        );
+        assert_eq!(routed.get(&(f1, topic)).unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(routed.get(&(f2, topic)).unwrap().as_ref().unwrap().len(), 1);
+
+        // 2. When a single factory itself exhausts 1-block chunk limits, both single-member and
+        //    multi-member fallback paths must still fail closed with `ChunkLimitExhausted`.
+        exhaust_f2_single.store(true, Ordering::SeqCst);
+        let single_plan = vec![ActiveVenuePlan {
+            venue: &v2,
+            persisted_wm: None,
+            scan_from: 50_000,
+            index_start: None,
+            effective_state_view: None,
+        }];
+        let err_single =
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &single_plan)
+                .await
+                .expect_err("single-factory ChunkLimitExhausted must fail closed");
+        assert!(
+            matches!(
+                err_single,
+                IndexerError::Rpc(hpm_rpc::RpcError::ChunkLimitExhausted { .. })
+            ),
+            "expected ChunkLimitExhausted, got {err_single:?}"
+        );
+        let err_multi = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
+            .await
+            .expect_err("individual factory ChunkLimitExhausted during fallback must fail closed");
+        assert!(
+            matches!(
+                err_multi,
+                IndexerError::Rpc(hpm_rpc::RpcError::ChunkLimitExhausted { .. })
+            ),
+            "expected ChunkLimitExhausted, got {err_multi:?}"
         );
     }
 }
