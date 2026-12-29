@@ -535,6 +535,205 @@ async fn erpc_range_cap_shrinks_windows_once_and_keeps_them_below_the_cap() {
     }
 }
 
+/// Scans 60,000 blocks with a log in every 500th block and returns the widths that were asked for,
+/// in order, with the result.
+async fn scan_refusing_node<F>(
+    refusal: F,
+) -> Result<(Vec<u64>, usize, Result<Vec<Log>, RpcError>), String>
+where
+    F: Fn(&Value, u64, usize) -> Option<Value> + Send + Sync + 'static,
+{
+    let chain = Chain::EthereumMainnet;
+    let (asked, mut widths) = tokio::sync::mpsc::unbounded_channel();
+    let requests = AtomicUsize::new(0);
+    let largest_batch = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, {
+        let largest_batch = Arc::clone(&largest_batch);
+        move |req| {
+            let answer = |item: &Value| {
+                let id = item.get("id").cloned().unwrap_or(Value::Null);
+                let (from, to) = extract_filter_range(item);
+                let nth = requests.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = asked.send(to - from + 1);
+                refusal(&id, to - from + 1, nth).unwrap_or_else(|| {
+                    let logs = (from.next_multiple_of(500)..=to)
+                        .step_by(500)
+                        .map(|block| synthetic_log(block, 0))
+                        .collect();
+                    rpc_ok(&id, &Value::Array(logs))
+                })
+            };
+            let reply = req.as_array().map_or_else(
+                || answer(&req),
+                |items| {
+                    largest_batch.fetch_max(items.len(), Ordering::SeqCst);
+                    Value::Array(items.iter().map(answer).collect())
+                },
+            );
+            async move { reply }
+        }
+    })
+    .await?;
+    let client = test_client(chain, url).map_err(|err| err.to_string())?;
+    let mut scan = LogScanRequest::new(chain, 1_000_000, 1_059_999);
+    scan.initial_chunk_size = 5_000;
+    let logs = client.get_logs_adaptive(&scan).await;
+    let widths = std::iter::from_fn(|| widths.try_recv().ok()).collect();
+    Ok((widths, largest_batch.load(Ordering::SeqCst), logs))
+}
+
+fn every_500th_block() -> Vec<(u64, u64)> {
+    (1_000_000..1_060_000)
+        .step_by(500)
+        .map(|block| (block, 0))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refusal_that_names_its_limit_is_followed_at_once() {
+    let (widths, batch, logs) = scan_refusing_node(|id, span, _| {
+        (span > 1_000).then(|| {
+            let message = format!("range {} exceeds limit of 1000", span - 1);
+            rpc_err(id, -32602, &message)
+        })
+    })
+    .await
+    .unwrap();
+    assert_exact_log_pairs(&logs.expect("logs"), &every_500th_block());
+    assert_eq!(widths.first(), Some(&5_000));
+    assert!(
+        widths.iter().skip(1).all(|width| *width == 1_000),
+        "{widths:?}"
+    );
+    assert_eq!(widths.len(), 61);
+    assert!(batch > 1, "the refusal must not turn batching off");
+}
+
+#[tokio::test]
+async fn a_node_that_lowers_its_limit_during_a_scan_loses_no_logs() {
+    let (widths, batch, logs) = scan_refusing_node(|id, span, nth| {
+        let limit = if nth > 12 { 300 } else { 1_000 };
+        (span > limit).then(|| {
+            let message = format!("range {} exceeds limit of {limit}", span - 1);
+            rpc_err(id, -32602, &message)
+        })
+    })
+    .await
+    .unwrap();
+    assert_exact_log_pairs(&logs.expect("logs"), &every_500th_block());
+    assert!(widths.len() < 300, "{} requests", widths.len());
+    assert!(batch > 1);
+}
+
+fn gateway_without_agreement(id: &Value, code: &str, labels: &[Value]) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32603,
+        "message": "not enough agreement among responses",
+        "data": {
+            "code": code,
+            "message": "not enough agreement among responses",
+            "details": {"participants": labels}
+        }
+    }})
+}
+
+#[tokio::test]
+async fn a_gateway_settles_on_the_width_that_enough_nodes_accept() {
+    // As sent by eRPC 0.5.0 for nodes that accept 100, 50 and 10,000 blocks. Two have to agree.
+    let (widths, batch, logs) = scan_refusing_node(|id, span, _| {
+        (span > 100).then(|| {
+            gateway_without_agreement(
+                id,
+                "ErrConsensusDispute",
+                &[
+                    json!({"upstream": "a", "resultHash": "jsonrpc:-32601",
+                    "errorSummary": "ErrUpstreamRequest/ErrEndpointUnsupported"}),
+                    json!({"upstream": "b", "resultHash": "error:generic",
+                    "errorSummary": "ErrUpstreamRequest/ErrEndpointRequestTooLarge"}),
+                    json!({"upstream": "c", "resultHash":
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}),
+                ],
+            )
+        })
+    })
+    .await
+    .unwrap();
+    assert_exact_log_pairs(&logs.expect("logs"), &every_500th_block());
+    // 600 requests are the minimum at 100 blocks.
+    assert!(widths.len() < 800, "{} requests", widths.len());
+    assert!(batch > 1);
+}
+
+#[tokio::test]
+async fn a_lost_vote_is_asked_for_again_but_a_dispute_is_not() {
+    let reply = |id: &Value, code: &str| {
+        gateway_without_agreement(
+            id,
+            code,
+            &[json!({"upstream": "a", "resultHash": "4f53cda1"})],
+        )
+    };
+    let (_, batch, logs) = scan_refusing_node(move |id, span, nth| {
+        if span > 100 {
+            Some(rpc_err(
+                id,
+                -32602,
+                &format!("range {} exceeds limit of 100", span - 1),
+            ))
+        } else {
+            (nth % 30 == 0).then(|| reply(id, "ErrConsensusLowParticipants"))
+        }
+    })
+    .await
+    .unwrap();
+    assert_exact_log_pairs(&logs.expect("logs"), &every_500th_block());
+    assert!(batch > 1);
+
+    for (code, most) in [
+        ("ErrConsensusLowParticipants", 2_000),
+        ("ErrConsensusDispute", 200),
+    ] {
+        let (widths, _, logs) = scan_refusing_node(move |id, span, nth| {
+            if span > 1_000 {
+                Some(rpc_err(
+                    id,
+                    -32602,
+                    &format!("range {} exceeds limit of 1000", span - 1),
+                ))
+            } else {
+                (nth > 3).then(|| reply(id, code))
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            logs.is_err(),
+            "{code}: a failed vote must not become an empty answer"
+        );
+        assert!(widths.len() < most, "{code}: {} requests", widths.len());
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_every_width_fails_and_is_never_empty() {
+    let (widths, _, logs) = scan_refusing_node(|id, _, _| {
+        Some(gateway_without_agreement(
+            id,
+            "ErrConsensusDispute",
+            &[json!({"upstream": "a",
+            "resultHash": "jsonrpc:-32601",
+            "errorSummary": "ErrUpstreamRequest/ErrEndpointUnsupported"})],
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(logs, Err(RpcError::ChunkLimitExhausted { .. })),
+        "{logs:?}"
+    );
+    assert!(widths.len() < 40, "{} requests", widths.len());
+}
+
 #[tokio::test]
 async fn hard_cap_2000_converges_without_thrashing_on_explicit_and_generic_32005() {
     for (label, generic_msg, init_chunk) in [

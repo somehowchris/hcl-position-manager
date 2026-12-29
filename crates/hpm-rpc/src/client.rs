@@ -38,7 +38,7 @@ use crate::guard::{
 use crate::logs::{
     AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
     LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_block_range_hard_cap_error,
-    is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error,
+    is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error, is_lost_vote,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -5422,7 +5422,8 @@ impl ErpcClient {
                     200_u64.saturating_mul(1_u64 << attempt)
                 }
                 Err(RpcError::RpcCallFailed { ref detail, .. })
-                    if is_log_transient_timeout_error(detail) && attempt < 3 =>
+                    if (is_log_transient_timeout_error(detail) || is_lost_vote(detail))
+                        && attempt < 3 =>
                 {
                     150_u64.saturating_mul(u64::from(attempt.saturating_add(1)))
                 }
@@ -5455,7 +5456,9 @@ impl ErpcClient {
                     logs.append(&mut page);
                     cursor.on_success(to);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_limit_error(&detail) || is_block_range_hard_cap_error(&detail) =>
+                {
                     // A hard range cap applies everywhere, so try the halved width first.
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
@@ -5685,6 +5688,7 @@ impl ErpcClient {
                     res,
                     Err(RpcError::RpcCallFailed { detail, .. })
                         if is_json_rpc_batch_unsupported_error(detail)
+                            && !is_block_range_hard_cap_error(detail)
                 )
             })
         {
@@ -5709,12 +5713,26 @@ impl ErpcClient {
                     }
                     scheduler.on_window_ok(w, count);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_rate_limit_error(&detail) => {
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if scheduler.should_repeat(w, &detail) =>
+                {
+                    unit_err = UnitErrorFlag::HadError;
+                    scheduler.repeat_window(chain, w, detail)?;
+                }
+                // If some nodes refused the range and others were throttled, waiting helps only at a
+                // width that has worked before.
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_rate_limit_error(&detail)
+                        && (scheduler.has_read_width(w.span())
+                            || !is_block_range_hard_cap_error(&detail)) =>
+                {
                     unit_err = UnitErrorFlag::HadError;
                     rate_detail = detail;
                     rate_limited.push(w);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_limit_error(&detail) || is_block_range_hard_cap_error(&detail) =>
+                {
                     unit_err = UnitErrorFlag::HadError;
                     scheduler.on_window_limit_exceeded(w, detail)?;
                 }
