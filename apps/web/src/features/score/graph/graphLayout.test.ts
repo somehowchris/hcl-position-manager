@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HclAnalyzeResponse, LiveGraphDto } from "../lsp/types";
 import {
+  COL_GAP,
+  NODE_WIDTH,
   computeGraphLayout,
   computeNodeRelations,
   findActiveNodeForCursor,
@@ -168,7 +170,7 @@ const MULTI_CHAIN_GRAPH: LiveGraphDto = {
 };
 
 test("computeGraphLayout creates deterministic chain swimlanes, wave columns, bundle brackets, and cross-lane bridges", () => {
-  const layout = computeGraphLayout(MULTI_CHAIN_GRAPH);
+  const layout = assertReferenceRanks(MULTI_CHAIN_GRAPH);
 
   assert.equal(layout.lanes.length, 2);
   assert.equal(layout.lanes[0]?.chain, "base");
@@ -513,6 +515,19 @@ function referenceBellmanFordRanks(graph: LiveGraphDto): Map<string, number> {
   return subCol;
 }
 
+function assertReferenceRanks(graph: LiveGraphDto) {
+  const layout = computeGraphLayout(graph);
+  const ranks = referenceBellmanFordRanks(graph);
+  const waveX = new Map(layout.waves.map((w) => [w.wave, w.x]));
+  const order = graph.edges.map((e) => e.id).join(", ");
+  assert.equal(layout.nodes.length, graph.nodes.length);
+  for (const { node, x } of layout.nodes) {
+    const expectedX = waveX.get(node.wave)! + 16 + ranks.get(node.id)! * (NODE_WIDTH + COL_GAP);
+    assert.equal(x, expectedX, `x mismatch for ${node.id} with edges ${order}`);
+  }
+  return layout;
+}
+
 test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference Bellman-Ford ranks on acyclic and cyclic graphs", () => {
   // 1. Acyclic diamond + reverse-ordered edges + multi-node skip bypass
   const acyclic: LiveGraphDto = {
@@ -541,14 +556,7 @@ test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference 
     boundaries: [],
   };
 
-  const acyclicLayout = computeGraphLayout(acyclic);
-  const acyclicRef = referenceBellmanFordRanks(acyclic);
-  const wave0X = acyclicLayout.waves[0]!.x;
-  for (const pn of acyclicLayout.nodes) {
-    const expectedSubCol = acyclicRef.get(pn.node.id)!;
-    const expectedX = wave0X + 16 + expectedSubCol * (212 + 76);
-    assert.equal(pn.x, expectedX, `acyclic x mismatch for ${pn.node.id}`);
-  }
+  const acyclicLayout = assertReferenceRanks(acyclic);
   const skipEdge = acyclicLayout.edges.find((e) => e.edge.id === "e4");
   assert.ok(skipEdge && skipEdge.path.includes("Q "), "skip edge across b/c/d must take lower bypass");
 
@@ -564,14 +572,43 @@ test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference 
     ],
   };
 
-  const cyclicLayout = computeGraphLayout(cyclic);
-  const cyclicRef = referenceBellmanFordRanks(cyclic);
-  const cyclicWave0X = cyclicLayout.waves[0]!.x;
-  for (const pn of cyclicLayout.nodes) {
-    const expectedSubCol = cyclicRef.get(pn.node.id)!;
-    const expectedX = cyclicWave0X + 16 + expectedSubCol * (212 + 76);
-    assert.equal(pn.x, expectedX, `cyclic x mismatch for ${pn.node.id}`);
+  assertReferenceRanks(cyclic);
+});
+
+test("mixed waves preserve Bellman-Ford timing for every ordering of a feeder, cycle and tail", () => {
+  const nodes = Array.from("abcdef", (id) => makeSyntheticNode(id, "base", 0));
+  const edge = (from: string, to: string) => ({
+    ...MULTI_CHAIN_GRAPH.edges[0]!, id: `${from}->${to}`, from, to,
+  });
+  const check = (edges: LiveGraphDto["edges"]) => assertReferenceRanks({
+    ...MULTI_CHAIN_GRAPH, chains: ["base"], nodes, edges, bundles: [], boundaries: [],
+  });
+
+  const chain = [edge("a", "b"), edge("b", "c"), edge("c", "d"), edge("d", "e"), edge("e", "f")];
+  check(chain);
+  check([...chain, edge("f", "a")]); // Fully cyclic, no Kahn-resolved nodes.
+  check([edge("b", "b"), edge("b", "c"), edge("a", "b"), edge("c", "d"), edge("d", "c")]);
+
+  // Reverse-ordered feeders can take several passes to settle. The order of
+  // the remaining edges also determines how far the cycle advances per pass.
+  function permute(prefix: LiveGraphDto["edges"], rest: LiveGraphDto["edges"]) {
+    if (rest.length === 0) {
+      check(prefix);
+      return;
+    }
+    rest.forEach((e, i) => permute([...prefix, e], rest.filter((_, j) => i !== j)));
   }
+  permute([], [...chain, edge("e", "d")]);
+
+  // One reciprocal pair beside an independent DAG. Pin the original reading
+  // order and both coordinates, including the vertically stacked DAG nodes.
+  const layout = check([
+    edge("a", "b"), edge("b", "a"), edge("c", "d"), edge("e", "f"), edge("c", "f"), edge("e", "d"),
+  ]);
+  assert.deepEqual(layout.nodes.map(({ node, x, y }) => [node.id, x, y]), [
+    ["c", 160, 68], ["e", 160, 182], ["d", 448, 68], ["f", 448, 182],
+    ["b", 3328, 125], ["a", 3616, 125],
+  ]);
 });
 
 test("computeGraphLayout and computeNodeRelations scale cleanly to 1,000 nodes with exact topological ordering", () => {

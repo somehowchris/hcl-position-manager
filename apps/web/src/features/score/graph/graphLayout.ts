@@ -385,8 +385,12 @@ function positionGraphNodes(graph: LiveGraphDto) {
       }
     }
 
-    // Cycle fallback: preserve exact deterministic Bellman-Ford longest-path ranks on cyclic graphs
+    // Restart from zero: seeding a cycle with Kahn's ranks can advance it too early.
     if (head < nCount) {
+      // FIFO Kahn visits nodes in nondecreasing rank. After D full passes even
+      // reverse-ordered paths to its deepest resolved node (rank D) have settled.
+      // Pass D + 1 propagates the final values through all their outgoing edges.
+      const resolvedDepth = head === 0 ? -1 : ranks[queue[head - 1]!]!;
       ranks.fill(0);
       for (let iter = 0; iter < nCount; iter++) {
         let changed = false;
@@ -400,6 +404,23 @@ function positionGraphNodes(graph: LiveGraphDto) {
           }
         }
         if (!changed) break;
+
+        if (iter === resolvedDepth) {
+          // Compact once in place. Keep the original order and full wave pass
+          // count for cycles and their tails. If Int32 ranks could wrap, keep
+          // inputs to the unresolved region too, since ranks there may decrease.
+          const mayWrap = nCount * validEdges > 0x7fff_ffff;
+          let kept = 0;
+          for (let i = 0; i < validEdges; i++) {
+            const u = edgeFrom[i]!;
+            const v = edgeTo[i]!;
+            if (inDegree[u] === 0 && (!mayWrap || inDegree[v] === 0)) continue;
+            edgeFrom[kept] = u;
+            edgeTo[kept] = v;
+            kept++;
+          }
+          validEdges = kept;
+        }
       }
     }
 
