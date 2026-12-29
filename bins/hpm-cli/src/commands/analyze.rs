@@ -357,14 +357,12 @@ pub async fn run(
 
     let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
     let reconcile_exports = if let Some(ref target) = args.reconcile_export {
-        let enriched_csv = enrich_reconcile_csv(&bundle.csv, &lot_summary);
-        let enriched_json = enrich_reconcile_json(&bundle.json, &lot_summary)?;
         write_reconciliation_exports(
             target,
             chain,
             owner,
-            &enriched_csv,
-            &enriched_json,
+            &bundle.csv,
+            &bundle.json,
             &canonical_boundary_prices,
             &positions,
             &lot_summary,
@@ -946,18 +944,17 @@ fn write_reconciliation_exports(
     target: &Path,
     chain: Chain,
     owner: Address,
-    csv: &str,
-    json: &str,
+    base_csv: &str,
+    base_json: &str,
     canonical_boundary_prices: &[CanonicalBoundaryPriceSample],
     positions: &[DiscoveredPositionSummary],
     lot_summary: &LotLedgerSummary,
     anchor: &SnapshotHeader,
 ) -> Result<ExportedArtifacts, CliError> {
-    let ext = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("csv")) {
+    // CSV repeats every accounting warning on every row. Only enrich requested formats.
+    let ext = target.extension().unwrap_or_default();
+    if ext.eq_ignore_ascii_case("csv") {
+        let csv = enrich_reconcile_csv(base_csv, lot_summary);
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -970,7 +967,8 @@ fn write_reconciliation_exports(
             summary_path: None,
         });
     }
-    if matches!(ext.as_deref(), Some("json")) {
+    let json = enrich_reconcile_json(base_json, lot_summary)?;
+    if ext.eq_ignore_ascii_case("json") {
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -984,6 +982,7 @@ fn write_reconciliation_exports(
         });
     }
 
+    let csv = enrich_reconcile_csv(base_csv, lot_summary);
     fs::create_dir_all(target).map_err(|e| CliError::io("create reconcile export dir", e))?;
     let stem = format!("reconcile_{}_{:x}", chain_slug(chain), owner);
     let csv_path = target.join(format!("{stem}.csv"));
@@ -1327,6 +1326,111 @@ mod tests {
             disposal_count: 3,
             accounting_complete: false,
             accounting_warnings: vec![String::from("missing oracle quote at block 120")],
+        }
+    }
+
+    fn write_sample_export(
+        target: &std::path::Path,
+        json: &str,
+    ) -> Result<super::ExportedArtifacts, CliError> {
+        let anchor = hpm_rpc::SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 120,
+            block_hash: B256::repeat_byte(1),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_760_000_000,
+            base_fee_per_gas: 0,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        super::write_reconciliation_exports(
+            target,
+            Chain::Base,
+            alloy_primitives::Address::repeat_byte(1),
+            "block\r\n120\r\n",
+            json,
+            &[],
+            &[],
+            &sample_lot_ledger_summary(),
+            &anchor,
+        )
+    }
+
+    #[test]
+    fn reconcile_csv_only_does_not_parse_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("nested/wallet.CsV");
+        let files = write_sample_export(&path, "invalid JSON").expect("CSV export");
+        assert_eq!(files.csv_path.as_deref(), path.to_str(), "CSV path");
+        assert!(
+            files.json_path.is_none() && files.summary_path.is_none(),
+            "CSV only"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).expect("read CSV"),
+            "block,lot_accounting_complete,lot_accounting_warnings\r\n120,false,\"missing oracle quote at block 120\"\r\n",
+            "preserve CSV warnings and CRLF"
+        );
+    }
+
+    #[test]
+    fn reconcile_json_only_preserves_compact_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("nested/wallet.JsOn");
+        let files = write_sample_export(&path, r#"{"series":[]}"#).expect("JSON export");
+        assert_eq!(files.json_path.as_deref(), path.to_str(), "JSON path");
+        assert!(
+            files.csv_path.is_none() && files.summary_path.is_none(),
+            "JSON only"
+        );
+        let ledger = serde_json::to_string(&sample_lot_ledger_summary()).expect("lot summary");
+        assert_eq!(
+            std::fs::read_to_string(path).expect("read JSON"),
+            format!(r#"{{"series":[],"lot_ledger":{ledger}}}"#),
+            "preserve JSON field order and whitespace"
+        );
+    }
+
+    #[test]
+    fn reconcile_directory_writes_both_formats_and_summary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stem = format!(
+            "reconcile_base_{:x}",
+            alloy_primitives::Address::repeat_byte(1)
+        );
+        for name in ["wallet", "wallet.other"] {
+            let dir = tmp.path().join(name);
+            let files = write_sample_export(&dir, "{}").expect("directory export");
+            for (path, suffix) in [
+                (files.csv_path, ".csv"),
+                (files.json_path, ".json"),
+                (files.summary_path, "_summary.json"),
+            ] {
+                let expected = dir.join(format!("{stem}{suffix}"));
+                assert_eq!(path.as_deref(), expected.to_str(), "artifact path");
+                let content = std::fs::read_to_string(expected).expect("read artifact");
+                assert!(
+                    content.contains("missing oracle quote at block 120"),
+                    "{suffix} warning"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_json_error_precedes_filesystem_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for name in ["nested/wallet.json", "nested/wallet"] {
+            let result = write_sample_export(&tmp.path().join(name), "{");
+            assert!(
+                matches!(result, Err(CliError::Codec { .. })),
+                "{name} should fail"
+            );
+            assert!(
+                !tmp.path().join("nested").exists(),
+                "no partial export for {name}"
+            );
         }
     }
 
