@@ -2597,6 +2597,20 @@ fn lot_ledger_internal_transfer_realises_no_pnl() {
             U256::from(expected_moved)
         );
 
+        // Selling the vault's slice must leave both reward balances and the wallet's
+        // share of the same acquisition intact, even after looking up the moved slice.
+        acquire_reward_at(&mut ledger, &wallet, "wallet-reward", 1_760_200_000, 7, 14);
+        acquire_reward_at(&mut ledger, &vault, "vault-reward", 1_760_200_000, 11, 22);
+        let inventory =
+            |units: u64| BTreeMap::from([(principal, U256::from(units)), (REWARD, U256::from(18))]);
+        let seq = moved
+            .consumed_lots
+            .first()
+            .expect("moved slice")
+            .acquisition_seq;
+        assert_eq!(ledger.saturating_open_quantities_by_asset(), inventory(200));
+        assert!(ledger.open_lot_of(&vault, principal, seq).is_some());
+
         // A later sale from the destination realises against the moved basis, not the market.
         let sale = ledger
             .record_disposal(&DisposalRequest {
@@ -2609,6 +2623,14 @@ fn lot_ledger_internal_transfer_realises_no_pnl() {
                 cash_flow_kind: CashFlowKind::ExternalWithdrawal,
             })
             .expect("sale from destination");
+        assert_eq!(ledger.saturating_open_quantities_by_asset(), inventory(150));
+        assert!(ledger.open_lot_of(&vault, principal, seq).is_none());
+        assert_eq!(
+            ledger
+                .open_lot_of(&wallet, principal, seq)
+                .map(|lot| lot.remaining_quantity),
+            Some(U256::from(50))
+        );
         assert_eq!(sale.relieved_cost_base, U256::from(expected_moved));
         assert_eq!(
             sale.realized_pnl_base,
