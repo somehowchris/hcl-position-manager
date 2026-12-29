@@ -741,6 +741,32 @@ fn build_prefix_overlay<'a>(
     Ok(overlay)
 }
 
+/// Extend a single, unbranched prefix. Without Curve NG, each leg updates only its own pool.
+/// Keep first-touch order, replacing a repeated pool's score after the entire trade commits.
+fn advance_prefix_overlay(
+    overlay: &mut PoolOverlay<'_>,
+    scores: &mut SmallVec<[(PoolId, u64); 16]>,
+    prior: &RoutedTrade,
+) -> Result<(), RoutingError> {
+    commit_legs_to_overlay(overlay, &prior.legs)?;
+    let view = SnapshotView::with_overlay(overlay);
+    for leg in &prior.legs {
+        let pid = leg.pool_id;
+        let score = normalized_pool_score_in_view(view, pid);
+        if let Some((_, previous)) = scores.iter_mut().find(|(id, _)| *id == pid) {
+            *previous = score;
+        } else {
+            scores.push((pid, score));
+        }
+    }
+    debug_assert_eq!(
+        scores.len(),
+        overlay.touched_pool_count(),
+        "each pool touched by the prefix needs a live depth score"
+    );
+    Ok(())
+}
+
 fn collect_prefix_mutated_pools(
     snapshot: &PoolSnapshot,
     curve_base_index: &CurveBasePoolIndex,
@@ -934,6 +960,9 @@ fn search_portfolio(
     let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
     let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
     let curve_base_index = CurveBasePoolIndex::build(snapshot);
+    let mut overlay = PoolOverlay::new(snapshot);
+    let mut scores = SmallVec::new();
+    let mut reuse_prefix = true;
 
     for trade in trades {
         let mut next = Vec::new();
@@ -941,6 +970,8 @@ fn search_portfolio(
         let prefixes = core::mem::take(&mut search.prefixes);
 
         let prefix_cache = if prefixes.len() >= 2 {
+            // Once histories diverge, rebuild each independently even if the beam narrows.
+            reuse_prefix = false;
             let prior_lists: Vec<PrefixStepList<'_>> = prefixes
                 .iter()
                 .map(|prefix| search.route_steps(prefix).collect())
@@ -1035,43 +1066,52 @@ fn search_portfolio(
             }
         } else {
             for prefix in prefixes {
-                let res = {
-                    let prior_steps: PrefixStepList<'_> = search.route_steps(&prefix).collect();
-                    if prior_steps.is_empty() {
-                        route_trade_finalists(
-                            scratch,
-                            ctx,
-                            SnapshotView::base(snapshot),
-                            trade,
-                            progress,
-                            floors,
-                            prefix_cache.as_ref(),
-                        )
+                // Commit only the immediately preceding step. A local failure leaves the
+                // prefix unchanged, and the final trade never needs a commit.
+                if reuse_prefix
+                    && let Some(PortfolioStep::Routed(prior)) = prefix
+                        .steps
+                        .last()
+                        .and_then(|&idx| search.steps.get(idx))
+                        .and_then(Option::as_ref)
+                {
+                    // Curve underlying swaps can also mutate a linked base pool.
+                    if prior
+                        .legs
+                        .iter()
+                        .any(|leg| leg.protocol_tag == PoolKindTag::CurveNg)
+                    {
+                        reuse_prefix = false;
                     } else {
-                        let overlay = build_prefix_overlay(snapshot, &prior_steps)?;
-                        let view = SnapshotView::with_overlay(&overlay);
-                        if let Some(graph) = base_graph.as_ref() {
-                            let mut mutated: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
-                            overlay.for_each_touched_pool(|pid| {
-                                if !mutated.iter().any(|&(existing, _)| existing == pid) {
-                                    mutated.push((pid, normalized_pool_score_in_view(view, pid)));
-                                }
-                            });
-                            scratch.set_shared_graph_overlay(snapshot, Arc::clone(graph), &mutated);
-                        }
-                        let trade_res = route_trade_finalists(
-                            scratch,
-                            ctx,
-                            view,
-                            trade,
-                            progress,
-                            floors,
-                            prefix_cache.as_ref(),
-                        );
-                        scratch.clear_shared_graph_overlay();
-                        trade_res
+                        advance_prefix_overlay(&mut overlay, &mut scores, prior)?;
                     }
-                };
+                }
+                if !reuse_prefix {
+                    let prior_steps: PrefixStepList<'_> = search.route_steps(&prefix).collect();
+                    overlay = build_prefix_overlay(snapshot, &prior_steps)?;
+                    scores.clear();
+                    let view = SnapshotView::with_overlay(&overlay);
+                    overlay.for_each_touched_pool(|pid| {
+                        if !scores.iter().any(|&(existing, _)| existing == pid) {
+                            scores.push((pid, normalized_pool_score_in_view(view, pid)));
+                        }
+                    });
+                }
+                if let Some(graph) = base_graph.as_ref()
+                    && !scores.is_empty()
+                {
+                    scratch.set_shared_graph_overlay(snapshot, Arc::clone(graph), &scores);
+                }
+                let res = route_trade_finalists(
+                    scratch,
+                    ctx,
+                    SnapshotView::with_overlay(&overlay),
+                    trade,
+                    progress,
+                    floors,
+                    prefix_cache.as_ref(),
+                );
+                scratch.clear_shared_graph_overlay();
                 match res {
                     Ok(finalists) => {
                         for (rank, routed) in finalists.into_iter().enumerate() {
@@ -5720,6 +5760,22 @@ mod tests {
 
         let err = build_prefix_overlay(&base_snap, &[(10, &trade_ok), (11, &trade_bad)]);
         assert!(matches!(err, Err(RoutingError::CommitDiverged { .. })));
+
+        let mut running = PoolOverlay::new(&base_snap);
+        let mut scores = SmallVec::new();
+        for (trade, rebuilt) in [(&trade_ok, &ov0), (&trade_ok_2, &ov1)] {
+            advance_prefix_overlay(&mut running, &mut scores, trade).expect("advance");
+            let expected =
+                normalized_pool_score_in_view(SnapshotView::with_overlay(rebuilt), PoolId(0));
+            assert_eq!(scores.as_slice(), &[(PoolId(0), expected)]);
+        }
+        let mut failed = PoolOverlay::new(&base_snap);
+        let mut failed_scores = SmallVec::new();
+        advance_prefix_overlay(&mut failed, &mut failed_scores, &trade_ok).expect("first step");
+        assert!(matches!(
+            advance_prefix_overlay(&mut failed, &mut failed_scores, &trade_bad),
+            Err(RoutingError::CommitDiverged { pool_id: PoolId(0) })
+        ));
 
         let empty_ov = build_prefix_overlay(&base_snap, &[]).expect("empty prefix");
         assert!(empty_ov.is_empty());
