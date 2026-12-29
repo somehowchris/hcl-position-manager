@@ -836,28 +836,7 @@ fn build_merkle_parallel(
     }
     drop(rem_levels);
 
-    let mut worker_failed = false;
-    std::thread::scope(|scope| {
-        let mut handles: SmallVec<
-            [std::thread::ScopedJoinHandle<'_, ()>; PARALLEL_MERKLE_MAX_WORKERS],
-        > = SmallVec::new();
-        let mut iter = jobs.into_iter();
-        let first_job = iter.next();
-        for (w_leaves, mut w_levels) in iter {
-            handles.push(scope.spawn(move || {
-                run_subtree_worker(w_leaves, &mut w_levels, padding);
-            }));
-        }
-        if let Some((w_leaves, mut w_levels)) = first_job {
-            run_subtree_worker(w_leaves, &mut w_levels, padding);
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                worker_failed = true;
-            }
-        }
-    });
-    if worker_failed {
+    if !execute_subtree_jobs_parallel(jobs, padding) {
         return build_merkle_sequential(leaves, padding);
     }
 
@@ -867,6 +846,39 @@ fn build_merkle_parallel(
         leaf_count,
         padding,
     }
+}
+
+fn execute_subtree_jobs_parallel(
+    jobs: SmallVec<[SubtreeWorkerJob<'_>; PARALLEL_MERKLE_MAX_WORKERS]>,
+    padding: MerkleOddPadding,
+) -> bool {
+    let mut worker_failed = false;
+    std::thread::scope(|scope| {
+        let mut handles: SmallVec<
+            [std::thread::ScopedJoinHandle<'_, ()>; PARALLEL_MERKLE_MAX_WORKERS],
+        > = SmallVec::new();
+        let mut iter = jobs.into_iter();
+        let first_job = iter.next();
+        for (w_leaves, mut w_levels) in iter {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                run_subtree_worker(w_leaves, &mut w_levels, padding);
+            }) {
+                handles.push(handle);
+            } else {
+                worker_failed = true;
+                break;
+            }
+        }
+        if !worker_failed && let Some((w_leaves, mut w_levels)) = first_job {
+            run_subtree_worker(w_leaves, &mut w_levels, padding);
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                worker_failed = true;
+            }
+        }
+    });
+    !worker_failed
 }
 
 impl MakinaMerkleTree {
