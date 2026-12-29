@@ -2421,21 +2421,27 @@ fn try_resplit_batch(
     };
     drop(targets);
     for ((target, from), keys) in splits.into_iter().zip(ordered) {
-        if keys.is_empty() {
-            continue;
-        }
-        let mut selected = Vec::with_capacity(keys.len());
-        for key in keys {
-            let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
-            // A malformed last part outside the active index can make an earlier
-            // child reuse this key. Match the current row just as a fresh scan would.
-            if row.record.policy != target.name || row.record.policy_id != *from {
-                continue;
+        // Children can only reuse keys within their receipt log. Snapshot those
+        // parents together, as the individual operation does, before writing any
+        // of them. Other logs need not keep their decoded rows and spend histories.
+        for log in keys.chunk_by(|a, b| {
+            a.chain == b.chain && a.tx_hash == b.tx_hash && a.log_index == b.log_index
+        }) {
+            let mut selected = Vec::with_capacity(log.len());
+            for key in log {
+                let row = holder_earmark(&earmarks.primary, scope.holder, key)?;
+                // A malformed last part outside the active index can make an earlier
+                // edit reuse this key. Recheck both the match and unreserved balance.
+                if row.record.policy != target.name || row.record.policy_id != *from {
+                    continue;
+                }
+                let left = remaining(&row.record)?;
+                if left > 0 {
+                    selected.push((row, left));
+                }
             }
-            let left = remaining(&row.record)?;
-            selected.push((row, left));
+            resplit_rows(&mut earmarks, scope, target, selected)?;
         }
-        resplit_rows(&mut earmarks, scope, target, selected)?;
     }
     Ok(true)
 }
