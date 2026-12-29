@@ -561,11 +561,85 @@ fn unreadable_generation_metadata_skips_cleanup() {
             .unwrap();
         txn.commit().unwrap();
     }
-    let journal = RedbJournal::open(&path).unwrap();
+    let journal = RedbJournal::open_with_snapshot_cleanup(&path, &snapshots).unwrap();
     assert!(journal.current_generation(CHAIN).is_err());
     assert!(journal.snapshot_cleanup(CHAIN, &snapshots).is_err());
     assert!(snapshots.join(first.snapshot_file).is_file());
     assert!(snapshots.join(observed.snapshot_file).is_file());
+}
+
+#[test]
+fn a_replaced_snapshot_directory_invalidates_cleanup_even_if_pins_match() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let other = TempDir::new().unwrap();
+    let second = open(other.path()).unwrap();
+    for current in [&store, &second] {
+        append(current, START, START + 6).unwrap();
+        for n in 0..6 {
+            rollback_one(current, START + 6 - n).unwrap();
+        }
+    }
+    let journal = store.journal();
+    let snapshots = store.snapshot_dir();
+    assert_eq!(
+        journal.current_generation(CHAIN).unwrap(),
+        second.journal().current_generation(CHAIN).unwrap()
+    );
+    assert!(
+        journal
+            .snapshot_cleanup(CHAIN, second.snapshot_dir())
+            .is_err()
+    );
+    let mut scan = journal.snapshot_cleanup(CHAIN, snapshots).unwrap().unwrap();
+    for n in 1..=6 {
+        scan.consider(n);
+    }
+
+    // The replacement is a real directory with the same filenames and valid headers.
+    let original = dir.path().join("original");
+    std::fs::rename(snapshots, &original).unwrap();
+    std::fs::rename(second.snapshot_dir(), snapshots).unwrap();
+    scan.prune();
+    let oldest = "snapshot-chain-8453-gen-1.rkyv";
+    assert!(
+        snapshots.join(oldest).is_file(),
+        "deleted from the replacement store"
+    );
+    assert!(original.join(oldest).is_file());
+    assert!(journal.snapshot_cleanup(CHAIN, snapshots).is_err());
+
+    std::fs::rename(snapshots, second.snapshot_dir()).unwrap();
+    std::fs::rename(original, snapshots).unwrap();
+    let mut fresh = journal.snapshot_cleanup(CHAIN, snapshots).unwrap().unwrap();
+    for n in 1..=6 {
+        fresh.consider(n);
+    }
+    fresh.prune();
+    assert!(!snapshots.join(oldest).exists());
+    assert!(second.snapshot_dir().join(oldest).is_file());
+}
+
+#[test]
+fn cleanup_requires_an_explicit_directory_at_open() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("index.redb");
+    let snapshots = dir.path().join("snapshots");
+    let journal = RedbJournal::open_with_snapshot_cleanup(&path, &snapshots).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    assert!(!journal.can_prune_snapshots_in(&snapshots));
+    drop(journal);
+    let journal = RedbJournal::open(&path).unwrap();
+    assert!(!journal.can_prune_snapshots_in(&snapshots));
+    drop(journal);
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&snapshots, &link).unwrap();
+        let journal = RedbJournal::open_with_snapshot_cleanup(&path, &link).unwrap();
+        assert!(!journal.can_prune_snapshots_in(&link));
+        assert!(!journal.can_prune_snapshots_in(&snapshots));
+    }
 }
 
 #[test]

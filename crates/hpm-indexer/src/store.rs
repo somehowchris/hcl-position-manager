@@ -1774,6 +1774,9 @@ impl IndexerStore {
     /// - `history_cache.redb`: `ts_to_block`, archive header cache, log watermarks, checkpoints
     /// - `snapshots/`: crash-atomic `rkyv` [`PoolSnapshot`] files
     ///
+    /// The store must have exclusive ownership of `snapshots/`. Do not share, move or
+    /// modify that directory while the store is open.
+    ///
     /// Automatically recovers any previously committed `JournalGeneration` snapshots into the
     /// lock-free `scc::HashMap` on startup.
     ///
@@ -1850,7 +1853,8 @@ impl IndexerStore {
             fs::create_dir_all(&snapshot_dir)?;
         }
 
-        let journal = RedbJournal::open(&data_dir.join("index.redb"))?;
+        let journal =
+            RedbJournal::open_with_snapshot_cleanup(&data_dir.join("index.redb"), &snapshot_dir)?;
         let meta_db = Database::create(data_dir.join("history_cache.redb")).map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("open history_cache.redb: {e}")))
         })?;
@@ -2212,7 +2216,9 @@ impl IndexerStore {
             scan.prune();
         }
 
-        if candidates.len() <= max_unpinned {
+        if candidates.len() <= max_unpinned
+            || !self.journal.can_prune_snapshots_in(&self.snapshot_dir)
+        {
             return;
         }
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));

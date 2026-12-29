@@ -148,6 +148,7 @@ pub struct ReversibleBlockDelta {
 #[derive(Debug)]
 pub struct RedbJournal {
     db: Database,
+    cleanup_directory: Option<retention::CleanupDirectory>,
     // A scan samples finished resets before reading its pin, then compares against
     // started resets under the writer slot. This also rejects scans begun mid-commit.
     // No scan outlives the open journal, so neither counter needs to be persisted.
@@ -211,6 +212,7 @@ impl RedbJournal {
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(Self {
             db,
+            cleanup_directory: None,
             resets_started: AtomicU64::new(0),
             resets_finished: AtomicU64::new(0),
         })

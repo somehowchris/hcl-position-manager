@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::offset_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use redb::ReadableTable;
@@ -84,6 +84,57 @@ impl JournalRetention {
 const MAX_UNLINKS: usize = 4;
 const KEEP_OLDER: usize = 4;
 
+/// A matching generation can exist in two independent stores. Anchor cleanup to
+/// the original directory before any scans. On Unix the open handle also prevents
+/// inode reuse if the directory is removed.
+#[derive(Debug)]
+pub(super) struct CleanupDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    handle: File,
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl CleanupDirectory {
+    fn capture(path: &Path) -> Option<Self> {
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            #[cfg(unix)]
+            handle: File::open(path).ok()?,
+            #[cfg(not(unix))]
+            created: metadata.created().ok()?,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if path != self.path {
+            return false;
+        }
+        let Ok(current) = path.symlink_metadata() else {
+            return false;
+        };
+        if !current.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.handle.metadata().is_ok_and(|original| {
+                (current.dev(), current.ino()) == (original.dev(), original.ino())
+            })
+        }
+        #[cfg(not(unix))]
+        current
+            .created()
+            .is_ok_and(|created| created == self.created)
+    }
+}
+
 /// One scan of the journal's exclusive snapshot directory, tied to the open journal.
 ///
 /// Collect regular files with [`Self::consider`] and call [`Self::prune`] only after a
@@ -118,9 +169,7 @@ impl SnapshotCleanup<'_> {
 
     /// Best-effort cleanup. Skip contention, resets, changed pins and uncertain files.
     pub fn prune(self) {
-        if self.newest.len() <= KEEP_OLDER
-            || !self.directory.symlink_metadata().is_ok_and(|m| m.is_dir())
-        {
+        if self.newest.len() <= KEEP_OLDER || !self.journal.can_prune_snapshots_in(self.directory) {
             return;
         }
         let cid = self.chain.chain_id().0;
@@ -148,24 +197,22 @@ impl SnapshotCleanup<'_> {
             .skip(KEEP_OLDER)
             .take(MAX_UNLINKS)
             .collect();
-        if expired.is_empty() {
-            return;
-        }
-
-        // Reset and rollback both need this slot before reusing a generation number.
-        // Dropping this empty transaction releases the slot without a database commit.
-        let Ok(_writer) = self.journal.db.try_begin_write() else {
-            return;
-        };
-        if self.journal.resets_started.load(Ordering::Acquire) != self.completed_resets
-            || !matches!(self.journal.current_generation(self.chain), Ok(Some(pin)) if pin == self.observed)
-            || !unchanged(&pin, &pinned_file)
-        {
-            return;
-        }
         for (path, file) in expired {
-            if unchanged(&path, &file) {
-                let _ = std::fs::remove_file(path);
+            // Release the writer after each unlink so a slow filesystem cannot hold
+            // it across a batch. Reset and rollback may win it between files.
+            let Ok(_writer) = self.journal.db.try_begin_write() else {
+                return;
+            };
+            if self.journal.resets_started.load(Ordering::Acquire) != self.completed_resets
+                || !matches!(self.journal.current_generation(self.chain), Ok(Some(pin)) if pin == self.observed)
+                || !self.journal.can_prune_snapshots_in(self.directory)
+                || !unchanged(&pin, &pinned_file)
+                || !unchanged(&path, &file)
+            {
+                return;
+            }
+            if std::fs::remove_file(path).is_err() {
+                return;
             }
         }
     }
@@ -215,18 +262,48 @@ fn snapshot_header(path: &Path, cid: u64) -> Option<(PoolSnapshotHeader, Metadat
 }
 
 impl RedbJournal {
+    /// Open a journal and opt in to cleanup of its exclusively owned snapshot directory.
+    ///
+    /// The caller must prevent other writers from modifying or replacing the directory.
+    /// If its identity cannot be established, cleanup stays disabled for this open.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_snapshot_cleanup(
+        path: &Path,
+        directory: &Path,
+    ) -> Result<Self, PoolStateError> {
+        let mut journal = Self::open(path)?;
+        journal.cleanup_directory = CleanupDirectory::capture(directory);
+        Ok(journal)
+    }
+
+    /// Whether `directory` still matches the directory registered when the journal opened.
+    #[must_use]
+    pub fn can_prune_snapshots_in(&self, directory: &Path) -> bool {
+        self.cleanup_directory
+            .as_ref()
+            .is_some_and(|root| root.matches(directory))
+    }
+
     /// Start collecting rollback files before scanning this journal's exclusive snapshot
     /// directory. A reset on any chain invalidates the scan, even if the pin repeats.
     ///
     /// # Errors
     ///
-    /// Returns the error from [`Self::current_generation`] if the pin cannot be read.
+    /// Returns an error if the pin cannot be read or the registered directory changed.
     pub fn snapshot_cleanup<'a>(
         &'a self,
         chain: Chain,
         directory: &'a Path,
     ) -> Result<Option<SnapshotCleanup<'a>>, PoolStateError> {
         let completed_resets = self.resets_finished.load(Ordering::Acquire);
+        if !self.can_prune_snapshots_in(directory) {
+            return Err(PoolStateError::JournalIntegrity(
+                "snapshot cleanup directory is unregistered or has changed".to_owned(),
+            ));
+        }
         Ok(self
             .current_generation(chain)?
             .map(|observed| SnapshotCleanup {
