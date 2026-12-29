@@ -306,6 +306,24 @@ pub struct BackendHealthInfo {
     pub observed_unix_ms: u64,
 }
 
+/// Keep the portfolio identity local to the desktop transport and store.
+#[derive(Clone)]
+pub struct FetchedLiveSnapshot {
+    /// Top-level portfolio owner, independent of address casing and position IDs.
+    pub owner: Option<[u8; 20]>,
+    /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
+    pub payload: LiveSnapshotPayload,
+}
+
+impl std::fmt::Debug for FetchedLiveSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedLiveSnapshot")
+            .field("block_number", &self.payload.block_number)
+            .field("row_count", &self.payload.fleet_rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Arbitrary-wallet history query result plus canonical CSV/JSON exports bound to `completed_address`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedHistoryBundle {
@@ -822,11 +840,23 @@ struct PositionNodeWire {
 #[derive(Deserialize)]
 struct PortfolioSnapshotWire {
     #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
     block_refs: Vec<BlockRefWire>,
     #[serde(default)]
     observed_unix_ms: u64,
     #[serde(default)]
     positions: Vec<PositionNodeWire>,
+}
+
+impl PortfolioSnapshotWire {
+    fn owner_address(&self) -> Option<[u8; 20]> {
+        let owner = self.owner.as_deref()?.trim();
+        let digits = owner
+            .strip_prefix("0x")
+            .or_else(|| owner.strip_prefix("0X"))?;
+        hex::FromHex::from_hex(digits).ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1092,7 +1122,7 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 
 /// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
 /// concurrently over pooled HTTP/1.1 keep-alive connections from self-hosted `hpm serve`.
-pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, BackendError> {
+pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
         let sagas_handle = scope
@@ -1116,6 +1146,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             detail: err.to_string(),
         })?;
 
+    let owner = snap.owner_address();
     let mut fleet_rows = Vec::new();
     flatten_positions(&snap.positions, &mut fleet_rows);
 
@@ -1155,7 +1186,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             )
         };
 
-    Ok(LiveSnapshotPayload {
+    let payload = LiveSnapshotPayload {
         server_now_unix_ms: observed_ms,
         chain_id,
         chain_label,
@@ -1163,7 +1194,8 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
         block_hash,
         fleet_rows,
         sagas,
-    })
+    };
+    Ok(FetchedLiveSnapshot { owner, payload })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -2666,6 +2698,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn portfolio_identity_uses_only_the_full_top_level_address() {
+        let parse = |json: &str| {
+            serde_json::from_str::<PortfolioSnapshotWire>(json)
+                .expect("portfolio")
+                .owner_address()
+        };
+        for encoded in ["ab", "aB", "AB"] {
+            let json = format!(r#"{{"owner":"0x{}"}}"#, encoded.repeat(20));
+            assert_eq!(parse(&json), Some([0xab; 20]));
+        }
+        for json in [
+            "{}",
+            r#"{"owner":null}"#,
+            r#"{"owner":"••••"}"#,
+            r#"{"owner":"0x1234"}"#,
+            r#"{"owner":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}"#,
+        ] {
+            assert_eq!(parse(json), None);
+        }
+    }
+
     fn read_full_http_request(sock: &mut std::net::TcpStream) -> String {
         let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
         let mut received = Vec::new();
@@ -2846,6 +2900,11 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert_eq!(
+            snap.owner.map(hex::encode),
+            Some("1111000000000000000000000000000000001111".to_owned())
+        );
+        let snap = snap.payload;
         assert_eq!(snap.block_number, 54_218_499);
         assert_eq!(snap.fleet_rows.len(), 1);
         assert_eq!(
@@ -2983,7 +3042,9 @@ mod tests {
 
         let base_url = format!("http://127.0.0.1:{port}");
         for _ in 0..3 {
-            let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
+            let snap = fetch_live_snapshot(&base_url)
+                .expect("snapshot fetch")
+                .payload;
             assert_eq!(snap.block_number, 54_218_499);
         }
         // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
