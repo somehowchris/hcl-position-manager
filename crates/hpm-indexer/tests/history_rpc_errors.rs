@@ -731,6 +731,11 @@ async fn a_history_on_a_pruned_node_still_finishes() {
             Known::Unknown(UnknownReason::MissingOraclePrice),
             "{name}"
         );
+
+        // One aggregate for each checkpoint, and no request for the native balance alone.
+        let fault = Fault::new(Some(Read::Balances), None, *reply, usize::MAX);
+        let _ = history(&registry, Some(Arc::clone(&fault))).await.unwrap();
+        assert_eq!(fault.seen.load(Ordering::SeqCst), 3, "{name}");
     }
 }
 

@@ -1279,11 +1279,17 @@ pub(crate) async fn execute_pinned_discovery_probes(
             // Whole-batch failure (e.g., archive state unavailable at historical block or
             // pre-Multicall3 block): fall back to `get_balance_pinned` for native balance and
             // return honest `Known::Unavailable` for every tracked position instead of fabricating 0!
-            let native_balance =
-                fetch_native_balance_pinned(client, header, spec.owner, unanswered).await?;
             let reason = err
                 .unavailable_reason()
                 .unwrap_or(UnavailableReason::RpcTimeout);
+            let is_pruned =
+                err.is_chain_answer() && reason == UnavailableReason::ArchiveUnavailable;
+            let native_balance = if is_pruned {
+                // The balance is part of the state that no node has.
+                Known::Unavailable(UnavailableReason::ArchiveUnavailable)
+            } else {
+                fetch_native_balance_pinned(client, header, spec.owner, unanswered).await?
+            };
             let unavailable_positions =
                 build_unavailable_positions(&probes, footprint, &reason, &nft_probe_token_ids);
             return Ok((native_balance, unavailable_positions, probes.len()));
