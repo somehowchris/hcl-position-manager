@@ -554,7 +554,7 @@ pub fn latch_ring<'a, Message: 'a>(
     let phase = theme.motion.seal_phase(seal_progress);
     let (is_sealing_cw, arc_frac) = evaluate_latch_ring(phase, ttl_fraction);
     Canvas::new(LatchRingProgram {
-        palette: theme.palette,
+        colors: LatchRingColors::from_palette(&theme.palette),
         is_sealing_cw,
         arc_frac,
         is_caution,
@@ -567,8 +567,41 @@ pub fn latch_ring<'a, Message: 'a>(
 }
 
 #[derive(Clone, Copy)]
+struct LatchRingColors {
+    palette_key: u64,
+    on_glacier: Color,
+    lagoon_ink: Color,
+    saffron_ink: Color,
+    garnet_mark: Color,
+    line_hair: Color,
+}
+
+impl LatchRingColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.on_glacier.argb_u32,
+            p.lagoon_ink.argb_u32,
+            p.saffron_ink.argb_u32,
+            p.garnet_mark.argb_u32,
+            p.line_hair.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            on_glacier: to_iced(p.on_glacier),
+            lagoon_ink: to_iced(p.lagoon_ink),
+            saffron_ink: to_iced(p.saffron_ink),
+            garnet_mark: to_iced(p.garnet_mark),
+            line_hair: to_iced(p.line_hair),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LatchRingProgram {
-    palette: GlacierPalette,
+    colors: LatchRingColors,
     is_sealing_cw: bool,
     arc_frac: f32,
     is_caution: bool,
@@ -584,12 +617,7 @@ impl LatchRingProgram {
         self.is_caution.hash(&mut h);
         self.is_expired.hash(&mut h);
         self.on_field.hash(&mut h);
-        self.palette.config.hash(&mut h);
-        self.palette.on_glacier.hex.hash(&mut h);
-        self.palette.lagoon_ink.hex.hash(&mut h);
-        self.palette.saffron_ink.hex.hash(&mut h);
-        self.palette.garnet_mark.hex.hash(&mut h);
-        self.palette.line_hair.hex.hash(&mut h);
+        self.colors.palette_key.hash(&mut h);
         h.finish()
     }
 }
@@ -612,15 +640,15 @@ impl<Message> canvas::Program<Message> for LatchRingProgram {
         }
 
         vec![state.cache.draw(renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let side = bounds.width.min(bounds.height);
             let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
             let r = (side * 0.5) - 2.2;
 
             let track_color = if self.on_field {
-                to_iced(p.on_glacier).scale_alpha(0.22)
+                c.on_glacier.scale_alpha(0.22)
             } else {
-                to_iced(p.line_hair)
+                c.line_hair
             };
             frame.stroke(
                 &Path::circle(center, r),
@@ -628,11 +656,11 @@ impl<Message> canvas::Program<Message> for LatchRingProgram {
             );
 
             let ring_color = if self.is_expired {
-                to_iced(p.garnet_mark)
+                c.garnet_mark
             } else if self.is_caution {
-                to_iced(p.saffron_ink)
+                c.saffron_ink
             } else {
-                to_iced(p.lagoon_ink)
+                c.lagoon_ink
             };
 
             let sweep_frac = if self.is_expired {
@@ -699,10 +727,15 @@ mod tests {
         ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, ThemeConfig,
     };
 
-    use super::LatchRingProgram;
+    use super::{LatchRingColors, LatchRingProgram};
 
     #[test]
     fn latch_ring_cache_key_invalidates_on_cvd_and_contrast_toggles() {
+        assert!(
+            std::mem::size_of::<LatchRingProgram>() <= 128,
+            "LatchRingProgram must stay compact and never embed GlacierPalette (got {} B)",
+            std::mem::size_of::<LatchRingProgram>()
+        );
         for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
             let base_cfg = ThemeConfig {
                 appearance,
@@ -720,8 +753,9 @@ mod tests {
             };
 
             let make_key = |cfg: ThemeConfig| {
+                let p = GlacierPalette::resolve(cfg);
                 LatchRingProgram {
-                    palette: GlacierPalette::resolve(cfg),
+                    colors: LatchRingColors::from_palette(&p),
                     is_sealing_cw: false,
                     arc_frac: 0.72,
                     is_caution: false,

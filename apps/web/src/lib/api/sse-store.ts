@@ -181,28 +181,32 @@ class GlacierSseStore {
   private scheduleFlush(): void {
     if (this.rafScheduled || typeof requestAnimationFrame === "undefined") return;
     this.rafScheduled = true;
-    requestAnimationFrame(() => {
-      this.rafScheduled = false;
-      if (this.pendingEvents.length === 0) return;
-      const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
-      const last = batch[batch.length - 1]!;
-      const merged = [...batch.reverse(), ...this.snapshot.recentEvents].slice(0, 24);
-      this.snapshot = {
-        ...this.snapshot,
-        connected: true,
-        mode: "live",
-        lastEventId: last.id,
-        latestBlock: last.blockNumber ?? this.snapshot.latestBlock,
-        latestChain: last.chain ?? this.snapshot.latestChain,
-        eventCount: this.snapshot.eventCount + batch.length,
-        recentEvents: merged,
-      };
-      this.emit();
-      for (const topic of new Set(batch.map((event) => event.topic))) {
-        this.topicListeners.get(topic)?.forEach((listener) => listener());
-      }
-    });
+    requestAnimationFrame(this.flushPending);
   }
+
+  // A hidden tab can suspend animation frames. Drain the same batch on
+  // foregrounding, before a view starts its replacement read.
+  public flushPending = (): void => {
+    this.rafScheduled = false;
+    if (this.pendingEvents.length === 0) return;
+    const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
+    const last = batch[batch.length - 1]!;
+    const merged = [...batch.reverse(), ...this.snapshot.recentEvents].slice(0, 24);
+    this.snapshot = {
+      ...this.snapshot,
+      connected: !this.hadDisconnect,
+      mode: this.hadDisconnect ? "offline" : "live",
+      lastEventId: last.id,
+      latestBlock: last.blockNumber ?? this.snapshot.latestBlock,
+      latestChain: last.chain ?? this.snapshot.latestChain,
+      eventCount: this.snapshot.eventCount + batch.length,
+      recentEvents: merged,
+    };
+    this.emit();
+    for (const topic of new Set(batch.map((event) => event.topic))) {
+      this.topicListeners.get(topic)?.forEach((listener) => listener());
+    }
+  };
 
   private handleIncoming(ev: MessageEvent<string>, explicitTopic?: string): void {
     try {
@@ -297,6 +301,7 @@ class GlacierSseStore {
 
 const singletonStore = new GlacierSseStore();
 export const subscribeWorkbenchSse = singletonStore.subscribe;
+export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
 export const onWorkbenchReconnect = singletonStore.onReconnect;

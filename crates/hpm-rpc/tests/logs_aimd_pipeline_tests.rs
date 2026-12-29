@@ -133,7 +133,12 @@ where
                     let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
                         return;
                     };
-                    let resp_str = handler(req_json).await.to_string();
+                    let response = handler(req_json).await;
+                    if response.is_null() {
+                        // Simulate a dropped connection before the response headers.
+                        return;
+                    }
+                    let resp_str = response.to_string();
                     let wire = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
                         resp_str.len()
@@ -154,12 +159,26 @@ where
     .map_err(|e| e.to_string())
 }
 
-#[tokio::test]
-async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
+#[derive(Debug)]
+struct ScanStats {
+    posts: usize,
+    items: usize,
+    max_span: u64,
+    elapsed: Duration,
+}
+
+async fn scan_dense_prefix(
+    blocks: u64,
+    dense_blocks: u64,
+    initial: u64,
+    hard_cap: Option<u64>,
+    delay_ms: u64,
+    dropped_posts: usize,
+) -> Result<ScanStats, String> {
     let chain = Chain::EthereumMainnet;
     let base = 1_000_000_u64;
-    let dense_end_excl = base + 1_000;
-    let end_block = base + 100_999;
+    let dense_end_excl = base + dense_blocks;
+    let end_block = base + blocks - 1;
 
     let http_posts = Arc::new(AtomicUsize::new(0));
     let rpc_items = Arc::new(AtomicUsize::new(0));
@@ -174,13 +193,21 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
             let rpc_items = Arc::clone(&rpc_items);
             let max_span_observed = Arc::clone(&max_span_observed);
             async move {
-                http_posts.fetch_add(1, Ordering::SeqCst);
+                let post = http_posts.fetch_add(1, Ordering::SeqCst);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if post < dropped_posts {
+                    return Value::Null;
+                }
                 let eval_one = |item: &Value| -> Value {
                     rpc_items.fetch_add(1, Ordering::SeqCst);
                     let id = item.get("id").cloned().unwrap_or(Value::Null);
                     let (from, to) = extract_filter_range(item);
                     let span = to.saturating_sub(from).saturating_add(1);
-
+                    if hard_cap.is_some_and(|cap| span > cap) {
+                        return rpc_err(&id, -32005, "block range too large");
+                    }
                     let mut out = Vec::new();
                     if from < dense_end_excl {
                         let d_end = to.min(dense_end_excl - 1);
@@ -202,7 +229,7 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
                             blk = blk.saturating_add(2_000);
                         }
                     }
-                    // Forces chunk=15 inside the first 1,000 dense blocks (2 logs/block => 30 max).
+                    // At two logs per dense block, only 15 dense blocks fit.
                     if out.len() > 30 {
                         return rpc_err(&id, -32005, "Log response size exceeded");
                     }
@@ -217,16 +244,20 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
             }
         }
     })
-    .await
-    .unwrap();
+    .await?;
 
-    let client = test_client(chain, url).unwrap();
+    let client = test_client(chain, url).map_err(|err| err.to_string())?;
     let mut scan = LogScanRequest::new(chain, base, end_block);
-    scan.initial_chunk_size = DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS;
+    scan.initial_chunk_size = initial;
     scan.addresses.push(Address::repeat_byte(0xaa));
     scan.topics[0] = Some(vec![B256::repeat_byte(0x01)]);
 
-    let logs = client.get_logs_adaptive(&scan).await.expect("scan ok");
+    let start = std::time::Instant::now();
+    let logs = client
+        .get_logs_adaptive(&scan)
+        .await
+        .map_err(|err| err.to_string())?;
+    let elapsed = start.elapsed();
 
     // Build exact reference expectation across [base..=end_block].
     let mut expected = Vec::new();
@@ -234,18 +265,32 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
         expected.push((blk, 0));
         expected.push((blk, 1));
     }
-    let mut blk = dense_end_excl;
-    while blk <= end_block {
-        if blk.is_multiple_of(2_000) {
-            expected.push((blk, 0));
-        }
-        blk += 1_000;
+    for blk in (dense_end_excl.next_multiple_of(2_000)..=end_block).step_by(2_000) {
+        expected.push((blk, 0));
     }
     assert_exact_log_pairs(&logs, &expected);
 
     let posts = http_posts.load(Ordering::SeqCst);
     let items = rpc_items.load(Ordering::SeqCst);
     let max_span = max_span_observed.load(Ordering::SeqCst);
+    Ok(ScanStats {
+        posts,
+        items,
+        max_span,
+        elapsed,
+    })
+}
+
+#[tokio::test]
+async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
+    let ScanStats {
+        posts,
+        items,
+        max_span,
+        ..
+    } = scan_dense_prefix(101_000, 1_000, DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, None, 0, 0)
+        .await
+        .unwrap();
     // Legacy frozen chunk=15 required ~6,734 HTTP POSTs across 101k blocks!
     assert!(
         posts <= 40,
@@ -259,6 +304,168 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
         max_span >= 16_000,
         "AIMD must recover past 1k to large sparse chunks, got max_span={max_span}"
     );
+}
+
+#[tokio::test]
+async fn short_log_scans_pipeline_only_after_a_limit_shrinks_the_window() {
+    // Measure actual HTTP and JSON-RPC work separately. Elapsed time is diagnostic only.
+    let sparse = scan_dense_prefix(4_000, 0, 1_000, None, 10, 0)
+        .await
+        .unwrap();
+    let mild_cap = scan_dense_prefix(4_000, 0, 1_000, Some(999), 0, 0)
+        .await
+        .unwrap();
+    let mixed = scan_dense_prefix(4_000, 1_000, 1_000, None, 25, 1)
+        .await
+        .unwrap();
+    let dense = scan_dense_prefix(4_000, 4_000, 1_000, None, 10, 0)
+        .await
+        .unwrap();
+    let factory = scan_dense_prefix(20_001, 0, 10_000, Some(500), 15, 0)
+        .await
+        .unwrap();
+    for (label, stats) in [
+        ("sparse", &sparse),
+        ("mixed", &mixed),
+        ("dense", &dense),
+        ("factory", &factory),
+    ] {
+        println!(
+            "{label} took {:?} with {} POSTs and {} RPC items",
+            stats.elapsed, stats.posts, stats.items
+        );
+    }
+
+    assert_eq!((sparse.posts, sparse.items, sparse.max_span), (3, 3, 2_000));
+    assert!(
+        mild_cap.items <= 8,
+        "unnecessary range probes: {mild_cap:?}"
+    );
+    assert!(mixed.posts <= 40 && mixed.items <= 120, "mixed: {mixed:?}");
+    assert!(dense.posts <= 50 && dense.items <= 320, "dense: {dense:?}");
+    // The sequential scan used 69 RPC items. Batching alone hid 75 items when the
+    // scheduler assigned the tail before learning that a wider window succeeds.
+    assert!(
+        factory.posts <= 32 && factory.items <= 69,
+        "factory: {factory:?}"
+    );
+}
+
+#[tokio::test]
+async fn repeated_halving_does_not_trigger_probes_for_a_partial_fifth_window() {
+    // The indexer's coalesced counterparty scan spans 100 swaps spaced ten blocks apart.
+    // Two refusals shrink 991 blocks to 495 and then 247, leaving four windows plus 3 blocks.
+    let chain = Chain::Base;
+    let items = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, {
+        let items = Arc::clone(&items);
+        move |req| {
+            let items = Arc::clone(&items);
+            async move {
+                let respond = |item: &Value| {
+                    items.fetch_add(1, Ordering::SeqCst);
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let (from, to) = extract_filter_range(item);
+                    let logs: Vec<_> = (from.next_multiple_of(10)..=to)
+                        .step_by(10)
+                        .map(|block| synthetic_log(block, 0))
+                        .collect();
+                    if logs.len() > 30 {
+                        return rpc_err(&id, -32005, "query returned more than max results");
+                    }
+                    rpc_ok(&id, &Value::Array(logs))
+                };
+                req.as_array().map_or_else(
+                    || respond(&req),
+                    |batch| Value::Array(batch.iter().map(respond).collect()),
+                )
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let mut scan = LogScanRequest::new(chain, 30_000, 30_990);
+    scan.initial_chunk_size = 991;
+    let logs = client.get_logs_adaptive(&scan).await.unwrap();
+    let expected: Vec<_> = (0..100).map(|i| (30_000 + i * 10, 0)).collect();
+    assert_exact_log_pairs(&logs, &expected);
+    let count = items.load(Ordering::SeqCst);
+    assert!(count <= 8, "expected at most eight RPC items, got {count}");
+}
+
+#[tokio::test]
+async fn short_scans_still_pipeline_a_dense_start_and_sustained_density() {
+    // The first refusal can use lookahead beyond the dense prefix even if the
+    // reduced width leaves only a partial fifth window.
+    let mixed = scan_dense_prefix(2_001, 1_000, 1_000, None, 0, 0)
+        .await
+        .unwrap();
+    assert!(mixed.items <= 100, "missed sparse tail: {mixed:?}");
+
+    // At the same 991-block span as the counterparty case, a third refusal
+    // leaves enough full windows for the pipeline to pay off.
+    let dense = scan_dense_prefix(991, 991, 991, None, 0, 0).await.unwrap();
+    assert!(dense.posts <= 45, "stayed sequential: {dense:?}");
+}
+
+#[tokio::test]
+async fn promotion_keeps_the_prefix_and_previous_hard_cap_through_u64_max() {
+    let chain = Chain::Base;
+    let base = u64::MAX - 191;
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let sent = sent.clone();
+        async move {
+            let eval_one = |item: &Value| {
+                let id = item.get("id").cloned().unwrap_or(Value::Null);
+                let (from, to) = extract_filter_range(item);
+                let span = to - from + 1;
+                sent.send((from, span)).unwrap();
+                // A 64-block success, then a hard limit leaves exactly four 32-block
+                // windows. A density limit on the first of those triggers promotion.
+                if from == base + 64 && span == 64 {
+                    return rpc_err(&id, -32005, "block range too large");
+                }
+                if from == base + 64 && span == 32 {
+                    return rpc_err(&id, -32005, "Log response size exceeded");
+                }
+                let logs = (from..=to)
+                    .filter(|&b| b < base + 96 || b == u64::MAX)
+                    .map(|b| synthetic_log(b, 0))
+                    .collect();
+                rpc_ok(&id, &Value::Array(logs))
+            };
+            req.as_array().map_or_else(
+                || eval_one(&req),
+                |arr| Value::Array(arr.iter().map(eval_one).collect()),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    let mut scan = LogScanRequest::new(chain, base, u64::MAX);
+    scan.initial_chunk_size = 64;
+    let logs = test_client(chain, url)
+        .unwrap()
+        .get_logs_adaptive(&scan)
+        .await
+        .unwrap();
+    let mut expected: Vec<_> = (base..base + 96).map(|b| (b, 0)).collect();
+    expected.push((u64::MAX, 0));
+    assert_exact_log_pairs(&logs, &expected);
+
+    assert_eq!(requests.try_recv(), Ok((base, 64)));
+    assert_eq!(requests.try_recv(), Ok((base + 64, 64)));
+    assert_eq!(requests.try_recv(), Ok((base + 64, 32)));
+    let mut covered = Vec::new();
+    while let Ok((from, span)) = requests.try_recv() {
+        assert!(span < 64, "retested a known hard limit");
+        assert_ne!((from, span), (base + 64, 32), "repeated failed probe");
+        covered.extend(from..=from + (span - 1));
+    }
+    covered.sort_unstable();
+    assert_eq!(covered, (base + 64..=u64::MAX).collect::<Vec<_>>());
 }
 
 /// eRPC's reply, as captured from 0.5.0 and 0.7.0, to a range above its 30,000-block default.
@@ -766,7 +973,7 @@ async fn rate_limit_429_and_transient_timeouts_recover_and_single_block_limit_fa
         assert_exact_log_pairs(&logs, &expected);
     }
 
-    // 2. Single-block `-32005` in wide pipelined scan fails closed with ChunkLimitExhausted.
+    // 2. Fail closed on the same block for wide, promoted and single-block scans.
     {
         let chain = Chain::EthereumMainnet;
         let poison_block = 50_025_u64;
@@ -788,16 +995,22 @@ async fn rate_limit_429_and_transient_timeouts_recover_and_single_block_limit_fa
         .unwrap();
 
         let client = test_client(chain, url).unwrap();
-        let mut scan = LogScanRequest::new(chain, 50_000, 50_099);
-        scan.initial_chunk_size = 10;
-        let err = client
-            .get_logs_adaptive(&scan)
-            .await
-            .expect_err("must fail closed at 1-block granularity");
-        assert!(
-            matches!(err, RpcError::ChunkLimitExhausted { block, .. } if block == poison_block),
-            "expected ChunkLimitExhausted at {poison_block}, got {err:?}"
-        );
+        for (from, to, initial) in [
+            (50_000, 50_099, 10),
+            (50_000, 50_099, 100),
+            (poison_block, poison_block, 100),
+        ] {
+            let mut scan = LogScanRequest::new(chain, from, to);
+            scan.initial_chunk_size = initial;
+            let err = client
+                .get_logs_adaptive(&scan)
+                .await
+                .expect_err("must fail closed at 1-block granularity");
+            assert!(
+                matches!(err, RpcError::ChunkLimitExhausted { block, .. } if block == poison_block),
+                "expected ChunkLimitExhausted at {poison_block}, got {err:?}"
+            );
+        }
     }
 }
 

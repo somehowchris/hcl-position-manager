@@ -589,6 +589,15 @@ impl Utf16LineIndex {
     pub const fn total_utf16(&self) -> usize {
         self.total_utf16
     }
+
+    /// UTF-16 offset of a zero-based line start, or the end of the document past the last line.
+    #[must_use]
+    pub fn line_start_utf16(&self, line_idx: usize) -> usize {
+        self.line_utf16_starts
+            .get(line_idx)
+            .copied()
+            .unwrap_or(self.total_utf16)
+    }
 }
 
 #[derive(Debug)]
@@ -7340,6 +7349,18 @@ call "wrap" {
             Some(("abxx", 2)),
             "equal-distance d=2 must preserve first-winner tie-breaking"
         );
+    }
+
+    #[test]
+    fn utf16_line_starts_count_cr_and_surrogate_pairs_and_clamp_to_eof() {
+        let index = Utf16LineIndex::new("a\r\n📈\n\né\rX");
+        assert_eq!(
+            [0, 1, 2, 3, 4, usize::MAX].map(|line| index.line_start_utf16(line)),
+            [0, 3, 6, 7, 10, 10]
+        );
+        let trailing = Utf16LineIndex::new("ab\n");
+        assert_eq!(trailing.line_start_utf16(1), 3);
+        assert_eq!(Utf16LineIndex::new("").line_start_utf16(1), 0);
     }
 
     #[test]

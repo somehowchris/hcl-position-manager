@@ -397,6 +397,73 @@ async fn healthz_readyz_metrics_and_w3c_traceparent_propagation() {
 }
 
 #[tokio::test]
+async fn only_healthy_probe_gets_log_completion_at_debug() {
+    use axum::{Router, middleware, routing::get};
+    use hpm_api::telemetry::trace_and_metrics_middleware;
+    use tracing::Level;
+
+    let state = build_test_state(ApiConfig::default());
+    let cases = [
+        ("GET", "/healthz", "/healthz", 200, Level::DEBUG),
+        ("GET", "/readyz", "/readyz", 200, Level::DEBUG),
+        ("HEAD", "/healthz", "/healthz", 200, Level::INFO),
+        ("GET", "/readyz", "/readyz", 503, Level::INFO),
+        ("GET", "/healthz", "/healthz", 204, Level::INFO),
+        ("GET", "/metrics", "/metrics", 200, Level::INFO),
+        ("GET", "/healthz", "/{name}", 200, Level::INFO),
+    ];
+    for max_level in [Level::INFO, Level::DEBUG] {
+        let mut log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(max_level)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for (method, path, route, code, level) in cases {
+            let status = StatusCode::from_u16(code).unwrap();
+            let app = Router::new()
+                .route(route, get(move || async move { status }))
+                .route_layer(middleware::from_fn_with_state(
+                    state.share(),
+                    trace_and_metrics_middleware,
+                ));
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{path}?check=1"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let trace_id = response.headers()["x-trace-id"].to_str().unwrap();
+            assert_eq!(response.headers()["x-request-id"], trace_id);
+
+            let mut output = String::new();
+            log.read_to_string(&mut output).unwrap();
+            let mut events = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["fields"]["message"] == "http_request_completed");
+            if level <= max_level {
+                let event = events.next().expect("missing request completion");
+                assert_eq!(event["level"], level.as_str());
+                let fields = &event["fields"];
+                assert_eq!(fields["http.method"], method);
+                assert_eq!(fields["http.path"], route);
+                assert_eq!(fields["http.status"], code);
+                assert_eq!(fields["trace_id"], trace_id);
+                assert!(fields["duration_ms"].is_u64(), "missing duration");
+            }
+            assert_eq!(events.next(), None, "unexpected event for {method} {route}");
+        }
+    }
+    assert_eq!(
+        state.metrics().http_requests_total(),
+        2 * u64::try_from(cases.len()).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn protocols_endpoint_exposes_all_35_adr025_modules_58_protocols_and_dag() {
     let state = build_test_state(ApiConfig::default());
     let app = build_router(state);

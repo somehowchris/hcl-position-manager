@@ -269,6 +269,22 @@ impl AdaptiveRangeCursor {
         Some((self.next_start, chunk_end))
     }
 
+    /// Keep the usual four-window cutoff for a fresh scan and its first refusal.
+    /// After repeated halving, ignore a partial fifth window: integer rounding alone
+    /// can leave a few blocks past four full windows and trigger a costly probe wave.
+    pub(crate) const fn needs_pipeline_at(&self, width: u64) -> bool {
+        let remaining = self
+            .to_block
+            .saturating_sub(self.next_start)
+            .saturating_add(1);
+        let windows = if self.soft_cap.is_some() {
+            remaining / width
+        } else {
+            remaining.div_ceil(width)
+        };
+        windows > 4
+    }
+
     /// Current active chunk size in blocks.
     #[must_use]
     pub const fn current_chunk_size(&self) -> u64 {
@@ -405,7 +421,7 @@ pub(crate) enum WindowKind {
     Normal,
     /// Unbatched multi-step upward chunk-size discovery ladder probe.
     LadderProbe,
-    /// Single unbatched cap-refinement probe (runs alongside full-speed bulk windows).
+    /// Single unbatched cap-refinement probe.
     CapProbe,
     /// Unbatched downward chunk-size discovery probe inside a failed initial window.
     DownwardProbe,
@@ -475,7 +491,10 @@ enum ScanPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapProbeState {
     Idle,
-    InFlight,
+    /// Drain split retries while the first hard-cap midpoint sets the bulk width.
+    InitialHardCap,
+    /// Later refinements and density probes run alongside normal windows.
+    Concurrent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,6 +632,33 @@ impl LogScanScheduler {
         }
     }
 
+    /// Start at the unread suffix. Preserve caller and provider range ceilings, but let
+    /// the scheduler recover from a local density limit once the burst is behind it.
+    pub(crate) fn from_cursor(
+        cursor: AdaptiveRangeCursor,
+        initial_limit: Option<String>,
+        max_concurrency: usize,
+        max_batch_size: usize,
+    ) -> Result<Self, RpcError> {
+        let ceiling = cursor
+            .max_chunk_size()
+            .min(cursor.observed_hard_cap().unwrap_or(u64::MAX));
+        let mut scheduler = Self::new(
+            cursor.next_start(),
+            cursor.to_block(),
+            cursor.current_chunk_size(),
+            ceiling,
+            max_concurrency,
+            max_batch_size,
+        );
+        if let Some(detail) = initial_limit
+            && let Some(initial) = scheduler.probe_queue.pop_front()
+        {
+            scheduler.on_window_limit_exceeded(initial, detail)?;
+        }
+        Ok(scheduler)
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.in_flight_units == 0
             && self.probe_queue.is_empty()
@@ -701,6 +747,7 @@ impl LogScanScheduler {
         }
 
         let can_pull_new = self.ladder_wave_inflight == 0
+            && self.cap_probe_state != CapProbeState::InitialHardCap
             && self.pending_cap_evidence.is_empty()
             && self.next_unassigned.is_some();
         if self.retry_queue.is_empty() && !can_pull_new {
@@ -912,7 +959,7 @@ impl LogScanScheduler {
             }
         }
 
-        if matches!(self.cap_probe_state, CapProbeState::InFlight) {
+        if self.cap_probe_state != CapProbeState::Idle {
             return;
         }
 
@@ -946,7 +993,7 @@ impl LogScanScheduler {
                 && let Some(probe) = self.take_unassigned(probe_span, WindowKind::CapProbe)
             {
                 self.probe_queue.push_back(probe);
-                self.cap_probe_state = CapProbeState::InFlight;
+                self.cap_probe_state = CapProbeState::Concurrent;
                 self.clean_streak = 0;
                 return;
             }
@@ -967,7 +1014,7 @@ impl LogScanScheduler {
                 && let Some(probe) = self.take_unassigned(probe_span, WindowKind::CapProbe)
             {
                 self.probe_queue.push_back(probe);
-                self.cap_probe_state = CapProbeState::InFlight;
+                self.cap_probe_state = CapProbeState::Concurrent;
                 self.clean_streak = 0;
                 self.cap_probe_cooldown = self.cap_probe_cooldown.saturating_mul(4).min(256);
             }
@@ -1140,7 +1187,8 @@ impl LogScanScheduler {
 
         // If the working size and failing size bracket a wide gap (e.g. `1_250` succeeded while
         // `2_500` failed under a `2_000` cap), schedule one unbatched midpoint `CapProbe` (`1_875`)
-        // alongside bulk scanning to converge tightly beneath the cap without thrashing.
+        // alongside the split retries. For a hard cap, wait for this result before carving
+        // the entire unread tail into windows at the smaller, provisional width.
         if let Some(min_fail) = self.downward_wave_min_fail
             && min_fail > safe_step.saturating_add(safe_step / 4)
         {
@@ -1152,7 +1200,11 @@ impl LogScanScheduler {
                 && let Some(probe) = self.take_unassigned(mid, WindowKind::CapProbe)
             {
                 self.probe_queue.push_back(probe);
-                self.cap_probe_state = CapProbeState::InFlight;
+                self.cap_probe_state = if self.observed_hard_cap.is_some() {
+                    CapProbeState::InitialHardCap
+                } else {
+                    CapProbeState::Concurrent
+                };
             }
         }
     }
@@ -1565,6 +1617,57 @@ mod tests {
             max_span_seen >= 32_000,
             "AIMD should recover to large sparse chunks, got max_span={max_span_seen}"
         );
+    }
+
+    #[test]
+    fn hard_cap_midpoint_can_be_throttled_then_refused_without_losing_the_tail() {
+        use super::WindowKind;
+        use hpm_domain::Chain;
+
+        // A four-block cap leaves a six-block midpoint between success at 4 and failure at 8.
+        let mut sched = LogScanScheduler::new(0, 127, 16, 16, 16, 1);
+        let mut attempts = 0;
+        let mut covered = Vec::new();
+        while !sched.is_done() {
+            let mut wave = Vec::new();
+            while let Some(unit) = sched.next_work_unit(BatchSupport::Disabled) {
+                wave.extend(unit.windows);
+            }
+            assert!(!wave.is_empty(), "scheduler stalled after a cap probe");
+            if wave.iter().any(|w| w.kind == WindowKind::CapProbe) {
+                // Only the original split retries may run alongside this probe.
+                assert!(wave.iter().all(|w| w.from <= 16));
+                if attempts == 0 {
+                    assert!(wave.iter().any(|w| w.from < 16));
+                }
+            }
+            for w in wave {
+                if w.kind == WindowKind::CapProbe {
+                    assert_eq!((w.from, w.to, w.retries), (16, 21, attempts));
+                    attempts += 1;
+                    if attempts == 1 {
+                        sched.on_unit_finished(UnitErrorFlag::HadError);
+                        sched
+                            .on_rate_limit(Chain::Base, vec![w], "429".to_owned())
+                            .unwrap();
+                        continue;
+                    }
+                }
+                if w.span() > 4 {
+                    sched
+                        .on_window_limit_exceeded(w, "block range too large".to_owned())
+                        .unwrap();
+                    sched.on_unit_finished(UnitErrorFlag::HadError);
+                } else {
+                    covered.extend(w.from..=w.to);
+                    sched.on_window_ok(w, 0);
+                    sched.on_unit_finished(UnitErrorFlag::Clean);
+                }
+            }
+        }
+        assert_eq!(attempts, 2);
+        covered.sort_unstable();
+        assert_eq!(covered, (0..=127).collect::<Vec<_>>());
     }
 
     #[test]

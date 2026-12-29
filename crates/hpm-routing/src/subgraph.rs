@@ -15,7 +15,7 @@ use hashbrown::HashMap;
 use hpm_domain::{Chain, ProtocolId, ProtocolIdMask, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{
     AddressBytes, B256Bytes, ClmmFlavor, ClmmSoA, NO_LINKED_POOL, PoolFlags, PoolId, PoolKindTag,
-    PoolSnapshot, SubgraphFilterFlags, TokenId,
+    PoolSnapshot, SubgraphFilterFlags, TokenId, UniV2Flavor,
 };
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
@@ -760,9 +760,9 @@ struct SortedAdjEdge {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PairPoolEntry {
-    base_score: u64,
-    pool_id: PoolId,
+pub(crate) struct PairPoolEntry {
+    pub(crate) base_score: u64,
+    pub(crate) pool_id: PoolId,
 }
 
 #[inline]
@@ -1172,6 +1172,24 @@ impl GraphRoutingIndex {
             return &[];
         };
         self.pair_pools.get(start..end).unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn matches_snapshot_for_gas(&self, snapshot: &PoolSnapshot) -> bool {
+        self.base_scores.len() == snapshot.csr.pool_locator.len()
+            && self.fp == DepthIndexFingerprint::compute(snapshot)
+    }
+
+    #[inline]
+    pub(crate) fn pair_pools_for_gas(
+        &self,
+        a: TokenId,
+        b: TokenId,
+    ) -> (&[PairPoolEntry], &[PoolId]) {
+        (
+            self.pair_pools_for(a, b),
+            self.wide_multi_token_pools.as_slice(),
+        )
     }
 }
 
@@ -1648,6 +1666,10 @@ impl Stage1PrefixCache {
         };
 
         let graph_index = scratch.ensure_graph_index(snapshot);
+        let gas_index = pricer
+            .as_ref()
+            .is_some_and(|p| graph_index.matches_snapshot_for_gas(p.snapshot()))
+            .then_some(graph_index.as_ref());
         scratch.reset();
         let view = SnapshotView::base(snapshot);
         let depth = DepthMode::Hydrated;
@@ -1700,6 +1722,7 @@ impl Stage1PrefixCache {
                 req.dst,
                 screen,
                 pricer.as_deref_mut(),
+                gas_index,
                 Some(&mut hop_cache),
             );
             if net_rate_score > 0 {
@@ -1739,6 +1762,7 @@ impl Stage1PrefixCache {
                         req.dst,
                         screen,
                         pricer.as_deref_mut(),
+                        gas_index,
                         Some(&mut hop_cache),
                     );
                     if net_rate_score > 0 {
@@ -1862,6 +1886,7 @@ impl Stage1PrefixCache {
                             screen,
                             depth_slots,
                             pricer.as_deref_mut(),
+                            gas_index,
                             Some(&mut hop_cache),
                         );
                     }
@@ -1919,6 +1944,7 @@ impl Stage1PrefixCache {
                                 req.dst,
                                 screen,
                                 pricer.as_deref_mut(),
+                                gas_index,
                                 Some(&mut hop_cache),
                             );
                             if rate > 0 {
@@ -1974,6 +2000,7 @@ impl Stage1PrefixCache {
                         arena,
                         screen,
                         pricer.as_deref_mut(),
+                        gas_index,
                         Some(&mut hop_cache),
                         None,
                     );
@@ -2001,6 +2028,7 @@ impl Stage1PrefixCache {
                     arena,
                     screen,
                     pricer.as_deref_mut(),
+                    gas_index,
                     Some(&mut hop_cache),
                     None,
                 );
@@ -2031,6 +2059,7 @@ impl Stage1PrefixCache {
                     dst_gen,
                     best_to_dst,
                     neighbors: build_dst_neighbors,
+                    gas_index,
                 };
                 for &mid1 in &src_out_for_hop2 {
                     let mid_has_dirty = graph_index.sorted_edges_for(mid1).iter().any(|e| {
@@ -2056,6 +2085,7 @@ impl Stage1PrefixCache {
                         arena,
                         hop_screen,
                         pricer.as_deref_mut(),
+                        gas_index,
                         Some(&mut hop_cache),
                         dst_filter,
                     );
@@ -2435,7 +2465,7 @@ enum DstRateMode {
     PromoteRate,
 }
 
-struct LazyDstTable<'a, 'b> {
+struct LazyDstTable<'a, 'b, 'g> {
     src: TokenId,
     dst: TokenId,
     gen_disc: u32,
@@ -2445,9 +2475,10 @@ struct LazyDstTable<'a, 'b> {
     dst_gen: &'b mut [u32],
     best_to_dst: &'b mut [[(PoolId, u64); TOP_DST_POOLS_PER_MID]],
     neighbors: BumpVec<'a, TokenId>,
+    gas_index: Option<&'g GraphRoutingIndex>,
 }
 
-impl LazyDstTable<'_, '_> {
+impl LazyDstTable<'_, '_, '_> {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -2497,6 +2528,7 @@ impl LazyDstTable<'_, '_> {
                     screen,
                     depth_slots,
                     pricer,
+                    self.gas_index,
                     hop_cache,
                 );
             }
@@ -2576,6 +2608,7 @@ impl LazyDstTable<'_, '_> {
                         screen,
                         slots,
                         pricer,
+                        self.gas_index,
                         hop_cache,
                     );
                     if let Some(g) = self.dst_gen.get_mut(t_idx) {
@@ -2606,6 +2639,7 @@ fn promote_mid_to_dst_rate<'s>(
     screen: Option<DirectScreenContext>,
     depth_slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID],
     mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    gas_index: Option<&GraphRoutingIndex>,
     mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) {
     if screen.is_none() {
@@ -2624,6 +2658,7 @@ fn promote_mid_to_dst_rate<'s>(
             dst,
             screen,
             pricer.as_deref_mut(),
+            gas_index,
             hop_cache.as_deref_mut(),
         );
         if rate > 0 {
@@ -2643,6 +2678,7 @@ fn promote_mid_to_dst_rate<'s>(
             dst,
             screen,
             pricer.as_deref_mut(),
+            gas_index,
             hop_cache.as_deref_mut(),
         );
         if rate > 0 {
@@ -2715,6 +2751,10 @@ fn enumerate_paths_indexed<'s>(
     pools_scanned: &mut u32,
 ) {
     let snapshot = view.snapshot();
+    let gas_index = pricer
+        .as_ref()
+        .is_some_and(|p| index.matches_snapshot_for_gas(p.snapshot()))
+        .then_some(index);
     let PathQuery {
         src,
         dst,
@@ -2773,6 +2813,7 @@ fn enumerate_paths_indexed<'s>(
             dst,
             screen,
             pricer.as_deref_mut(),
+            gas_index,
             hop_cache.as_deref_mut(),
         );
         if net_rate_score > 0 {
@@ -2808,6 +2849,7 @@ fn enumerate_paths_indexed<'s>(
                     dst,
                     screen,
                     pricer.as_deref_mut(),
+                    gas_index,
                     hop_cache.as_deref_mut(),
                 );
                 if net_rate_score > 0 {
@@ -2932,6 +2974,7 @@ fn enumerate_paths_indexed<'s>(
         dst_gen,
         best_to_dst,
         neighbors: dst_neighbors,
+        gas_index,
     };
 
     // 3. Forward 1-hop scan from src via hub-partitioned depth-sorted CSR.
@@ -2950,6 +2993,7 @@ fn enumerate_paths_indexed<'s>(
         arena,
         screen,
         pricer.as_deref_mut(),
+        gas_index,
         hop_cache.as_deref_mut(),
         None,
     );
@@ -3041,6 +3085,7 @@ fn enumerate_paths_indexed<'s>(
                     arena,
                     hop_screen,
                     pricer.as_deref_mut(),
+                    gas_index,
                     hop_cache.as_deref_mut(),
                     dst_filter,
                 );
@@ -3127,6 +3172,7 @@ fn enumerate_paths_indexed<'s>(
                             arena,
                             hop_screen,
                             pricer.as_deref_mut(),
+                            gas_index,
                             hop_cache.as_deref_mut(),
                             Some(&mut dst_table),
                         );
@@ -3227,8 +3273,9 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
     arena: &'a Bump,
     screen: Option<DirectScreenContext>,
     mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    gas_index: Option<&GraphRoutingIndex>,
     mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
-    mut dst_filter: Option<&mut LazyDstTable<'_, '_>>,
+    mut dst_filter: Option<&mut LazyDstTable<'_, '_, '_>>,
 ) {
     const HUB_RATE_SHORTLIST_CAP: usize = 48;
 
@@ -3349,6 +3396,7 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                             tok,
                             screen,
                             pricer.as_deref_mut(),
+                            gas_index,
                             hop_cache.as_deref_mut(),
                         );
                         if rate != 0 {
@@ -3482,6 +3530,7 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                                 tok,
                                 screen,
                                 pricer.as_deref_mut(),
+                                gas_index,
                                 hop_cache.as_deref_mut(),
                             );
                             if rate != 0 {
@@ -3553,6 +3602,7 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                                     tok,
                                     screen,
                                     pricer.as_deref_mut(),
+                                    gas_index,
                                     hop_cache.as_deref_mut(),
                                 );
                                 if rate != 0 {
@@ -3632,6 +3682,7 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                                 tok,
                                 screen,
                                 pricer.as_deref_mut(),
+                                gas_index,
                                 hop_cache.as_deref_mut(),
                             );
                             if rate != 0 {
@@ -3658,6 +3709,7 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                 tok,
                 screen,
                 pricer.as_deref_mut(),
+                gas_index,
                 hop_cache.as_deref_mut(),
             );
             if rate != 0 {
@@ -3716,6 +3768,10 @@ fn enumerate_paths_with_prefix_cache<'s>(
 ) {
     let snapshot = view.snapshot();
     let index = cache.graph_index.as_ref();
+    let gas_index = pricer
+        .as_ref()
+        .is_some_and(|p| index.matches_snapshot_for_gas(p.snapshot()))
+        .then_some(index);
     let PathQuery {
         src,
         dst,
@@ -3764,6 +3820,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
             dst,
             screen,
             pricer.as_deref_mut(),
+            gas_index,
             hop_cache.as_deref_mut(),
         );
         if net_rate_score > 0 {
@@ -3892,6 +3949,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                         dst,
                         screen,
                         pricer.as_deref_mut(),
+                        gas_index,
                         hop_cache.as_deref_mut(),
                     );
                     if rate > 0 {
@@ -3936,6 +3994,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
         dst_gen,
         best_to_dst,
         neighbors: dst_neighbors,
+        gas_index,
     };
 
     // 3. Forward 1-hop scan from src (O(1) copy when clean; indexed scan with live overlay otherwise).
@@ -3963,6 +4022,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                 arena,
                 screen,
                 pricer.as_deref_mut(),
+                gas_index,
                 hop_cache.as_deref_mut(),
                 None,
             );
@@ -4062,6 +4122,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                         arena,
                         hop_screen,
                         pricer.as_deref_mut(),
+                        gas_index,
                         hop_cache.as_deref_mut(),
                         dst_filter,
                     );
@@ -4148,6 +4209,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                             arena,
                             hop_screen,
                             pricer.as_deref_mut(),
+                            gas_index,
                             hop_cache.as_deref_mut(),
                             Some(&mut dst_table),
                         );
@@ -4304,6 +4366,7 @@ fn enumerate_paths<'s>(
                     dst,
                     screen,
                     pricer.as_deref_mut(),
+                    None,
                     hop_cache.as_deref_mut(),
                 );
                 if net_rate_score > 0 {
@@ -4450,6 +4513,7 @@ fn enumerate_paths<'s>(
                         dst,
                         screen,
                         pricer.as_deref_mut(),
+                        None,
                         hop_cache.as_deref_mut(),
                     );
                     if rate > 0 {
@@ -4470,6 +4534,7 @@ fn enumerate_paths<'s>(
                         dst,
                         screen,
                         pricer.as_deref_mut(),
+                        None,
                         hop_cache.as_deref_mut(),
                     );
                     if rate > 0 {
@@ -4954,6 +5019,7 @@ fn collect_best_outgoing_neighbors<'a, 's>(
                         tok,
                         screen,
                         pricer.as_deref_mut(),
+                        None,
                         hop_cache.as_deref_mut(),
                     );
                     if rate != 0 {
@@ -4978,6 +5044,7 @@ fn collect_best_outgoing_neighbors<'a, 's>(
                 tok,
                 screen,
                 pricer.as_deref_mut(),
+                None,
                 hop_cache.as_deref_mut(),
             );
             if rate != 0 {
@@ -5110,6 +5177,10 @@ fn insert_neighbor(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stage-1 neighbor net-rate helper threading optional gas index and hop quote cache"
+)]
 fn neighbor_net_rate<'s>(
     view: SnapshotView<'s>,
     pool: PoolId,
@@ -5117,6 +5188,7 @@ fn neighbor_net_rate<'s>(
     to: TokenId,
     screen: Option<DirectScreenContext>,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
+    gas_index: Option<&GraphRoutingIndex>,
     hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> u64 {
     let Some(mut screen) = screen else {
@@ -5129,7 +5201,16 @@ fn neighbor_net_rate<'s>(
             .map_or(18, |meta| meta.decimals.min(36));
         screen.amount_in = pow10_u256(decimals).unwrap_or_else(|| U256::from(1_000_000_u64));
     }
-    direct_pool_net_rate_score(view, pool, from, to, Some(screen), pricer, hop_cache)
+    direct_pool_net_rate_score(
+        view,
+        pool,
+        from,
+        to,
+        Some(screen),
+        pricer,
+        gas_index,
+        hop_cache,
+    )
 }
 
 fn insert_top_k_bump(buf: &mut BumpVec<'_, (PoolId, u64)>, item: (PoolId, u64), k: usize) {
@@ -5199,93 +5280,175 @@ fn push_bounded_path(
     }
 }
 
-/// Computes a direct-pool gas-adjusted net execution rate score (read-only `quote_pool_swap` at
-/// probe size minus estimated leg execution + L1 DA gas cost in `dst` units).
-fn direct_pool_net_rate_score<'s>(
-    view: SnapshotView<'s>,
+#[inline]
+fn u256_to_u128_fast(v: U256) -> Option<u128> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l2 | l3) == 0 {
+        Some(u128::from(l0) | (u128::from(l1) << 64))
+    } else {
+        None
+    }
+}
+
+/// Fast exact `u128` quote path for unoverridden standard/asymmetric-fee `UniV2` pools during
+/// Stage-1 screening. Returns `Some((amount_out, estimated_gas, l1_calldata_bytes))` iff the
+/// exact fast path produces a positive output bit-identical to `quote_pool_swap_for_execution`,
+/// or `None` to fall back seamlessly to full protocol quoting on any other pool kind, overlay,
+/// TWAMM flavor, overflow, or edge condition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenGasNeed {
+    Needed,
+    Skip,
+}
+
+#[inline]
+fn try_fast_univ2_screen_quote(
+    view: SnapshotView<'_>,
     pid: PoolId,
     src: TokenId,
     dst: TokenId,
-    screen: Option<DirectScreenContext>,
-    pricer: Option<&mut ResolvedGasPricer<'_>>,
-    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
-) -> u64 {
+    probe: U256,
+    gas_need: ScreenGasNeed,
+) -> Option<(U256, u64, u64)> {
+    if view.overlay().is_some() || src == dst || probe.is_zero() {
+        return None;
+    }
     let snapshot = view.snapshot();
-    let probes: [U256; 3] = match screen {
-        Some(ctx) if !ctx.amount_in.is_zero() => [
-            ctx.amount_in,
-            ctx.amount_in
-                .checked_div(U256::from(10u64))
-                .unwrap_or(U256::ZERO)
-                .max(U256::from(1u64)),
-            ctx.amount_in
-                .checked_div(U256::from(1_000u64))
-                .unwrap_or(U256::ZERO)
-                .max(U256::from(1u64)),
-        ],
-        _ => {
-            let src_dec = snapshot
-                .token_meta(src)
-                .map_or(18u8, |m| m.decimals)
-                .min(36);
-            let unit = pow10_u256(src_dec).unwrap_or_else(|| U256::from(1_000_000u64));
-            let small = unit
-                .checked_div(U256::from(1_000u64))
-                .unwrap_or(U256::ZERO)
-                .max(U256::from(1u64));
-            [small, U256::from(1u64), U256::ZERO]
-        }
-    };
-
-    let mut quoted = None;
-    for probe in probes {
-        if probe.is_zero() {
-            continue;
-        }
-        let res = hop_cache.as_deref_mut().map_or_else(
-            || view.quote_swap_for_execution(pid, src, dst, probe),
-            |cache| cache.quote_swap(pid, src, dst, probe),
-        );
-        if let Ok(q) = res
-            && !q.amount_out.is_zero()
-        {
-            quoted = Some((probe, q));
-            break;
-        }
+    let loc = snapshot.csr.locator(pid)?;
+    if loc.protocol_tag != PoolKindTag::UniV2 || loc.flags.contains(PoolFlags::PAUSED) {
+        return None;
     }
-    let Some((used_probe, quote)) = quoted else {
-        return 0;
+    let [t0, t1] = *snapshot.csr.tokens_for_pool(pid)? else {
+        return None;
     };
-
-    let gas_dst = if let Some(ctx) = screen {
-        let bytes = snapshot
-            .venue_meta(pid)
-            .map_or(FALLBACK_LEG_CALLDATA_BYTES, |meta| {
-                u64::from(
-                    hpm_protocols::amm_registry::gas_profile_for_wire_abi(meta.wire_abi)
-                        .l1_calldata_bytes,
-                )
-            });
-        let Ok(fee_wei) = estimate_screen_fee(snapshot, ctx.gas, quote.estimated_gas, bytes) else {
-            return 0;
-        };
-        let fee_res = pricer.map_or_else(
-            || crate::gas::convert_wei_fee_to_token_units_ceil(snapshot, fee_wei, dst),
-            |p| p.convert_wei_to_token_units_ceil(fee_wei, dst),
-        );
-        let Ok(fee) = fee_res else {
-            return 0;
-        };
-        fee
+    let zero_for_one = if t0 == src && t1 == dst {
+        true
+    } else if t1 == src && t0 == dst {
+        false
     } else {
-        U256::ZERO
+        return None;
     };
-    let net_out = quote.amount_out.saturating_sub(gas_dst);
-    if net_out.is_zero() {
+    let row = usize::try_from(loc.row_index).ok()?;
+    let flavor = snapshot
+        .uni_v2
+        .flavor_at(row)
+        .unwrap_or(UniV2Flavor::Standard);
+    if !matches!(flavor, UniV2Flavor::Standard | UniV2Flavor::AsymmetricFee) {
+        return None;
+    }
+    let r0 = *snapshot.uni_v2.reserve0.get(row)?;
+    let r1 = *snapshot.uni_v2.reserve1.get(row)?;
+    if r0 == 0 || r1 == 0 {
+        return None;
+    }
+    let fee_ppm_01 = snapshot.uni_v2.fee_ppm_01_at(row)?;
+    let fee_ppm_10 = snapshot.uni_v2.fee_ppm_10_at(row)?;
+    let (res_in, res_out, fee_ppm) = if zero_for_one {
+        (r0, r1, fee_ppm_01)
+    } else {
+        (r1, r0, fee_ppm_10)
+    };
+    if fee_ppm >= 1_000_000 {
+        return None;
+    }
+    let amt_in_u128 = u256_to_u128_fast(probe)?;
+    // `eval_pool_swap` rejects `new_reserve_in > u128::MAX` with overflow; match that check.
+    let _new_res_in = res_in.checked_add(amt_in_u128)?;
+    let (num_lhs, denom) = if fee_ppm == 0 {
+        (amt_in_u128, res_in.checked_add(amt_in_u128)?)
+    } else {
+        let (fee_num, fee_den) = match fee_ppm {
+            3_000 => (997u128, 1_000u128),
+            2_500 => (399u128, 400u128),
+            2_000 => (499u128, 500u128),
+            500 => (1_999u128, 2_000u128),
+            _ => (
+                u128::from(1_000_000u32.saturating_sub(fee_ppm)),
+                1_000_000u128,
+            ),
+        };
+        let amt_with_fee = amt_in_u128.checked_mul(fee_num)?;
+        let res_in_scaled = res_in.checked_mul(fee_den)?;
+        let denom = res_in_scaled.checked_add(amt_with_fee)?;
+        (amt_with_fee, denom)
+    };
+    let amount_out_u128 = if let Some(prod) = num_lhs.checked_mul(res_out) {
+        prod.checked_div(denom)?
+    } else {
+        hpm_kernel::mul_div_floor_u128(num_lhs, res_out, denom).ok()?
+    };
+    if amount_out_u128 == 0 || amount_out_u128 >= res_out {
+        return None;
+    }
+    if gas_need == ScreenGasNeed::Skip {
+        return Some((U256::from(amount_out_u128), 0, 0));
+    }
+    let fallback_gas = || {
+        let row_gas = u64::from(snapshot.uni_v2.gas_overhead.get(row).copied().unwrap_or(0));
+        if row_gas > 0 {
+            row_gas
+        } else {
+            hpm_protocols::math::univ2::UNIV2_SWAP_GAS
+        }
+    };
+    let (estimated_gas, calldata_bytes) = snapshot.venue_meta(pid).map_or_else(
+        || (fallback_gas(), FALLBACK_LEG_CALLDATA_BYTES),
+        |meta| {
+            let gas = if meta.base_gas_units > 0 {
+                u64::from(meta.base_gas_units)
+            } else {
+                fallback_gas()
+            };
+            let bytes = u64::from(
+                hpm_protocols::amm_registry::gas_profile_for_wire_abi(meta.wire_abi)
+                    .l1_calldata_bytes,
+            );
+            (gas, bytes)
+        },
+    );
+    Some((U256::from(amount_out_u128), estimated_gas, calldata_bytes))
+}
+
+#[inline]
+fn compress_net_rate_e18(net_out: U256, used_probe: U256) -> u64 {
+    const SCALE_E18_U128: u128 = 1_000_000_000_000_000_000;
+    if let Some(net_u128) = u256_to_u128_fast(net_out) {
+        if let Some(probe_u128) = u256_to_u128_fast(used_probe) {
+            // Zero-division exact fast paths for standard 1-unit multi-hop screening probes
+            // (`1e18`, `1e6`, `1e8`).
+            if probe_u128 == SCALE_E18_U128 {
+                return compress_u128_depth(net_u128.max(1));
+            }
+            if probe_u128 == 1_000_000
+                && let Some(scaled) = net_u128.checked_mul(1_000_000_000_000)
+            {
+                return compress_u128_depth(scaled.max(1));
+            }
+            if probe_u128 == 100_000_000
+                && let Some(scaled) = net_u128.checked_mul(10_000_000_000)
+            {
+                return compress_u128_depth(scaled.max(1));
+            }
+            if let Some(scaled) = net_u128.checked_mul(SCALE_E18_U128)
+                && let Some(rate_u128) = scaled.checked_div(probe_u128)
+            {
+                return compress_u128_depth(rate_u128.max(1));
+            }
+            if let Ok(rate_u128) =
+                hpm_kernel::mul_div_floor_u128(net_u128, SCALE_E18_U128, probe_u128)
+            {
+                return compress_u128_depth(rate_u128.max(1));
+            }
+        }
+        // `net_u128 * 1e18 < 2^128 * 2^60 = 2^188 < 2^256`: exact in `U256` with zero overflow.
+        let scaled_u256 = U256::from(net_u128).wrapping_mul(U256::from(SCALE_E18_U128));
+        if let Some(rate_u256) = scaled_u256.checked_div(used_probe) {
+            return compress_u256_depth(rate_u256.max(U256::from(1u64)));
+        }
         return 0;
     }
 
-    let scale_e18 = U512::from(1_000_000_000_000_000_000u128);
+    let scale_e18 = U512::from(SCALE_E18_U128);
     let Some(rate_e18) = U512::from(net_out)
         .saturating_mul(scale_e18)
         .checked_div(U512::from(used_probe))
@@ -5293,6 +5456,128 @@ fn direct_pool_net_rate_score<'s>(
         return 0;
     };
     compress_u512_depth(rate_e18.max(U512::from(1u64)))
+}
+
+/// Computes a direct-pool gas-adjusted net execution rate score (read-only `quote_pool_swap` at
+/// probe size minus estimated leg execution + L1 DA gas cost in `dst` units).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stage-1 direct-pool net-rate scorer threading optional gas pricer, graph index, and hop cache"
+)]
+fn direct_pool_net_rate_score<'s>(
+    view: SnapshotView<'s>,
+    pid: PoolId,
+    src: TokenId,
+    dst: TokenId,
+    screen: Option<DirectScreenContext>,
+    pricer: Option<&mut ResolvedGasPricer<'_>>,
+    gas_index: Option<&GraphRoutingIndex>,
+    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
+) -> u64 {
+    let snapshot = view.snapshot();
+    // Evaluate the primary probe first so the 99%+ fast path skips 256-bit `/10` and `/1000`
+    // fallback probe divisions completely.
+    let (primary_probe, has_screen_amt) = match screen {
+        Some(ctx) if !ctx.amount_in.is_zero() => (ctx.amount_in, true),
+        _ => {
+            let src_dec = snapshot
+                .token_meta(src)
+                .map_or(18u8, |m| m.decimals)
+                .min(36);
+            let small = if src_dec >= 3
+                && let Some(p) = pow10_u128(src_dec.saturating_sub(3))
+            {
+                U256::from(p)
+            } else {
+                U256::from(1u64)
+            };
+            (small, false)
+        }
+    };
+
+    let gas_need = match screen {
+        Some(ctx) if ctx.gas.pricing_mode != crate::gas::GasPricingMode::ExplicitZero => {
+            ScreenGasNeed::Needed
+        }
+        _ => ScreenGasNeed::Skip,
+    };
+    let mut try_probe = |probe: U256| -> Option<(U256, U256, u64, Option<u64>)> {
+        if probe.is_zero() {
+            return None;
+        }
+        if let Some((out, gas, bytes)) =
+            try_fast_univ2_screen_quote(view, pid, src, dst, probe, gas_need)
+        {
+            return Some((probe, out, gas, Some(bytes)));
+        }
+        let res = hop_cache.as_deref_mut().map_or_else(
+            || view.quote_swap_for_execution(pid, src, dst, probe),
+            |cache| cache.quote_swap(pid, src, dst, probe),
+        );
+        res.ok()
+            .filter(|q| !q.amount_out.is_zero())
+            .map(|q| (probe, q.amount_out, q.estimated_gas, None))
+    };
+
+    let quoted = try_probe(primary_probe).or_else(|| {
+        if has_screen_amt {
+            let p1 = primary_probe
+                .checked_div(U256::from(10u64))
+                .unwrap_or(U256::ZERO)
+                .max(U256::from(1u64));
+            try_probe(p1).or_else(|| {
+                let p2 = primary_probe
+                    .checked_div(U256::from(1_000u64))
+                    .unwrap_or(U256::ZERO)
+                    .max(U256::from(1u64));
+                try_probe(p2)
+            })
+        } else {
+            try_probe(U256::from(1u64))
+        }
+    });
+
+    let Some((used_probe, amount_out, estimated_gas, cached_bytes)) = quoted else {
+        return 0;
+    };
+
+    let gas_dst = if let Some(ctx) = screen {
+        let bytes = cached_bytes.unwrap_or_else(|| {
+            snapshot
+                .venue_meta(pid)
+                .map_or(FALLBACK_LEG_CALLDATA_BYTES, |meta| {
+                    u64::from(
+                        hpm_protocols::amm_registry::gas_profile_for_wire_abi(meta.wire_abi)
+                            .l1_calldata_bytes,
+                    )
+                })
+        });
+        let fee_res =
+            match pricer {
+                Some(p) if p.snapshot().header.timestamp == snapshot.header.timestamp => {
+                    p.screen_fee_in_token_ceil(ctx.gas, estimated_gas, bytes, dst, gas_index)
+                }
+                Some(p) => estimate_screen_fee(snapshot, ctx.gas, estimated_gas, bytes).and_then(
+                    |fee_wei| p.convert_wei_to_token_units_ceil_with_index(fee_wei, dst, gas_index),
+                ),
+                None => estimate_screen_fee(snapshot, ctx.gas, estimated_gas, bytes).and_then(
+                    |fee_wei| {
+                        crate::gas::convert_wei_fee_to_token_units_ceil(snapshot, fee_wei, dst)
+                    },
+                ),
+            };
+        let Ok(fee) = fee_res else {
+            return 0;
+        };
+        fee
+    } else {
+        U256::ZERO
+    };
+    let net_out = amount_out.saturating_sub(gas_dst);
+    if net_out.is_zero() {
+        return 0;
+    }
+    compress_net_rate_e18(net_out, used_probe)
 }
 
 /// Decimal- and price-hint-normalized O(1) pool depth score across all 14 [`PoolKindTag`]
@@ -8525,6 +8810,329 @@ mod tests {
             assert_eq!(sub_cached.pools, sub_ref.pools);
             assert_eq!(sub_cached.paths, sub_ref.paths);
             assert_eq!(sub_cached.pools_scanned, sub_ref.pools_scanned);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive randomized UniV2 fast-path vs reference direct_pool_net_rate_score parity test"
+    )]
+    fn direct_pool_net_rate_score_fast_univ2_matches_reference_bit_for_bit() {
+        use alloy_primitives::address;
+        use hpm_domain::AssetId;
+        use hpm_pool_state::UniV2Flavor;
+
+        type V2RateSpec = (
+            u128,
+            u128,
+            u16,
+            u32,
+            u32,
+            UniV2Flavor,
+            i128,
+            i128,
+            u32,
+            bool,
+        );
+
+        fn reference_direct_pool_net_rate_score(
+            view: SnapshotView<'_>,
+            pid: PoolId,
+            src: TokenId,
+            dst: TokenId,
+            screen: Option<DirectScreenContext>,
+        ) -> u64 {
+            let snapshot = view.snapshot();
+            let probes: [U256; 3] = match screen {
+                Some(ctx) if !ctx.amount_in.is_zero() => [
+                    ctx.amount_in,
+                    ctx.amount_in
+                        .checked_div(U256::from(10u64))
+                        .unwrap_or(U256::ZERO)
+                        .max(U256::from(1u64)),
+                    ctx.amount_in
+                        .checked_div(U256::from(1_000u64))
+                        .unwrap_or(U256::ZERO)
+                        .max(U256::from(1u64)),
+                ],
+                _ => {
+                    let src_dec = snapshot
+                        .token_meta(src)
+                        .map_or(18u8, |m| m.decimals)
+                        .min(36);
+                    let unit = pow10_u256(src_dec).unwrap_or_else(|| U256::from(1_000_000u64));
+                    let small = unit
+                        .checked_div(U256::from(1_000u64))
+                        .unwrap_or(U256::ZERO)
+                        .max(U256::from(1u64));
+                    [small, U256::from(1u64), U256::ZERO]
+                }
+            };
+            let mut quoted = None;
+            for probe in probes {
+                if probe.is_zero() {
+                    continue;
+                }
+                if let Ok(q) = view.quote_swap_for_execution(pid, src, dst, probe)
+                    && !q.amount_out.is_zero()
+                {
+                    quoted = Some((probe, q));
+                    break;
+                }
+            }
+            let Some((used_probe, quote)) = quoted else {
+                return 0;
+            };
+            let gas_dst = if let Some(ctx) = screen {
+                let bytes = snapshot
+                    .venue_meta(pid)
+                    .map_or(FALLBACK_LEG_CALLDATA_BYTES, |meta| {
+                        u64::from(
+                            hpm_protocols::amm_registry::gas_profile_for_wire_abi(meta.wire_abi)
+                                .l1_calldata_bytes,
+                        )
+                    });
+                let Ok(fee_wei) =
+                    estimate_screen_fee(snapshot, ctx.gas, quote.estimated_gas, bytes)
+                else {
+                    return 0;
+                };
+                let Ok(fee) =
+                    crate::gas::convert_wei_fee_to_token_units_ceil(snapshot, fee_wei, dst)
+                else {
+                    return 0;
+                };
+                fee
+            } else {
+                U256::ZERO
+            };
+            let net_out = quote.amount_out.saturating_sub(gas_dst);
+            if net_out.is_zero() {
+                return 0;
+            }
+            let scale_e18 = U512::from(1_000_000_000_000_000_000u128);
+            let Some(rate_e18) = U512::from(net_out)
+                .saturating_mul(scale_e18)
+                .checked_div(U512::from(used_probe))
+            else {
+                return 0;
+            };
+            compress_u512_depth(rate_e18.max(U512::from(1u64)))
+        }
+
+        let eth = 1_000_000_000_000_000_000u128;
+        let weth_addr = address!("4200000000000000000000000000000000000006");
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(weth_addr),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000 * eth,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x02)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: eth,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x03)),
+                decimals: 8,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 90_000 * eth,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x04)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 10 * eth,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000 * eth,
+            },
+        ];
+
+        let mut pairs: Vec<[TokenId; 2]> = Vec::new();
+        let mut locators: Vec<PoolLocator> = Vec::new();
+        let mut specs: Vec<V2RateSpec> = Vec::new();
+        let fee_cases = [
+            (0u16, 0u32, 0u32, UniV2Flavor::Standard, 0i128, 0i128),
+            (5, 500, 500, UniV2Flavor::Standard, 0, 0),
+            (20, 2_000, 2_000, UniV2Flavor::Standard, 0, 0),
+            (25, 2_500, 2_500, UniV2Flavor::Standard, 0, 0),
+            (30, 3_000, 3_000, UniV2Flavor::Standard, 0, 0),
+            (33, 3_333, 3_333, UniV2Flavor::Standard, 0, 0),
+            (30, 1_200, 4_800, UniV2Flavor::AsymmetricFee, 0, 0),
+            (30, 3_000, 3_000, UniV2Flavor::FraxswapTwamm, 5_000, -5_000),
+        ];
+        let token_pairs = [
+            (TokenId(0), TokenId(1)),
+            (TokenId(0), TokenId(2)),
+            (TokenId(0), TokenId(3)),
+            (TokenId(1), TokenId(3)),
+        ];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            rng
+        };
+
+        for (pi, &(a, b)) in token_pairs.iter().enumerate() {
+            for (fi, &(bps, p01, p10, flv, tw0, tw1)) in fee_cases.iter().enumerate() {
+                let row = u32::try_from(specs.len()).expect("fits u32");
+                let paused = fi == 7 && pi == 3;
+                let flags = if paused {
+                    PoolFlags::new(PoolFlags::PAUSED)
+                } else {
+                    PoolFlags::new(
+                        PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                    )
+                };
+                pairs.push([a, b]);
+                locators.push(PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: row,
+                });
+                let dec_a = tokens
+                    .get(usize::try_from(a.0).expect("u"))
+                    .expect("tok a")
+                    .decimals;
+                let dec_b = tokens
+                    .get(usize::try_from(b.0).expect("u"))
+                    .expect("tok b")
+                    .decimals;
+                let scale0 = pow10_u128(dec_a).expect("pow10");
+                let scale1 = pow10_u128(dec_b).expect("pow10");
+                let (r0, r1) = if fi == 5 && pi == 0 {
+                    // Extreme reserve near u128::MAX to exercise checked_add overflow fallback.
+                    (
+                        u128::MAX.saturating_sub(10),
+                        1_000_000u128.saturating_mul(scale1),
+                    )
+                } else {
+                    let m0 = u128::from((next_u64() % 5_000).saturating_add(10));
+                    let m1 = u128::from((next_u64() % 500_000).saturating_add(100));
+                    (m0.saturating_mul(scale0), m1.saturating_mul(scale1))
+                };
+                let gas_ov = if fi % 2 == 0 { 95_000 } else { 0 };
+                let with_meta = fi % 3 == 0;
+                specs.push((r0, r1, bps, p01, p10, flv, tw0, tw1, gas_ov, with_meta));
+            }
+        }
+
+        let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let csr = PoolGraphCsr::build(5, &slices, locators).expect("csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps
+            .liquid_tier_pools
+            .insert_range(0..u32::try_from(specs.len()).expect("u32"));
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 63_600_001,
+            hash: B256::repeat_byte(0x77),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_200_100,
+        };
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+        for (idx, &(r0, r1, bps, p01, p10, flv, tw0, tw1, gas_ov, with_meta)) in
+            specs.iter().enumerate()
+        {
+            let pid = u32::try_from(idx).expect("u32");
+            let mut raw = [0u8; 20];
+            raw[0] = 0xAB;
+            if let Some(tail) = raw.get_mut(16..) {
+                tail.copy_from_slice(&pid.to_be_bytes());
+            }
+            snap.uni_v2.pool_ids.push(PoolId(pid));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(Address::from(raw)));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(bps);
+            snap.uni_v2.fee_ppm_01.push(p01);
+            snap.uni_v2.fee_ppm_10.push(p10);
+            snap.uni_v2.flavor.push(flv);
+            snap.uni_v2.twamm_virtual_offset0.push(tw0);
+            snap.uni_v2.twamm_virtual_offset1.push(tw1);
+            snap.uni_v2.gas_overhead.push(gas_ov);
+            let mut venue = test_first_univ2_venue();
+            venue.base_gas_units = if with_meta { 112_000 } else { 0 };
+            snap.venue_meta.push(venue);
+        }
+
+        let mut scratch = RoutingScratchpad::new();
+        let graph_index = scratch.ensure_graph_index(&snap);
+        let mut pricer = ResolvedGasPricer::new(&snap);
+        let usdc_asset = AssetId::erc20(Chain::Base, Address::repeat_byte(0x02));
+        let priced_gas = GasContext::new(50_000_000, Some(2_000_000_000), usdc_asset, TokenId(1));
+        let mut zero_gas = priced_gas;
+        zero_gas.pricing_mode = crate::gas::GasPricingMode::ExplicitZero;
+
+        let probe_amounts = [
+            U256::ZERO,
+            U256::from(1_000_000u64),
+            U256::from(100_000_000u64),
+            U256::from(eth),
+            U256::from(150 * eth),
+            U256::from(u128::MAX),
+        ];
+
+        for (idx, &[a, b]) in pairs.iter().enumerate() {
+            let pid = PoolId(u32::try_from(idx).expect("u32"));
+            for (src, dst) in [(a, b), (b, a)] {
+                for &amt in &probe_amounts {
+                    for screen in [
+                        None,
+                        Some(DirectScreenContext {
+                            amount_in: amt,
+                            gas: priced_gas,
+                        }),
+                        Some(DirectScreenContext {
+                            amount_in: amt,
+                            gas: zero_gas,
+                        }),
+                    ] {
+                        let fast = direct_pool_net_rate_score(
+                            SnapshotView::base(&snap),
+                            pid,
+                            src,
+                            dst,
+                            screen,
+                            Some(&mut pricer),
+                            Some(graph_index.as_ref()),
+                            None,
+                        );
+                        let reference = reference_direct_pool_net_rate_score(
+                            SnapshotView::base(&snap),
+                            pid,
+                            src,
+                            dst,
+                            screen,
+                        );
+                        assert_eq!(
+                            fast, reference,
+                            "mismatch pid={pid:?} {src:?}->{dst:?} amt={amt} screen={screen:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

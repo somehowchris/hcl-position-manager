@@ -385,8 +385,12 @@ function positionGraphNodes(graph: LiveGraphDto) {
       }
     }
 
-    // Cycle fallback: preserve exact deterministic Bellman-Ford longest-path ranks on cyclic graphs
+    // Restart from zero: seeding a cycle with Kahn's ranks can advance it too early.
     if (head < nCount) {
+      // FIFO Kahn visits nodes in nondecreasing rank. After D full passes even
+      // reverse-ordered paths to its deepest resolved node (rank D) have settled.
+      // Pass D + 1 propagates the final values through all their outgoing edges.
+      const resolvedDepth = head === 0 ? -1 : ranks[queue[head - 1]!]!;
       ranks.fill(0);
       for (let iter = 0; iter < nCount; iter++) {
         let changed = false;
@@ -400,6 +404,23 @@ function positionGraphNodes(graph: LiveGraphDto) {
           }
         }
         if (!changed) break;
+
+        if (iter === resolvedDepth) {
+          // Compact once in place. Keep the original order and full wave pass
+          // count for cycles and their tails. If Int32 ranks could wrap, keep
+          // inputs to the unresolved region too, since ranks there may decrease.
+          const mayWrap = nCount * validEdges > 0x7fff_ffff;
+          let kept = 0;
+          for (let i = 0; i < validEdges; i++) {
+            const u = edgeFrom[i]!;
+            const v = edgeTo[i]!;
+            if (inDegree[u] === 0 && (!mayWrap || inDegree[v] === 0)) continue;
+            edgeFrom[kept] = u;
+            edgeTo[kept] = v;
+            kept++;
+          }
+          validEdges = kept;
+        }
       }
     }
 
@@ -613,12 +634,21 @@ function finishGraphLayout(
     positionedBoundaries.push({ boundary, x, y });
   }
 
-  // Pre-index positioned nodes per lane in ascending `x` order (already guaranteed by visual sort above)
-  // so horizontal skip-node obstruction checks run in O(log N + k) via binary search instead of O(N).
-  const nodesByLane: PositionedNode[][] = Array.from({ length: positionedLanes.length }, () => []);
+  // Visual order already sorts each lane by x. Bound every possible obstruction
+  // in the lane, including bundle brackets extending below their member nodes.
+  const routingByLane = positionedLanes.map(() => ({
+    nodes: new Array<PositionedNode>(),
+    maxBottom: 0,
+  }));
   for (let i = 0; i < positionedNodes.length; i++) {
     const pn = positionedNodes[i]!;
-    nodesByLane[pn.laneIndex]?.push(pn);
+    const lane = routingByLane[pn.laneIndex]!;
+    lane.nodes.push(pn);
+    lane.maxBottom = Math.max(
+      lane.maxBottom,
+      pn.y + pn.height,
+      maxBundleBottomByNodeId.get(pn.node.id) ?? 0,
+    );
   }
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
@@ -659,8 +689,9 @@ function finishGraphLayout(
       let maxBottom = src.y + src.height;
 
       if (Math.abs(src.y - dst.y) < 1) {
-        const laneNodes = nodesByLane[src.laneIndex];
-        if (laneNodes && laneNodes.length > 0) {
+        const lane = routingByLane[src.laneIndex];
+        if (lane) {
+          const laneNodes = lane.nodes;
           // Uniform NODE_WIDTH lets us binary search for the first candidate with mid.x + NODE_WIDTH > sx + 2
           const minCandidateX = sx + 2 - NODE_WIDTH;
           let lo = 0;
@@ -692,6 +723,9 @@ function finishGraphLayout(
               if (bundleBottom !== undefined && bundleBottom > maxBottom) {
                 maxBottom = bundleBottom;
               }
+              // Only a hit requires a bypass. Once it reaches the lane maximum,
+              // no later obstruction can push the route any lower.
+              if (maxBottom === lane.maxBottom) break;
             }
           }
         }

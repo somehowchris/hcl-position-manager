@@ -1393,6 +1393,12 @@ impl PersistedDiscoveredToken {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FactoryResumeState {
+    pub(crate) watermark: Option<u64>,
+    pub(crate) cursor: Option<(u64, u64)>,
+}
+
 /// Durable `rkyv` record of a factory pool-creation log observed during incremental
 /// `DeltaSyncEngine` sync (automatically pruned on reorg rollback).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -2201,6 +2207,16 @@ impl IndexerStore {
     pub fn active_snapshot(&self, chain: Chain) -> Option<Arc<PoolSnapshot>> {
         self.active_snapshots
             .read_sync(&chain, |_, v| Arc::clone(v))
+    }
+
+    /// Checks for the exact, already validated snapshot under the publication lock.
+    /// A writer can replace it during the header RPC, even at the same block hash.
+    pub(crate) fn is_still_active(&self, chain: Chain, snapshot: &Arc<PoolSnapshot>) -> bool {
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        self.active_snapshots
+            .read_sync(&chain, |_, active| Arc::ptr_eq(active, snapshot))
+            .unwrap_or(false)
     }
 
     /// Publishes an in-memory `Arc<PoolSnapshot>` into the lock-free `scc::HashMap` without
@@ -3359,10 +3375,11 @@ impl IndexerStore {
         chain: Chain,
         block_number: u64,
     ) -> Result<bool, IndexerError> {
-        Ok(self
-            .journal
-            .aux_delta_bytes(chain, block_number)?
-            .is_some_and(|raw| raw.starts_with(AUX_DELTA_V8_LOG_ONLY_PREFIX)))
+        Ok(self.journal.aux_delta_starts_with_any(
+            chain,
+            block_number,
+            &[AUX_DELTA_V8_LOG_ONLY_PREFIX],
+        )?)
     }
 
     fn append_block_deltas(
@@ -3577,10 +3594,12 @@ impl IndexerStore {
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
-        let records = refresh_meta_records(seeds);
+        let mut records = refresh_meta_records(seeds);
         if records.is_empty() {
             return Ok(());
         }
+        // Many UniV4 pools share a manager and StateView. Keep differing writes in seed order.
+        records.dedup();
 
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin refresh meta write: {e}")))
@@ -3789,15 +3808,7 @@ impl IndexerStore {
         let table = read
             .open_table(FACTORY_INDEX_CURSOR_TABLE)
             .map_err(factory_cursor_error)?;
-        let prefix = (chain.chain_id().0, factory.into_array());
-        let range = (prefix.0, prefix.1, 0)..=(prefix.0, prefix.1, u64::MAX);
-        table
-            .range(range)
-            .map_err(factory_cursor_error)?
-            .next_back()
-            .transpose()
-            .map_err(factory_cursor_error)
-            .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
+        read_factory_index_cursor(&table, (chain.chain_id().0, factory.into_array()))
     }
 
     #[cfg(test)]
@@ -3833,11 +3844,39 @@ impl IndexerStore {
         let table = read_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
         })?;
-        let val = table
-            .get((cid, factory_address.into_array()))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}"))))?
-            .map(|g| g.value());
-        Ok(val)
+        read_factory_watermark(&table, (cid, factory_address.into_array()))
+    }
+
+    /// Reads both resume markers from one snapshot, shared by all adapters at a factory.
+    pub(crate) fn load_factory_resume_states(
+        &self,
+        chain: Chain,
+        factories: impl Iterator<Item = Address>,
+    ) -> Result<HashMap<Address, FactoryResumeState>, IndexerError> {
+        let mut factories = factories.peekable();
+        if factories.peek().is_none() {
+            return Ok(HashMap::new());
+        }
+        let read = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory resume read: {e}")))
+        })?;
+        let watermarks = read.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+        })?;
+        let cursors = read
+            .open_table(FACTORY_INDEX_CURSOR_TABLE)
+            .map_err(factory_cursor_error)?;
+        let mut states = HashMap::new();
+        for factory in factories {
+            if let hashbrown::hash_map::Entry::Vacant(entry) = states.entry(factory) {
+                let key = (chain.chain_id().0, factory.into_array());
+                entry.insert(FactoryResumeState {
+                    watermark: read_factory_watermark(&watermarks, key)?,
+                    cursor: read_factory_index_cursor(&cursors, key)?,
+                });
+            }
+        }
+        Ok(states)
     }
 
     /// Persists the last scanned block watermark for `(chain, factory_address)`.
@@ -5500,11 +5539,11 @@ impl IndexerStore {
             }
             let journal_tip = self.journal.latest_block(chain)?;
             let old_auxiliary_layout = if let Some(tip) = journal_tip {
-                self.journal
-                    .aux_delta_bytes(chain, tip.block_number)?
-                    .is_some_and(|raw| {
-                        raw.starts_with(AUX_DELTA_V5_PREFIX) || raw.starts_with(AUX_DELTA_V7_PREFIX)
-                    })
+                self.journal.aux_delta_starts_with_any(
+                    chain,
+                    tip.block_number,
+                    &[AUX_DELTA_V5_PREFIX, AUX_DELTA_V7_PREFIX],
+                )?
             } else {
                 false
             };
@@ -6169,6 +6208,29 @@ fn clear_factory_registry_parents(
         )
         .map_err(factory_cursor_error)?;
     Ok(())
+}
+
+fn read_factory_watermark(
+    table: &redb::ReadOnlyTable<(u64, [u8; 20]), u64>,
+    key: (u64, [u8; 20]),
+) -> Result<Option<u64>, IndexerError> {
+    table
+        .get(key)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}"))))
+        .map(|value| value.map(|g| g.value()))
+}
+
+fn read_factory_index_cursor(
+    table: &redb::ReadOnlyTable<(u64, [u8; 20], u64), u64>,
+    (cid, factory): (u64, [u8; 20]),
+) -> Result<Option<(u64, u64)>, IndexerError> {
+    table
+        .range((cid, factory, 0)..=(cid, factory, u64::MAX))
+        .map_err(factory_cursor_error)?
+        .next_back()
+        .transpose()
+        .map_err(factory_cursor_error)
+        .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
 }
 
 fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {
@@ -7540,6 +7602,59 @@ mod cursor_tests {
         assert_eq!(wms.get(&f3), Some(&110));
         let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
         assert_eq!(pending_blocks, vec![110]);
+    }
+
+    #[test]
+    fn refresh_meta_preserves_last_view_for_shared_univ4_managers() {
+        use super::{PoolRefreshMeta, PoolSeed};
+        use hpm_pool_state::{HookPolicy, UniV4PoolKey};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let manager = Address::repeat_byte(0x41);
+        let same_view_manager = Address::repeat_byte(0x42);
+        let updated_manager = Address::repeat_byte(0x43);
+        let view_a = Address::repeat_byte(0x51);
+        let view_b = Address::repeat_byte(0x52);
+        let pool = |token, pool_manager, state_view| PoolSeed::UniV4 {
+            pool_manager,
+            state_view,
+            pool_key: UniV4PoolKey {
+                currency0: Address::repeat_byte(1).into(),
+                currency1: Address::repeat_byte(token).into(),
+                fee: 500,
+                tick_spacing: 10,
+                hooks: Address::ZERO.into(),
+            },
+            hook_policy: HookPolicy::Hookless,
+            tick_window_words: 1,
+            expected_codehash: None,
+        };
+        let seeds = [
+            pool(2, manager, view_a),
+            pool(3, manager, view_a),
+            pool(4, manager, view_b),
+            pool(5, manager, view_a),
+            pool(6, same_view_manager, view_a),
+            pool(7, updated_manager, view_a),
+            pool(8, updated_manager, view_b),
+            pool(9, manager, view_a),
+        ];
+        store
+            .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
+            .unwrap();
+
+        let meta = store.load_all_refresh_meta(Chain::Base).unwrap();
+        let expected: super::HashMap<_, _> = super::refresh_meta_from_seeds(&seeds).collect();
+        assert_eq!(meta, expected);
+        assert_eq!(
+            meta.get(&manager),
+            Some(&PoolRefreshMeta::UniV4StateView(view_a))
+        );
+        assert_eq!(
+            meta.get(&updated_manager),
+            Some(&PoolRefreshMeta::UniV4StateView(view_b))
+        );
     }
 
     #[test]

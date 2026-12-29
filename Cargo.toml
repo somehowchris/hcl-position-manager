@@ -254,6 +254,16 @@ debug = false
 [profile.policy]
 inherits = "dev"
 
+# Opt in for short-lived worktrees and focused checks on a cold target.
+# Keep dev, the CI profiles and release builds independent.
+[profile.lean]
+inherits = "dev"
+debug = false
+incremental = false
+
+[profile.lean.package."*"]
+opt-level = 0
+
 [profile.bench]
 debug = true
 

@@ -151,7 +151,10 @@ pub async fn run(
             .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
             .await?;
         let scan_from = header.block_number.saturating_sub(100);
-        let disc_req = WalletDiscoveryRequest::new(chain, owner, scan_from, header.block_number);
+        let mut disc_req =
+            WalletDiscoveryRequest::new(chain, owner, scan_from, header.block_number);
+        // Share the pin with fallback balance reads. Discovery still checks it after scanning logs.
+        disc_req.snapshot_header = Some(header);
         let disc =
             discover_wallet_positions(erpc.as_ref(), regs.contracts.as_ref(), None, &disc_req)
                 .await?;

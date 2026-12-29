@@ -872,14 +872,26 @@ pub async fn trace_and_metrics_middleware(
     let elapsed_ms = u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     state.metrics().record_request_completed(status);
-    tracing::info!(
-        http.method = %method.as_str(),
-        http.path = %route.as_str(),
-        http.status = status,
-        duration_ms = elapsed_ms,
-        trace_id = %trace_id.as_ref(),
-        "http_request_completed"
-    );
+    // Tracing levels are static per callsite. Keep the fields identical at both levels.
+    macro_rules! log_completion {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                http.method = %method.as_str(),
+                http.path = %route.as_str(),
+                http.status = status,
+                duration_ms = elapsed_ms,
+                trace_id = %trace_id.as_ref(),
+                "http_request_completed"
+            )
+        };
+    }
+    if status == 200 && method.as_str() == "GET" && matches!(route.as_str(), "/healthz" | "/readyz")
+    {
+        log_completion!(tracing::Level::DEBUG);
+    } else {
+        log_completion!(tracing::Level::INFO);
+    }
 
     if let Some(span_id) = span_id {
         let end_nanos = now_unix_nanos();
