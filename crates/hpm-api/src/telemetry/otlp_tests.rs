@@ -58,9 +58,10 @@ async fn receive(listener: &TcpListener, expected: &[CompletedHttpSpan]) -> TcpS
     reader.into_inner()
 }
 
-// Hold a single-span request open while filling the queue, then enqueue the final spans and
-// close the sender during the next POST. An empty reply closes the socket without a status.
+// Optionally hold a single-span request open while filling the queue. Enqueue the final
+// spans and close the sender during the next POST. An empty reply drops the connection.
 async fn check_drain(
+    primer: Option<CompletedHttpSpan>,
     queued: &[CompletedHttpSpan],
     final_spans: &[CompletedHttpSpan],
     replies: &[(&[CompletedHttpSpan], &[u8])],
@@ -83,12 +84,18 @@ async fn check_drain(
     let worker = export_otlp_queue(rx, client, url, Arc::clone(&metrics));
     let collector = async move {
         let exporter = OtlpSpanExporter { tx: Some(tx) };
-        exporter.record_span(span(1));
-        let mut first = receive(&listener, &[span(1)]).await;
+        let first = if let Some(item) = primer {
+            exporter.record_span(item.clone());
+            Some(receive(&listener, &[item]).await)
+        } else {
+            None
+        };
         for item in queued {
             exporter.record_span(item.clone());
         }
-        first.write_all(OK).await.expect("release first POST");
+        if let Some(mut socket) = first {
+            socket.write_all(OK).await.expect("release first POST");
+        }
         let mut sender = Some(exporter);
         for (expected, reply) in replies {
             let mut socket = receive(&listener, expected).await;
@@ -126,9 +133,40 @@ fn exporter_stays_disabled_without_a_runtime() {
 }
 
 #[tokio::test]
+async fn first_post_uses_the_previous_limit_until_acknowledged() {
+    let queued: Vec<_> = (1..=256).map(span).collect();
+    let (first, rest) = queued.split_at(16);
+    check_drain(None, &queued, &[], &[(first, OK), (rest, OK)], 256, 0).await;
+}
+
+#[tokio::test]
+async fn dropped_first_reply_only_risks_sixteen_and_recovers_without_replay() {
+    let queued: Vec<_> = (1..=256).map(span).collect();
+    let (first, tail) = queued.split_at(16);
+    let (small, tail) = tail.split_at(16);
+    let (medium, tail) = tail.split_at(32);
+    let (large, rest) = tail.split_at(64);
+    check_drain(
+        None,
+        &queued,
+        &[],
+        &[
+            (first, b""),
+            (small, OK),
+            (medium, OK),
+            (large, OK),
+            (rest, OK),
+        ],
+        240,
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn slow_collector_gets_one_ordered_post_for_a_full_queue() {
     let queued: Vec<_> = (2..=257).map(span).collect();
-    check_drain(&queued, &[], &[(&queued, OK)], 257, 0).await;
+    check_drain(Some(span(1)), &queued, &[], &[(&queued, OK)], 257, 0).await;
 }
 
 #[tokio::test]
@@ -140,6 +178,7 @@ async fn dropped_reply_reduces_the_next_batch_and_successes_restore_capacity_wit
     let (medium, tail) = tail.split_at(32);
     let (large, rest) = tail.split_at(64);
     check_drain(
+        Some(span(1)),
         &queued,
         &later,
         &[
@@ -162,7 +201,7 @@ async fn continuing_outage_keeps_subsequent_posts_at_sixteen_without_retries() {
     let later: Vec<_> = (258..=513).map(span).collect();
     let mut replies = vec![(queued.as_slice(), UNAVAILABLE)];
     replies.extend(later.chunks(16).map(|chunk| (chunk, UNAVAILABLE)));
-    check_drain(&queued, &later, &replies, 1, 17).await;
+    check_drain(Some(span(1)), &queued, &later, &replies, 1, 17).await;
 }
 
 #[tokio::test]
@@ -173,6 +212,7 @@ async fn size_rejection_falls_back_once_even_if_smaller_post_is_rejected() {
     let later: Vec<_> = (35..=51).map(span).collect();
     let (first, last) = later.split_at(16);
     check_drain(
+        Some(span(1)),
         &queued,
         &later,
         &[
@@ -201,11 +241,19 @@ async fn oversized_escaped_paths_are_sent_alone_and_counted_by_response() {
     let (a, tail) = queued.split_at(1);
     let (b, tail) = tail.split_at(1);
     let (singleton, last) = tail.split_at(1);
-    for (reply, successes, failures) in [(OK, 5, 0), (TOO_LARGE, 4, 1)] {
+    let later: Vec<_> = (6..=261).map(span).collect();
+    for (reply, successes, failures) in [(OK, 261, 0), (TOO_LARGE, 260, 1)] {
         check_drain(
+            Some(span(1)),
             &queued,
-            &[],
-            &[(a, OK), (b, OK), (singleton, reply), (last, OK)],
+            &later,
+            &[
+                (a, OK),
+                (b, OK),
+                (singleton, reply),
+                (last, OK),
+                (&later, OK),
+            ],
             successes,
             failures,
         )

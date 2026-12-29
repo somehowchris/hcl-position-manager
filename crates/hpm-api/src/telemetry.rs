@@ -329,11 +329,12 @@ impl OtlpSpanExporter {
     /// Gracefully returns a no-op exporter if no Tokio runtime handle is active or `endpoint` is
     /// `None` / empty.
     ///
-    /// Each best-effort POST carries up to 256 queued spans. Multi-span bodies are capped at
-    /// 128 KiB of JSON. Larger individual spans are sent alone. A failed POST can lose the
-    /// whole batch. After a failure the worker sends at most 16 spans, doubling the limit
-    /// with each success. Only explicit HTTP 413 rejections of batches larger than 16 trigger
-    /// a split and a permanent 16-span ceiling for this exporter.
+    /// The first POST carries at most 16 queued spans. Once acknowledged, the worker can send
+    /// up to 256 spans per POST. Multi-span bodies are capped at 128 KiB of JSON. Larger
+    /// individual spans are sent alone, and an HTTP 413 for one leaves the batch limit intact.
+    /// Other failures reset the limit to 16, doubling with each success. A failed POST can lose
+    /// the whole batch. Only explicit HTTP 413 rejections of batches larger than 16 trigger a
+    /// split and a permanent 16-span ceiling for this exporter.
     #[must_use]
     pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
         let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -381,14 +382,25 @@ async fn export_otlp_queue(
 ) {
     let mut batch = Vec::new();
     let mut ceiling = OTLP_QUEUE_CAPACITY;
-    let mut limit = ceiling;
+    // Establish reachability with real queued spans at the old batch size. No extra probe.
+    let mut limit = OTLP_FALLBACK_BATCH;
+    let mut first_post = true;
     // recv_many waits for the first span only, including when draining a closed queue.
     while rx.recv_many(&mut batch, limit).await != 0 {
         let mut pending = batch.as_slice();
         let mut size = pending.len();
         while !pending.is_empty() {
             let (chunk, rest) = pending.split_at(size);
-            let status = match encode_otlp_json_bytes(chunk) {
+            let body = encode_otlp_json_bytes(chunk);
+            if body.is_none() && size > 1 {
+                // Fit a shorter prefix before sending or counting an export attempt.
+                size /= 2;
+                continue;
+            }
+            let oversized = body
+                .as_ref()
+                .is_some_and(|b| b.len() > OTLP_MAX_BATCH_BYTES);
+            let status = match body {
                 Some(body) => client
                     .post(&traces_url)
                     .header("content-type", "application/json")
@@ -397,29 +409,33 @@ async fn export_otlp_queue(
                     .await
                     .ok()
                     .map(|resp| resp.status()),
-                None if size > 1 => {
-                    // Fit a shorter prefix before sending any of these spans.
-                    size /= 2;
-                    continue;
-                }
                 None => None,
             };
+            let size_rejected = status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE);
             if status.is_some_and(|s| s.is_success()) {
                 let count = u64::try_from(size).unwrap_or(1);
                 metrics.record_otlp_exported(count);
-                limit = limit.saturating_mul(2).min(ceiling);
+                limit = if first_post {
+                    ceiling
+                } else {
+                    limit.saturating_mul(2).min(ceiling)
+                };
             } else {
                 metrics.record_otlp_failure();
-                // Bound subsequent losses during an outage, including the rest of this drain.
-                limit = OTLP_FALLBACK_BATCH;
-                // Only an explicit size rejection permits replay. Never resend after
-                // an ambiguous transport failure, or recursively retry small requests.
-                if status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) && size > limit {
-                    ceiling = limit;
-                    size = limit;
-                    continue;
+                // Rejection of a standalone span above the byte cap says nothing about
+                // ordinary batches. Transport failures still reduce the next request.
+                if !(oversized && size_rejected) {
+                    limit = OTLP_FALLBACK_BATCH;
+                    // Only an explicit rejection permits splitting and resending. Never
+                    // replay an ambiguous failure or recursively retry small requests.
+                    if size_rejected && size > limit {
+                        ceiling = limit;
+                        size = limit;
+                        continue;
+                    }
                 }
             }
+            first_post = false;
             pending = rest;
             size = limit.min(pending.len());
         }
