@@ -1,6 +1,7 @@
 //! Loopback catch-up fixture. Array replies deliberately arrive in reverse request order.
 
 use super::*;
+use hpm_rpc::RpcError;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -10,6 +11,8 @@ pub(super) struct Gateway {
     drop_first: bool,
     max_batch: Option<usize>,
     transactions: usize,
+    batch_errors: BTreeMap<u64, (i64, &'static str)>,
+    omit: Option<u64>,
 }
 
 impl Gateway {
@@ -29,7 +32,16 @@ impl Gateway {
 impl TestRpc {
     pub(super) fn reply(&self, request: &Value) -> Value {
         if let Some(items) = request.as_array() {
-            return Value::Array(items.iter().rev().map(|item| self.reply(item)).collect());
+            return Value::Array(items.iter().rev().filter_map(|item| {
+                let height = u64::from_str_radix(item["params"][0].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+                if self.gateway.omit == Some(height) {
+                    return None;
+                }
+                if let Some((code, message)) = self.gateway.batch_errors.get(&height) {
+                    return Some(json!({"jsonrpc":"2.0", "id":item["id"], "error":{"code":code,"message":message}}));
+                }
+                Some(self.reply(item))
+            }).collect());
         }
         let method = request["method"].as_str().unwrap();
         let params = request["params"].as_array().unwrap();
@@ -151,4 +163,225 @@ async fn catchup_probe() {
         posts.len(),
         posts.iter().sum::<usize>()
     );
+}
+
+#[tokio::test]
+async fn catchup_orders_reversed_replies_and_bounds_requests() {
+    fn assert_send<T: Send>(future: T) -> T {
+        future
+    }
+    for n in [1, 16, 33, 63, 64, 267, 601] {
+        let (rpc, base, tip) = chain(n);
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let (headers, mismatch) = assert_send(fetch_contiguous_headers(
+            &client,
+            Chain::Base,
+            1_001,
+            1_000 + n,
+            base.hash,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(mismatch, None);
+        assert_eq!(headers.len(), usize::try_from(n).unwrap());
+        assert_eq!(headers.last().unwrap().block_hash, tip);
+        let rpc = rpc.read();
+        for (header, height) in headers.iter().zip(1_001..=1_000 + n) {
+            assert_eq!(header.block_number, height);
+            assert_eq!(header.block_hash, rpc.blocks_by_num[&height].hash);
+        }
+        let posts = &rpc.gateway.posts;
+        assert_eq!(posts.iter().sum::<usize>(), headers.len());
+        if n < 64 {
+            assert!(posts.iter().all(|&width| width == 1));
+        } else {
+            assert_eq!(posts[0], 16);
+            assert!(posts.iter().all(|&width| width <= 50));
+            assert_eq!(posts.len(), 1 + (headers.len() - 16).div_ceil(50));
+        }
+    }
+}
+
+#[tokio::test]
+async fn earlier_broken_link_beats_later_missing_height_and_rpc_failure() {
+    for step in [4, 16, 17, 66, 267] {
+        let (mut rpc, base, _) = chain(650);
+        let height = 1_000 + step;
+        let expected = rpc.blocks_by_num[&(height - 1)].hash;
+        rpc.blocks_by_num.get_mut(&height).unwrap().parent_hash = B256::ZERO;
+        rpc.blocks_by_num.remove(&(height + 7));
+        rpc.gateway
+            .batch_errors
+            .insert(height + 8, (-32_000, "header not found"));
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let (prefix, mismatch) =
+            fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_650, base.hash)
+                .await
+                .unwrap();
+        assert_eq!(prefix.len(), usize::try_from(step - 1).unwrap());
+        assert_eq!(mismatch, Some((height, expected, B256::ZERO)));
+        let rpc = rpc.read();
+        assert_eq!(
+            rpc.gateway.posts.len(),
+            1 + 5 * (prefix.len().saturating_sub(15)).div_ceil(250)
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_and_malformed_headers_fail_closed_without_single_replay() {
+    for case in ["null", "height", "hard", "omitted"] {
+        let (mut rpc, base, _) = chain(128);
+        match case {
+            "null" => {
+                rpc.blocks_by_num.remove(&1_004);
+            }
+            "height" => rpc.blocks_by_num.get_mut(&1_004).unwrap().number = 1_005,
+            "hard" => {
+                rpc.gateway
+                    .batch_errors
+                    .insert(1_004, (-32_000, "header not found"));
+            }
+            _ => rpc.gateway.omit = Some(1_004),
+        }
+        rpc.blocks_by_num.get_mut(&1_011).unwrap().parent_hash = B256::ZERO;
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let err = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_128, base.hash)
+            .await
+            .unwrap_err();
+        match case {
+            "null" => assert!(
+                matches!(err, IndexerError::Rpc(RpcError::BlockNotFound{selector, ..}) if selector=="0x3ec")
+            ),
+            "height" => assert!(matches!(
+                err,
+                IndexerError::Rpc(RpcError::BlockContextMismatch { block: 1_004, .. })
+            )),
+            _ => assert!(matches!(
+                err,
+                IndexerError::Rpc(RpcError::RpcCallFailed { .. })
+            )),
+        }
+        assert_eq!(rpc.read().gateway.posts, [16]);
+    }
+}
+
+#[tokio::test]
+async fn partial_rejection_does_not_retry_later_null_or_hide_first_error() {
+    let (mut rpc, base, _) = chain(64);
+    rpc.gateway
+        .batch_errors
+        .insert(1_002, (-32_600, "batch requests unsupported"));
+    rpc.blocks_by_num.remove(&1_004);
+    rpc.gateway
+        .batch_errors
+        .insert(1_011, (-32_000, "header not found"));
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let err = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_064, base.hash)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, IndexerError::Rpc(RpcError::BlockNotFound{selector, ..}) if selector=="0x3ec")
+    );
+    assert_eq!(rpc.read().gateway.posts, [16, 1]);
+}
+
+#[tokio::test]
+async fn drop_and_payload_limits_recover_without_disabling_the_chain() {
+    let (mut rpc, base, tip) = chain(512);
+    rpc.gateway.drop_first = true;
+    rpc.gateway.max_batch = Some(20);
+    rpc.gateway.transactions = 128;
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_512, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 512);
+    assert_eq!(headers.last().unwrap().block_hash, tip);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    let rpc = rpc.read();
+    let posts = &rpc.gateway.posts;
+    assert_eq!(posts[..2], [16, 16]);
+    assert_eq!(posts.iter().filter(|&&n| n > 20).count(), 5);
+    assert_eq!(posts.iter().sum::<usize>(), 512 + 16 + 250);
+    assert!(posts.len() < 40);
+}
+
+#[tokio::test]
+async fn unsupported_arrays_fall_back_once_for_the_range() {
+    let (mut rpc, base, _) = chain(128);
+    for height in 1_001..=1_016 {
+        rpc.gateway
+            .batch_errors
+            .insert(height, (-32_600, "batch requests are not supported"));
+    }
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_128, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 128);
+    let rpc = rpc.read();
+    assert_eq!(rpc.gateway.posts.len(), 129);
+    assert_eq!(rpc.gateway.posts[0], 16);
+}
+
+#[tokio::test]
+async fn throttled_member_retries_alone_and_stops_widening() {
+    let (mut rpc, base, _) = chain(64);
+    rpc.gateway
+        .batch_errors
+        .insert(1_007, (-32_005, "rate limit exceeded"));
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_064, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 64);
+    let rpc = rpc.read();
+    assert_eq!(rpc.gateway.posts[0], 16);
+    assert_eq!(rpc.gateway.posts.len(), 1 + 1 + 48);
+    assert_eq!(rpc.gateway.posts.iter().sum::<usize>(), 65);
+}
+
+#[tokio::test]
+async fn empty_and_extreme_ranges_do_not_preallocate_or_wrap() {
+    let (mut rpc, base, _) = chain(16);
+    rpc.blocks_by_num.remove(&1_001);
+    rpc.put_block(TestBlock {
+        number: u64::MAX,
+        ..base.clone()
+    });
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (empty, mismatch) = fetch_contiguous_headers(&client, Chain::Base, 2, 1, B256::ZERO)
+        .await
+        .unwrap();
+    assert!(empty.is_empty() && mismatch.is_none());
+    let err = fetch_contiguous_headers(&client, Chain::Base, 1_001, u64::MAX, base.hash)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        IndexerError::Rpc(RpcError::BlockNotFound { .. })
+    ));
+    let (last, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, u64::MAX, u64::MAX, base.parent_hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].block_number, u64::MAX);
+    assert_eq!(rpc.read().gateway.posts, [16, 1]);
 }

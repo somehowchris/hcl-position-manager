@@ -50,6 +50,8 @@ use crate::types::{
     classify_transient_transport_detail, format_error_chain, is_idempotent_read_method,
 };
 
+mod ordered_headers;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AdvisoryAccessListResponse {
@@ -961,6 +963,19 @@ impl ErpcClient {
         blocks: &[u64],
         fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        let waiters = self
+            .dispatch_header_batch(chain, blocks, fallback_budget)
+            .await?;
+        self.collect_header_batch_waiters(chain, waiters, fallback_budget)
+            .await
+    }
+
+    async fn dispatch_header_batch(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+        fallback_budget: &Semaphore,
+    ) -> Result<Vec<(u64, Waiter<Option<Block>>)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
 
@@ -1023,9 +1038,7 @@ impl ErpcClient {
                 return Err(classify_batch_send_error(chain, METHOD, detail));
             }
 
-            return self
-                .collect_header_batch_waiters(chain, waiters, fallback_budget)
-                .await;
+            return Ok(waiters);
         }
 
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
