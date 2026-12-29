@@ -4000,27 +4000,27 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock rpc");
         let port = listener.local_addr().expect("local addr").port();
-        listener.set_nonblocking(true).expect("set nonblocking");
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
         let quote_requests = Arc::new(AtomicUsize::new(0));
         let quote_requests_srv = Arc::clone(&quote_requests);
-        let in_flight_entered = Arc::new(AtomicBool::new(false));
-        let in_flight_entered_srv = Arc::clone(&in_flight_entered);
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
 
         let server = thread::spawn(move || {
-            while !stop_srv.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
                 let _ = stream.set_nodelay(true);
                 let mut buf = [0u8; 4_096];
                 let Ok(n) = stream.read(&mut buf) else {
                     continue;
                 };
+                if n == 0 {
+                    continue;
+                }
                 let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
                 let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let req_v: serde_json::Value =
@@ -4034,11 +4034,13 @@ mod tests {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 if method == "eth_maxPriorityFeePerGas" {
-                    quote_requests_srv.fetch_add(1, Ordering::AcqRel);
-                    in_flight_entered_srv.store(true, Ordering::Release);
-                    // Hold the response open so concurrent callers and `clear_cache()` overlap
-                    // with `recv()`.
-                    thread::sleep(Duration::from_millis(150));
+                    let req_idx = quote_requests_srv.fetch_add(1, Ordering::AcqRel);
+                    if req_idx == 0 {
+                        let _ = entered_tx.try_send(());
+                        // Hold the first response open until concurrent callers have coalesced and
+                        // `clear_cache()` has executed across the in-flight `recv()`.
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }
                 }
                 let resp_body = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -4062,8 +4064,8 @@ mod tests {
         let client = Arc::new(ErpcClient::new(cfg).expect("erpc client"));
         let fork_db = ErpcForkDb::new(client, header, BTreeMap::new()).expect("fork db");
 
-        // 1. Launch 8 concurrent `pinned_gas_quote()` callers; while their RPC is sleeping for
-        //    150ms inside `recv()`, `clear_cache()` MUST acquire `gas_quote` lock immediately
+        // 1. Launch 8 concurrent `pinned_gas_quote()` callers; while their RPC is held open on
+        //    the server inside `recv()`, `clear_cache()` MUST acquire `gas_quote` lock immediately
         //    (proving the lock is NOT held across `recv()`), and all 8 workers MUST coalesce into
         //    exactly ONE upstream RPC request!
         let barrier = Arc::new(std::sync::Barrier::new(8));
@@ -4079,12 +4081,16 @@ mod tests {
                 }));
             }
 
-            while !in_flight_entered.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(1));
-            }
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first gas_quote RPC entered server");
+            // Give all 8 post-barrier workers a brief scheduling window to enqueue on `in_flight`
+            // while request #1 is deterministically held open on the server.
+            thread::sleep(Duration::from_millis(10));
             let t0 = Instant::now();
             fork_db.clear_cache();
             clear_elapsed = t0.elapsed();
+            let _ = release_tx.send(());
 
             for handle in handles {
                 let quote = handle.join().expect("worker joined");
@@ -4129,6 +4135,7 @@ mod tests {
         );
 
         stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
     }
 
