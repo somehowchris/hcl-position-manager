@@ -63,6 +63,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
+    if app.fleet_awaiting_snapshot() {
+        return column![
+            sub_bar,
+            container(
+                text(crate::store::FLEET_WAITING)
+                    .font(font_sans())
+                    .color(ink_c)
+            )
+            .padding([24, 40])
+        ]
+        .width(Length::Fill)
+        .into();
+    }
+
     let v_field_rule = || {
         container(text(""))
             .width(Length::Fixed(1.0))

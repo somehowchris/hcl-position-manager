@@ -69,6 +69,9 @@ pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8787";
 /// Default windowed virtual-table rows rendered per frame in Fleet Ledger Wall (`120 Hz` budget).
 pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
 
+/// A new portfolio source has yet to supply its first snapshot.
+pub const FLEET_WAITING: &str = "Waiting for portfolio data…";
+
 /// Maximum Strata / Rail Map nodes emitted in full before viewport A11y windowing engages.
 /// Keeps small trees (`<= 64` nodes) 100% byte-identical while bounding large (`5k–20k`) trees.
 pub const A11Y_FULL_EMISSION_LIMIT: usize = 64;
@@ -179,8 +182,13 @@ pub struct OwnedFleetGapProjection {
 /// original empty-row fallback keeps following the live snapshot.
 enum FleetRowSource {
     Live,
+    /// The shell has switched sources but the core still holds the previous Fleet.
+    AwaitingSnapshot,
     FrozenInSnapshot,
-    Retained { rev: u64, rows: Vec<FleetRowView> },
+    Retained {
+        rev: u64,
+        rows: Vec<FleetRowView>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +498,8 @@ pub enum DesktopMessage {
     JournalBootLoaded(Result<Vec<SigningIntentRecord>, String>),
     /// Live portfolio snapshot (`GET /v1/positions` + `/v1/sagas`) completed.
     LiveSnapshotLoaded {
+        /// Portfolio source that requested this snapshot.
+        source_generation: u64,
         /// Monotonic request sequence.
         request_seq: u64,
         /// Hydrated snapshot payload or error detail.
@@ -771,6 +781,8 @@ pub struct HpmDesktopApp {
     pub fleet_pending_sort: Option<FleetSortBy>,
     /// The snapshot owns the visible rows until a Fleet update would replace them.
     fleet_row_source: FleetRowSource,
+    /// Reject snapshot responses issued before a change of portfolio source.
+    fleet_source_generation: u64,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
     /// Selected Fleet row ID highlighted in the scatter plot and table.
@@ -950,6 +962,7 @@ impl HpmDesktopApp {
             fleet_pending_moves: 0,
             fleet_pending_sort: None,
             fleet_row_source: FleetRowSource::Live,
+            fleet_source_generation: 0,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
@@ -1223,9 +1236,9 @@ impl HpmDesktopApp {
     const fn visible_fleet_rev(&self) -> u64 {
         match self.fleet_row_source {
             FleetRowSource::Retained { rev, .. } => rev,
-            FleetRowSource::Live | FleetRowSource::FrozenInSnapshot => {
-                self.snapshot.slice_revs.fleet_rev
-            }
+            FleetRowSource::Live
+            | FleetRowSource::FrozenInSnapshot
+            | FleetRowSource::AwaitingSnapshot => self.snapshot.slice_revs.fleet_rev,
         }
     }
 
@@ -1486,19 +1499,22 @@ impl HpmDesktopApp {
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
+        let watch_address = matches!(cmd, AppCommand::SetWatchOnlyAddress { .. });
+        let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
+        let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
         let output = {
             let mut guard = self.core.lock();
             let out = guard.dispatch(cmd);
+            if out.dirty.contains(DirtySlices::FLEET)
+                && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+            {
+                self.fleet_row_source = FleetRowSource::Retained {
+                    rev: self.snapshot.slice_revs.fleet_rev,
+                    rows: std::mem::take(&mut self.snapshot.fleet.rows),
+                };
+            }
             if !out.dirty.is_empty() {
-                if out.dirty.contains(DirtySlices::FLEET)
-                    && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
-                {
-                    self.fleet_row_source = FleetRowSource::Retained {
-                        rev: self.snapshot.slice_revs.fleet_rev,
-                        rows: std::mem::take(&mut self.snapshot.fleet.rows),
-                    };
-                }
                 sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
             }
             out
@@ -1523,14 +1539,41 @@ impl HpmDesktopApp {
             }
         }
         let fleet_dirty = output.dirty.contains(DirtySlices::FLEET);
-        if (fleet_dirty || self.all_known_chains.is_empty())
+        // A valid watch address resets Fleet even when already in WatchOnly. A live
+        // reconnect requests its snapshot asynchronously, without replacing Fleet.
+        let source_changed = prev_shell_sig.operating_mode != self.snapshot.shell.operating_mode
+            || (watch_address && fleet_dirty)
+            || (connecting
+                && output
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, AppEffect::RefreshPortfolioSnapshot { .. })));
+        let resumed = hydrating && self.fleet_awaiting_snapshot();
+        let privacy_changed = prev_shell_sig.privacy != self.snapshot.shell.privacy;
+        if source_changed {
+            self.reset_fleet_source(fleet_dirty);
+        } else if resumed {
+            // An identical first snapshot can legitimately leave the Fleet revision alone.
+            self.fleet_row_source = FleetRowSource::Live;
+        } else if privacy_changed
+            && matches!(self.fleet_row_source, FleetRowSource::Retained { .. })
+        {
+            // Rebind to the core's freshly formatted rows without applying queued moves.
+            self.fleet_row_source = self.snapshot_row_source();
+        }
+        if !self.fleet_awaiting_snapshot()
+            && (fleet_dirty || self.all_known_chains.is_empty())
             && self.snapshot.fleet.chain_filter.is_none()
             && self.snapshot.fleet.search_query.trim().is_empty()
             && !self.snapshot.fleet.rows.is_empty()
         {
             self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
         }
-        if fleet_dirty && matches!(self.fleet_row_source, FleetRowSource::Live) {
+        if source_changed
+            || resumed
+            || privacy_changed
+            || (fleet_dirty && !matches!(self.fleet_row_source, FleetRowSource::Retained { .. }))
+        {
             self.refresh_fleet_gap_dots_cache();
         }
         // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
@@ -1600,6 +1643,7 @@ impl HpmDesktopApp {
                         continue;
                     }
                     let base = self.api_base_url.clone();
+                    let source_generation = self.fleet_source_generation;
                     let (task, handle) = Task::perform(
                         async move {
                             match tokio::task::spawn_blocking(move || {
@@ -1613,6 +1657,7 @@ impl HpmDesktopApp {
                             }
                         },
                         move |result| DesktopMessage::LiveSnapshotLoaded {
+                            source_generation,
                             request_seq,
                             result,
                         },
@@ -2045,13 +2090,17 @@ impl HpmDesktopApp {
         );
 
         let redacted = sh.privacy == PrivacyMode::Redacted;
-        let net_real = self.snapshot.fleet.total_ice_realizable.display.clone();
+        let net_real = if self.fleet_awaiting_snapshot() {
+            FLEET_WAITING
+        } else {
+            self.snapshot.fleet.total_ice_realizable.display.trim()
+        };
 
         TrayStatusModel::build(
             severity,
             sent.summary.clone(),
             saga_summary,
-            net_real.trim(),
+            net_real,
             redacted,
             signing_summary,
             rev.export_authorization.can_launch_wallet,
@@ -2850,10 +2899,14 @@ impl HpmDesktopApp {
                 Ok(_) | Err(_) => Task::none(),
             },
             DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
                 request_seq,
                 result,
             } => {
                 self.in_flight_requests.remove(&request_seq);
+                if source_generation != self.fleet_source_generation {
+                    return Task::none();
+                }
                 match result {
                     Ok(payload) => {
                         let server_ms = payload.server_now_unix_ms;
@@ -3732,15 +3785,42 @@ impl HpmDesktopApp {
         }
     }
 
-    fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
-        // Both thaw and a repeated freeze switch back to the latest snapshot.
-        let rows_changed = matches!(self.fleet_row_source, FleetRowSource::Retained { .. });
-        self.fleet_still_water_frozen = frozen;
-        self.fleet_row_source = if frozen && !self.snapshot.fleet.rows.is_empty() {
-            FleetRowSource::FrozenInSnapshot
+    fn reset_fleet_source(&mut self, fleet_replaced: bool) {
+        self.fleet_source_generation = self.fleet_source_generation.wrapping_add(1);
+        self.fleet_still_water_frozen = false;
+        self.fleet_pending_moves = 0;
+        self.fleet_pending_sort = None;
+        self.fleet_selected_row_id = None;
+        self.fleet_window_start = 0;
+        self.all_known_chains.clear();
+        self.fleet_row_source = if !fleet_replaced && self.snapshot.fleet.total_count != 0 {
+            FleetRowSource::AwaitingSnapshot
         } else {
             FleetRowSource::Live
         };
+    }
+
+    /// A backend switch can precede the first snapshot from the new source.
+    pub const fn fleet_awaiting_snapshot(&self) -> bool {
+        matches!(self.fleet_row_source, FleetRowSource::AwaitingSnapshot)
+    }
+
+    const fn snapshot_row_source(&self) -> FleetRowSource {
+        if self.fleet_still_water_frozen && !self.snapshot.fleet.rows.is_empty() {
+            FleetRowSource::FrozenInSnapshot
+        } else {
+            FleetRowSource::Live
+        }
+    }
+
+    fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
+        if self.fleet_awaiting_snapshot() {
+            return Task::none();
+        }
+        // Both thaw and a repeated freeze switch back to the latest snapshot.
+        let rows_changed = matches!(self.fleet_row_source, FleetRowSource::Retained { .. });
+        self.fleet_still_water_frozen = frozen;
+        self.fleet_row_source = self.snapshot_row_source();
         if !frozen {
             self.fleet_pending_moves = 0;
             if let Some(sort_by) = self.fleet_pending_sort.take() {
@@ -3762,6 +3842,7 @@ impl HpmDesktopApp {
     #[must_use]
     pub fn visible_fleet_rows(&self) -> &[FleetRowView] {
         match &self.fleet_row_source {
+            FleetRowSource::AwaitingSnapshot => &[],
             FleetRowSource::Retained { rows, .. } => rows,
             FleetRowSource::Live | FleetRowSource::FrozenInSnapshot => &self.snapshot.fleet.rows,
         }
@@ -4894,10 +4975,14 @@ impl HpmDesktopApp {
                         identifier: "hpm.fleet.kpi-strip".to_owned(),
                         role: "region",
                         label: "Fleet Dual Valuation Summary".to_owned(),
-                        value: Some(format!(
-                            "{} ({} bps gap)",
-                            fl.total_ice_realizable.display, fl.aggregate_exit_gap_bps
-                        )),
+                        value: Some(if self.fleet_awaiting_snapshot() {
+                            FLEET_WAITING.to_owned()
+                        } else {
+                            format!(
+                                "{} ({} bps gap)",
+                                fl.total_ice_realizable.display, fl.aggregate_exit_gap_bps
+                            )
+                        }),
                         description: None,
                         bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 64.0),
                         enabled: true,
@@ -4911,6 +4996,9 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
+                if self.fleet_awaiting_snapshot() {
+                    return;
+                }
                 b.push(
                     root,
                     A11yNodeSpec {
@@ -5963,128 +6051,6 @@ fn sanitize_id_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod fleet_freeze_tests {
-    use super::{
-        DesktopMessage, FleetSortBy, HpmDesktopApp, PrivacyMode, TestHarnessConfig,
-        project_fleet_gap_dots,
-    };
-
-    fn demo() -> HpmDesktopApp {
-        HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false)
-    }
-
-    fn assert_projection(app: &HpmDesktopApp) {
-        let expected = project_fleet_gap_dots(
-            app.visible_fleet_rows(),
-            app.fleet_selected_row_id.as_deref(),
-        );
-        assert_eq!(
-            app.cached_fleet_gap_projection()
-                .map(|p| (p.dots, p.counts, p.selected_idx)),
-            Some((
-                expected.dots.as_slice(),
-                expected.counts,
-                expected.selected_idx
-            ))
-        );
-    }
-
-    #[test]
-    fn freeze_borrows_then_moves_the_original_rows_only_once() {
-        let mut app = demo();
-        let original = app.snapshot.fleet.rows.clone();
-        let rows = app.snapshot.fleet.rows.as_ptr();
-        let dots = app.fleet_gap_dots.as_ptr();
-        let second = original.get(1).expect("fixture needs two rows");
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        let _ = app.update(DesktopMessage::ToggleTheme);
-        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
-        assert_eq!(app.snapshot.fleet.rows.as_ptr(), rows);
-        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
-        let _ = app.update(DesktopMessage::SetFleetStillWater(false));
-        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
-
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
-        assert_eq!(app.snapshot.fleet.rows.as_slice(), []);
-        let _ = app.update(DesktopMessage::SelectFleetRow(second.id.clone()));
-        assert_eq!(app.fleet_gap_selected_idx, Some(1));
-        assert_projection(&app);
-        let _ = app.update(DesktopMessage::FleetSearchChanged(String::new()));
-        let _ = app.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
-        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
-        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
-        assert_eq!(app.fleet_pending_moves, 2);
-        assert_eq!(app.visible_fleet_rows(), original);
-        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
-        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
-        assert_projection(&app);
-
-        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
-        let mut reference = demo();
-        let _ = reference.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
-        let _ = reference.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
-        assert_eq!(app.visible_fleet_rows(), reference.visible_fleet_rows());
-        assert_eq!(app.fleet_pending_moves, 0);
-        assert_eq!(app.fleet_pending_sort, None);
-        assert_projection(&app);
-    }
-
-    #[test]
-    fn refreeze_uses_the_latest_snapshot_and_repairs_stale_projections() {
-        let mut app = demo();
-        let _ = app.update(DesktopMessage::TogglePrivacy);
-        let redacted = app.snapshot.fleet.rows.clone();
-        assert!(
-            redacted
-                .iter()
-                .all(|r| r.ice_realizable.privacy == PrivacyMode::Redacted)
-        );
-        app.fleet_gap_cached_rev = app.fleet_gap_cached_rev.wrapping_sub(1);
-        assert!(app.cached_fleet_gap_projection().is_none());
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        assert_projection(&app);
-        let _ = app.update(DesktopMessage::ToggleLocale);
-        let _ = app.update(DesktopMessage::TogglePrivacy);
-        assert_eq!(app.visible_fleet_rows(), redacted);
-        assert_ne!(app.snapshot.fleet.rows, redacted);
-        assert_projection(&app);
-
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
-        let _ = app.update(DesktopMessage::SelectFleetRow("missing".into()));
-        assert_eq!(app.fleet_gap_selected_idx, Some(0));
-        assert_projection(&app);
-        app.fleet_gap_dots.clear();
-        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
-        assert_projection(&app);
-    }
-
-    #[test]
-    fn empty_freeze_follows_updates_but_nonempty_freeze_survives_mode_changes() {
-        let mut app = demo();
-        let original = app.snapshot.fleet.rows.clone();
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        let _ = app.update(DesktopMessage::ExitDemoMode);
-        assert_eq!(app.snapshot.fleet.rows.as_slice(), []);
-        assert_eq!(app.visible_fleet_rows(), original);
-        assert_projection(&app);
-        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
-        assert_eq!(app.visible_fleet_rows(), []);
-        assert_projection(&app);
-
-        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
-        let _ = app.update(DesktopMessage::EnterDemoMode);
-        assert_eq!(app.visible_fleet_rows(), original);
-        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
-        assert_eq!(app.fleet_pending_moves, 1);
-        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
-        assert_eq!(app.visible_fleet_rows(), []);
-        assert_projection(&app);
-    }
-}
-
-#[cfg(test)]
 mod history_export_parity_tests {
     use std::fmt::Write as _;
 
@@ -6233,5 +6199,281 @@ mod history_export_parity_tests {
             };
             assert_eq!(sanitize_id_segment(raw), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod fleet_freeze_tests {
+    use super::{
+        AppCommand, DEFAULT_API_BASE_URL, DesktopMessage, FleetSortBy, HpmDesktopApp,
+        LiveSnapshotPayload, PrivacyMode, Route, TestHarnessConfig, project_fleet_gap_dots,
+    };
+
+    fn demo() -> HpmDesktopApp {
+        HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false)
+    }
+
+    fn assert_projection(app: &HpmDesktopApp) {
+        let expected = project_fleet_gap_dots(
+            app.visible_fleet_rows(),
+            app.fleet_selected_row_id.as_deref(),
+        );
+        assert_eq!(
+            app.cached_fleet_gap_projection()
+                .map(|p| (p.dots, p.counts, p.selected_idx)),
+            Some((
+                expected.dots.as_slice(),
+                expected.counts,
+                expected.selected_idx
+            ))
+        );
+    }
+
+    #[test]
+    fn freeze_borrows_then_moves_the_original_rows_only_once() {
+        let mut app = demo();
+        let original = app.snapshot.fleet.rows.clone();
+        let rows = app.snapshot.fleet.rows.as_ptr();
+        let dots = app.fleet_gap_dots.as_ptr();
+        let second = original.get(1).expect("fixture needs two rows");
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::ToggleTheme);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
+        assert_eq!(app.snapshot.fleet.rows.as_ptr(), rows);
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(false));
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
+        assert_eq!(app.snapshot.fleet.rows.as_slice(), []);
+        let _ = app.update(DesktopMessage::SelectFleetRow(second.id.clone()));
+        assert_eq!(app.fleet_gap_selected_idx, Some(1));
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::FleetSearchChanged(String::new()));
+        let _ = app.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        assert_eq!(app.fleet_pending_moves, 2);
+        assert_eq!(app.visible_fleet_rows(), original);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        let mut reference = demo();
+        let _ = reference.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
+        let _ = reference.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        assert_eq!(app.visible_fleet_rows(), reference.visible_fleet_rows());
+        assert_eq!(app.fleet_pending_moves, 0);
+        assert_eq!(app.fleet_pending_sort, None);
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn refreeze_uses_the_latest_snapshot_and_repairs_stale_projections() {
+        let mut app = demo();
+        app.fleet_gap_cached_rev = app.fleet_gap_cached_rev.wrapping_sub(1);
+        assert!(app.cached_fleet_gap_projection().is_none());
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::ToggleLocale);
+        assert_ne!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        let _ = app.update(DesktopMessage::SelectFleetRow("missing".into()));
+        assert_eq!(app.fleet_gap_selected_idx, Some(0));
+        assert_projection(&app);
+        app.fleet_gap_dots.clear();
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_projection(&app);
+    }
+
+    fn snapshot(label: &str, gap: u32) -> LiveSnapshotPayload {
+        LiveSnapshotPayload {
+            server_now_unix_ms: hpm_app_core::DEFAULT_FROZEN_CLOCK_MS,
+            chain_id: 8453,
+            chain_label: "Base".into(),
+            block_number: 1,
+            block_hash: format!("0x{:064x}", 1),
+            sagas: Vec::new(),
+            fleet_rows: vec![hpm_app_core::LiveFleetRowInput {
+                id: "position".into(),
+                label: label.into(),
+                protocol: "aave-v3".into(),
+                chain: "base".into(),
+                firn_mark_raw: 50_000_000_000,
+                ice_realizable_raw: 49_500_000_000,
+                delta_24h_raw: 1_500_000,
+                exit_gap_bps: gap,
+                health_factor_bps: None,
+                needs_attention: false,
+                attention_reason: None,
+                tone: hpm_app_core::StatusTone::Lagoon,
+            }],
+        }
+    }
+
+    fn live() -> HpmDesktopApp {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::fixture_default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        let _ = app.update(DesktopMessage::Navigate(Route::Fleet));
+        let _ = app.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(snapshot(
+            "Original", 30,
+        ))));
+        app
+    }
+
+    #[test]
+    fn thaw_replaces_the_map_even_when_the_row_count_and_id_match() {
+        let mut app = live();
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(snapshot(
+            "Changed", 310,
+        ))));
+        assert_eq!(app.fleet_gap_counts.nominal, 1);
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_eq!(app.fleet_gap_counts.critical, 1);
+        assert_eq!(
+            app.visible_fleet_rows(),
+            app.core.lock().snapshot().fleet.rows
+        );
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn privacy_rebinds_both_borrowed_and_retained_rows_without_losing_the_sort() {
+        for retained in [false, true] {
+            let mut app = live();
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+            if retained {
+                let _ = app.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(snapshot(
+                    "Changed", 310,
+                ))));
+                assert_eq!(app.fleet_gap_counts.nominal, 1);
+            }
+            let _ = app.update(DesktopMessage::TogglePrivacy);
+            assert!(app.fleet_still_water_frozen);
+            assert_eq!(app.fleet_pending_moves, 1);
+            assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+            let row = app.visible_fleet_rows().first().expect("one position");
+            assert_eq!(row.ice_realizable.display, "•••• USDC");
+            assert_eq!(row.firn_mark.display, "•••• USDC");
+            assert_eq!(row.delta_24h_display, "•••• USDC");
+            assert_eq!(app.fleet_gap_counts.critical, usize::from(retained));
+            assert_projection(&app);
+            let (tree, _) = app.build_a11y_snapshot("masked", 1280.0, 800.0);
+            let node = tree
+                .nodes
+                .iter()
+                .find(|node| node.identifier.as_deref() == Some("hpm.fleet.row.position"))
+                .expect("accessible position");
+            assert!(
+                node.value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("•••• USDC"))
+            );
+            let _ = app.dispatch_core(AppCommand::SetPrivacyMode {
+                privacy: PrivacyMode::Visible,
+            });
+            assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+            assert_projection(&app);
+            let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+            assert_eq!(app.snapshot.fleet.sort_by, FleetSortBy::LabelAsc);
+        }
+    }
+
+    #[test]
+    fn switching_watch_addresses_discards_the_frozen_account_and_queued_moves() {
+        let mut app = demo();
+        for n in 1..=2 {
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+            let _ = app.update(DesktopMessage::ToggleLocale);
+            let _ = app.dispatch_core(AppCommand::SetWatchOnlyAddress {
+                address: "invalid".into(),
+            });
+            assert!(app.fleet_still_water_frozen);
+            assert_ne!(app.visible_fleet_rows().len(), 0);
+            let _ = app.dispatch_core(AppCommand::SetWatchOnlyAddress {
+                address: format!("0x{n:040x}"),
+            });
+            assert!(!app.fleet_still_water_frozen);
+            assert_eq!(app.fleet_pending_moves, 0);
+            assert_eq!(app.fleet_pending_sort, None);
+            assert_eq!(app.fleet_selected_row_id, None);
+            assert_eq!(app.visible_fleet_rows(), []);
+            assert_projection(&app);
+            let _ = app.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(snapshot(
+                "Watch", 40,
+            ))));
+        }
+    }
+
+    #[test]
+    fn backend_switch_hides_previous_rows_until_the_new_snapshot_even_with_equal_counts() {
+        let mut app = live();
+        let previous = app.fleet_source_generation;
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::OnboardingApiUrlChanged(
+            "http://127.0.0.1:9123".into(),
+        ));
+        let _ = app.update(DesktopMessage::ConnectLiveBackend);
+        assert!(!app.fleet_still_water_frozen);
+        assert!(app.fleet_awaiting_snapshot());
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: previous,
+            request_seq: 0,
+            result: Ok(snapshot("Late", 50)),
+        });
+        assert_eq!(app.visible_fleet_rows(), []);
+        assert_projection(&app);
+        let (tree, _) = app.build_a11y_snapshot("switch", 1280.0, 800.0);
+        assert!(!tree.nodes.iter().any(|node| node.role == "row"));
+        assert_eq!(
+            app.tray_model().net_realizable_display,
+            super::FLEET_WAITING
+        );
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: app.fleet_source_generation,
+            request_seq: 1,
+            result: Ok(snapshot("Replacement", 310)),
+        });
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        assert_eq!(app.fleet_gap_counts.critical, 1);
+        assert_eq!(
+            app.fleet_gap_dots.first().expect("new dot").label,
+            "Replacement"
+        );
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn empty_freeze_follows_updates_and_mode_changes_cancel_it() {
+        let mut app = demo();
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::ExitDemoMode);
+        assert!(!app.fleet_still_water_frozen);
+        assert_eq!(app.visible_fleet_rows(), []);
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(snapshot(
+            "New", 30,
+        ))));
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
+        assert_eq!(app.visible_fleet_rows(), []);
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::EnterDemoMode);
+        assert!(!app.fleet_still_water_frozen);
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        assert_projection(&app);
     }
 }
