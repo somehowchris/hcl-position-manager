@@ -3140,20 +3140,14 @@ impl ErpcClient {
         let owned_chunk = core::mem::take(chunk);
         let mut resolved = Vec::with_capacity(owned_chunk.len());
         let mut single_fallbacks = Vec::new();
-        let mut pairs = owned_chunk.into_iter().zip(waiters);
-        let mut terminal = None;
-        let map_error = |detail| {
-            RpcError::RpcCallFailed {
-                chain,
-                method: METHOD,
-                detail,
-            }
-            .map_pinned_canonicality(chain, header.block_hash)
-        };
+        let mut outcome = None;
 
-        for ((key, guard), waiter) in pairs.by_ref() {
+        // A split or switch to singles is tentative until we've checked every
+        // item for a terminal error. A reorg still outranks the first such error.
+        for ((key, guard), waiter) in owned_chunk.into_iter().zip(waiters) {
+            let failed = matches!(outcome, Some(BatchChunkError::Rpc(_)));
             match waiter.await {
-                Ok(_) if call_budget.is_closed() => {}
+                Ok(_) if failed || call_budget.is_closed() => {}
                 Ok(code_bytes) => {
                     let bytes = code_bytes.0;
                     self.telemetry.inc_code_cache_misses();
@@ -3164,54 +3158,55 @@ impl ErpcClient {
                     resolved.push((key.address, bytes));
                 }
                 Err(err) => {
-                    let rpc_err = map_error(format_error_chain(&err));
+                    let rpc_err = RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format_error_chain(&err),
+                    }
+                    .map_pinned_canonicality(chain, header.block_hash);
                     let RpcError::RpcCallFailed { ref detail, .. } = rpc_err else {
                         return Err(BatchChunkError::Rpc(rpc_err));
                     };
-                    if is_batch_payload_limit(detail) {
-                        single_fallbacks.push((key, guard));
-                        if resolved.is_empty() {
-                            terminal = Some(BatchChunkError::PayloadTooLarge);
-                            break;
-                        }
+                    if failed {
                         continue;
                     }
-                    if is_json_rpc_batch_unsupported_error(detail) {
-                        self.disable_json_rpc_batch(chain);
+                    // A revert reason can itself contain a batch or size marker.
+                    let retry = if detail.to_ascii_lowercase().contains("revert") {
+                        false
+                    } else if is_batch_payload_limit(detail) {
+                        outcome.get_or_insert(BatchChunkError::PayloadTooLarge);
+                        true
+                    } else if is_json_rpc_batch_unsupported_error(detail) {
+                        outcome.get_or_insert(BatchChunkError::BatchUnsupported);
+                        true
+                    } else {
+                        rpc_err.can_retry_pinned_read()
+                            || classify_transient_transport_detail(
+                                RpcFailureLayer::from_alloy_error(&err),
+                                detail,
+                            )
+                            .is_some()
+                    };
+                    if retry {
                         single_fallbacks.push((key, guard));
-                        break;
+                    } else {
+                        outcome = Some(BatchChunkError::Rpc(rpc_err));
+                        guard.finish(CodeFlightState::Failed).await;
                     }
-                    let is_transient = classify_transient_transport_detail(
-                        RpcFailureLayer::from_alloy_error(&err),
-                        detail,
-                    )
-                    .is_some();
-                    if rpc_err.can_retry_pinned_read() || is_transient {
-                        single_fallbacks.push((key, guard));
-                        continue;
-                    }
-                    terminal = Some(BatchChunkError::Rpc(rpc_err));
-                    guard.finish(CodeFlightState::Failed).await;
-                    break;
                 }
             }
         }
 
-        // Even when a split or fallback is required, don't discard canonicality
-        // evidence already delivered in the rest of this HTTP response.
-        for (entry, waiter) in pairs {
-            if let Err(err) = waiter.await
-                && let reorg @ RpcError::ReorgDetected { .. } = map_error(format_error_chain(&err))
-            {
-                return Err(BatchChunkError::Rpc(reorg));
-            }
-            single_fallbacks.push(entry);
-        }
-        if let Some(err) = terminal {
-            if matches!(err, BatchChunkError::PayloadTooLarge) {
+        match outcome {
+            Some(BatchChunkError::Rpc(err)) => return Err(BatchChunkError::Rpc(err)),
+            // Split wholly rejected arrays. For a partial reply, retain the
+            // successes and recover only the missing entries as singles.
+            Some(BatchChunkError::PayloadTooLarge) if resolved.is_empty() => {
                 *chunk = single_fallbacks;
+                return Err(BatchChunkError::PayloadTooLarge);
             }
-            return Err(err);
+            Some(BatchChunkError::BatchUnsupported) => self.disable_json_rpc_batch(chain),
+            Some(BatchChunkError::PayloadTooLarge) | None => {}
         }
         if !single_fallbacks.is_empty() && !call_budget.is_closed() {
             let mut recovered = self
