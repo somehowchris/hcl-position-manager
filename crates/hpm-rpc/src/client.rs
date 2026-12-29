@@ -36,8 +36,8 @@ use crate::guard::{
 };
 use crate::logs::{
     AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
-    LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_log_limit_error,
-    is_log_rate_limit_error, is_log_transient_timeout_error,
+    LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_block_range_hard_cap_error,
+    is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -5167,31 +5167,17 @@ impl ErpcClient {
     async fn get_logs_with_filter(
         &self,
         chain: Chain,
-        filter: Filter,
-        cursor: AdaptiveRangeCursor,
-    ) -> Result<Vec<Log>, RpcError> {
-        let total_blocks = cursor
-            .to_block()
-            .saturating_sub(cursor.next_start())
-            .saturating_add(1);
-        // For short ranges (<= 4 initial chunks), keep the sequential AIMD cursor so single-block
-        // and tight-window lookups incur zero pipeline/batching overhead.
-        if total_blocks <= cursor.current_chunk_size().saturating_mul(4) {
-            return self
-                .get_logs_sequential_adaptive(chain, filter, cursor)
-                .await;
-        }
-        self.get_logs_pipelined_aimd(chain, &filter, cursor).await
-    }
-
-    async fn get_logs_sequential_adaptive(
-        &self,
-        chain: Chain,
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
-        while let Some((from, to)) = cursor.next_window() {
+        let initial_limit = loop {
+            let Some((from, to)) = cursor.next_window() else {
+                return Ok(logs);
+            };
+            if cursor.needs_pipeline() {
+                break None;
+            }
             filter.block_option = FilterBlockOption::Range {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
@@ -5202,28 +5188,36 @@ impl ErpcClient {
                     cursor.on_success(to);
                 }
                 Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
-                    cursor.on_limit_exceeded(detail)?;
+                    // A hard range cap applies everywhere, so try the halved width first.
+                    // For a possible density burst, seed the pipeline with the failed window
+                    // so its lookahead starts past the burst without repeating this request.
+                    let mut reduced = cursor;
+                    reduced.on_limit_exceeded(detail.clone())?;
+                    if reduced.needs_pipeline() && !is_block_range_hard_cap_error(&detail) {
+                        break Some(detail);
+                    }
+                    cursor = reduced;
                 }
                 Err(error) => return Err(error),
             }
-        }
-        Ok(logs)
+        };
+        let scheduler = LogScanScheduler::from_cursor(
+            cursor,
+            initial_limit,
+            LOG_SCAN_WINDOW_CONCURRENCY,
+            LOG_SCAN_MAX_BATCH_SIZE,
+        )?;
+        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
+            .await
     }
 
     async fn get_logs_pipelined_aimd(
         &self,
         chain: Chain,
         filter: &Filter,
-        cursor: AdaptiveRangeCursor,
+        mut scheduler: LogScanScheduler,
+        mut logs: Vec<Log>,
     ) -> Result<Vec<Log>, RpcError> {
-        let mut scheduler = LogScanScheduler::new(
-            cursor.next_start(),
-            cursor.to_block(),
-            cursor.current_chunk_size(),
-            cursor.max_chunk_size(),
-            LOG_SCAN_WINDOW_CONCURRENCY,
-            LOG_SCAN_MAX_BATCH_SIZE,
-        );
         let mut completed_pages: Vec<(u64, Vec<Log>)> = Vec::new();
         let mut in_flight = FuturesUnordered::new();
         let mut backoff_until: Option<tokio::time::Instant> = None;
@@ -5267,7 +5261,7 @@ impl ErpcClient {
         // identical to the sequential scanner regardless of response completion order.
         completed_pages.sort_unstable_by_key(|(from, _)| *from);
         let total_logs: usize = completed_pages.iter().map(|(_, page)| page.len()).sum();
-        let mut logs = Vec::with_capacity(total_logs);
+        logs.reserve(total_logs);
         for (_, mut page) in completed_pages {
             logs.append(&mut page);
         }

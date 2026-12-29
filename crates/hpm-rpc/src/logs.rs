@@ -269,6 +269,15 @@ impl AdaptiveRangeCursor {
         Some((self.next_start, chunk_end))
     }
 
+    /// Single-block and short scans stay sequential until the remaining range needs
+    /// more than four windows at the current width.
+    pub(crate) const fn needs_pipeline(&self) -> bool {
+        self.to_block
+            .saturating_sub(self.next_start)
+            .saturating_add(1)
+            > self.chunk_size.saturating_mul(4)
+    }
+
     /// Current active chunk size in blocks.
     #[must_use]
     pub const fn current_chunk_size(&self) -> u64 {
@@ -611,6 +620,33 @@ impl LogScanScheduler {
             phase: ScanPhase::InitialProbe,
             pending_cap_evidence: Vec::new(),
         }
+    }
+
+    /// Start at the unread suffix. Preserve caller and provider range ceilings, but let
+    /// the scheduler recover from a local density limit once the burst is behind it.
+    pub(crate) fn from_cursor(
+        cursor: AdaptiveRangeCursor,
+        initial_limit: Option<String>,
+        max_concurrency: usize,
+        max_batch_size: usize,
+    ) -> Result<Self, RpcError> {
+        let ceiling = cursor
+            .max_chunk_size()
+            .min(cursor.observed_hard_cap().unwrap_or(u64::MAX));
+        let mut scheduler = Self::new(
+            cursor.next_start(),
+            cursor.to_block(),
+            cursor.current_chunk_size(),
+            ceiling,
+            max_concurrency,
+            max_batch_size,
+        );
+        if let Some(detail) = initial_limit
+            && let Some(initial) = scheduler.probe_queue.pop_front()
+        {
+            scheduler.on_window_limit_exceeded(initial, detail)?;
+        }
+        Ok(scheduler)
     }
 
     pub(crate) fn is_done(&self) -> bool {
