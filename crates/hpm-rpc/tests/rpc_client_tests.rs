@@ -4191,7 +4191,6 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
-#[path = "rpc_client_tests/live_headers.rs"]
 mod live_headers;
 
 #[derive(Default)]
