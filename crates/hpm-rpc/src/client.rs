@@ -800,7 +800,20 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, FailedAttempt> {
-        let client = self.client_for(chain).map_err(FailedAttempt::local)?;
+        self.attempt_on(chain, LogRoute::AnyNode, method, params)
+            .await
+    }
+
+    async fn attempt_on<P: RpcSend, R: RpcRecv>(
+        &self,
+        chain: Chain,
+        route: LogRoute,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, FailedAttempt> {
+        let client = self
+            .log_client_for(chain, route)
+            .map_err(FailedAttempt::local)?;
         let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
             FailedAttempt::local(RpcError::RpcCallFailed {
                 chain,
@@ -874,7 +887,9 @@ impl ErpcClient {
             chain,
             selector: format!("{block:?}"),
         })?;
-        Ok(snapshot_header(chain, &blk.header))
+        let header = snapshot_header(chain, &blk.header);
+        self.log_route(chain).note_height(header.block_number);
+        Ok(header)
     }
 
     /// Fetches block headers for every height in `heights` concurrently via bounded single-call
@@ -5363,8 +5378,11 @@ impl ErpcClient {
             call_transaction(MULTICALL3_ADDRESS, calldata),
             plan.header.eip1898_block_id(),
         );
+        let routes = self.log_route(plan.header.chain);
+        let mut routes = routes.for_old_state(plan.header.block_number);
         self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, || {
-            self.attempt_aggregate(plan, slice, &params)
+            let route = routes.next().unwrap_or(LogRoute::AnyNode);
+            self.attempt_aggregate(plan, slice, &params, route)
         })
         .await
     }
@@ -5374,10 +5392,11 @@ impl ErpcClient {
         plan: &RetryPlan<'_>,
         slice: &[MulticallRequest],
         params: &(TransactionRequest, BlockId),
+        route: LogRoute,
     ) -> Result<Vec<MulticallResult>, FailedAttempt> {
         const METHOD: &str = "eth_call";
         let chain = plan.header.chain;
-        let raw: AlloyBytes = self.attempt(chain, METHOD, params).await?;
+        let raw: AlloyBytes = self.attempt_on(chain, route, METHOD, params).await?;
         let results = match decode_aggregate3_output_bytes(&raw.0, slice.len()) {
             Ok(results) => results,
             // An address without code returns nothing. So does a proxy that lost the result.
@@ -5627,7 +5646,7 @@ impl ErpcClient {
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
-        self.log_route(chain).note_scan_end(cursor.to_block());
+        self.log_route(chain).note_height(cursor.to_block());
         let mut logs = Vec::new();
         let mut initial_limit = None;
         let mut pipeline = cursor.needs_pipeline_at(cursor.current_chunk_size());

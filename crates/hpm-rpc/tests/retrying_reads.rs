@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, hex};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
@@ -63,6 +64,11 @@ struct Node {
     /// Reply to every `eth_getBalance`, unless the script is for that method.
     balance: Option<Reply>,
     reads: AtomicUsize,
+    /// Whether calls get an answer only with, or only without, the header that leaves out nodes
+    /// without old state.
+    answers_if_skipping: Option<bool>,
+    /// Whether each call had that header, in order of arrival.
+    skipping: Mutex<Vec<bool>>,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
     /// Calls in each aggregate, in order of arrival.
@@ -120,6 +126,8 @@ impl Default for Node {
             live: header().block_hash,
             code: NO_CODE,
             balance: None,
+            answers_if_skipping: None,
+            skipping: Mutex::new(Vec::new()),
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
             batches: Mutex::new(Vec::new()),
@@ -148,7 +156,11 @@ impl Node {
             (status, json!({"jsonrpc": "2.0", "id": id, "error": error}))
         };
         if request["method"] == "eth_getBlockByNumber" {
-            return good(header_json(self.live));
+            let mut header = header_json(self.live);
+            if request["params"][0] == "latest" {
+                header["number"] = json!("0x3e8");
+            }
+            return good(header);
         }
         let output = if request["method"] == "eth_getLogs" {
             json!([])
@@ -200,6 +212,7 @@ impl Node {
         let mut stream = BufReader::new(stream);
         loop {
             let mut length = 0_usize;
+            let mut is_skipping = false;
             loop {
                 let mut line = String::new();
                 if stream.read_line(&mut line).await? == 0 {
@@ -209,6 +222,7 @@ impl Node {
                 if line.is_empty() {
                     break;
                 }
+                is_skipping |= line == "x-erpc-use-upstream: !*recent*";
                 if let Some(value) = line.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
@@ -226,7 +240,22 @@ impl Node {
                 // Closing the connection ends the body.
                 return Ok(());
             }
-            let (status, body) = self.respond(&request).await;
+            let is_call = request["method"] == "eth_call";
+            if is_call {
+                self.skipping.lock().await.push(is_skipping);
+            }
+            let answered = !is_call || self.answers_if_skipping.is_none_or(|it| it == is_skipping);
+            let (status, body) = if answered {
+                self.respond(&request).await
+            } else {
+                let message = "ErrConsensusLowParticipants: not enough participants: \
+                               [n/a = ErrUpstreamsExhausted, node-a = 9dc1]";
+                let error = json!({"code": -32603, "message": message});
+                (
+                    200,
+                    json!({"jsonrpc": "2.0", "id": request["id"], "error": error}),
+                )
+            };
             let body = body.to_string();
             let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n");
             let response = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
@@ -866,3 +895,39 @@ const PAGE: &str = {
         Err(_) => "",
     }
 };
+
+#[tokio::test]
+async fn old_state_is_asked_from_nodes_that_keep_it() {
+    // Whether the head was read before, which requests the gateway can answer, and what is sent.
+    for (knows_head, answers_if_skipping, sent) in [
+        (true, None, vec![true]),
+        (true, Some(true), vec![true]),
+        (true, Some(false), vec![true, true, true, false]),
+        (false, Some(false), vec![false]),
+    ] {
+        let gateway = Node {
+            answers_if_skipping,
+            ..Node::default()
+        };
+        let (client, node) = client_of(gateway, Duration::from_secs(20)).await;
+        if knows_head {
+            let head = client.fetch_snapshot_header(CHAIN, BlockNumberOrTag::Latest);
+            assert_eq!(head.await.unwrap().block_number, 1_000);
+        }
+        let results = client
+            .multicall3_pinned_retrying(&header(), &calls(2))
+            .await;
+        assert_eq!(results.unwrap().len(), 2);
+        assert_eq!(*node.skipping.lock().await, sent);
+    }
+}
+
+#[tokio::test]
+async fn state_of_the_newest_blocks_is_asked_from_all_nodes() {
+    let (client, node) = client_of(Node::default(), SHORT).await;
+    let head = client.fetch_snapshot_header(CHAIN, BlockNumberOrTag::Latest);
+    let newest = head.await.unwrap();
+    let results = client.multicall3_pinned_retrying(&newest, &calls(1)).await;
+    assert_eq!(results.unwrap().len(), 1);
+    assert_eq!(*node.skipping.lock().await, [false]);
+}

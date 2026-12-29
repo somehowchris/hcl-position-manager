@@ -9,6 +9,8 @@
 //! header, and if that helps, later windows that such a node cannot hold use the header at once.
 //! If one of those fails for good, it gets the usual request too, so that no old window fails here
 //! that the usual request could read.
+//!
+//! Repeated calls at old blocks use the header at once ([`LogRouteMemo::for_old_state`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -24,7 +26,7 @@ use crate::types::RpcError;
 /// (`maxAvailableRecentBlocks`).
 const RECENT_NODE_BLOCKS: u64 = 128;
 
-/// Which nodes of the gateway may answer a log read.
+/// Which nodes of the gateway may answer a read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LogRoute {
     /// As the gateway decides.
@@ -46,25 +48,39 @@ impl LogRoute {
 #[derive(Debug)]
 pub(crate) struct LogRouteMemo {
     skip_recent: AtomicBool,
-    /// Highest block at the end of a scan. The chain is at least this high.
-    newest_scanned: AtomicU64,
+    /// Highest block at the end of a scan or in a header. The chain is at least this high.
+    newest_seen: AtomicU64,
 }
 
 impl LogRouteMemo {
     pub(crate) const fn new() -> Self {
         Self {
             skip_recent: AtomicBool::new(false),
-            newest_scanned: AtomicU64::new(0),
+            newest_seen: AtomicU64::new(0),
         }
     }
 
-    pub(crate) fn note_scan_end(&self, to_block: u64) {
-        let _ = self.newest_scanned.fetch_max(to_block, Ordering::Relaxed);
+    pub(crate) fn note_height(&self, block: u64) {
+        let _ = self.newest_seen.fetch_max(block, Ordering::Relaxed);
+    }
+
+    /// The routes for the attempts of a call at `block`. If a recent node is picked as a voter for
+    /// old state, the vote can fail for minutes, since the gateway keeps its ranking of the nodes.
+    /// The usual route comes back now and then, in case that the gateway has no other nodes.
+    pub(crate) fn for_old_state(&self, block: u64) -> impl Iterator<Item = LogRoute> + use<> {
+        let is_old = self.is_old(block);
+        (1_u32..).map(move |attempt| {
+            if is_old && !attempt.is_multiple_of(4) {
+                LogRoute::SkipRecentNodes
+            } else {
+                LogRoute::AnyNode
+            }
+        })
     }
 
     /// Whether a recent node certainly lacks the first block of a window.
     pub(crate) fn is_old(&self, from_block: u64) -> bool {
-        from_block.saturating_add(RECENT_NODE_BLOCKS) < self.newest_scanned.load(Ordering::Relaxed)
+        from_block.saturating_add(RECENT_NODE_BLOCKS) < self.newest_seen.load(Ordering::Relaxed)
     }
 
     /// The route to try first. A batch has one header for all its windows, so a single newer
