@@ -117,15 +117,16 @@ struct Findings {
     /// Some nodes have a state that others lack.
     is_mixed: bool,
     oldest_read: Option<StateRead>,
-    /// Newest block whose state all nodes lack, and when they said so.
+    /// Newest block whose state all nodes lack, and when the survey that found this began.
     confirmed: Option<(u64, Instant)>,
     /// Blocks that callers were told are pruned, each with the number of that verdict. Holds only
     /// those without a later verdict about the same or a newer block.
     told: BTreeMap<u64, (u64, SnapshotHeader)>,
     /// Number of the last verdict.
     last: u64,
-    /// Number of the last verdict that turned out to be wrong or doubtful.
-    withdrawn: u64,
+    /// The newest blocks with a verdict that turned out to be wrong or doubtful, each with the number
+    /// of the last verdict that was withdrawn with it.
+    withdrawn: BTreeMap<u64, u64>,
 }
 
 impl Findings {
@@ -143,9 +144,9 @@ impl Findings {
                 .is_some_and(|read| read.is_recent() && header.timestamp >= read.oldest_kept())
     }
 
-    fn confirm(&mut self, block: u64) {
+    fn confirm(&mut self, block: u64, began: Instant) {
         if self.confirmed.is_none_or(|(to, _)| to <= block) || !self.is_confirmed(block) {
-            self.confirmed = Some((block, Instant::now()));
+            self.confirmed = Some((block, began));
         }
     }
 
@@ -160,7 +161,11 @@ impl Findings {
     fn withdraw(&mut self, from: u64) {
         let wrong = self.told.split_off(&from);
         let last = wrong.values().map(|&(verdict, _)| verdict).max();
-        self.withdrawn = self.withdrawn.max(last.unwrap_or(0));
+        if let (Some(last), Some((&newest, _))) = (last, wrong.last_key_value()) {
+            self.withdrawn
+                .retain(|&block, &mut verdict| block > newest || verdict > last);
+            let _ = self.withdrawn.insert(newest, last);
+        }
         if self.confirmed.is_some_and(|(to, _)| to >= from) {
             self.confirmed = None;
         }
@@ -287,6 +292,7 @@ impl ErpcClient {
         if let Some(verdict) = pruning.known_verdict(header).await {
             return verdict;
         }
+        let began = Instant::now();
         let Ok(endpoint) = self.do_all_nodes_lack(header).await else {
             return false;
         };
@@ -294,7 +300,7 @@ impl ErpcClient {
         found.endpoint = endpoint;
         let is_pruned = !found.is_refuted(header);
         if is_pruned {
-            found.confirm(header.block_number);
+            found.confirm(header.block_number, began);
             found.tell(header);
         }
         is_pruned
@@ -429,7 +435,8 @@ impl ErpcClient {
             let Some(found) = pruning.findings.get_async(&chain).await else {
                 return Ok(None);
             };
-            if found.withdrawn > mark.0 {
+            let mut withdrawn = found.withdrawn.range(from_block..);
+            if withdrawn.any(|(_, &verdict)| verdict > mark.0) {
                 return Err(doubtful(String::from(
                     "a node lacks the state of old blocks, but another one has it or may have it, so values were left out by mistake; repeat the command",
                 )));
@@ -441,8 +448,20 @@ impl ErpcClient {
         let Some(header) = newest().await? else {
             return Ok(None);
         };
+        let asked_at = Instant::now();
         if let Some(turn) = pruning.surveys.get(chain_slot(chain)) {
             let _turn = turn.lock().await;
+            // Analyses that end together share the check of the first one that waited.
+            let was_checked = |_: &Chain, found: &Findings| {
+                found
+                    .confirmed
+                    .is_some_and(|(to, began)| header.block_number <= to && began >= asked_at)
+            };
+            let findings = &pruning.findings;
+            if findings.read_async(&chain, was_checked).await == Some(true) {
+                return Ok(newest().await?.map(|header| header.block_number));
+            }
+            let began = Instant::now();
             let window = self.config().read_retry_window();
             let check = async {
                 loop {
@@ -458,8 +477,15 @@ impl ErpcClient {
                     header.block_number
                 )));
             }
+            let still = newest().await?;
+            if let Some(mut found) = findings.get_async(&chain).await
+                && !found.is_refuted(&header)
+            {
+                found.confirm(header.block_number, began);
+            }
+            return Ok(still.map(|header| header.block_number));
         }
-        Ok(newest().await?.map(|header| header.block_number))
+        Ok(Some(header.block_number))
     }
 }
 
@@ -579,12 +605,15 @@ mod tests {
     async fn confirm(pruning: &Pruning, endpoint: Endpoint, header: &SnapshotHeader) {
         let mut found = pruning.findings.entry_async(CHAIN).await.or_default();
         found.endpoint = endpoint;
-        found.confirm(header.block_number);
+        found.confirm(header.block_number, Instant::now());
         found.tell(header);
     }
 
     async fn withdrawn(pruning: &Pruning) -> u64 {
-        let withdrawn = |_: &Chain, found: &Findings| found.withdrawn;
+        let withdrawn = |_: &Chain, found: &Findings| {
+            let verdicts = found.withdrawn.values();
+            verdicts.max().copied().unwrap_or(0)
+        };
         pruning
             .findings
             .read_async(&CHAIN, withdrawn)

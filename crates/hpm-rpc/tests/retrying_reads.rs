@@ -1134,3 +1134,43 @@ async fn only_one_question_of_a_survey_may_get_no_reply() {
     assert_eq!(one, SURVEY + 2);
     assert!(two > 2 * SURVEY, "{two}");
 }
+
+#[tokio::test]
+async fn analyses_that_end_together_share_the_last_check() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    let (client, node) = node(SHORT, Script(&[], MISSING)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    assert!(read.is_err());
+    let before = node.reads.load(Ordering::SeqCst);
+    let ends = (0..8).map(|_| client.newest_pruned_since(CHAIN, mark, 0));
+    for newest in futures_util::future::join_all(ends).await {
+        assert_eq!(newest.unwrap(), Some(7));
+    }
+    // The first check began before the others were asked for, so these share a second one.
+    assert_eq!(node.reads.load(Ordering::SeqCst), before + 2 * SURVEY);
+    // One that ends later needs a new check.
+    let newest = client.newest_pruned_since(CHAIN, mark, 0).await;
+    assert_eq!(newest.unwrap(), Some(7));
+    assert_eq!(node.reads.load(Ordering::SeqCst), before + 3 * SURVEY);
+}
+
+#[tokio::test]
+async fn a_withdrawn_verdict_only_concerns_analyses_of_such_blocks() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const FIRST: &[Reply] = &[MISSING; SURVEY + 1];
+    let (client, _) = node(SHORT, Script(FIRST, Reply::Good)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    for is_read in [false, true] {
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert_eq!(read.is_ok(), is_read, "{read:?}");
+    }
+    let concerned = client.newest_pruned_since(CHAIN, mark, 7).await;
+    assert!(concerned.is_err());
+    let other = client.newest_pruned_since(CHAIN, mark, 8).await;
+    assert_eq!(other.unwrap(), None);
+}
