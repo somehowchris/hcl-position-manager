@@ -148,3 +148,23 @@ the rustdoc helper without building or updating an index, run
 `git grep -nF 'fn build_and_mount_rustdoc' -- xtask/src/docs/assemble.rs`.
 This searches tracked files only. Use `colgrep` when you need related code
 or want to rank matches by meaning.
+
+### Batch known patterns and source excerpts
+
+For a **pattern-only** lookup across tracked files, combine known symbols
+and ask for context in one pass. For example, to see the definition and
+uses together, with case-insensitive matching like `colgrep -e`, run
+
+```bash
+git grep -inE -C 2 -e 'ErpcClient|ErpcForkDb' -- crates/hpm-rpc/src
+```
+
+Use `-F` with repeated `-e` for literal names. This reads the tracked
+working tree, including unstaged changes. It omits new untracked files,
+uses Git's regex syntax and returns matching lines in file order. Keep
+using `colgrep` for discovery, semantic ranking and hybrid queries.
+
+If you already know several non-overlapping line ranges in the same file,
+read them in source order with one call. For example, run
+`sed -n '1,20p;80,100p;160,180p' xtask/src/main.rs`. This also works on
+new files. Split the call if its combined output would be truncated.
