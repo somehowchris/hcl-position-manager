@@ -605,6 +605,25 @@ pub enum WatchError {
     },
 }
 
+/// Count the compact JSON stream, including escapes, without storing the rejected payload.
+struct ByteCounter {
+    bytes: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(data.len())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct BoundedVecWriter<'a> {
     buf: &'a mut Vec<u8>,
     limit: usize,
@@ -648,9 +667,8 @@ impl std::io::Write for BoundedVecWriter<'_> {
 /// - Minimal `WatchSagaSummary` (empty strings, zero integers): `107` bytes.
 /// - Every UTF-8 byte of a string serializes to at least 1 byte in JSON.
 ///
-/// Because this bound never overestimates, whenever `min_json_bytes_lower_bound(self) > 16,384`,
-/// the unpruned snapshot is guaranteed to exceed [`WATCH_SNAPSHOT_MAX_BYTES`] and skips directly
-/// to pruning without allocating or serializing the oversized payload.
+/// This also serves as the initial capacity hint. It includes the quotes for an empty
+/// signing digest tail, but leaves the tail's contents to the strict and binary cap checks.
 #[inline]
 const fn min_json_bytes_lower_bound(snapshot: &WatchSnapshotV1) -> usize {
     const ROOT_MIN_BYTES: usize = 346;
@@ -730,6 +748,30 @@ fn try_encode_json_bounded(
 }
 
 impl WatchSnapshotV1 {
+    /// Count the tail's UTF-8 bytes without changing buffer reservations or pruning.
+    /// Escaping can only increase this lower bound.
+    fn exceeds_limit_with_digest(&self, min_bytes: usize) -> bool {
+        let tail_len = self
+            .active_signing_digest_tail
+            .as_deref()
+            .map_or(0, str::len);
+        min_bytes.saturating_add(tail_len) > WATCH_SNAPSHOT_MAX_BYTES
+    }
+
+    /// Only called after the lower bound or the bounded writer has established overflow.
+    fn overflow_error(&self, framing_bytes: usize) -> WatchError {
+        let mut count = ByteCounter {
+            bytes: framing_bytes,
+        };
+        match serde_json::to_writer(&mut count, self) {
+            Ok(()) => WatchError::WatchSnapshotTooLarge {
+                actual_bytes: count.bytes,
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            },
+            Err(e) => WatchError::Codec(format!("json encode failed: {e}")),
+        }
+    }
+
     /// Encodes this snapshot as compact JSON, failing closed with
     /// [`WatchError::WatchSnapshotTooLarge`] if the output exceeds `16,384` bytes.
     ///
@@ -737,13 +779,12 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] or [`WatchError::Codec`].
     pub fn encode_json_strict(&self) -> Result<Vec<u8>, WatchError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
-        if bytes.len() > WATCH_SNAPSHOT_MAX_BYTES {
-            return Err(WatchError::WatchSnapshotTooLarge {
-                actual_bytes: bytes.len(),
-                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
-            });
+        if self.exceeds_limit_with_digest(min_json_bytes_lower_bound(self)) {
+            return Err(self.overflow_error(0));
+        }
+        let mut bytes = Vec::with_capacity(512);
+        if !try_encode_json_bounded(self, &mut bytes, WATCH_SNAPSHOT_MAX_BYTES)? {
+            return Err(self.overflow_error(0));
         }
         Ok(bytes)
     }
@@ -838,27 +879,18 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] or [`WatchError::Codec`].
     pub fn encode_binary(&self) -> Result<Vec<u8>, WatchError> {
+        let framing_bytes = WATCH_BIN_HEADER_LEN + WATCH_BIN_CHECKSUM_LEN;
+        let min_frame_len = min_json_bytes_lower_bound(self).saturating_add(framing_bytes);
+        if self.exceeds_limit_with_digest(min_frame_len) {
+            return Err(self.overflow_error(framing_bytes));
+        }
         let body_limit = WATCH_SNAPSHOT_MAX_BYTES.saturating_sub(WATCH_BIN_CHECKSUM_LEN);
-        let mut frame = Vec::with_capacity(
-            min_json_bytes_lower_bound(self)
-                .saturating_add(WATCH_BIN_HEADER_LEN)
-                .saturating_add(WATCH_BIN_CHECKSUM_LEN)
-                .clamp(512, WATCH_SNAPSHOT_MAX_BYTES),
-        );
+        let mut frame = Vec::with_capacity(min_frame_len.max(512));
         frame.extend_from_slice(&WATCH_BIN_MAGIC);
         frame.extend_from_slice(&self.schema_version.to_le_bytes());
         frame.extend_from_slice(&[0u8; 4]);
         if !try_encode_json_bounded(self, &mut frame, body_limit)? {
-            // Only compute exact serialized length on the rare oversized error path.
-            let payload = serde_json::to_vec(self)
-                .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
-            let total_len = WATCH_BIN_HEADER_LEN
-                .saturating_add(payload.len())
-                .saturating_add(WATCH_BIN_CHECKSUM_LEN);
-            return Err(WatchError::WatchSnapshotTooLarge {
-                actual_bytes: total_len,
-                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
-            });
+            return Err(self.overflow_error(framing_bytes));
         }
         let payload_len = frame.len().saturating_sub(WATCH_BIN_HEADER_LEN);
         let payload_len_u32 = u32::try_from(payload_len)
@@ -1315,8 +1347,17 @@ mod watch_encode_parity_tests {
         ] {
             let mut snap = base.clone();
             snap.sentinel_summary = "x".repeat(target_len.saturating_sub(base_len));
-            let raw_len = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.len();
-            assert_eq!(raw_len, target_len);
+            let raw = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
+            assert_eq!(raw.len(), target_len);
+            let strict = if target_len <= WATCH_SNAPSHOT_MAX_BYTES {
+                Ok(raw)
+            } else {
+                Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: target_len,
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                })
+            };
+            assert_eq!(snap.encode_json_strict(), strict);
 
             let got = snap.encode_json_pruned().map_err(|e| e.to_string())?;
             let expected = ref_encode_json_pruned(&snap).map_err(|e| e.to_string())?;
@@ -1353,6 +1394,85 @@ mod watch_encode_parity_tests {
                 max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_digest_tail_at_json_and_binary_limits() -> Result<(), String> {
+        let mut snap = minimal_snapshot();
+        snap.schema_version = 1;
+        let min_bytes = min_json_bytes_lower_bound(&snap);
+        let framing = WATCH_BIN_HEADER_LEN + WATCH_BIN_CHECKSUM_LEN;
+        let max_payload = WATCH_SNAPSHOT_MAX_BYTES - framing;
+        for len in [
+            max_payload,
+            max_payload + 1,
+            WATCH_SNAPSHOT_MAX_BYTES,
+            WATCH_SNAPSHOT_MAX_BYTES + 1,
+        ] {
+            // The minimal snapshot's lower bound is exact for unescaped UTF-8.
+            let prefix = "📈";
+            let padding = "x".repeat(len - min_bytes - prefix.len());
+            snap.active_signing_digest_tail = Some(format!("{prefix}{padding}"));
+            let raw = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
+            assert_eq!(raw.len(), len);
+            assert_eq!(
+                snap.exceeds_limit_with_digest(min_bytes),
+                len > WATCH_SNAPSHOT_MAX_BYTES
+            );
+            assert_eq!(
+                snap.exceeds_limit_with_digest(min_bytes + framing),
+                len > max_payload
+            );
+            assert_eq!(snap.encode_binary(), ref_encode_binary(&snap));
+            assert_eq!(snap.encode_json_pruned(), ref_encode_json_pruned(&snap));
+            if len <= WATCH_SNAPSHOT_MAX_BYTES {
+                assert_eq!(snap.encode_json_strict(), Ok(raw));
+            } else {
+                assert_eq!(
+                    snap.encode_json_strict(),
+                    Err(WatchError::WatchSnapshotTooLarge {
+                        actual_bytes: len,
+                        max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                    })
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn watch_unrepresentable_byte_count_is_a_codec_error() {
+        assert!(matches!(
+            minimal_snapshot().overflow_error(usize::MAX),
+            WatchError::Codec(_)
+        ));
+    }
+
+    #[test]
+    fn watch_overflow_counts_escaped_utf8_and_framing() -> Result<(), String> {
+        let mut snap = sample_tiny_snapshot();
+        snap.active_signing_digest_tail = Some(String::from("📈\n\"\\"));
+        // The small input crosses the cap only after escaping. The large one cannot fit
+        // even before escaping. Both must count the fields following the summary too.
+        for summary in ["\0".repeat(3_000), "x".repeat(1 << 20)] {
+            snap.sentinel_summary = summary;
+            let json_len = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.len();
+            assert_eq!(
+                snap.encode_json_strict(),
+                Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: json_len,
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                })
+            );
+            assert_eq!(
+                snap.encode_binary(),
+                Err(WatchError::WatchSnapshotTooLarge {
+                    actual_bytes: WATCH_BIN_HEADER_LEN + json_len + WATCH_BIN_CHECKSUM_LEN,
+                    max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+                })
+            );
+        }
         Ok(())
     }
 
