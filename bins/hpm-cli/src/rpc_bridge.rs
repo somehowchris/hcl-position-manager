@@ -1366,6 +1366,110 @@ mod tests {
         Ok(())
     }
 
+    /// Sends `headers` through the relay and returns those that reach the upstream.
+    async fn relay_request_headers(
+        headers: &[(&'static str, &'static str)],
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind upstream: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.map_err(|e| format!("{e}"))?;
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let end = loop {
+                if let Some(end) = super::find_header_end(&seen) {
+                    break end;
+                }
+                let n = stream.read(&mut chunk).await.map_err(|e| format!("{e}"))?;
+                if n == 0 {
+                    return Err(String::from("closed inside the headers"));
+                }
+                seen.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            };
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(String::from_utf8_lossy(seen.get(..end).unwrap_or(&[])).into_owned())
+        });
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (port, stop) = spawn_instrumented_relay(
+            url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?,
+            std::time::Duration::from_secs(60),
+            accepts,
+        )
+        .await?;
+        let mut request = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}"#);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().await.map_err(|e| format!("send: {e}"))?;
+        let _ = stop.send(());
+        let raw = upstream.await.map_err(|e| format!("join: {e}"))??;
+        Ok(raw
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), String::from(value.trim())))
+            .filter(|(name, _)| !["host", "accept", "content-length"].contains(&name.as_str()))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn relay_passes_on_the_two_erpc_headers_and_nothing_else() -> Result<(), String> {
+        let skip_cache = ("x-erpc-skip-cache-read", "true");
+        let skip_recent = ("x-erpc-use-upstream", "!*recent*");
+        for (sent, passed) in [
+            (vec![], vec![]),
+            (vec![skip_cache], vec![skip_cache]),
+            (vec![skip_recent], vec![skip_recent]),
+            (
+                vec![
+                    ("X-ERPC-Skip-Cache-Read", "true"),
+                    ("X-ERPC-Use-Upstream", "!*recent*"),
+                ],
+                vec![skip_cache, skip_recent],
+            ),
+            // Other values could pin a single node or switch off a check.
+            (
+                vec![
+                    ("x-erpc-skip-cache-read", "false"),
+                    ("x-erpc-use-upstream", "publicnode-eth-recent-1"),
+                    ("x-erpc-use-upstream", "!*recent*, *"),
+                ],
+                vec![],
+            ),
+            (
+                vec![
+                    ("authorization", "Bearer secret"),
+                    ("cookie", "a=b"),
+                    ("x-erpc-retry-empty", "false"),
+                    ("x-erpc-consensus-max-participants", "1"),
+                ],
+                vec![],
+            ),
+        ] {
+            let mut want: std::collections::BTreeMap<String, String> = passed
+                .iter()
+                .map(|(name, value)| (String::from(*name), String::from(*value)))
+                .collect();
+            let _ = want.insert(
+                String::from("content-type"),
+                String::from("application/json"),
+            );
+            let got = relay_request_headers(&sent).await?;
+            if got != want {
+                return Err(format!("sent {sent:?}: got {got:?}, want {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn loopback_relay_reuses_keep_alive_connection_without_nagle_stall() -> Result<(), String>
     {
