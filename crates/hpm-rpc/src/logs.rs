@@ -10,7 +10,6 @@ use std::collections::VecDeque;
 use alloy_primitives::{Address, B256};
 use hpm_domain::Chain;
 
-use crate::log_pace::MAX_REFUSALS_PER_WINDOW;
 use crate::types::RpcError;
 
 /// Default `eth_getLogs` chunk size on free public eRPC upstreams (`SPEC-08 §2.2`).
@@ -106,7 +105,18 @@ pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
         || lower.contains("ratelimit")
         || lower.contains("too many requests")
         || lower.contains("compute units per second")
-        || lower.contains("429")
+        || names_status_429(&lower)
+}
+
+/// Whether `text` has the number 429 in it, not merely those digits inside of a block number or a
+/// hash.
+fn names_status_429(text: &str) -> bool {
+    let is_digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_hexdigit);
+    let bytes = text.as_bytes();
+    text.match_indices("429").any(|(at, code)| {
+        let before = at.checked_sub(1).and_then(|before| bytes.get(before));
+        !is_digit(before) && !is_digit(bytes.get(at.saturating_add(code.len())))
+    })
 }
 
 /// Returns `true` for eRPC's own refusal of a range above its `getLogsMaxAllowedRange` (30,000 blocks
@@ -435,9 +445,7 @@ pub(crate) enum WindowKind {
 pub(crate) struct BlockWindow {
     pub(crate) from: u64,
     pub(crate) to: u64,
-    /// Refused and timed-out tries.
     pub(crate) retries: u8,
-    pub(crate) timeouts: u8,
     pub(crate) kind: WindowKind,
 }
 
@@ -447,7 +455,6 @@ impl BlockWindow {
             from,
             to,
             retries: 0,
-            timeouts: 0,
             kind,
         }
     }
@@ -571,7 +578,7 @@ pub(crate) struct LogScanScheduler {
 }
 
 impl LogScanScheduler {
-    /// Maximum retries per individual window on transient timeouts before failing closed.
+    /// Maximum retries per individual window on transient 429 / timeout errors before failing closed.
     pub(crate) const MAX_WINDOW_RETRIES: u8 = 5;
     const MAX_UPWARD_LADDER_PROBES: usize = 6;
     const MAX_DOWNWARD_DIVISOR_STEPS: u32 = 7;
@@ -1232,13 +1239,12 @@ impl LogScanScheduler {
         }
     }
 
-    /// Requeues refused windows. [`crate::log_pace::LogPace`] decides when they are sent again.
     pub(crate) fn on_rate_limit(
         &mut self,
         chain: Chain,
         windows: Vec<BlockWindow>,
         detail: String,
-    ) -> Result<(), RpcError> {
+    ) -> Result<u64, RpcError> {
         if self.active_batch_size > 1 {
             let effective_batch = if windows.len() >= 2 {
                 self.active_batch_size.min(windows.len())
@@ -1257,18 +1263,21 @@ impl LogScanScheduler {
         self.batch_clean_streak = 0;
         self.active_concurrency = (self.active_concurrency / 2).max(1);
         self.concurrency_clean_streak = 0;
+        let mut max_retries = 0_u8;
         for mut w in windows {
             w.retries = w.retries.saturating_add(1);
-            if w.retries > MAX_REFUSALS_PER_WINDOW {
+            if w.retries > Self::MAX_WINDOW_RETRIES {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: "eth_getLogs",
                     detail,
                 });
             }
+            max_retries = max_retries.max(w.retries);
             self.requeue_intact(w);
         }
-        Ok(())
+        let shift = u32::from(max_retries.saturating_sub(1)).min(4);
+        Ok(200_u64.saturating_mul(1_u64 << shift).min(2_000))
     }
 
     pub(crate) fn on_transient_timeout(
@@ -1288,17 +1297,16 @@ impl LogScanScheduler {
         let mut max_retries = 0_u8;
         for mut w in windows {
             w.retries = w.retries.saturating_add(1);
-            w.timeouts = w.timeouts.saturating_add(1);
-            if w.timeouts > Self::MAX_WINDOW_RETRIES {
+            if w.retries > Self::MAX_WINDOW_RETRIES {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: "eth_getLogs",
                     detail,
                 });
             }
-            max_retries = max_retries.max(w.timeouts);
+            max_retries = max_retries.max(w.retries);
             if !was_batch
-                && w.timeouts >= 2
+                && w.retries >= 2
                 && w.span() > 1
                 && matches!(w.kind, WindowKind::Normal)
                 && matches!(self.phase, ScanPhase::Steady)
@@ -1523,6 +1531,18 @@ mod tests {
             );
             assert!(is_log_rate_limit_error(&detail), "{detail}");
             assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+        // Digits of a block number are no status, wherever they stand in it.
+        for block in ["42900111", "20429111", "20111429"] {
+            let detail = format!("block not found for eth_getLogs, blockNumber\":{block}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+        }
+        // Nor are digits of an answer's hash.
+        assert!(!is_log_rate_limit_error(
+            "not enough agreement: [node-a = 9dc429ab]"
+        ));
+        for detail in ["HTTP error 429 with body: slow down", "status=429", "429"] {
+            assert!(is_log_rate_limit_error(detail), "{detail}");
         }
         // The code alone says nothing: a smaller range cures none of these.
         for other in [

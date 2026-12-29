@@ -1007,6 +1007,48 @@ async fn checked_log_ranges_page_and_detect_reorgs_after_the_final_page() {
 }
 
 #[tokio::test]
+async fn numbered_headers_wait_for_a_rate_limit_and_the_newest_fails_early() {
+    // As eRPC 0.7.0 words it when the budgets of all nodes that could answer are used up.
+    let refusal = "all upstream attempts failed (2 upstream rate limited)";
+    let chain = Chain::Base;
+    let started = std::time::Instant::now();
+    let budgets: [AtomicUsize; 64] = std::array::from_fn(|_| AtomicUsize::new(0));
+    let (url, calls) = spawn_scripted_erpc(chain, move |id, _, params| {
+        if params.first().and_then(Value::as_str) == Some("latest") {
+            return rpc_error(id, -32005, "rate-limit exceeded");
+        }
+        // 15 calls per second.
+        let second = usize::try_from(started.elapsed().as_secs()).unwrap();
+        if budgets.get(second).unwrap().fetch_add(1, Ordering::SeqCst) >= 15 {
+            return json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": -32603,
+                "message": refusal,
+                "data": {"code": "ErrUpstreamRateLimitRuleExceeded"},
+            }});
+        }
+        let height = params.first().and_then(Value::as_str).unwrap();
+        let height = u64::from_str_radix(height.trim_start_matches("0x"), 16).unwrap();
+        indexed_block(id, height, 200)
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    let heights: Vec<u64> = (100..140).collect();
+    let headers = client.fetch_snapshot_headers_by_number(chain, &heights);
+    for (height, header) in heights.iter().zip(headers.await.unwrap()) {
+        let header = header.expect("a refused header read must wait for its turn");
+        assert_eq!(header.unwrap().block_number, *height);
+    }
+    assert!(calls.load(Ordering::SeqCst) < 40 + 40);
+
+    let started = std::time::Instant::now();
+    let newest = client.fetch_snapshot_header(chain, BlockNumberOrTag::Latest);
+    assert!(matches!(newest.await, Err(RpcError::RpcCallFailed { .. })));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[tokio::test]
 async fn nonce_search_ignores_base_deposits_and_checks_block_ancestry() {
     let chain = Chain::Base;
     let from = Address::repeat_byte(0x77);

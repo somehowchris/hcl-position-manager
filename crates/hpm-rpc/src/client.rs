@@ -27,16 +27,13 @@ use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
 use tokio::runtime::{Handle as TokioHandle, Id as TokioRuntimeId};
-use tokio::sync::{Notify, OnceCell, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use url::Url;
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
     build_strict_erpc_http_client_with_timeouts,
-};
-use crate::log_pace::{
-    Exhausted, GIVE_UP_AFTER, LogPace, MAX_REFUSALS_PER_WINDOW, Reply, ScanStart,
 };
 use crate::logs::{
     AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
@@ -48,6 +45,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
+use crate::pace::{Exhausted, GIVE_UP_AFTER, Pace, Reply};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -111,8 +109,6 @@ fn is_definite_call_failure(response: &alloy_json_rpc::ErrorPayload) -> bool {
 struct RequestFailure {
     error: RpcError,
     definite_call_failure: bool,
-    /// Delay that the node asked for in a `Retry-After` header.
-    retry_after: Option<Duration>,
 }
 
 impl From<RpcError> for RequestFailure {
@@ -120,7 +116,6 @@ impl From<RpcError> for RequestFailure {
         Self {
             error,
             definite_call_failure: false,
-            retry_after: None,
         }
     }
 }
@@ -159,6 +154,13 @@ const DEFAULT_HEADER_BATCH_CONCURRENCY: usize = 8;
 
 /// Maximum transient transport / HTTP 429 / 5xx retries for strictly idempotent read-only RPCs.
 const MAX_TRANSIENT_READ_RETRIES: u32 = 3;
+
+/// Requests a single scan keeps waiting while the node refuses calls. More of them would be cut to
+/// size before the scan has learned from earlier replies how wide a range may be.
+const PACED_SCAN_CONCURRENCY: usize = 4;
+
+/// Bound on the repeats of one refused call while the node keeps granting others.
+const MAX_REFUSALS_PER_CALL: u8 = 32;
 
 /// Hard ceiling (milliseconds) on per-attempt deterministic backoff during transient read retries.
 const MAX_TRANSIENT_BACKOFF_MS: u64 = 500;
@@ -386,6 +388,24 @@ enum CodeRead {
 enum PermitTier {
     Standard,
     LogScan,
+    /// A header at a given height, which history reads ask for by the hundred.
+    NumberedHeader,
+}
+
+impl PermitTier {
+    /// The newest header is read by health checks and quotes, which rather fail early than wait.
+    const fn for_header(block: BlockNumberOrTag) -> Self {
+        match block {
+            BlockNumberOrTag::Number(_) => Self::NumberedHeader,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// One [`Pace`] per kind of call, since gateways also count them apart.
+struct ChainPaces {
+    logs: Pace,
+    headers: Pace,
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -460,8 +480,8 @@ pub struct ErpcClient {
     receipt_probe_semaphore: Semaphore,
     receipt_wide_batches: AtomicUsize,
     receipt_bulk_semaphore: Semaphore,
-    /// Boxed to keep the client, which futures hold by value, small.
-    log_pace: Box<[LogPace; CHAIN_SLOT_COUNT]>,
+    /// Boxed to keep the client small, since futures hold it by value.
+    paces: Box<[ChainPaces; CHAIN_SLOT_COUNT]>,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
@@ -534,7 +554,10 @@ impl ErpcClient {
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_wide_batches: AtomicUsize::new(0),
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
-            log_pace: Box::new(std::array::from_fn(|_| LogPace::new())),
+            paces: Box::new(std::array::from_fn(|_| ChainPaces {
+                logs: Pace::new(),
+                headers: Pace::new(),
+            })),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
@@ -557,13 +580,18 @@ impl ErpcClient {
         }
     }
 
-    fn log_pace(&self, chain: Chain) -> &LogPace {
-        let [mainnet, base, optimism, arbitrum] = &*self.log_pace;
-        match chain {
+    fn pace(&self, chain: Chain, tier: PermitTier) -> Option<&Pace> {
+        let [mainnet, base, optimism, arbitrum] = &*self.paces;
+        let paces = match chain {
             Chain::EthereumMainnet => mainnet,
             Chain::Base => base,
             Chain::Optimism => optimism,
             Chain::ArbitrumOne => arbitrum,
+        };
+        match tier {
+            PermitTier::Standard => None,
+            PermitTier::LogScan => Some(&paces.logs),
+            PermitTier::NumberedHeader => Some(&paces.headers),
         }
     }
 
@@ -716,8 +744,19 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
+        let pace = self.pace(chain, tier);
+        let mut refusals = 0_u8;
         let mut attempt = 0_u32;
         loop {
+            let ticket = match pace {
+                Some(pace) => Some((
+                    pace,
+                    pace.admit()
+                        .await
+                        .map_err(|Exhausted| gave_up(chain, method, None))?,
+                )),
+                None => None,
+            };
             let result =
                 {
                     let log_permit = if matches!(tier, PermitTier::LogScan) {
@@ -743,15 +782,34 @@ impl ErpcClient {
                     drop(log_permit);
                     res
                 };
+            let detail = result.as_ref().err().map(format_error_chain);
+            if let Some((pace, ticket)) = ticket {
+                let is_refused = detail.as_deref().is_some_and(is_refusal);
+                let transport = result
+                    .as_ref()
+                    .err()
+                    .and_then(alloy_json_rpc::RpcError::as_transport_err);
+                let reply = match transport {
+                    _ if !is_refused => Reply::Granted,
+                    Some(error) => Reply::Refused {
+                        retry_after: error.retry_after(),
+                    },
+                    None => Reply::Refused { retry_after: None },
+                };
+                let answer = pace.report(ticket, reply);
+                if is_refused {
+                    refusals = refusals.saturating_add(1);
+                    if answer.is_err() || refusals >= MAX_REFUSALS_PER_CALL {
+                        return Err(gave_up(chain, method, detail.as_deref()).into());
+                    }
+                    continue;
+                }
+            }
             let retry_delay = match result {
                 Ok(val) => return Ok(val),
                 Err(error) => {
-                    let detail = format_error_chain(&error);
-                    // Log scans wait for a refused call in their shared queue instead.
-                    let is_paced =
-                        matches!(tier, PermitTier::LogScan) && is_log_rate_limit_error(&detail);
+                    let detail = detail.unwrap_or_default();
                     if allow_retry
-                        && !is_paced
                         && let Some(delay) = self.read_retry_delay(
                             chain,
                             method,
@@ -762,17 +820,15 @@ impl ErpcClient {
                     {
                         delay
                     } else {
-                        let mut failure = RequestFailure::from(RpcError::RpcCallFailed {
-                            chain,
-                            method,
-                            detail,
+                        return Err(RequestFailure {
+                            error: RpcError::RpcCallFailed {
+                                chain,
+                                method,
+                                detail,
+                            },
+                            definite_call_failure: method == "eth_call"
+                                && error.as_error_resp().is_some_and(is_definite_call_failure),
                         });
-                        failure.definite_call_failure = method == "eth_call"
-                            && error.as_error_resp().is_some_and(is_definite_call_failure);
-                        if let Some(kind) = error.as_transport_err() {
-                            failure.retry_after = kind.retry_after();
-                        }
-                        return Err(failure);
                     }
                 }
             };
@@ -830,7 +886,12 @@ impl ErpcClient {
         block: BlockNumberOrTag,
     ) -> Result<SnapshotHeader, RpcError> {
         let maybe_block: Option<Block> = self
-            .request(chain, "eth_getBlockByNumber", (block, false))
+            .request_with_permit(
+                chain,
+                "eth_getBlockByNumber",
+                (block, false),
+                PermitTier::for_header(block),
+            )
             .await?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,
@@ -906,9 +967,17 @@ impl ErpcClient {
         chain: Chain,
         block: BlockNumberOrTag,
     ) -> Result<SnapshotHeader, RpcError> {
+        let client = self.uncached_client_for(chain)?;
         let maybe_block: Option<Block> = self
-            .request_uncached(chain, "eth_getBlockByNumber", (block, false))
-            .await?;
+            .request_with_client_and_permit(
+                &client,
+                chain,
+                "eth_getBlockByNumber",
+                (block, false),
+                PermitTier::for_header(block),
+            )
+            .await
+            .map_err(|failure| failure.error)?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,
             selector: format!("{block:?}"),
@@ -5423,57 +5492,24 @@ impl ErpcClient {
         Ok(logs)
     }
 
-    /// Sends one `eth_getLogs` call when the chain's shared pace allows it.
-    ///
-    /// The outer error means that the scan has to give up.
     async fn request_eth_logs_once(
         &self,
         chain: Chain,
         filter: &Filter,
-        scan: ScanStart,
-    ) -> Result<Result<Vec<Log>, RpcError>, RpcError> {
-        let pace = self.log_pace(chain);
-        let ticket = pace
-            .admit(scan, 1)
-            .await
-            .map_err(|Exhausted| log_scan_exhausted(chain, None))?;
-        let client = self.client_for(chain)?;
-        let result = self
-            .request_with_client_and_permit::<_, Vec<Log>>(
-                &client,
-                chain,
-                "eth_getLogs",
-                (filter,),
-                PermitTier::LogScan,
-            )
-            .await;
-        let mut reply = Reply::default();
-        let result = result.map_err(|failure| {
-            reply.retry_after = failure.retry_after;
-            failure.error
-        });
-        reply.count(&result);
-        pace.report(scan, ticket, reply)
-            .map_err(|Exhausted| log_scan_exhausted(chain, result.as_ref().err()))?;
-        Ok(result)
+    ) -> Result<Vec<Log>, RpcError> {
+        self.request_with_permit::<_, Vec<Log>>(
+            chain,
+            "eth_getLogs",
+            (filter,),
+            PermitTier::LogScan,
+        )
+        .await
     }
 
-    async fn request_eth_logs(
-        &self,
-        chain: Chain,
-        filter: &Filter,
-        scan: ScanStart,
-    ) -> Result<Vec<Log>, RpcError> {
-        let mut refusals = 0_u8;
+    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
         let mut attempt = 0_u32;
         loop {
-            let backoff_ms = match self.request_eth_logs_once(chain, filter, scan).await? {
-                Err(RpcError::RpcCallFailed { ref detail, .. })
-                    if is_log_rate_limit_error(detail) && refusals < MAX_REFUSALS_PER_WINDOW =>
-                {
-                    refusals = refusals.saturating_add(1);
-                    continue;
-                }
+            let backoff_ms = match self.request_eth_logs_once(chain, filter).await {
                 Err(RpcError::RpcCallFailed { ref detail, .. })
                     if is_log_transient_timeout_error(detail) && attempt < 3 =>
                 {
@@ -5492,7 +5528,6 @@ impl ErpcClient {
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
-        let scan = self.log_pace(chain).start_scan();
         let mut logs = Vec::new();
         let mut initial_limit = None;
         let mut pipeline = cursor.needs_pipeline_at(cursor.current_chunk_size());
@@ -5504,7 +5539,7 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
             };
-            match self.request_eth_logs(chain, &filter, scan).await {
+            match self.request_eth_logs(chain, &filter).await {
                 Ok(mut page) => {
                     logs.append(&mut page);
                     cursor.on_success(to);
@@ -5531,7 +5566,7 @@ impl ErpcClient {
             LOG_SCAN_WINDOW_CONCURRENCY,
             LOG_SCAN_MAX_BATCH_SIZE,
         )?;
-        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs, scan)
+        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
             .await
     }
 
@@ -5541,7 +5576,6 @@ impl ErpcClient {
         filter: &Filter,
         mut scheduler: LogScanScheduler,
         mut logs: Vec<Log>,
-        scan: ScanStart,
     ) -> Result<Vec<Log>, RpcError> {
         let mut completed_pages: Vec<(u64, Vec<Log>)> = Vec::new();
         let mut in_flight = FuturesUnordered::new();
@@ -5558,15 +5592,23 @@ impl ErpcClient {
             }
 
             if backoff_until.is_none() {
-                let batch_support = if self.is_json_rpc_batch_supported(chain)
-                    && !self.log_pace(chain).is_paced()
-                {
+                let is_paced = self
+                    .pace(chain, PermitTier::LogScan)
+                    .is_some_and(Pace::is_active);
+                let batch_support = if self.is_json_rpc_batch_supported(chain) && !is_paced {
                     BatchSupport::Enabled
                 } else {
                     BatchSupport::Disabled
                 };
-                while let Some(unit) = scheduler.next_work_unit(batch_support) {
-                    in_flight.push(self.execute_log_work_unit(chain, filter, unit, scan));
+                let most = if is_paced {
+                    PACED_SCAN_CONCURRENCY
+                } else {
+                    usize::MAX
+                };
+                while in_flight.len() < most
+                    && let Some(unit) = scheduler.next_work_unit(batch_support)
+                {
+                    in_flight.push(self.execute_log_work_unit(chain, filter, unit));
                 }
             }
 
@@ -5595,34 +5637,11 @@ impl ErpcClient {
         Ok(logs)
     }
 
-    async fn log_batch_permits(
-        &self,
-        chain: Chain,
-    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>), RpcError> {
-        let closed = |detail| RpcError::RpcCallFailed {
-            chain,
-            method: "eth_getLogs",
-            detail,
-        };
-        let log_permit = self
-            .log_scan_semaphore
-            .acquire()
-            .await
-            .map_err(|err| closed(format!("log scan semaphore closed: {err}")))?;
-        let rpc_permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|err| closed(format!("rpc concurrency semaphore closed: {err}")))?;
-        Ok((log_permit, rpc_permit))
-    }
-
     async fn execute_log_work_unit(
         &self,
         chain: Chain,
         template: &Filter,
         unit: LogWorkUnit,
-        scan: ScanStart,
     ) -> LogUnitOutcome {
         if unit.windows.len() <= 1 {
             let Some(window) = unit.windows.into_iter().next() else {
@@ -5636,12 +5655,10 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(window.from)),
                 to_block: Some(BlockNumberOrTag::Number(window.to)),
             };
-            return match self.request_eth_logs_once(chain, &filter, scan).await {
-                Ok(res) => LogUnitOutcome::Items {
-                    was_batch: LogUnitBatchKind::Single,
-                    results: vec![(window, res)],
-                },
-                Err(err) => LogUnitOutcome::Fatal(err),
+            let res = self.request_eth_logs_once(chain, &filter).await;
+            return LogUnitOutcome::Items {
+                was_batch: LogUnitBatchKind::Single,
+                results: vec![(window, res)],
             };
         }
 
@@ -5669,49 +5686,54 @@ impl ErpcClient {
             }
         }
 
-        let pace = self.log_pace(chain);
-        let calls = u32::try_from(unit.windows.len()).unwrap_or(u32::MAX);
-        let Ok(ticket) = pace.admit(scan, calls).await else {
-            return LogUnitOutcome::Fatal(log_scan_exhausted(chain, None));
-        };
         let send_res = {
-            let _permits = match self.log_batch_permits(chain).await {
-                Ok(permits) => permits,
-                Err(err) => return LogUnitOutcome::Fatal(err),
+            let _log_permit = match self.log_scan_semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: format!("log scan semaphore closed: {err}"),
+                    });
+                }
+            };
+            let _rpc_permit = match self.rpc_semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: format!("rpc concurrency semaphore closed: {err}"),
+                    });
+                }
             };
             batch.send().await
         };
 
-        let mut reply = Reply::default();
-        let outcome = if let Err(err) = send_res {
+        if let Err(err) = send_res {
             let detail = err.to_string();
-            if is_log_rate_limit_error(&detail) {
-                reply.refused = calls;
-            }
-            if let Some(kind) = err.as_transport_err() {
-                reply.retry_after = kind.retry_after();
-            }
-            classify_log_batch_send_error(chain, unit.windows, detail)
-        } else {
-            let mut results = Vec::with_capacity(waiters.len());
-            for (w, waiter) in waiters {
-                let item_res = waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getLogs",
-                    detail: err.to_string(),
-                });
-                reply.count(&item_res);
-                results.push((w, item_res));
-            }
-            LogUnitOutcome::Items {
-                was_batch: LogUnitBatchKind::Batch,
-                results,
-            }
-        };
-        if pace.report(scan, ticket, reply).is_err() {
-            return LogUnitOutcome::Fatal(log_scan_exhausted(chain, None));
+            return classify_log_batch_send_error(chain, unit.windows, detail);
         }
-        outcome
+
+        let mut results = Vec::with_capacity(waiters.len());
+        for (w, waiter) in waiters {
+            let item_res = waiter.await.map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getLogs",
+                detail: err.to_string(),
+            });
+            results.push((w, item_res));
+        }
+        LogUnitOutcome::Items {
+            was_batch: LogUnitBatchKind::Batch,
+            results,
+        }
+    }
+
+    fn hold_back_logs(&self, chain: Chain) {
+        if let Some(pace) = self.pace(chain, PermitTier::LogScan) {
+            pace.on_batch_refused();
+        }
     }
 
     fn apply_log_unit_outcome(
@@ -5739,8 +5761,8 @@ impl ErpcClient {
             }
             LogUnitOutcome::BatchRateLimited { windows, detail } => {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
-                scheduler.on_rate_limit(chain, windows, detail)?;
-                Ok(0)
+                self.hold_back_logs(chain);
+                scheduler.on_rate_limit(chain, windows, detail)
             }
             LogUnitOutcome::BatchTransientTimeout { windows, detail } => {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
@@ -5793,7 +5815,10 @@ impl ErpcClient {
                     }
                     scheduler.on_window_ok(w, count);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_rate_limit_error(&detail) => {
+                // A single request was already repeated for as long as it makes sense.
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if matches!(was_batch, LogUnitBatchKind::Batch) && is_refusal(&detail) =>
+                {
                     unit_err = UnitErrorFlag::HadError;
                     rate_detail = detail;
                     rate_limited.push(w);
@@ -5819,7 +5844,9 @@ impl ErpcClient {
         scheduler.on_unit_finished(unit_err);
         let mut backoff_ms = 0_u64;
         if !rate_limited.is_empty() {
-            scheduler.on_rate_limit(chain, rate_limited, rate_detail)?;
+            self.hold_back_logs(chain);
+            backoff_ms =
+                backoff_ms.max(scheduler.on_rate_limit(chain, rate_limited, rate_detail)?);
         }
         if !timed_out.is_empty() {
             backoff_ms =
@@ -6287,7 +6314,7 @@ impl CodeBatchBudget {
         &self,
         slots: &'a Semaphore,
         chain: Chain,
-    ) -> Result<Option<SemaphorePermit<'a>>, RpcError> {
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, RpcError> {
         self.while_open(slots.acquire())
             .await
             .transpose()
@@ -6391,6 +6418,37 @@ fn push_balanced_multicall_splits(
     }
 }
 
+/// Whether the nodes had no capacity for a call.
+///
+/// If the budgets of so many nodes are used up that the others cannot confirm each other, eRPC calls
+/// it a consensus with too few participants, and older versions do not name the cause. Any named
+/// cause but a rate limit, such as nodes that lack the block, is no matter of waiting.
+fn is_refusal(detail: &str) -> bool {
+    is_log_rate_limit_error(detail)
+        || (detail.contains("not enough participants")
+            && detail
+                .split("Err")
+                .skip(1)
+                .all(|name| name.starts_with("ConsensusLowParticipants")))
+}
+
+/// The node kept refusing a call, so that repeating it makes no sense.
+fn gave_up(chain: Chain, method: &'static str, last: Option<&str>) -> RpcError {
+    let secs = GIVE_UP_AFTER.as_secs();
+    let mut detail = format!(
+        "rate limit: the node refused every such call for {secs} s, or this one {MAX_REFUSALS_PER_CALL} times"
+    );
+    if let Some(last) = last {
+        detail.push_str("; last answer: ");
+        detail.push_str(last);
+    }
+    RpcError::RpcCallFailed {
+        chain,
+        method,
+        detail,
+    }
+}
+
 fn is_batch_payload_limit(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     [
@@ -6408,38 +6466,6 @@ fn is_batch_payload_limit(detail: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
-}
-
-impl Reply {
-    fn count(&mut self, result: &Result<Vec<Log>, RpcError>) {
-        match result {
-            Ok(_) => self.granted = self.granted.saturating_add(1),
-            Err(RpcError::RpcCallFailed { detail, .. }) if is_log_rate_limit_error(detail) => {
-                self.refused = self.refused.saturating_add(1);
-            }
-            // The node looked at the range, so it did not refuse the call itself.
-            Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(detail) => {
-                self.granted = self.granted.saturating_add(1);
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-fn log_scan_exhausted(chain: Chain, last: Option<&RpcError>) -> RpcError {
-    let mut detail = format!(
-        "rate limit: the node refused every eth_getLogs call for {} s",
-        GIVE_UP_AFTER.as_secs()
-    );
-    if let Some(RpcError::RpcCallFailed { detail: last, .. }) = last {
-        detail.push_str("; last answer: ");
-        detail.push_str(last);
-    }
-    RpcError::RpcCallFailed {
-        chain,
-        method: "eth_getLogs",
-        detail,
-    }
 }
 
 fn classify_log_batch_send_error(
@@ -7321,11 +7347,29 @@ mod tests {
     use super::{
         CodeCacheKey, ErpcClient, MAX_CODE_JSON_RPC_BATCH_SIZE, NONCE_CONCURRENT_PROBE_COUNT,
         TIMESTAMP_NARROW_MIDPOINT_PROBES, TIMESTAMP_WIDE_MIDPOINT_PROBES, TimestampProbeStrategy,
-        k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, next_timestamp_probe,
+        is_refusal, k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, next_timestamp_probe,
         push_balanced_multicall_splits, split_owned_chunks,
     };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
     use crate::types::RpcError;
+
+    #[test]
+    fn a_consensus_is_refused_only_for_lack_of_capacity() {
+        for refused in [
+            "code -32005: rate-limit exceeded",
+            "ErrConsensusLowParticipants: not enough participants: [node-a = 9dc1]",
+            "not enough participants: [n/a = ErrUpstreamRateLimitRuleExceeded, node-a = 9dc1]",
+        ] {
+            assert!(is_refusal(refused), "{refused}");
+        }
+        for other in [
+            "not enough participants: [n/a = ErrUpstreamBlockUnavailable]",
+            "not enough participants: [n/a = ErrUpstreamsExhausted, node-a = 9dc1]",
+            "execution reverted",
+        ] {
+            assert!(!is_refusal(other), "{other}");
+        }
+    }
 
     fn unit_hash(height: u64) -> B256 {
         let mut raw = [0_u8; 32];

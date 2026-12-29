@@ -1335,14 +1335,22 @@ async fn concurrent_scans_wait_for_a_shared_rate_limit() {
     // most of them run out of tries.
     let chain = Chain::Base;
     let last_grant = Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let calls = Arc::new(AtomicUsize::new(0));
     let url = spawn_batch_capable_mock(chain, move |req| {
         let last_grant = Arc::clone(&last_grant);
+        let calls = Arc::clone(&calls);
         async move {
             let id = req.get("id").cloned().unwrap_or(Value::Null);
             let now = tokio::time::Instant::now();
             let mut last = last_grant.lock().await;
             if last.is_some_and(|last| now < last + Duration::from_millis(100)) {
-                return rpc_err(&id, -32005, "rate-limit exceeded");
+                // As eRPC words it, depending on how many of its nodes have budget left.
+                let names_the_limit = calls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2);
+                return if names_the_limit {
+                    rpc_err(&id, -32005, "rate-limit exceeded")
+                } else {
+                    rpc_err(&id, -32603, "not enough participants: [node-a = 9dc1]")
+                };
             }
             *last = Some(now);
             let (from, _) = extract_filter_range(&req);
