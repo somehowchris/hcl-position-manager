@@ -50,32 +50,21 @@ fn credentials(url: &Url) -> impl Iterator<Item = Cow<'_, str>> {
         .filter(|part| part.len() >= MIN_CREDENTIAL)
 }
 
-/// Replaces `part` in `text` whatever the case of its ASCII letters is. JSON may write a slash as
-/// `\/`.
-fn redact<'text>(text: Cow<'text, str>, part: &str) -> Cow<'text, str> {
-    let part = part.to_ascii_lowercase();
-    let escaped = part.replace('/', "\\/");
-    [part.as_str(), escaped.as_str()]
-        .into_iter()
-        .fold(text, |text, part| {
-            let mut rest = text.as_ref();
-            let mut shown = String::new();
-            // Changing the case of ASCII letters moves no other byte.
-            while let Some(at) = rest.to_ascii_lowercase().find(part)
-                && let Some((before, found)) = rest.split_at_checked(at)
-                && let Some((_, after)) = found.split_at_checked(part.len())
-            {
-                shown.push_str(before);
-                shown.push_str("<redacted>");
-                rest = after;
-            }
-            if shown.is_empty() {
-                text
-            } else {
-                shown.push_str(rest);
-                Cow::Owned(shown)
-            }
-        })
+/// The rest of `text` if it starts with `part`. The case of ASCII letters does not count, and any
+/// character may be written as JSON escapes it, such as `\/`, `\u002f` or `\u003d`.
+fn after_part<'text>(text: &'text str, part: &str) -> Option<&'text str> {
+    part.chars().try_fold(text, |text, wanted| {
+        text.strip_prefix(|found: char| found.eq_ignore_ascii_case(&wanted))
+            .or_else(|| {
+                let escaped = text.strip_prefix('\\')?;
+                let Some(code) = escaped.strip_prefix('u') else {
+                    return escaped.strip_prefix('/').filter(|_| wanted == '/');
+                };
+                let (code, rest) = code.split_at_checked(4)?;
+                let found = char::from_u32(u32::from_str_radix(code, 16).ok()?)?;
+                found.eq_ignore_ascii_case(&wanted).then_some(rest)
+            })
+    })
 }
 
 /// The reply of an endpoint as text without the credentials of its `url`, for a server or proxy
@@ -84,9 +73,29 @@ fn redact<'text>(text: Cow<'text, str>, part: &str) -> Cow<'text, str> {
 /// Parts of the URL with less than 8 characters stay, since they usually name a network or version.
 #[must_use]
 pub fn hide_credentials<'body>(url: &Url, body: &'body [u8]) -> Cow<'body, str> {
-    credentials(url).fold(String::from_utf8_lossy(body), |text, part| {
-        redact(text, &part)
-    })
+    let text = String::from_utf8_lossy(body);
+    let parts: Vec<_> = credentials(url).collect();
+    let mut shown = String::new();
+    // What is not copied to `shown` yet, and the place in it that is looked at.
+    let (mut kept, mut rest) = (text.as_ref(), text.as_ref());
+    while !rest.is_empty() {
+        let ends = parts.iter().filter_map(|part| after_part(rest, part));
+        if let Some(after) = ends.min_by_key(|after| after.len()) {
+            let passed = kept.len().saturating_sub(rest.len());
+            shown.push_str(kept.get(..passed).unwrap_or_default());
+            shown.push_str("<redacted>");
+            (kept, rest) = (after, after);
+        } else {
+            let mut chars = rest.chars();
+            let _ = chars.next();
+            rest = chars.as_str();
+        }
+    }
+    if shown.is_empty() {
+        return text;
+    }
+    shown.push_str(kept);
+    Cow::Owned(shown)
 }
 
 /// The start of `text`, for logs and messages that quote what an upstream sent.
@@ -193,8 +202,27 @@ mod tests {
             ("QUERY%2Fkey, Query/Key", "<redacted>, <redacted>"),
             ("us/ername:pass+word@", "<redacted>:<redacted>@"),
             ("/v2/ and short", "/v2/ and short"),
+            (
+                r"v2/PATH\u002Fkey\u002b1\u003d\u003d",
+                r"v2/<redacted>\u003d",
+            ),
+            (r"\u0070ath\/key+1\u003D, \u002f", r"<redacted>, \u002f"),
+            (r"PATH\u002gkey+1=, PATH\u00", r"PATH\u002gkey+1=, PATH\u00"),
         ] {
             assert_eq!(hide_credentials(&url, body.as_bytes()), shown);
         }
+    }
+
+    /// A server chooses how often its reply repeats the key. Lowering the case of the rest after every
+    /// match took over a minute for this one.
+    #[test]
+    fn a_long_reply_full_of_credentials_is_read_once() {
+        const MATCHES: usize = 40_000;
+        let url = Url::parse("http://host/v2/0123456789abcdef").unwrap();
+        let body = "0123456789ABCDEF, ".repeat(MATCHES);
+        let started = std::time::Instant::now();
+        let shown = hide_credentials(&url, body.as_bytes());
+        assert_eq!(shown, "<redacted>, ".repeat(MATCHES));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

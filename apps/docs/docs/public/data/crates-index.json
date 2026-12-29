@@ -1343,6 +1343,7 @@
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
         "excerpt",
+        "hide_credentials",
         "is_log_limit_error",
         "is_log_rate_limit_error",
         "partition_multicall_batches",
@@ -1366,7 +1367,7 @@
       "public_api_counts": {
         "consts": 15,
         "enums": 6,
-        "functions": 11,
+        "functions": 12,
         "structs": 11,
         "traits": 0,
         "type_aliases": 0
