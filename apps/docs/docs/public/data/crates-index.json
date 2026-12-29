@@ -909,9 +909,9 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 13,
+        "consts": 14,
         "enums": 22,
-        "functions": 32,
+        "functions": 33,
         "structs": 54,
         "traits": 0,
         "type_aliases": 0
@@ -1402,8 +1402,8 @@
         "derive_holds",
         "earmark_chain_bounds",
         "earmark_key",
-        "final_key",
-        "is_open"
+        "fetch_simulation_prices",
+        "final_key"
       ],
       "key_structs": [
         "AccountingEvaluationInput",
@@ -1423,8 +1423,8 @@
       "public_api_counts": {
         "consts": 11,
         "enums": 8,
-        "functions": 21,
-        "structs": 25,
+        "functions": 22,
+        "structs": 26,
         "traits": 0,
         "type_aliases": 0
       },

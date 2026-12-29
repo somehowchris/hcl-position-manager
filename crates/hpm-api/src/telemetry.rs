@@ -1156,8 +1156,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CompletedHttpSpan, TraceContext, encode_otlp_json_batch, encode_otlp_json_bytes,
-        parse_w3c_traceparent, preferred_wait_secs,
+        CompletedHttpSpan, HeaderMap, HeaderValue, PREFER_HEADER, TraceContext,
+        encode_otlp_json_batch, encode_otlp_json_bytes, parse_w3c_traceparent, preferred_wait_secs,
     };
 
     #[test]
@@ -1171,12 +1171,9 @@ mod tests {
             (&["waiting=9"], None),
             (&[], None),
         ] {
-            let mut headers = axum::http::HeaderMap::new();
+            let mut headers = HeaderMap::new();
             for value in values {
-                let _ = headers.append(
-                    super::PREFER_HEADER,
-                    axum::http::HeaderValue::from_static(value),
-                );
+                let _ = headers.append(PREFER_HEADER, HeaderValue::from_static(value));
             }
             assert_eq!(preferred_wait_secs(&headers), expected, "{values:?}");
         }
