@@ -330,6 +330,43 @@ pub struct SimulationRequest<'a> {
     pub max_call_frames: usize,
 }
 
+impl SimulationRequest<'_> {
+    /// Copies this request into an owned `'static` request when `registry` is `None`.
+    pub(super) fn clone_without_registry(&self) -> Option<SimulationRequest<'static>> {
+        if self.registry.is_some() {
+            return None;
+        }
+        Some(SimulationRequest {
+            plan_id: self.plan_id,
+            header: self.header,
+            block_mode: self.block_mode,
+            beneficiary: self.beneficiary,
+            prevrandao: self.prevrandao,
+            base_l1_fee_config: self.base_l1_fee_config.share(),
+            mandate: self.mandate.clone(),
+            base_currency: self.base_currency,
+            expected_execution_id: self.expected_execution_id,
+            postcondition_enforcement: self.postcondition_enforcement,
+            registry_enforcement: self.registry_enforcement,
+            registry: None,
+            contract_checks: self.contract_checks.clone(),
+            tracked_balances: Vec::from(self.tracked_balances.as_slice()),
+            tracked_allowances: Vec::from(self.tracked_allowances.as_slice()),
+            allowed_spenders: self.allowed_spenders.iter().copied().collect(),
+            allowed_recipients: self.allowed_recipients.iter().copied().collect(),
+            managed_accounts: self.managed_accounts.iter().copied().collect(),
+            void_return_erc20_allowlist: self.void_return_erc20_allowlist.iter().copied().collect(),
+            expected_safe_module: self.expected_safe_module,
+            asset_prices: self.asset_prices.iter().map(|(&k, &v)| (k, v)).collect(),
+            realizable_unwind_override_base: self.realizable_unwind_override_base,
+            health_readings: self.health_readings.clone(),
+            health_probes: self.health_probes.clone(),
+            expected_outputs: self.expected_outputs.clone(),
+            max_call_frames: self.max_call_frames,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_primitives::U256;
