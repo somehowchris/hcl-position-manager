@@ -1122,21 +1122,68 @@ fn optimal_compound_cadence_finds_exact_global_optimum_high_apr() -> TestResult 
         res.optimal_compounds_per_year
     );
 
-    // Exhaustive verification across ALL 1..=8_760 confirms no integer cadence beats `optimal_net_apy_bps`,
+    // Exhaustive verification across ALL 0..=8_760 confirms no integer cadence beats `optimal_net_apy_bps`,
     // AND verifies a >400% APR case (`50_000 bps`, where inflection point `n_infl > 1`) matches brute-force!
-    for (p, apr, gas) in [
+    let cases = [
         (u(2_000_000), u(20_000), u(1)),
         (u(10_000_000), u(50_000), u(100)),
-    ] {
-        let opt = optimal_compound_cadence(p, apr, u(0), gas).map_err(|e| e.to_string())?;
-        let mut brute_max_bps = U256::ZERO;
-        for n in 0u64..=MAX_COMPOUNDS_PER_YEAR {
-            let candidate =
-                compound_apy_bps(p, apr, u(0), gas, u(u128::from(n))).map_err(|e| e.to_string())?;
-            if candidate > brute_max_bps {
-                brute_max_bps = candidate;
+    ];
+    let total_n = MAX_COMPOUNDS_PER_YEAR.saturating_add(1);
+    let workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 16);
+    let workers_u64 = u64::try_from(workers).unwrap_or(2);
+    let chunk = total_n.div_ceil(workers_u64).max(1);
+
+    let mut brute_max = [U256::ZERO; 2];
+    let sweep_err: Option<String> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers_u64 {
+            let start = w.saturating_mul(chunk);
+            if start > MAX_COMPOUNDS_PER_YEAR {
+                break;
+            }
+            let end = start
+                .saturating_add(chunk)
+                .saturating_sub(1)
+                .min(MAX_COMPOUNDS_PER_YEAR);
+            handles.push(scope.spawn(move || -> Result<[U256; 2], String> {
+                let mut local = [U256::ZERO; 2];
+                for (slot, &(p, apr, gas)) in local.iter_mut().zip(cases.iter()) {
+                    let mut best = U256::ZERO;
+                    for n in start..=end {
+                        let candidate = compound_apy_bps(p, apr, u(0), gas, u(u128::from(n)))
+                            .map_err(|e| e.to_string())?;
+                        if candidate > best {
+                            best = candidate;
+                        }
+                    }
+                    *slot = best;
+                }
+                Ok(local)
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(local)) => {
+                    for (dst, val) in brute_max.iter_mut().zip(local.iter()) {
+                        if *val > *dst {
+                            *dst = *val;
+                        }
+                    }
+                }
+                Ok(Err(err)) => return Some(err),
+                Err(_) => return Some("compound cadence sweep worker panicked".to_owned()),
             }
         }
+        None
+    });
+    if let Some(err) = sweep_err {
+        return Err(err);
+    }
+
+    for (&(p, apr, gas), &brute_max_bps) in cases.iter().zip(brute_max.iter()) {
+        let opt = optimal_compound_cadence(p, apr, u(0), gas).map_err(|e| e.to_string())?;
         ensure!(
             opt.optimal_net_apy_bps == brute_max_bps,
             "global optimum mismatch for p={p}, apr={apr}, gas={gas}: got {} bps @ {}, brute max={brute_max_bps} bps",
