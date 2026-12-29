@@ -337,7 +337,7 @@ async fn canonical_tip_seeds_the_journal_and_reuses_the_verified_snapshot() {
 }
 
 #[tokio::test]
-async fn same_tip_reconciles_pending_deltas_and_rejects_an_orphaned_baseline() {
+async fn same_tip_reconciles_pending_deltas_and_never_serves_an_orphaned_baseline() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).unwrap();
     let (base, _) = store
@@ -358,7 +358,24 @@ async fn same_tip_reconciles_pending_deltas_and_rejects_an_orphaned_baseline() {
 
     let mut orphan = snapshot_at(tip).unwrap();
     orphan.header.block_hash = B256Bytes::from(hash(tip, START));
-    let _ = store.set_active_snapshot_in_memory(CHAIN, orphan).unwrap();
+    let orphaned = || {
+        store
+            .set_active_snapshot_in_memory(CHAIN, orphan.clone())
+            .unwrap()
+    };
+    // The snapshot on disk is on the journaled chain and takes the orphan's place.
+    let _ = orphaned();
+    let recovered = engine.sync_to_block(CHAIN, tip).await.unwrap();
+    let bytes = |snapshot: &PoolSnapshot| snapshot.to_rkyv_bytes().unwrap().to_vec();
+    let active = store.active_snapshot(CHAIN).unwrap();
+    for served in [&recovered.snapshot, &active] {
+        assert_eq!(bytes(served), bytes(&report.snapshot));
+    }
+
+    // An orphan on disk as well leaves nothing to recover from.
+    let _ = orphaned();
+    let latest = format!("snapshots/latest-chain-{}.rkyv", CHAIN.chain_id().0);
+    orphan.write_rkyv_file(&dir.path().join(latest)).unwrap();
     assert!(refused(&engine.sync_to_block(CHAIN, tip).await));
 }
 

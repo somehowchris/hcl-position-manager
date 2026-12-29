@@ -10265,6 +10265,335 @@ async fn w3_reorg_crash_recovery_updates_latest_and_purges_history_ts_cache() {
     assert_eq!(recovered.header.block_hash, B256Bytes::from(b100.hash));
 }
 
+/// A constant-product pool with a `Sync` in every block above 100 and a constant ERC-4626 vault, on
+/// an old branch up to block 102 and a new branch that leaves it after block 100.
+struct ReorgAfterBlock100 {
+    state: Arc<RwLock<MockRpcState>>,
+    client: ErpcClient,
+    new_branch: Vec<MockBlock>,
+    new_logs: Vec<MockLogEntry>,
+}
+
+const REORG_POOL: Address = address!("0000000000000000000000000000000000009001");
+const REORG_VAULT: Address = address!("0000000000000000000000000000000000009002");
+const REORG_WETH: Address = address!("4200000000000000000000000000000000000006");
+const REORG_USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper over a deterministic mock chain"
+)]
+impl ReorgAfterBlock100 {
+    async fn start() -> Self {
+        let mut mock = MockRpcState::default();
+        for address in [REORG_POOL, REORG_VAULT] {
+            mock.code_by_addr
+                .insert(address, vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00]);
+        }
+        // Answers for the zero hash hold at every block.
+        let amount = U256::from(5_000_000_000u64).abi_encode();
+        for (target, calldata) in [
+            (REORG_VAULT, erc4626_abi::totalAssetsCall {}.abi_encode()),
+            (REORG_VAULT, erc20_abi::totalSupplyCall {}.abi_encode()),
+            (
+                REORG_USDC,
+                erc20_abi::balanceOfCall {
+                    account: REORG_VAULT,
+                }
+                .abi_encode(),
+            ),
+        ] {
+            mock.set_call_ok(B256::ZERO, target, calldata, amount.clone());
+        }
+        let b100 = synthetic_block(100, 0x10, B256::repeat_byte(0x09), 1_750_000_000);
+        mock.set_call_ok(
+            b100.hash,
+            REORG_POOL,
+            uni_v2_abi::getReservesCall {}.abi_encode(),
+            uni_v2_abi::getReservesCall::abi_encode_returns(&uni_v2_abi::getReservesReturn {
+                reserve0: Uint::<112, 2>::from(1_000_000_000u128),
+                reserve1: Uint::<112, 2>::from(2_000_000_000u128),
+                blockTimestampLast: 1_750_000_000,
+            }),
+        );
+        mock.put_block(b100.clone());
+        let branch = |first_byte: u8, blocks: u64, step: u128| {
+            let mut parent = b100.clone();
+            let mut out = (Vec::new(), Vec::new());
+            for (offset, number) in (101..101 + blocks).enumerate() {
+                let offset = u8::try_from(offset).unwrap();
+                let block = synthetic_block(
+                    number,
+                    first_byte + offset,
+                    parent.hash,
+                    parent.timestamp + 2,
+                );
+                out.1.push(MockLogEntry {
+                    block_number: number,
+                    block_hash: block.hash,
+                    tx_hash: B256::repeat_byte(first_byte + offset),
+                    tx_index: 0,
+                    log_index: 0,
+                    address: REORG_POOL,
+                    topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                    data: uni_v2_abi::Sync {
+                        reserve0: Uint::from(1_000_000_000 + step * u128::from(offset + 1)),
+                        reserve1: Uint::from(2_000_000_000 - step * u128::from(offset + 1)),
+                    }
+                    .encode_data(),
+                });
+                parent = block.clone();
+                out.0.push(block);
+            }
+            out
+        };
+        let (old_branch, old_logs) = branch(0x11, 2, 1_000);
+        let (new_branch, new_logs) = branch(0x21, 6, 777);
+        for block in old_branch {
+            mock.put_block(block);
+        }
+        mock.logs = old_logs;
+        let state = Arc::new(RwLock::new(mock));
+        let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+            .await
+            .unwrap();
+        Self {
+            state,
+            client,
+            new_branch,
+            new_logs,
+        }
+    }
+
+    async fn store_at_block_100(&self, dir: &TempDir) -> IndexerStore {
+        let token = |address, custody_kind| TokenSeed {
+            address,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        };
+        let header = self
+            .client
+            .fetch_snapshot_header(Chain::Base, alloy_eips::BlockNumberOrTag::Number(100))
+            .await
+            .unwrap();
+        let hydrated = hydrate_pool_snapshot(
+            &self.client,
+            &header,
+            &HydrationConfig::new(Chain::Base),
+            &[
+                token(REORG_WETH, CustodyKind::FungibleErc20),
+                token(REORG_USDC, CustodyKind::FungibleErc20),
+                token(REORG_VAULT, CustodyKind::VaultShare),
+            ],
+            &[
+                PoolSeed::UniV2 {
+                    address: REORG_POOL,
+                    token0: REORG_WETH,
+                    token1: REORG_USDC,
+                    fee_bps: 30,
+                    gas_overhead: 90_000,
+                    expected_codehash: None,
+                },
+                PoolSeed::Erc4626 {
+                    vault: REORG_VAULT,
+                    asset: REORG_USDC,
+                    share: REORG_VAULT,
+                    entry_fee_bps: 0,
+                    exit_fee_bps: 0,
+                    pause_state: VaultPauseState::Active,
+                    expected_codehash: None,
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let _ = store
+            .publish_snapshot(Chain::Base, PoolSnapshot::clone(hydrated.snapshot.as_ref()))
+            .unwrap();
+        store
+    }
+
+    /// Makes the new branch canonical.
+    fn switch_branch(&self) {
+        let mut mock = self.state.write();
+        for block in &self.new_branch {
+            mock.put_block(block.clone());
+        }
+        mock.logs.clone_from(&self.new_logs);
+    }
+
+    fn new_block(&self, number: u64) -> B256 {
+        self.new_branch
+            .iter()
+            .find(|block| block.number == number)
+            .unwrap()
+            .hash
+    }
+
+    async fn sync(&self, store: &IndexerStore, target: u64) -> Result<Vec<u8>, IndexerError> {
+        self.sync_in_mode(store, target, NonLogRefreshMode::EveryBlock)
+            .await
+    }
+
+    /// Windows of [`NonLogRefreshMode::PublishedBlockOnly`] are two blocks long.
+    async fn sync_in_mode(
+        &self,
+        store: &IndexerStore,
+        target: u64,
+        mode: NonLogRefreshMode,
+    ) -> Result<Vec<u8>, IndexerError> {
+        let mut engine = DeltaSyncEngine::new(&self.client, store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(mode);
+        if mode == NonLogRefreshMode::PublishedBlockOnly {
+            engine = engine.with_snapshot_checkpoint_cadence_blocks(2);
+        }
+        let report = engine.sync_to_block(Chain::Base, target).await?;
+        Ok(report.snapshot.to_rkyv_bytes().unwrap().to_vec())
+    }
+
+    /// The snapshot at `block` of a store that never saw the old branch.
+    async fn clean_snapshot(&self, block: u64) -> Vec<u8> {
+        let dir = TempDir::new().unwrap();
+        let store = self.store_at_block_100(&dir).await;
+        self.sync(&store, block).await.unwrap()
+    }
+}
+
+/// A sync that rolls the journal back and then fails leaves the snapshot of the abandoned branch
+/// in memory. The next sync in the same process must not replay the new branch onto it.
+#[tokio::test]
+async fn a_failed_sync_after_a_rollback_does_not_block_the_next_one() {
+    for unreadable in 101..=106 {
+        let chain = ReorgAfterBlock100::start().await;
+        let dir = TempDir::new().unwrap();
+        let store = chain.store_at_block_100(&dir).await;
+        chain.sync(&store, 102).await.unwrap();
+        chain.switch_branch();
+
+        let total_assets = erc4626_abi::totalAssetsCall {}.abi_encode();
+        let pinned = (chain.new_block(unreadable), REORG_VAULT, total_assets);
+        chain
+            .state
+            .write()
+            .call_responses
+            .insert(pinned.clone(), (false, Vec::new()));
+        chain.sync(&store, 106).await.unwrap_err();
+        let tip = store.journal().latest_block(Chain::Base).unwrap().unwrap();
+        assert_eq!(tip.block_number, unreadable - 1);
+        let active = store.active_snapshot(Chain::Base).unwrap();
+        assert_eq!(active.header.block_number, 102, "nothing was published");
+
+        chain.state.write().call_responses.remove(&pinned);
+        let recovered = chain.sync(&store, 106).await;
+        assert!(
+            recovered.is_ok(),
+            "sync after a failure at block {unreadable}: {recovered:?}"
+        );
+        assert!(recovered.unwrap() == chain.clean_snapshot(106).await);
+    }
+}
+
+/// The same with windows of blocks: the replacement branch is committed up to a window end below, at
+/// or above the height of the abandoned tip before the state of every later block fails to load.
+#[tokio::test]
+async fn a_failed_window_after_a_rollback_does_not_block_the_next_one() {
+    let mode = NonLogRefreshMode::PublishedBlockOnly;
+    for (first_unreadable, committed) in [(101, 100), (103, 102), (105, 104)] {
+        let chain = ReorgAfterBlock100::start().await;
+        let dir = TempDir::new().unwrap();
+        let store = chain.store_at_block_100(&dir).await;
+        chain.sync_in_mode(&store, 102, mode).await.unwrap();
+        chain.switch_branch();
+
+        let total_assets = erc4626_abi::totalAssetsCall {}.abi_encode();
+        let pinned: Vec<_> = (first_unreadable..=106)
+            .map(|number| (chain.new_block(number), REORG_VAULT, total_assets.clone()))
+            .collect();
+        for call in &pinned {
+            let mut state = chain.state.write();
+            let _ = state
+                .call_responses
+                .insert(call.clone(), (false, Vec::new()));
+        }
+        chain.sync_in_mode(&store, 106, mode).await.unwrap_err();
+        let tip = store.journal().latest_block(Chain::Base).unwrap().unwrap();
+        assert_eq!(tip.block_number, committed);
+
+        for call in &pinned {
+            let _ = chain.state.write().call_responses.remove(call);
+        }
+        let recovered = chain.sync_in_mode(&store, 106, mode).await;
+        assert!(
+            recovered.is_ok(),
+            "sync after blocks up to {committed} were replaced: {recovered:?}"
+        );
+        assert!(recovered.unwrap() == chain.clean_snapshot(106).await);
+    }
+}
+
+/// Cutting the journal and purging what was discovered in the cut blocks are separate commits.
+#[tokio::test]
+async fn a_rollback_that_stops_before_the_purge_is_finished_later() {
+    for reopen in [false, true] {
+        let chain = ReorgAfterBlock100::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut store = chain.store_at_block_100(&dir).await;
+        chain.sync(&store, 102).await.unwrap();
+        let factory = Address::repeat_byte(0xFA);
+        store
+            .set_factory_watermark(Chain::Base, factory, 102)
+            .unwrap();
+        let old_branch_pool = hpm_indexer::PersistedDiscoveredPool {
+            discovered_block: 101,
+            factory_address: AddressBytes::from(factory),
+            fee_cap_ppm: 0,
+            seed: hpm_indexer::ArchivedPoolSeedPayload::from_seed(&PoolSeed::UniV2 {
+                address: Address::repeat_byte(0xAB),
+                token0: REORG_WETH,
+                token1: REORG_USDC,
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            }),
+        };
+        store
+            .upsert_discovered_pools(Chain::Base, &[old_branch_pool])
+            .unwrap();
+
+        // The rollback cuts the journal and then fails to replace the published snapshot.
+        chain.switch_branch();
+        let latest = dir.path().join("snapshots/latest-chain-8453.rkyv");
+        let aside = dir.path().join("aside.rkyv");
+        std::fs::rename(&latest, &aside).unwrap();
+        std::fs::create_dir_all(latest.join("in-the-way")).unwrap();
+        chain.sync(&store, 101).await.unwrap_err();
+        let tip = store.journal().latest_block(Chain::Base).unwrap().unwrap();
+        assert_eq!(tip.block_number, 100, "the journal was cut");
+        std::fs::remove_dir_all(&latest).unwrap();
+        std::fs::rename(&aside, &latest).unwrap();
+
+        if reopen {
+            drop(store);
+            store = IndexerStore::open(dir.path()).unwrap();
+        } else {
+            chain.sync(&store, 100).await.unwrap();
+        }
+        let watermark = store.get_factory_watermark(Chain::Base, factory).unwrap();
+        assert_eq!(watermark, Some(100), "reopen: {reopen}");
+        let pools = store.load_discovered_pools(Chain::Base).unwrap();
+        assert!(pools.is_empty(), "reopen: {reopen}, kept {pools:?}");
+        assert_eq!(
+            chain.sync(&store, 106).await.unwrap(),
+            chain.clean_snapshot(106).await
+        );
+    }
+}
+
 #[tokio::test]
 async fn w3_balancer_stable_erc4626_max_deposit_univ4_emitter_dynamic_fee_and_clmm_tvl() {
     let mut mock = MockRpcState::default();
