@@ -4466,6 +4466,46 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
     }
 }
 
+/// eRPC stops waiting for more votes soon after the first answer by default. With nodes of unequal
+/// speed the second vote then comes too late and the call fails, although two nodes would agree.
+#[test]
+fn shipped_gateways_wait_a_second_for_slower_votes() {
+    for (path, config) in [
+        (
+            "infra/erpc/erpc.yaml",
+            include_str!("../../../infra/erpc/erpc.yaml"),
+        ),
+        (
+            "infra/k8s/base/03-erpc.yaml",
+            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
+        ),
+        (
+            "infra/helm/hpm-stack/templates/erpc.yaml",
+            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
+        ),
+    ] {
+        // The local two-node smoke network in the Helm template has no slower third vote.
+        let votes: Vec<&str> = config
+            .split("maxParticipants: 3")
+            .skip(1)
+            .filter_map(|rest| rest.split("punishMisbehavior:").next())
+            .collect();
+        assert_eq!(votes.len(), 4, "{path}");
+        for rule in votes {
+            for setting in [
+                "agreementThreshold: 2",
+                "maxWaitOnResult: 1s",
+                "maxWaitOnEmpty: 1s",
+            ] {
+                assert!(
+                    rule.lines().any(|line| line.trim() == setting),
+                    "{path}: {setting}"
+                );
+            }
+        }
+    }
+}
+
 /// eRPC 0.5.0 does not ask a node again once its rate limit has refused the call. With only nodes
 /// that have the block left to ask, a third or fourth attempt just delays the refusal.
 #[test]

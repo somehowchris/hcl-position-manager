@@ -227,6 +227,10 @@ projects:
               agreementThreshold: 2
               disputeBehavior: "returnError"
               lowParticipantsBehavior: "returnError"
+              # Give slower nodes 1 s to vote after the first answer. By default the wait follows the
+              # typical response time and starts at 5 ms, so the second vote often comes too late.
+              maxWaitOnResult: 1s
+              maxWaitOnEmpty: 1s
               punishMisbehavior:
                 disputeThreshold: 5
                 disputeWindow: "10m"
@@ -260,6 +264,8 @@ projects:
               agreementThreshold: 2
               disputeBehavior: "returnError"
               lowParticipantsBehavior: "returnError"
+              maxWaitOnResult: 1s
+              maxWaitOnEmpty: 1s
               punishMisbehavior:
                 disputeThreshold: 5
                 disputeWindow: "10m"
@@ -293,6 +299,8 @@ projects:
               agreementThreshold: 2
               disputeBehavior: "returnError"
               lowParticipantsBehavior: "returnError"
+              maxWaitOnResult: 1s
+              maxWaitOnEmpty: 1s
               punishMisbehavior:
                 disputeThreshold: 5
                 disputeWindow: "10m"
@@ -326,6 +334,8 @@ projects:
               agreementThreshold: 2
               disputeBehavior: "returnError"
               lowParticipantsBehavior: "returnError"
+              maxWaitOnResult: 1s
+              maxWaitOnEmpty: 1s
               punishMisbehavior:
                 disputeThreshold: 5
                 disputeWindow: "10m"
