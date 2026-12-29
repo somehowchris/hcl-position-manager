@@ -466,6 +466,7 @@ pub(crate) struct WalletLogFootprint {
 
 /// One history attempt's causal probe maps. Both ledgers keep their original order
 /// within a block, so the last NFT transfer determines ownership at that height.
+#[derive(Clone)]
 pub(crate) struct CheckpointFootprints<'a> {
     source: &'a WalletLogFootprint,
     ordered: bool,
@@ -3746,16 +3747,17 @@ fn extract_aave_v4_legs(
     }
 }
 
-struct BoundedIndexed<F, T> {
-    queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)>,
+struct BoundedIndexed<F, T, I> {
+    queued: std::iter::Enumerate<I>,
     active: Vec<(usize, std::pin::Pin<Box<F>>)>,
     completed: Vec<(usize, T)>,
 }
 
-impl<F, T> Future for BoundedIndexed<F, T>
+impl<F, T, I> Future for BoundedIndexed<F, T, I>
 where
     T: Unpin,
     F: Future<Output = Result<T, IndexerError>>,
+    I: Iterator<Item = std::pin::Pin<Box<F>>> + Unpin,
 {
     type Output = Result<Vec<T>, IndexerError>;
 
@@ -3788,7 +3790,7 @@ where
                 Ok(val) => this.completed.push((idx, val)),
                 Err(err) => return std::task::Poll::Ready(Err(err)),
             }
-            if let Some(next_item) = this.queued.pop_front() {
+            if let Some(next_item) = this.queued.next() {
                 this.active.push(next_item);
             }
         }
@@ -3803,20 +3805,26 @@ where
     T: Unpin,
     F: Future<Output = Result<T, IndexerError>>,
 {
-    let limit = concurrency.max(1);
-    let mut queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)> = futures
-        .into_iter()
-        .enumerate()
-        .map(|(idx, fut)| (idx, Box::pin(fut)))
-        .collect();
-    let active_cap = limit.min(queued.len());
-    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(active_cap);
-    for _ in 0..active_cap {
-        if let Some(item) = queued.pop_front() {
-            active.push(item);
-        }
-    }
-    let total = active.len().saturating_add(queued.len());
+    // Keep eager construction for callers whose iterators only live until this call.
+    let pinned: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    run_bounded_indexed_lazy(concurrency, pinned)
+}
+
+/// Construct futures in input order only as slots open, even if they finish out of order.
+pub(crate) fn run_bounded_indexed_lazy<F, T, I>(
+    concurrency: usize,
+    futures: I,
+) -> impl Future<Output = Result<Vec<T>, IndexerError>>
+where
+    T: Unpin,
+    F: Future<Output = Result<T, IndexerError>>,
+    I: IntoIterator<Item = std::pin::Pin<Box<F>>>,
+    I::IntoIter: ExactSizeIterator + Unpin,
+{
+    let futures = futures.into_iter();
+    let total = futures.len();
+    let mut queued = futures.enumerate();
+    let active = queued.by_ref().take(concurrency.max(1)).collect();
     BoundedIndexed {
         queued,
         active,

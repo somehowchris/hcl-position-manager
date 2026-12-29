@@ -10947,6 +10947,21 @@ async fn w3_history_checkpoint_fingerprint_includes_scan_from_for_wider_lookback
             .any(|b| b.contract == early_token && b.quantity == Known::Known(U256::from(7_777u64))),
         "wider lookback must NOT serve incomplete narrow-scan checkpoint cache!"
     );
+
+    // The deferred probe must persist the newly computed fingerprint, never
+    // the rejected narrow one. The next wide request should hit both rows.
+    let warm = reconstruct_wallet_history(&client, &registry, &store, &wide_req)
+        .await
+        .unwrap();
+    assert!(
+        warm.checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+    assert_eq!(
+        warm.checkpoints.last().unwrap().balances,
+        wide_cp2000.balances
+    );
 }
 
 #[test]
