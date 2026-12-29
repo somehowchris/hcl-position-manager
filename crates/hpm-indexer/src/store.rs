@@ -3536,10 +3536,12 @@ impl IndexerStore {
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
-        let records = refresh_meta_records(seeds);
+        let mut records = refresh_meta_records(seeds);
         if records.is_empty() {
             return Ok(());
         }
+        // Many UniV4 pools share a manager and StateView. Keep differing writes in seed order.
+        records.dedup();
 
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin refresh meta write: {e}")))
@@ -7542,6 +7544,59 @@ mod cursor_tests {
         assert_eq!(wms.get(&f3), Some(&110));
         let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
         assert_eq!(pending_blocks, vec![110]);
+    }
+
+    #[test]
+    fn refresh_meta_preserves_last_view_for_shared_univ4_managers() {
+        use super::{PoolRefreshMeta, PoolSeed};
+        use hpm_pool_state::{HookPolicy, UniV4PoolKey};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let manager = Address::repeat_byte(0x41);
+        let same_view_manager = Address::repeat_byte(0x42);
+        let updated_manager = Address::repeat_byte(0x43);
+        let view_a = Address::repeat_byte(0x51);
+        let view_b = Address::repeat_byte(0x52);
+        let pool = |token, pool_manager, state_view| PoolSeed::UniV4 {
+            pool_manager,
+            state_view,
+            pool_key: UniV4PoolKey {
+                currency0: Address::repeat_byte(1).into(),
+                currency1: Address::repeat_byte(token).into(),
+                fee: 500,
+                tick_spacing: 10,
+                hooks: Address::ZERO.into(),
+            },
+            hook_policy: HookPolicy::Hookless,
+            tick_window_words: 1,
+            expected_codehash: None,
+        };
+        let seeds = [
+            pool(2, manager, view_a),
+            pool(3, manager, view_a),
+            pool(4, manager, view_b),
+            pool(5, manager, view_a),
+            pool(6, same_view_manager, view_a),
+            pool(7, updated_manager, view_a),
+            pool(8, updated_manager, view_b),
+            pool(9, manager, view_a),
+        ];
+        store
+            .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
+            .unwrap();
+
+        let meta = store.load_all_refresh_meta(Chain::Base).unwrap();
+        let expected: super::HashMap<_, _> = super::refresh_meta_from_seeds(&seeds).collect();
+        assert_eq!(meta, expected);
+        assert_eq!(
+            meta.get(&manager),
+            Some(&PoolRefreshMeta::UniV4StateView(view_a))
+        );
+        assert_eq!(
+            meta.get(&updated_manager),
+            Some(&PoolRefreshMeta::UniV4StateView(view_b))
+        );
     }
 
     #[test]
