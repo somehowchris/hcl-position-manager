@@ -2205,19 +2205,20 @@ struct ResolvedAmmAdmissionParams {
     kind_params: ResolvedPoolKindParams,
 }
 
-/// Maximum candidate batch size resolved via zero-allocation single-pass token lookup before
-/// building a full `HashMap<AddressBytes, TokenId>` over `snapshot.tokens`.
+/// Up to 16 two-token pools fit in the inline lookup.
 const SMALL_TOKEN_RESOLVE_BATCH_LIMIT: usize = 16;
 
 struct BatchTokenLookup {
-    small: SmallVec<[(AddressBytes, TokenId); 32]>,
-    full: Option<HashMap<AddressBytes, TokenId>>,
+    small: SmallVec<[(AddressBytes, TokenId); 2 * SMALL_TOKEN_RESOLVE_BATCH_LIMIT]>,
+    // Only the first two addresses of each candidate can be queried. A missing
+    // token stays unresolved until admission supplies its metadata and ID.
+    large: Option<HashMap<AddressBytes, Option<TokenId>>>,
 }
 
 impl BatchTokenLookup {
     fn get(&self, target: AddressBytes) -> Option<TokenId> {
-        if let Some(map) = self.full.as_ref() {
-            return map.get(&target).copied();
+        if let Some(map) = self.large.as_ref() {
+            return map.get(&target).copied().flatten();
         }
         self.small
             .iter()
@@ -2226,8 +2227,8 @@ impl BatchTokenLookup {
     }
 
     fn insert(&mut self, target: AddressBytes, id: TokenId) {
-        if let Some(map) = self.full.as_mut() {
-            map.insert(target, id);
+        if let Some(map) = self.large.as_mut() {
+            map.insert(target, Some(id));
             return;
         }
         if !self.small.iter().any(|&(addr, _)| addr == target) {
@@ -2236,69 +2237,70 @@ impl BatchTokenLookup {
     }
 }
 
+// A 256-byte bitset of the low 11 address bits rejects most unrelated rows.
+// A set bit only permits a full address comparison, including on collisions.
+fn token_suffix_bit(address: AddressBytes) -> (usize, u8) {
+    (usize::from(address.0[19]), 1 << (address.0[18] & 7))
+}
+
 fn build_batch_token_lookup(
     snapshot: &PoolSnapshot,
     records: &[(&DiscoveredEntityRecord, Option<PoolVenueMeta>)],
     candidates: &[usize],
 ) -> BatchTokenLookup {
-    if candidates.len() <= SMALL_TOKEN_RESOLVE_BATCH_LIMIT {
-        let mut distinct: SmallVec<[AddressBytes; 32]> = SmallVec::new();
-        for &rec_idx in candidates {
-            if let Some(&(record, _)) = records.get(rec_idx)
-                && let hpm_exex_core::DiscoveredEntityKind::AmmPool { tokens, .. } = &record.entity
-                && let (Some(&t0), Some(&t1)) = (tokens.first(), tokens.get(1))
-            {
-                if !distinct.contains(&t0) {
-                    distinct.push(t0);
-                }
-                if !distinct.contains(&t1) {
-                    distinct.push(t1);
-                }
-            }
-        }
-
-        let mut resolved: SmallVec<[(AddressBytes, TokenId); 32]> = SmallVec::new();
-        let mut found: SmallVec<[bool; 32]> = SmallVec::new();
-        found.resize(distinct.len(), false);
-        let mut remaining = distinct.len();
-
-        if remaining > 0 {
-            for (idx, meta) in snapshot.tokens.iter().enumerate() {
-                for (pos, &wanted) in distinct.iter().enumerate() {
-                    if let Some(seen) = found.get_mut(pos)
-                        && !*seen
-                        && meta.address == wanted
-                    {
-                        if let Ok(id) = u32::try_from(idx) {
-                            resolved.push((wanted, TokenId(id)));
-                        }
-                        *seen = true;
-                        remaining = remaining.saturating_sub(1);
-                        break;
-                    }
-                }
-                if remaining == 0 {
-                    break;
-                }
-            }
-        }
-        return BatchTokenLookup {
-            small: resolved,
-            full: None,
-        };
-    }
-
-    let mut token_index: HashMap<AddressBytes, TokenId> =
-        HashMap::with_capacity(snapshot.tokens.len().saturating_add(candidates.len()));
-    for (idx, meta) in snapshot.tokens.iter().enumerate() {
-        if let Ok(id) = u32::try_from(idx) {
-            token_index.entry(meta.address).or_insert(TokenId(id));
-        }
-    }
-    BatchTokenLookup {
+    let mut pending: SmallVec<[AddressBytes; 2 * SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> =
+        SmallVec::new();
+    let mut lookup = BatchTokenLookup {
         small: SmallVec::new(),
-        full: Some(token_index),
+        large: (candidates.len() > SMALL_TOKEN_RESOLVE_BATCH_LIMIT)
+            .then(|| HashMap::with_capacity(candidates.len().saturating_mul(2))),
+    };
+    let mut suffixes = [0u8; 256];
+    for &rec_idx in candidates {
+        if let Some(&(record, _)) = records.get(rec_idx)
+            && let hpm_exex_core::DiscoveredEntityKind::AmmPool { tokens, .. } = &record.entity
+            && let [t0, t1, ..] = tokens.as_slice()
+        {
+            for &token in [t0, t1] {
+                let (byte, bit) = token_suffix_bit(token);
+                if let Some(mask) = suffixes.get_mut(byte) {
+                    *mask |= bit;
+                }
+                if let Some(map) = &mut lookup.large {
+                    map.insert(token, None);
+                } else if !pending.contains(&token) {
+                    pending.push(token);
+                }
+            }
+        }
     }
+
+    // Scan in snapshot order. Resolve each requested address exactly once,
+    // even if the snapshot contains duplicates or its load-time index is stale.
+    let mut remaining = lookup.large.as_ref().map_or(pending.len(), HashMap::len);
+    for (idx, meta) in snapshot.tokens.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let (byte, bit) = token_suffix_bit(meta.address);
+        if suffixes.get(byte).is_some_and(|mask| mask & bit == 0) {
+            continue;
+        }
+        let Ok(id) = u32::try_from(idx) else { break };
+        if let Some(map) = &mut lookup.large {
+            let Some(slot @ None) = map.get_mut(&meta.address) else {
+                continue;
+            };
+            *slot = Some(TokenId(id));
+        } else {
+            let Some(pos) = pending.iter().position(|&addr| addr == meta.address) else {
+                continue;
+            };
+            lookup.small.push((pending.swap_remove(pos), TokenId(id)));
+        }
+        remaining = remaining.saturating_sub(1);
+    }
+    lookup
 }
 
 fn update_bitmaps_after_append(
@@ -3615,7 +3617,7 @@ mod tests {
         assert_eq!(snap.bitmaps, PoolBitmaps::from_csr(&snap.csr));
         snap.validate_invariants().expect("small batch invariants");
 
-        // 3. Large batch (> 16 -> Full HashMap token lookup + heap edge sort in CSR append).
+        // 3. Large batch (> 16 -> candidate HashMap token lookup + heap edge sort in CSR append).
         let mut large_owned = Vec::new();
         for k in 0u32..22 {
             let tok_extra = make_addr(0x21, k);
@@ -3856,6 +3858,95 @@ mod tests {
                 trust_tier: tier,
             },
             pool_params: params,
+        }
+    }
+
+    #[test]
+    fn batch_token_lookup_resolves_first_exact_match_and_reuses_insertions() {
+        use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+
+        // These addresses share all 11 suffix bits. The first row is a
+        // collision, the second and third disagree, and the last was appended
+        // after the snapshot's address index was built.
+        let decoy = diff_test_addr(0x10, 0);
+        let first = diff_test_addr(0x20, 0);
+        let late = diff_test_addr(0x30, 0);
+        let token = |addr: Address, decimals| TokenMeta {
+            address: addr.into(),
+            decimals,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 123,
+        };
+        let record = |a, b| {
+            diff_test_amm_record(
+                diff_test_addr(0x70, 1),
+                PoolKindTag::UniV2,
+                a,
+                b,
+                DiscoveryTrustTier::RegistryVerified,
+                DiscoveredPoolParams::default(),
+            )
+        };
+        let mut pair = record(first, Address::ZERO);
+        let mut short = record(decoy, late);
+        let mut other = record(decoy, first);
+        if let DiscoveredEntityKind::AmmPool { tokens, .. } = &mut pair.entity {
+            tokens.push(decoy.into());
+        }
+        if let DiscoveredEntityKind::AmmPool { tokens, .. } = &mut short.entity {
+            tokens.truncate(1);
+        }
+        other.entity = DiscoveredEntityKind::GovernanceOrTimelock {
+            address: decoy.into(),
+            min_delay_secs: 0,
+        };
+        let shared = record(late, first);
+        let refs = [
+            (&pair, None),
+            (&short, None),
+            (&other, None),
+            (&shared, None),
+        ];
+
+        for count in [16, 17] {
+            let mut snapshot = PoolSnapshot::new(
+                base_empty_snapshot().header,
+                vec![token(decoy, 12), token(first, 6), token(first, 9)],
+                PoolGraphCsr::default(),
+                PoolBitmaps::default(),
+            );
+            snapshot.tokens.push(token(late, 8));
+            // Include an out-of-range record index and repeated references.
+            let candidates: Vec<_> = (0..=refs.len()).cycle().take(count).collect();
+            let mut lookup = build_batch_token_lookup(&snapshot, &refs, &candidates);
+            assert_eq!(
+                lookup.large.as_ref().map(HashMap::len),
+                (count > 16).then_some(3)
+            );
+            assert!(!lookup.small.spilled(), "small batches must stay inline");
+            assert_eq!(lookup.get(first.into()), Some(TokenId(1)));
+            assert_eq!(lookup.get(late.into()), Some(TokenId(3)));
+            assert_eq!(lookup.get(decoy.into()), None);
+            assert_eq!(lookup.get(Address::ZERO.into()), None);
+            assert_eq!(
+                lookup_existing_token_decimals(&snapshot, Some(&lookup), first.into()),
+                Some(6)
+            );
+            for decimals in [18, 7] {
+                let id = ensure_token_indexed_with_decimals(
+                    &mut snapshot,
+                    &mut lookup,
+                    Address::ZERO.into(),
+                    decimals,
+                )
+                .expect("insert or reuse native token");
+                assert_eq!(id, TokenId(4));
+            }
+            assert_eq!(snapshot.tokens.len(), 5);
+            let native = snapshot.tokens.last().expect("native token");
+            assert_eq!(native.custody_kind, CustodyKind::Native);
+            assert_eq!(native.decimals, 18);
         }
     }
 
