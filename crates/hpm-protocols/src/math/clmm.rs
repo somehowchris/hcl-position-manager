@@ -3101,22 +3101,170 @@ mod tests {
         round_ekubo_sqrt_ratio,
     };
 
-    fn ref_get_ekubo_tick_at_sqrt_ratio(sqrt_x128: U256) -> i32 {
-        if sqrt_x128 == MAX_EKUBO_SQRT_RATIO {
-            return MAX_EKUBO_TICK;
-        }
-        let mut lo: i32 = MIN_EKUBO_TICK;
-        let mut hi: i32 = MAX_EKUBO_TICK;
-        while lo < hi {
-            let diff = hi.saturating_sub(lo);
-            let mid = lo.saturating_add(diff.saturating_add(1) / 2);
-            if get_ekubo_sqrt_ratio_at_tick(mid).unwrap() <= sqrt_x128 {
-                lo = mid;
-            } else {
-                hi = mid.saturating_sub(1);
+    fn run_parallel_slice<T: Sync, F: Fn(&T) + Sync>(items: &[T], check: F) {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_WORKERS: usize = 16;
+        const BATCH: usize = 64;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(items.len().div_ceil(BATCH).max(1));
+        if workers <= 1 || items.len() < BATCH {
+            for item in items {
+                check(item);
             }
+            return;
         }
-        lo
+        let next = AtomicUsize::new(0);
+        let check_ref = &check;
+        let next_ref = &next;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    loop {
+                        let start = next_ref.fetch_add(BATCH, Ordering::Relaxed);
+                        if start >= items.len() {
+                            break;
+                        }
+                        let end = start.saturating_add(BATCH).min(items.len());
+                        if let Some(slice) = items.get(start..end) {
+                            for item in slice {
+                                check_ref(item);
+                            }
+                        }
+                    }
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
+            }
+            // Main thread also steals batches so zero work is lost if fewer workers spawn.
+            loop {
+                let start = next_ref.fetch_add(BATCH, Ordering::Relaxed);
+                if start >= items.len() {
+                    break;
+                }
+                let end = start.saturating_add(BATCH).min(items.len());
+                if let Some(slice) = items.get(start..end) {
+                    for item in slice {
+                        check_ref(item);
+                    }
+                }
+            }
+            for handle in handles {
+                handle.join().expect("parallel clmm test worker panicked");
+            }
+        });
+    }
+
+    /// Precomputed upper levels of the exact binary-search decision tree over `[min_tick, max_tick]`.
+    /// Node `1` is the root; left child (`ratio > target`) is `2*node`, right child (`ratio <= target`)
+    /// is `2*node + 1`. Evaluating those upper levels from the array produces the exact same `mid`
+    /// comparisons and final tick as calling `eval_tick(mid)` at every step.
+    struct BinarySearchTreeCache {
+        nodes: Vec<U256>,
+    }
+
+    impl BinarySearchTreeCache {
+        fn build(min_tick: i32, max_tick: i32, depth: u32, eval_tick: fn(i32) -> U256) -> Self {
+            let size = 1usize << depth;
+            let mut mids = vec![0i32; size];
+            let mut queue = Vec::with_capacity(size);
+            queue.push((1usize, min_tick, max_tick));
+            let mut head = 0usize;
+            while let Some(&(idx, lo, hi)) = queue.get(head) {
+                head = head.saturating_add(1);
+                if idx >= size || lo >= hi {
+                    continue;
+                }
+                let diff = hi.saturating_sub(lo);
+                let mid = lo.saturating_add(diff.saturating_add(1) / 2);
+                if let Some(slot) = mids.get_mut(idx) {
+                    *slot = mid;
+                }
+                let left = idx.saturating_mul(2);
+                let right = left.saturating_add(1);
+                if left < size {
+                    queue.push((left, lo, mid.saturating_sub(1)));
+                }
+                if right < size {
+                    queue.push((right, mid, hi));
+                }
+            }
+            let mut nodes = vec![U256::ZERO; size];
+            for idx in 1..size {
+                if let (Some(&mid), Some(dst)) = (mids.get(idx), nodes.get_mut(idx)) {
+                    *dst = eval_tick(mid);
+                }
+            }
+            Self { nodes }
+        }
+
+        fn search(
+            &self,
+            min_tick: i32,
+            max_tick: i32,
+            max_ratio: U256,
+            target: U256,
+            eval_tick: fn(i32) -> U256,
+        ) -> i32 {
+            if target == max_ratio {
+                return max_tick;
+            }
+            let mut lo = min_tick;
+            let mut hi = max_tick;
+            let mut idx = 1usize;
+            while lo < hi {
+                let diff = hi.saturating_sub(lo);
+                let mid = lo.saturating_add(diff.saturating_add(1) / 2);
+                let mid_ratio = if let Some(&cached) = self.nodes.get(idx) {
+                    cached
+                } else {
+                    eval_tick(mid)
+                };
+                if mid_ratio <= target {
+                    lo = mid;
+                    if idx < self.nodes.len() {
+                        idx = idx.saturating_mul(2).saturating_add(1);
+                    }
+                } else {
+                    hi = mid.saturating_sub(1);
+                    if idx < self.nodes.len() {
+                        idx = idx.saturating_mul(2);
+                    }
+                }
+            }
+            lo
+        }
+    }
+
+    fn ekubo_search_tree() -> &'static BinarySearchTreeCache {
+        static TREE: std::sync::OnceLock<BinarySearchTreeCache> = std::sync::OnceLock::new();
+        TREE.get_or_init(|| {
+            BinarySearchTreeCache::build(MIN_EKUBO_TICK, MAX_EKUBO_TICK, 11, |t| {
+                get_ekubo_sqrt_ratio_at_tick(t).unwrap()
+            })
+        })
+    }
+
+    fn univ3_search_tree() -> &'static BinarySearchTreeCache {
+        static TREE: std::sync::OnceLock<BinarySearchTreeCache> = std::sync::OnceLock::new();
+        TREE.get_or_init(|| {
+            BinarySearchTreeCache::build(MIN_TICK, MAX_TICK, 10, |t| {
+                get_sqrt_ratio_at_tick(t).unwrap()
+            })
+        })
+    }
+
+    fn ref_get_ekubo_tick_at_sqrt_ratio(sqrt_x128: U256) -> i32 {
+        ekubo_search_tree().search(
+            MIN_EKUBO_TICK,
+            MAX_EKUBO_TICK,
+            MAX_EKUBO_SQRT_RATIO,
+            sqrt_x128,
+            |t| get_ekubo_sqrt_ratio_at_tick(t).unwrap(),
+        )
     }
 
     #[test]
@@ -3146,7 +3294,8 @@ mod tests {
             t = t.saturating_add(71_993);
         }
 
-        for tick in ticks {
+        let _ = ekubo_search_tree();
+        run_parallel_slice(&ticks, |&tick| {
             let ratio = get_ekubo_sqrt_ratio_at_tick(tick).unwrap();
             assert_eq!(
                 get_ekubo_tick_at_sqrt_ratio(ratio).unwrap(),
@@ -3196,7 +3345,7 @@ mod tests {
                     "mid ratio mismatch at tick {tick}"
                 );
             }
-        }
+        });
     }
 
     #[test]
@@ -3249,21 +3398,9 @@ mod tests {
     }
 
     fn ref_get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> i32 {
-        if sqrt_price_x96 == MAX_SQRT_RATIO {
-            return MAX_TICK;
-        }
-        let mut lo: i32 = MIN_TICK;
-        let mut hi: i32 = MAX_TICK;
-        while lo < hi {
-            let diff = hi.saturating_sub(lo);
-            let mid = lo.saturating_add(diff.saturating_add(1) / 2);
-            if get_sqrt_ratio_at_tick(mid).unwrap() <= sqrt_price_x96 {
-                lo = mid;
-            } else {
-                hi = mid.saturating_sub(1);
-            }
-        }
-        lo
+        univ3_search_tree().search(MIN_TICK, MAX_TICK, MAX_SQRT_RATIO, sqrt_price_x96, |t| {
+            get_sqrt_ratio_at_tick(t).unwrap()
+        })
     }
 
     #[test]
@@ -3285,7 +3422,8 @@ mod tests {
             ticks.push(t);
             t = t.saturating_add(751);
         }
-        for tick in ticks {
+        let _ = univ3_search_tree();
+        run_parallel_slice(&ticks, |&tick| {
             let ratio = get_sqrt_ratio_at_tick(tick).unwrap();
             assert_eq!(
                 get_tick_at_sqrt_ratio(ratio).unwrap(),
@@ -3309,7 +3447,7 @@ mod tests {
                     "mid ratio mismatch at tick {tick}"
                 );
             }
-        }
+        });
         assert!(
             get_tick_at_sqrt_ratio(MIN_SQRT_RATIO - one).is_err(),
             "below MIN_SQRT_RATIO must fail"
@@ -3987,28 +4125,30 @@ mod tests {
         };
 
         // Exact extremes, single-bit ticks, and dense neighborhoods around MIN_TICK, 0, MAX_TICK.
+        let mut ticks = Vec::with_capacity(12_000);
         for t in MIN_TICK..=(MIN_TICK + 256) {
-            check_tick(t);
+            ticks.push(t);
         }
         for t in -512..=512 {
-            check_tick(t);
+            ticks.push(t);
         }
         for t in (MAX_TICK - 256)..=MAX_TICK {
-            check_tick(t);
+            ticks.push(t);
         }
         for bit in 0u32..20 {
             let v = 1i32 << bit;
             if v <= MAX_TICK {
-                check_tick(v);
-                check_tick(-v);
+                ticks.push(v);
+                ticks.push(-v);
             }
         }
         // Deterministic stride covering the full tick domain.
         let mut t = MIN_TICK;
         while t <= MAX_TICK {
-            check_tick(t);
+            ticks.push(t);
             t = t.saturating_add(173);
         }
+        run_parallel_slice(&ticks, |&tick| check_tick(tick));
     }
 
     #[test]
@@ -4069,17 +4209,17 @@ mod tests {
                 );
             }
         };
+        let mut ticks = Vec::with_capacity(58_000);
         for band in bands {
-            for tick in band {
-                check_one(tick);
-            }
+            ticks.extend(band);
         }
         // Full-domain dense stride across all 1,774,545 ticks (100% of low8 & mid6 combinations).
         let mut t = MIN_TICK;
         while t <= MAX_TICK {
-            check_one(t);
+            ticks.push(t);
             t = t.saturating_add(37);
         }
+        run_parallel_slice(&ticks, |&tick| check_one(tick));
     }
 
     #[test]
@@ -4132,10 +4272,9 @@ mod tests {
                 );
             }
         };
+        let mut ticks = Vec::with_capacity(11_000);
         for band in bands {
-            for tick in band {
-                check_one(tick);
-            }
+            ticks.extend(band);
         }
         // Pseudorandom + shift-boundary sweep across full [-88_722_835, 88_722_835].
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -4146,8 +4285,9 @@ mod tests {
             let bound = u64::from(MAX_EKUBO_TICK.unsigned_abs()) + 1;
             let raw = u32::try_from((state >> 32) % bound).unwrap_or(0);
             let tick = i32::try_from(raw).unwrap_or(0);
-            check_one(if (state & 1) == 0 { tick } else { -tick });
+            ticks.push(if (state & 1) == 0 { tick } else { -tick });
         }
+        run_parallel_slice(&ticks, |&tick| check_one(tick));
     }
 
     #[test]
