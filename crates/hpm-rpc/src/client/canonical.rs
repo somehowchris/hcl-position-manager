@@ -84,12 +84,13 @@ impl ErpcClient {
         };
         let mut remaining = headers;
         let mut width = SINGLE_WINDOW;
+        let mut batch_size = BATCH_SIZE;
         let mut previous_recovery = false;
         let mut replay_available = true;
         while !remaining.is_empty() {
             let (wave, rest) = remaining.split_at(width.min(remaining.len()));
             let mut replies = FuturesOrdered::new();
-            for chunk in wave.chunks(BATCH_SIZE) {
+            for chunk in wave.chunks(batch_size) {
                 let batch = &batch;
                 replies.push_back(async move { (chunk, batch.check(chunk).await) });
             }
@@ -98,7 +99,12 @@ impl ErpcClient {
             let mut pending = Vec::new();
             let mut dropped = None;
             while let Some((chunk, reply)) = replies.next().await {
-                let failed = reply?;
+                let (failed, bytes) = reply?;
+                // Keep the probe size if its average header would push a full array
+                // over the body limit. The hard cap still applies to every response.
+                if chunk.len() == SINGLE_WINDOW && bytes > BODY_LIMIT * SINGLE_WINDOW / BATCH_SIZE {
+                    batch_size = SINGLE_WINDOW;
+                }
                 if failed.len() == chunk.len()
                     && failed.iter().all(|(_, mode)| {
                         matches!(mode, Single::Retry(TransientRetryKind::ImmediateFirstEof))
@@ -118,7 +124,7 @@ impl ErpcClient {
                 && self.is_json_rpc_batch_supported(chain)
             {
                 replay_available = false;
-                pending = batch.check_array(chunk).await?;
+                (pending, _) = batch.check_array(chunk).await?;
                 2
             } else {
                 1
@@ -128,13 +134,10 @@ impl ErpcClient {
                 .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
             let recovering = !pending.is_empty();
             let mut pending = pending.into_iter();
-            // Probe one slot after a failed replay or a later disconnect that can
-            // no longer be replayed. Singles may be throttled even when arrays work.
+            // If nothing in this wave got through, confirm that singles work before
+            // filling the window. Size rejections and disconnects can coincide.
             let probe_after_drop = dropped.is_some() && !replay_available;
-            if recovering
-                && !rejected
-                && (probe_after_drop || (wave.len() > BATCH_SIZE && pending.len() == wave.len()))
-            {
+            if recovering && (probe_after_drop || pending.len() == wave.len()) {
                 self.verify_live_singles(pending.next(), attempts).await?;
             }
             self.verify_live_singles(pending, attempts).await?;
@@ -153,7 +156,7 @@ impl ErpcClient {
             width = if recovering {
                 SINGLE_WINDOW
             } else {
-                BATCH_SIZE * BATCH_WINDOW
+                batch_size * BATCH_WINDOW
             };
         }
         Ok(())
@@ -217,10 +220,10 @@ impl LiveBatch<'_> {
         }
     }
 
-    async fn check(&self, headers: &[SnapshotHeader]) -> Result<Vec<Recovery>, RpcError> {
+    async fn check(&self, headers: &[SnapshotHeader]) -> Result<(Vec<Recovery>, usize), RpcError> {
         if let [header] = headers {
             self.client.verify_header_canonical(header).await?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         for _ in headers {
             self.client.telemetry.inc_canonical_checks();
@@ -228,7 +231,10 @@ impl LiveBatch<'_> {
         self.check_array(headers).await
     }
 
-    async fn check_array(&self, headers: &[SnapshotHeader]) -> Result<Vec<Recovery>, RpcError> {
+    async fn check_array(
+        &self,
+        headers: &[SnapshotHeader],
+    ) -> Result<(Vec<Recovery>, usize), RpcError> {
         let requests: Vec<_> = (0_u64..)
             .zip(headers)
             .map(|(id, h)| {
@@ -251,18 +257,16 @@ impl LiveBatch<'_> {
             Ok((status, Some(body))) => (status, body),
             Ok((status, None)) if status.is_success() => {
                 tracing::debug!(%self.chain, BODY_LIMIT, "live header batch exceeds local body limit");
-                return Ok(singles(headers, Single::RejectedBatch));
+                return Ok((singles(headers, Single::RejectedBatch), 0));
             }
             Ok((status, None)) => (status, Vec::new()),
             Err(err) => {
                 let detail = format_error_chain(&err.without_url());
-                return Ok(singles(
-                    headers,
-                    self.recover(RpcFailureLayer::Transport, detail)?,
-                ));
+                let mode = self.recover(RpcFailureLayer::Transport, detail)?;
+                return Ok((singles(headers, mode), 0));
             }
         };
-        self.inspect(headers, status, &body).await
+        Ok((self.inspect(headers, status, &body).await?, body.len()))
     }
 
     async fn inspect(

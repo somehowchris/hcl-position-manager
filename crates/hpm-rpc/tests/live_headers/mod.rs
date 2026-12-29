@@ -312,12 +312,9 @@ async fn dropped_and_rate_limited_posts_have_one_shared_retry_budget() {
             client.verify_headers_canonical(&headers(512)).await,
             Err(RpcError::RpcCallFailed { .. })
         ));
-        let (posts, batches, items) = counts(&state);
-        assert_eq!(batches, 1);
-        assert!(
-            (4..=49).contains(&posts) && items <= 64,
-            "posts={posts} items={items}"
-        );
+        // The failed opening array spent one attempt. Only the first slot gets
+        // the remaining three while the endpoint stays down.
+        assert_eq!(counts(&state), (4, 1, 19));
         assert!(client.is_json_rpc_batch_supported(Chain::Base));
     }
     for status in [None, Some("429 Too Many Requests")] {
@@ -349,12 +346,7 @@ async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
         client.verify_headers_canonical(&headers(512)).await,
         Err(RpcError::RpcCallFailed { .. })
     ));
-    let (_, batches, items) = counts(&state);
-    assert_eq!(batches, 5);
-    assert!(
-        items <= 216 + 15 + 3,
-        "sent {items} items despite a stalled first fallback"
-    );
+    assert_eq!(counts(&state), (8, 5, 219));
     assert_eq!(state.live.dropped.load(SeqCst), 3);
     assert!(client.is_json_rpc_batch_supported(Chain::Base));
 }
@@ -571,6 +563,47 @@ async fn fully_dropped_late_wave_recovers_every_slot_before_advancing() {
 }
 
 #[tokio::test]
+async fn lost_wave_checks_the_first_slot_before_sending_more_throttled_singles() {
+    // After the initial 216 slots, lose either the last 50 or all four arrays.
+    // Two 429s leave exactly one attempt to observe a stale first header.
+    for (n, throttles, expected_counts) in [
+        (266, usize::MAX, (9, 6, 269)),
+        (512, usize::MAX, (12, 9, 419)),
+        (512, 2, (12, 9, 419)),
+    ] {
+        let mut config = fixture(|r| add_transactions(r, 300));
+        config.live.drop_when = Some(if n == 266 {
+            |req, _| first_batch_height(req) == Some(149)
+        } else {
+            |req, _| first_batch_height(req).is_some_and(|h| (196..=395).contains(&h))
+        });
+        config.live.throttle_singles = throttles.into();
+        let (client, state) = start(config).await.unwrap();
+        let mut schedule = headers(n);
+        if throttles == 2 {
+            schedule
+                .iter_mut()
+                .find(|h| h.block_number == 395)
+                .unwrap()
+                .block_hash = B256::ZERO;
+        }
+        let result = client.verify_headers_canonical(&schedule).await;
+        if throttles == 2 {
+            assert!(
+                matches!(result, Err(RpcError::ReorgDetected { expected, observed, .. })
+                    if expected == B256::ZERO && observed == hash_for_block(395))
+            );
+        } else {
+            assert!(
+                matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("429"))
+            );
+        }
+        assert_eq!(counts(&state), expected_counts);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+}
+
+#[tokio::test]
 async fn later_batch_terminal_error_prevents_replaying_a_dropped_sibling() {
     for missing in [false, true] {
         let mut config = fixture(|_| {});
@@ -670,15 +703,54 @@ fn add_transactions(response: &mut Value, count: usize) {
     }
 }
 
+fn dense_after_probe(reply: &mut Value) {
+    let probe = reply.as_array().is_some_and(|items| items.len() == 16);
+    add_transactions(reply, if probe { 300 } else { 700 });
+}
+
 #[tokio::test]
 async fn transaction_heavy_blocks_fit_and_oversize_arrays_are_bounded() {
     let (client, state) = start(fixture(|r| add_transactions(r, 300))).await.unwrap();
     client.verify_headers_canonical(&headers(66)).await.unwrap();
     assert_eq!(counts(&state), (2, 2, 66));
-    let (client, state) = start(fixture(|r| add_transactions(r, 700))).await.unwrap();
+    // A consistently dense response fits at 16 but exceeds 2 MiB at 50.
+    let mut config = fixture(|r| add_transactions(r, 700));
+    config.live.throttle_singles = usize::MAX.into();
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical(&headers(512))
+        .await
+        .unwrap();
+    assert_eq!(counts(&state), (32, 32, 512));
+    assert_eq!(client.telemetry().canonical_checks, 512);
+
+    // The probe is only an estimate. A sudden increase must still hit the cap.
+    let (client, state) = start(fixture(dense_after_probe)).await.unwrap();
     client.verify_headers_canonical(&headers(66)).await.unwrap();
     assert_eq!(counts(&state), (52, 2, 116));
     assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+#[tokio::test]
+async fn dense_wave_disconnects_and_size_rejections_share_one_recovery_probe() {
+    // The same outage loses four 16-item arrays or three 50-item arrays with
+    // one oversized sibling. Both leave only three attempts for the first slot.
+    for (mut config, drops, items) in [
+        (fixture(|r| add_transactions(r, 700)), 4, 83),
+        (fixture(dense_after_probe), 3, 219),
+    ] {
+        config.live.drop_when =
+            Some(|req, _| first_batch_height(req).is_some_and(|h| (495..=595).contains(&h)));
+        config.live.throttle_singles = usize::MAX.into();
+        let (client, state) = start(config).await.unwrap();
+        let result = client.verify_headers_canonical(&headers(512)).await;
+        assert!(
+            matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("429"))
+        );
+        assert_eq!(state.live.dropped.load(SeqCst), drops);
+        assert_eq!(counts(&state), (8, 5, items));
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
 }
 
 /// Loopback timing control for the final barrier only. Alternate order to reduce warm-up bias.
