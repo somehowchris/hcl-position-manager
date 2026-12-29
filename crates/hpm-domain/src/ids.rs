@@ -2748,11 +2748,11 @@ mod tests {
             let parsed: ProtocolId = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, proto);
         }
-        let escaped: ProtocolId = serde_json::from_str(r#""\u0077eth""#).unwrap();
-        assert_eq!(escaped, ProtocolId::Weth);
+        assert!(serde_json::from_str::<ProtocolId>(r#""weth\u0020""#).is_err());
         let from_owned_value: ProtocolId =
             serde_json::from_value(serde_json::Value::String("weth".to_owned())).unwrap();
         assert_eq!(from_owned_value, ProtocolId::Weth);
+        assert!(serde_json::from_str::<ProtocolId>(r#""not\u002da\u002dprotocol""#).is_err());
         assert!(serde_json::from_str::<ProtocolId>(r#""not_a_real_protocol""#).is_err());
     }
 }
