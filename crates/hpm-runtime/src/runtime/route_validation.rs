@@ -870,12 +870,13 @@ impl HpmRuntime {
             .await?;
             vec![report]
         } else {
-            let registry = self.registry();
-            let store = self.indexer_store();
-            let futures = pairs.into_iter().map(|(src, dst)| async move {
-                let request = PairDiscoveryRequest::new(header.chain, src, dst);
-                discover_pools_for_pair(rpc, header, registry, store, &request).await
-            });
+            let futures = hpm_indexer::pool_discovery::route_pair_discoveries(
+                rpc,
+                header,
+                self.registry(),
+                self.indexer_store(),
+                pairs,
+            );
             try_join_all_pinned(futures).await?
         };
         if let Some(merged_report) = merge_pair_discovery_reports(snapshot, header, reports)? {
