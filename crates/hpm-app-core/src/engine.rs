@@ -45,6 +45,9 @@ use crate::watch::{
     project_watch_snapshot,
 };
 
+#[cfg(test)]
+mod reset_tests;
+
 // ============================================================================
 // DirtySlices Bitmask (10 Coarse Slices)
 // ============================================================================
@@ -2585,6 +2588,8 @@ impl AppCore {
             fixture_mode: true,
             ..TestHarnessConfig::default()
         };
+        // Even a cache hit for the sample can leave a separate cursor parse of the old buffer.
+        self.intel_cache = HclIntelCache::new();
         let (mut snap, raw_review, raw_fleet, raw_strata, raw_history) =
             build_demo_bundle(&cfg, &mut self.intel_cache);
         let initial_display_key = (snap.shell.locale, snap.shell.privacy);
@@ -2610,6 +2615,9 @@ impl AppCore {
         self.heartbeat_warned_stage = None;
         if self.snapshot.shell.privacy == PrivacyMode::Redacted {
             self.reformat_monetary_slices(dirty);
+        } else {
+            // Redaction already replaces both fleet partitions.
+            self.hidden_fleet_rows.shrink_to_fit();
         }
         dirty.mark(DirtySlices::ALL);
     }
@@ -2646,13 +2654,17 @@ impl AppCore {
         };
         self.snapshot = empty;
         self.raw_review = RawReviewAmounts::empty();
-        self.raw_fleet.clear();
+        // The next hydration builds fresh buffers. Don't retain the previous account's capacity.
+        self.raw_fleet = Vec::new();
         self.hidden_fleet_rows.clear();
         self.raw_strata.clear();
-        self.strata_index.clear();
-        self.raw_history.clear();
+        self.hidden_fleet_rows.shrink_to_fit();
+        self.raw_strata.shrink_to_fit();
+        self.strata_index = HashMap::new();
+        self.raw_history = Vec::new();
+        self.intel_cache = HclIntelCache::new();
         self.score_synced_cursor = None;
-        self.saga_index.clear();
+        self.saga_index = HashMap::new();
         self.saga_counters = SagaCounters::default();
         self.saga_display_key = initial_display_key;
         self.active_sim_seq = None;
@@ -2818,10 +2830,10 @@ impl AppCore {
         self.snapshot.history.selected_point_index = None;
         if addr_changed {
             // Strictly clear prior wallet/fixture history so it is NEVER attributed to a different address (`P1-10`)!
-            self.raw_history.clear();
+            self.raw_history = Vec::new();
             self.snapshot.history.completed_address = None;
             self.snapshot.history.is_fixture_data = false;
-            self.snapshot.history.points.clear();
+            self.snapshot.history.points = Vec::new();
             self.snapshot.history.backfill_completed = 0;
             self.snapshot.history.backfill_total = 0;
             self.snapshot.history.twr_bps = 0;
