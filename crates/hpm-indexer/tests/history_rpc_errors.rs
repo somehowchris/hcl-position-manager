@@ -127,7 +127,9 @@ impl Fault {
         if self.read.is_some_and(|wanted| read != Some(wanted))
             || self.block.is_some_and(|wanted| wanted != block)
         {
-            return None;
+            // A node that lacks a state lacks all older ones, and for every read.
+            let is_older = self.block.is_none_or(|newest| block <= newest);
+            return (self.is_pruned() && is_older).then_some(self.reply);
         }
         let _ = self.seen.fetch_add(1, Ordering::SeqCst);
         self.times
@@ -415,11 +417,17 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
     match request["method"].as_str().unwrap_or_default() {
         "eth_getBlockByNumber" => Ok(block_json(quantity(params.get(0)))),
         "eth_getLogs" => Ok(get_logs(&params[0])),
-        // Only the client's own question about the nodes asks for this account.
-        "eth_getBalance" if params[0] == json!(Address::ZERO) => match fault {
-            Some(fault) if fault.is_pruned() => Err(fault.reply),
-            _ => Ok(json!("0x0")),
-        },
+        // Only the client's own questions about the nodes ask for such accounts.
+        "eth_getBalance"
+            if params[0]
+                .as_str()
+                .is_some_and(|account| account.starts_with("0x000000000000000000000000")) =>
+        {
+            match fault {
+                Some(fault) if fault.is_pruned() => Err(fault.reply),
+                _ => Ok(json!("0x0")),
+            }
+        }
         "eth_getCode" if fault.is_none_or(|fault| fault.is_deployed) => Ok(json!("0x6001")),
         "eth_getCode" => Ok(json!("0x")),
         "eth_getBalance" => {
