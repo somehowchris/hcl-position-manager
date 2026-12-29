@@ -114,6 +114,23 @@ fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
         .collect()
 }
 
+/// If the edges connect every consecutive pair in the verified order, every pair of
+/// distinct vertices has a dependency path. No swap group can pass the cycle check.
+fn edges_form_chain(arena: &FlowDagArena, topo: &[GraphIdx]) -> bool {
+    topo.len() == arena.node_count()
+        && arena.edge_count() == topo.len().saturating_sub(1)
+        && topo
+            .array_windows()
+            .zip(arena.edges())
+            .all(|(&[from, to], edge)| edge.from == from && edge.to == to)
+        // Groups use the mutable vertex IDs. Aliased IDs need the original checks.
+        && arena
+            .vertices()
+            .iter()
+            .enumerate()
+            .all(|(slot, v)| usize::try_from(v.idx.0) == Ok(slot))
+}
+
 /// Runs Pass 3 while reusing and maintaining `cached_topo`, recomputing topological order and
 /// forward adjacency only when a swap group actually consolidates.
 pub(crate) fn run_pass3_swap_merge_with_topo(
@@ -122,6 +139,12 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     acc: &mut OptimizationAccumulator,
     cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<(), FlowGraphError> {
+    if let Some(topo) = cached_topo.as_deref()
+        && edges_form_chain(arena, topo)
+    {
+        return Ok(());
+    }
+
     let grouped = collect_swap_groups(arena);
 
     if grouped.is_empty() {
@@ -1144,6 +1167,71 @@ mod vertex_dedup_parity_tests {
         }
 
         (arena, members)
+    }
+
+    #[test]
+    fn cached_pass3_distinguishes_an_indirect_chain_from_a_shared_sink() {
+        let (mut arena, _) = build_swap_arena_for_parity(2);
+        let mut config = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        config.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+
+        // Both swaps feed the sink. Even with n - 1 edges they can still merge.
+        let mut fork = arena.clone();
+        let order = fork.topo_order_verified().expect("valid fork");
+        assert!(!edges_form_chain(&fork, &order));
+        let mut cache = Some(order);
+        run_pass3_swap_merge_with_topo(&mut fork, &config, &mut acc, &mut cache)
+            .expect("independent swaps");
+        assert_eq!(acc.merged_swap_groups, 1);
+        assert_eq!(acc.diagnostics.len(), 1);
+        assert!(cache.is_none());
+
+        // Turn 0 -> 2 <- 1 into 1 -> 2 -> 0, in non-arena order.
+        arena.edges_mut().reverse();
+        let edge = arena.edges_mut().last_mut().expect("edge to sink");
+        std::mem::swap(&mut edge.from, &mut edge.to);
+        let order = arena.topo_order_verified().expect("valid chain");
+        assert!(edges_form_chain(&arena, &order));
+        let mut cache = Some(order.clone());
+        let original = arena.clone();
+        let before = acc.clone();
+        run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache)
+            .expect("dependent swaps");
+        assert_eq!(cache, Some(order));
+        assert_eq!(acc, before);
+        assert_eq!(arena, original);
+    }
+
+    #[test]
+    fn cached_pass3_preserves_overflow_before_quote_lookup() {
+        let (mut arena, _) = build_swap_arena_for_parity(2);
+        let config = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut acc = OptimizationAccumulator::default();
+        let swap = arena.get_mut(GraphIdx(0)).expect("first swap");
+        if let FlowNodePayload::SwapLeg { amount_in, .. } = &mut swap.payload {
+            *amount_in = u128::MAX;
+        }
+        let mut cache = Some(arena.topo_order_verified().expect("valid fork"));
+        assert_eq!(
+            run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache),
+            Err(FlowGraphError::CapacityExceeded)
+        );
+
+        // The path 0 -> 2 -> 1 rejects the group before summing its amounts.
+        let edge = arena.edges_mut().last_mut().expect("edge to sink");
+        std::mem::swap(&mut edge.from, &mut edge.to);
+        let mut cache = Some(arena.topo_order_verified().expect("valid chain"));
+        run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache)
+            .expect("dependent swaps");
+
+        // Mutating the second ID to alias the first defeats the distinctness proof.
+        arena.get_mut(GraphIdx(1)).expect("second swap").idx = GraphIdx(0);
+        assert_eq!(
+            run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache),
+            Err(FlowGraphError::CapacityExceeded)
+        );
+        assert_eq!(acc, OptimizationAccumulator::default());
     }
 
     #[test]
