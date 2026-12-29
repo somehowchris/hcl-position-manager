@@ -22,6 +22,7 @@ use alloy_rpc_types_eth::{
 };
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
+use futures_util::future::abortable;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
@@ -95,6 +96,9 @@ pub const DEFAULT_CODE_BATCH_CONCURRENCY: usize = 24;
 
 /// Maximum individual JSON-RPC calls packed into a single HTTP array batch request.
 const MAX_JSON_RPC_BATCH_ITEMS: usize = 100;
+
+/// Confirm that singleton header reads are recovering before widening a failed batch.
+const RECEIPT_RETRY_PROBES: usize = 2;
 
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const MAX_CODE_BATCH_CONCURRENCY: usize = 32;
@@ -410,6 +414,7 @@ pub struct ErpcClient {
     read_coalescer: scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
+    receipt_retry_semaphore: Semaphore,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
@@ -478,6 +483,7 @@ impl ErpcClient {
             read_coalescer: scc::HashMap::new(),
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
+            receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
@@ -1903,17 +1909,80 @@ impl ErpcClient {
         }
 
         if !retry_hashes.is_empty() {
-            // Overlap pinned reads but report the first failure in the original retry order.
-            let mut retries = stream::iter(retry_hashes)
-                .map(|hash| self.fetch_block_by_hash(chain, hash))
-                .buffered(DEFAULT_CODE_BATCH_CONCURRENCY);
-            while let Some(result) = retries.next().await {
-                let header = result.map_err(BatchCallError::Rpc)?;
-                headers_by_hash.insert(header.block_hash, header);
-            }
+            self.retry_receipt_headers(chain, &retry_hashes, &mut headers_by_hash)
+                .await
+                .map_err(BatchCallError::Rpc)?;
         }
 
         Ok((headers_by_hash, live_by_number))
+    }
+
+    async fn retry_receipt_headers(
+        &self,
+        chain: Chain,
+        hashes: &[B256],
+        headers: &mut BTreeMap<B256, SnapshotHeader>,
+    ) -> Result<(), RpcError> {
+        let mut pending = FuturesUnordered::new();
+        let mut active = BTreeMap::new();
+        let mut next = 0;
+        let mut failure = None;
+        loop {
+            // Cap the distance past the oldest outstanding hash, even when later reads
+            // finish quickly. Only widen once both probes have succeeded.
+            let oldest = active.first_key_value().map_or(next, |(&idx, _)| idx);
+            let end = if oldest < RECEIPT_RETRY_PROBES {
+                RECEIPT_RETRY_PROBES
+            } else {
+                oldest.saturating_add(DEFAULT_CODE_BATCH_CONCURRENCY)
+            };
+            while failure.is_none() && next < end {
+                let Some(&hash) = hashes.get(next) else { break };
+                let idx = next;
+                let (read, cancel) = abortable(self.retry_receipt_header(chain, hash));
+                active.insert(idx, cancel);
+                pending.push(async move { (idx, read.await) });
+                next += 1;
+            }
+            let Some((idx, result)) = pending.next().await else {
+                break;
+            };
+            active.remove(&idx);
+            match result {
+                Ok(Ok(header)) => {
+                    headers.insert(header.block_hash, header);
+                }
+                Ok(Err(err)) => {
+                    // Only earlier reads can change which error wins. Cancel later reads
+                    // immediately, including those waiting for permits or in backoff.
+                    for (_, cancel) in active.split_off(&idx) {
+                        cancel.abort();
+                    }
+                    failure = Some(err);
+                }
+                Err(_) => {} // Cancelled after an earlier failure.
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn retry_receipt_header(
+        &self,
+        chain: Chain,
+        hash: B256,
+    ) -> Result<SnapshotHeader, RpcError> {
+        // Count the entire retry sequence across callers, including backoff. Each
+        // transport attempt still acquires and releases its own general RPC permit.
+        let _permit = self
+            .receipt_retry_semaphore
+            .acquire()
+            .await
+            .map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBlockByHash",
+                detail: format!("receipt header retry semaphore closed: {err}"),
+            })?;
+        self.fetch_block_by_hash(chain, hash).await
     }
 
     async fn fetch_header_lookup_chunk_batched(
@@ -6828,16 +6897,22 @@ mod tests {
                 .cloned()
                 .unwrap_or_default();
             let response = respond(id, method, params);
-            async move { Some(response.await) }
+            async move { PostResponse::Json(response.await) }
         })
         .await
     }
 
-    // Respond to an entire POST (including JSON-RPC arrays), or drop the socket on None.
+    enum PostResponse {
+        Json(Value),
+        DropSocket,
+        TooManyRequests,
+    }
+
+    // Respond to an entire POST, including JSON-RPC arrays and HTTP-level faults.
     async fn spawn_unit_erpc_post<F, Fut>(chain: Chain, respond: F) -> (Url, Arc<AtomicUsize>)
     where
         F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Option<Value>> + Send + 'static,
+        Fut: Future<Output = PostResponse> + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -6875,12 +6950,13 @@ mod tests {
                         return;
                     };
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let Some(response) = respond(request).await else {
-                        return;
+                    let (status, response) = match respond(request).await {
+                        PostResponse::Json(value) => ("200 OK", value.to_string()),
+                        PostResponse::DropSocket => return,
+                        PostResponse::TooManyRequests => ("429 Too Many Requests", String::new()),
                     };
-                    let response = response.to_string();
                     let http_response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                         response.len()
                     );
                     let _ = stream.write_all(http_response.as_bytes()).await;
@@ -8312,18 +8388,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receipt_header_retries_overlap_only_failed_hashes_and_recover_a_dropped_read() {
+    async fn receipt_header_retries_share_capacity_and_recover_a_drop_and_http_429() {
         let chain = Chain::Base;
         let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
         let peak = Arc::new(AtomicUsize::new(0));
         let (url, posts) = spawn_unit_erpc_post(chain, {
             let peak = Arc::clone(&peak);
             let active = Arc::new(AtomicUsize::new(0));
-            let dropped = Arc::new(AtomicBool::new(false));
+            let singles = Arc::new(AtomicUsize::new(0));
             move |request| {
                 let peak = Arc::clone(&peak);
                 let active = Arc::clone(&active);
-                let dropped = Arc::clone(&dropped);
+                let singles = Arc::clone(&singles);
                 async move {
                     if let Some(batch) = request.as_array() {
                         let replies = batch.iter().map(|item| {
@@ -8334,8 +8410,8 @@ mod tests {
                                     id,
                                     &mock_receipt_json(hash(n), hash(1000 + n), 1000 + n),
                                 ),
-                                // Only the first hash succeeds in the array.
-                                Some("eth_getBlockByHash") if n != 1001 => {
+                                // Only the first hash in each caller's batch succeeds.
+                                Some("eth_getBlockByHash") if !matches!(n, 1001 | 1101) => {
                                     unit_rpc_error(id, -32000, "header not found")
                                 }
                                 Some("eth_getBlockByHash" | "eth_getBlockByNumber") => {
@@ -8344,7 +8420,7 @@ mod tests {
                                 _ => unit_rpc_error(id, -32601, "unexpected method"),
                             }
                         });
-                        return Some(Value::Array(replies.collect()));
+                        return PostResponse::Json(Value::Array(replies.collect()));
                     }
 
                     assert_eq!(
@@ -8352,15 +8428,17 @@ mod tests {
                         Some("eth_getBlockByHash")
                     );
                     let n = parse_hex_block(request.pointer("/params/0")).unwrap();
-                    assert_ne!(n, 1001, "the successful hash must not be retried");
-                    if !dropped.swap(true, Ordering::SeqCst) {
-                        return None;
+                    assert!(!matches!(n, 1001 | 1101), "retried a successful hash");
+                    match singles.fetch_add(1, Ordering::SeqCst) {
+                        0 => return PostResponse::DropSocket,
+                        1 => return PostResponse::TooManyRequests,
+                        _ => {}
                     }
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     active.fetch_sub(1, Ordering::SeqCst);
-                    Some(unit_rpc_result(
+                    PostResponse::Json(unit_rpc_result(
                         request.get("id").unwrap(),
                         &mock_receipt_block_json(n, hash(n)),
                     ))
@@ -8370,22 +8448,74 @@ mod tests {
         .await;
 
         let client = unit_client(chain, url);
-        let txs: Vec<_> = (1..=96).map(hash).collect();
-        let receipts = client
-            .get_receipts_canonical_batch(chain, &txs)
-            .await
-            .unwrap();
-        for n in 1..=96 {
-            let receipt = receipts.get(&hash(n)).unwrap().as_ref().unwrap();
-            assert_eq!(receipt.header.block_hash, hash(1000 + n));
-            assert_eq!(receipt.header.block_number, 1000 + n);
-        }
-        assert_eq!(client.telemetry().canonical_checks, 96);
-        assert_eq!(posts.load(Ordering::SeqCst), 3 + 95 + 1);
+        let verify = async |start| {
+            let txs: Vec<_> = (start..start + 96).map(hash).collect();
+            let receipts = client
+                .get_receipts_canonical_batch(chain, &txs)
+                .await
+                .unwrap();
+            for n in start..start + 96 {
+                let receipt = receipts.get(&hash(n)).unwrap().as_ref().unwrap();
+                assert_eq!(receipt.header.block_hash, hash(1000 + n));
+                assert_eq!(receipt.header.block_number, 1000 + n);
+            }
+        };
+        tokio::join!(verify(1), verify(101));
+        assert_eq!(client.telemetry().canonical_checks, 192);
+        assert_eq!(posts.load(Ordering::SeqCst), 2 * (3 + 95) + 2);
         let observed = peak.load(Ordering::SeqCst);
         assert!(
             (2..=super::DEFAULT_CODE_BATCH_CONCURRENCY).contains(&observed),
-            "expected bounded concurrent retries, saw {observed}"
+            "expected a shared retry limit across callers, saw {observed}"
+        );
+    }
+
+    fn missing_header_batch(batch: &[Value]) -> PostResponse {
+        PostResponse::Json(Value::Array(
+            batch
+                .iter()
+                .map(|item| {
+                    unit_rpc_error(
+                        item.get("id").unwrap_or(&Value::Null),
+                        -32000,
+                        "header not found",
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_do_not_widen_under_persistent_http_429() {
+        let chain = Chain::Base;
+        let (url, posts) = spawn_unit_erpc_post(chain, |request| async move {
+            request
+                .as_array()
+                .map_or(PostResponse::TooManyRequests, |batch| {
+                    missing_header_batch(batch)
+                })
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let hashes: Vec<_> = (1..=96).map(unit_hash).collect();
+        let err = client
+            .fetch_canonical_block_pairs_batch(chain, &hashes, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RpcError::RpcCallFailed { method: "eth_getBlockByHash", detail, .. }
+                if detail.contains("429")),
+            "unexpected error: {err:?}"
+        );
+        let attempts = usize::try_from(1 + super::MAX_TRANSIENT_READ_RETRIES).unwrap();
+        let singles = posts.load(Ordering::SeqCst) - 1;
+        assert!(
+            (attempts..=super::RECEIPT_RETRY_PROBES * attempts).contains(&singles),
+            "expected transport retries only for the initial probes, got {singles}"
+        );
+        assert_eq!(
+            client.receipt_retry_semaphore.available_permits(),
+            super::DEFAULT_CODE_BATCH_CONCURRENCY
         );
     }
 
@@ -8398,31 +8528,20 @@ mod tests {
                 let second = Arc::clone(&second);
                 async move {
                     if let Some(batch) = request.as_array() {
-                        return Some(Value::Array(
-                            batch
-                                .iter()
-                                .map(|item| {
-                                    unit_rpc_error(
-                                        item.get("id").unwrap(),
-                                        -32000,
-                                        "header not found",
-                                    )
-                                })
-                                .collect(),
-                        ));
+                        return missing_header_batch(batch);
                     }
                     let id = request.get("id").unwrap();
                     if request.pointer("/params/0") == Some(&json!(unit_hash(1))) {
                         // Return a mismatched hash after a later lookup has already failed.
                         second.notified().await;
                         tokio::time::sleep(Duration::from_millis(20)).await;
-                        return Some(unit_rpc_result(
+                        return PostResponse::Json(unit_rpc_result(
                             id,
                             &mock_receipt_block_json(1, unit_hash(99)),
                         ));
                     }
                     second.notify_one();
-                    Some(unit_rpc_result(id, &Value::Null))
+                    PostResponse::Json(unit_rpc_result(id, &Value::Null))
                 }
             }
         })
@@ -8442,10 +8561,73 @@ mod tests {
                 if expected == unit_hash(1) && observed == unit_hash(99)),
             "wrong retry error: {err:?}"
         );
-        assert!(
-            posts.load(Ordering::SeqCst) <= 1 + super::DEFAULT_CODE_BATCH_CONCURRENCY,
-            "a terminal error must stop retries beyond the initial window"
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1 + super::RECEIPT_RETRY_PROBES
         );
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_cancel_later_work_while_an_earlier_read_stalls() {
+        let chain = Chain::Base;
+        let started = Arc::new(tokio::sync::Barrier::new(4));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let (url, posts) = spawn_unit_erpc_post(chain, {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |request| {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(batch) = request.as_array() {
+                        return missing_header_batch(batch);
+                    }
+                    let id = request.get("id").unwrap();
+                    let n = parse_hex_block(request.pointer("/params/0")).unwrap();
+                    if (3..=5).contains(&n) {
+                        started.wait().await;
+                        if n == 4 {
+                            return PostResponse::Json(unit_rpc_result(id, &Value::Null));
+                        }
+                        let _released = release.acquire().await.unwrap();
+                    }
+                    PostResponse::Json(unit_rpc_result(id, &mock_receipt_block_json(n, hash(n))))
+                }
+            }
+        })
+        .await;
+
+        // After two successful probes, keep three reads active and the rest waiting
+        // for permits. The error at 4 must cancel 5 and all queued work before 3 returns.
+        let mut client = unit_client(chain, url);
+        client.receipt_retry_semaphore = tokio::sync::Semaphore::new(3);
+        let hashes: Vec<_> = (1..=48).map(hash).collect();
+        let control = async {
+            started.wait().await;
+            let _freed = client
+                .receipt_retry_semaphore
+                .acquire_many(2)
+                .await
+                .unwrap();
+            assert_eq!(posts.load(Ordering::SeqCst), 1 + 5);
+            release.add_permits(2);
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(
+                client.fetch_canonical_block_pairs_batch(chain, &hashes, &[]),
+                control
+            );
+            result.unwrap_err()
+        })
+        .await
+        .expect("the stalled read must not retain later retries' permits");
+        assert!(
+            matches!(&err, RpcError::BlockNotFound { selector, .. } if selector == &hash(4).to_string()),
+            "wrong retry error: {err:?}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1 + 5);
+        assert_eq!(client.receipt_retry_semaphore.available_permits(), 3);
     }
 
     #[expect(
