@@ -665,18 +665,6 @@ public protocol HpmCoreHandleProtocol: AnyObject, Sendable {
     func exportWatchSnapshotV1() throws  -> Data
     
     /**
-     * Atomically reads the revision and all slice counters alongside either Fleet pin
-     * membership for `position_id` or, for `None`, the selected History point. No rows
-     * or points are serialized. Clients must verify continuity with their cached snapshot
-     * and the dispatch result before reusing the rest of either slice.
-     *
-     * # Errors
-     *
-     * Returns [`HpmFfiError::Serialization`] if encoding fails.
-     */
-    func selectionSnapshotJson(positionId: String?) throws  -> String
-    
-    /**
      * Serializes the single authoritative fail-closed `SignGateState` as compact JSON.
      *
      * # Errors
@@ -972,25 +960,6 @@ open func exportWatchSnapshotV1()throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
     uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_watch_snapshot_v1(
             self.uniffiCloneHandle(),$0
-    )
-})
-}
-    
-    /**
-     * Atomically reads the revision and all slice counters alongside either Fleet pin
-     * membership for `position_id` or, for `None`, the selected History point. No rows
-     * or points are serialized. Clients must verify continuity with their cached snapshot
-     * and the dispatch result before reusing the rest of either slice.
-     *
-     * # Errors
-     *
-     * Returns [`HpmFfiError::Serialization`] if encoding fails.
-     */
-open func selectionSnapshotJson(positionId: String?)throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
-    uniffi_hpm_app_ffi_fn_method_hpmcorehandle_selection_snapshot_json(
-            self.uniffiCloneHandle(),
-        FfiConverterOptionString.lower(positionId),$0
     )
 })
 }
@@ -2699,9 +2668,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1() != 15174) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_selection_snapshot_json() != 45626) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_sign_gate_json() != 44428) {

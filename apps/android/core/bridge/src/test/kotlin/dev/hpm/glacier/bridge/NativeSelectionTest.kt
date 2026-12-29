@@ -6,8 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-/** Opt in with HPM_RUN_NATIVE_SELECTION_TESTS=1 and a host libhpm_app_ffi on JNA's library path. */
+/** Use HPM_RUN_NATIVE_SELECTION_TESTS=1 (or legacy for a pre-extension library) with JNA on the host. */
 class NativeSelectionTest {
+    private val mode = System.getenv("HPM_RUN_NATIVE_SELECTION_TESTS")
     private val holder = "0x" + "1".repeat(40)
     private val now = TestHarnessConfig.DEFAULT_FIXTURE_CLOCK_MS
     private val config = TestHarnessConfig(fixtureMode = true, frozenClockMs = now)
@@ -16,6 +17,8 @@ class NativeSelectionTest {
         var fullReads = 0
         var sliceReads = 0
         var selections = 0
+        var compactReplies = 0
+        var omitField: String? = null
         var afterRead: (() -> Unit)? = null
 
         override fun snapshotJson(): String {
@@ -28,16 +31,20 @@ class NativeSelectionTest {
             return native.dirtySlicesPayloadJson(dirtyMask)
         }
 
-        override fun selectionSnapshotJson(positionId: String?): String? {
-            selections++
-            val raw = native.selectionSnapshotJson(positionId)
-            afterRead?.invoke()
+        override fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? {
+            val raw = native.dirtySlicesIfChangedJson(sinceRevision, sinceSliceRevsJson)
+            if ("\"selection_v1\"" in sinceSliceRevsJson) {
+                selections++
+                if (raw?.contains("\"selection_v1\"") == true) compactReplies++
+                afterRead?.invoke()
+                omitField?.let { return raw?.replace("\"$it\":", "\"omitted\":") }
+            }
             return raw
         }
     }
 
     private fun open(): Probe {
-        assumeTrue(System.getenv("HPM_RUN_NATIVE_SELECTION_TESTS") == "1")
+        assumeTrue(mode == "1" || mode == "legacy")
         // Start from a deterministic offline core regardless of the host's HPM_TEST_* flags.
         val native = checkNotNull(HpmCoreBridgeFactory.tryOpen(config))
         native.dispatchJson(RustWireAdapter.encodeCommand(AppCommand.ExitDemoMode))
@@ -81,9 +88,16 @@ class NativeSelectionTest {
             assertEquals(3650, original.size)
             val reads = probe.fullReads + probe.sliceReads
             for (i in listOf(1, 1, 3649, 0)) dispatch(AppCommand.SelectHistoryPoint(i))
-            assertSame(original, repo.history.value.points)
+            if (mode == "1") assertSame(original, repo.history.value.points)
+            assertEquals(if (mode == "1") 3 else 0, probe.compactReplies)
             assertEquals(reads, probe.fullReads + probe.sliceReads)
             assertEquals(3, probe.selections)
+            val beforeMismatch = probe.fullReads
+            probe.omitField = "selected_point_index"
+            dispatch(AppCommand.SelectHistoryPoint(7))
+            probe.omitField = null
+            assertEquals(beforeMismatch + 1, probe.fullReads)
+            assertEquals(7, repo.history.value.selectedPointIndex)
             for (i in listOf(3650, Int.MAX_VALUE, Int.MIN_VALUE, -1)) dispatch(AppCommand.SelectHistoryPoint(i))
 
             // The same address keeps its points during refresh. Selection must preserve loading
@@ -105,9 +119,16 @@ class NativeSelectionTest {
             dispatch(AppCommand.ToggleFleetPin(id))
             val rows = repo.fleet.value.rows
             assertEquals(2, rows.count { it.positionId == id && it.pinned })
-            assertSame(old.single { it.positionId == "other" }, rows.single { it.positionId == "other" })
+            if (mode == "1") {
+                assertSame(old.single { it.positionId == "other" }, rows.single { it.positionId == "other" })
+            }
+            assertEquals(if (mode == "1") probe.selections else 0, probe.compactReplies)
             assertEquals(before, probe.fullReads + probe.sliceReads)
+            val beforeMissingPin = probe.fullReads
+            probe.omitField = if (mode == "1") "pinned" else "pinned_ids"
             dispatch(AppCommand.ToggleFleetPin(id))
+            probe.omitField = null
+            assertEquals(beforeMissingPin + 1, probe.fullReads)
             dispatch(AppCommand.ToggleFleetPin("missing"))
             dispatch(AppCommand.UpdateFleetFilter(query = "Position 1"))
             dispatch(AppCommand.ToggleFleetPin(id))
@@ -123,6 +144,42 @@ class NativeSelectionTest {
             wallet = ExternalWalletKind.RAINBOW
             dispatch(AppCommand.SelectSigningWallet(ExternalWalletKind.RAINBOW, SigningTransportKind.WALLET_CONNECT_V2))
             dispatch(AppCommand.ToggleFleetPin("fresh"))
+        }
+    }
+
+    @Test
+    fun selectionMissesAfterATickDoNotRefreshUnrelatedTimeDependentSlices() {
+        val probe = open()
+        UniFfiHpmCoreClient(probe, FixtureHpmCoreClient(config)).use { client ->
+            val repo = HpmCoreRepository(client)
+            repo.dispatchImmediate(hydrate("visible", "hidden"))
+            repo.dispatchImmediate(AppCommand.UpdateFleetFilter(query = "Position 0"))
+            val request = repo.dispatchImmediate(AppCommand.QueryHistoryAddress(holder, 2))
+            val seq = request.effects.filterIsInstance<AppEffect.FetchHistoryAnalytics>().single().requestSeq
+            val points = listOf(HistoryPointInput(now, "Day 1"), HistoryPointInput(now + 1, "Day 2"))
+            repo.dispatchImmediate(AppCommand.HistoryQueryCompleted(HistoryQueryResultInput(seq, holder, 2, points = points)))
+            repo.dispatchImmediate(AppCommand.SelectHistoryPoint(0))
+            repo.dispatchImmediate(AppCommand.Tick(now + 18_000))
+            val before = repo.snapshot.value
+            val full = probe.fullReads
+            val slices = probe.sliceReads
+            val selections = probe.selections
+            for (cmd in listOf(
+                AppCommand.ToggleFleetPin("hidden"),
+                AppCommand.ToggleFleetPin("missing"),
+                AppCommand.SelectHistoryPoint(Int.MAX_VALUE),
+                AppCommand.SelectHistoryPoint(-1),
+            )) {
+                repo.dispatchImmediate(cmd)
+                val exact = RustWireAdapter.decodeSnapshot(probe.native.snapshotJson())
+                assertEquals(exact.fleet, repo.fleet.value)
+                assertEquals(exact.history, repo.history.value)
+                assertSame(before.sentinel, repo.snapshot.value.sentinel)
+                assertEquals(repo.sentinel.value, repo.snapshot.value.sentinel)
+            }
+            assertEquals(full, probe.fullReads)
+            assertEquals(slices + 4, probe.sliceReads)
+            assertEquals(selections, probe.selections)
         }
     }
 

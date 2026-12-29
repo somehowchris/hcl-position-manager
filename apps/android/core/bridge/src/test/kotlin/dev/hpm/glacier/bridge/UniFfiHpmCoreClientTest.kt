@@ -508,9 +508,12 @@ class UniFfiHpmCoreClientTest {
                     )
                 }
 
-                override fun selectionSnapshotJson(positionId: String?): String? {
+                override fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? {
+                    assertEquals(1L, sinceRevision)
+                    assertTrue(sinceSliceRevsJson.contains(""""selection_v1":{"fleet_pin":"pos_1"}"""))
                     val revs = full.sliceRevisionsJson()
-                    return metadata("""{"revision":2,"slice_revs":$revs,"position_id":"$positionId","pinned":true}""")
+                    val selection = """{"position_id":"pos_1","pinned":true}"""
+                    return metadata("""{"revision":2,"slice_revs":$revs,"selection_v1":$selection}""")
                 }
             }
             val client = UniFfiHpmCoreClient(bridge, FixtureHpmCoreClient(TestHarnessConfig()))
@@ -536,6 +539,11 @@ class UniFfiHpmCoreClientTest {
         exercise { error("selection transport unavailable") }
         exercise { "{" }
         exercise { it.replace("pos_1", "pos_2") }
+        exercise { it.replace("selection_v1", "selection_v2") }
+        exercise { it.replace("selection_v1", "slices") }
+        exercise { it.replace("\"selection_v1\"", "\"slices\":{},\"selection_v1\"") }
+        exercise { it.substringBefore("\"selection_v1\"") + "\"slices\":{}}" }
+        exercise { it.substringBefore("\"selection_v1\"") + "\"slices\":{\"fleet\":{\"pinned_ids\":[1]}}}" }
         exercise { it.replace("true", "\"false\"") }
         exercise { it.replace("\"pinned\":true", "\"pinned\":true,\"extra\":1") }
         exercise { it.replace("\"revision\":2", "\"revision\":3") }

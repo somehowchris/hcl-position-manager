@@ -115,7 +115,7 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
-    internal fun sliceRevisionsObject(revs: SliceRevisions): JsonObject = buildJsonObject {
+    internal fun sliceRevisionsObject(revs: SliceRevisions, selection: JsonElement? = null): JsonObject = buildJsonObject {
         put("review_rev", revs.reviewRev)
         put("rail_map_rev", revs.railMapRev)
         put("strata_rev", revs.strataRev)
@@ -126,6 +126,7 @@ object RustWireAdapter {
         put("saga_rev", revs.sagaRev)
         put("handoff_rev", revs.handoffRev)
         put("shell_rev", revs.shellRev)
+        if (selection != null) put("selection_v1", selection)
     }
 
     /**
@@ -198,8 +199,16 @@ object RustWireAdapter {
         base: ViewModelSnapshot,
         json: Json = DefaultBridgeJson,
         selectedWalletOverride: ExternalWalletKind? = null,
+    ): ViewModelSnapshot = decodeDirtySlicesPayload(
+        parseObject(rawJson, json, "DirtySlicesPayload"), base, json, selectedWalletOverride,
+    )
+
+    internal fun decodeDirtySlicesPayload(
+        root: JsonObject,
+        base: ViewModelSnapshot,
+        json: Json,
+        selectedWalletOverride: ExternalWalletKind?,
     ): ViewModelSnapshot {
-        val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
         val sliceRevs = decodeSliceRevisions(root.reqObj("slice_revs"))
         val slicesRoot = root.reqObj("slices")
