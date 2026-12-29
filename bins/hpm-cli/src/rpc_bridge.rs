@@ -1445,8 +1445,8 @@ mod tests {
         let read = r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}"#;
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}]"#;
         let send = r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}"#;
-        let escaped =
-            r#"{"jsonrpc":"2.0","id":1,"method":"eth_\u0073endRawTransaction","params":["0x"]}"#;
+        // An escape could hide the method's name, so even this read is sent only once.
+        let escaped = r#"{"jsonrpc":"2.0","id":"a\tb","method":"eth_getLogs","params":[{}]}"#;
         let mixed = r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"eth_sendRawTransaction","params":["0x"]}]"#;
         let too_large = reply_with_error(-32005, "query returned more than 10000 results");
         let throttled = reply_with_error(-32005, "rate-limit exceeded");
