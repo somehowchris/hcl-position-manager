@@ -3921,6 +3921,7 @@ impl IndexerStore {
                 IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
             })?;
         let mut out = Vec::new();
+        let mut scratch = AlignedVec::<16>::new();
         for entry in table
             .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
@@ -3928,7 +3929,7 @@ impl IndexerStore {
             let (_, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
             })?;
-            out.push(decode_discovered_pool(v.value())?);
+            out.push(decode_discovered_pool_with_buf(v.value(), &mut scratch)?);
         }
         Ok(out)
     }
@@ -4010,6 +4011,7 @@ impl IndexerStore {
             IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
         })?;
         let mut out = Vec::new();
+        let mut scratch = AlignedVec::<16>::new();
         for entry in table
             .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered tokens: {e}"))))?
@@ -4017,7 +4019,7 @@ impl IndexerStore {
             let (_, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered tokens: {e}")))
             })?;
-            out.push(decode_discovered_token(v.value())?);
+            out.push(decode_discovered_token_with_buf(v.value(), &mut scratch)?);
         }
         Ok(out)
     }
@@ -6264,11 +6266,6 @@ fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode refresh meta: {e}"))))
 }
 
-fn decode_discovered_pool(raw: &[u8]) -> Result<PersistedDiscoveredPool, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    decode_discovered_pool_with_buf(raw, &mut aligned)
-}
-
 fn decode_discovered_pool_with_buf(
     raw: &[u8],
     aligned: &mut AlignedVec<16>,
@@ -6277,11 +6274,6 @@ fn decode_discovered_pool_with_buf(
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PersistedDiscoveredPool, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}"))))
-}
-
-fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    decode_discovered_token_with_buf(raw, &mut aligned)
 }
 
 fn decode_discovered_token_with_buf(
@@ -6311,6 +6303,9 @@ fn decode_venue_meta(raw: &[u8]) -> Result<PoolVenueMeta, IndexerError> {
 #[cfg(test)]
 mod cursor_tests {
     use super::{Address, B256, Chain, IndexerStore, SnapshotHeader};
+
+    // Empty, truncated, and long enough for either record but with invalid enum tags.
+    const INVALID_DISCOVERY_ROWS: [&[u8]; 3] = [&[], &[0xDE, 0xAD, 0xBE], &[0xFF; 1024]];
 
     #[test]
     fn discovery_cursors_survive_reopen_and_rewind_to_canonical_state() {
@@ -6381,6 +6376,10 @@ mod cursor_tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_discovered_tokens(Chain::Base).unwrap(),
+            Vec::<PersistedDiscoveredToken>::new()
+        );
 
         let make_token = |byte: u8, block: u64, decimals: u8| PersistedDiscoveredToken {
             discovered_block: block,
@@ -6430,9 +6429,9 @@ mod cursor_tests {
         .into_iter()
         .collect();
 
-        let expected: Vec<PersistedDiscoveredToken> = store
-            .load_discovered_tokens(Chain::Base)
-            .unwrap()
+        let full = store.load_discovered_tokens(Chain::Base).unwrap();
+        assert_eq!(full, base_records);
+        let expected: Vec<PersistedDiscoveredToken> = full
             .into_iter()
             .filter(|rec| query.contains(&rec.address.to_address()))
             .collect();
@@ -6458,9 +6457,15 @@ mod cursor_tests {
         // Corrupt bytes for a queried address fail closed with Archive error, while querying
         // only healthy addresses still succeeds.
         let corrupt_addr = Address::repeat_byte(0xFE);
-        store
-            .insert_raw_discovered_token_for_test(Chain::Base, corrupt_addr, &[0xDE, 0xAD, 0xBE])
-            .unwrap();
+        for raw in INVALID_DISCOVERY_ROWS {
+            store
+                .insert_raw_discovered_token_for_test(Chain::Base, corrupt_addr, raw)
+                .unwrap();
+            assert!(matches!(
+                store.load_discovered_tokens(Chain::Base),
+                Err(IndexerError::Archive(_))
+            ));
+        }
         assert_eq!(
             store
                 .load_discovered_tokens_by_addresses(Chain::Base, &query)
@@ -6745,6 +6750,10 @@ mod cursor_tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_discovered_pools(Chain::Base).unwrap(),
+            Vec::<PersistedDiscoveredPool>::new()
+        );
 
         // 1. All 21 variants touching (tok_a, tok_b) at block 100 -> MUST match at max_block >= 100.
         let matching_100 = make_all_variants(tok_a, tok_b, 0x10, 100);
@@ -6804,6 +6813,10 @@ mod cursor_tests {
         store
             .upsert_discovered_pools(Chain::EthereumMainnet, &eth_pools)
             .unwrap();
+
+        // The full scan must preserve every field and key order across variable-length archives.
+        all_base.sort_by_cached_key(|rec| rec.seed.storage_key_hash());
+        assert_eq!(store.load_discovered_pools(Chain::Base).unwrap(), all_base);
 
         // Empty and 1-token sets always return empty.
         assert_eq!(
@@ -6871,9 +6884,15 @@ mod cursor_tests {
         assert_eq!(eth_at_50, reference_filter(Chain::EthereumMainnet, 50));
 
         // Corrupt bytes in DISCOVERED_POOL_SEEDS_TABLE MUST fail closed with Archive error.
-        store
-            .insert_raw_discovered_pool_for_test(Chain::Base, [0xEEu8; 32], &[0xBA, 0xAD, 0xF0])
-            .unwrap();
+        for raw in INVALID_DISCOVERY_ROWS {
+            store
+                .insert_raw_discovered_pool_for_test(Chain::Base, [0xFF; 32], raw)
+                .unwrap();
+            assert!(matches!(
+                store.load_discovered_pools(Chain::Base),
+                Err(IndexerError::Archive(_))
+            ));
+        }
         let err = store
             .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
             .unwrap_err();
