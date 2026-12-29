@@ -254,12 +254,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
-    if app.bridge_waiting {
+    if app.bridge_unavailable {
         return column![
             sub_bar,
             operate_hero_band(
                 "Cross-Chain Sagas",
-                crate::store::BRIDGE_WAITING,
+                crate::store::BRIDGE_UNAVAILABLE,
                 None,
                 theme
             )

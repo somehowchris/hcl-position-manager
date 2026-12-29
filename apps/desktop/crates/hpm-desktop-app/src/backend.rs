@@ -315,6 +315,8 @@ pub struct BackendHealthInfo {
 pub struct FetchedLiveSnapshot {
     /// Top-level portfolio owner, independent of address casing and position IDs.
     pub owner: Option<[u8; 20]>,
+    /// A configured store returned a complete list, which can legitimately be empty.
+    pub sagas_available: bool,
     /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
     pub payload: LiveSnapshotPayload,
 }
@@ -891,8 +893,19 @@ struct SagaRecordWire {
 
 #[derive(Deserialize)]
 struct SagaListWire {
-    #[serde(default)]
+    store_configured: bool,
     sagas: Vec<SagaRecordWire>,
+}
+
+/// Only a complete response from a configured store can assert that no sagas remain.
+/// Serde also accepts positional arrays for structs, so require the API's named fields.
+fn parse_saga_list(status: u16, body: &[u8]) -> Option<Vec<BridgeSagaRecord>> {
+    if status != 200 || !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let list = serde_json::from_slice::<SagaListWire>(body).ok()?;
+    list.store_configured
+        .then(|| list.sagas.into_iter().map(convert_saga_wire).collect())
 }
 
 #[derive(Serialize)]
@@ -1157,13 +1170,10 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let mut fleet_rows = Vec::new();
     flatten_positions(snap.positions, &mut fleet_rows);
 
-    let sagas = match sagas_res {
-        Ok(sr) if (200..300).contains(&sr.status) => {
-            serde_json::from_slice::<SagaListWire>(&sr.body)
-                .map_or_default(|l| l.sagas.into_iter().map(convert_saga_wire).collect())
-        }
-        _ => Vec::new(),
-    };
+    let sagas = sagas_res
+        .ok()
+        .and_then(|sr| parse_saga_list(sr.status, &sr.body));
+    let sagas_available = sagas.is_some();
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
         if let Some(bref) = snap.block_refs.first() {
@@ -1200,9 +1210,13 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
         block_number,
         block_hash,
         fleet_rows,
-        sagas,
+        sagas: sagas.unwrap_or_default(),
     };
-    Ok(FetchedLiveSnapshot { owner, payload })
+    Ok(FetchedLiveSnapshot {
+        owner,
+        sagas_available,
+        payload,
+    })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -2720,6 +2734,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_complete_configured_saga_lists_can_confirm_an_empty_store() {
+        let empty = br#" {"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#;
+        assert_eq!(parse_saga_list(200, empty), Some(Vec::new()));
+        for status in [204, 206, 500] {
+            assert_eq!(parse_saga_list(status, empty), None);
+        }
+        for body in [
+            r#"{"store_configured":false,"sagas":[]}"#,
+            r#"{"store_configured":false,"sagas":[{"saga_id":"stale"}]}"#,
+            r#"{"sagas":[]}"#,
+            r#"{"store_configured":true}"#,
+            r#"{"store_configured":true,"sagas":null}"#,
+            r#"{"store_configured":true,"sagas":[{}]}"#,
+            r#"{"store_configured":true,"sagas":[]"#,
+            "[true,[]]",
+        ] {
+            assert_eq!(parse_saga_list(200, body.as_bytes()), None, "{body}");
+        }
+        let active = br#"{"store_configured":true,"sagas":[{"saga_id":"live"}]}"#;
+        let records = parse_saga_list(200, active).expect("configured store");
+        assert_eq!(records.first().expect("one saga").saga_id, "live");
+    }
+
+    #[test]
     fn portfolio_identity_uses_only_the_full_top_level_address() {
         let parse = |json: &str| {
             serde_json::from_str::<PortfolioSnapshotWire>(json)
@@ -3017,6 +3055,8 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert!(snap.sagas_available);
+        assert_eq!(snap.payload.sagas, []);
         assert_eq!(
             snap.owner.map(hex::encode),
             Some("1111000000000000000000000000000000001111".to_owned())
