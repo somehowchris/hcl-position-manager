@@ -961,6 +961,19 @@ impl ErpcClient {
         blocks: &[u64],
         fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        let waiters = self
+            .header_batch_waiters(chain, blocks, fallback_budget)
+            .await?;
+        self.collect_header_batch_waiters(chain, waiters, fallback_budget)
+            .await
+    }
+
+    async fn header_batch_waiters(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+        fallback_budget: &Semaphore,
+    ) -> Result<Vec<(u64, Waiter<Option<Block>>)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
 
@@ -1023,15 +1036,135 @@ impl ErpcClient {
                 return Err(classify_batch_send_error(chain, METHOD, detail));
             }
 
-            return self
-                .collect_header_batch_waiters(chain, waiters, fallback_budget)
-                .await;
+            return Ok(waiters);
         }
 
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
             chain,
             method: METHOD,
             detail: String::from("transient RPC batch retry loop exhausted"),
+        }))
+    }
+
+    /// Visit archive probes in request order, at most 16 per POST. Recover only
+    /// unresolved members, one at a time, after checking earlier headers. A wholly
+    /// rejected array returns `Break` after recovery so ordinary search can resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first lookup or visitor error. The visitor should stage its
+    /// writes until the entire operation succeeds.
+    pub async fn visit_snapshot_header_probes<E: From<RpcError>>(
+        &self,
+        chain: Chain,
+        heights: &[u64],
+        mut visit: impl FnMut(SnapshotHeader) -> Result<(), E>,
+    ) -> Result<core::ops::ControlFlow<()>, E> {
+        use core::ops::ControlFlow;
+        const PROBES_PER_POST: usize = 16;
+        let budget = Semaphore::new(1);
+        for chunk in heights.chunks(PROBES_PER_POST) {
+            let waiters = if chunk.len() > 1 && self.is_json_rpc_batch_supported(chain) {
+                match self.header_batch_waiters(chain, chunk, &budget).await {
+                    Ok(waiters) => waiters,
+                    // An unrecognized array or repeated disconnect affects only this
+                    // search. A decoded explicit rejection below can disable batching.
+                    Err(BatchChunkError::BatchUnsupported | BatchChunkError::PayloadTooLarge) => {
+                        Vec::new()
+                    }
+                    Err(BatchChunkError::Rpc(err)) => return Err(err.into()),
+                }
+            } else {
+                Vec::new()
+            };
+            let mut waiters = waiters.into_iter();
+            let mut accepted = false;
+            let mut rejected = false;
+            for &height in chunk {
+                let block = BlockNumberOrTag::Number(height);
+                let probe = match waiters.next() {
+                    Some((_, waiter)) => Self::read_header_probe(chain, block, waiter).await,
+                    None => Err(ProbeFailure::Retry),
+                };
+                accepted |= probe.is_ok();
+                rejected |= matches!(probe, Err(ProbeFailure::Unsupported));
+                let header = match probe {
+                    Ok(header) => header,
+                    Err(ProbeFailure::Hard(err)) => return Err(err.into()),
+                    Err(ProbeFailure::Throttle(kind)) => {
+                        tokio::time::sleep(self.transient_retry_delay(kind, 0)).await;
+                        self.fetch_snapshot_header(chain, block).await?
+                    }
+                    Err(ProbeFailure::Retry | ProbeFailure::Unsupported) => {
+                        self.fetch_snapshot_header(chain, block).await?
+                    }
+                };
+                if header.block_number != height {
+                    return Err(RpcError::BlockContextMismatch {
+                        chain,
+                        block: height,
+                        detail: "batch block header number",
+                    }
+                    .into());
+                }
+                visit(header)?;
+            }
+            if !accepted && chunk.len() > 1 {
+                if rejected {
+                    self.disable_json_rpc_batch(chain);
+                }
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    // An explicit null is a missing block, never a signal to retry.
+    async fn read_header_probe(
+        chain: Chain,
+        block: BlockNumberOrTag,
+        waiter: Waiter<Option<Block>>,
+    ) -> Result<SnapshotHeader, ProbeFailure> {
+        let err = match waiter.await {
+            Ok(Some(blk)) => return Ok(snapshot_header(chain, &blk.header)),
+            Ok(None) => {
+                return Err(ProbeFailure::Hard(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{block:?}"),
+                }));
+            }
+            Err(err) => err,
+        };
+        let detail = format_error_chain(&err);
+        if let Some(payload) = err.as_error_resp() {
+            if let Some(kind) =
+                classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail)
+            {
+                return Err(ProbeFailure::Throttle(kind));
+            }
+            let message = payload.message.to_ascii_lowercase();
+            if !message.contains("revert") {
+                if is_batch_payload_limit(&message) {
+                    return Err(ProbeFailure::Retry);
+                }
+                if matches!(payload.code, -32602..=-32600)
+                    || (message.contains("batch")
+                        && (message.contains("not supported") || message.contains("unsupported")))
+                {
+                    return Err(ProbeFailure::Unsupported);
+                }
+            }
+        } else if err.is_transport_error()
+            && detail
+                .to_ascii_lowercase()
+                .contains("missing response for request with id")
+        {
+            return Err(ProbeFailure::Retry);
+        }
+        Err(ProbeFailure::Hard(RpcError::RpcCallFailed {
+            chain,
+            method: "eth_getBlockByNumber",
+            detail,
         }))
     }
 
@@ -1044,12 +1177,9 @@ impl ErpcClient {
         const METHOD: &str = "eth_getBlockByNumber";
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
-        let mut size_limits = 0;
-        let mut missing_ids = 0;
-        let mut backoff = None;
-        // Inspect every remaining slot before recovering a partial response. An omitted
-        // ID or size rejection must not hide a later null, wrong height or hard error.
-        for (block, waiter) in waiters {
+        let mut iter = waiters.into_iter();
+
+        while let Some((block, waiter)) = iter.next() {
             match waiter.await {
                 Ok(Some(blk)) => {
                     let hdr = snapshot_header(chain, &blk.header);
@@ -1065,42 +1195,32 @@ impl ErpcClient {
                 Ok(None) => {
                     return Err(BatchChunkError::Rpc(RpcError::BlockNotFound {
                         chain,
-                        selector: format!("{:?}", BlockNumberOrTag::Number(block)),
+                        selector: block.to_string(),
                     }));
                 }
                 Err(err) => {
                     let detail = format_error_chain(&err);
-                    if let Some(payload) = err.as_error_resp() {
-                        let message = payload.message.to_ascii_lowercase();
-                        if let Some(kind) =
-                            classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail)
-                        {
-                            backoff = Some(kind);
-                        } else if !message.contains("revert") && is_batch_payload_limit(&message) {
-                            size_limits += 1;
-                        } else if !message.contains("revert")
-                            && (matches!(payload.code, -32602..=-32600)
-                                || (message.contains("batch")
-                                    && (message.contains("not supported")
-                                        || message.contains("unsupported"))))
-                        {
-                            self.disable_json_rpc_batch(chain);
-                        } else {
-                            return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                                chain,
-                                method: METHOD,
-                                detail,
-                            }));
+                    if is_batch_payload_limit(&detail) {
+                        if resolved.is_empty() {
+                            return Err(BatchChunkError::PayloadTooLarge);
                         }
                         retry_blocks.push(block);
                         continue;
                     }
-                    if err.is_transport_error()
-                        && detail
-                            .to_ascii_lowercase()
-                            .contains("missing response for request with id")
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        self.disable_json_rpc_batch(chain);
+                        retry_blocks.push(block);
+                        for (rem_block, _) in iter {
+                            retry_blocks.push(rem_block);
+                        }
+                        break;
+                    }
+                    if classify_transient_transport_detail(
+                        RpcFailureLayer::from_alloy_error(&err),
+                        &detail,
+                    )
+                    .is_some()
                     {
-                        missing_ids += 1;
                         retry_blocks.push(block);
                         continue;
                     }
@@ -1114,15 +1234,6 @@ impl ErpcClient {
         }
 
         if !retry_blocks.is_empty() {
-            if resolved.is_empty() && size_limits == retry_blocks.len() {
-                return Err(BatchChunkError::PayloadTooLarge);
-            }
-            if resolved.is_empty() && missing_ids == retry_blocks.len() {
-                self.disable_json_rpc_batch(chain);
-            }
-            if let Some(kind) = backoff {
-                tokio::time::sleep(self.transient_retry_delay(kind, 0)).await;
-            }
             let mut recovered = self
                 .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget)
                 .await
@@ -5832,6 +5943,13 @@ enum AccountStateBatchOutcome {
         layer: RpcFailureLayer,
         detail: String,
     },
+}
+
+enum ProbeFailure {
+    Hard(RpcError),
+    Throttle(TransientRetryKind),
+    Retry,
+    Unsupported,
 }
 
 enum BatchChunkError {

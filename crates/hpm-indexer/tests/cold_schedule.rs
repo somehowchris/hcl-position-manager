@@ -55,6 +55,16 @@ enum Fault {
     OmitThenNull,
     LimitThenError,
     Revert,
+    LateDrop,
+    Outage,
+    LateThrottle,
+    PartialReject,
+    ReorgOnRetry,
+    ReorgThenThrottle,
+    ReorgThenNull,
+    NullThenReorg,
+    Limit,
+    DenseJump,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +86,25 @@ impl Default for Archive {
     }
 }
 
+#[derive(Default)]
+struct Trace {
+    sizes: Vec<usize>,
+    requests: BTreeMap<u64, usize>,
+    fifth_post: Vec<u64>,
+    max_bytes: usize,
+}
+
+fn height(request: &Value) -> u64 {
+    u64::from_str_radix(
+        request["params"][0]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap()
+}
+
 impl Archive {
     fn reply(self, request: &Value) -> Value {
         assert_eq!(
@@ -86,14 +115,7 @@ impl Archive {
             request["params"][1], false,
             "request transaction hashes only"
         );
-        let n = u64::from_str_radix(
-            request["params"][0]
-                .as_str()
-                .unwrap()
-                .trim_start_matches("0x"),
-            16,
-        )
-        .unwrap();
+        let n = height(request);
         let timestamp = (self.timestamp)(n);
         json!({"jsonrpc":"2.0", "id":request["id"], "result":{
             "number":format!("{n:#x}"), "hash":hash(n), "parentHash":hash(n-1),
@@ -109,6 +131,32 @@ impl Archive {
 
     fn batch(self, requests: &[Value], post: usize) -> Value {
         let mut replies: Vec<_> = requests.iter().map(|req| self.reply(req)).collect();
+        // Two successful arrays first. Errors below are in request order,
+        // even though the HTTP response reverses the whole batch.
+        if post == 5 {
+            if matches!(self.fault, Fault::ReorgThenThrottle | Fault::ReorgThenNull) {
+                replies[1]["result"]["parentHash"] = json!(B256::ZERO);
+            }
+            match self.fault {
+                Fault::ReorgThenThrottle | Fault::LateThrottle | Fault::ReorgOnRetry => {
+                    replies[5] = json!({"jsonrpc":"2.0","id":requests[5]["id"],
+                        "error":{"code":429,"message":"rate limit"}});
+                    if self.fault == Fault::ReorgOnRetry {
+                        replies[7]["result"] = Value::Null;
+                    }
+                }
+                Fault::PartialReject => {
+                    replies[5] = json!({"jsonrpc":"2.0","id":requests[5]["id"],
+                        "error":{"code":-32600,"message":"batch unsupported"}});
+                }
+                Fault::ReorgThenNull => replies[5]["result"] = Value::Null,
+                Fault::NullThenReorg => {
+                    replies[1]["result"] = Value::Null;
+                    replies[5]["result"]["parentHash"] = json!(B256::ZERO);
+                }
+                _ => {}
+            }
+        }
         if post == 3 || matches!(self.fault, Fault::Reject | Fault::RejectMembers) {
             let error = |code: i32, message: &str| {
                 json!({
@@ -116,7 +164,6 @@ impl Archive {
                 })
             };
             match self.fault {
-                Fault::None | Fault::Drop => {}
                 Fault::Reject => return error(-32600, "invalid request"),
                 Fault::RejectMembers => {
                     for reply in &mut replies {
@@ -144,13 +191,14 @@ impl Archive {
                     replies[1] = json!({"jsonrpc":"2.0","id":requests[1]["id"],
                         "error":{"code":-32000,"message":"archive unavailable"}});
                 }
+                _ => {}
             }
         }
         replies.reverse();
         Value::Array(replies)
     }
 
-    async fn serve(self, stream: TcpStream, posts: Arc<Mutex<Vec<usize>>>) {
+    async fn serve(self, stream: TcpStream, posts: Arc<Mutex<Trace>>) {
         let mut reader = BufReader::new(stream);
         loop {
             let mut len = 0;
@@ -173,19 +221,50 @@ impl Archive {
             let request: Value = serde_json::from_slice(&body).unwrap();
             let post = {
                 let mut log = posts.lock();
-                log.push(request.as_array().map_or(1, Vec::len));
-                log.len()
+                let items = request
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                for item in items {
+                    *log.requests.entry(height(item)).or_default() += 1;
+                }
+                log.sizes.push(items.len());
+                if log.sizes.len() == 5 {
+                    log.fifth_post = items.iter().map(height).collect();
+                }
+                log.sizes.len()
             };
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            if post == 3 && self.fault == Fault::Drop {
+            if (post == 3 && self.fault == Fault::Drop)
+                || (post == 5 && self.fault == Fault::LateDrop)
+                || (post == 6 && self.fault == Fault::ReorgOnRetry)
+                || (post >= 5 && self.fault == Fault::Outage)
+            {
                 return;
             }
-            let response = request
+            if self.fault == Fault::Limit && request.as_array().is_some_and(|a| a.len() > 16) {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let mut blocks = self;
+            if self.fault == Fault::DenseJump && post <= 3 {
+                blocks.transactions = 0;
+            }
+            let mut response = request
                 .as_array()
-                .map_or_else(|| self.reply(&request), |batch| self.batch(batch, post))
-                .to_string();
+                .map_or_else(|| blocks.reply(&request), |batch| blocks.batch(batch, post));
+            if post == 7 && self.fault == Fault::ReorgOnRetry {
+                response["result"]["parentHash"] = json!(B256::ZERO);
+            }
+            let response = response.to_string();
+            {
+                let mut log = posts.lock();
+                log.max_bytes = log.max_bytes.max(response.len());
+            }
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
                 response.len()
@@ -196,7 +275,7 @@ impl Archive {
         }
     }
 
-    async fn start(self) -> (ErpcClient, Arc<Mutex<Vec<usize>>>) {
+    async fn start(self) -> (ErpcClient, Arc<Mutex<Trace>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = Url::parse(&format!("http://{addr}/main/evm/{}", CHAIN.chain_id().0)).unwrap();
@@ -206,7 +285,7 @@ impl Archive {
             PathValidationMode::RequireErpcChainPath,
         )
         .unwrap();
-        let posts = Arc::new(Mutex::new(Vec::new()));
+        let posts = Arc::new(Mutex::new(Trace::default()));
         let log = Arc::clone(&posts);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -303,9 +382,9 @@ async fn cold_uneven_then_warm_and_mixed() {
     let cold = resolve(&client, &store, &times).await.unwrap();
     check_schedule(archive, &store, &times, &cold);
     assert!(cold.iter().all(|r| r.origin == CacheOrigin::RpcArchive));
-    let posts = std::mem::take(&mut *log.lock());
+    let posts = std::mem::take(&mut log.lock().sizes);
     assert_eq!(&posts[..3], &[1, 1, 16]);
-    assert!(posts.len() <= 10 && posts.iter().all(|&n| n <= 50));
+    assert!(posts.len() <= 18 && posts.iter().all(|&n| n <= 16));
     assert_eq!(posts.iter().sum::<usize>(), 249);
     assert_eq!(cold.iter().map(|r| r.rpc_calls_used).sum::<usize>(), 247);
 
@@ -316,8 +395,8 @@ async fn cold_uneven_then_warm_and_mixed() {
             warm.iter()
                 .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
         );
-        assert_eq!(*log.lock(), vec![1; 192]);
-        log.lock().clear();
+        assert_eq!(log.lock().sizes, vec![1; 192]);
+        log.lock().sizes.clear();
     }
     times.insert(1, times[0] + STEP / 2);
     times.push(uneven(HIGH));
@@ -327,7 +406,7 @@ async fn cold_uneven_then_warm_and_mixed() {
     assert_eq!(mixed[1].origin, CacheOrigin::RpcArchive);
     let repeat = resolve(&client, &store, &times).await.unwrap();
     check_schedule(archive, &store, &times, &repeat);
-    assert!(log.lock().iter().all(|&n| n == 1));
+    assert!(log.lock().sizes.iter().all(|&n| n == 1));
 }
 
 #[tokio::test]
@@ -343,10 +422,10 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
         ..first
     };
     partial.cache_block_header(&stale).unwrap();
-    log.lock().clear();
+    log.lock().sizes.clear();
     let schedule = resolve(&client, &partial, &times).await.unwrap();
     check_schedule(archive, &partial, &times, &schedule);
-    assert!(log.lock().iter().all(|&n| n == 1));
+    assert!(log.lock().sizes.iter().all(|&n| n == 1));
 }
 
 #[tokio::test]
@@ -411,7 +490,7 @@ async fn dropped_throttled_partial_and_unsupported_arrays_recover() {
         let schedule = resolve(&client, &store, &times).await.unwrap();
         check_schedule(archive, &store, &times, &schedule);
         let calls = schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>();
-        let attempts = log.lock().iter().sum::<usize>();
+        let attempts = log.lock().sizes.iter().sum::<usize>();
         let retried = if matches!(fault, Fault::Omit | Fault::Throttle) {
             1
         } else {
@@ -420,11 +499,11 @@ async fn dropped_throttled_partial_and_unsupported_arrays_recover() {
         assert_eq!(attempts, calls + 2 + retried, "{fault:?}");
         if matches!(fault, Fault::Reject | Fault::RejectMembers) {
             assert!(!client.is_json_rpc_batch_supported(CHAIN));
-            assert_eq!(log.lock().iter().filter(|&&n| n > 1).count(), 1);
+            assert_eq!(log.lock().sizes.iter().filter(|&&n| n > 1).count(), 1);
             let second_store = IndexerStore::open_in_memory().unwrap();
             let second = resolve(&client, &second_store, &times).await.unwrap();
             check_schedule(archive, &second_store, &times, &second);
-            assert_eq!(log.lock().iter().filter(|&&n| n > 1).count(), 1);
+            assert_eq!(log.lock().sizes.iter().filter(|&&n| n > 1).count(), 1);
         } else {
             assert!(client.is_json_rpc_batch_supported(CHAIN));
         }
@@ -447,11 +526,11 @@ async fn plateaus_and_gaps_deduplicate_blocks_and_account_for_all_probes() {
         let times = targets();
         let schedule = resolve(&client, &store, &times).await.unwrap();
         check_schedule(archive, &store, &times, &schedule);
-        let probes = log.lock().iter().filter(|&&n| n > 1).sum::<usize>();
+        let probes = log.lock().sizes.iter().filter(|&&n| n > 1).sum::<usize>();
         assert!(probes <= 4 * times.len());
         assert_eq!(
             schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
-            log.lock().iter().sum::<usize>()
+            log.lock().sizes.iter().sum::<usize>()
         );
     }
 }
@@ -469,11 +548,104 @@ async fn a_large_clock_jump_stops_projection_after_the_first_array() {
     check_schedule(archive, &store, &times, &schedule);
     assert!(schedule.len() < times.len() / 2);
     let log = log.lock();
-    assert_eq!(log.iter().filter(|&&n| n > 1).sum::<usize>(), 16);
+    assert_eq!(log.sizes.iter().filter(|&&n| n > 1).sum::<usize>(), 16);
     assert_eq!(
         schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
-        log.iter().sum::<usize>()
+        log.sizes.iter().sum::<usize>()
     );
+}
+
+#[tokio::test]
+async fn late_failures_keep_request_order_and_do_not_publish_the_successful_prefix() {
+    for fault in [
+        Fault::ReorgThenNull,
+        Fault::NullThenReorg,
+        Fault::ReorgThenThrottle,
+        Fault::ReorgOnRetry,
+        Fault::Outage,
+    ] {
+        let (client, log) = Archive {
+            fault,
+            ..Archive::default()
+        }
+        .start()
+        .await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let times = targets();
+        let error = resolve(&client, &store, &times)
+            .await
+            .expect_err("late failure");
+        let expected = match fault {
+            Fault::Outage => matches!(error, IndexerError::Rpc(RpcError::RpcCallFailed { .. })),
+            Fault::NullThenReorg => {
+                matches!(error, IndexerError::Rpc(RpcError::BlockNotFound { .. }))
+            }
+            _ => matches!(error, IndexerError::Rpc(RpcError::ReorgDetected { .. })),
+        };
+        assert!(expected, "wrong error for {fault:?}: {error}");
+        let trace = log.lock();
+        match fault {
+            Fault::Outage => {
+                assert!(trace.sizes.len() <= 12, "bounded array and single retries");
+                assert!(client.is_json_rpc_batch_supported(CHAIN));
+            }
+            Fault::ReorgOnRetry => {
+                assert_eq!(trace.sizes.len(), 7);
+                assert_eq!(trace.requests[&trace.fifth_post[5]], 3);
+            }
+            _ => assert_eq!(trace.sizes.len(), 5, "no recovery after {fault:?}"),
+        }
+        for &block in trace.requests.keys() {
+            assert!(
+                store
+                    .get_cached_block_header(CHAIN, block)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for ts in times {
+            assert!(store.get_cached_ts_resolution(CHAIN, ts).unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_recovery_only_reissues_the_failed_heights() {
+    for fault in [
+        Fault::LateThrottle,
+        Fault::PartialReject,
+        Fault::LateDrop,
+        Fault::Limit,
+    ] {
+        let archive = Archive {
+            fault,
+            ..Archive::default()
+        };
+        let (client, log) = archive.start().await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let times = targets();
+        let schedule = resolve(&client, &store, &times).await.unwrap();
+        check_schedule(archive, &store, &times, &schedule);
+        let trace = log.lock();
+        assert_eq!(trace.requests.len(), 249);
+        assert!(client.is_json_rpc_batch_supported(CHAIN));
+        let retries = match fault {
+            Fault::LateThrottle | Fault::PartialReject => &trace.fifth_post[5..6],
+            Fault::LateDrop => &trace.fifth_post[..],
+            _ => &[],
+        };
+        for (&n, &attempts) in &trace.requests {
+            assert_eq!(
+                attempts,
+                1 + usize::from(retries.contains(&n)),
+                "{fault:?} at {n}"
+            );
+        }
+        assert_eq!(
+            schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>(),
+            247
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -482,7 +654,11 @@ async fn cold_schedule_probe() {
     let archive = Archive {
         delay: Duration::from_millis(std::env::var("DELAY").map_or(25, |v| v.parse().unwrap())),
         transactions: std::env::var("DENSE").map_or(0, |v| v.parse().unwrap()),
-        fault: if std::env::var_os("DROP").is_some() {
+        fault: if std::env::var_os("JUMP").is_some() {
+            Fault::DenseJump
+        } else if std::env::var_os("LIMIT").is_some() {
+            Fault::Limit
+        } else if std::env::var_os("DROP").is_some() {
             Fault::Drop
         } else {
             Fault::None
@@ -499,10 +675,11 @@ async fn cold_schedule_probe() {
     check_schedule(archive, &store, &times, &schedule);
     let log = log.lock();
     println!(
-        "elapsed={elapsed:?} posts={} attempts={} largest={} logical={}",
-        log.len(),
-        log.iter().sum::<usize>(),
-        log.iter().max().unwrap(),
-        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2
+        "elapsed={elapsed:?} posts={} attempts={} largest={} logical={} max_bytes={}",
+        log.sizes.len(),
+        log.sizes.iter().sum::<usize>(),
+        log.sizes.iter().max().unwrap(),
+        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
+        log.max_bytes
     );
 }

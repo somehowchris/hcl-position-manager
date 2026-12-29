@@ -1966,10 +1966,9 @@ async fn prefetch_cold_probes(
         return Ok(calls);
     }
 
-    // One array at a time. Probe at the normal history width before using eRPC's
-    // 50-member batch size. Spend at most two full pairs per target on average,
-    // even if a large clock discontinuity leaves every projection unresolved.
-    let mut batch_size = HISTORY_RPC_CONCURRENCY;
+    // Keep one array at the normal history width. A sparse opening response
+    // says nothing about the next blocks' transaction hash lists. Spend at
+    // most two pairs per target on average, even across clock discontinuities.
     let mut budget = targets.len() * 4;
     for _ in 0..4 {
         let probes = projected_probes(cache, targets, low, high);
@@ -1978,35 +1977,35 @@ async fn prefetch_cold_probes(
         }
         budget -= probes.len();
         let heights = probes.keys().copied().collect::<Vec<_>>();
-        let mut pending = heights.as_slice();
-        while !pending.is_empty() {
+        for chunk in heights.chunks(HISTORY_RPC_CONCURRENCY) {
             if !client.is_json_rpc_batch_supported(chain) {
                 return Ok(calls);
             }
-            let (chunk, rest) = pending.split_at(batch_size.min(pending.len()));
-            let fetched = client.fetch_snapshot_headers_batch(chain, chunk).await?;
             let mut crossed_target = false;
-            for (block, header) in fetched {
-                if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
-                    store.invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
-                    return Err(IndexerError::Rpc(err));
-                }
-                cache.record_pending_header(header);
-                if let Some(&ts) = probes.get(&block) {
-                    *calls.entry(ts).or_default() += 1;
-                    // A clock jump can put many targets in the same gap. Stop speculating
-                    // if a prediction crosses another target, but check the whole reply first.
-                    let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
-                    crossed_target |= targets
-                        .get(next)
-                        .is_some_and(|&t| t < ts.max(header.timestamp));
-                }
-            }
-            if crossed_target {
+            let progress = client
+                .visit_snapshot_header_probes(chain, chunk, |header| {
+                    let block = header.block_number;
+                    if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
+                        store
+                            .invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    cache.record_pending_header(header);
+                    if let Some(&ts) = probes.get(&block) {
+                        *calls.entry(ts).or_default() += 1;
+                        // A clock jump can put many targets in the same gap. Stop speculating
+                        // if a prediction crosses another target, but check the whole reply first.
+                        let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
+                        crossed_target |= targets
+                            .get(next)
+                            .is_some_and(|&t| t < ts.max(header.timestamp));
+                    }
+                    Ok(())
+                })
+                .await?;
+            if crossed_target || progress.is_break() {
                 return Ok(calls);
             }
-            pending = rest;
-            batch_size = 50;
         }
     }
     Ok(calls)
