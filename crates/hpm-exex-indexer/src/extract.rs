@@ -749,6 +749,114 @@ impl ExtractionWatchSets {
         }
     }
 
+    #[inline]
+    fn sync_flag_insert(&mut self, addr: Address, bit: u16) {
+        *self.addr_flags.entry(addr).or_insert(0) |= bit;
+        self.addr_flags_lens = self.current_set_lens();
+    }
+
+    #[inline]
+    fn sync_flag_remove(&mut self, addr: Address, bit: u16) {
+        if let Some(entry) = self.addr_flags.get_mut(&addr) {
+            *entry &= !bit;
+            if *entry == 0 {
+                self.addr_flags.remove(&addr);
+            }
+        }
+        self.addr_flags_lens = self.current_set_lens();
+    }
+
+    /// Inserts a watched pool in O(1), returning `true` iff newly inserted, while keeping
+    /// `addr_flags` synchronized without an O(N) rebuild.
+    pub(crate) fn insert_watched_pool(&mut self, addr: Address) -> bool {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        let inserted = self.watched_pools.insert(addr);
+        if inserted && was_synced {
+            self.sync_flag_insert(addr, WATCH_POOL);
+        }
+        inserted
+    }
+
+    /// Inserts a watched EIP-1153 transient singleton in O(1), returning `true` iff newly inserted.
+    pub(crate) fn insert_transient_singleton(&mut self, addr: Address) -> bool {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        let inserted = self.transient_singletons.insert(addr);
+        if inserted && was_synced {
+            self.sync_flag_insert(addr, WATCH_SINGLETON);
+        }
+        inserted
+    }
+
+    /// Inserts a watched bridge contract in O(1), returning `true` iff newly inserted.
+    pub(crate) fn insert_watched_bridge(&mut self, addr: Address) -> bool {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        let inserted = self.watched_bridges.insert(addr);
+        if inserted && was_synced {
+            self.sync_flag_insert(addr, WATCH_BRIDGE);
+        }
+        inserted
+    }
+
+    /// Inserts a watched protocol or proxy contract in O(1), returning `true` iff newly inserted.
+    pub(crate) fn insert_watched_protocol_or_proxy(&mut self, addr: Address) -> bool {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        let inserted = self.watched_protocols_and_proxies.insert(addr);
+        if inserted && was_synced {
+            self.sync_flag_insert(addr, WATCH_PROTOCOL_OR_PROXY);
+        }
+        inserted
+    }
+
+    /// Inserts a watched oracle contract in O(1), returning `true` iff newly inserted.
+    pub(crate) fn insert_watched_oracle(&mut self, addr: Address) -> bool {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        let inserted = self.watched_oracles.insert(addr);
+        if inserted && was_synced {
+            self.sync_flag_insert(addr, WATCH_ORACLE);
+        }
+        inserted
+    }
+
+    /// Removes a watched pool in O(1) while keeping `addr_flags` synchronized.
+    pub(crate) fn remove_watched_pool(&mut self, addr: Address) {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        if self.watched_pools.remove(&addr) && was_synced {
+            self.sync_flag_remove(addr, WATCH_POOL);
+        }
+    }
+
+    /// Removes a watched EIP-1153 transient singleton in O(1) while keeping `addr_flags` synchronized.
+    pub(crate) fn remove_transient_singleton(&mut self, addr: Address) {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        if self.transient_singletons.remove(&addr) && was_synced {
+            self.sync_flag_remove(addr, WATCH_SINGLETON);
+        }
+    }
+
+    /// Removes a watched bridge contract in O(1) while keeping `addr_flags` synchronized.
+    pub(crate) fn remove_watched_bridge(&mut self, addr: Address) {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        if self.watched_bridges.remove(&addr) && was_synced {
+            self.sync_flag_remove(addr, WATCH_BRIDGE);
+        }
+    }
+
+    /// Removes a watched protocol or proxy contract in O(1) while keeping `addr_flags` synchronized.
+    pub(crate) fn remove_watched_protocol_or_proxy(&mut self, addr: Address) {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        if self.watched_protocols_and_proxies.remove(&addr) && was_synced {
+            self.sync_flag_remove(addr, WATCH_PROTOCOL_OR_PROXY);
+        }
+    }
+
+    /// Removes a watched oracle contract in O(1) while keeping `addr_flags` synchronized.
+    pub(crate) fn remove_watched_oracle(&mut self, addr: Address) {
+        let was_synced = self.addr_flags_lens == self.current_set_lens();
+        if self.watched_oracles.remove(&addr) && was_synced {
+            self.sync_flag_remove(addr, WATCH_ORACLE);
+        }
+    }
+
     /// Merges a [`SentinelWatchlistSync`] update from `ExEx` #1 (`hpm-exex-sentinel`).
     pub fn apply_watchlist_sync(&mut self, sync: &SentinelWatchlistSync) {
         let was_synced = self.addr_flags_lens == self.current_set_lens();
@@ -844,6 +952,75 @@ impl ExtractionWatchSets {
     #[inline]
     pub fn is_any_watched(&self, addr: Address) -> bool {
         (self.flags_for(addr) & WATCH_ANY_SECURITY_MASK) != 0
+    }
+}
+
+const DEDUP_TX_HASH_THRESHOLD: usize = 8;
+
+#[derive(Default)]
+struct DedupTxIndices {
+    list: SmallVec<[u32; 4]>,
+    max_tx: u32,
+    overflow_seen: Option<HashSet<u32>>,
+}
+
+impl DedupTxIndices {
+    fn insert(&mut self, tx_index: u32) {
+        if self.list.is_empty() {
+            self.list.push(tx_index);
+            self.max_tx = tx_index;
+            return;
+        }
+        if tx_index == self.max_tx {
+            return;
+        }
+        if tx_index > self.max_tx {
+            self.list.push(tx_index);
+            self.max_tx = tx_index;
+            if let Some(seen) = self.overflow_seen.as_mut() {
+                seen.insert(tx_index);
+            }
+            return;
+        }
+        if let Some(seen) = self.overflow_seen.as_mut() {
+            if seen.insert(tx_index) {
+                self.list.push(tx_index);
+            }
+            return;
+        }
+        if self.list.len() >= DEDUP_TX_HASH_THRESHOLD {
+            let mut seen = HashSet::with_capacity(self.list.len().saturating_add(1));
+            for &existing in &self.list {
+                seen.insert(existing);
+            }
+            if seen.insert(tx_index) {
+                self.list.push(tx_index);
+            }
+            self.overflow_seen = Some(seen);
+        } else if !self.list.contains(&tx_index) {
+            self.list.push(tx_index);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        self.list.as_slice()
+    }
+}
+
+/// Static-dispatch lazy provider for cumulative prior-block [`CoWStateDelta`] overlays during
+/// Channel-3 selective EVM replay (`extract_block_with_lazy_overlay`).
+pub(crate) trait PriorOverlayProvider {
+    fn materialize_prior_overlay(&mut self) -> Option<&CoWStateDelta>;
+}
+
+impl PriorOverlayProvider for Option<&CoWStateDelta> {
+    #[inline]
+    fn materialize_prior_overlay(&mut self) -> Option<&CoWStateDelta> {
+        *self
     }
 }
 
@@ -1005,14 +1182,22 @@ struct WarmCh3Session {
     session: Evm2ReplaySession<'static, SwappableCh3State>,
 }
 
+thread_local! {
+    /// Per-thread warm `Evm2ReplaySession` cache keeping `!Send` `evm2` internals off
+    /// [`WarmCh3SessionPool`] so [`ThreeChannelExtractor`] and [`crate::ExExIndexerEngine`] remain
+    /// `Send` for Reth `install_exex` (`Future: Send + 'static`) hosts while retaining warm
+    /// `InterpreterPool`, `StoragePool`, and `cache.contracts` reuse across blocks.
+    static TLS_WARM_CH3_SESSION: std::cell::RefCell<Option<WarmCh3Session>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Default)]
 struct WarmCh3Runtime {
-    warm: Option<WarmCh3Session>,
     bytecode_effects: HashMap<B256, BytecodeEffects>,
 }
 
 /// Reusable warm Channel-3 replay pool retaining `evm2`'s `InterpreterPool`, `StoragePool`,
-/// `cache.contracts`, and content-addressed bytecode-effects cache across blocks.
+/// `cache.contracts` (thread-locally), and content-addressed bytecode-effects cache across blocks.
 #[derive(Debug)]
 struct WarmCh3SessionPool {
     runtime: Mutex<WarmCh3Runtime>,
@@ -1036,6 +1221,7 @@ impl Clone for WarmCh3SessionPool {
 /// strictly clearing overlays + dropping the `CanonicalStateReader` handle on exit (`TMPO19-24`).
 struct ActiveCh3Lease<'a> {
     guard: parking_lot::MutexGuard<'a, WarmCh3Runtime>,
+    warm: Option<WarmCh3Session>,
 }
 
 impl<'a> ActiveCh3Lease<'a> {
@@ -1045,8 +1231,12 @@ impl<'a> ActiveCh3Lease<'a> {
         base_state: &CanonicalStateReader,
         prior_overlay: Option<&CoWStateDelta>,
     ) -> Self {
-        let mut guard = pool.runtime.lock();
-        if let Some(warm) = guard.warm.as_mut() {
+        let guard = pool.runtime.lock();
+        let taken = TLS_WARM_CH3_SESSION
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten();
+        let warm = if let Some(mut warm) = taken {
             let same_env = warm.session.chain_sim().same_execution_env(&chain_sim);
             warm.state.set(base_state.share());
             warm.session.reset_for_chain_sim(chain_sim);
@@ -1060,6 +1250,7 @@ impl<'a> ActiveCh3Lease<'a> {
             if let Some(overlay) = prior_overlay {
                 warm.session.apply_overlay_delta(overlay);
             }
+            warm
         } else {
             let state = Arc::new(SwappableCh3State::default());
             state.set(base_state.share());
@@ -1067,9 +1258,12 @@ impl<'a> ActiveCh3Lease<'a> {
             if let Some(overlay) = prior_overlay {
                 session.apply_overlay_delta(overlay);
             }
-            guard.warm = Some(WarmCh3Session { state, session });
+            WarmCh3Session { state, session }
+        };
+        Self {
+            guard,
+            warm: Some(warm),
         }
-        Self { guard }
     }
 
     fn split_mut(
@@ -1078,19 +1272,23 @@ impl<'a> ActiveCh3Lease<'a> {
         Option<&mut Evm2ReplaySession<'static, SwappableCh3State>>,
         &mut HashMap<B256, BytecodeEffects>,
     ) {
-        let rt = &mut *self.guard;
         (
-            rt.warm.as_mut().map(|w| &mut w.session),
-            &mut rt.bytecode_effects,
+            self.warm.as_mut().map(|w| &mut w.session),
+            &mut self.guard.bytecode_effects,
         )
     }
 }
 
 impl Drop for ActiveCh3Lease<'_> {
     fn drop(&mut self) {
-        if let Some(warm) = self.guard.warm.as_mut() {
+        if let Some(mut warm) = self.warm.take() {
             warm.session.clear_overlay();
             warm.state.clear();
+            let _ = TLS_WARM_CH3_SESSION.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(warm);
+                }
+            });
         }
     }
 }
@@ -1307,7 +1505,7 @@ pub fn channel3_replay_prefix_end(
     }
 
     let topic_to_kind = canonical_topic_to_kind();
-    let mut logged_by_addr_txs: HashMap<Address, SmallVec<[u32; 4]>> = HashMap::new();
+    let mut watched_logged_txs: HashMap<Address, DedupTxIndices> = HashMap::new();
     let mut factory_logged_txs: HashSet<u32> = HashSet::new();
     let mut bridge_logged_txs: HashSet<u32> = HashSet::new();
     let mut singleton_logged_txs: HashSet<u32> = HashSet::new();
@@ -1316,14 +1514,16 @@ pub fn channel3_replay_prefix_end(
         if log.block_number != block_number {
             continue;
         }
-        let tx_list = logged_by_addr_txs.entry(log.address).or_default();
-        if !tx_list.contains(&log.tx_index) {
-            tx_list.push(log.tx_index);
+        let addr_flags = watch.flags_for(log.address);
+        if (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
+            watched_logged_txs
+                .entry(log.address)
+                .or_default()
+                .insert(log.tx_index);
         }
         let Some(&topic0) = log.topics.first() else {
             continue;
         };
-        let addr_flags = watch.flags_for(log.address);
         if let Some(kind) = classify_log_with_table(topic_to_kind, topic0, addr_flags) {
             if kind == Channel1LogKind::FactoryPoolCreation {
                 factory_logged_txs.insert(log.tx_index);
@@ -1340,8 +1540,8 @@ pub fn channel3_replay_prefix_end(
     let has_silent_watched_mutation = diff.storage_diffs.iter().any(|slot_diff| {
         slot_diff.prev_value != slot_diff.next_value
             && (watch.flags_for(slot_diff.address) & WATCH_ANY_SECURITY_MASK) != 0
-            && (logged_by_addr_txs.is_empty()
-                || !logged_by_addr_txs.contains_key(&slot_diff.address))
+            && (watched_logged_txs.is_empty()
+                || !watched_logged_txs.contains_key(&slot_diff.address))
     });
 
     let mut seen_tx: HashSet<u32> = HashSet::new();
@@ -1391,9 +1591,9 @@ pub fn channel3_replay_prefix_end(
     // Trigger 2: IntraBlockWatchlistContention (>= 2 txs logging on same watched contract,
     // sorted ascending by tx_index and truncated to MAX_CH3_PER_BUCKET).
     let mut bucket2: Vec<u32> = Vec::new();
-    for (addr, tx_indices) in &logged_by_addr_txs {
-        if tx_indices.len() >= 2 && watch.is_any_watched(*addr) {
-            for &tx_idx in tx_indices {
+    for tx_indices in watched_logged_txs.values() {
+        if tx_indices.len() >= 2 {
+            for &tx_idx in tx_indices.as_slice() {
                 if seen_tx.contains(&tx_idx) {
                     continue;
                 }
@@ -1596,10 +1796,6 @@ impl ThreeChannelExtractor {
     /// Returns [`ExExIndexerError::SelectiveTraceRequiredTargetFailed`] (`E9202`) if constructing
     /// the local [`ChainSimulator`] or replaying a required `SilentWatchedStorageMutation` target
     /// fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "linear 3-channel extraction pipeline (Ch1 logs -> Ch2 BundleState -> Ch3 priority scheduler & sequential replay)"
-    )]
     pub fn extract_block_with_overlay(
         &self,
         frame: &CanonicalBlockFrame,
@@ -1608,62 +1804,22 @@ impl ThreeChannelExtractor {
         parent_state: Option<&CanonicalStateReader>,
         prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<BlockExtractionResult, ExExIndexerError> {
-        const DEDUP_TX_HASH_THRESHOLD: usize = 8;
+        let mut provider = prior_overlay;
+        self.extract_block_with_lazy_overlay(frame, diff, watch, parent_state, &mut provider)
+    }
 
-        #[derive(Default)]
-        struct DedupTxIndices {
-            list: SmallVec<[u32; 4]>,
-            max_tx: u32,
-            overflow_seen: Option<HashSet<u32>>,
-        }
-
-        impl DedupTxIndices {
-            fn insert(&mut self, tx_index: u32) {
-                if self.list.is_empty() {
-                    self.list.push(tx_index);
-                    self.max_tx = tx_index;
-                    return;
-                }
-                if tx_index == self.max_tx {
-                    return;
-                }
-                if tx_index > self.max_tx {
-                    self.list.push(tx_index);
-                    self.max_tx = tx_index;
-                    if let Some(seen) = self.overflow_seen.as_mut() {
-                        seen.insert(tx_index);
-                    }
-                    return;
-                }
-                if let Some(seen) = self.overflow_seen.as_mut() {
-                    if seen.insert(tx_index) {
-                        self.list.push(tx_index);
-                    }
-                    return;
-                }
-                if self.list.len() >= DEDUP_TX_HASH_THRESHOLD {
-                    let mut seen = HashSet::with_capacity(self.list.len().saturating_add(1));
-                    for &existing in &self.list {
-                        seen.insert(existing);
-                    }
-                    if seen.insert(tx_index) {
-                        self.list.push(tx_index);
-                    }
-                    self.overflow_seen = Some(seen);
-                } else if !self.list.contains(&tx_index) {
-                    self.list.push(tx_index);
-                }
-            }
-
-            fn len(&self) -> usize {
-                self.list.len()
-            }
-
-            fn as_slice(&self) -> &[u32] {
-                self.list.as_slice()
-            }
-        }
-
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear 3-channel extraction pipeline (Ch1 logs -> Ch2 BundleState -> Ch3 priority scheduler & sequential replay)"
+    )]
+    pub(crate) fn extract_block_with_lazy_overlay<P: PriorOverlayProvider>(
+        &self,
+        frame: &CanonicalBlockFrame,
+        diff: &BundleDiffView,
+        watch: &ExtractionWatchSets,
+        parent_state: Option<&CanonicalStateReader>,
+        prior_overlay_provider: &mut P,
+    ) -> Result<BlockExtractionResult, ExExIndexerError> {
         let mut out = BlockExtractionResult::default();
         let chain_id = self.chain.chain_id().0;
         let block_number = frame.header.number;
@@ -2113,6 +2269,7 @@ impl ThreeChannelExtractor {
             }
 
             if let Some(max_tx_index) = max_target_tx_index {
+                let prior_overlay = prior_overlay_provider.materialize_prior_overlay();
                 self.execute_channel3_replays(
                     frame,
                     diff,
@@ -4596,5 +4753,104 @@ mod tests {
             2,
             "both admission trim warning and speculative timeout warning must be recorded"
         );
+    }
+
+    #[test]
+    fn channel3_replay_prefix_end_watched_only_matches_extractor_on_noisy_block() {
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        let watched_pool = address!("7000000000000000000000000000000000000005");
+        let silent_pool = address!("7000000000000000000000000000000000000006");
+        watch.watch_pool(watched_pool);
+        watch.watch_pool(silent_pool);
+
+        let transfer_topic = keccak256(b"Transfer(address,address,uint256)");
+        let txs: Vec<Ch3TxMeta> = (0..120u32)
+            .map(|i| Ch3TxMeta {
+                tx_index: i,
+                sender: Address::from_slice(&[0xA1; 20]),
+                to: Some(Address::from_slice(&[0xB2; 20])),
+                succeeded: true,
+            })
+            .collect();
+
+        // 1. Noisy block with 1,200 unwatched logs + 2 logs (one LOG0!) on watched_pool across txs 17 & 63.
+        let mut logs = Vec::with_capacity(1_202);
+        for i in 0..1_200u32 {
+            let mut addr_bytes = [0x99u8; 20];
+            addr_bytes[16..20].copy_from_slice(&(i % 250).to_be_bytes());
+            logs.push(hpm_exex_core::CommittedReceiptLog {
+                block_number: 500,
+                tx_index: i % 120,
+                tx_hash: B256::repeat_byte(u8::try_from(i % 250).unwrap_or(1)),
+                log_index: i,
+                address: Address::new(addr_bytes),
+                topics: vec![transfer_topic].into(),
+                data: Bytes::new(),
+            });
+        }
+        logs.push(hpm_exex_core::CommittedReceiptLog {
+            block_number: 500,
+            tx_index: 17,
+            tx_hash: B256::repeat_byte(0x17),
+            log_index: 1_200,
+            address: watched_pool,
+            topics: SmallVec::new(), // LOG0 on watched address must still count for Trigger 2 & suppress silent write!
+            data: Bytes::new(),
+        });
+        logs.push(hpm_exex_core::CommittedReceiptLog {
+            block_number: 500,
+            tx_index: 63,
+            tx_hash: B256::repeat_byte(0x63),
+            log_index: 1_201,
+            address: watched_pool,
+            topics: vec![transfer_topic].into(),
+            data: Bytes::new(),
+        });
+        let diff_contention = BundleDiffView {
+            first_block: 500,
+            storage_diffs: vec![StorageSlotDiff {
+                address: watched_pool,
+                slot: U256::from(8u64),
+                prev_value: U256::from(1u64),
+                next_value: U256::from(2u64),
+            }],
+            receipt_logs: logs,
+            ..BundleDiffView::default()
+        };
+        assert_eq!(
+            channel3_replay_prefix_end(500, &txs, &diff_contention, &watch),
+            Some(63),
+            "watched-only LOG0 + Transfer contention must report exact max tx index 63"
+        );
+
+        // 2. Adding a silent storage write on `silent_pool` (zero logs) escalates to Trigger 0!
+        let mut diff_silent = diff_contention;
+        diff_silent.storage_diffs.push(StorageSlotDiff {
+            address: silent_pool,
+            slot: U256::from(8u64),
+            prev_value: U256::from(10u64),
+            next_value: U256::from(20u64),
+        });
+        assert_eq!(
+            channel3_replay_prefix_end(500, &txs, &diff_silent, &watch),
+            Some(u32::try_from(MAX_CH3_TXS_PER_BLOCK.saturating_sub(1)).expect("cap")),
+            "silent watched mutation must trigger bucket 0 prefix cap"
+        );
+    }
+
+    #[test]
+    fn exex_indexer_engine_and_extractor_are_send_for_reth_exex_hosts() {
+        const _: fn() = || {
+            fn assert_send<T: Send>() {}
+            fn assert_sync<T: Sync>() {}
+            assert_send::<crate::ExExIndexerEngine>();
+            assert_send::<ThreeChannelExtractor>();
+            assert_sync::<ThreeChannelExtractor>();
+        };
+
+        // Also exercise moving `ThreeChannelExtractor` across a spawned thread boundary.
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let handle = std::thread::spawn(move || extractor.chain);
+        assert_eq!(handle.join().ok(), Some(Chain::Base));
     }
 }
