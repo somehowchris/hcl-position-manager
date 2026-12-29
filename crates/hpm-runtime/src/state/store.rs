@@ -646,8 +646,16 @@ impl StateStore {
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
-            for op in ops {
-                apply_op(txn, &scope, op, policies)?;
+            // A re-split can create new matches. Never plan releases across another op.
+            let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
+            for group in ops.chunk_by(|a, b| is_release(a) && is_release(b)) {
+                // Short runs avoid building a lookup and rereading the selected rows.
+                if group.len() >= 4 && try_release_batch(txn, &scope, group, policies)? {
+                    continue;
+                }
+                for op in group {
+                    apply_op(txn, &scope, op, policies)?;
+                }
             }
             Ok(())
         })
@@ -1265,6 +1273,17 @@ impl<'txn> EarmarkTables<'txn> {
             by_spend_tx: txn.open_table(IDX_EARMARKS_BY_SPEND_TX)?,
             active_by_block: txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?,
         })
+    }
+
+    /// The primary row referenced by a holder index entry, if present.
+    fn indexed_row(
+        &self,
+        index_key: &[u8; HOLDER_EARMARK_KEY_LEN],
+    ) -> Result<Option<EarmarkRow>, StateError> {
+        let Some(key) = earmark_key_from_holder_index(index_key) else {
+            return Ok(None);
+        };
+        get_row(&self.primary, &key)
     }
 
     /// Writes `row` after checking conservation and atomically updates every earmark index.
@@ -2151,10 +2170,7 @@ fn unspent_earmarks(
         let (first, last) = holder_earmark_bounds(chain, scope.holder);
         for entry in earmarks.active.range(&first..=&last)? {
             let (idx_key, _) = entry?;
-            let Some(ek) = earmark_key_from_holder_index(idx_key.value()) else {
-                continue;
-            };
-            let Some(row) = get_row::<_, EarmarkRow>(&earmarks.primary, &ek)? else {
+            let Some(row) = earmarks.indexed_row(idx_key.value())? else {
                 continue;
             };
             if row.holder != scope.holder || !keep(&row.record) {
@@ -2170,7 +2186,7 @@ fn unspent_earmarks(
 }
 
 /// Which earmarks of a policy a release frees.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Released<'a> {
     /// Every earmark: the policy is removed.
     All,
@@ -2213,6 +2229,76 @@ fn released_sources<'a>(
     }
 }
 
+/// Plan consecutive releases in one active-index scan. A validated policy removal and
+/// a source removal cannot overlap: the latter requires the policy to still be desired.
+/// The first release drains the unreserved remainder, so duplicates have no work left.
+///
+/// `false` means nothing was written. Replay in operation order on invalid input or
+/// inconsistent rows so a later failure cannot mask an earlier one.
+fn try_release_batch(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<bool, StateError> {
+    let mut targets = BTreeMap::new();
+    let mut ordered = Vec::new();
+    for op in group {
+        let StateOp::ReleaseEarmarks { policy, reason } = op else {
+            return Ok(false);
+        };
+        let Ok(released) = released_sources(policy, reason, policies) else {
+            return Ok(false);
+        };
+        targets
+            .entry((policy.as_str(), released))
+            .or_insert_with(|| {
+                let index = ordered.len();
+                ordered.push(Vec::new());
+                index
+            });
+    }
+
+    // Keep only primary keys, in scan order within each target. In this transaction
+    // no other writer can change them, and each row belongs to at most one target.
+    let mut earmarks = EarmarkTables::open(txn)?;
+    for chain in scope.chains() {
+        let (first, last) = holder_earmark_bounds(chain, scope.holder);
+        for entry in earmarks.active.range(&first..=&last)? {
+            let (idx_key, _) = entry?;
+            let Some(row) = earmarks.indexed_row(idx_key.value())? else {
+                continue;
+            };
+            let record = &row.record;
+            if holder_earmark_key(row.holder, &record.key) != *idx_key.value() {
+                return Ok(false);
+            }
+            let policy = record.policy.as_str();
+            let released = if policies.contains_key(policy) {
+                Released::Source(&record.source)
+            } else {
+                Released::All
+            };
+            if let Some(&index) = targets.get(&(policy, released)) {
+                let Some(keys) = ordered.get_mut(index) else {
+                    return Ok(false);
+                };
+                match remaining(record) {
+                    Ok(0) => {}
+                    Ok(_) => keys.push(record.key),
+                    Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    for key in ordered.into_iter().flatten() {
+        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
+        let left = remaining(&row.record)?;
+        release_row(&mut earmarks, scope, row, left)?;
+    }
+    Ok(true)
+}
+
 /// Releases the unspent earmarks of `policy` that `released` covers to free inventory
 /// (`W6114`).
 fn release(
@@ -2225,13 +2311,23 @@ fn release(
     let selected = unspent_earmarks(&earmarks, scope, |record| {
         record.policy == policy && released.covers(record)
     })?;
-    for (mut row, left) in selected {
-        let prev_reserved = row.record.reserved.map(|(by, _)| by);
-        let spend = scope.spend(row.record.key.chain, left, SpendDestination::Released)?;
-        row.record = drawn(row.record, spend)?;
-        earmarks.put_row(&row, prev_reserved)?;
+    for (row, left) in selected {
+        release_row(&mut earmarks, scope, row, left)?;
     }
     Ok(())
+}
+
+/// Record the release of an earmark's unreserved remainder.
+fn release_row(
+    earmarks: &mut EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    mut row: EarmarkRow,
+    left: u128,
+) -> Result<(), StateError> {
+    let prev_reserved = row.record.reserved.map(|(by, _)| by);
+    let spend = scope.spend(row.record.key.chain, left, SpendDestination::Released)?;
+    row.record = drawn(row.record, spend)?;
+    earmarks.put_row(&row, prev_reserved)
 }
 
 /// Re-splits the unspent earmarks of `target`'s policy written by version `from` across the legs

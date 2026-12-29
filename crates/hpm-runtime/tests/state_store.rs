@@ -2187,6 +2187,225 @@ fn state_store_release_refuses_source_still_attached() {
     ));
 }
 
+fn vault(index: u32) -> ResourceAddress {
+    position(&format!("vault_{index:03}"))
+}
+
+fn detach(index: u32) -> StateOp {
+    StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::SourceRemoved {
+            source: vault(index),
+        },
+    }
+}
+
+/// Each completed harvest leaves one earmark per source. The next run reserves
+/// part of the first row, which must remain active even after a release.
+fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    for round in 1..=harvests {
+        let run = apply_run(run_id(round), HOLDER, 1);
+        let at = PLAN_BLOCK + u64::from(round);
+        let earmarks = (0..sources)
+            .map(|i| EarmarkRecord {
+                source: vault(i),
+                ..earmark(earmark_key_of(run.run, 0, i, 0), "compound", at, 1_000)
+            })
+            .collect();
+        store.begin_run(&run).expect("harvest begins");
+        land(
+            &store,
+            &run,
+            0,
+            PendingKind::Harvest {
+                resources: (0..sources).map(vault).collect(),
+            },
+            &SettleOutcome {
+                earmarks,
+                ..outcome(at)
+            },
+        );
+        store
+            .advance_run(run.run, 1, RunState::Finished)
+            .expect("harvest finishes");
+    }
+    let mut run = apply_run(run_id(0xcd), HOLDER, 0);
+    run.artifact
+        .blocks
+        .insert(Chain::Base, block(PLAN_BLOCK + u64::from(harvests) + 1));
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(earmark_key_of(run_id(1), 0, 0, 0), 100)])
+        .expect("partial reservation");
+    (fixture, run.run)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn state_store_release_batches_match_individual_ops(
+        first in prop::collection::vec(0_u32..5, 4..12),
+        second in prop::collection::vec(0_u32..7, 4..12),
+    ) {
+        let (fixture, run) = release_fixture(8, 2);
+        fixture.open().reserve_earmarks(run, &[(earmark_key_of(run_id(1), 0, 1, 0), 1_000)])
+            .expect("full reservation");
+        let reference = Fixture::new();
+        std::fs::copy(&fixture.path, &reference.path).expect("identical starting stores");
+        let desired = compound_v2();
+        // Target both reservations and repeat the first. Source 6 is first touched after the
+        // re-split, so the second scan has to see and release its new children.
+        let mut ops = vec![detach(0), detach(1), detach(0)];
+        ops.extend(first.into_iter().map(detach));
+        ops.extend([resplit_op(), detach(6)]);
+        ops.extend(second.into_iter().map(detach));
+
+        let individual = reference.open();
+        for op in &ops {
+            individual.apply_state_ops(run, std::slice::from_ref(op), &desired).expect("single op");
+        }
+        let expected = snapshot(&individual);
+        let store = fixture.open();
+        store.apply_state_ops(run, &ops, &desired).expect("batch");
+        prop_assert_eq!(&snapshot(&store), &expected);
+        drop(store);
+        let reopened = fixture.open();
+        prop_assert_eq!(&snapshot(&reopened), &expected);
+        reopened.apply_state_ops(run, &ops, &desired).expect("retry");
+        prop_assert_eq!(snapshot(&reopened), expected);
+        prop_assert_eq!(
+            reopened.unsettled_sources().expect("active"),
+            individual.unsettled_sources().expect("active"),
+        );
+        reopened.verify_invariants().expect("conserved after reopen");
+    }
+}
+
+#[test]
+fn state_store_release_batch_rolls_back_on_a_later_failure() {
+    let (fixture, store, run) = state_ops_store();
+    let before = snapshot(&store);
+    let mut desired = compound_v2();
+    desired
+        .get_mut("compound")
+        .expect("desired policy")
+        .sources
+        .clear();
+    let retired = StateOp::ReleaseEarmarks {
+        policy: "retired".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    };
+    let releases = [
+        retired.clone(),
+        detach(8),
+        retired,
+        StateOp::ReleaseEarmarks {
+            policy: "compound".into(),
+            reason: ReleaseReason::SourceRemoved {
+                source: position("vault"),
+            },
+        },
+    ];
+    let mut ops = releases.to_vec();
+    ops.push(StateOp::Unmanage {
+        resource: position("missing"),
+        ends_at: None,
+    });
+    ops.push(StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    });
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &desired),
+        Err(StateError::BindingNotFound { .. })
+    ));
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    reopened.verify_invariants().expect("no partial writes");
+
+    reopened
+        .apply_state_ops(run.run, &releases, &desired)
+        .expect("mixed releases");
+    for row in snapshot(&reopened).earmarks {
+        assert_eq!(row.state, EarmarkState::Exhausted);
+        assert_eq!(row.spent.len(), 1);
+    }
+}
+
+#[test]
+fn state_store_release_batch_reports_errors_in_op_order() {
+    let (fixture, run) = release_fixture(4, 1);
+    let desired = compound_v2();
+    let rows = snapshot(&fixture.open()).earmarks;
+    // The first invalid row in index order is the last target in the request.
+    for mut row in rows {
+        if matches!(row.key.log_index, 0 | 3) {
+            row.spent.push(spend(run, 0, PLAN_BLOCK + 2, 1_001));
+            overwrite_earmark(&fixture, &row.key, &row);
+        }
+    }
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let mut ops = vec![detach(1), detach(3), detach(2), detach(0)];
+    let check_first_error = |ops: &[StateOp]| {
+        assert!(matches!(
+            store.apply_state_ops(run, ops, &desired),
+            Err(StateError::Conservation { key, reason: ConservationBreach::ClaimsExceedReceived })
+                if key.log_index == 3
+        ));
+        assert_eq!(snapshot(&store), before);
+    };
+    check_first_error(&ops);
+    ops.push(StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    });
+    check_first_error(&ops);
+    ops.rotate_right(1);
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::StillDesired,
+            ..
+        })
+    ));
+}
+
+#[test]
+#[ignore = "empirical release benchmark"]
+fn bench_state_store_release_batches() {
+    for (sources, removed) in [(128, 1), (128, 4), (128, 64), (256, 64)] {
+        let (seed, run) = release_fixture(sources, 4);
+        let mut desired = policy(policy_id(1), &[10_000]);
+        desired.sources = (removed..sources).map(vault).collect();
+        let policies = BTreeMap::from([("compound".to_owned(), desired)]);
+        let ops: Vec<_> = (0..removed).map(detach).collect();
+        for trial in 0..=15 {
+            let fixture = Fixture::new();
+            std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
+            let store = fixture.open();
+            let mut times = [0; 2];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                store
+                    .apply_state_ops(run, &ops, &policies)
+                    .expect("release");
+                *time = start.elapsed().as_nanos();
+            }
+            drop(store);
+            fixture.open().verify_invariants().expect("conservation");
+            if trial > 0 {
+                let [first_ns, retry_ns] = times;
+                println!("{sources} {removed} {trial} {first_ns} {retry_ns}");
+            }
+        }
+    }
+}
+
 #[test]
 fn state_store_a_run_that_ends_releases_its_reservations() {
     let fixture = Fixture::new();
@@ -2981,6 +3200,18 @@ fn state_store_mark_final_stops_reverifying_a_binding() {
     );
 }
 
+fn overwrite_earmark(fixture: &Fixture, key: &EarmarkKey, record: &EarmarkRecord) {
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    let row = serde_json::json!({ "schema_version": 1, "holder": HOLDER, "record": record });
+    let bytes = serde_json::to_vec(&row).expect("bytes");
+    txn.open_table(RAW_EARMARKS)
+        .expect("earmarks")
+        .insert(&earmark_key(key), bytes.as_slice())
+        .expect("insert");
+    txn.commit().expect("commit");
+}
+
 #[test]
 fn state_store_verify_invariants_runs_conservation_on_every_earmark() {
     let fixture = Fixture::new();
@@ -3008,17 +3239,7 @@ fn state_store_verify_invariants_runs_conservation_on_every_earmark() {
     store.verify_invariants().expect("a healthy store");
     drop(store);
 
-    let tamper = |record: &EarmarkRecord| {
-        let db = redb::Database::open(&fixture.path).expect("raw open");
-        let txn = db.begin_write().expect("write");
-        let row = serde_json::json!({ "schema_version": 1, "holder": HOLDER, "record": record });
-        let bytes = serde_json::to_vec(&row).expect("bytes");
-        txn.open_table(RAW_EARMARKS)
-            .expect("earmarks")
-            .insert(&earmark_key(&key), bytes.as_slice())
-            .expect("insert");
-        txn.commit().expect("commit");
-    };
+    let tamper = |record: &EarmarkRecord| overwrite_earmark(&fixture, &key, record);
     let overspent = EarmarkRecord {
         spent: vec![spend(source, 0, PLAN_BLOCK + 2, 101)],
         ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
