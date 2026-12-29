@@ -930,10 +930,15 @@ impl FlowDagArena {
         Ok(())
     }
 
-    /// Deduplicates identical directed edges in `O(E)` expected time preserving canonical first-seen
-    /// order.
+    /// Deduplicates by (from, to, kind, asset, amount) in `O(E)` expected time, preserving
+    /// first-seen order and the first valuation for each key.
     pub fn deduplicate_edges(&mut self) {
-        if self.edges.len() <= 1 {
+        // Compiler output often groups inputs by destination. Strict endpoint order proves
+        // every full key is unique, even when several inputs feed the same destination.
+        if self
+            .edges
+            .is_sorted_by(|a, b| (a.to, a.from) < (b.to, b.from))
+        {
             return;
         }
         let mut seen = std::collections::HashSet::with_capacity(self.edges.len());
@@ -3241,6 +3246,68 @@ mod tests {
                         topo_rank.get(dst)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deduplicate_edges_matches_first_seen_reference_after_ordered_prefixes() {
+        let edge = |from, to| FlowGraphEdge {
+            from: GraphIdx(from),
+            to: GraphIdx(to),
+            kind: DependencyKind::TokenFlow,
+            asset: Some(AssetId::native(Chain::Base)),
+            amount_raw: Some(100),
+            base_value_raw: Some(1),
+        };
+        let ordered = [edge(0, 1), edge(0, 2), edge(1, 2), edge(0, 3)];
+        let tails = [
+            edge(2, 3),
+            edge(0, 1),
+            edge(0, 3),
+            FlowGraphEdge {
+                base_value_raw: Some(99),
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                kind: DependencyKind::RuntimeBinding,
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                asset: None,
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                amount_raw: Some(200),
+                ..edge(0, 3)
+            },
+        ];
+        let mut arena = FlowDagArena::new();
+        for i in 0..4 {
+            arena
+                .push_vertex(test_vertex(
+                    &format!("v{i}"),
+                    Address::ZERO,
+                    SmallVec::new(),
+                ))
+                .expect("test vertex");
+        }
+        for len in 0..=ordered.len() {
+            for tail in std::iter::once(None).chain(tails.iter().map(Some)) {
+                arena.edges_mut().clear();
+                for edge in ordered.iter().take(len).chain(tail) {
+                    arena.push_edge(edge.clone()).expect("valid test endpoints");
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut expected = arena.edges().to_vec();
+                expected.retain(|e| seen.insert((e.from, e.to, e.kind, e.asset, e.amount_raw)));
+
+                arena.deduplicate_edges();
+                assert_eq!(
+                    arena.edges(),
+                    expected,
+                    "prefix length {len}, tail {tail:?}"
+                );
             }
         }
     }
