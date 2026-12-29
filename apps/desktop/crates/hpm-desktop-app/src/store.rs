@@ -34,6 +34,7 @@ use hpm_desktop_theme::{
 };
 #[cfg(test)]
 use hpm_desktop_ui::ResolvedA11yAction;
+use hpm_desktop_ui::charts::GAP_MAP_CALLOUT_LIMIT;
 use hpm_desktop_ui::command_palette::{
     MAX_PALETTE_RESULTS, PALETTE_SCROLL_ID, PALETTE_SEARCH_INPUT_ID,
 };
@@ -5435,6 +5436,7 @@ pub fn extract_sorted_chains(rows: &[FleetRowView]) -> Vec<String> {
 
 /// Project Fleet rows into cached `GapMapDot` points, Nominal/Caution/Critical legend counts,
 /// and the effective selected row index (`O(N)` once per `FLEET` mutation).
+/// Only callouts need a label here. Selection details and accessibility use the original rows.
 #[must_use]
 pub fn project_fleet_gap_dots(
     rows: &[FleetRowView],
@@ -5463,7 +5465,11 @@ pub fn project_fleet_gap_dots(
             u64::try_from(r.realizable_raw.max(1)).unwrap_or(u64::MAX)
         };
         dots.push(GapMapDot {
-            label: r.label.clone(),
+            label: if is_crit && counts.critical <= GAP_MAP_CALLOUT_LIMIT {
+                r.label.clone()
+            } else {
+                String::new()
+            },
             size_usd_whole: whole_usd,
             gap_bps: r.exit_gap_bps,
             needs_attention: r.needs_attention,
