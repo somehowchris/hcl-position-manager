@@ -13,7 +13,6 @@
 //! - ZERO `dyn`, ZERO `unsafe`, ZERO `as` casts.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
@@ -3077,9 +3076,13 @@ pub const AMM_VENUES: &[AmmVenueDescriptor] = &[
     ),
 ];
 
-/// Zero-allocation iterator over all verified AMM venues deployed on `chain`.
+/// Zero-allocation O(1) iterator over all verified AMM venues deployed on `chain`.
 pub fn venues_for_chain(chain: Chain) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    AMM_VENUES.iter().filter(move |v| v.chain == chain)
+    let index = venue_index();
+    let slice = index
+        .for_chain(chain)
+        .map_or(&[][..], |idx| idx.by_chain.slice(&index.backing));
+    slice.iter().copied()
 }
 
 /// Zero-allocation lookup of the primary verified AMM venue anchored at `(chain, factory_or_vault)`.
@@ -3098,41 +3101,52 @@ pub const fn venue_by_factory(
     None
 }
 
-/// Zero-allocation iterator over every verified AMM venue anchored at `(chain, factory_or_vault)`.
+/// Zero-allocation O(1) iterator over every verified AMM venue anchored at `(chain, factory_or_vault)`.
 pub fn venues_by_factory(
     chain: Chain,
     factory_or_vault: Address,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    AMM_VENUES
+    venues_by_factory_indexed(chain, factory_or_vault)
         .iter()
-        .filter(move |v| v.chain == chain && v.factory_or_vault == factory_or_vault)
+        .copied()
 }
 
-/// Zero-allocation iterator over all verified deployments for a canonical [`ProtocolId`].
+/// Zero-allocation O(1) iterator over all verified deployments for a canonical [`ProtocolId`].
 pub fn venues_for_protocol(
     protocol: ProtocolId,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    AMM_VENUES.iter().filter(move |v| v.protocol_id == protocol)
+    let index = venue_index();
+    let slice = index
+        .by_protocol
+        .get(usize::from(protocol.as_u8()))
+        .map_or(&[][..], |range| range.slice(&index.backing));
+    slice.iter().copied()
 }
 
-/// Zero-allocation iterator over all verified deployments for `(protocol, chain)`.
+/// Zero-allocation O(1) iterator over all verified deployments for `(protocol, chain)`.
 pub fn venues_for_protocol_on_chain(
     protocol: ProtocolId,
     chain: Chain,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    AMM_VENUES
-        .iter()
-        .filter(move |v| v.protocol_id == protocol && v.chain == chain)
+    let index = venue_index();
+    let slice = index
+        .for_chain(chain)
+        .and_then(|idx| idx.by_protocol.get(usize::from(protocol.as_u8())))
+        .map_or(&[][..], |range| range.slice(&index.backing));
+    slice.iter().copied()
 }
 
-/// Zero-allocation iterator over all verified venues populating `pool_kind` on `chain`.
+/// Zero-allocation O(1) iterator over all verified venues populating `pool_kind` on `chain`.
 pub fn venues_for_pool_kind(
     chain: Chain,
     pool_kind: PoolKindTag,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    AMM_VENUES
-        .iter()
-        .filter(move |v| v.chain == chain && v.pool_kind == pool_kind)
+    let index = venue_index();
+    let slice = index
+        .for_chain(chain)
+        .and_then(|idx| idx.by_pool_kind.get(pool_kind.index()))
+        .map_or(&[][..], |range| range.slice(&index.backing));
+    slice.iter().copied()
 }
 
 /// Resolves the verified router address for `(chain, protocol, anchor)`, falling back to any
@@ -3346,6 +3360,66 @@ pub const fn distinct_protocol_family_count() -> usize {
 }
 
 const CHAIN_SLOT_COUNT: usize = 4;
+const POOL_KIND_SLOT_COUNT: usize = PoolKindTag::COUNT;
+const PROTOCOL_SLOT_COUNT: usize = ProtocolId::COUNT;
+const WIRE_ABI_SLOT_COUNT: usize = SwapWireAbi::COUNT;
+const PROTOCOL_WIRE_CELL_COUNT: usize = PROTOCOL_SLOT_COUNT * WIRE_ABI_SLOT_COUNT;
+const AMBIGUOUS_ADDR_CODE: u16 = u16::MAX;
+const _: () = assert!(
+    AMM_VENUES.len() <= 10_000,
+    "AMM_VENUES exceeds dense CSR index capacity"
+);
+
+/// Half-open `[start, end)` range inside [`AmmVenueIndex::backing`].
+#[derive(Clone, Copy, Debug, Default)]
+struct VenueRange {
+    start: u32,
+    end: u32,
+}
+
+const EMPTY_RANGE: VenueRange = VenueRange { start: 0, end: 0 };
+
+impl VenueRange {
+    #[inline]
+    fn start_usize(self) -> usize {
+        usize::try_from(self.start).unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    fn slice<'a>(
+        self,
+        backing: &'a [&'static AmmVenueDescriptor],
+    ) -> &'a [&'static AmmVenueDescriptor] {
+        let Ok(start) = usize::try_from(self.start) else {
+            return &[];
+        };
+        let Ok(end) = usize::try_from(self.end) else {
+            return &[];
+        };
+        backing.get(start..end).unwrap_or(&[])
+    }
+}
+
+#[inline]
+fn protocol_wire_cell(protocol: ProtocolId, wire_abi: SwapWireAbi) -> usize {
+    usize::from(protocol.as_u8())
+        .saturating_mul(WIRE_ABI_SLOT_COUNT)
+        .saturating_add(usize::from(wire_abi.as_u8()))
+}
+
+#[inline]
+fn resolve_addr_code(addresses: &[Address], code: u16) -> Option<Address> {
+    let idx = usize::from(code).checked_sub(1)?;
+    addresses.get(idx).copied()
+}
+
+fn intern_address(addresses: &mut Vec<Address>, addr: Address) -> u16 {
+    if let Some(pos) = addresses.iter().position(|existing| *existing == addr) {
+        return u16::try_from(pos.saturating_add(1)).unwrap_or(AMBIGUOUS_ADDR_CODE);
+    }
+    addresses.push(addr);
+    u16::try_from(addresses.len()).unwrap_or(AMBIGUOUS_ADDR_CODE)
+}
 
 /// Maps each supported [`Chain`] variant to its fixed slot in [`AmmVenueIndex::chains`].
 ///
@@ -3363,7 +3437,7 @@ const fn chain_slot(chain: Chain) -> usize {
 
 /// Fast zero-dependency multiplicative hasher for static compile-time [`AMM_VENUES`] tables.
 ///
-/// All keys originate strictly from the 145 compile-time entries in [`AMM_VENUES`], built once
+/// All keys originate strictly from the compile-time entries in [`AMM_VENUES`], built once
 /// into a read-only `OnceLock`, so randomized cryptographic `SipHash` protection is unnecessary.
 #[derive(Default)]
 struct VenueBuildHasher;
@@ -3400,6 +3474,19 @@ impl Hasher for VenueHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
+        if let Ok(raw) = <[u8; 20]>::try_from(bytes) {
+            let w0 = u64::from_ne_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let w1 = u64::from_ne_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
+            let w2 = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            self.mix(w0);
+            self.mix(w1);
+            self.mix(u64::from(w2));
+            return;
+        }
         let (chunks, tail) = bytes.as_chunks::<8>();
         for &chunk in chunks {
             self.mix(u64::from_ne_bytes(chunk));
@@ -3441,92 +3528,296 @@ impl Hasher for VenueHasher {
 
 type FastMap<K, V> = HashMap<K, V, VenueBuildHasher>;
 
-/// Per-chain pre-indexed O(1) lookup tables built lazily once from [`AMM_VENUES`].
-#[derive(Default)]
+/// Per-chain pre-indexed O(1) CSR & flat lookup tables built lazily once from [`AMM_VENUES`].
 struct ChainVenueIndex {
-    by_factory: FastMap<Address, &'static AmmVenueDescriptor>,
-    by_factory_all: FastMap<Address, Box<[&'static AmmVenueDescriptor]>>,
-    router_by_venue_exact: FastMap<(u8, Address), Address>,
-    router_by_protocol_fallback: FastMap<u8, Address>,
-    router_by_venue_wire: FastMap<(u8, Address, u8), Address>,
-    router_by_protocol_wire: FastMap<(u8, u8), Option<Address>>,
-    factory_registry_by_protocol_wire: FastMap<(u8, u8), Address>,
+    by_chain: VenueRange,
+    by_pool_kind: [VenueRange; POOL_KIND_SLOT_COUNT],
+    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
+    by_factory: FastMap<Address, VenueRange>,
+    router_by_protocol_fallback: [u16; PROTOCOL_SLOT_COUNT],
+    router_by_protocol_wire: Box<[u16]>,
+    factory_registries: Box<[(u8, u8, Address)]>,
+}
+
+impl Default for ChainVenueIndex {
+    fn default() -> Self {
+        Self {
+            by_chain: VenueRange::default(),
+            by_pool_kind: [VenueRange::default(); POOL_KIND_SLOT_COUNT],
+            by_protocol: [VenueRange::default(); PROTOCOL_SLOT_COUNT],
+            by_factory: FastMap::default(),
+            router_by_protocol_fallback: [0u16; PROTOCOL_SLOT_COUNT],
+            router_by_protocol_wire: Box::new([]),
+            factory_registries: Box::new([]),
+        }
+    }
 }
 
 struct AmmVenueIndex {
+    /// Single flat CSR backing slice storing all five venue orderings (`by_chain`,
+    /// `by_pool_kind`, `by_protocol`, `by_protocol_on_chain`, `by_factory`) in canonical
+    /// [`AMM_VENUES`] order.
+    backing: Box<[&'static AmmVenueDescriptor]>,
+    /// Deduplicated router address pool indexed by 1-based `u16` codes (`0` = `None`).
+    addresses: Box<[Address]>,
+    /// Global per-protocol ranges into [`Self::backing`].
+    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
+    /// Per-chain CSR ranges, factory map, and flat router tables.
     chains: [ChainVenueIndex; CHAIN_SLOT_COUNT],
+}
+
+fn assign_csr_ranges(counts: &[u32], ranges: &mut [VenueRange], cursor: &mut usize) {
+    for (&count, range) in counts.iter().zip(ranges.iter_mut()) {
+        let start = *cursor;
+        let end = start.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
+        *range = VenueRange {
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+        };
+        *cursor = end;
+    }
+}
+
+struct CsrLayout {
+    total_len: usize,
+    by_chain: [VenueRange; CHAIN_SLOT_COUNT],
+    by_pool_kind: [[VenueRange; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT],
+    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
+    by_protocol_chain: [[VenueRange; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT],
+    by_factory: [FastMap<Address, VenueRange>; CHAIN_SLOT_COUNT],
+}
+
+fn build_csr_layout() -> CsrLayout {
+    let mut chain_counts = [0u32; CHAIN_SLOT_COUNT];
+    let mut pool_kind_counts = [[0u32; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut proto_counts = [0u32; PROTOCOL_SLOT_COUNT];
+    let mut proto_chain_counts = [[0u32; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut by_factory: [FastMap<Address, VenueRange>; CHAIN_SLOT_COUNT] =
+        std::array::from_fn(|_| FastMap::with_capacity_and_hasher(48, VenueBuildHasher));
+
+    for desc in AMM_VENUES {
+        let c = chain_slot(desc.chain);
+        let k = desc.pool_kind.index();
+        let p = usize::from(desc.protocol_id.as_u8());
+        if let Some(cnt) = chain_counts.get_mut(c) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(cnt) = pool_kind_counts.get_mut(c).and_then(|row| row.get_mut(k)) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(cnt) = proto_counts.get_mut(p) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(cnt) = proto_chain_counts.get_mut(c).and_then(|row| row.get_mut(p)) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(map) = by_factory.get_mut(c) {
+            let range = map.entry(desc.factory_or_vault).or_default();
+            range.end = range.end.saturating_add(1);
+        }
+    }
+
+    let mut cursor = 0usize;
+    let mut by_chain = [EMPTY_RANGE; CHAIN_SLOT_COUNT];
+    assign_csr_ranges(&chain_counts, &mut by_chain, &mut cursor);
+
+    let mut by_pool_kind = [[EMPTY_RANGE; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    for (counts, ranges) in pool_kind_counts.iter().zip(by_pool_kind.iter_mut()) {
+        assign_csr_ranges(counts, ranges, &mut cursor);
+    }
+
+    let mut by_protocol = [EMPTY_RANGE; PROTOCOL_SLOT_COUNT];
+    assign_csr_ranges(&proto_counts, &mut by_protocol, &mut cursor);
+
+    let mut by_protocol_chain = [[EMPTY_RANGE; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    for (counts, ranges) in proto_chain_counts.iter().zip(by_protocol_chain.iter_mut()) {
+        assign_csr_ranges(counts, ranges, &mut cursor);
+    }
+
+    // Assign in-place factory ranges: set start = end = cursor and advance cursor by count;
+    // Pass 2 increments `range.end` on each scatter so final `[start, end)` is exact.
+    for map in &mut by_factory {
+        for range in map.values_mut() {
+            let count = usize::try_from(range.end).unwrap_or(usize::MAX);
+            let start_u32 = u32::try_from(cursor).unwrap_or(u32::MAX);
+            range.start = start_u32;
+            range.end = start_u32;
+            cursor = cursor.saturating_add(count);
+        }
+    }
+
+    CsrLayout {
+        total_len: cursor,
+        by_chain,
+        by_pool_kind,
+        by_protocol,
+        by_protocol_chain,
+        by_factory,
+    }
+}
+
+fn record_executable_venue(
+    desc: &AmmVenueDescriptor,
+    c: usize,
+    p: usize,
+    addresses: &mut Vec<Address>,
+    fallback_routers: &mut [[u16; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT],
+    proto_wire_routers: &mut [Box<[u16]>; CHAIN_SLOT_COUNT],
+    factory_registries: &mut [Vec<(u8, u8, Address)>; CHAIN_SLOT_COUNT],
+) {
+    let proto_u8 = desc.protocol_id.as_u8();
+    let wire_u8 = desc.wire_abi.as_u8();
+    if let Some(router) = desc.router {
+        let code = intern_address(addresses, router);
+        if let Some(slot) = fallback_routers.get_mut(c).and_then(|row| row.get_mut(p))
+            && *slot == 0
+        {
+            *slot = code;
+        }
+        let cell = protocol_wire_cell(desc.protocol_id, desc.wire_abi);
+        if let Some(slot) = proto_wire_routers
+            .get_mut(c)
+            .and_then(|table| table.get_mut(cell))
+        {
+            if *slot == 0 {
+                *slot = code;
+            } else if *slot != code {
+                *slot = AMBIGUOUS_ADDR_CODE;
+            }
+        }
+    }
+    if matches!(
+        desc.discovery_adapter,
+        DiscoveryAdapterKind::SolidlyFactoryRegistry
+    ) && let Some(regs) = factory_registries.get_mut(c)
+        && !regs
+            .iter()
+            .any(|&(rp, rw, _)| rp == proto_u8 && rw == wire_u8)
+    {
+        regs.push((proto_u8, wire_u8, desc.factory_or_vault));
+    }
+}
+
+#[inline]
+fn write_csr_slot(
+    backing: &mut [&'static AmmVenueDescriptor],
+    pos: Option<&mut usize>,
+    desc: &'static AmmVenueDescriptor,
+) {
+    if let Some(cursor) = pos {
+        if let Some(slot) = backing.get_mut(*cursor) {
+            *slot = desc;
+        }
+        *cursor = cursor.saturating_add(1);
+    }
 }
 
 impl AmmVenueIndex {
     fn build() -> Self {
-        let mut chains: [ChainVenueIndex; CHAIN_SLOT_COUNT] =
-            std::array::from_fn(|_| ChainVenueIndex::default());
-        let mut by_factory_vecs: [FastMap<Address, Vec<&'static AmmVenueDescriptor>>;
-            CHAIN_SLOT_COUNT] = std::array::from_fn(|_| FastMap::default());
+        let Some(placeholder) = AMM_VENUES.first() else {
+            return Self {
+                backing: Box::new([]),
+                addresses: Box::new([]),
+                by_protocol: [EMPTY_RANGE; PROTOCOL_SLOT_COUNT],
+                chains: std::array::from_fn(|_| ChainVenueIndex::default()),
+            };
+        };
+
+        let mut layout = build_csr_layout();
+        let mut chain_w = layout.by_chain.map(VenueRange::start_usize);
+        let mut pool_kind_w = layout
+            .by_pool_kind
+            .map(|row| row.map(VenueRange::start_usize));
+        let mut proto_w = layout.by_protocol.map(VenueRange::start_usize);
+        let mut proto_chain_w = layout
+            .by_protocol_chain
+            .map(|row| row.map(VenueRange::start_usize));
+
+        let mut backing = vec![placeholder; layout.total_len].into_boxed_slice();
+        let mut addresses: Vec<Address> = Vec::with_capacity(64);
+        let mut fallback_routers = [[0u16; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+        let mut proto_wire_routers: [Box<[u16]>; CHAIN_SLOT_COUNT] =
+            std::array::from_fn(|_| vec![0u16; PROTOCOL_WIRE_CELL_COUNT].into_boxed_slice());
+        let mut factory_registries: [Vec<(u8, u8, Address)>; CHAIN_SLOT_COUNT] =
+            std::array::from_fn(|_| Vec::new());
 
         for desc in AMM_VENUES {
-            let slot = chain_slot(desc.chain);
-            let Some(entry) = chains.get_mut(slot) else {
-                continue;
-            };
-            entry
+            let c = chain_slot(desc.chain);
+            let k = desc.pool_kind.index();
+            let p = usize::from(desc.protocol_id.as_u8());
+
+            write_csr_slot(&mut backing, chain_w.get_mut(c), desc);
+            write_csr_slot(
+                &mut backing,
+                pool_kind_w.get_mut(c).and_then(|row| row.get_mut(k)),
+                desc,
+            );
+            write_csr_slot(&mut backing, proto_w.get_mut(p), desc);
+            write_csr_slot(
+                &mut backing,
+                proto_chain_w.get_mut(c).and_then(|row| row.get_mut(p)),
+                desc,
+            );
+            if let Some(range) = layout
                 .by_factory
-                .entry(desc.factory_or_vault)
-                .or_insert(desc);
-            if let Some(factory_vecs) = by_factory_vecs.get_mut(slot) {
-                factory_vecs
-                    .entry(desc.factory_or_vault)
-                    .or_default()
-                    .push(desc);
+                .get_mut(c)
+                .and_then(|map| map.get_mut(&desc.factory_or_vault))
+            {
+                let pos = usize::try_from(range.end).unwrap_or(usize::MAX);
+                if let Some(slot) = backing.get_mut(pos) {
+                    *slot = desc;
+                }
+                range.end = range.end.saturating_add(1);
             }
-
             if is_executable_descriptor(desc) {
-                let proto = desc.protocol_id.as_u8();
-                let wire = desc.wire_abi.as_u8();
-                if let Some(router) = desc.router {
-                    entry
-                        .router_by_venue_exact
-                        .entry((proto, desc.factory_or_vault))
-                        .or_insert(router);
-                    entry
-                        .router_by_protocol_fallback
-                        .entry(proto)
-                        .or_insert(router);
-                    entry
-                        .router_by_venue_wire
-                        .entry((proto, desc.factory_or_vault, wire))
-                        .or_insert(router);
-                    match entry.router_by_protocol_wire.entry((proto, wire)) {
-                        Entry::Vacant(slot) => {
-                            slot.insert(Some(router));
-                        }
-                        Entry::Occupied(mut slot) => {
-                            if *slot.get() != Some(router) {
-                                *slot.get_mut() = None;
-                            }
-                        }
-                    }
-                }
-                if matches!(
-                    desc.discovery_adapter,
-                    DiscoveryAdapterKind::SolidlyFactoryRegistry
-                ) {
-                    entry
-                        .factory_registry_by_protocol_wire
-                        .entry((proto, wire))
-                        .or_insert(desc.factory_or_vault);
-                }
+                record_executable_venue(
+                    desc,
+                    c,
+                    p,
+                    &mut addresses,
+                    &mut fallback_routers,
+                    &mut proto_wire_routers,
+                    &mut factory_registries,
+                );
             }
         }
 
-        for (entry, factory_vecs) in chains.iter_mut().zip(by_factory_vecs) {
-            entry.by_factory_all = factory_vecs
-                .into_iter()
-                .map(|(addr, vec)| (addr, vec.into_boxed_slice()))
-                .collect();
+        for table in &mut proto_wire_routers {
+            for cell in table.iter_mut().filter(|c| **c == AMBIGUOUS_ADDR_CODE) {
+                *cell = 0;
+            }
         }
 
-        Self { chains }
+        let mut chain_it_maps = layout.by_factory.into_iter();
+        let mut chain_it_pw = proto_wire_routers.into_iter();
+        let mut chain_it_regs = factory_registries.into_iter();
+        let chains = std::array::from_fn(|c| ChainVenueIndex {
+            by_chain: layout.by_chain.get(c).copied().unwrap_or(EMPTY_RANGE),
+            by_pool_kind: layout
+                .by_pool_kind
+                .get(c)
+                .copied()
+                .unwrap_or([EMPTY_RANGE; POOL_KIND_SLOT_COUNT]),
+            by_protocol: layout
+                .by_protocol_chain
+                .get(c)
+                .copied()
+                .unwrap_or([EMPTY_RANGE; PROTOCOL_SLOT_COUNT]),
+            by_factory: chain_it_maps.next().unwrap_or_default(),
+            router_by_protocol_fallback: fallback_routers
+                .get(c)
+                .copied()
+                .unwrap_or([0u16; PROTOCOL_SLOT_COUNT]),
+            router_by_protocol_wire: chain_it_pw.next().unwrap_or_default(),
+            factory_registries: chain_it_regs.next().unwrap_or_default().into_boxed_slice(),
+        });
+
+        Self {
+            backing,
+            addresses: addresses.into_boxed_slice(),
+            by_protocol: layout.by_protocol,
+            chains,
+        }
     }
 
     #[inline]
@@ -3548,11 +3839,10 @@ pub fn venue_by_factory_indexed(
     chain: Chain,
     factory_or_vault: Address,
 ) -> Option<&'static AmmVenueDescriptor> {
-    venue_index()
-        .for_chain(chain)?
-        .by_factory
-        .get(&factory_or_vault)
-        .copied()
+    let index = venue_index();
+    let range = *index.for_chain(chain)?.by_factory.get(&factory_or_vault)?;
+    let start = usize::try_from(range.start).ok()?;
+    index.backing.get(start).copied()
 }
 
 /// O(1) runtime-indexed counterpart to [`venues_by_factory`], returning every verified AMM venue
@@ -3562,10 +3852,11 @@ pub fn venues_by_factory_indexed(
     chain: Chain,
     factory_or_vault: Address,
 ) -> &'static [&'static AmmVenueDescriptor] {
-    venue_index()
+    let index = venue_index();
+    index
         .for_chain(chain)
-        .and_then(|idx| idx.by_factory_all.get(&factory_or_vault))
-        .map_or(&[], AsRef::as_ref)
+        .and_then(|idx| idx.by_factory.get(&factory_or_vault))
+        .map_or(&[], |range| range.slice(&index.backing))
 }
 
 /// O(1) runtime-indexed counterpart to [`router_for_venue`].
@@ -3575,15 +3866,22 @@ pub fn router_for_venue_indexed(
     protocol: ProtocolId,
     anchor: Address,
 ) -> Option<Address> {
-    let idx = venue_index().for_chain(chain)?;
-    let proto = protocol.as_u8();
-    if let Some(&router) = idx.router_by_venue_exact.get(&(proto, anchor)) {
-        return Some(router);
-    }
-    if idx.by_factory.contains_key(&anchor) {
+    let index = venue_index();
+    let idx = index.for_chain(chain)?;
+    if let Some(&range) = idx.by_factory.get(&anchor) {
+        for &v in range.slice(&index.backing) {
+            if v.protocol_id == protocol && is_executable_descriptor(v) && v.router.is_some() {
+                return v.router;
+            }
+        }
         return None;
     }
-    idx.router_by_protocol_fallback.get(&proto).copied()
+    let code = idx
+        .router_by_protocol_fallback
+        .get(usize::from(protocol.as_u8()))
+        .copied()
+        .unwrap_or(0);
+    resolve_addr_code(&index.addresses, code)
 }
 
 /// O(1) runtime-indexed counterpart to [`router_for_venue_wire`].
@@ -3594,11 +3892,19 @@ pub fn router_for_venue_wire_indexed(
     anchor: Address,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    venue_index()
-        .for_chain(chain)?
-        .router_by_venue_wire
-        .get(&(protocol.as_u8(), anchor, wire_abi.as_u8()))
-        .copied()
+    let index = venue_index();
+    let idx = index.for_chain(chain)?;
+    let range = *idx.by_factory.get(&anchor)?;
+    for &v in range.slice(&index.backing) {
+        if v.protocol_id == protocol
+            && v.wire_abi == wire_abi
+            && is_executable_descriptor(v)
+            && v.router.is_some()
+        {
+            return v.router;
+        }
+    }
+    None
 }
 
 /// O(1) runtime-indexed counterpart to [`router_for_protocol_wire`].
@@ -3608,12 +3914,14 @@ pub fn router_for_protocol_wire_indexed(
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    venue_index()
-        .for_chain(chain)?
+    let index = venue_index();
+    let idx = index.for_chain(chain)?;
+    let code = idx
         .router_by_protocol_wire
-        .get(&(protocol.as_u8(), wire_abi.as_u8()))
+        .get(protocol_wire_cell(protocol, wire_abi))
         .copied()
-        .flatten()
+        .unwrap_or(0);
+    resolve_addr_code(&index.addresses, code)
 }
 
 /// O(1) runtime-indexed counterpart to [`factory_registry_for_protocol_wire`].
@@ -3623,11 +3931,15 @@ pub fn factory_registry_for_protocol_wire_indexed(
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    venue_index()
-        .for_chain(chain)?
-        .factory_registry_by_protocol_wire
-        .get(&(protocol.as_u8(), wire_abi.as_u8()))
-        .copied()
+    let idx = venue_index().for_chain(chain)?;
+    let proto = protocol.as_u8();
+    let wire = wire_abi.as_u8();
+    for &(rp, rw, addr) in &idx.factory_registries {
+        if rp == proto && rw == wire {
+            return Some(addr);
+        }
+    }
+    None
 }
 
 /// O(1) runtime-indexed counterpart to [`singleton_group_for_anchor`].
@@ -4023,5 +4335,121 @@ mod tests {
             exact(SwapWireAbi::ConvexBooster, ProtocolId::Convex, false),
             4 + (word, word).abi_encode_params().len(),
         );
+    }
+
+    #[test]
+    fn csr_indexed_iterators_match_linear_scans_exhaustively() {
+        for chain in Chain::ALL {
+            let expected: Vec<&AmmVenueDescriptor> =
+                AMM_VENUES.iter().filter(|v| v.chain == chain).collect();
+            let actual: Vec<&AmmVenueDescriptor> = venues_for_chain(chain).collect();
+            assert_eq!(expected, actual, "venues_for_chain mismatch on {chain:?}");
+
+            for kind in PoolKindTag::ALL {
+                let expected: Vec<&AmmVenueDescriptor> = AMM_VENUES
+                    .iter()
+                    .filter(|v| v.chain == chain && v.pool_kind == kind)
+                    .collect();
+                let actual: Vec<&AmmVenueDescriptor> = venues_for_pool_kind(chain, kind).collect();
+                assert_eq!(
+                    expected, actual,
+                    "venues_for_pool_kind mismatch on {chain:?}/{kind:?}"
+                );
+            }
+
+            for proto in ProtocolId::ALL {
+                let expected: Vec<&AmmVenueDescriptor> = AMM_VENUES
+                    .iter()
+                    .filter(|v| v.protocol_id == proto && v.chain == chain)
+                    .collect();
+                let actual: Vec<&AmmVenueDescriptor> =
+                    venues_for_protocol_on_chain(proto, chain).collect();
+                assert_eq!(
+                    expected, actual,
+                    "venues_for_protocol_on_chain mismatch on {proto:?}/{chain:?}"
+                );
+            }
+        }
+
+        for proto in ProtocolId::ALL {
+            let expected: Vec<&AmmVenueDescriptor> = AMM_VENUES
+                .iter()
+                .filter(|v| v.protocol_id == proto)
+                .collect();
+            let actual: Vec<&AmmVenueDescriptor> = venues_for_protocol(proto).collect();
+            assert_eq!(
+                expected, actual,
+                "venues_for_protocol mismatch on {proto:?}"
+            );
+        }
+
+        let idx = venue_index();
+        assert_eq!(idx.backing.len(), AMM_VENUES.len().saturating_mul(5));
+        assert!(
+            idx.addresses.len() < usize::from(AMBIGUOUS_ADDR_CODE).saturating_sub(1),
+            "interned router address pool must never collide with AMBIGUOUS_ADDR_CODE"
+        );
+    }
+
+    #[test]
+    fn flat_router_and_factory_tables_match_const_scans_exhaustively() {
+        let unknown_anchors = [
+            Address::ZERO,
+            Address::repeat_byte(0x42),
+            Address::repeat_byte(0x99),
+            Address::repeat_byte(0xee),
+        ];
+        let mut all_anchors: Vec<Address> = AMM_VENUES
+            .iter()
+            .map(|desc| desc.factory_or_vault)
+            .collect();
+        all_anchors.extend_from_slice(&unknown_anchors);
+        all_anchors.sort();
+        all_anchors.dedup();
+
+        for chain in Chain::ALL {
+            for proto in ProtocolId::ALL {
+                for wire in SwapWireAbi::ALL {
+                    assert_eq!(
+                        router_for_protocol_wire(chain, proto, wire),
+                        router_for_protocol_wire_indexed(chain, proto, wire),
+                        "router_for_protocol_wire mismatch on {chain:?}/{proto:?}/{wire:?}"
+                    );
+                    assert_eq!(
+                        factory_registry_for_protocol_wire(chain, proto, wire),
+                        factory_registry_for_protocol_wire_indexed(chain, proto, wire),
+                        "factory_registry_for_protocol_wire mismatch on {chain:?}/{proto:?}/{wire:?}"
+                    );
+                }
+            }
+
+            for &anchor in &all_anchors {
+                let expected: Vec<&AmmVenueDescriptor> = AMM_VENUES
+                    .iter()
+                    .filter(|v| v.chain == chain && v.factory_or_vault == anchor)
+                    .collect();
+                let actual: Vec<&AmmVenueDescriptor> = venues_by_factory(chain, anchor).collect();
+                assert_eq!(
+                    expected, actual,
+                    "venues_by_factory mismatch on {chain:?}/{anchor:#x}"
+                );
+
+                // Cross-protocol check: passing a known anchor from another protocol must never
+                // falsely fall back to the queried protocol's default router.
+                for proto in [
+                    ProtocolId::UniswapV3,
+                    ProtocolId::AerodromeSlipstream,
+                    ProtocolId::AeroMetaDex,
+                    ProtocolId::CurveStableSwapNg,
+                    ProtocolId::BalancerV3,
+                ] {
+                    assert_eq!(
+                        router_for_venue(chain, proto, anchor),
+                        router_for_venue_indexed(chain, proto, anchor),
+                        "router_for_venue cross-protocol mismatch on {chain:?}/{proto:?}/{anchor:#x}"
+                    );
+                }
+            }
+        }
     }
 }
