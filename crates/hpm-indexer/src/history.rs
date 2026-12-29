@@ -1968,6 +1968,7 @@ async fn prefetch_cold_probes(
 
     // Sample two pairs before widening. Keep the density estimate local to
     // this schedule and carry it across interpolation rounds.
+    let reader = client.header_probes(chain)?;
     let mut width = 4;
     let mut budget = targets.len() * 4;
     for _ in 0..4 {
@@ -1990,8 +1991,8 @@ async fn prefetch_cold_probes(
             };
             let (chunk, rest) = pending.split_at(take);
             let mut crossed_target = false;
-            let progress = client
-                .visit_snapshot_header_probes(chain, chunk, |header| {
+            let progress = reader
+                .visit(chunk, |header| {
                     let block = header.block_number;
                     if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
                         store

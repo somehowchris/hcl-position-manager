@@ -66,6 +66,16 @@ enum Fault {
     Limit,
     DenseJump,
     DenseBurst,
+    BadSuffix,
+    DroppedRejection,
+    LargeMember,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Reversed,
+    ChunkedReversed,
+    ChunkedForward,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +84,7 @@ struct Archive {
     fault: Fault,
     delay: Duration,
     transactions: usize,
+    delivery: Delivery,
 }
 
 impl Default for Archive {
@@ -83,6 +94,7 @@ impl Default for Archive {
             fault: Fault::None,
             delay: Duration::ZERO,
             transactions: 0,
+            delivery: Delivery::Reversed,
         }
     }
 }
@@ -133,8 +145,8 @@ impl Archive {
 
     fn batch(self, requests: &[Value], post: usize) -> Value {
         let mut replies: Vec<_> = requests.iter().map(|req| self.reply(req)).collect();
-        // Two successful arrays first. Errors below are in request order,
-        // even though the HTTP response reverses the whole batch.
+        // Two successful arrays first. Fault positions are in request order,
+        // independent of the order of the HTTP response.
         if post == 5 {
             if matches!(self.fault, Fault::ReorgThenThrottle | Fault::ReorgThenNull) {
                 replies[1]["result"]["parentHash"] = json!(B256::ZERO);
@@ -146,6 +158,14 @@ impl Archive {
                     if self.fault == Fault::ReorgOnRetry {
                         replies[7]["result"] = Value::Null;
                     }
+                }
+                Fault::LargeMember => {
+                    replies[4]["result"]["providerMeta"] = json!("x".repeat(8 * 1024 * 1024));
+                }
+                Fault::BadSuffix => {
+                    // The malformed array must be discarded before visiting
+                    // this mismatched header or attempting single recovery.
+                    replies[1]["result"]["parentHash"] = json!(B256::ZERO);
                 }
                 Fault::PartialReject => {
                     replies[5] = json!({"jsonrpc":"2.0","id":requests[5]["id"],
@@ -196,8 +216,42 @@ impl Archive {
                 _ => {}
             }
         }
-        replies.reverse();
+        if self.delivery != Delivery::ChunkedForward {
+            replies.reverse();
+        }
         Value::Array(replies)
+    }
+
+    async fn write_response(
+        self,
+        stream: &mut TcpStream,
+        post: usize,
+        response: &str,
+    ) -> std::io::Result<()> {
+        if self.delivery == Delivery::Reversed {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+                response.len()
+            );
+            return stream.write_all(reply.as_bytes()).await;
+        }
+        let status = match (post, self.fault) {
+            (5, Fault::ReorgThenThrottle | Fault::LateThrottle) => "429 Too Many Requests",
+            (5, Fault::DroppedRejection) => "400 Bad Request",
+            _ => "200 OK",
+        };
+        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes()).await?;
+        for chunk in response.as_bytes().chunks(8191) {
+            stream
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await?;
+            stream.write_all(chunk).await?;
+            stream.write_all(b"\r\n").await?;
+        }
+        if post == 5 && self.fault == Fault::DroppedRejection {
+            return stream.shutdown().await;
+        }
+        stream.write_all(b"0\r\n\r\n").await
     }
 
     async fn serve(self, stream: TcpStream, posts: Arc<Mutex<Trace>>) {
@@ -264,7 +318,13 @@ impl Archive {
             if post == 7 && self.fault == Fault::ReorgOnRetry {
                 response["result"]["parentHash"] = json!(B256::ZERO);
             }
-            let response = response.to_string();
+            if post == 6 && matches!(self.fault, Fault::BadSuffix | Fault::DroppedRejection) {
+                response["result"] = Value::Null;
+            }
+            let mut response = response.to_string();
+            if post == 5 && self.fault == Fault::BadSuffix {
+                response.push(',');
+            }
             {
                 let mut log = posts.lock();
                 log.max_bytes = log.max_bytes.max(response.len());
@@ -277,11 +337,11 @@ impl Archive {
                     log.max_after_jump = log.max_after_jump.max(response.len());
                 }
             }
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
-                response.len()
-            );
-            if reader.get_mut().write_all(reply.as_bytes()).await.is_err() {
+            if self
+                .write_response(reader.get_mut(), post, &response)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -290,13 +350,6 @@ impl Archive {
     async fn start(self) -> (ErpcClient, Arc<Mutex<Trace>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let url = Url::parse(&format!("http://{addr}/main/evm/{}", CHAIN.chain_id().0)).unwrap();
-        let config = ErpcConfig::from_endpoints(
-            BTreeMap::from([(CHAIN, url)]),
-            ErpcEndpointPolicy::LoopbackOrClusterInternal,
-            PathValidationMode::RequireErpcChainPath,
-        )
-        .unwrap();
         let posts = Arc::new(Mutex::new(Trace::default()));
         let log = Arc::clone(&posts);
         tokio::spawn(async move {
@@ -304,8 +357,23 @@ impl Archive {
                 tokio::spawn(self.serve(stream, Arc::clone(&log)));
             }
         });
-        (ErpcClient::new(config).unwrap(), posts)
+        (loopback_client(addr.port()), posts)
     }
+}
+
+fn loopback_client(port: u16) -> ErpcClient {
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        CHAIN.chain_id().0
+    ))
+    .unwrap();
+    let config = ErpcConfig::from_endpoints(
+        BTreeMap::from([(CHAIN, url)]),
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )
+    .unwrap();
+    ErpcClient::new(config).unwrap()
 }
 
 fn targets() -> Vec<u64> {
@@ -593,19 +661,24 @@ async fn dense_burst_reduces_the_next_array_without_replaying_a_large_valid_repl
 
 #[tokio::test]
 async fn late_failures_keep_request_order_and_do_not_publish_the_successful_prefix() {
-    for fault in [
-        Fault::ReorgThenNull,
-        Fault::NullThenReorg,
-        Fault::ReorgThenThrottle,
-        Fault::ReorgOnRetry,
-        Fault::Outage,
+    for (fault, delivery) in [
+        (Fault::ReorgThenNull, Delivery::Reversed),
+        (Fault::NullThenReorg, Delivery::Reversed),
+        (Fault::ReorgThenNull, Delivery::ChunkedForward),
+        (Fault::NullThenReorg, Delivery::ChunkedForward),
+        (Fault::ReorgThenThrottle, Delivery::ChunkedReversed),
+        (Fault::BadSuffix, Delivery::ChunkedReversed),
+        (Fault::DroppedRejection, Delivery::ChunkedForward),
+        (Fault::ReorgOnRetry, Delivery::Reversed),
+        (Fault::Outage, Delivery::Reversed),
     ] {
         let (client, log) = Archive {
             fault,
+            delivery,
             transactions: if fault == Fault::ReorgOnRetry {
-                4_096
+                4096
             } else {
-                0
+                512
             },
             ..Archive::default()
         }
@@ -618,7 +691,7 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
             .expect_err("late failure");
         let expected = match fault {
             Fault::Outage => matches!(error, IndexerError::Rpc(RpcError::RpcCallFailed { .. })),
-            Fault::NullThenReorg => {
+            Fault::NullThenReorg | Fault::BadSuffix | Fault::DroppedRejection => {
                 matches!(error, IndexerError::Rpc(RpcError::BlockNotFound { .. }))
             }
             _ => matches!(error, IndexerError::Rpc(RpcError::ReorgDetected { .. })),
@@ -634,6 +707,10 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
                 assert_eq!(&trace.sizes[..5], &[1, 1, 4, 8, 8]);
                 assert_eq!(trace.sizes.len(), 7);
                 assert_eq!(trace.requests[&trace.fifth_post[5]], 3);
+            }
+            Fault::BadSuffix | Fault::DroppedRejection => {
+                assert_eq!(trace.sizes, [1, 1, 4, 8, 16, 1]);
+                assert_eq!(trace.requests[&trace.fifth_post[0]], 2);
             }
             _ => assert_eq!(trace.sizes.len(), 5, "no recovery after {fault:?}"),
         }
@@ -653,14 +730,18 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
 
 #[tokio::test]
 async fn late_recovery_only_reissues_the_failed_heights() {
-    for fault in [
-        Fault::LateThrottle,
-        Fault::PartialReject,
-        Fault::LateDrop,
-        Fault::Limit,
+    for (fault, delivery) in [
+        (Fault::LateThrottle, Delivery::Reversed),
+        (Fault::LateThrottle, Delivery::ChunkedForward),
+        (Fault::PartialReject, Delivery::Reversed),
+        (Fault::LateDrop, Delivery::Reversed),
+        (Fault::Limit, Delivery::Reversed),
+        (Fault::LargeMember, Delivery::ChunkedReversed),
     ] {
         let archive = Archive {
             fault,
+            delivery,
+            transactions: if fault == Fault::LateThrottle { 512 } else { 0 },
             ..Archive::default()
         };
         let (client, log) = archive.start().await;
@@ -693,10 +774,18 @@ async fn late_recovery_only_reissues_the_failed_heights() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "explicit synthetic loopback timing, no wall-time assertion"]
 async fn cold_schedule_probe() {
+    const PORT: &str = "HPM_COLD_PROBE_CHILD_PORT";
     let archive = Archive {
         delay: Duration::from_millis(std::env::var("DELAY").map_or(25, |v| v.parse().unwrap())),
         transactions: std::env::var("DENSE").map_or(0, |v| v.parse().unwrap()),
-        fault: if std::env::var_os("JUMP").is_some() {
+        delivery: if std::env::var_os("CHUNKED").is_some() {
+            Delivery::ChunkedReversed
+        } else {
+            Delivery::Reversed
+        },
+        fault: if std::env::var_os("BURST").is_some() {
+            Fault::DenseBurst
+        } else if std::env::var_os("JUMP").is_some() {
             Fault::DenseJump
         } else if std::env::var_os("LIMIT").is_some() {
             Fault::Limit
@@ -707,7 +796,35 @@ async fn cold_schedule_probe() {
         },
         ..Archive::default()
     };
-    let (client, log) = archive.start().await;
+    // For peak-memory measurements the parent builds the synthetic responses.
+    // Only the child runs the resolver and reports its Linux process high-water mark.
+    let (client, log) = if let Ok(port) = std::env::var(PORT) {
+        (loopback_client(port.parse().unwrap()), None)
+    } else {
+        let (client, log) = archive.start().await;
+        if std::env::var_os("ISOLATE").is_some() {
+            let port = client.config().endpoints()[&CHAIN].port().unwrap();
+            let child = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "cold_schedule_probe", "--ignored", "--nocapture"])
+                    .env(PORT, port.to_string())
+                    .status()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(child.success());
+            let trace = log.lock();
+            println!(
+                "posts={} attempts={} max_bytes={}",
+                trace.sizes.len(),
+                trace.sizes.iter().sum::<usize>(),
+                trace.max_bytes
+            );
+            return;
+        }
+        (client, Some(log))
+    };
     let dir = tempfile::tempdir().unwrap();
     let store = IndexerStore::open(dir.path()).unwrap();
     let times = targets();
@@ -715,6 +832,15 @@ async fn cold_schedule_probe() {
     let schedule = resolve(&client, &store, &times).await.unwrap();
     let elapsed = start.elapsed();
     check_schedule(archive, &store, &times, &schedule);
+    let Some(log) = log else {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let peak = status
+            .lines()
+            .find_map(|s| s.strip_prefix("VmHWM:"))
+            .unwrap();
+        println!("elapsed={elapsed:?} client_peak={}", peak.trim());
+        return;
+    };
     let log = log.lock();
     println!(
         "elapsed={elapsed:?} posts={} attempts={} largest={} logical={} max_bytes={} max_after_jump={}",
