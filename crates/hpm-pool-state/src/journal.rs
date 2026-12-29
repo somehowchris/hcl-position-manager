@@ -2387,10 +2387,11 @@ mod tests {
 
     #[test]
     fn aux_prefix_check_propagates_the_same_table_error_as_an_owned_read() {
-        let db = Database::builder()
-            .create_with_backend(redb::backends::InMemoryBackend::new())
-            .unwrap();
-        let journal = RedbJournal { db }; // Intentionally skip table initialization.
+        let journal = RedbJournal::open_in_memory().unwrap();
+        let write = journal.db.begin_write().unwrap();
+        assert!(write.delete_table(AUX_DELTAS_TABLE).unwrap());
+        write.commit().unwrap();
+
         let owned = journal.aux_delta_bytes(Chain::Base, 1).unwrap_err();
         let probe = journal
             .aux_delta_starts_with_any(Chain::Base, 1, &[b"x"])
