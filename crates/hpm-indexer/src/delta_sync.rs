@@ -4635,6 +4635,11 @@ struct ClmmLiquidityMutation {
     liq_delta: i128,
 }
 
+/// A burn of more liquidity than is stored. An event was missed earlier, so repeating the sync does not
+/// help.
+const CLMM_LIQUIDITY_UNDERFLOW: &str = "CLMM liquidity underflow: the stored pools miss an earlier \
+     event; rebuild them once with `hpm index --chain <this chain> --full-rehydrate`";
+
 const fn is_tick_within_hydrated_coverage(
     coverage: TickWordCoverage,
     tick_spacing: i32,
@@ -4672,7 +4677,7 @@ fn apply_clmm_liquidity_delta(
                 .1
                 .liquidity
                 .checked_sub(sub)
-                .ok_or(IndexerError::Overflow("CLMM active liquidity underflow"))?;
+                .ok_or(IndexerError::Overflow(CLMM_LIQUIDITY_UNDERFLOW))?;
         }
     }
 
@@ -4734,13 +4739,10 @@ fn apply_clmm_liquidity_delta(
                     .ok_or(IndexerError::Overflow("CLMM tick liquidity_gross overflow"))?;
             } else {
                 let sub = mutation.liq_delta.unsigned_abs();
-                staged.next_gross =
-                    staged
-                        .next_gross
-                        .checked_sub(sub)
-                        .ok_or(IndexerError::Overflow(
-                            "CLMM tick liquidity_gross underflow",
-                        ))?;
+                staged.next_gross = staged
+                    .next_gross
+                    .checked_sub(sub)
+                    .ok_or(IndexerError::Overflow(CLMM_LIQUIDITY_UNDERFLOW))?;
             }
             staged.next_net =
                 if is_lower {
@@ -11487,8 +11489,16 @@ mod pipeline_batch_tests {
         let liquidity = |state: Result<(U256, i32, u128), IndexerError>| state.unwrap().2;
         let minted = clmm_after(PoolKindTag::AeroCl, vec![mint.clone()]).await;
         assert_eq!(liquidity(minted), 7_000_000);
-        let burned = clmm_after(PoolKindTag::AeroCl, vec![mint, burn]).await;
+        let burned = clmm_after(PoolKindTag::AeroCl, vec![mint, burn.clone()]).await;
         assert_eq!(liquidity(burned), 2_000_000);
+        // A store that missed the mint before this event was known stays stuck until it is rebuilt.
+        let stuck = clmm_after(PoolKindTag::AeroCl, vec![burn]).await;
+        assert!(
+            stuck
+                .unwrap_err()
+                .to_string()
+                .contains("hpm index --chain <this chain> --full-rehydrate")
+        );
     }
 
     #[tokio::test]
