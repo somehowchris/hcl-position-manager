@@ -15,6 +15,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, IoSlice};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -33,6 +34,8 @@ use hpm_exex_core::{
 use hpm_pool_state::{B256Bytes, PoolSnapshot};
 use parking_lot::Mutex;
 use rkyv::util::AlignedVec;
+use smallvec::SmallVec;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::bridges::{
@@ -1116,13 +1119,58 @@ fn encode_shared_hpmx_frame(
     }))
 }
 
+/// Maximum pre-encoded `HPMX` frames coalesced into a single `writev(2)` batch per peer
+/// (`64` frames = `128` `IoSlice`s, well below POSIX `IOV_MAX` / Linux `UIO_MAXIOV`).
+const MAX_OUTBOUND_WRITEV_BATCH: usize = 64;
+const MAX_OUTBOUND_IOVECS: usize = MAX_OUTBOUND_WRITEV_BATCH * 2;
+
+async fn write_preencoded_hpmx_batch_vectored<W: AsyncWrite + Unpin + Send>(
+    writer: &mut W,
+    batch: &[Arc<PreencodedHpmxFrame>],
+) -> Result<(), ExExCoreError> {
+    let mut bufs: SmallVec<[IoSlice<'_>; MAX_OUTBOUND_IOVECS]> =
+        SmallVec::with_capacity(batch.len().saturating_mul(2));
+    for frame in batch {
+        bufs.push(IoSlice::new(frame.header_bytes.as_slice()));
+        bufs.push(IoSlice::new(frame.payload.as_slice()));
+    }
+    let mut idx = 0usize;
+    while idx < bufs.len() {
+        let slice = bufs.get(idx..).unwrap_or_default();
+        let written = writer.write_vectored(slice).await?;
+        if written == 0 {
+            return Err(ExExCoreError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write complete HPMX frame batch",
+            )));
+        }
+        let mut rem = written;
+        while rem > 0 {
+            let Some(slot) = bufs.get_mut(idx) else {
+                break;
+            };
+            let len = slot.len();
+            if rem >= len {
+                rem = rem.saturating_sub(len);
+                idx = idx.saturating_add(1);
+            } else {
+                slot.advance(rem);
+                rem = 0;
+            }
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
 async fn run_outbound_peer_loop(
     subscriber_id: u64,
     mut receiver: UdsFrameReceiver,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     publisher: Arc<SnapshotPublisher>,
 ) {
-    while let Some(item) = receiver.recv().await {
+    let mut batch: Vec<Arc<PreencodedHpmxFrame>> = Vec::with_capacity(MAX_OUTBOUND_WRITEV_BATCH);
+    'peer: while let Some(item) = receiver.recv().await {
         // D1-08: If priority overflow saturated while this remote peer was wedged, close the UDS
         // stream immediately so the peer detects EOF and performs a full snapshot resync instead
         // of silently missing a risk signal or reorg.
@@ -1132,24 +1180,47 @@ async fn run_outbound_peer_loop(
                 missed_priority = receiver.missed_priority_count(),
                 "closing wedged HPMX UDS peer stream to force full resync after lane_id = 0 overflow"
             );
-            break;
+            break 'peer;
         }
-        let frame = match item {
+        batch.clear();
+        let first = match item {
             DualLaneItem::Priority(f) | DualLaneItem::Bulk(f) => f,
         };
-        if let Err(err) = write_preencoded_hpmx_frame_vectored(
-            &mut writer,
-            &frame.header_bytes,
-            frame.payload.as_slice(),
-        )
-        .await
-        {
+        batch.push(first);
+        while batch.len() < MAX_OUTBOUND_WRITEV_BATCH {
+            let Some(next) = receiver.try_recv() else {
+                break;
+            };
+            if receiver.take_priority_resync_required() {
+                tracing::error!(
+                    subscriber_id,
+                    missed_priority = receiver.missed_priority_count(),
+                    "closing wedged HPMX UDS peer stream to force full resync after lane_id = 0 overflow"
+                );
+                break 'peer;
+            }
+            let frame = match next {
+                DualLaneItem::Priority(f) | DualLaneItem::Bulk(f) => f,
+            };
+            batch.push(frame);
+        }
+        let write_res = if let [single] = batch.as_slice() {
+            write_preencoded_hpmx_frame_vectored(
+                &mut writer,
+                &single.header_bytes,
+                single.payload.as_slice(),
+            )
+            .await
+        } else {
+            write_preencoded_hpmx_batch_vectored(&mut writer, &batch).await
+        };
+        if let Err(err) = write_res {
             tracing::debug!(
                 subscriber_id,
                 error = %err,
                 "closing HPMX outbound peer stream"
             );
-            break;
+            break 'peer;
         }
     }
     publisher.unsubscribe_events(subscriber_id);
@@ -2224,5 +2295,182 @@ mod tests {
                 "unchanged protocol Arc across off-cadence must hard-link"
             );
         }
+    }
+
+    struct PartialVectoredWriter {
+        max_per_call: usize,
+        out: Vec<u8>,
+        flushed: usize,
+        vectored_calls: usize,
+    }
+
+    impl AsyncWrite for PartialVectoredWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let take = buf.len().min(self.max_per_call);
+            if let Some(chunk) = buf.get(..take) {
+                self.out.extend_from_slice(chunk);
+            }
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.vectored_calls = self.vectored_calls.saturating_add(1);
+            let mut rem = self.max_per_call;
+            let mut written = 0usize;
+            for b in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = b.len().min(rem);
+                if let Some(chunk) = b.get(..take) {
+                    self.out.extend_from_slice(chunk);
+                }
+                written = written.saturating_add(take);
+                rem = rem.saturating_sub(take);
+            }
+            std::task::Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flushed = self.flushed.saturating_add(1);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_vectored_write_matches_single_frame_under_partial_writes_and_write_zero() {
+        let mut frames = Vec::with_capacity(5);
+        let mut expected_bytes = Vec::new();
+        for seq in 0u64..5u64 {
+            let ev = IndexerIpcEvent::WatchlistAck {
+                chain_id: Chain::Base.chain_id().0,
+                revision: seq.saturating_add(1),
+            };
+            let f = encode_shared_hpmx_frame(&ev, DEFAULT_MAX_HPMX_FRAME_BYTES).expect("encode");
+            expected_bytes.extend_from_slice(&f.header_bytes);
+            expected_bytes.extend_from_slice(f.payload.as_slice());
+            frames.push(f);
+        }
+
+        // Tiny 7-byte chunks force partial splits across both headers and payloads.
+        let mut partial = PartialVectoredWriter {
+            max_per_call: 7,
+            out: Vec::new(),
+            flushed: 0,
+            vectored_calls: 0,
+        };
+        write_preencoded_hpmx_batch_vectored(&mut partial, &frames)
+            .await
+            .expect("partial writev");
+        assert_eq!(partial.out, expected_bytes);
+        assert_eq!(partial.flushed, 1);
+        assert!(partial.vectored_calls > frames.len());
+
+        // Large write window writes all 5 frames in ONE writev syscall + ONE flush.
+        let mut single_call = PartialVectoredWriter {
+            max_per_call: 64 * 1024,
+            out: Vec::new(),
+            flushed: 0,
+            vectored_calls: 0,
+        };
+        write_preencoded_hpmx_batch_vectored(&mut single_call, &frames)
+            .await
+            .expect("single writev");
+        assert_eq!(single_call.out, expected_bytes);
+        assert_eq!(single_call.vectored_calls, 1);
+        assert_eq!(single_call.flushed, 1);
+
+        // Zero-byte write fails closed with WriteZero.
+        let mut zero_writer = PartialVectoredWriter {
+            max_per_call: 0,
+            out: Vec::new(),
+            flushed: 0,
+            vectored_calls: 0,
+        };
+        let err = write_preencoded_hpmx_batch_vectored(&mut zero_writer, &frames)
+            .await
+            .expect_err("zero write must fail");
+        assert!(matches!(err, ExExCoreError::Io(e) if e.kind() == io::ErrorKind::WriteZero));
+    }
+
+    #[tokio::test]
+    async fn live_uds_multi_batch_burst_preserves_exact_order_and_crc32c() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.priority_lane_capacity = 512;
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+        let sock_path = dir.path().join("exex-burst.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid allowlist");
+        let (server, _watchlist_rx) =
+            IndexerUdsServer::bind(&sock_path, allowlist, Arc::clone(&publisher))
+                .expect("bind uds");
+        let server = Arc::new(server);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { srv.serve(shutdown_rx).await }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.expect("connect");
+        let (mut reader, _writer) = stream.into_split();
+        for _ in 0..100 {
+            if publisher.subscriber_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(publisher.subscriber_count(), 1);
+
+        let total = 150u64; // spans > 2 MAX_OUTBOUND_WRITEV_BATCH (64) batches
+        for seq in 1u64..=total {
+            let ev = Arc::new(IndexerIpcEvent::WatchlistAck {
+                chain_id: Chain::Base.chain_id().0,
+                revision: seq,
+            });
+            let warnings = publisher.broadcast_event(&ev);
+            assert_eq!(warnings.len(), 0);
+        }
+
+        let mut scratch = AlignedVec::<16>::new();
+        for seq in 1u64..=total {
+            let hdr = read_hpmx_frame_into(&mut reader, &mut scratch, DEFAULT_MAX_HPMX_FRAME_BYTES)
+                .await
+                .expect("read burst frame");
+            assert_eq!(hdr.lane_id, INDEXER_LANE_PRIORITY);
+            let decoded: IndexerIpcEvent =
+                deserialize_rkyv_payload(&scratch).expect("decode burst frame");
+            assert_eq!(
+                decoded,
+                IndexerIpcEvent::WatchlistAck {
+                    chain_id: Chain::Base.chain_id().0,
+                    revision: seq,
+                }
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
     }
 }
