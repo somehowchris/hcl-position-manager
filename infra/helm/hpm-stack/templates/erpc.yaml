@@ -188,8 +188,8 @@ data:
                 timeout:
                   duration: 25s
                 retry:
-                  # eRPC 0.5.0 does not ask a node again once its rate limit has refused the call, so more
-                  # attempts would only keep callers waiting.
+                  # Two attempts cover dropped replies. eRPC 0.5.0 does not ask a node again once its rate
+                  # limit has refused the call, so once limits are used up more attempts only add waiting.
                   maxAttempts: 2
                   delay: 250ms
                   backoffMaxDelay: 4s
