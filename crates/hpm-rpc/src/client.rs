@@ -1044,9 +1044,12 @@ impl ErpcClient {
         const METHOD: &str = "eth_getBlockByNumber";
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
-        let mut iter = waiters.into_iter();
-
-        while let Some((block, waiter)) = iter.next() {
+        let mut size_limits = 0;
+        let mut missing_ids = 0;
+        let mut backoff = None;
+        // Inspect every remaining slot before recovering a partial response. An omitted
+        // ID or size rejection must not hide a later null, wrong height or hard error.
+        for (block, waiter) in waiters {
             match waiter.await {
                 Ok(Some(blk)) => {
                     let hdr = snapshot_header(chain, &blk.header);
@@ -1062,32 +1065,42 @@ impl ErpcClient {
                 Ok(None) => {
                     return Err(BatchChunkError::Rpc(RpcError::BlockNotFound {
                         chain,
-                        selector: block.to_string(),
+                        selector: format!("{:?}", BlockNumberOrTag::Number(block)),
                     }));
                 }
                 Err(err) => {
                     let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) {
-                        if resolved.is_empty() {
-                            return Err(BatchChunkError::PayloadTooLarge);
+                    if let Some(payload) = err.as_error_resp() {
+                        let message = payload.message.to_ascii_lowercase();
+                        if let Some(kind) =
+                            classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail)
+                        {
+                            backoff = Some(kind);
+                        } else if !message.contains("revert") && is_batch_payload_limit(&message) {
+                            size_limits += 1;
+                        } else if !message.contains("revert")
+                            && (matches!(payload.code, -32602..=-32600)
+                                || (message.contains("batch")
+                                    && (message.contains("not supported")
+                                        || message.contains("unsupported"))))
+                        {
+                            self.disable_json_rpc_batch(chain);
+                        } else {
+                            return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                                chain,
+                                method: METHOD,
+                                detail,
+                            }));
                         }
                         retry_blocks.push(block);
                         continue;
                     }
-                    if is_json_rpc_batch_unsupported_error(&detail) {
-                        self.disable_json_rpc_batch(chain);
-                        retry_blocks.push(block);
-                        for (rem_block, _) in iter {
-                            retry_blocks.push(rem_block);
-                        }
-                        break;
-                    }
-                    if classify_transient_transport_detail(
-                        RpcFailureLayer::from_alloy_error(&err),
-                        &detail,
-                    )
-                    .is_some()
+                    if err.is_transport_error()
+                        && detail
+                            .to_ascii_lowercase()
+                            .contains("missing response for request with id")
                     {
+                        missing_ids += 1;
                         retry_blocks.push(block);
                         continue;
                     }
@@ -1101,6 +1114,15 @@ impl ErpcClient {
         }
 
         if !retry_blocks.is_empty() {
+            if resolved.is_empty() && size_limits == retry_blocks.len() {
+                return Err(BatchChunkError::PayloadTooLarge);
+            }
+            if resolved.is_empty() && missing_ids == retry_blocks.len() {
+                self.disable_json_rpc_batch(chain);
+            }
+            if let Some(kind) = backoff {
+                tokio::time::sleep(self.transient_retry_delay(kind, 0)).await;
+            }
             let mut recovered = self
                 .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget)
                 .await

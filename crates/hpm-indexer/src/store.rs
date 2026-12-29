@@ -2614,6 +2614,31 @@ impl IndexerStore {
         self.commit_ephemeral_meta_write(write_txn, "commit header write")
     }
 
+    /// Check for any persisted anchor, even when its timestamp is stale after a reorg.
+    pub(crate) fn has_cached_header_in_range(
+        &self,
+        chain: Chain,
+        low: u64,
+        high: u64,
+    ) -> Result<bool, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin header read: {e}"))))?;
+        let table = read
+            .open_table(BLOCK_HEADER_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
+        let mut range = table
+            .range((cid, low)..=(cid, high))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range header cache: {e}"))))?;
+        range
+            .next()
+            .transpose()
+            .map(|entry| entry.is_some())
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter header cache: {e}"))))
+    }
+
     /// Looks up a cached archive [`SnapshotHeader`] by exact `(chain, block_number)`.
     ///
     /// # Errors

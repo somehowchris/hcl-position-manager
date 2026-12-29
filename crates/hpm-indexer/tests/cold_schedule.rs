@@ -1,0 +1,508 @@
+//! Check cold interpolation against a synthetic, independently searchable archive.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "the fixture asserts the exact RPC shape and injects faults at fixed array positions"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::{Address, B256};
+use hpm_domain::Chain;
+use hpm_indexer::{
+    CacheOrigin, CheckpointCadence, IndexerError, IndexerStore, TimestampBlockResolution,
+    resolve_checkpoint_schedule,
+};
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use url::Url;
+
+const CHAIN: Chain = Chain::ArbitrumOne;
+const LOW: u64 = 1_000_000;
+const STEP: u64 = 3_600;
+const COUNT: u64 = 96;
+const HIGH: u64 = LOW + 4 * COUNT * STEP + 500;
+
+const fn uneven(n: u64) -> u64 {
+    1_700_000_000 + (n + (n / 7) % 2) / 4
+}
+
+fn hash(n: u64) -> B256 {
+    let mut out = [1; 32];
+    out[24..].copy_from_slice(&n.to_be_bytes());
+    B256::from(out)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fault {
+    #[default]
+    None,
+    Reject,
+    RejectMembers,
+    Drop,
+    Omit,
+    Throttle,
+    Null,
+    WrongHeight,
+    Reorg,
+    Error,
+    OmitThenNull,
+    LimitThenError,
+    Revert,
+}
+
+#[derive(Clone, Copy)]
+struct Archive {
+    timestamp: fn(u64) -> u64,
+    fault: Fault,
+    delay: Duration,
+    transactions: usize,
+}
+
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            timestamp: uneven,
+            fault: Fault::None,
+            delay: Duration::ZERO,
+            transactions: 0,
+        }
+    }
+}
+
+impl Archive {
+    fn reply(self, request: &Value) -> Value {
+        assert_eq!(
+            request["method"], "eth_getBlockByNumber",
+            "archive reads only"
+        );
+        assert_eq!(
+            request["params"][1], false,
+            "request transaction hashes only"
+        );
+        let n = u64::from_str_radix(
+            request["params"][0]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        let timestamp = (self.timestamp)(n);
+        json!({"jsonrpc":"2.0", "id":request["id"], "result":{
+            "number":format!("{n:#x}"), "hash":hash(n), "parentHash":hash(n-1),
+            "timestamp":format!("{timestamp:#x}"), "nonce":"0x0000000000000000",
+            "sha3Uncles":B256::ZERO, "logsBloom":format!("0x{}", "00".repeat(256)),
+            "transactionsRoot":B256::ZERO, "stateRoot":hash(1_000_000_000+n),
+            "receiptsRoot":B256::ZERO, "miner":Address::ZERO, "difficulty":"0x0",
+            "extraData":"0x", "gasLimit":"0x1c9c380", "gasUsed":"0x1c9c380",
+            "baseFeePerGas":"0x3b9aca00", "mixHash":B256::repeat_byte(0x33),
+            "transactions":vec![hash(n);self.transactions], "uncles":[]
+        }})
+    }
+
+    fn batch(self, requests: &[Value], post: usize) -> Value {
+        let mut replies: Vec<_> = requests.iter().map(|req| self.reply(req)).collect();
+        if post == 3 || matches!(self.fault, Fault::Reject | Fault::RejectMembers) {
+            let error = |code: i32, message: &str| {
+                json!({
+                    "jsonrpc":"2.0", "id":requests[0]["id"], "error":{"code":code,"message":message}
+                })
+            };
+            match self.fault {
+                Fault::None | Fault::Drop => {}
+                Fault::Reject => return error(-32600, "invalid request"),
+                Fault::RejectMembers => {
+                    for reply in &mut replies {
+                        *reply = json!({"jsonrpc":"2.0", "id":reply["id"],
+                            "error":{"code":-32000,"message":"batch requests are not supported"}});
+                    }
+                }
+                Fault::Revert => {
+                    replies[0] = error(-32005, "execution reverted: archive unavailable");
+                }
+                Fault::Throttle => replies[0] = error(429, "rate limit"),
+                Fault::Null => replies[1]["result"] = Value::Null,
+                Fault::WrongHeight => replies[1]["result"]["number"] = json!("0x1"),
+                Fault::Reorg => replies[1]["result"]["parentHash"] = json!(B256::ZERO),
+                Fault::Omit | Fault::OmitThenNull => {
+                    replies.remove(0);
+                    if self.fault == Fault::OmitThenNull {
+                        replies[0]["result"] = Value::Null;
+                    }
+                }
+                Fault::Error | Fault::LimitThenError => {
+                    if self.fault == Fault::LimitThenError {
+                        replies[0] = error(-32005, "batch too large");
+                    }
+                    replies[1] = json!({"jsonrpc":"2.0","id":requests[1]["id"],
+                        "error":{"code":-32000,"message":"archive unavailable"}});
+                }
+            }
+        }
+        replies.reverse();
+        Value::Array(replies)
+    }
+
+    async fn serve(self, stream: TcpStream, posts: Arc<Mutex<Vec<usize>>>) {
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or_default() == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let post = {
+                let mut log = posts.lock();
+                log.push(request.as_array().map_or(1, Vec::len));
+                log.len()
+            };
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if post == 3 && self.fault == Fault::Drop {
+                return;
+            }
+            let response = request
+                .as_array()
+                .map_or_else(|| self.reply(&request), |batch| self.batch(batch, post))
+                .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+                response.len()
+            );
+            if reader.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn start(self) -> (ErpcClient, Arc<Mutex<Vec<usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/main/evm/{}", CHAIN.chain_id().0)).unwrap();
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(CHAIN, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&posts);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(self.serve(stream, Arc::clone(&log)));
+            }
+        });
+        (ErpcClient::new(config).unwrap(), posts)
+    }
+}
+
+fn targets() -> Vec<u64> {
+    (1..=COUNT).map(|i| uneven(LOW) + i * STEP + 123).collect()
+}
+
+async fn resolve(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    times: &[u64],
+) -> Result<Vec<TimestampBlockResolution>, IndexerError> {
+    resolve_checkpoint_schedule(
+        client,
+        store,
+        CHAIN,
+        *times.first().unwrap(),
+        *times.last().unwrap(),
+        &CheckpointCadence::ExplicitTimestamps(times.to_vec()),
+        LOW,
+        HIGH,
+    )
+    .await
+}
+
+fn check_schedule(
+    archive: Archive,
+    store: &IndexerStore,
+    times: &[u64],
+    schedule: &[TimestampBlockResolution],
+) {
+    let mut expected = Vec::new();
+    for &ts in times {
+        let mut left = LOW;
+        let mut right = HIGH;
+        while left < right {
+            let mid = left + (right - left).div_ceil(2);
+            if (archive.timestamp)(mid) <= ts {
+                left = mid;
+            } else {
+                right = mid - 1;
+            }
+        }
+        let cached = store.get_cached_ts_resolution(CHAIN, ts).unwrap();
+        if left == HIGH {
+            assert_eq!(cached, None, "unproven high endpoint at {ts}");
+        } else {
+            assert_eq!(
+                cached.unwrap().block_hash,
+                hash(left),
+                "cached resolution at {ts}"
+            );
+            assert_eq!(
+                store
+                    .get_cached_block_header(CHAIN, left + 1)
+                    .unwrap()
+                    .unwrap()
+                    .block_hash,
+                hash(left + 1),
+                "cached successor at {ts}"
+            );
+        }
+        if expected.last().is_none_or(|&(_, n)| n != left) {
+            expected.push((ts, left));
+        }
+    }
+    assert_eq!(schedule.len(), expected.len(), "distinct resolved blocks");
+    for (res, (ts, n)) in schedule.iter().zip(expected) {
+        assert_eq!(res.target_unix_secs, ts, "earliest timestamp for {n}");
+        assert_eq!(res.header.block_number, n, "last block at or before {ts}");
+        assert_eq!(res.header.block_hash, hash(n), "hash at {n}");
+        assert_eq!(res.header.parent_hash, hash(n - 1), "parent at {n}");
+        assert_eq!(
+            res.header.timestamp,
+            (archive.timestamp)(n),
+            "timestamp at {n}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_uneven_then_warm_and_mixed() {
+    let archive = Archive::default();
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let mut times = targets();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    assert!(cold.iter().all(|r| r.origin == CacheOrigin::RpcArchive));
+    let posts = std::mem::take(&mut *log.lock());
+    assert_eq!(&posts[..3], &[1, 1, 16]);
+    assert!(posts.len() <= 10 && posts.iter().all(|&n| n <= 50));
+    assert_eq!(posts.iter().sum::<usize>(), 249);
+    assert_eq!(cold.iter().map(|r| r.rpc_calls_used).sum::<usize>(), 247);
+
+    for _ in 0..2 {
+        let warm = resolve(&client, &store, &times).await.unwrap();
+        check_schedule(archive, &store, &times, &warm);
+        assert!(
+            warm.iter()
+                .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
+        );
+        assert_eq!(*log.lock(), vec![1; 192]);
+        log.lock().clear();
+    }
+    times.insert(1, times[0] + STEP / 2);
+    times.push(uneven(HIGH));
+    let mixed = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &mixed);
+    assert_eq!(mixed[0].origin, CacheOrigin::RedbCache);
+    assert_eq!(mixed[1].origin, CacheOrigin::RpcArchive);
+    let repeat = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &repeat);
+    assert!(log.lock().iter().all(|&n| n == 1));
+}
+
+#[tokio::test]
+async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
+    let archive = Archive::default();
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times = targets();
+    let first = resolve(&client, &store, &times[..1]).await.unwrap()[0].header;
+    let partial = IndexerStore::open_in_memory().unwrap();
+    let stale = hpm_rpc::SnapshotHeader {
+        block_hash: B256::ZERO,
+        ..first
+    };
+    partial.cache_block_header(&stale).unwrap();
+    log.lock().clear();
+    let schedule = resolve(&client, &partial, &times).await.unwrap();
+    check_schedule(archive, &partial, &times, &schedule);
+    assert!(log.lock().iter().all(|&n| n == 1));
+}
+
+#[tokio::test]
+async fn partial_batch_must_not_hide_errors_or_commit_on_failure() {
+    for fault in [
+        Fault::Null,
+        Fault::WrongHeight,
+        Fault::Reorg,
+        Fault::Error,
+        Fault::Revert,
+        Fault::OmitThenNull,
+        Fault::LimitThenError,
+    ] {
+        let (client, _) = Archive {
+            fault,
+            ..Archive::default()
+        }
+        .start()
+        .await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let error = resolve(&client, &store, &targets())
+            .await
+            .expect_err("fault must fail closed");
+        let expected = match fault {
+            Fault::Null | Fault::OmitThenNull => {
+                matches!(error, IndexerError::Rpc(RpcError::BlockNotFound { .. }))
+            }
+            Fault::WrongHeight => matches!(
+                error,
+                IndexerError::Rpc(RpcError::BlockContextMismatch { .. })
+            ),
+            Fault::Reorg => matches!(error, IndexerError::Rpc(RpcError::ReorgDetected { .. })),
+            _ => {
+                matches!(error, IndexerError::Rpc(RpcError::RpcCallFailed { ref detail, .. }) if detail.contains("archive unavailable"))
+            }
+        };
+        assert!(expected, "unexpected diagnostic for {fault:?} → {error}");
+        assert_eq!(store.get_cached_block_header(CHAIN, LOW).unwrap(), None);
+        assert_eq!(
+            store.get_cached_ts_resolution(CHAIN, targets()[0]).unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropped_throttled_partial_and_unsupported_arrays_recover() {
+    for fault in [
+        Fault::Drop,
+        Fault::Throttle,
+        Fault::Omit,
+        Fault::Reject,
+        Fault::RejectMembers,
+    ] {
+        let archive = Archive {
+            fault,
+            ..Archive::default()
+        };
+        let (client, log) = archive.start().await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let times = targets();
+        let schedule = resolve(&client, &store, &times).await.unwrap();
+        check_schedule(archive, &store, &times, &schedule);
+        let calls = schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>();
+        let attempts = log.lock().iter().sum::<usize>();
+        let retried = if matches!(fault, Fault::Omit | Fault::Throttle) {
+            1
+        } else {
+            16
+        };
+        assert_eq!(attempts, calls + 2 + retried, "{fault:?}");
+        if matches!(fault, Fault::Reject | Fault::RejectMembers) {
+            assert!(!client.is_json_rpc_batch_supported(CHAIN));
+            assert_eq!(log.lock().iter().filter(|&&n| n > 1).count(), 1);
+            let second_store = IndexerStore::open_in_memory().unwrap();
+            let second = resolve(&client, &second_store, &times).await.unwrap();
+            check_schedule(archive, &second_store, &times, &second);
+            assert_eq!(log.lock().iter().filter(|&&n| n > 1).count(), 1);
+        } else {
+            assert!(client.is_json_rpc_batch_supported(CHAIN));
+        }
+    }
+}
+
+#[tokio::test]
+async fn plateaus_and_gaps_deduplicate_blocks_and_account_for_all_probes() {
+    let clocks: [fn(u64) -> u64; 2] = [
+        |n| 1_700_000_000 + (n + 2) / 4,
+        |n| 1_700_000_000 + n / 4 + 20_000 * u64::from(n > LOW + 300_000),
+    ];
+    for timestamp in clocks {
+        let archive = Archive {
+            timestamp,
+            ..Archive::default()
+        };
+        let (client, log) = archive.start().await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let times = targets();
+        let schedule = resolve(&client, &store, &times).await.unwrap();
+        check_schedule(archive, &store, &times, &schedule);
+        let probes = log.lock().iter().filter(|&&n| n > 1).sum::<usize>();
+        assert!(probes <= 4 * times.len());
+        assert_eq!(
+            schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
+            log.lock().iter().sum::<usize>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_large_clock_jump_stops_projection_after_the_first_array() {
+    let archive = Archive {
+        timestamp: |n| 1_700_000_000 + n / 4 + 1_000_000 * u64::from(n > LOW + 100_000),
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times = targets();
+    let schedule = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &schedule);
+    assert!(schedule.len() < times.len() / 2);
+    let log = log.lock();
+    assert_eq!(log.iter().filter(|&&n| n > 1).sum::<usize>(), 16);
+    assert_eq!(
+        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
+        log.iter().sum::<usize>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "explicit synthetic loopback timing, no wall-time assertion"]
+async fn cold_schedule_probe() {
+    let archive = Archive {
+        delay: Duration::from_millis(std::env::var("DELAY").map_or(25, |v| v.parse().unwrap())),
+        transactions: std::env::var("DENSE").map_or(0, |v| v.parse().unwrap()),
+        fault: if std::env::var_os("DROP").is_some() {
+            Fault::Drop
+        } else {
+            Fault::None
+        },
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let times = targets();
+    let start = Instant::now();
+    let schedule = resolve(&client, &store, &times).await.unwrap();
+    let elapsed = start.elapsed();
+    check_schedule(archive, &store, &times, &schedule);
+    let log = log.lock();
+    println!(
+        "elapsed={elapsed:?} posts={} attempts={} largest={} logical={}",
+        log.len(),
+        log.iter().sum::<usize>(),
+        log.iter().max().unwrap(),
+        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2
+    );
+}
