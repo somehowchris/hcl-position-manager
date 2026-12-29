@@ -30,13 +30,14 @@ use hpm_indexer::{
     BalancerVaultBinding, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport, HubTokenClass,
     HydrationConfig, HydrationRequest, HydrationStrictness, IndexerError, IndexerStore,
     NonLogRefreshMode, PoolSeed, TickHydrationMode, TokenSeed, WatchedFactory,
-    hydrate_pool_snapshot_with_store,
+    compute_univ4_pool_id, hydrate_pool_snapshot_with_store,
 };
 use hpm_pool_state::{
-    AddressBytes, CustodyKind, HookPolicy, PoolId, PoolKindTag, PoolSnapshot, PoolVenueMeta,
-    ShiftedFlavor, SolidlyCurveKind, TokenFlags, VaultPauseState,
+    AddressBytes, CustodyKind, HookPolicy, PoolKindTag, PoolSnapshot, PoolVenueMeta, ShiftedFlavor,
+    SolidlyCurveKind, TokenFlags, VaultPauseState,
 };
 use hpm_protocols::amm_registry::venues_for_pool_kind;
+use hpm_registry::ContractRegistry;
 use hpm_rpc::ErpcClient;
 use published_window::{self as world, BASE_BLOCK, ClientHandle, Faults, Net, Rng, State};
 use tempfile::TempDir;
@@ -286,7 +287,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(seed: u64, logged: u64, pinned: u64) -> Self {
-        let state = State::genesis(&mut Rng::new(seed), logged, pinned);
+        Self::with_state(State::genesis(&mut Rng::new(seed), logged, pinned)).await
+    }
+
+    async fn with_state(state: State) -> Self {
         let (seeds, metas) = seeds(&state);
         let (net, genesis) = Net::new(state);
         net.set_head(genesis);
@@ -402,7 +406,9 @@ impl Fixture {
         for (idx, hash) in hashes.into_iter().enumerate() {
             let header = self.net.header(hash);
             let report = node.sync(&self.client, header.block_number).await.unwrap();
-            assert_matches_chain(&report.snapshot, &self.net.state(hash));
+            let state = self.net.state(hash);
+            assert_matches_chain(&report.snapshot, &state);
+            assert_eq!(switches(&report.snapshot, &state), state.liquid_pools());
             let bytes = canonical(&report.snapshot);
             assert_eq!(
                 *self.reference.entry(hash).or_insert_with(|| bytes.clone()),
@@ -731,6 +737,40 @@ fn assert_matches_chain(snapshot: &PoolSnapshot, state: &State) {
     }
 }
 
+/// Whether each pool of [`State::liquid_pools`] is switched on in `snapshot`.
+fn switches(snapshot: &PoolSnapshot, state: &State) -> BTreeMap<Address, bool> {
+    let mut ids = HashMap::new();
+    for (addresses, pools) in [
+        (&snapshot.aero_v2.addresses, &snapshot.aero_v2.pool_ids),
+        (&snapshot.aero_cl.addresses, &snapshot.aero_cl.pool_ids),
+        (&snapshot.curve_ng.addresses, &snapshot.curve_ng.pool_ids),
+        (&snapshot.balancer.addresses, &snapshot.balancer.pool_ids),
+        (
+            &snapshot.erc4626.vault_addresses,
+            &snapshot.erc4626.pool_ids,
+        ),
+        (
+            &snapshot.shifted_cp.addresses,
+            &snapshot.shifted_cp.pool_ids,
+        ),
+    ] {
+        let addresses = addresses.iter().map(|address| address.to_address());
+        ids.extend(addresses.zip(pools.iter().copied()));
+    }
+    let v4 = &snapshot.uni_v4;
+    let keys = v4.pool_keys.iter();
+    ids.extend(
+        keys.map(|key| world::v4_key(compute_univ4_pool_id(key).unwrap()))
+            .zip(v4.clmm.pool_ids.iter().copied()),
+    );
+    let is_on = |pool: &Address| snapshot.bitmaps.active_pools.contains(ids[pool].0);
+    state
+        .liquid_pools()
+        .into_keys()
+        .map(|pool| (pool, is_on(&pool)))
+        .collect()
+}
+
 /// Random pools, logs, creations, tick lengths and window lengths, with restarts in between.
 #[test]
 fn random_histories_end_on_the_per_block_snapshot_at_every_tick() {
@@ -910,6 +950,7 @@ fn an_error_at_any_request_publishes_nothing_stale_and_the_next_tick_recovers() 
         }
     }
 
+    let failures: Vec<_> = ticks.iter().map(|_| AtomicUsize::new(0)).collect();
     let cursor = AtomicUsize::new(0);
     let workers = test_concurrency().min(work.len().max(1));
     let _ = run_scoped_workers(workers, || async {
@@ -932,12 +973,24 @@ fn an_error_at_any_request_publishes_nothing_stale_and_the_next_tick_recovers() 
                 fail_request: Some(request),
                 ..Faults::default()
             });
-            let failed = node.sync(client, tick.target()).await;
-            assert!(failed.is_err(), "{context}: the error was swallowed");
+            match node.sync(client, tick.target()).await {
+                // A catch-up window whose last block could not be read ended at another one.
+                Ok(report) => {
+                    assert!(*cadence < 7, "{context}: the error was swallowed");
+                    assert_eq!(report.snapshot.header.block_hash.to_b256(), tick.tip);
+                }
+                Err(_) => {
+                    let _ = failures[tick_idx].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let node = tick.fixture.assert_durable(node, &context);
             tick.finish_with(net, client, node, &context).await;
         }
     });
+    for ((seed, cadence, _), failures) in ticks.iter().zip(&failures) {
+        let failures = failures.load(Ordering::Relaxed);
+        assert!(failures > 0, "seed {seed}, cadence {cadence}");
+    }
 }
 
 #[test]
@@ -1263,8 +1316,9 @@ async fn a_tick_reads_pinned_state_only_at_the_blocks_it_publishes() {
     for (target, windows) in [
         (1_001, vec![1_001]),
         (1_031, vec![1_031]),
-        // Behind by more than one cadence: the short window comes first.
-        (1_130, vec![1_066, 1_130]),
+        // Behind by more than one window: the short one comes first. A planned window is 56 blocks at
+        // most, so that one ending later still has no more than 64.
+        (1_130, vec![1_074, 1_130]),
     ] {
         fixture.net.arm(Faults::default());
         let report = node.sync(&fixture.client, target).await.unwrap();
@@ -1278,7 +1332,7 @@ async fn a_tick_reads_pinned_state_only_at_the_blocks_it_publishes() {
 }
 
 /// A block whose pinned state can never be read stops the per-block mode for good. Here it only
-/// matters while it is the block to publish, wherever it sits in the backlog.
+/// matters while it is the target itself, wherever it sits in the backlog.
 #[test]
 fn repeated_failures_do_not_stall_progress() {
     let (fixture, chain) = block_on_local(async {
@@ -1320,17 +1374,13 @@ fn repeated_failures_do_not_stall_progress() {
                     Err(_) => failures += 1,
                 }
             }
-            // A one-block window is the per-block mode: only that one cannot step over the block.
-            let expected_tip = if cadence == 1 {
-                BASE_BLOCK + u64::try_from(bad).unwrap()
-            } else {
-                BASE_BLOCK + 24
-            };
-            assert_eq!(node.active().header.block_number, expected_tip, "{context}");
-            assert!(
-                cadence == 1 || failures <= 1,
-                "{context}: {failures} failures"
+            assert_eq!(
+                node.active().header.block_number,
+                BASE_BLOCK + 24,
+                "{context}"
             );
+            // Only the first target is ever that block.
+            assert_eq!(failures, u64::from(bad == 19), "{context}");
             fixture.assert_durable(node, &context);
         }
     });
@@ -1408,36 +1458,9 @@ fn reverting_reads_switch_off_the_same_pools_and_leave_no_stale_pool_on() {
                     let active = |snapshot: &PoolSnapshot| snapshot.bitmaps.active_pools.clone();
                     assert_eq!(active(&snapshot), active(&expected), "{context}");
                     let mut state = fixture.net.state(snapshot.header.block_hash.to_b256());
-                    let on = |address: Address, table: &[AddressBytes], ids: &[PoolId]| {
-                        let at = table.iter().position(|known| known.to_address() == address);
-                        snapshot.bitmaps.active_pools.contains(ids[at.unwrap()].0)
-                    };
-                    let before = state.pinned_pools();
-                    state.aero_v2.retain(|pool| {
-                        on(
-                            pool.address,
-                            &snapshot.aero_v2.addresses,
-                            &snapshot.aero_v2.pool_ids,
-                        )
-                    });
-                    state.aero_cl.retain(|pool| {
-                        on(
-                            pool.address,
-                            &snapshot.aero_cl.addresses,
-                            &snapshot.aero_cl.pool_ids,
-                        )
-                    });
-                    state.smardex.retain(|pool| {
-                        let table = &snapshot.shifted_cp;
-                        on(pool.address, &table.addresses, &table.pool_ids)
-                    });
-                    state.uni_v4.retain(|pool| {
-                        let table = &snapshot.uni_v4;
-                        let at = table.pool_keys.iter().position(|key| *key == pool.key);
-                        let id = table.clmm.pool_ids[at.unwrap()];
-                        snapshot.bitmaps.active_pools.contains(id.0)
-                    });
-                    local_switched_off += before - state.pinned_pools();
+                    let on = switches(&snapshot, &state);
+                    local_switched_off += on.values().filter(|on| !**on).count();
+                    state.retain_pools(|pool| on[&pool]);
                     assert_matches_chain(&snapshot, &state);
                 }
             }
@@ -1447,4 +1470,206 @@ fn reverting_reads_switch_off_the_same_pools_and_leave_no_stale_pool_on() {
         .sum()
     };
     assert!(switched_off > 20, "only {switched_off} pools were off");
+}
+
+/// Pools that lose all their liquidity and get it back, and single optional reads that fail once or
+/// for good, in both modes. The mock contracts are the reference: at every published block a pool is
+/// switched on exactly when it holds liquidity and could be read, and then it holds the state of that
+/// very block.
+#[test]
+fn a_pool_is_on_exactly_when_the_published_block_has_it_liquid_and_readable() {
+    let seeds: Vec<u64> = cases(12).collect();
+    let cursor = AtomicUsize::new(0);
+    let workers = test_concurrency().min(seeds.len());
+    let counts = run_scoped_workers(workers, || async {
+        let mut counts = [0u32; 3];
+        while let Some(&seed) = seeds.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+            let seen = check_drained_and_unreadable_pools(seed).await;
+            for (count, seen) in counts.iter_mut().zip(seen) {
+                *count += seen;
+            }
+        }
+        counts
+    });
+    for (index, what) in ["empty", "unreadable", "read again"].iter().enumerate() {
+        let count: u32 = counts.iter().map(|counts| counts[index]).sum();
+        assert!(count > 100, "only {count} pools were {what}");
+    }
+}
+
+/// Returns how many pools were empty, stayed unreadable, and were read again.
+async fn check_drained_and_unreadable_pools(seed: u64) -> [u32; 3] {
+    let (mut empty, mut unreadable, mut read_again) = (0u32, 0u32, 0u32);
+    let mut rng = Rng::new(800 + seed);
+    let mut state = State::genesis(&mut rng, 1, 2);
+    state.drain_percent = 15;
+    let mut fixture = Fixture::with_state(state).await;
+    let chain = fixture.extend(fixture.genesis, 40, 0, 0).await;
+    let mut failing = BTreeMap::new();
+    for hash in chain {
+        if rng.chance(30) {
+            continue;
+        }
+        for read in fixture.net.state(hash).optional_reads() {
+            if rng.chance(8) {
+                let times = if rng.chance(50) { 1 } else { u32::MAX };
+                failing.insert((hash, read.target, read.call), times);
+            }
+        }
+    }
+    let cadence = rng.range(1, 12);
+    for mode in [PublishedBlockOnly, EveryBlock] {
+        let mut node = Node::new(&fixture, mode, cadence);
+        let mut before = switches(&node.active(), &fixture.net.state(fixture.genesis));
+        let mut tip = BASE_BLOCK;
+        let step = if mode == EveryBlock { 1 } else { 9 };
+        // Whether each refresh is seen, so that `before` is what the next one starts from.
+        let sees_all = mode == EveryBlock || cadence >= step;
+        while tip < BASE_BLOCK + 40 {
+            tip = (tip + rng.range(1, step)).min(BASE_BLOCK + 40);
+            let context = format!("seed {seed}, {mode:?}, cadence {cadence}, block {tip}");
+            fixture.net.arm(Faults {
+                failing_reads: failing.clone(),
+                ..Faults::default()
+            });
+            let report = node.sync(&fixture.client, tip).await.unwrap();
+            let hash = report.snapshot.header.block_hash.to_b256();
+            let mut state = fixture.net.state(hash);
+            let mut failures = BTreeMap::new();
+            for read in state.optional_reads() {
+                if let Some(&times) = failing.get(&(hash, read.target, read.call)) {
+                    let known = failures.entry(read.pool).or_insert(times);
+                    *known = times.max(*known);
+                }
+            }
+            if failures.is_empty() {
+                fixture.assert_reference(&report.snapshot, &context);
+            }
+            let on = switches(&report.snapshot, &state);
+            for (pool, liquid) in state.liquid_pools() {
+                let context = format!("{context}, pool {pool}");
+                match failures.get(&pool) {
+                    None => assert_eq!(on[&pool], liquid, "{context}"),
+                    Some(&u32::MAX) => {
+                        assert!(!on[&pool], "{context}: on without a read");
+                        unreadable += 1;
+                    }
+                    // Only a pool that is on is worth reading again.
+                    Some(_) if !liquid || (sees_all && before[&pool]) => {
+                        assert_eq!(on[&pool], liquid, "{context}: not read again");
+                        read_again += 1;
+                    }
+                    Some(_) => {}
+                }
+                empty += u32::from(!liquid);
+            }
+            state.retain_pools(|pool| on[&pool]);
+            assert_matches_chain(&report.snapshot, &state);
+            before = on;
+            node = node.reopen();
+        }
+    }
+    [empty, unreadable, read_again]
+}
+
+/// One unreadable block must not hold up a worker that is far behind while the target moves on,
+/// even if the plan ends the first window at that block every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_block_does_not_stall_a_long_catch_up() {
+    let mut fixture = Fixture::new(900, 1, 1).await;
+    let chain = fixture.extend(fixture.genesis, 200, 0, 0).await;
+    let unreadable = |blocks: std::ops::RangeInclusive<usize>| Faults {
+        unreadable_blocks: blocks.map(|at| chain[at - 1]).collect(),
+        ..Faults::default()
+    };
+    // Windows of 64 and of 56 blocks: either way one of the two leaves one block for the first.
+    for targets in [[1_065, 1_129, 1_193], [1_057, 1_113, 1_169]] {
+        let node = Node::new(&fixture, PublishedBlockOnly, 64);
+        for target in targets {
+            fixture.net.arm(unreadable(1..=1));
+            let report = node.sync(&fixture.client, target).await.unwrap();
+            assert_eq!(report.synced_to_block, target);
+            fixture.assert_reference(&report.snapshot, "one unreadable block");
+        }
+        fixture.assert_durable(node, "one unreadable block");
+    }
+
+    // The search for another block is bounded, and the target itself is never replaced.
+    let node = Node::new(&fixture, PublishedBlockOnly, 64);
+    fixture.net.arm(unreadable(1..=20));
+    node.sync(&fixture.client, 1_057).await.unwrap_err();
+    let tried: Vec<_> = fixture.net.pinned_blocks().into_iter().collect();
+    assert_eq!(tried, [1_001, 1_002, 1_003, 1_005, 1_009]);
+    fixture.net.arm(unreadable(30..=30));
+    node.sync(&fixture.client, 1_030).await.unwrap_err();
+    assert_eq!(node.active().header.block_number, BASE_BLOCK);
+    let node = fixture.assert_durable(node, "every end unreadable");
+    fixture.net.arm(unreadable(1..=20));
+    let report = node.sync(&fixture.client, 1_077).await.unwrap();
+    fixture.assert_reference(&report.snapshot, "after moving past the outage");
+}
+
+/// A reorg that lands while headers and logs are fetched also changes which factories a registry
+/// names. A pool that such a factory deploys on the new branch must not be missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reorg_during_the_fetch_also_changes_the_watched_factories() {
+    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let registry = ContractRegistry::load_from_dir(&contracts).unwrap();
+    let created = Address::repeat_byte(0xD7);
+    let mut state = State::genesis(&mut Rng::new(950), 1, 1);
+    state.factory_registered = true;
+    let fixture = Fixture::with_state(state).await;
+    let net = Arc::clone(&fixture.net);
+    let removed = net.mine_registry_change(fixture.genesis, 0, false, None);
+    let old = net.mine(removed, 6, 0, 0);
+    let kept = net.mine_registry_change(fixture.genesis, 1, true, None);
+    let deployed = net.mine_registry_change(kept, 1, true, Some(created));
+    let new_tip = *net.mine(deployed, 5, 1, 0).last().unwrap();
+    let client = &fixture.client;
+    let sync = async |node: &Node, target| {
+        DeltaSyncEngine::new(client, &node.store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(node.mode)
+            .with_registry_factories(&registry, CHAIN)
+            .sync_to_block(CHAIN, target)
+            .await
+    };
+    let watermark = |node: &Node| {
+        let factory = world::REGISTERED_FACTORY;
+        node.store.get_factory_watermark(CHAIN, factory).unwrap()
+    };
+    for mode in [PublishedBlockOnly, EveryBlock] {
+        net.set_head(new_tip);
+        let clean = Node::new(&fixture, mode, 64);
+        sync(&clean, BASE_BLOCK + 7).await.unwrap();
+        let expected = clean.active();
+        let is_known = |known: &AddressBytes| known.to_address() == created;
+        assert!(expected.aero_v2.addresses.iter().any(is_known));
+
+        net.set_head(old[5]);
+        let node = Node::new(&fixture, mode, 64);
+        sync(&node, BASE_BLOCK + 4).await.unwrap();
+        let copies = node.copy();
+        net.arm(Faults::default());
+        sync(&copies.start(mode), BASE_BLOCK + 7).await.unwrap();
+        for request in 0..net.requests() {
+            let context = format!("{mode:?}, reorg at request {request}");
+            net.set_head(old[5]);
+            net.arm(Faults {
+                reorg_at: Some((request, net.path_to(new_tip))),
+                serves_orphans: request % 2 == 0,
+                ..Faults::default()
+            });
+            let node = copies.start(mode);
+            let _ = sync(&node, BASE_BLOCK + 7).await;
+            net.set_head(new_tip);
+            net.arm(Faults::default());
+            let report = sync(&node, BASE_BLOCK + 7).await.unwrap();
+            assert!(
+                canonical(&report.snapshot) == canonical(&expected),
+                "{context}"
+            );
+            assert_eq!(node.discovery(), clean.discovery(), "{context}");
+            assert_eq!(watermark(&node), watermark(&clean), "{context}");
+        }
+    }
 }

@@ -47,6 +47,9 @@ pub(crate) const SHARE: Address = address!("333333333333333333333333333333333333
 pub(crate) const FACTORY_V2: Address = address!("02a84c1b3BBD7401a5f7fa98a384EBC70bB5749E");
 pub(crate) const FACTORY_V3: Address = address!("F200000000000000000000000000000000000002");
 pub(crate) const FACTORY_AERO: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
+/// `poolFactories()` of this registry names the factories to watch.
+const AERO_REGISTRY: Address = address!("5C3F18F06CC09CA1910767A34a20F771039E37C0");
+pub(crate) const REGISTERED_FACTORY: Address = address!("F400000000000000000000000000000000000004");
 pub(crate) const FACTORY_CURVE: Address = address!("d2002373543Ce3527023C75e7518C274A51ce712");
 pub(crate) const FACTORY_PENDLE: Address = address!("81E80A50E56d10C501fF17B5Fe2F662bd9EA4590");
 pub(crate) const V4_MANAGER: Address = address!("498581fF718922c3f8e6A244956aF099B2652b2b");
@@ -131,6 +134,7 @@ pub(crate) struct Curve {
     pub(crate) rates: [u128; 2],
     pub(crate) amp: u64,
     pub(crate) fee: u64,
+    pub(crate) supply: u128,
 }
 
 #[derive(Clone)]
@@ -180,8 +184,13 @@ pub(crate) struct State {
     /// SY exchange rate, shared by every Pendle market.
     pub(crate) sy_rate: u128,
     curve_factory_list: Vec<Address>,
+    /// Whether [`AERO_REGISTRY`] names [`REGISTERED_FACTORY`].
+    pub(crate) factory_registered: bool,
     /// Pools a factory announced but that never answer a read.
     dead: BTreeSet<Address>,
+    /// Chance, per pool and block, that all liquidity leaves the pool or comes back.
+    pub(crate) drain_percent: u64,
+    drained: BTreeSet<Address>,
 }
 
 #[derive(Clone)]
@@ -276,9 +285,84 @@ impl State {
         state
     }
 
-    /// Number of pools whose failed reads switch them off.
-    pub(crate) const fn pinned_pools(&self) -> usize {
-        self.aero_v2.len() + self.aero_cl.len() + self.uni_v4.len() + self.smardex.len()
+    /// Whether each pool that the pinned refresh can switch off holds liquidity.
+    pub(crate) fn liquid_pools(&self) -> BTreeMap<Address, bool> {
+        let both = |values: [u128; 2]| values.iter().all(|&value| value > 0);
+        let mut pools = BTreeMap::new();
+        pools.extend((self.aero_v2.iter()).map(|pool| (pool.address, both(pool.reserves))));
+        pools.extend((self.aero_cl.iter()).map(|pool| (pool.address, pool.liquidity > 0)));
+        pools.extend((self.uni_v4.iter()).map(|pool| (v4_key(pool.id), pool.liquidity > 0)));
+        pools.extend((self.curve.iter()).map(|pool| (pool.address, both(pool.balances))));
+        pools.extend((self.balancer.iter()).map(|pool| (pool.address, both(pool.balances))));
+        pools.extend((self.vaults.iter()).map(|vault| (vault.address, vault.assets > 0)));
+        pools.extend((self.smardex.iter()).map(|pool| (pool.address, both(pool.real))));
+        pools
+    }
+
+    /// Forgets the pools of [`Self::liquid_pools`] that `keep` rejects.
+    pub(crate) fn retain_pools(&mut self, keep: impl Fn(Address) -> bool) {
+        self.aero_v2.retain(|pool| keep(pool.address));
+        self.aero_cl.retain(|pool| keep(pool.address));
+        self.uni_v4.retain(|pool| keep(v4_key(pool.id)));
+        self.curve.retain(|pool| keep(pool.address));
+        self.balancer.retain(|pool| keep(pool.address));
+        self.vaults.retain(|vault| keep(vault.address));
+        self.smardex.retain(|pool| keep(pool.address));
+    }
+
+    /// Every pinned read whose failure switches one pool off instead of failing the block.
+    pub(crate) fn optional_reads(&self) -> Vec<OptionalRead> {
+        let mut reads = Vec::new();
+        let mut push = |pool, target, call| reads.push(OptionalRead { pool, target, call });
+        for pool in &self.aero_v2 {
+            let call = solidly_v2_ext::getFeeCall {
+                pool: pool.address,
+                stable: false,
+            };
+            push(pool.address, FACTORY_AERO, call.abi_encode());
+        }
+        for pool in &self.aero_cl {
+            let call = univ3_ext::feeCall {}.abi_encode();
+            push(pool.address, pool.address, call);
+            if pool.dynamic {
+                let call = solidly_v2_ext::dynamicFeeConfigCall {
+                    _pool: pool.address,
+                };
+                let hook = AERO_DYNAMIC_SWAP_FEE_HOOK_BASE;
+                push(pool.address, hook, call.abi_encode());
+            }
+        }
+        for pool in &self.uni_v4 {
+            let call = uniswap_v4::getSlot0Call { poolId: pool.id };
+            push(v4_key(pool.id), V4_VIEW, call.abi_encode());
+        }
+        for pool in &self.curve {
+            for call in [
+                curve_ng_ext::stored_ratesCall {}.abi_encode(),
+                erc20::totalSupplyCall {}.abi_encode(),
+            ] {
+                push(pool.address, pool.address, call);
+            }
+        }
+        for pool in &self.balancer {
+            let call = balancer_ext::getHooksConfigCall { pool: pool.address };
+            push(pool.address, BALANCER_VAULT, call.abi_encode());
+        }
+        for vault in &self.vaults {
+            for (call, _) in vault_previews(18, 18, vault.spreads) {
+                push(vault.address, vault.address, call);
+            }
+        }
+        for pool in &self.smardex {
+            for call in [
+                smardex::getReservesCall {}.abi_encode(),
+                smardex::getFictiveReservesCall {}.abi_encode(),
+                smardex::getPairFeesCall {}.abi_encode(),
+            ] {
+                push(pool.address, pool.address, call);
+            }
+        }
+        reads
     }
 
     /// Advances every pool that `rng` picks and returns the logs those changes emit.
@@ -362,7 +446,95 @@ impl State {
             }
         }
         self.step_pinned(rng);
+        if self.drain_percent > 0 {
+            self.drain_or_refill(rng, &mut logs);
+        }
         logs
+    }
+
+    /// Empties and refills pools. The walk above also moves empty pools, so they are emptied again.
+    fn drain_or_refill(&mut self, rng: &mut Rng, logs: &mut Vec<MockLog>) {
+        let percent = self.drain_percent;
+        let drained = &mut self.drained;
+        // The liquidity a pool must be set to now, if any.
+        let mut change = |pool: Address| {
+            let toggled = rng.chance(percent);
+            let was_empty = drained.contains(&pool);
+            if toggled && was_empty {
+                drained.remove(&pool);
+                Some(u128::from(rng.range(1, 9)) * WAD)
+            } else {
+                (toggled || was_empty).then(|| {
+                    drained.insert(pool);
+                    0
+                })
+            }
+        };
+        for pool in &mut self.aero_v2 {
+            if let Some(amount) = change(pool.address) {
+                pool.reserves = [amount; 2];
+                logs.push(MockLog {
+                    address: pool.address,
+                    topics: vec![solidly_v2::Sync::SIGNATURE_HASH],
+                    data: pool.reserves.abi_encode(),
+                });
+            }
+        }
+        for pool in &mut self.aero_cl {
+            if let Some(amount) = change(pool.address) {
+                pool.liquidity = amount;
+                logs.push(MockLog {
+                    address: pool.address,
+                    topics: vec![uniswap_v3::Swap::SIGNATURE_HASH, word(T0), word(T1)],
+                    data: (
+                        I256::ONE,
+                        I256::MINUS_ONE,
+                        U256::from(pool.sqrt_price),
+                        U256::from(pool.liquidity),
+                        I24::try_from(pool.tick).unwrap(),
+                    )
+                        .abi_encode(),
+                });
+            }
+        }
+        for pool in &mut self.uni_v4 {
+            if let Some(amount) = change(v4_key(pool.id)) {
+                pool.liquidity = amount;
+                logs.push(MockLog {
+                    address: V4_MANAGER,
+                    topics: vec![uniswap_v4::Swap::SIGNATURE_HASH, pool.id, word(T0)],
+                    data: (
+                        I256::ONE,
+                        I256::MINUS_ONE,
+                        U256::from(pool.sqrt_price),
+                        U256::from(pool.liquidity),
+                        I24::try_from(pool.tick).unwrap(),
+                        U256::from(pool.lp_fee),
+                    )
+                        .abi_encode(),
+                });
+            }
+        }
+        for pool in &mut self.curve {
+            if let Some(amount) = change(pool.address) {
+                pool.balances = [amount; 2];
+            }
+        }
+        for pool in &mut self.balancer {
+            if let Some(amount) = change(pool.address) {
+                pool.balances = [amount; 2];
+            }
+        }
+        for vault in &mut self.vaults {
+            if let Some(amount) = change(vault.address) {
+                [vault.assets, vault.supply] = [amount; 2];
+            }
+        }
+        for pool in &mut self.smardex {
+            if let Some(amount) = change(pool.address) {
+                pool.real = [amount; 2];
+            }
+        }
     }
 
     fn step_pinned(&mut self, rng: &mut Rng) {
@@ -374,6 +546,7 @@ impl State {
                 pool.rates[1] = rng.walk(pool.rates[1]);
                 pool.amp = rng.range(100, 400);
                 pool.fee = u64::from(rng.walk_fee(4_000_000, 9_000_000));
+                pool.supply = rng.walk(pool.supply);
             }
         }
         for pool in &mut self.balancer {
@@ -462,21 +635,7 @@ impl State {
                     data: (address, U256::ONE).abi_encode(),
                 }
             }
-            3..=5 => {
-                let address = pool_address(21, salt);
-                self.aero_v2.push(PairPool {
-                    address,
-                    reserves: [WAD * 3, WAD * 4],
-                    fee_bps: 30,
-                });
-                let mut topics = topics(solidly_v2::PoolCreated::SIGNATURE_HASH);
-                topics.push(B256::ZERO);
-                MockLog {
-                    address: FACTORY_AERO,
-                    topics,
-                    data: (address, U256::ONE).abi_encode(),
-                }
-            }
+            3..=5 => self.deploy_solidly(FACTORY_AERO, pool_address(21, salt)),
             6..=7 => {
                 let address = pool_address(22, salt);
                 self.curve.push(curve(address, rng));
@@ -534,6 +693,24 @@ impl State {
         }
     }
 
+    fn deploy_solidly(&mut self, factory: Address, address: Address) -> MockLog {
+        self.aero_v2.push(PairPool {
+            address,
+            reserves: [WAD * 3, WAD * 4],
+            fee_bps: 30,
+        });
+        MockLog {
+            address: factory,
+            topics: vec![
+                solidly_v2::PoolCreated::SIGNATURE_HASH,
+                word(T0),
+                word(T1),
+                B256::ZERO,
+            ],
+            data: (address, U256::ONE).abi_encode(),
+        }
+    }
+
     fn answers(&self) -> HashMap<(Address, Bytes), Bytes> {
         let mut out = HashMap::new();
         let mut put = |target: Address, call: Vec<u8>, output: Vec<u8>| {
@@ -575,7 +752,31 @@ impl State {
                     .abi_encode(),
                     U256::from(pool.fee_bps).abi_encode(),
                 );
+                put(
+                    REGISTERED_FACTORY,
+                    solidly_v2_ext::getFeeCall {
+                        pool: pool.address,
+                        stable: false,
+                    }
+                    .abi_encode(),
+                    U256::from(pool.fee_bps).abi_encode(),
+                );
             }
+        }
+        let mut registered = vec![FACTORY_AERO];
+        registered.extend(self.factory_registered.then_some(REGISTERED_FACTORY));
+        put(
+            AERO_REGISTRY,
+            solidly_v2_ext::poolFactoriesCall {}.abi_encode(),
+            registered.abi_encode(),
+        );
+        // An unknown factory is classified by its first pool.
+        if let Some(first) = self.aero_v2.first() {
+            put(
+                REGISTERED_FACTORY,
+                solidly_v2_ext::allPoolsCall { index: U256::ZERO }.abi_encode(),
+                first.address.abi_encode(),
+            );
         }
         for (pool, slipstream) in self
             .uni_v3
@@ -679,6 +880,23 @@ impl State {
             answer(
                 curve_ng_ext::stored_ratesCall {}.abi_encode(),
                 pool.rates.map(U256::from).to_vec().abi_encode(),
+            );
+            answer(
+                erc20::totalSupplyCall {}.abi_encode(),
+                pool.supply.abi_encode(),
+            );
+            // What a pool without `stored_rates()` is refreshed from. NG pools have these getters too.
+            answer(
+                curve_ng_ext::ACall {}.abi_encode(),
+                (pool.amp / 100).abi_encode(),
+            );
+            answer(
+                curve_ng_ext::A_preciseCall {}.abi_encode(),
+                pool.amp.abi_encode(),
+            );
+            answer(
+                curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
+                WAD.abi_encode(),
             );
             let amp = pool.amp.abi_encode();
             answer(curve_ng_ext::initial_ACall {}.abi_encode(), amp.clone());
@@ -827,6 +1045,18 @@ impl State {
     }
 }
 
+/// A pinned read that belongs to one pool.
+pub(crate) struct OptionalRead {
+    pub(crate) pool: Address,
+    pub(crate) target: Address,
+    pub(crate) call: Vec<u8>,
+}
+
+/// Stands for a V4 pool where other families use the pool's address.
+pub(crate) fn v4_key(id: B256) -> Address {
+    Address::from_word(id)
+}
+
 fn clmm(address: Address, rng: &mut Rng, dynamic: bool) -> Clmm {
     Clmm {
         address,
@@ -846,6 +1076,7 @@ fn curve(address: Address, rng: &mut Rng) -> Curve {
         rates: [WAD, WAD],
         amp: 200,
         fee: 4_000_000,
+        supply: WAD * 10,
     }
 }
 
@@ -860,6 +1091,8 @@ pub(crate) struct Faults {
     pub(crate) unreadable_blocks: BTreeSet<B256>,
     /// Contracts whose calls revert inside an otherwise good Multicall3 response.
     pub(crate) reverting: BTreeSet<(B256, Address)>,
+    /// Single calls that revert so many more times: block, contract, calldata.
+    pub(crate) failing_reads: BTreeMap<(B256, Address, Vec<u8>), u32>,
     /// Whether the node still answers calls pinned to blocks that left the canonical chain.
     pub(crate) serves_orphans: bool,
 }
@@ -944,37 +1177,67 @@ impl Net {
         fork: u64,
         creation_percent: u64,
     ) -> Vec<B256> {
-        let mut store = self.store.write();
-        let mut hashes = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         let mut parent = parent;
+        let mut hashes = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for _ in 0..count {
-            let previous = &store.blocks[&parent];
-            let number = previous.header.block_number + 1;
-            let mut state = previous.state.clone();
-            let hash = keccak256((parent, U256::from(fork)).abi_encode());
-            let mut rng = Rng::new(u64::from_be_bytes(hash[..8].try_into().unwrap()));
-            let mut logs = state.step(&mut rng);
-            let mut created = 0;
-            while created < 3 && rng.chance(creation_percent) {
-                logs.extend(state.create(number * 8 + created));
-                created += 1;
-            }
-            let answers = state.answers();
-            store.dead.extend(state.dead.iter().copied());
-            store.blocks.insert(
-                hash,
-                Block {
-                    header: header(number, hash, parent),
-                    state,
-                    logs,
-                    answers,
-                },
-            );
-            hashes.push(hash);
-            parent = hash;
+            parent = self.mine_block(parent, fork, |state, rng, number| {
+                let mut logs = Vec::new();
+                let mut created = 0;
+                while created < 3 && rng.chance(creation_percent) {
+                    logs.extend(state.create(number * 8 + created));
+                    created += 1;
+                }
+                logs
+            });
+            hashes.push(parent);
         }
-        drop(store);
         hashes
+    }
+
+    /// Mines a block that registers or removes [`REGISTERED_FACTORY`] and may deploy its first pool.
+    pub(crate) fn mine_registry_change(
+        &self,
+        parent: B256,
+        fork: u64,
+        registered: bool,
+        deployed: Option<Address>,
+    ) -> B256 {
+        self.mine_block(parent, fork, |state, _, _| {
+            state.factory_registered = registered;
+            deployed
+                .map(|address| state.deploy_solidly(REGISTERED_FACTORY, address))
+                .into_iter()
+                .collect()
+        })
+    }
+
+    fn mine_block(
+        &self,
+        parent: B256,
+        fork: u64,
+        change: impl FnOnce(&mut State, &mut Rng, u64) -> Vec<MockLog>,
+    ) -> B256 {
+        let mut store = self.store.write();
+        let previous = &store.blocks[&parent];
+        let number = previous.header.block_number + 1;
+        let mut state = previous.state.clone();
+        let hash = keccak256((parent, U256::from(fork)).abi_encode());
+        let mut rng = Rng::new(u64::from_be_bytes(hash[..8].try_into().unwrap()));
+        let mut logs = state.step(&mut rng);
+        logs.extend(change(&mut state, &mut rng, number));
+        let answers = state.answers();
+        store.dead.extend(state.dead.iter().copied());
+        store.blocks.insert(
+            hash,
+            Block {
+                header: header(number, hash, parent),
+                state,
+                logs,
+                answers,
+            },
+        );
+        drop(store);
+        hash
     }
 
     fn adopt_path(&self, path: &[B256]) {
@@ -1151,7 +1414,7 @@ impl Net {
                     .unwrap();
                 let block = store.blocks.get(&hash).ok_or("missing block")?;
                 self.pinned.lock().insert(block.header.block_number);
-                let faults = self.faults.lock();
+                let mut faults = self.faults.lock();
                 if faults.unreadable_blocks.contains(&hash) {
                     return Err("injected unreadable block".to_owned());
                 }
@@ -1172,7 +1435,14 @@ impl Net {
                 let results: Vec<_> = calls
                     .into_iter()
                     .map(|call| {
-                        let output = (!faults.reverting.contains(&(hash, call.target)))
+                        let read = (hash, call.target, call.callData.to_vec());
+                        let failures = faults.failing_reads.get_mut(&read);
+                        let fails = failures
+                            .filter(|left| **left > 0)
+                            .map(|left| *left = left.saturating_sub(1))
+                            .is_some()
+                            || faults.reverting.contains(&(hash, call.target));
+                        let output = (!fails)
                             .then(|| block.answers.get(&(call.target, call.callData)))
                             .flatten();
                         Result3 {

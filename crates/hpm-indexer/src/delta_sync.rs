@@ -43,10 +43,10 @@ mod published_window;
 use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
 use crate::hydration::{
-    BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
-    HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed, TickHydrationMode, TokenSeed,
-    compute_erc4626_max_redeem, compute_univ4_pool_id, hydrate_pool_snapshot_with_store,
-    refresh_extended_pools, tick_to_word_pos,
+    BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, ExtendedPoolDelta,
+    HubTokenClass, HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed,
+    TickHydrationMode, TokenSeed, compute_erc4626_max_redeem, compute_univ4_pool_id,
+    hydrate_pool_snapshot_with_store, tick_to_word_pos,
 };
 use crate::pool_discovery::{
     PoolDiscoveryReport, TokenCachePolicy, collect_seed_tokens, composed_venues_for_chain,
@@ -155,7 +155,8 @@ pub enum NonLogRefreshMode {
     TouchedByLogsOnly,
     /// Applies logs for every block but re-queries every pinned pool (non-log families, pool fees
     /// and extended AMMs) only at the blocks that become durable: the last block of the sync call
-    /// and, in a longer catch-up, one block per snapshot checkpoint cadence.
+    /// and, in a longer catch-up, one block per snapshot checkpoint cadence. If one of the latter
+    /// cannot be read, a slightly later block takes its place.
     ///
     /// Blocks in between are committed only together with the refreshed block that follows them, as
     /// log-only journal rows that a reorg rollback never stops at. A failed or cancelled refresh
@@ -163,6 +164,17 @@ pub enum NonLogRefreshMode {
     /// mode for callers that only read the final snapshot; choose [`Self::EveryBlock`] when the
     /// journal must describe the pinned state of every single block.
     PublishedBlockOnly,
+}
+
+/// The contiguous canonical headers of a sync with the logs of each block.
+type VerifiedBlocks = (Vec<SnapshotHeader>, BTreeMap<u64, Vec<Log>>);
+
+/// What to do about a reorg that shows while headers and logs are fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnFetchReorg {
+    /// Roll back and let the caller start over from the common ancestor.
+    Recover,
+    Fail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,8 +397,8 @@ impl<'a> DeltaSyncEngine<'a> {
     /// forward block sync (`1` = every block; default `32`). Structural factory admissions and
     /// reorg rollbacks always force an immediate disk checkpoint regardless of cadence.
     ///
-    /// Under [`NonLogRefreshMode::PublishedBlockOnly`] this is also the longest run of blocks applied
-    /// between two pinned refreshes.
+    /// Under [`NonLogRefreshMode::PublishedBlockOnly`] this is also the planned run of blocks between
+    /// two pinned refreshes, 56 at most. A run may get 8 blocks longer if its last block is unreadable.
     #[must_use]
     pub const fn with_snapshot_checkpoint_cadence_blocks(mut self, cadence: u64) -> Self {
         self.snapshot_checkpoint_cadence_blocks = cadence;
@@ -511,32 +523,35 @@ impl<'a> DeltaSyncEngine<'a> {
             ));
         }
 
-        let factory_watch = self.factory_watch(chain, &working).await?;
-        let mut refresh_meta = self.store.load_all_refresh_meta(chain)?;
-        let mut lookup =
-            PoolAddressLookup::from_snapshot(&working, &refresh_meta, &factory_watch.factories)?;
-
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
-        let tip_before_fetch = working.header.block_hash;
-        let (headers, mut logs_by_block) = self
-            .fetch_verified_headers_and_logs(
-                chain,
-                &mut working,
-                &lookup,
-                target_block,
-                &mut reorg_recovery,
-            )
-            .await?;
-        if working.header.block_hash != tip_before_fetch {
-            // A reorg unwound `working` during the fetch and may have removed pools: row indices
-            // from the old topology must not be used.
-            lookup = PoolAddressLookup::from_snapshot(
+        //
+        // A reorg found on the way is unwound, and then everything that says which logs to fetch is
+        // rebuilt: the abandoned branch may have watched other factories than the new one.
+        let mut on_reorg = OnFetchReorg::Recover;
+        let (factory_watch, mut refresh_meta, mut lookup, headers, mut logs_by_block) = loop {
+            let factory_watch = self.factory_watch(chain, &working).await?;
+            let refresh_meta = self.store.load_all_refresh_meta(chain)?;
+            let lookup = PoolAddressLookup::from_snapshot(
                 &working,
                 &refresh_meta,
                 &factory_watch.factories,
             )?;
-        }
+            let fetched = self
+                .fetch_verified_headers_and_logs(
+                    chain,
+                    &mut working,
+                    &lookup,
+                    target_block,
+                    on_reorg,
+                    &mut reorg_recovery,
+                )
+                .await?;
+            if let Some((headers, logs_by_block)) = fetched {
+                break (factory_watch, refresh_meta, lookup, headers, logs_by_block);
+            }
+            on_reorg = OnFetchReorg::Fail;
+        };
 
         if self.non_log_refresh_mode == NonLogRefreshMode::PublishedBlockOnly {
             return Box::pin(self.sync_published_windows(
@@ -780,6 +795,8 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(FactoryWatch { factories, venues })
     }
 
+    /// Fetches the canonical headers after `working` and their logs. Returns `None` after rolling
+    /// `working` back to a common ancestor: `lookup` then belongs to the abandoned branch.
     #[expect(
         clippy::too_many_lines,
         reason = "pins canonical headers, splits TouchedByLogsOnly non-log emitters from topic-filtered pools, and verifies log parity"
@@ -790,139 +807,130 @@ impl<'a> DeltaSyncEngine<'a> {
         working: &mut PoolSnapshot,
         lookup: &PoolAddressLookup,
         target_block: u64,
+        on_reorg: OnFetchReorg,
         reorg_recovery: &mut Option<ReorgRecoveryReport>,
-    ) -> Result<(Vec<SnapshotHeader>, BTreeMap<u64, Vec<Log>>), IndexerError> {
-        for attempt in 0u8..2u8 {
-            let from_block = working
-                .header
-                .block_number
-                .checked_add(1)
-                .ok_or(IndexerError::Overflow("block number overflow"))?;
-            if from_block > target_block {
-                return Ok((Vec::new(), BTreeMap::new()));
+    ) -> Result<Option<VerifiedBlocks>, IndexerError> {
+        let from_block = working
+            .header
+            .block_number
+            .checked_add(1)
+            .ok_or(IndexerError::Overflow("block number overflow"))?;
+        if from_block > target_block {
+            return Ok(Some((Vec::new(), BTreeMap::new())));
+        }
+
+        // 1. Pin contiguous canonical SnapshotHeaders FIRST (`M9`) in bounded concurrent
+        //    batches, preserving exact block order and verifying local parent-hash linkage.
+        let (headers, parent_mismatch) = fetch_contiguous_headers(
+            self.client,
+            chain,
+            from_block,
+            target_block,
+            working.header.block_hash.to_b256(),
+        )
+        .await?;
+
+        if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
+            if on_reorg == OnFetchReorg::Recover {
+                let recovery = self.rollback_to_common_ancestor(chain, working).await?;
+                *reorg_recovery = Some(recovery);
+                return Ok(None);
             }
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::ParentHashMismatch {
+                    block_number: blk,
+                    expected_parent: B256Bytes::from(exp_parent),
+                    observed_parent: B256Bytes::from(obs_parent),
+                },
+            ));
+        }
 
-            // 1. Pin contiguous canonical SnapshotHeaders FIRST (`M9`) in bounded concurrent
-            //    batches, preserving exact block order and verifying local parent-hash linkage.
-            let (headers, parent_mismatch) = fetch_contiguous_headers(
-                self.client,
-                chain,
-                from_block,
-                target_block,
-                working.header.block_hash.to_b256(),
-            )
-            .await?;
-
-            if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
-                if attempt == 0 {
-                    let recovery = self.rollback_to_common_ancestor(chain, working).await?;
-                    *reorg_recovery = Some(recovery);
-                    continue;
+        // 2. Fetch logs AFTER canonical headers are pinned.
+        let raw_logs = match self.non_log_refresh_mode {
+            NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => {
+                let watched = lookup.watched_addresses();
+                if watched.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                    scan_req.addresses = watched;
+                    scan_req.topics[0] = Some(delta_sync_topic0s());
+                    self.client.get_logs_adaptive(&scan_req).await?
                 }
-                return Err(IndexerError::PoolState(
-                    hpm_pool_state::PoolStateError::ParentHashMismatch {
-                        block_number: blk,
-                        expected_parent: B256Bytes::from(exp_parent),
-                        observed_parent: B256Bytes::from(obs_parent),
-                    },
-                ));
             }
-
-            // 2. Fetch logs AFTER canonical headers are pinned.
-            let raw_logs = match self.non_log_refresh_mode {
-                NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => {
-                    let watched = lookup.watched_addresses();
-                    if watched.is_empty() {
-                        Vec::new()
+            NonLogRefreshMode::TouchedByLogsOnly => {
+                // Non-log emitters (CurveNg, Balancer pools/vaults, Pendle markets/SY tokens,
+                // ERC-4626 vaults) can mutate state via arbitrary events outside
+                // `delta_sync_topic0s()` (e.g., ERC-4626 strategy-report events or Pendle SY
+                // yield accrual). Scan those emitters without a `topic0` filter while keeping
+                // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
+                let non_log_addrs = lookup.non_log_emitter_addresses();
+                let log_only_addrs = lookup.log_only_watched_addresses();
+                let log_only_fut = async {
+                    if log_only_addrs.is_empty() {
+                        Ok(Vec::new())
                     } else {
                         let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
                         scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = watched;
+                        scan_req.addresses = log_only_addrs;
                         scan_req.topics[0] = Some(delta_sync_topic0s());
-                        self.client.get_logs_adaptive(&scan_req).await?
+                        self.client.get_logs_adaptive(&scan_req).await
                     }
-                }
-                NonLogRefreshMode::TouchedByLogsOnly => {
-                    // Non-log emitters (CurveNg, Balancer pools/vaults, Pendle markets/SY tokens,
-                    // ERC-4626 vaults) can mutate state via arbitrary events outside
-                    // `delta_sync_topic0s()` (e.g., ERC-4626 strategy-report events or Pendle SY
-                    // yield accrual). Scan those emitters without a `topic0` filter while keeping
-                    // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
-                    let non_log_addrs = lookup.non_log_emitter_addresses();
-                    let log_only_addrs = lookup.log_only_watched_addresses();
-                    let log_only_fut = async {
-                        if log_only_addrs.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                            scan_req.addresses = log_only_addrs;
-                            scan_req.topics[0] = Some(delta_sync_topic0s());
-                            self.client.get_logs_adaptive(&scan_req).await
-                        }
-                    };
-                    let non_log_fut = async {
-                        if non_log_addrs.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                            scan_req.addresses = non_log_addrs;
-                            scan_req.topics[0] = None;
-                            self.client.get_logs_adaptive(&scan_req).await
-                        }
-                    };
-                    let (mut combined, mut non_log_logs) =
-                        tokio::try_join!(log_only_fut, non_log_fut)?;
-                    combined.append(&mut non_log_logs);
-                    combined
-                }
-            };
-            let logs_by_block = group_canonical_logs_by_block(raw_logs);
-
-            // 3. Re-verify the range tip is STILL canonical AFTER `get_logs_adaptive` (because
-            //    `headers[i].parent_hash == headers[i-1].block_hash` was verified cryptographically
-            //    in Step 1, canonicality of the tip guarantees every ancestor in the range is
-            //    still canonical), then verify EVERY returned log carries exact `Some(hdr.block_hash)` (`M9`).
-            let mut post_scan_reorg: Option<(B256, B256)> = None;
-            if let Some(tip) = headers.last() {
-                match self.client.verify_header_canonical(tip).await {
-                    Ok(()) => {}
-                    Err(hpm_rpc::RpcError::ReorgDetected {
-                        expected, observed, ..
-                    }) => {
-                        post_scan_reorg = Some((expected, observed));
+                };
+                let non_log_fut = async {
+                    if non_log_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = non_log_addrs;
+                        scan_req.topics[0] = None;
+                        self.client.get_logs_adaptive(&scan_req).await
                     }
-                    Err(err) => return Err(IndexerError::Rpc(err)),
-                }
+                };
+                let (mut combined, mut non_log_logs) = tokio::try_join!(log_only_fut, non_log_fut)?;
+                combined.append(&mut non_log_logs);
+                combined
             }
-            if post_scan_reorg.is_none() {
-                verify_logs_match_headers(chain, &headers, &logs_by_block)?;
-            }
+        };
+        let logs_by_block = group_canonical_logs_by_block(raw_logs);
 
-            if let Some((expected, observed)) = post_scan_reorg {
-                if attempt == 0 {
-                    if self.tip_diverged(chain, working).await? {
-                        *reorg_recovery =
-                            Some(self.rollback_to_common_ancestor(chain, working).await?);
-                    }
-                    continue;
+        // 3. Re-verify the range tip is STILL canonical AFTER `get_logs_adaptive` (because
+        //    `headers[i].parent_hash == headers[i-1].block_hash` was verified cryptographically
+        //    in Step 1, canonicality of the tip guarantees every ancestor in the range is
+        //    still canonical), then verify EVERY returned log carries exact `Some(hdr.block_hash)` (`M9`).
+        let mut post_scan_reorg: Option<(B256, B256)> = None;
+        if let Some(tip) = headers.last() {
+            match self.client.verify_header_canonical(tip).await {
+                Ok(()) => {}
+                Err(hpm_rpc::RpcError::ReorgDetected {
+                    expected, observed, ..
+                }) => {
+                    post_scan_reorg = Some((expected, observed));
                 }
-                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
-                    chain,
-                    expected,
-                    observed,
-                }));
+                Err(err) => return Err(IndexerError::Rpc(err)),
             }
-
-            return Ok((headers, logs_by_block));
+        }
+        if post_scan_reorg.is_none() {
+            verify_logs_match_headers(chain, &headers, &logs_by_block)?;
         }
 
-        Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
-            chain,
-            expected: working.header.block_hash.to_b256(),
-            observed: B256::ZERO,
-        }))
+        if let Some((expected, observed)) = post_scan_reorg {
+            if on_reorg == OnFetchReorg::Recover {
+                if self.tip_diverged(chain, working).await? {
+                    *reorg_recovery = Some(self.rollback_to_common_ancestor(chain, working).await?);
+                }
+                return Ok(None);
+            }
+            return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                chain,
+                expected,
+                observed,
+            }));
+        }
+
+        Ok(Some((headers, logs_by_block)))
     }
 
     fn ensure_baseline_journaled(
@@ -1142,6 +1150,8 @@ impl<'a> DeltaSyncEngine<'a> {
                     )
                 },
             )?;
+        #[cfg(test)]
+        self.store.storage_step()?;
 
         // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
         // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
@@ -1204,57 +1214,17 @@ impl<'a> DeltaSyncEngine<'a> {
         } else {
             Some(working.to_rkyv_bytes()?.into_vec())
         };
-        // Reuse pipelined multi-block prefetch when present; for single-block tip sync run all
-        // four independent EIP-1898-pinned refresh phases concurrently with zero extra wrapper
-        // overhead, merging deltas in exact deterministic order (`M10`).
-        if let Some(prefetched) = prefetched_block {
-            merge_prefetched_refresh(working, header, prefetched, &mut aux_delta)?;
-        } else {
-            let (non_log_prefetched, extended_deltas, v4_fee_deltas, solidly_fee_deltas) = tokio::try_join!(
-                self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
-                refresh_extended_pools(self.client, header, working, refresh_meta),
-                crate::hydration::refresh::refresh_v4_fees(
-                    self.client,
-                    header,
-                    working,
-                    refresh_meta,
-                    self.state_view_addr,
-                ),
-                crate::hydration::refresh::refresh_solidly_fees(self.client, header, working),
-            )?;
-            decode_prefetched_non_log_pools(working, header, &non_log_prefetched, &mut aux_delta)?;
-            aux_delta.extended_pool_deltas.extend(extended_deltas);
-            aux_delta.extended_pool_deltas.extend(v4_fee_deltas);
-            aux_delta.extended_pool_deltas.extend(solidly_fee_deltas);
-        }
-
-        let aux_count = aux_delta.total_updates();
-        let counts = BlockApplyCounts {
-            uni_v2: delta.uni_v2_deltas.len(),
-            clmm: delta.clmm_deltas.len().saturating_add(
-                aux_delta
-                    .extended_pool_deltas
-                    .iter()
-                    .filter(|delta| delta.is_native_clmm())
-                    .count(),
-            ),
-            auxiliary: aux_count,
+        // Reuse the pipelined multi-block prefetch when present. A single-block tip sync reads the
+        // four independent refresh families concurrently right here (`M10`).
+        let refreshed = match prefetched_block {
+            Some(prefetched) => prefetched,
+            None => {
+                self.prefetch_all_block_refreshes_pinned(working, header, logs, refresh_meta)
+                    .await?
+            }
         };
-
-        apply_forward_delta(working, &delta)?;
-        apply_forward_auxiliary_delta(working, &aux_delta)?;
-
-        working.header.block_number = header.block_number;
-        working.header.block_hash = B256Bytes::from(header.block_hash);
-        working.header.parent_hash = B256Bytes::from(header.parent_hash);
-        working.header.state_root = B256Bytes::from(header.state_root);
-        working.header.timestamp = header.timestamp;
-        if aux_delta.clmm_tick_net_deltas.is_empty() && aux_delta.extended_pool_deltas.is_empty() {
-            let touched = collect_touched_pool_ids(working, &delta, &aux_delta);
-            working.validate_incremental_reserve_mutation(&touched)?;
-        } else {
-            working.validate_invariants()?;
-        }
+        let refreshed = decode_refresh(working, header, refreshed)?;
+        let counts = apply_block(working, header, &delta, &mut aux_delta, Some(refreshed))?;
 
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
@@ -1294,6 +1264,10 @@ impl<'a> DeltaSyncEngine<'a> {
         // crash-safety ordering stays strictly identical.
         self.flush_pending_sync_batch(chain, working, &factory_watch.factories, pending_batch)?;
 
+        // Hydration already caches what it learns about the new tokens, so mark the records of this
+        // block as unjournaled first.
+        self.store.mark_unjournaled_records(chain)?;
+
         // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
         // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
         // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
@@ -1309,15 +1283,20 @@ impl<'a> DeltaSyncEngine<'a> {
         .await?;
 
         // Crash-safe atomic commit order (`M8` / `R2-M3` / Wave-7b):
-        // 1. Durably persist recorded factory creation events (watermark blockers) BEFORE
-        //    committing the journal block so a crash after journal commit can NEVER drop a
-        //    watermark blocker and let a restart replay past an unhydrated creation.
+        // 1. Durably persist the creation events (watermark blockers), the discovered pools and their
+        //    router and vault bindings BEFORE committing the journal block. A crash after the journal
+        //    commit can then neither drop a watermark blocker nor restore a pool that no later
+        //    refresh can read. A crash before it leaves records the next sync drops again.
         // 2. Commit `(hdr_record, delta, aux_delta)` atomically inside ONE `RedbJournal` write txn
         //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
         // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
-        self.store
-            .record_factory_creations(chain, &factory_creations)?;
+        self.store.record_unjournaled_creations(
+            chain,
+            &factory_creations,
+            &live_hyd.hydrated_seeds,
+            &live_hyd.hydrated_pool_seeds,
+        )?;
         if live_hyd.hydrated_seeds.is_empty() {
             self.store
                 .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
@@ -1350,19 +1329,19 @@ impl<'a> DeltaSyncEngine<'a> {
             };
             self.store
                 .append_block_delta_atomic(chain, hdr_record, &swap_delta, &swap_aux)?;
-            self.store
-                .upsert_discovered_pools(chain, &live_hyd.hydrated_seeds)?;
-            self.store
-                .register_refresh_metadata_from_seeds(chain, &live_hyd.hydrated_pool_seeds)?;
-            *refresh_meta = self.store.load_all_refresh_meta(chain)?;
+            refresh_meta.extend(crate::store::refresh_meta_from_seeds(
+                &live_hyd.hydrated_pool_seeds,
+            ));
         }
-        self.advance_safe_factory_watermarks(
+        let watermark_updates = self.compute_safe_factory_watermark_updates(
             chain,
             working,
             header.block_number,
             &live_hyd.unhydrated_factories,
             &factory_watch.factories,
         )?;
+        self.store
+            .commit_sync_meta_batch(chain, &watermark_updates, &[*header])?;
         let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow)
             || !live_hyd.hydrated_seeds.is_empty()
         {
@@ -1370,7 +1349,6 @@ impl<'a> DeltaSyncEngine<'a> {
         } else {
             None
         };
-        let _ = self.store.cache_block_header(header);
 
         Ok((
             counts,
@@ -1772,26 +1750,6 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(out)
     }
 
-    fn advance_safe_factory_watermarks(
-        &self,
-        chain: Chain,
-        working: &PoolSnapshot,
-        block_number: u64,
-        unhydrated_in_block: &BTreeSet<Address>,
-        watched_factories: &[WatchedFactory],
-    ) -> Result<(), IndexerError> {
-        let updates = self.compute_safe_factory_watermark_updates(
-            chain,
-            working,
-            block_number,
-            unhydrated_in_block,
-            watched_factories,
-        )?;
-        self.store
-            .advance_factory_watermarks_batch(chain, &updates)?;
-        Ok(())
-    }
-
     fn compute_safe_factory_watermark_updates(
         &self,
         chain: Chain,
@@ -2180,33 +2138,29 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(PrefetchedNonLogRefresh::default());
         }
 
-        let results = self.client.multicall3_pinned(header, &reqs).await?;
+        let mut results = self.client.multicall3_pinned(header, &reqs).await?;
         if results.len() != reqs.len() {
             return Err(IndexerError::InvalidInput(Cow::Borrowed(
                 "Multicall3 pinned refresh response length mismatch",
             )));
         }
+        let failed =
+            failed_optional_reads(working, &results, &curve_spans, &bal_spans, &erc4626_spans);
+        crate::hydration::refresh::retry_failed_reads(
+            self.client,
+            header,
+            &reqs,
+            &mut results,
+            &failed,
+        )
+        .await?;
 
         let (curve_metadata, surge_configs) = tokio::try_join!(
             async {
                 if curve_spans.is_empty() {
                     return Ok(BTreeMap::new());
                 }
-                crate::hydration::curve::read_curve_metadata(
-                    self.client,
-                    header,
-                    curve_spans.iter().filter_map(|&(row, _, _, _)| {
-                        let pool = *working.curve_ng.pool_ids.get(row)?;
-                        let address = working.curve_ng.addresses.get(row)?.to_address();
-                        Some((
-                            address,
-                            working
-                                .venue_meta(pool)
-                                .map(|meta| meta.venue_anchor.to_address()),
-                        ))
-                    }),
-                )
-                .await
+                refresh_curve_metadata(self.client, header, working, &curve_spans).await
             },
             async {
                 if bal_spans.is_empty() {
@@ -2246,6 +2200,17 @@ struct PrefetchedBlockRefresh {
     solidly_fees: crate::hydration::refresh::PrefetchedSolidlyFees,
 }
 
+/// A pinned refresh whose non-log pools are decoded. The deltas of the other pools, and whether a pool
+/// can be routed through, are only known once these and the block's logs are applied.
+#[derive(Default)]
+struct DecodedRefresh {
+    curve_ng_deltas: Vec<CurveNgAuxDelta>,
+    balancer_deltas: Vec<BalancerAuxDelta>,
+    pendle_deltas: Vec<PendleAuxDelta>,
+    erc4626_deltas: Vec<Erc4626AuxDelta>,
+    prefetched: PrefetchedBlockRefresh,
+}
+
 #[derive(Default)]
 struct PrefetchedNonLogRefresh {
     results: Vec<MulticallResult>,
@@ -2256,6 +2221,24 @@ struct PrefetchedNonLogRefresh {
     curve_metadata: BTreeMap<Address, crate::hydration::curve::CurveMetadata>,
     surge_configs: BTreeMap<usize, [u64; 2]>,
 }
+
+impl PrefetchedNonLogRefresh {
+    fn curve_metadata_of(
+        &self,
+        working: &PoolSnapshot,
+        row: usize,
+    ) -> Result<Option<&crate::hydration::curve::CurveMetadata>, IndexerError> {
+        let address = working
+            .curve_ng
+            .addresses
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve address row"))?;
+        Ok(self.curve_metadata.get(&address.to_address()))
+    }
+}
+
+/// Position of `getHooksConfig` among the reads of a Balancer V3 pool.
+const BALANCER_V3_HOOKS_READ: usize = 4;
 
 const fn has_non_log_pools(working: &PoolSnapshot) -> bool {
     !working.curve_ng.pool_ids.is_empty()
@@ -2379,15 +2362,15 @@ fn collect_touched_pool_ids(
     touched
 }
 
-fn decode_prefetched_non_log_pools(
+/// Turns a block's pinned answers into deltas of the non-log families against the state before the
+/// block. Fails if an answer the whole block depends on is missing.
+fn decode_refresh(
     working: &PoolSnapshot,
     header: &SnapshotHeader,
-    prefetched: &PrefetchedNonLogRefresh,
-    aux_delta: &mut ReversibleAuxiliaryDelta,
-) -> Result<(), IndexerError> {
-    if prefetched.results.is_empty() {
-        return Ok(());
-    }
+    prefetched_block: PrefetchedBlockRefresh,
+) -> Result<DecodedRefresh, IndexerError> {
+    let mut decoded = DecodedRefresh::default();
+    let prefetched = &prefetched_block.non_log;
     let results = &prefetched.results;
     for &(row, n, start, end) in &prefetched.curve_spans {
         let slice = results
@@ -2395,26 +2378,26 @@ fn decode_prefetched_non_log_pools(
             .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                 "CurveNg refresh slice out of bounds",
             )))?;
-        let pool = *working
-            .curve_ng
-            .pool_ids
-            .get(row)
-            .ok_or(IndexerError::Overflow("Curve row"))?;
-        let address = working
-            .curve_ng
-            .addresses
-            .get(row)
-            .ok_or(IndexerError::Overflow("Curve address row"))?
-            .to_address();
-        let meta = prefetched.curve_metadata.get(&address);
-        let base_price = meta
+        if curve_rates_unreadable(working, row, n, slice) {
+            // The v1 reads must still answer, or the block fails as it does for every pool. If they
+            // do, the known rates are too old to use: `build_extended_refresh_deltas` takes the pool
+            // out of routing.
+            decode_curve_ng_refresh_delta(working, row, n, slice, None)?;
+            continue;
+        }
+        let base_price = prefetched
+            .curve_metadata_of(working, row)?
             .map(|meta| meta.base_virtual_price)
             .filter(|price| !price.is_zero());
-        if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
-            aux_delta.curve_ng_deltas.push(d);
+        if base_price.is_none()
+            && read_ok(slice, n)
+            && working.curve_ng.flavor_at(row) == Some(hpm_pool_state::CurveStableFlavor::MetaPool)
+        {
+            // Its LP rate cannot be derived; `build_extended_refresh_deltas` takes the pool out.
+            continue;
         }
-        if let Some(delta) = crate::hydration::refresh::curve_metadata_delta(working, pool, meta)? {
-            aux_delta.extended_pool_deltas.push(delta);
+        if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
+            decoded.curve_ng_deltas.push(d);
         }
     }
     for &(row, binding, start, end) in &prefetched.bal_spans {
@@ -2430,7 +2413,7 @@ fn decode_prefetched_non_log_pools(
             slice,
             prefetched.surge_configs.get(&row).copied(),
         )? {
-            aux_delta.balancer_deltas.push(d);
+            decoded.balancer_deltas.push(d);
         }
     }
     for &(row, start, end) in &prefetched.pendle_spans {
@@ -2440,7 +2423,7 @@ fn decode_prefetched_non_log_pools(
                 "Pendle refresh slice out of bounds",
             )))?;
         if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
-            aux_delta.pendle_deltas.push(d);
+            decoded.pendle_deltas.push(d);
         }
     }
     for &(row, start, end) in &prefetched.erc4626_spans {
@@ -2449,70 +2432,249 @@ fn decode_prefetched_non_log_pools(
             .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                 "ERC4626 refresh slice out of bounds",
             )))?;
-        let state = decode_erc4626_refresh_delta(working, row, slice)?;
+        if let Some(d) = decode_erc4626_refresh_delta(working, row, slice)? {
+            decoded.erc4626_deltas.push(d);
+        }
+    }
+    decoded.prefetched = prefetched_block;
+    Ok(decoded)
+}
+
+/// Turns the pinned answers that also decide whether a pool can be routed through into deltas, in
+/// the deterministic order the journal replays them (`M10`).
+///
+/// `working` already holds the block's logs and its refreshed balances: a pool drained in this very
+/// block must not stay eligible until the next one.
+fn build_extended_refresh_deltas(
+    working: &PoolSnapshot,
+    prefetched: PrefetchedBlockRefresh,
+) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
+    use crate::hydration::refresh;
+    let non_log = &prefetched.non_log;
+    let slice_of = |start: usize, end: usize| {
+        non_log
+            .results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "pinned refresh slice out of bounds",
+            )))
+    };
+    let mut deltas = Vec::new();
+    for &(row, n, start, end) in &non_log.curve_spans {
         let pool = *working
-            .erc4626
+            .curve_ng
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve row"))?;
+        let meta = if curve_rates_unreadable(working, row, n, slice_of(start, end)?) {
+            None
+        } else {
+            non_log.curve_metadata_of(working, row)?
+        };
+        deltas.extend(refresh::curve_metadata_delta(working, pool, meta)?);
+    }
+    for &(row, start, end) in &non_log.erc4626_spans {
+        let table = &working.erc4626;
+        let pool = *table
             .pool_ids
             .get(row)
             .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
-        let liquid = state.as_ref().map_or_else(
-            || {
-                [
-                    working.erc4626.max_deposit.get(row),
-                    working.erc4626.max_redeem.get(row),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|value| !value.to_u256().is_zero())
-            },
-            |state| {
-                !state.next_max_deposit.to_u256().is_zero()
-                    || !state.next_max_redeem.to_u256().is_zero()
-            },
-        );
-        if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
+        let liquid = [table.max_deposit.get(row), table.max_redeem.get(row)]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.to_u256().is_zero());
+        deltas.extend(refresh::vault_spread_delta(
             working,
             pool,
-            slice.get(4..).unwrap_or_default(),
+            slice_of(start, end)?.get(4..).unwrap_or_default(),
             liquid,
-        )? {
-            aux_delta.extended_pool_deltas.push(delta);
-        }
-        if let Some(d) = state {
-            aux_delta.erc4626_deltas.push(d);
-        }
+        )?);
     }
-    Ok(())
+    deltas.extend(refresh::build_extended_pool_deltas(
+        working,
+        prefetched.extended,
+    )?);
+    deltas.extend(refresh::build_v4_fee_deltas(working, prefetched.v4_fees)?);
+    deltas.extend(refresh::build_solidly_fee_deltas(
+        working,
+        prefetched.solidly_fees,
+    )?);
+    Ok(deltas)
 }
 
-/// Turns one block's pinned responses into deltas against `working`, in the deterministic order the
-/// journal replays them (`M10`).
-fn merge_prefetched_refresh(
-    working: &PoolSnapshot,
+/// Applies one block to `working` in memory: its logs, then its pinned refresh if it has one, and
+/// completes `aux` with the deltas of that refresh.
+fn apply_block(
+    working: &mut PoolSnapshot,
     header: &SnapshotHeader,
-    prefetched: PrefetchedBlockRefresh,
-    aux_delta: &mut ReversibleAuxiliaryDelta,
-) -> Result<(), IndexerError> {
-    decode_prefetched_non_log_pools(working, header, &prefetched.non_log, aux_delta)?;
-    aux_delta
-        .extended_pool_deltas
-        .extend(crate::hydration::refresh::build_extended_pool_deltas(
-            working,
-            prefetched.extended,
-        )?);
-    aux_delta
-        .extended_pool_deltas
-        .extend(crate::hydration::refresh::build_v4_fee_deltas(
-            working,
-            prefetched.v4_fees,
-        )?);
-    aux_delta
-        .extended_pool_deltas
-        .extend(crate::hydration::refresh::build_solidly_fee_deltas(
-            working,
-            prefetched.solidly_fees,
-        )?);
-    Ok(())
+    delta: &ReversibleBlockDelta,
+    aux: &mut ReversibleAuxiliaryDelta,
+    mut refreshed: Option<DecodedRefresh>,
+) -> Result<BlockApplyCounts, IndexerError> {
+    if let Some(refreshed) = &mut refreshed {
+        aux.curve_ng_deltas.append(&mut refreshed.curve_ng_deltas);
+        aux.balancer_deltas.append(&mut refreshed.balancer_deltas);
+        aux.pendle_deltas.append(&mut refreshed.pendle_deltas);
+        aux.erc4626_deltas.append(&mut refreshed.erc4626_deltas);
+    }
+    apply_forward_delta(working, delta)?;
+    apply_forward_auxiliary_delta(working, aux)?;
+    if let Some(refreshed) = refreshed {
+        // Extended deltas come last when a row is replayed and first when it is undone, so building
+        // them on top of all others keeps both directions exact.
+        aux.extended_pool_deltas = build_extended_refresh_deltas(working, refreshed.prefetched)?;
+        ExtendedPoolDelta::apply_batch_forward(&aux.extended_pool_deltas, working)?;
+    }
+
+    working.header.block_number = header.block_number;
+    working.header.block_hash = B256Bytes::from(header.block_hash);
+    working.header.parent_hash = B256Bytes::from(header.parent_hash);
+    working.header.state_root = B256Bytes::from(header.state_root);
+    working.header.timestamp = header.timestamp;
+    if aux.clmm_tick_net_deltas.is_empty() && aux.extended_pool_deltas.is_empty() {
+        let touched = collect_touched_pool_ids(working, delta, aux);
+        working.validate_incremental_reserve_mutation(&touched)?;
+    } else {
+        working.validate_invariants()?;
+    }
+    Ok(BlockApplyCounts {
+        uni_v2: delta.uni_v2_deltas.len(),
+        clmm: delta.clmm_deltas.len().saturating_add(
+            aux.extended_pool_deltas
+                .iter()
+                .filter(|delta| delta.is_native_clmm())
+                .count(),
+        ),
+        auxiliary: aux.total_updates(),
+    })
+}
+
+fn read_ok(results: &[MulticallResult], index: usize) -> bool {
+    results.get(index).is_some_and(|result| result.succeeded)
+}
+
+/// Whether a Curve pool that has live `stored_rates()` failed to return them. A v1 pool has neither
+/// that getter nor `offpeg_fee_multiplier()`, and its rates are fixed.
+fn curve_rates_unreadable(
+    working: &PoolSnapshot,
+    row: usize,
+    n: usize,
+    results: &[MulticallResult],
+) -> bool {
+    let table = &working.curve_ng;
+    !read_ok(results, n)
+        && (read_ok(results, n.saturating_add(6))
+            || table.flavor.get(row) == Some(&hpm_pool_state::CurveStableFlavor::StableNg)
+            || table
+                .offpeg_fee_multiplier
+                .get(row)
+                .is_some_and(|&fee| fee != 0))
+}
+
+/// Indexes of failed reads that would take a routable pool, or one of its directions, out of routing.
+/// Reads whose failure stops the whole block are not among them.
+fn failed_optional_reads(
+    working: &PoolSnapshot,
+    results: &[MulticallResult],
+    curve_spans: &[(usize, usize, usize, usize)],
+    bal_spans: &[(usize, BalancerVaultBinding, usize, usize)],
+    erc4626_spans: &[(usize, usize, usize)],
+) -> Vec<usize> {
+    let is_active = |pools: &[PoolId], row: usize| {
+        pools
+            .get(row)
+            .is_some_and(|pool| working.bitmaps.active_pools.contains(pool.0))
+    };
+    let mut failed = Vec::new();
+    for &(row, n, start, end) in curve_spans {
+        if is_active(&working.curve_ng.pool_ids, row)
+            && results
+                .get(start..end)
+                .is_some_and(|slice| curve_rates_unreadable(working, row, n, slice))
+        {
+            failed.push(start.saturating_add(n));
+        }
+    }
+    for &(row, binding, start, _) in bal_spans {
+        let hooks = start.saturating_add(BALANCER_V3_HOOKS_READ);
+        if matches!(binding, BalancerVaultBinding::V3 { .. })
+            && is_active(&working.balancer.pool_ids, row)
+            && !read_ok(results, hooks)
+        {
+            failed.push(hooks);
+        }
+    }
+    for &(row, start, end) in erc4626_spans {
+        if !is_active(&working.erc4626.pool_ids, row) {
+            continue;
+        }
+        let had = |column: &[U256Bytes]| {
+            column
+                .get(row)
+                .is_some_and(|value| !value.to_u256().is_zero())
+        };
+        // A vault without a working `maxDeposit` has no deposit capacity and is not asked again.
+        let capacity = [
+            had(&working.erc4626.max_deposit),
+            had(&working.erc4626.max_redeem),
+        ];
+        let capacity = (start.saturating_add(2)..).zip(capacity);
+        let spreads = (start.saturating_add(4)..end).map(|index| (index, true));
+        failed.extend(
+            capacity
+                .chain(spreads)
+                .filter(|&(index, matters)| matters && !read_ok(results, index))
+                .map(|(index, _)| index),
+        );
+    }
+    failed
+}
+
+/// Reads the pinned metapool price and LP supply of the Curve pools in `spans`, and those of
+/// routable pools that could not be read once more.
+async fn refresh_curve_metadata(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    working: &PoolSnapshot,
+    spans: &[(usize, usize, usize, usize)],
+) -> Result<BTreeMap<Address, crate::hydration::curve::CurveMetadata>, IndexerError> {
+    let pools: Vec<_> = spans
+        .iter()
+        .filter_map(|&(row, _, _, _)| {
+            let pool = *working.curve_ng.pool_ids.get(row)?;
+            let address = working.curve_ng.addresses.get(row)?.to_address();
+            let registry = working
+                .venue_meta(pool)
+                .map(|meta| meta.venue_anchor.to_address());
+            Some((pool, address, registry))
+        })
+        .collect();
+    let read = |pools: Vec<(Address, Option<Address>)>| {
+        crate::hydration::curve::read_curve_metadata(client, header, pools)
+    };
+    let mut metadata = read(
+        pools
+            .iter()
+            .map(|&(_, address, registry)| (address, registry))
+            .collect(),
+    )
+    .await?;
+    let mut failed = Vec::new();
+    for &(pool, address, registry) in &pools {
+        if working.bitmaps.active_pools.contains(pool.0)
+            && !crate::hydration::refresh::is_curve_metadata_readable(
+                working,
+                pool,
+                metadata.get(&address),
+            )?
+        {
+            failed.push((address, registry));
+        }
+    }
+    if !failed.is_empty() {
+        metadata.extend(read(failed).await?);
+    }
+    Ok(metadata)
 }
 
 fn mc_allow(target: Address, calldata: Vec<u8>) -> MulticallRequest {
@@ -2754,7 +2916,7 @@ async fn refresh_balancer_surge(
         if !matches!(binding, BalancerVaultBinding::V3 { .. }) {
             continue;
         }
-        let Some(config) = balancer_hook_config(results, start + 4) else {
+        let Some(config) = balancer_hook_config(results, start + BALANCER_V3_HOOKS_READ) else {
             continue;
         };
         if config.shouldCallBeforeSwap || config.shouldCallAfterSwap {
@@ -2787,10 +2949,24 @@ async fn refresh_balancer_surge(
                 balancer_ext::getSurgeThresholdPercentageCall { pool }.abi_encode(),
             ),
         ]);
-        pending.push(row);
+        pending.push((
+            row,
+            snapshot
+                .balancer
+                .pool_ids
+                .get(row)
+                .is_some_and(|pool| snapshot.bitmaps.active_pools.contains(pool.0)),
+        ));
     }
-    let results = client.multicall3_pinned(header, &calls).await?;
-    for (row, [fee, threshold]) in pending.into_iter().zip(results.as_chunks::<2>().0) {
+    let mut results = client.multicall3_pinned(header, &calls).await?;
+    let failed: Vec<_> = (0..calls.len())
+        .filter(|&index| {
+            !read_ok(&results, index) && pending.get(index / 2).is_some_and(|&(_, active)| active)
+        })
+        .collect();
+    crate::hydration::refresh::retry_failed_reads(client, header, &calls, &mut results, &failed)
+        .await?;
+    for ((row, _), [fee, threshold]) in pending.into_iter().zip(results.as_chunks::<2>().0) {
         if fee.succeeded
             && threshold.succeeded
             && let Ok(fee) =
@@ -3097,7 +3273,7 @@ fn decode_balancer_refresh_delta(
     let next_surge = match binding {
         BalancerVaultBinding::V2 { .. } => Some(prev_surge),
         BalancerVaultBinding::V3 { .. } => surge.filter(|&[fee, threshold]| {
-            let dynamic = balancer_hook_config(results, 4)
+            let dynamic = balancer_hook_config(results, BALANCER_V3_HOOKS_READ)
                 .is_some_and(|config| config.shouldCallComputeDynamicSwapFee);
             if dynamic {
                 fee >= next_swap_fee_wad
@@ -7639,7 +7815,7 @@ pub(crate) fn apply_forward_auxiliary_delta(
     for d in &aux.pendle_deltas {
         apply_pendle_delta_forward(working, d)?;
     }
-    crate::hydration::ExtendedPoolDelta::apply_batch_forward(&aux.extended_pool_deltas, working)?;
+    ExtendedPoolDelta::apply_batch_forward(&aux.extended_pool_deltas, working)?;
     Ok(())
 }
 
@@ -7656,10 +7832,7 @@ fn apply_reverse_auxiliary_deltas(
             apply_structural_swap_reverse(working, aux, swap)?;
             continue;
         }
-        crate::hydration::ExtendedPoolDelta::apply_batch_reverse(
-            &aux.extended_pool_deltas,
-            working,
-        )?;
+        ExtendedPoolDelta::apply_batch_reverse(&aux.extended_pool_deltas, working)?;
         if let Some(first) = aux.extended_pool_deltas.first() {
             first.restore_optional_columns(working);
         }
@@ -10732,6 +10905,8 @@ mod pipeline_batch_tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    mod storage_steps;
 
     const T0: Address = address!("1111111111111111111111111111111111111111");
     const T1: Address = address!("2222222222222222222222222222222222222222");

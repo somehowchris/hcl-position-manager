@@ -66,7 +66,6 @@ pub(crate) mod native;
 pub(crate) mod refresh;
 pub(crate) mod singleton;
 pub use refresh::ExtendedPoolDelta;
-pub(crate) use refresh::refresh_extended_pools;
 pub(crate) use singleton::infinity_pool_key;
 use singleton::{ClmmIdentity, ambient_pool_key, ekubo_pool_key};
 
@@ -5870,6 +5869,9 @@ fn shifted_cp_is_liquid(
     }
 }
 
+/// Fee of a `SmarDex` V1 pair, which has no getter for it: (5 LP + 2 protocol) / 10,000.
+const LEGACY_SMARDEX_FEE_PPM: u32 = 700;
+
 fn decode_smardex_fee(results: &[hpm_rpc::MulticallResult]) -> Result<u32, PassOneFailure> {
     if let Some(result) = results.get(2).filter(|result| result.succeeded) {
         let fees = smardex_abi::getPairFeesCall::abi_decode_returns_validate(&result.return_data)
@@ -5887,8 +5889,8 @@ fn decode_smardex_fee(results: &[hpm_rpc::MulticallResult]) -> Result<u32, PassO
         "legacy SmarDex.getFees",
     )?)
     .map_err(|err| Cow::Owned(format!("legacy SmarDex.getFees decode: {err}")))?;
-    // V1 charges (5 LP + 2 protocol) / 10,000. getFees returns accrued token balances.
-    Ok(700)
+    // getFees returns accrued token balances, so only the fixed fee is known.
+    Ok(LEGACY_SMARDEX_FEE_PPM)
 }
 
 #[expect(

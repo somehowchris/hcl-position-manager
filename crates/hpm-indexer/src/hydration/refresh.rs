@@ -12,12 +12,12 @@ use hpm_pool_state::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::{
-    Address, BTreeMap, BalancerVaultBinding, Cow, DEFAULT_ACTIVE_BIN_WINDOW, DiscreteBinSoA,
-    ErpcClient, HYDRATION_MULTICALL_CONCURRENCY, HashMap, HydratedPoolData, HydrationStrictness,
-    I256Bytes, IndexerError, PmmFlavor, PoolAdmission, PoolId, PoolKindTag, PoolSeed, PoolSnapshot,
-    RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes, WooFiSecondBase,
-    WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool, hydrate_pass2_pages,
-    is_native_clmm,
+    Address, BTreeMap, BTreeSet, BalancerVaultBinding, Cow, DEFAULT_ACTIVE_BIN_WINDOW,
+    DiscreteBinSoA, ErpcClient, HYDRATION_MULTICALL_CONCURRENCY, HashMap, HydratedPoolData,
+    HydrationStrictness, I256Bytes, IndexerError, PmmFlavor, PoolAdmission, PoolId, PoolKindTag,
+    PoolSeed, PoolSnapshot, RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes,
+    WooFiSecondBase, WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool,
+    hydrate_pass2_pages, is_native_clmm,
 };
 use super::{native, solidly_v2_ext, univ3_ext};
 use crate::abi_ext::{pmm_ext, shifted_cp_ext};
@@ -1579,7 +1579,9 @@ async fn refresh_dependencies(
     header: &SnapshotHeader,
     snapshot: &PoolSnapshot,
     refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    only: Option<&BTreeSet<PoolId>>,
 ) -> Result<BTreeMap<PoolId, Address>, IndexerError> {
+    let wanted = |pool: &PoolId| only.is_none_or(|only| only.contains(pool));
     let mut dependencies = BTreeMap::new();
     let mut calls = Vec::new();
     let mut pending = Vec::new();
@@ -1605,6 +1607,9 @@ async fn refresh_dependencies(
         }
     }
     for (&id, &address) in snapshot.gyro.pool_ids.iter().zip(&snapshot.gyro.addresses) {
+        if !wanted(&id) {
+            continue;
+        }
         let address = address.to_address();
         if let Some(binding) = refresh_meta
             .get(&address)
@@ -1628,7 +1633,7 @@ async fn refresh_dependencies(
         .zip(&snapshot.proactive_pmm.addresses)
         .zip(&snapshot.proactive_pmm.flavor)
     {
-        if *flavor == PmmFlavor::WooFiSpmm {
+        if *flavor == PmmFlavor::WooFiSpmm && wanted(&id) {
             pending.push(id);
             calls.push(hpm_rpc::MulticallRequest {
                 target: address.to_address(),
@@ -1825,15 +1830,46 @@ fn build_extended_token_map(
     Ok(map)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "prefetches all extended AMM family RPC views purely read-only before reversible delta construction"
-)]
+/// Reads every extended AMM pool at `header`'s pin, and the routable ones that could not be read
+/// once more.
 pub(crate) async fn prefetch_extended_pools(
     client: &ErpcClient,
     header: &SnapshotHeader,
     snapshot: &PoolSnapshot,
     refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+) -> Result<PrefetchedExtendedPools, IndexerError> {
+    let mut prefetched = read_extended_pools(client, header, snapshot, refresh_meta, None).await?;
+    let mut failed = BTreeSet::new();
+    let mut take_failed = |pool: PoolId| {
+        let failed_active = snapshot.bitmaps.active_pools.contains(pool.0);
+        if failed_active {
+            failed.insert(pool);
+        }
+        !failed_active
+    };
+    prefetched
+        .refreshed
+        .retain(|(pool, next, _)| next.is_some() || take_failed(*pool));
+    prefetched.no_seed.retain(|&pool| take_failed(pool));
+    if !failed.is_empty() {
+        let again =
+            read_extended_pools(client, header, snapshot, refresh_meta, Some(&failed)).await?;
+        prefetched.refreshed.extend(again.refreshed);
+        prefetched.no_seed.extend(again.no_seed);
+    }
+    Ok(prefetched)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "prefetches all extended AMM family RPC views purely read-only before reversible delta construction"
+)]
+async fn read_extended_pools(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &PoolSnapshot,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    only: Option<&BTreeSet<PoolId>>,
 ) -> Result<PrefetchedExtendedPools, IndexerError> {
     let mut pool_ids = snapshot
         .curve_crypto
@@ -1887,11 +1923,14 @@ pub(crate) async fn prefetch_extended_pools(
                     .then_some(pid)
                 }),
         );
-    let mut pool_ids = pool_ids.by_ref().peekable();
+    let mut pool_ids = pool_ids
+        .by_ref()
+        .filter(|&pool| only.is_none_or(|only| only.contains(pool)))
+        .peekable();
     if pool_ids.peek().is_none() {
         return Ok(PrefetchedExtendedPools::default());
     }
-    let dependencies = refresh_dependencies(client, header, snapshot, refresh_meta).await?;
+    let dependencies = refresh_dependencies(client, header, snapshot, refresh_meta, only).await?;
     let pool_id_vec: Vec<PoolId> = pool_ids.copied().collect();
     let map = build_extended_token_map(snapshot, &pool_id_vec)?;
     let tables = TokenTables {
@@ -1981,6 +2020,19 @@ pub(crate) async fn prefetch_extended_pools(
             no_seed.push(pool);
             continue;
         }
+        // Every SmarDex pair answers the legacy view. A pair that charged another fee before has the
+        // newer one, so its failure is a failed read and not a legacy pair.
+        if let PoolSeed::ShiftedCp {
+            flavor: super::ShiftedFlavor::SmardexFictitious,
+            fee_ppm_01,
+            ..
+        } = seed
+            && fee_ppm_01 != super::LEGACY_SMARDEX_FEE_PPM
+            && result.get(2).is_none_or(|fees| !fees.succeeded)
+        {
+            no_seed.push(pool);
+            continue;
+        }
         let pool_admission = if seed.kind_tag() == PoolKindTag::UniV3 {
             let loc = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
             let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
@@ -2051,16 +2103,6 @@ pub(crate) fn build_extended_pool_deltas(
     Ok(deltas)
 }
 
-pub(crate) async fn refresh_extended_pools(
-    client: &ErpcClient,
-    header: &SnapshotHeader,
-    snapshot: &PoolSnapshot,
-    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
-) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
-    let prefetched = prefetch_extended_pools(client, header, snapshot, refresh_meta).await?;
-    build_extended_pool_deltas(snapshot, prefetched)
-}
-
 pub(crate) async fn prefetch_solidly_fees(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -2119,28 +2161,43 @@ pub(crate) async fn prefetch_solidly_fees(
     if v2_rows.is_empty() && calls.is_empty() {
         return Ok(PrefetchedSolidlyFees::default());
     }
+    let is_active = |pool: PoolId| snapshot.bitmaps.active_pools.contains(pool.0);
     let (v2_fees, cl_results) = tokio::try_join!(
         async {
             if v2_rows.is_empty() {
-                Ok(BTreeMap::new())
-            } else {
-                native::read_solidly_fees(client, header, v2_rows.iter().copied()).await
+                return Ok(BTreeMap::new());
             }
+            let mut fees =
+                native::read_solidly_fees(client, header, v2_rows.iter().copied()).await?;
+            let failed: Vec<_> = v2_rows
+                .iter()
+                .copied()
+                .filter(|(pool, ..)| is_active(*pool) && !fees.contains_key(pool))
+                .collect();
+            if !failed.is_empty() {
+                fees.extend(native::read_solidly_fees(client, header, failed).await?);
+            }
+            Ok(fees)
         },
         async {
             if calls.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok::<_, IndexerError>(
-                    client
-                        .multicall3_pinned_concurrent(
-                            header,
-                            &calls,
-                            HYDRATION_MULTICALL_CONCURRENCY,
-                        )
-                        .await?,
-                )
+                return Ok(Vec::new());
             }
+            let mut results = client
+                .multicall3_pinned_concurrent(header, &calls, HYDRATION_MULTICALL_CONCURRENCY)
+                .await?;
+            let failed: Vec<_> = cl_rows
+                .iter()
+                .filter(|(_, pool, range)| {
+                    is_active(*pool)
+                        && results
+                            .get(range.clone())
+                            .is_none_or(|results| read_aero_cl_fee(results).is_none())
+                })
+                .flat_map(|(_, _, range)| range.clone())
+                .collect();
+            retry_failed_reads(client, header, &calls, &mut results, &failed).await?;
+            Ok::<_, IndexerError>(results)
         }
     )?;
     let v2_pools = v2_rows.into_iter().map(|(pool, ..)| pool).collect();
@@ -2150,6 +2207,48 @@ pub(crate) async fn prefetch_solidly_fees(
         cl_rows,
         cl_results,
     })
+}
+
+/// Reads the calls at `failed` once more at the same pin and keeps the answers that succeed.
+pub(crate) async fn retry_failed_reads(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    calls: &[hpm_rpc::MulticallRequest],
+    results: &mut [hpm_rpc::MulticallResult],
+    failed: &[usize],
+) -> Result<(), IndexerError> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let again: Vec<_> = failed
+        .iter()
+        .map(|&index| calls.get(index).cloned().ok_or_else(invalid_row))
+        .collect::<Result<_, _>>()?;
+    let answers = client
+        .multicall3_pinned_concurrent(header, &again, HYDRATION_MULTICALL_CONCURRENCY)
+        .await?;
+    for (&index, answer) in failed.iter().zip(answers) {
+        if answer.succeeded {
+            *results.get_mut(index).ok_or_else(invalid_row)? = answer;
+        }
+    }
+    Ok(())
+}
+
+/// The live fee and, for a pool of the dynamic fee hook, the hook's cap (zero when it sets none).
+/// `None` when either could not be read: an old cap must not stand in for an unreadable one.
+fn read_aero_cl_fee(results: &[hpm_rpc::MulticallResult]) -> Option<(u32, u32)> {
+    let fee = super::read_clmm_fee(results.first())?;
+    if results.len() < 2 {
+        return Some((fee, 0));
+    }
+    let config = native::read::<solidly_v2_ext::dynamicFeeConfigCall>(
+        results,
+        1,
+        "Aero DynamicSwapFeeHook.dynamicFeeConfig",
+    )
+    .ok()?;
+    Some((fee, config._feeCap.to::<u32>()))
 }
 
 pub(crate) fn build_solidly_fee_deltas(
@@ -2198,16 +2297,8 @@ pub(crate) fn build_solidly_fee_deltas(
             .or_else(|| cl.fee_ppm.get(row))
             .copied()
             .ok_or_else(invalid_row)?;
-        let next = super::read_clmm_fee(results.first()).and_then(|fee| {
-            let configured_cap = native::read::<solidly_v2_ext::dynamicFeeConfigCall>(
-                results,
-                1,
-                "Aero DynamicSwapFeeHook.dynamicFeeConfig",
-            )
-            .ok()
-            .map(|config| config._feeCap.to::<u32>())
-            .filter(|&cap| cap != 0);
-            let cap = configured_cap.unwrap_or(known_cap);
+        let next = read_aero_cl_fee(results).and_then(|(fee, hook_cap)| {
+            let cap = if hook_cap == 0 { known_cap } else { hook_cap };
             (fee <= cap && cap < super::PPM_DENOMINATOR)
                 .then_some(ExtendedPoolState::SolidlyFee { fee, cap })
         });
@@ -2223,13 +2314,41 @@ pub(crate) fn build_solidly_fee_deltas(
     Ok(deltas)
 }
 
-pub(crate) async fn refresh_solidly_fees(
-    client: &ErpcClient,
-    header: &SnapshotHeader,
+/// The pinned metapool price and LP supply of a Curve pool, or `None` when a value it had before
+/// could not be read.
+fn curve_metadata_state(
     snapshot: &PoolSnapshot,
-) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
-    let prefetched = prefetch_solidly_fees(client, header, snapshot).await?;
-    build_solidly_fee_deltas(snapshot, prefetched)
+    pool: PoolId,
+    state: Option<&super::curve::CurveMetadata>,
+) -> Result<Option<ExtendedPoolState>, IndexerError> {
+    let locator = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
+    let row = usize::try_from(locator.row_index).map_err(|_| invalid_row())?;
+    let table = &snapshot.curve_ng;
+    let supply = table.lp_total_supply.get(row).copied().unwrap_or_default();
+    let base_price = table
+        .base_virtual_price
+        .get(row)
+        .copied()
+        .unwrap_or_default();
+    Ok(state.and_then(|state| {
+        if (!supply.to_u256().is_zero() && state.lp_total_supply.is_none())
+            || (!base_price.to_u256().is_zero() && state.base_virtual_price.is_zero())
+        {
+            return None;
+        }
+        Some(ExtendedPoolState::CurveMetadata {
+            supply: state.lp_total_supply.map_or(supply, U256Bytes::from),
+            base_price: state.base_virtual_price.into(),
+        })
+    }))
+}
+
+pub(crate) fn is_curve_metadata_readable(
+    snapshot: &PoolSnapshot,
+    pool: PoolId,
+    state: Option<&super::curve::CurveMetadata>,
+) -> Result<bool, IndexerError> {
+    Ok(curve_metadata_state(snapshot, pool, state)?.is_some())
 }
 
 pub(crate) fn curve_metadata_delta(
@@ -2240,23 +2359,7 @@ pub(crate) fn curve_metadata_delta(
     let locator = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
     let row = usize::try_from(locator.row_index).map_err(|_| invalid_row())?;
     let table = &snapshot.curve_ng;
-    let supply = table.lp_total_supply.get(row).copied().unwrap_or_default();
-    let base_price = table
-        .base_virtual_price
-        .get(row)
-        .copied()
-        .unwrap_or_default();
-    let next = state.and_then(|state| {
-        if (!supply.to_u256().is_zero() && state.lp_total_supply.is_none())
-            || (!base_price.to_u256().is_zero() && state.base_virtual_price.is_zero())
-        {
-            return None;
-        }
-        Some(ExtendedPoolState::CurveMetadata {
-            supply: state.lp_total_supply.map_or(supply, U256Bytes::from),
-            base_price: state.base_virtual_price.into(),
-        })
-    });
+    let next = curve_metadata_state(snapshot, pool, state)?;
     let range = flat_range(*table.coin_range.get(row).ok_or_else(invalid_row)?)?;
     let liquid = table
         .balances
@@ -2332,10 +2435,27 @@ pub(crate) async fn prefetch_v4_fees(
         });
         offset = end;
     }
-    let results = client
+    let mut results = client
         .multicall3_pinned_concurrent(header, &requests, HYDRATION_MULTICALL_CONCURRENCY)
         .await?;
+    let failed: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|&(index, &(_, pool, _))| {
+            snapshot.bitmaps.active_pools.contains(pool.0)
+                && read_v4_slot0(&results, index).is_err()
+        })
+        .map(|(index, _)| index)
+        .collect();
+    retry_failed_reads(client, header, &requests, &mut results, &failed).await?;
     Ok(PrefetchedV4Fees { rows, results })
+}
+
+fn read_v4_slot0(
+    results: &[hpm_rpc::MulticallResult],
+    index: usize,
+) -> Result<super::uni_v4_abi::getSlot0Return, super::PassOneFailure> {
+    native::read::<super::uni_v4_abi::getSlot0Call>(results, index, "UniV4.getSlot0")
 }
 
 pub(crate) fn build_v4_fee_deltas(
@@ -2353,12 +2473,7 @@ pub(crate) fn build_v4_fee_deltas(
                 .copied()
                 .or_else(|| table.clmm.replay_fee_ppm(row)),
         };
-        let next = native::read::<super::uni_v4_abi::getSlot0Call>(
-            &prefetched.results,
-            index,
-            "UniV4.getSlot0",
-        )
-        .and_then(|slot| {
+        let next = read_v4_slot0(&prefetched.results, index).and_then(|slot| {
             let (lp_fee, protocol_fees) = super::decode_v4_fees(&key, &slot, admission)?;
             Ok(ExtendedPoolState::UniV4Fees {
                 lp_fee,
@@ -2376,18 +2491,6 @@ pub(crate) fn build_v4_fee_deltas(
         }
     }
     Ok(deltas)
-}
-
-pub(crate) async fn refresh_v4_fees(
-    client: &ErpcClient,
-    header: &SnapshotHeader,
-    snapshot: &PoolSnapshot,
-    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
-    configured_view: Option<Address>,
-) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
-    let prefetched =
-        prefetch_v4_fees(client, header, snapshot, refresh_meta, configured_view).await?;
-    build_v4_fee_deltas(snapshot, prefetched)
 }
 
 fn previous_empty_columns(snapshot: &PoolSnapshot) -> u64 {
