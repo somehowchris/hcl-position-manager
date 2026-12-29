@@ -646,12 +646,24 @@ impl StateStore {
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
-            // A re-split can create new matches. Never plan releases across another op.
-            let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
-            for group in ops.chunk_by(|a, b| is_release(a) && is_release(b)) {
+            // A re-split can create new matches for a release. Never plan across another kind.
+            for group in
+                ops.chunk_by(|a, b| core::mem::discriminant(a) == core::mem::discriminant(b))
+            {
                 // Short runs avoid building a lookup and rereading the selected rows.
-                if group.len() >= 4 && try_release_batch(txn, &scope, group, policies)? {
-                    continue;
+                if group.len() >= 4 {
+                    let applied = match group.first() {
+                        Some(StateOp::ReleaseEarmarks { .. }) => {
+                            try_release_batch(txn, &scope, group, policies)?
+                        }
+                        Some(StateOp::ResplitEarmarks { .. }) => {
+                            try_resplit_batch(txn, &scope, group, policies)?
+                        }
+                        _ => false,
+                    };
+                    if applied {
+                        continue;
+                    }
                 }
                 for op in group {
                     apply_op(txn, &scope, op, policies)?;
@@ -2118,10 +2130,12 @@ fn apply_op(
             .chains()
             .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource)),
         StateOp::ResplitEarmarks { policy, from, to } => {
-            let target = policies
-                .get(policy)
-                .ok_or_else(|| policy_refused(policy, PolicyRefusal::NotDesired))?;
-            resplit(txn, scope, target, *from, *to)
+            let target = resplit_target(policies, policy, *from, *to)?;
+            let mut earmarks = EarmarkTables::open(txn)?;
+            let selected = unspent_earmarks(&earmarks, scope, |record| {
+                record.policy == target.name && record.policy_id == *from
+            })?;
+            resplit_rows(&mut earmarks, scope, target, selected)
         }
         StateOp::ReleaseEarmarks { policy, reason } => {
             let released = released_sources(policy, reason, policies)?;
@@ -2242,7 +2256,6 @@ fn try_release_batch(
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
     let mut targets = BTreeMap::new();
-    let mut ordered = Vec::new();
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
@@ -2250,18 +2263,42 @@ fn try_release_batch(
         let Ok(released) = released_sources(policy, reason, policies) else {
             return Ok(false);
         };
-        targets
-            .entry((policy.as_str(), released))
-            .or_insert_with(|| {
-                let index = ordered.len();
-                ordered.push(Vec::new());
-                index
-            });
+        let index = targets.len();
+        targets.entry((policy.as_str(), released)).or_insert(index);
     }
 
-    // Keep only primary keys, in scan order within each target. In this transaction
-    // no other writer can change them, and each row belongs to at most one target.
     let mut earmarks = EarmarkTables::open(txn)?;
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), |record| {
+        let policy = record.policy.as_str();
+        let released = if policies.contains_key(policy) {
+            Released::Source(&record.source)
+        } else {
+            Released::All
+        };
+        targets.get(&(policy, released)).copied()
+    })?
+    else {
+        return Ok(false);
+    };
+    drop(targets);
+    for key in ordered.into_iter().flatten() {
+        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
+        let left = remaining(&row.record)?;
+        release_row(&mut earmarks, scope, row, left)?;
+    }
+    Ok(true)
+}
+
+/// Collect primary keys for disjoint targets, in scan order within each target.
+/// No other writer can change them in this transaction. On inconsistent rows,
+/// defer to individual scans so each operation checks only its own matches.
+fn batch_earmark_keys(
+    earmarks: &EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    count: usize,
+    target: impl Fn(&EarmarkRecord) -> Option<usize>,
+) -> Result<Option<Vec<Vec<EarmarkKey>>>, StateError> {
+    let mut ordered = vec![Vec::new(); count];
     for chain in scope.chains() {
         let (first, last) = holder_earmark_bounds(chain, scope.holder);
         for entry in earmarks.active.range(&first..=&last)? {
@@ -2271,20 +2308,14 @@ fn try_release_batch(
             };
             let record = &row.record;
             if holder_earmark_key(row.holder, &record.key) != *idx_key.value() {
-                return Ok(false);
+                return Ok(None);
             }
-            let policy = record.policy.as_str();
-            let released = if policies.contains_key(policy) {
-                Released::Source(&record.source)
-            } else {
-                Released::All
-            };
-            if let Some(&index) = targets.get(&(policy, released)) {
+            if let Some(index) = target(record) {
                 let Some(keys) = ordered.get_mut(index) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let Ok(left) = remaining(record) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if left > 0 {
                     // A single harvest can give each target just one key. Avoid
@@ -2297,13 +2328,7 @@ fn try_release_batch(
             }
         }
     }
-    drop(targets);
-    for key in ordered.into_iter().flatten() {
-        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
-        let left = remaining(&row.record)?;
-        release_row(&mut earmarks, scope, row, left)?;
-    }
-    Ok(true)
+    Ok(Some(ordered))
 }
 
 /// Releases the unspent earmarks of `policy` that `released` covers to free inventory
@@ -2337,16 +2362,16 @@ fn release_row(
     earmarks.put_row(&row, prev_reserved)
 }
 
-/// Re-splits the unspent earmarks of `target`'s policy written by version `from` across the legs
-/// of `target`, which must be version `to` (DD-39). Each child row names its parent, so
-/// [`StateStore::verify_invariants`] checks that the children received what the parent re-split.
-fn resplit(
-    txn: &WriteTransaction,
-    scope: &OpScope<'_>,
-    target: &CompiledPolicy,
+/// Check the requested transition against the desired policy (DD-39).
+fn resplit_target<'a>(
+    policies: &'a BTreeMap<String, CompiledPolicy>,
+    policy: &str,
     from: PolicyId,
     to: PolicyId,
-) -> Result<(), StateError> {
+) -> Result<&'a CompiledPolicy, StateError> {
+    let target = policies
+        .get(policy)
+        .ok_or_else(|| policy_refused(policy, PolicyRefusal::NotDesired))?;
     let refused = |reason| policy_refused(&target.name, reason);
     if target.id != to {
         return Err(refused(PolicyRefusal::OtherVersion));
@@ -2354,20 +2379,86 @@ fn resplit(
     if from == to {
         return Err(refused(PolicyRefusal::SameVersion));
     }
+    Ok(target)
+}
+
+/// Each policy has one desired version. With matching names and distinct source
+/// and target versions, no child can match a later edit. A duplicate edit has
+/// no unreserved remainder left. Replay individually on aliases or invalid ops.
+fn try_resplit_batch(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<bool, StateError> {
+    let mut targets = BTreeMap::new();
+    let mut splits = Vec::new();
+    for op in group {
+        let StateOp::ResplitEarmarks { policy, from, to } = op else {
+            return Ok(false);
+        };
+        let Ok(target) = resplit_target(policies, policy, *from, *to) else {
+            return Ok(false);
+        };
+        if target.name != *policy {
+            return Ok(false);
+        }
+        targets.entry((policy.as_str(), *from)).or_insert_with(|| {
+            let index = splits.len();
+            splits.push((target, from));
+            index
+        });
+    }
+
+    let mut earmarks = EarmarkTables::open(txn)?;
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), |record| {
+        targets
+            .get(&(record.policy.as_str(), record.policy_id))
+            .copied()
+    })?
+    else {
+        return Ok(false);
+    };
+    drop(targets);
+    for ((target, from), keys) in splits.into_iter().zip(ordered) {
+        if keys.is_empty() {
+            continue;
+        }
+        let mut selected = Vec::with_capacity(keys.len());
+        for key in keys {
+            let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
+            // A malformed last part outside the active index can make an earlier
+            // child reuse this key. Match the current row just as a fresh scan would.
+            if row.record.policy != target.name || row.record.policy_id != *from {
+                continue;
+            }
+            let left = remaining(&row.record)?;
+            selected.push((row, left));
+        }
+        resplit_rows(&mut earmarks, scope, target, selected)?;
+    }
+    Ok(true)
+}
+
+/// Each child row names its parent, so [`StateStore::verify_invariants`] checks
+/// that the children received what the parent re-split.
+fn resplit_rows(
+    earmarks: &mut EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    target: &CompiledPolicy,
+    selected: Vec<(EarmarkRow, u128)>,
+) -> Result<(), StateError> {
+    let to = target.id;
     let shares: Vec<u128> = target
         .legs
         .iter()
         .map(|leg| u128::from(leg.share.raw()))
         .collect();
-    let mut earmarks = EarmarkTables::open(txn)?;
-    let selected = unspent_earmarks(&earmarks, scope, |record| {
-        record.policy == target.name && record.policy_id == from
-    })?;
     let mut parts = vec![0_u128; shares.len()];
     for (mut row, left) in selected {
         parts.fill(0);
         hpm_kernel::split_exact_u128(left, &shares, &mut parts)
-            .map_err(|_| refused(PolicyRefusal::SharesCannotSplit))?;
+            .map_err(|_| policy_refused(&target.name, PolicyRefusal::SharesCannotSplit))?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
         // The children copy the parent's receipt fields, never its spends or reservation.
         let spends = core::mem::take(&mut row.record.spent);

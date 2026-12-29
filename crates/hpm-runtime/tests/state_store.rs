@@ -1806,12 +1806,16 @@ fn compound_v2() -> BTreeMap<String, CompiledPolicy> {
     )])
 }
 
-fn resplit_op() -> StateOp {
+fn edit_policy(name: &str, from: u8, to: u8) -> StateOp {
     StateOp::ResplitEarmarks {
-        policy: "compound".into(),
-        from: policy_id(0x01),
-        to: policy_id(0x02),
+        policy: name.into(),
+        from: policy_id(from),
+        to: policy_id(to),
     }
+}
+
+fn resplit_op() -> StateOp {
+    edit_policy("compound", 1, 2)
 }
 
 #[test]
@@ -1895,6 +1899,197 @@ fn state_store_state_ops_resplit_earmarks_with_conservation() {
         }
     ));
     assert_eq!(error.diag_code(), DiagCode::E5038);
+}
+
+#[test]
+fn state_store_resplit_batch_preserves_parent_and_child_order() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    // The same receipt log has several old legs. Their children compete for
+    // part numbers, first by operation order, then by parent key within a version.
+    let parents = [
+        ("compound", 1),
+        ("other", 1),
+        ("compound", 3),
+        ("compound", 1),
+    ]
+    .into_iter()
+    .zip(0_u16..)
+    .map(|((name, version), leg)| EarmarkRecord {
+        policy_id: policy_id(version),
+        ..earmark(
+            earmark_key_of(source, 0, 1, leg),
+            name,
+            at,
+            101 + u128::from(leg),
+        )
+    })
+    .collect();
+    harvest(&store, source, HOLDER, at, parents);
+    let run = apply_run(run_id(0xa1), HOLDER, 0);
+    store.begin_run(&run).expect("run");
+    store
+        .reserve_earmarks(run.run, &[(earmark_key_of(source, 0, 1, 0), 10)])
+        .expect("reserve");
+    drop(store);
+
+    let mut desired = compound_v2();
+    desired.insert(
+        "other".into(),
+        CompiledPolicy {
+            name: "other".into(),
+            sources: Vec::new(),
+            ..policy(policy_id(2), &[7_500, 2_500])
+        },
+    );
+    let ops = [
+        edit_policy("compound", 3, 2),
+        edit_policy("other", 1, 2),
+        resplit_op(),
+        resplit_op(),
+        StateOp::ReleaseEarmarks {
+            policy: "other".into(),
+            reason: ReleaseReason::SourceRemoved {
+                source: position("vault"),
+            },
+        },
+    ];
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("identical starting stores");
+    let individual = reference.open();
+    for op in &ops {
+        individual
+            .apply_state_ops(run.run, std::slice::from_ref(op), &desired)
+            .expect("single op");
+    }
+    let expected = snapshot(&individual);
+    fixture
+        .open()
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("batch");
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), expected);
+    reopened
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("retry");
+    assert_eq!(snapshot(&reopened), expected);
+    reopened.verify_invariants().expect("conserved");
+    for store in [&reopened, &individual] {
+        store
+            .drop_reorged(Chain::Base, block_hash(at))
+            .expect("reorg");
+        store.verify_invariants().expect("valid after reorg");
+    }
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    assert_eq!(snapshot(&reopened).earmarks, Vec::new());
+}
+
+#[test]
+fn state_store_resplit_batch_reports_first_failure_and_rolls_back() {
+    let (fixture, store, run) = state_ops_store();
+    let before = snapshot(&store);
+    let mut desired = compound_v2();
+    desired.insert(
+        "retired".into(),
+        CompiledPolicy {
+            name: "retired".into(),
+            ..policy(policy_id(2), &[])
+        },
+    );
+    // The first valid edit writes children before the next edit fails.
+    for (last, reason) in [
+        (resplit_op(), PolicyRefusal::SharesCannotSplit),
+        (edit_policy("compound", 2, 2), PolicyRefusal::SameVersion),
+        (edit_policy("compound", 3, 3), PolicyRefusal::OtherVersion),
+        (edit_policy("missing", 1, 2), PolicyRefusal::NotDesired),
+    ] {
+        let mut ops = [
+            resplit_op(),
+            edit_policy("retired", 1, 2),
+            resplit_op(),
+            last,
+        ];
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &desired),
+            Err(StateError::PolicyOp { policy, reason: PolicyRefusal::SharesCannotSplit }) if policy == "retired"
+        ));
+        ops.rotate_right(1);
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &desired),
+            Err(StateError::PolicyOp { reason: actual, .. }) if actual == reason
+        ));
+    }
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), before);
+}
+
+#[test]
+fn state_store_resplit_batch_rechecks_the_version_under_a_reused_key() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = earmark_key_of(source, 0, 1, 0);
+    let later = EarmarkKey { part: 1, ..key };
+    let first = earmark(earmark_key_of(source, 0, 1, 1), "compound", at, 100);
+    let mut second = earmark(later, "compound", at, 200);
+    second.policy_id = policy_id(3);
+    harvest(&store, source, HOLDER, at, vec![first, second]);
+    let run = apply_run(run_id(0xa1), HOLDER, 0);
+    store.begin_run(&run).expect("run");
+    drop(store);
+
+    // A damaged tail outside the active index reports part 0 at part 2. The
+    // existing next-part lookup therefore gives the first child part 1, which
+    // the second edit had selected. A fresh scan would skip that new child.
+    let wrong = earmark(key, "compound", at, 1);
+    overwrite_earmark(&fixture, &EarmarkKey { part: 2, ..key }, &wrong);
+    let ops = [
+        resplit_op(),
+        edit_policy("compound", 3, 2),
+        resplit_op(),
+        resplit_op(),
+    ];
+    let desired = BTreeMap::from([("compound".to_owned(), policy(policy_id(2), &[10_000]))]);
+    let store = fixture.open();
+    store
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("batch");
+    let child = earmark_of(&store, &later);
+    assert_eq!(child.policy_id, policy_id(2));
+    assert_eq!(child.received, 100);
+    assert_eq!(child.spent, Vec::new());
+}
+
+#[test]
+fn state_store_resplit_alias_can_select_children_from_an_earlier_edit() {
+    let (_fixture, store, run) = state_ops_store();
+    let mut desired = compound_v2();
+    // The scalar path selects by the compiled name, even when the map key differs.
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let ops = [
+        resplit_op(),
+        edit_policy("alias", 2, 3),
+        resplit_op(),
+        resplit_op(),
+    ];
+    store
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("alias");
+    let rows = snapshot(&store).earmarks;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.policy_id == policy_id(3))
+            .map(|row| row.received)
+            .sum::<u128>(),
+        600 + 401 + 50,
+        "the alias must see both new children and pre-existing version 2 rows"
+    );
+    store
+        .verify_invariants()
+        .expect("conserved across both edits");
 }
 
 #[test]
@@ -2203,23 +2398,25 @@ fn detach(index: u32) -> StateOp {
     }
 }
 
-/// Each completed harvest leaves one earmark per source. The next run reserves
-/// part of the first row, which must remain active even after a release.
-fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
-    let fixture = Fixture::new();
-    let store = fixture.open();
+/// Each completed harvest leaves one earmark per source for the next run.
+fn policy_harvests(
+    store: &StateStore,
+    sources: u32,
+    harvests: u8,
+    policy_name: impl Fn(u32) -> String,
+) -> RunId {
     for round in 1..=harvests {
         let run = apply_run(run_id(round), HOLDER, 1);
         let at = PLAN_BLOCK + u64::from(round);
         let earmarks = (0..sources)
             .map(|i| EarmarkRecord {
                 source: vault(i),
-                ..earmark(earmark_key_of(run.run, 0, i, 0), "compound", at, 1_000)
+                ..earmark(earmark_key_of(run.run, 0, i, 0), &policy_name(i), at, 1_000)
             })
             .collect();
         store.begin_run(&run).expect("harvest begins");
         land(
-            &store,
+            store,
             &run,
             0,
             PendingKind::Harvest {
@@ -2239,10 +2436,18 @@ fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
         .blocks
         .insert(Chain::Base, block(PLAN_BLOCK + u64::from(harvests) + 1));
     store.begin_run(&run).expect("run begins");
+    run.run
+}
+
+/// The partial reservation keeps the first row active even after a release.
+fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = policy_harvests(&store, sources, harvests, |_| "compound".into());
     store
-        .reserve_earmarks(run.run, &[(earmark_key_of(run_id(1), 0, 0, 0), 100)])
+        .reserve_earmarks(run, &[(earmark_key_of(run_id(1), 0, 0, 0), 100)])
         .expect("partial reservation");
-    (fixture, run.run)
+    (fixture, run)
 }
 
 proptest! {
@@ -2465,6 +2670,65 @@ fn state_store_release_batch_preserves_scan_errors_on_late_matches() {
     ));
 }
 
+/// Time only the first write and identical retry on a fresh copy of the seed.
+fn time_state_ops(
+    seed: &Fixture,
+    run: RunId,
+    ops: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> [u128; 2] {
+    let fixture = Fixture::new();
+    std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
+    let store = fixture.open();
+    let mut times = [0; 2];
+    for time in &mut times {
+        let start = std::time::Instant::now();
+        store
+            .apply_state_ops(run, ops, policies)
+            .expect("state ops");
+        *time = start.elapsed().as_nanos();
+    }
+    drop(store);
+    fixture.open().verify_invariants().expect("conservation");
+    times
+}
+
+#[test]
+#[ignore = "empirical re-split benchmark"]
+fn bench_state_store_resplit_batches() {
+    for (count, harvests) in [
+        (1, 1),
+        (1, 16),
+        (2, 4),
+        (3, 4),
+        (4, 1),
+        (4, 4),
+        (8, 4),
+        (8, 16),
+        (64, 16),
+        (256, 4),
+    ] {
+        let seed = Fixture::new();
+        let name = |i| format!("policy{i}");
+        let run = policy_harvests(&seed.open(), count, harvests, name);
+        let mut desired = BTreeMap::new();
+        let mut ops = Vec::new();
+        for i in 0..count {
+            let mut target = policy(policy_id(2), &[7_500, 2_500]);
+            target.name = name(i);
+            target.sources = vec![vault(i)];
+            ops.push(edit_policy(&target.name, 1, 2));
+            desired.insert(target.name.clone(), target);
+        }
+        for trial in 0..=7 {
+            let [first_ns, retry_ns] = time_state_ops(&seed, run, &ops, &desired);
+            if trial > 0 {
+                println!("{count} {harvests} {trial} {first_ns} {retry_ns}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "empirical release benchmark"]
 fn bench_state_store_release_batches() {
@@ -2475,21 +2739,8 @@ fn bench_state_store_release_batches() {
         let policies = BTreeMap::from([("compound".to_owned(), desired)]);
         let ops: Vec<_> = (0..removed).map(detach).collect();
         for trial in 0..=15 {
-            let fixture = Fixture::new();
-            std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
-            let store = fixture.open();
-            let mut times = [0; 2];
-            for time in &mut times {
-                let start = std::time::Instant::now();
-                store
-                    .apply_state_ops(run, &ops, &policies)
-                    .expect("release");
-                *time = start.elapsed().as_nanos();
-            }
-            drop(store);
-            fixture.open().verify_invariants().expect("conservation");
+            let [first_ns, retry_ns] = time_state_ops(&seed, run, &ops, &policies);
             if trial > 0 {
-                let [first_ns, retry_ns] = times;
                 println!("{sources} {removed} {trial} {first_ns} {retry_ns}");
             }
         }
