@@ -136,7 +136,28 @@ fn asks_for_a_shorter_range(packet: &ResponsePacket) -> bool {
         -32005 => error.message.to_string(),
         code => format!("error code {code}: {}", error.message),
     });
-    packet.is_error() && messages.all(|message| is_log_limit_error(&message))
+    packet.is_error() && messages.all(|message| names_too_large_a_range(&message))
+}
+
+/// As [`is_log_limit_error`], for a reply with the status of a rate limit. Digits such as `413`, or a
+/// limit per second, may then belong to the rate limit. Narrowing such a query would send many more.
+fn names_too_large_a_range(message: &str) -> bool {
+    const TOO_LARGE: [&str; 9] = [
+        "block range",
+        "max range",
+        "maximum range",
+        "allowed range",
+        "range too",
+        "query returned more than",
+        "too many results",
+        "response size exceeded",
+        "response too large",
+    ];
+    const PER_TIME: [&str; 4] = ["per second", "per minute", "/sec", "quota"];
+    let lower = message.to_ascii_lowercase();
+    is_log_limit_error(message)
+        && TOO_LARGE.iter().any(|text| lower.contains(text))
+        && !PER_TIME.iter().any(|text| lower.contains(text))
 }
 
 /// The delay in seconds that a refusal asks for. The form with a date is not supported.
@@ -343,6 +364,9 @@ mod tests {
             (-32005, "daily request count exceeded, request rate limited"),
             (429, "Too Many Requests"),
             (-32000, ""),
+            (-32000, "request limit reached, retry in 413ms"),
+            (-32000, "request count exceeds max per second"),
+            (-32000, "quota of block range queries per second reached"),
         ] {
             assert!(
                 !asks_for_a_shorter_range(&reply(&[throttled])),
