@@ -753,7 +753,7 @@ mod tests {
         let valid_fallbacks = [
             base.replace("\"1.0.0\"", "'1.0.0'"),
             base.replace("\"1.0.0\"", "\"\"\"1.0.0\"\"\""),
-            base.replace("\"1.0.0\"", "\"1.\\u0030.0\""),
+            base.replace("\"1.0.0\"", "\"1\\u002e0.0\""),
             base.replace("26514793", "26_514_793"),
             base.replace("[verified_blocks]", "[ verified_blocks ]"),
             base.replace("\"1.0.0\"", "\"1.0.0\" # comment with \"quotes\""),

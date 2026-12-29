@@ -2421,7 +2421,7 @@ mod zero_alloc_guard_parity_tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum GuardDetailsOutcomeClass {
-        Ok(DecodedGuardDetails),
+        Ok(Box<DecodedGuardDetails>),
         MissingGuard(DiagCode),
         InvalidCallSpec,
         OtherErr,
@@ -2431,7 +2431,7 @@ mod zero_alloc_guard_parity_tests {
         res: &Result<DecodedGuardDetails, LoweringError>,
     ) -> GuardDetailsOutcomeClass {
         match res {
-            Ok(details) => GuardDetailsOutcomeClass::Ok(details.clone()),
+            Ok(details) => GuardDetailsOutcomeClass::Ok(Box::new(details.clone())),
             Err(LoweringError::MissingMandatoryPostConditionGuard { code, .. }) => {
                 GuardDetailsOutcomeClass::MissingGuard(*code)
             }
@@ -2845,7 +2845,7 @@ mod zero_alloc_guard_parity_tests {
                 }],
                 staticCallIntAbsDiffGeChecks: vec![StaticCallIntAbsDiffGeCheck {
                     targetA: A1,
-                    callA: payload.clone(),
+                    callA: payload,
                     offA: 1,
                     targetB: A3,
                     callB: alloy_primitives::Bytes::from(vec![0xa5; len.saturating_add(5)]),

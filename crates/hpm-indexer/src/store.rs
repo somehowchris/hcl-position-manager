@@ -1835,6 +1835,8 @@ impl IndexerStore {
             chain_publish_locks: scc::HashMap::new(),
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
+            durable_snapshots: scc::HashMap::new(),
+            journal_windows: scc::HashMap::new(),
         })
     }
 
@@ -2972,7 +2974,7 @@ impl IndexerStore {
     ///   `RedbJournal`, log watermarks, or pending chain reset markers.
     /// - Callers buffer fetched headers, proven timestamp resolutions, and checkpoints in memory
     ///   and invoke this method ONLY after the live `R2-M6` canonicality barrier succeeds.
-    /// - Commits via [`Self::commit_durable_meta_write`] (`Durability::Immediate`), guaranteeing
+    /// - Commits via `Self::commit_durable_meta_write` (`Durability::Immediate`), guaranteeing
     ///   all-or-nothing rollback on abort/crash, zero orphaned secondary-index entries, and
     ///   promoting any earlier [`redb::Durability::None`] ephemeral cache writes in the same sync.
     ///

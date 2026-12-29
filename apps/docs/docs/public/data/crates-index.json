@@ -659,7 +659,7 @@
       ],
       "name": "hpm-exex-sentinel",
       "public_api_counts": {
-        "consts": 35,
+        "consts": 36,
         "enums": 33,
         "functions": 34,
         "structs": 78,
