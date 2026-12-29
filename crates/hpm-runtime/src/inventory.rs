@@ -95,15 +95,208 @@ fn account_reserves(account: &AccountDecl) -> impl Iterator<Item = (InventoryKey
 /// allocations on large portfolios.
 const BULK_BUILD_THRESHOLD: usize = 64;
 
-/// Maximum run count for which [`RunIndex`] scans linearly instead of building a `HashMap`.
-const LINEAR_RUN_SCAN_LEN: usize = 32;
-
-/// Maximum number of live `plan_block` lookups performed linearly before [`RunIndex`] lazily
-/// indexes a large run slice into a `HashMap`.
-const LINEAR_RUN_LOOKUP_LIMIT: usize = 4;
-
 /// Maximum unique open-run executables tracked on the stack with zero heap allocations.
 const STACK_OPEN_EXEC_CAP: usize = 16;
+
+/// Maximum distinct live `RunId` lookups and hold backfill patches tracked on the stack with zero
+/// heap allocations.
+const STACK_LIVE_RUN_CAP: usize = 16;
+
+/// Stack-resident 1024-bit Bloom filter over 32-byte cryptographic identifiers (`RunId` /
+/// `ExecutableId`), rejecting non-matching historical records in ~1 cycle with zero heap
+/// allocations and zero false negatives.
+#[derive(Clone, Copy, Default)]
+struct Bloom1024 {
+    words: [u64; 16],
+}
+
+impl Bloom1024 {
+    #[inline]
+    fn word_and_bit(id: B256) -> (usize, u64) {
+        let bytes = id.as_slice();
+        let a = bytes.first().copied().unwrap_or(0) ^ bytes.get(31).copied().unwrap_or(0);
+        let b = bytes.get(1).copied().unwrap_or(0) ^ bytes.get(30).copied().unwrap_or(0);
+        let word_idx = usize::from(b & 0x0f);
+        let bit = 1_u64.wrapping_shl(u32::from(a & 0x3f));
+        (word_idx, bit)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: B256) {
+        let (word_idx, bit) = Self::word_and_bit(id);
+        if let Some(word) = self.words.get_mut(word_idx) {
+            *word |= bit;
+        }
+    }
+
+    #[inline]
+    fn might_contain(&self, id: B256) -> bool {
+        let (word_idx, bit) = Self::word_and_bit(id);
+        self.words.get(word_idx).is_some_and(|w| (*w & bit) != 0)
+    }
+}
+
+/// Compact backfill descriptor linking a contiguous slice of `InFlight` holds pushed during the
+/// `pending` scan to the deduplicated slot of its `RunId` in [`NeededRuns`].
+#[derive(Clone, Copy)]
+struct HoldPatch {
+    hold_start: usize,
+    hold_len: usize,
+    run_slot: usize,
+    chain: Chain,
+}
+
+/// Stack-first storage for `HoldPatch` entries (zero heap allocations for `<= 16` live records).
+struct HoldPatches {
+    stack: [HoldPatch; STACK_LIVE_RUN_CAP],
+    stack_len: usize,
+    spilled: Option<Vec<HoldPatch>>,
+}
+
+impl HoldPatches {
+    const EMPTY_PATCH: HoldPatch = HoldPatch {
+        hold_start: 0,
+        hold_len: 0,
+        run_slot: 0,
+        chain: Chain::EthereumMainnet,
+    };
+
+    const fn new() -> Self {
+        Self {
+            stack: [Self::EMPTY_PATCH; STACK_LIVE_RUN_CAP],
+            stack_len: 0,
+            spilled: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, patch: HoldPatch) {
+        if let Some(vec) = &mut self.spilled {
+            vec.push(patch);
+        } else if let Some(slot) = self.stack.get_mut(self.stack_len) {
+            *slot = patch;
+            self.stack_len = self.stack_len.saturating_add(1);
+        } else {
+            let mut vec = Vec::with_capacity(STACK_LIVE_RUN_CAP.saturating_mul(2));
+            if let Some(prefix) = self.stack.get(..self.stack_len) {
+                vec.extend_from_slice(prefix);
+            }
+            vec.push(patch);
+            self.spilled = Some(vec);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[HoldPatch] {
+        self.spilled
+            .as_deref()
+            .unwrap_or_else(|| self.stack.get(..self.stack_len).unwrap_or(&[]))
+    }
+}
+
+/// Deduplicated set of live `RunId`s whose plan block must be resolved during the single scan of
+/// `records.runs`, preserving exact first-match (`or_insert`) precedence for duplicate `RunId`s.
+struct NeededRuns<'a> {
+    bloom: Bloom1024,
+    stack_ids: [RunId; STACK_LIVE_RUN_CAP],
+    stack_resolved: [Option<&'a ApplyRun>; STACK_LIVE_RUN_CAP],
+    len: usize,
+    spilled_ids: Option<HashMap<RunId, usize>>,
+    spilled_resolved: Vec<Option<&'a ApplyRun>>,
+    unresolved: usize,
+}
+
+impl<'a> NeededRuns<'a> {
+    const fn new() -> Self {
+        Self {
+            bloom: Bloom1024 { words: [0; 16] },
+            stack_ids: [RunId(B256::ZERO); STACK_LIVE_RUN_CAP],
+            stack_resolved: [None; STACK_LIVE_RUN_CAP],
+            len: 0,
+            spilled_ids: None,
+            spilled_resolved: Vec::new(),
+            unresolved: 0,
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, run_id: RunId) -> usize {
+        if let Some(map) = &mut self.spilled_ids {
+            if let Some(&slot) = map.get(&run_id) {
+                return slot;
+            }
+            let slot = self.spilled_resolved.len();
+            map.insert(run_id, slot);
+            self.spilled_resolved.push(None);
+            self.bloom.insert(run_id.0);
+            self.len = self.len.saturating_add(1);
+            self.unresolved = self.unresolved.saturating_add(1);
+            return slot;
+        }
+        if let Some(used) = self.stack_ids.get(..self.len)
+            && let Some(pos) = used.iter().position(|&id| id == run_id)
+        {
+            return pos;
+        }
+        if let Some(slot) = self.stack_ids.get_mut(self.len) {
+            *slot = run_id;
+            let idx = self.len;
+            self.len = self.len.saturating_add(1);
+            self.unresolved = self.unresolved.saturating_add(1);
+            self.bloom.insert(run_id.0);
+            return idx;
+        }
+        let mut map = HashMap::with_capacity(STACK_LIVE_RUN_CAP.saturating_mul(2));
+        if let Some(used) = self.stack_ids.get(..self.len) {
+            for (idx, &id) in used.iter().enumerate() {
+                map.insert(id, idx);
+            }
+        }
+        let new_slot = self.len;
+        map.insert(run_id, new_slot);
+        self.bloom.insert(run_id.0);
+        self.spilled_ids = Some(map);
+        self.spilled_resolved = vec![None; self.len.saturating_add(1)];
+        self.len = self.len.saturating_add(1);
+        self.unresolved = self.unresolved.saturating_add(1);
+        new_slot
+    }
+
+    #[inline]
+    fn observe_run(&mut self, run: &'a ApplyRun) {
+        if self.unresolved == 0 || !self.bloom.might_contain(run.run.0) {
+            return;
+        }
+        if let Some(map) = &self.spilled_ids {
+            if let Some(&slot) = map.get(&run.run)
+                && let Some(entry) = self.spilled_resolved.get_mut(slot)
+                && entry.is_none()
+            {
+                *entry = Some(run);
+                self.unresolved = self.unresolved.saturating_sub(1);
+            }
+        } else if let Some(used) = self.stack_ids.get(..self.len)
+            && let Some(slot) = used.iter().position(|&id| id == run.run)
+            && let Some(entry) = self.stack_resolved.get_mut(slot)
+            && entry.is_none()
+        {
+            *entry = Some(run);
+            self.unresolved = self.unresolved.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn plan_block(&self, slot: usize, chain: Chain) -> u64 {
+        let found = if self.spilled_ids.is_some() {
+            self.spilled_resolved.get(slot).copied().flatten()
+        } else {
+            self.stack_resolved.get(slot).copied().flatten()
+        };
+        found
+            .and_then(|run| run.artifact.blocks.get(&chain))
+            .map_or(0, |block| block.number)
+    }
+}
 
 /// The holds that the store's records put on inventory at the observed blocks.
 ///
@@ -116,82 +309,82 @@ const STACK_OPEN_EXEC_CAP: usize = 16;
 /// `OutstandingSafeTx` holds come with the Safe runtime (task 34.1).
 #[must_use]
 pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<InventoryHold> {
-    let mut open_exec_total: usize = 0;
+    let mut holds = Vec::new();
+    let mut needed_runs = NeededRuns::new();
+    let mut patches = HoldPatches::new();
+
+    // Pass 1 (`records.pending`): emit all `InFlight` holds in exact `pending` order and record
+    // only the `K` distinct live `RunId`s needing plan-block backfill (zero `runs` lookups here).
+    for record in &records.pending {
+        collect_in_flight_holds(record, observed, &mut needed_runs, &mut patches, &mut holds);
+    }
+
+    // Pass 2 (`records.runs` — EXACTLY ONE PASS): simultaneously resolve all `K` needed `RunId`s
+    // (preserving first-match precedence, Bloom-rejecting ~99.8% of historical runs in ~1 cycle)
+    // and collect open runs + open executables into stack array (spilling only if > 16).
     let mut first_open: Option<usize> = None;
     let mut last_open: usize = 0;
+    let mut stack_ids = [ExecutableId(B256::ZERO); STACK_OPEN_EXEC_CAP];
+    let mut stack_len: usize = 0;
+    let mut spilled_open: Option<HashSet<ExecutableId>> = None;
+    let mut open_bloom = Bloom1024::default();
+
     for (idx, run) in records.runs.iter().enumerate() {
+        needed_runs.observe_run(run);
         if is_open(&run.state) && !run.artifact.executables.is_empty() {
             if first_open.is_none() {
                 first_open = Some(idx);
             }
             last_open = idx;
-            open_exec_total = open_exec_total.saturating_add(run.artifact.executables.len());
+            track_open_executables(
+                run,
+                &mut stack_ids,
+                &mut stack_len,
+                &mut spilled_open,
+                &mut open_bloom,
+            );
         }
     }
 
-    let mut run_index = RunIndex::new(&records.runs);
-    let mut holds = Vec::new();
-
-    let Some(first_open_idx) = first_open else {
-        // Fast idle path: zero open runs with executables, so only live `InFlight` pending
-        // records can emit holds and no `written` tracking structure is needed.
-        for record in &records.pending {
-            push_in_flight_holds(record, &mut run_index, observed, &mut holds);
-        }
-        return holds;
-    };
-
-    let open_window = records.runs.get(first_open_idx..=last_open).unwrap_or(&[]);
-
-    // Track up to `STACK_OPEN_EXEC_CAP` unique open executables on the stack (zero heap allocs);
-    // spill to a `HashSet` sized to `open_exec_total` only if more than 16 unique open executables
-    // exist across open runs.
-    let mut stack_ids = [ExecutableId(B256::ZERO); STACK_OPEN_EXEC_CAP];
-    let mut stack_len: usize = 0;
-    let mut spilled: Option<HashSet<ExecutableId>> = None;
-
-    for run in open_window {
-        if !is_open(&run.state) {
-            continue;
-        }
-        for sealed in &run.artifact.executables {
-            if let Some(set) = &mut spilled {
-                set.insert(sealed.id);
-            } else if stack_ids
-                .get(..stack_len)
-                .is_some_and(|used| used.contains(&sealed.id))
-            {
-                // Already tracked in `stack_ids`.
-            } else if let Some(slot) = stack_ids.get_mut(stack_len) {
-                *slot = sealed.id;
-                stack_len = stack_len.saturating_add(1);
-            } else {
-                let mut set = HashSet::with_capacity(open_exec_total);
-                if let Some(used) = stack_ids.get(..stack_len) {
-                    set.extend(used.iter().copied());
+    // Backfill resolved `broadcast_block` values onto pending `InFlight` holds in O(live_records).
+    for patch in patches.as_slice() {
+        let block = needed_runs.plan_block(patch.run_slot, patch.chain);
+        if block != 0 {
+            let end = patch.hold_start.saturating_add(patch.hold_len);
+            if let Some(slice) = holds.get_mut(patch.hold_start..end) {
+                for hold in slice {
+                    if let InventoryHold::InFlight {
+                        broadcast_block, ..
+                    } = hold
+                    {
+                        *broadcast_block = block;
+                    }
                 }
-                set.insert(sealed.id);
-                spilled = Some(set);
             }
         }
     }
 
-    if let Some(unwritten) = spilled {
-        derive_holds_spilled(
+    let Some(first_open_idx) = first_open else {
+        return holds;
+    };
+    let open_window = records.runs.get(first_open_idx..=last_open).unwrap_or(&[]);
+
+    // Pass 3 (only when at least one open run has executables): mark written open executables
+    // with a 1-cycle Bloom pre-filter and early exit once all open executables are matched.
+    if let Some(unwritten) = spilled_open {
+        append_active_run_holds_spilled(
             &records.pending,
             open_window,
             unwritten,
-            &mut run_index,
-            observed,
+            open_bloom,
             &mut holds,
         );
     } else if let Some(id_slice) = stack_ids.get(..stack_len) {
-        derive_holds_stack(
+        append_active_run_holds_stack(
             &records.pending,
             open_window,
             id_slice,
-            &mut run_index,
-            observed,
+            open_bloom,
             &mut holds,
         );
     }
@@ -199,14 +392,47 @@ pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<In
     holds
 }
 
-/// Single-pass `InFlight` + `ActiveRun` hold derivation using a stack-resident written bitmap for
-/// up to [`STACK_OPEN_EXEC_CAP`] unique open executables (zero heap allocations for tracking).
-fn derive_holds_stack(
+#[inline]
+fn track_open_executables(
+    run: &ApplyRun,
+    stack_ids: &mut [ExecutableId; STACK_OPEN_EXEC_CAP],
+    stack_len: &mut usize,
+    spilled: &mut Option<HashSet<ExecutableId>>,
+    bloom: &mut Bloom1024,
+) {
+    for sealed in &run.artifact.executables {
+        bloom.insert(sealed.id.0);
+        if let Some(set) = spilled {
+            set.insert(sealed.id);
+        } else if stack_ids
+            .get(..*stack_len)
+            .is_some_and(|used| used.contains(&sealed.id))
+        {
+            // Already tracked in `stack_ids`.
+        } else if let Some(slot) = stack_ids.get_mut(*stack_len) {
+            *slot = sealed.id;
+            *stack_len = stack_len.saturating_add(1);
+        } else {
+            let mut set = HashSet::with_capacity(
+                STACK_OPEN_EXEC_CAP
+                    .saturating_add(run.artifact.executables.len())
+                    .saturating_mul(2),
+            );
+            if let Some(used) = stack_ids.get(..*stack_len) {
+                set.extend(used.iter().copied());
+            }
+            set.insert(sealed.id);
+            *spilled = Some(set);
+        }
+    }
+}
+
+/// Appends `ActiveRun` holds using a stack-resident written bitmap and 1024-bit Bloom pre-filter.
+fn append_active_run_holds_stack(
     pending: &[PendingRecord],
     open_window: &[ApplyRun],
     id_slice: &[ExecutableId],
-    run_index: &mut RunIndex<'_>,
-    observed: &ObservedState,
+    bloom: Bloom1024,
     holds: &mut Vec<InventoryHold>,
 ) {
     let stack_len = id_slice.len();
@@ -214,23 +440,24 @@ fn derive_holds_stack(
     let mut matched: usize = 0;
     if let Some(written_slice) = stack_written.get_mut(..stack_len) {
         for record in pending {
-            if matches!(record.state, PendingState::Abandoned) {
+            if matches!(record.state, PendingState::Abandoned)
+                || !bloom.might_contain(record.executable.0)
+            {
                 continue;
             }
-            if matched < stack_len
-                && let Some(pos) = id_slice.iter().position(|&id| id == record.executable)
+            if let Some(pos) = id_slice.iter().position(|&id| id == record.executable)
                 && let Some(is_written) = written_slice.get_mut(pos)
                 && !*is_written
             {
                 *is_written = true;
                 matched = matched.saturating_add(1);
+                if matched == stack_len {
+                    return;
+                }
             }
-            push_in_flight_holds(record, run_index, observed, holds);
         }
     }
-    if matched < stack_len
-        && let Some(written_slice) = stack_written.get(..stack_len)
-    {
+    if let Some(written_slice) = stack_written.get(..stack_len) {
         for run in open_window {
             if is_open(&run.state) {
                 push_active_run_holds(
@@ -248,83 +475,43 @@ fn derive_holds_stack(
     }
 }
 
-/// Single-pass `InFlight` + `ActiveRun` hold derivation using a scoped `HashSet` of open
-/// executables when open runs hold more than [`STACK_OPEN_EXEC_CAP`] unique executables.
-fn derive_holds_spilled(
+/// Appends `ActiveRun` holds using a scoped `HashSet` and 1024-bit Bloom pre-filter when open
+/// runs hold more than [`STACK_OPEN_EXEC_CAP`] unique executables.
+fn append_active_run_holds_spilled(
     pending: &[PendingRecord],
     open_window: &[ApplyRun],
     mut unwritten: HashSet<ExecutableId>,
-    run_index: &mut RunIndex<'_>,
-    observed: &ObservedState,
+    bloom: Bloom1024,
     holds: &mut Vec<InventoryHold>,
 ) {
     for record in pending {
-        if matches!(record.state, PendingState::Abandoned) {
+        if matches!(record.state, PendingState::Abandoned)
+            || !bloom.might_contain(record.executable.0)
+        {
             continue;
         }
-        if !unwritten.is_empty() {
-            unwritten.remove(&record.executable);
+        if unwritten.remove(&record.executable) && unwritten.is_empty() {
+            return;
         }
-        push_in_flight_holds(record, run_index, observed, holds);
     }
-    if !unwritten.is_empty() {
-        for run in open_window {
-            if is_open(&run.state) {
-                push_active_run_holds(run, |id| unwritten.contains(&id), holds);
-            }
+    for run in open_window {
+        if is_open(&run.state) {
+            push_active_run_holds(run, |id| unwritten.contains(&id), holds);
         }
     }
 }
 
-/// Lazy lookup table over a snapshot's runs preserving first-match (`or_insert`) precedence.
-struct RunIndex<'a> {
-    runs: &'a [ApplyRun],
-    lookups: usize,
-    by_id: Option<HashMap<RunId, &'a ApplyRun>>,
-}
-
-impl<'a> RunIndex<'a> {
-    const fn new(runs: &'a [ApplyRun]) -> Self {
-        Self {
-            runs,
-            lookups: 0,
-            by_id: None,
-        }
-    }
-
-    /// Returns the plan block of `run_id` on `chain`, or `0` if the run or chain block is absent.
-    /// Matches the first occurrence of `run_id` in `self.runs` in both linear and indexed modes.
-    fn plan_block(&mut self, run_id: RunId, chain: Chain) -> u64 {
-        let run = if let Some(index) = &self.by_id {
-            index.get(&run_id).copied()
-        } else if self.runs.len() <= LINEAR_RUN_SCAN_LEN || self.lookups < LINEAR_RUN_LOOKUP_LIMIT {
-            self.lookups = self.lookups.saturating_add(1);
-            self.runs.iter().find(|run| run.run == run_id)
-        } else {
-            let mut index = HashMap::with_capacity(self.runs.len());
-            for run in self.runs {
-                let _ = index.entry(run.run).or_insert(run);
-            }
-            let found = index.get(&run_id).copied();
-            self.by_id = Some(index);
-            found
-        };
-        run.and_then(|found| found.artifact.blocks.get(&chain))
-            .map_or(0, |block| block.number)
-    }
-}
-
-/// Appends the `InFlight` holds of one pending record directly into `holds`.
-///
-/// Skips terminal/abandoned states and empty `spends` without resolving `plan_block` or
-/// allocating.
-fn push_in_flight_holds(
+/// Appends the `InFlight` holds of one pending record directly into `holds` and registers a
+/// deferred `RunId` backfill patch when `broadcast_block` comes from `records.runs`.
+#[inline]
+fn collect_in_flight_holds(
     record: &PendingRecord,
-    run_index: &mut RunIndex<'_>,
     observed: &ObservedState,
+    needed_runs: &mut NeededRuns<'_>,
+    patches: &mut HoldPatches,
     holds: &mut Vec<InventoryHold>,
 ) {
-    let broadcast_block = match record.state {
+    let (broadcast_block, needs_run_block) = match record.state {
         PendingState::Settled { .. }
         | PendingState::Reverted { .. }
         | PendingState::Dropped { .. }
@@ -335,13 +522,13 @@ fn push_in_flight_holds(
             if record.spends.is_empty() {
                 return;
             }
-            exported_at_block
+            (exported_at_block, false)
         }
         PendingState::Written { .. } | PendingState::Broadcast { .. } => {
             if record.spends.is_empty() {
                 return;
             }
-            run_index.plan_block(record.run, record.chain)
+            (0, true)
         }
         PendingState::Included {
             block, block_hash, ..
@@ -355,9 +542,10 @@ fn push_in_flight_holds(
             if reflected {
                 return;
             }
-            run_index.plan_block(record.run, record.chain)
+            (0, true)
         }
     };
+    let hold_start = holds.len();
     holds.reserve(record.spends.len());
     for &(asset, amount) in &record.spends {
         holds.push(InventoryHold::InFlight {
@@ -365,6 +553,15 @@ fn push_in_flight_holds(
             key: inventory_key(record.chain, record.holder, asset),
             amount,
             broadcast_block,
+        });
+    }
+    if needs_run_block {
+        let run_slot = needed_runs.intern(record.run);
+        patches.push(HoldPatch {
+            hold_start,
+            hold_len: record.spends.len(),
+            run_slot,
+            chain: record.chain,
         });
     }
 }
@@ -1470,5 +1667,78 @@ mod tests {
             1,
             "expected only the unreflected reorged Included hold"
         );
+    }
+
+    #[test]
+    fn derive_holds_parity_spill_over_16_live_run_ids_missing_and_bloom_collisions() {
+        let asset = synth_asset(Chain::Base, 1);
+        let (observed, _, _, _) = build_workload(2, 0);
+        let (mut runs, mut pending) = build_settled_history(120, asset);
+
+        // 24 distinct live RunIds (> STACK_LIVE_RUN_CAP = 16) forcing both NeededRuns and
+        // HoldPatches spill paths, including:
+        // - 20 runs present in `runs` (2 with duplicate RunIds to verify first-match precedence)
+        // - 4 missing RunIds (must backfill broadcast_block = 0)
+        // - Crafted RunIds/ExecutableIds sharing the exact same Bloom1024 bucket (bytes 0,1,30,31)
+        for idx in 0_u8..24 {
+            let raw = [
+                0x42, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0x11, 0x22,
+            ];
+            let run_id = RunId(B256::from(raw));
+            let exec_id = ExecutableId(B256::from(raw));
+
+            if idx < 20 {
+                runs.push(synth_apply_run_at_block(
+                    run_id,
+                    vec![synth_sealed(asset, exec_id, 0, 500)],
+                    if idx < 2 {
+                        RunState::Active
+                    } else {
+                        RunState::Finished
+                    },
+                    PLAN_BLOCK.saturating_add(u64::from(idx).saturating_add(1)),
+                ));
+                if idx < 2 {
+                    // Second duplicate with different block number must NOT override first match.
+                    runs.push(synth_apply_run_at_block(
+                        run_id,
+                        Vec::new(),
+                        RunState::Finished,
+                        999_999,
+                    ));
+                }
+            }
+            let mut rec = synth_pending(
+                asset,
+                run_id,
+                exec_id,
+                if idx % 3 == 0 {
+                    PendingState::Written {
+                        signed_tx_hash: None,
+                    }
+                } else {
+                    PendingState::Broadcast {
+                        tx_hash: B256::repeat_byte(idx),
+                        nonce: u64::from(idx),
+                    }
+                },
+            );
+            rec.spends.push((asset, U256::from(100_u64)));
+            pending.push(rec);
+        }
+
+        let snapshot = StateSnapshot {
+            bindings: BTreeMap::new(),
+            earmarks: Vec::new(),
+            pending,
+            runs,
+        };
+        let holds = assert_derive_holds_parity(
+            "spill_24_live_runs_missing_and_bloom_collisions",
+            &snapshot,
+            &observed,
+        );
+        assert_eq!(holds.len(), 48, "24 live records x 2 spends = 48 holds");
     }
 }
