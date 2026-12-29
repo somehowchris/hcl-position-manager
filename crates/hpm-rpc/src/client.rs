@@ -6265,16 +6265,19 @@ enum MulticallWaveOutcome {
     },
 }
 
-fn split_owned_chunks<T>(mut items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
+fn split_owned_chunks<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
     let cap = chunk_size.max(1);
-    let mut chunks = Vec::with_capacity(items.len().div_ceil(cap));
-    while !items.is_empty() {
-        let take = items.len().min(cap);
-        let tail = items.split_off(take);
-        chunks.push(items);
-        items = tail;
+    let chunk_count = items.len().div_ceil(cap);
+    if chunk_count == 1 {
+        return vec![items];
     }
-    chunks
+
+    // Move each leader once. Splitting off the remaining tail repeatedly would
+    // copy it and leave each preceding chunk holding the entire old allocation.
+    let mut items = items.into_iter();
+    (0..chunk_count)
+        .map(|_| items.by_ref().take(cap).collect())
+        .collect()
 }
 
 fn push_balanced_multicall_splits(
@@ -7195,9 +7198,10 @@ mod tests {
     use url::Url;
 
     use super::{
-        CodeCacheKey, ErpcClient, NONCE_CONCURRENT_PROBE_COUNT, TIMESTAMP_NARROW_MIDPOINT_PROBES,
-        TIMESTAMP_WIDE_MIDPOINT_PROBES, TimestampProbeStrategy, k_ary_midpoint_timestamp_probes,
-        k_ary_nonce_probes, next_timestamp_probe, push_balanced_multicall_splits,
+        CodeCacheKey, ErpcClient, MAX_CODE_JSON_RPC_BATCH_SIZE, NONCE_CONCURRENT_PROBE_COUNT,
+        TIMESTAMP_NARROW_MIDPOINT_PROBES, TIMESTAMP_WIDE_MIDPOINT_PROBES, TimestampProbeStrategy,
+        k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, next_timestamp_probe,
+        push_balanced_multicall_splits, split_owned_chunks,
     };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
     use crate::types::RpcError;
@@ -7977,6 +7981,47 @@ mod tests {
         assert!(
             matches!(err, RpcError::BlockNotFound { .. }),
             "single-block range above target must return BlockNotFound"
+        );
+    }
+
+    #[test]
+    fn split_owned_chunks_preserves_batch_boundaries_and_reuses_a_single_chunk() {
+        assert_eq!(split_owned_chunks::<u8>(Vec::new(), 0).len(), 0);
+        assert_eq!(split_owned_chunks(vec![1, 2], 0), [vec![1], vec![2]]);
+        assert_eq!(
+            split_owned_chunks(vec![1, 2, 3, 4], 2),
+            [vec![1, 2], vec![3, 4]]
+        );
+        assert_eq!(split_owned_chunks(vec![1, 2, 3], 2), [vec![1, 2], vec![3]]);
+
+        for cap in [3, usize::MAX] {
+            let items = vec![1, 2, 3];
+            let ptr = items.as_ptr();
+            let chunks = split_owned_chunks(items, cap);
+            assert_eq!(chunks, [vec![1, 2, 3]]);
+            assert_eq!(chunks.first().map(Vec::as_ptr), Some(ptr));
+        }
+    }
+
+    #[test]
+    fn split_owned_chunks_keeps_move_only_leaders_in_order_with_linear_capacity() {
+        struct Leader(usize);
+
+        let count = 16_384;
+        let leaders = (0..count).map(Leader).collect();
+        let chunks = split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE);
+        assert_eq!(chunks.len(), count.div_ceil(MAX_CODE_JSON_RPC_BATCH_SIZE));
+        let capacity = chunks.iter().map(Vec::capacity).sum::<usize>();
+        assert!(
+            capacity <= 2 * count,
+            "retained {capacity} slots for {count} leaders"
+        );
+        assert!(
+            chunks
+                .into_iter()
+                .flatten()
+                .map(|leader| leader.0)
+                .eq(0..count)
         );
     }
 
