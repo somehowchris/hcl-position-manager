@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { EditorState, Text } from "@codemirror/state";
 import type { HclDiagnosticItem } from "@/lib/api/types";
 import { buildLineStarts, lineColFromStarts, toCmDiagnostics } from "./cm6Extensions";
 import type { IntelDiagnosticDto } from "./types";
 import { lineColToUtf16Offset, spanFromUtf16 } from "./utf16";
 
-test("lineColFromStarts matches lineColToUtf16Offset across 1,500+ edge-case tuples", () => {
+const serverDiag: HclDiagnosticItem = {
+  id: "srv",
+  code: "E1001",
+  severity: "error",
+  message: "diag",
+  help: "",
+  line: 1,
+  col: 1,
+  length: 1,
+};
+
+test("Text and string indexes match lineColToUtf16Offset across 1,500+ edge-case tuples", () => {
   const docs: readonly string[] = [
     "",
     "\n",
@@ -64,9 +76,13 @@ test("lineColFromStarts matches lineColToUtf16Offset across 1,500+ edge-case tup
   let checked = 0;
   for (const doc of docs) {
     const starts = buildLineStarts(doc);
+    const text = Text.of(doc.split("\n")); // Preserve literal CRLF for parity with the string.
     for (const line of lines) {
       for (const col of cols) {
         const expected = lineColToUtf16Offset(doc, line, col);
+        const [diag] = toCmDiagnostics(text, [], [{ ...serverDiag, line, col }]);
+        assert.equal(diag?.from, expected);
+        assert.equal(diag?.to, Math.min(expected + 1, doc.length));
         const actual = lineColFromStarts(doc, starts, line, col);
         if (Number.isNaN(expected)) {
           assert.ok(
@@ -86,6 +102,22 @@ test("lineColFromStarts matches lineColToUtf16Offset across 1,500+ edge-case tup
   }
 
   assert.ok(checked >= 1_500, `expected >= 1,500 checked edge-case tuples, got ${checked}`);
+});
+
+test("server diagnostics use each immutable Text line index without flattening it", (t) => {
+  const state = EditorState.create({ doc: "a\r\nbb\r\n" + "🧊\n".repeat(10_000) + "end" });
+  const edited = state.update({ changes: { from: 0, to: 4, insert: "aa\nb" } }).state;
+  const second = { ...serverDiag, line: 2 };
+  const last = { ...serverDiag, line: state.doc.lines };
+
+  for (const [doc, secondStart] of [[state.doc, 2], [edited.doc, 3]] as const) {
+    const flatten = t.mock.method(doc, "toString");
+    const lookup = t.mock.method(doc, "line");
+    const out = toCmDiagnostics(doc, [], [last, second, last]);
+    assert.deepEqual(out.map((d) => d.from), [doc.length - 3, secondStart]);
+    assert.equal(lookup.mock.callCount(), 2);
+    assert.equal(flatten.mock.callCount(), 0);
+  }
 });
 
 test("toCmDiagnostics produces identical spans, severities, and dedup for 0, 1, and many server diagnostics", () => {
@@ -200,6 +232,15 @@ test("toCmDiagnostics produces identical spans, severities, and dedup for 0, 1, 
 
   const multiOut = toCmDiagnostics(docText, liveDiags, manyServerDiags);
   assert.equal(multiOut.length, 4);
+  const doc = Text.of(docText.split("\n"));
+  const textOut = toCmDiagnostics(doc, liveDiags, manyServerDiags);
+  const summary = (d: (typeof multiOut)[number]) => [d.from, d.to, d.severity, d.message];
+  assert.deepEqual(textOut.map(summary), multiOut.map(summary));
+  const byteOnly = liveDiags.map((d) => ({
+    ...d,
+    span: { ...d.span, start_utf16: Number.NaN, end_utf16: Number.NaN },
+  }));
+  assert.deepEqual(toCmDiagnostics(doc, byteOnly, manyServerDiags).map(summary), multiOut.map(summary));
 
   const expectedServer = [
     {
