@@ -50,6 +50,27 @@ for (let i = 0; i < 6; i += 1) {
   HEX_VAL[0x61 + i] = 10 + i; // 'a'..'f'
 }
 
+interface Uint8ArrayWithHex extends Uint8Array {
+  toHex?: () => string;
+  setFromHex?: (hex: string) => { readonly read: number; readonly written: number };
+}
+
+interface Uint8ArrayConstructorWithHex {
+  fromHex?: (hex: string) => Uint8Array;
+}
+
+const HAS_NATIVE_TO_HEX =
+  typeof (Uint8Array.prototype as Uint8ArrayWithHex).toHex === "function";
+const HAS_NATIVE_SET_FROM_HEX =
+  typeof (Uint8Array.prototype as Uint8ArrayWithHex).setFromHex === "function";
+const NATIVE_FROM_HEX = (Uint8Array as unknown as Uint8ArrayConstructorWithHex).fromHex;
+const HAS_NATIVE_FROM_HEX = typeof NATIVE_FROM_HEX === "function";
+
+// Only use native ES2025 hex decode for >=256-byte payloads (512 hex chars) where C++ SIMD wins;
+// shorter inputs (32B hashes, 20B addresses, small calldata) stay faster on the inline JS LUT.
+const NATIVE_HEX_DECODE_MIN_BYTES = 256;
+const ZERO_PAD_18 = "000000000000000000";
+
 // Lowercase ASCII byte for valid hex chars ('A'..'F' folded to 'a'..'f'), 0 for invalid.
 const HEX_LOWER_ASCII = new Uint8Array(128);
 for (let i = 0; i < 10; i += 1) {
@@ -424,8 +445,26 @@ export function keccak256Bytes(input: Uint8Array): Uint8Array {
 }
 
 export function bytesToHex(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 0) return "0x";
+  if (HAS_NATIVE_TO_HEX) {
+    return `0x${(bytes as Uint8ArrayWithHex).toHex!()}`;
+  }
   let out = "0x";
-  for (let i = 0; i < bytes.length; i += 1) {
+  let i = 0;
+  const limit = len - 7;
+  for (; i < limit; i += 8) {
+    out +=
+      (HEX_LUT[bytes[i] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 1] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 2] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 3] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 4] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 5] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 6] ?? 0] ?? "00") +
+      (HEX_LUT[bytes[i + 7] ?? 0] ?? "00");
+  }
+  for (; i < len; i += 1) {
     out += HEX_LUT[bytes[i] ?? 0] ?? "00";
   }
   return out;
@@ -449,6 +488,23 @@ function decodeHexInto(
   dst: Uint8Array,
   dstOffset: number,
 ): void {
+  if (HAS_NATIVE_SET_FROM_HEX && byteLen >= NATIVE_HEX_DECODE_MIN_BYTES) {
+    const view =
+      dstOffset === 0 && dst.length === byteLen
+        ? dst
+        : dst.subarray(dstOffset, dstOffset + byteLen);
+    const payload = start === 0 ? hex : hex.slice(start);
+    let res: { readonly read: number; readonly written: number };
+    try {
+      res = (view as Uint8ArrayWithHex).setFromHex!(payload);
+    } catch {
+      throw new Error(`Invalid hex byte string: ${hex}`);
+    }
+    if (res.read !== payload.length || res.written !== byteLen) {
+      throw new Error(`Invalid hex byte string: ${hex}`);
+    }
+    return;
+  }
   for (let i = 0, p = start; i < byteLen; i += 1, p += 2) {
     const c1 = hex.charCodeAt(p);
     const c2 = hex.charCodeAt(p + 1);
@@ -469,6 +525,14 @@ export function hexToBytes(hex: string): Uint8Array {
     throw new Error(`Invalid hex byte string: ${hex}`);
   }
   const byteLen = hexLen >>> 1;
+  if (HAS_NATIVE_FROM_HEX && byteLen >= NATIVE_HEX_DECODE_MIN_BYTES) {
+    const payload = start === 0 ? hex : hex.slice(start);
+    try {
+      return NATIVE_FROM_HEX!(payload);
+    } catch {
+      throw new Error(`Invalid hex byte string: ${hex}`);
+    }
+  }
   const out = new Uint8Array(byteLen);
   decodeHexInto(hex, start, byteLen, out, 0);
   return out;
@@ -921,8 +985,45 @@ export function computeEip1559SigningHash(tx: Eip1559TxFields): string {
   return keccak256Hex(encodeUnsignedEip1559Payload(tx));
 }
 
+/**
+ * Scans an ASCII decimal string `weiStr` for digits `'0'..'9'` and returns the index of the
+ * first non-zero digit, `len` when all digits are `'0'` (or empty), or `-1` if any non-digit
+ * character requires the exact `BigInt` fallback (signed, whitespace, hex, or invalid strings).
+ */
+function scanUnsignedDecimalStart(weiStr: string): number {
+  const len = weiStr.length;
+  let firstNonZero = -1;
+  for (let i = 0; i < len; i += 1) {
+    const code = weiStr.charCodeAt(i);
+    if (code < 48 || code > 57) return -1;
+    if (firstNonZero === -1 && code !== 48) {
+      firstNonZero = i;
+    }
+  }
+  return firstNonZero === -1 ? len : firstNonZero;
+}
+
 /** Formats wei into an exact gwei string (e.g. `12000000` -> `"0.012 gwei"`, `2500000000` -> `"2.5 gwei"`). */
 export function formatWeiToGwei(weiStr: string): string {
+  const len = weiStr.length;
+  const firstNonZero = scanUnsignedDecimalStart(weiStr);
+  if (firstNonZero !== -1) {
+    if (firstNonZero === len) return "0 gwei";
+    const sigLen = len - firstNonZero;
+    let lastNonZero = len - 1;
+    const fracFloor = sigLen > 9 ? len - 9 : firstNonZero;
+    while (lastNonZero >= fracFloor && weiStr.charCodeAt(lastNonZero) === 48) {
+      lastNonZero -= 1;
+    }
+    if (sigLen > 9) {
+      const split = len - 9;
+      const whole = weiStr.slice(firstNonZero, split);
+      if (lastNonZero < split) return `${whole} gwei`;
+      return `${whole}.${weiStr.slice(split, lastNonZero + 1)} gwei`;
+    }
+    const pad = ZERO_PAD_18.slice(0, 9 - sigLen);
+    return `0.${pad}${weiStr.slice(firstNonZero, lastNonZero + 1)} gwei`;
+  }
   try {
     const wei = BigInt(weiStr);
     if (wei === 0n) return "0 gwei";
@@ -941,6 +1042,30 @@ export function formatWeiToGwei(weiStr: string): string {
  * NEVER truncates non-zero wei to `0.000000 ETH` (`1n` -> `"0.000000000000000001 ETH (1 wei)"`).
  */
 export function formatWeiToEth(weiStr: string): string {
+  const len = weiStr.length;
+  const firstNonZero = scanUnsignedDecimalStart(weiStr);
+  if (firstNonZero !== -1) {
+    if (firstNonZero === len) return "0 ETH";
+    const sigLen = len - firstNonZero;
+    let lastNonZero = len - 1;
+    const fracFloor = sigLen > 18 ? len - 18 : firstNonZero;
+    while (lastNonZero >= fracFloor && weiStr.charCodeAt(lastNonZero) === 48) {
+      lastNonZero -= 1;
+    }
+    if (sigLen > 18) {
+      const split = len - 18;
+      const whole = weiStr.slice(firstNonZero, split);
+      if (lastNonZero < split) return `${whole} ETH`;
+      return `${whole}.${weiStr.slice(split, lastNonZero + 1)} ETH`;
+    }
+    const pad = ZERO_PAD_18.slice(0, 18 - sigLen);
+    const frac = weiStr.slice(firstNonZero, lastNonZero + 1);
+    if (sigLen <= 12) {
+      const canonicalWei = firstNonZero === 0 ? weiStr : weiStr.slice(firstNonZero);
+      return `0.${pad}${frac} ETH (${canonicalWei} wei)`;
+    }
+    return `0.${pad}${frac} ETH`;
+  }
   try {
     const wei = BigInt(weiStr);
     if (wei === 0n) return "0 ETH";
