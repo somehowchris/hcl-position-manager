@@ -2538,6 +2538,54 @@ struct TxTransferEndpoints {
     inflows: Vec<(Address, Address)>,
 }
 
+impl TxTransferEndpoints {
+    fn for_each_swap_counterparty(mut self, mut record: impl FnMut(Address)) {
+        const DIRECT_SCAN_LIMIT: usize = 64;
+        // Each counterparty gets a set of transaction keys, so a run of identical
+        // outflows needs only one probe. Keep the direct scan when either side is small.
+        if self.outflows.len() >= DIRECT_SCAN_LIMIT {
+            self.outflows.dedup();
+        }
+        if self.outflows.len().min(self.inflows.len()) <= DIRECT_SCAN_LIMIT {
+            for &(cp, token) in &self.outflows {
+                if self
+                    .inflows
+                    .iter()
+                    .any(|&(other, asset)| other == cp && asset != token)
+                {
+                    record(cp);
+                }
+            }
+            return;
+        }
+
+        // Index each inflow at most once, stopping early on a hit. Some(token) means
+        // the counterparty has sent only that asset so far. None means at least two
+        // distinct assets, so one must differ from any outflow token.
+        let mut inflow_tokens = BTreeMap::new();
+        let mut unseen = self.inflows.iter();
+        for &(cp, token) in &self.outflows {
+            if inflow_tokens
+                .get(&cp)
+                .is_some_and(|&only| only != Some(token))
+            {
+                record(cp);
+                continue;
+            }
+            for &(other, asset) in unseen.by_ref() {
+                let only = inflow_tokens.entry(other).or_insert(Some(asset));
+                if *only != Some(asset) {
+                    *only = None;
+                }
+                if other == cp && asset != token {
+                    record(cp);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CounterpartySwapBatch {
     request: LogScanRequest,
@@ -2787,18 +2835,9 @@ fn collect_counterparty_swap_lookups(
         if footprint.dex_swaps.contains_key(&tx_key) {
             continue;
         }
-        for &(out_cp, out_tok) in &endpoints.outflows {
-            if endpoints
-                .inflows
-                .iter()
-                .any(|&(in_cp, in_tok)| in_cp == out_cp && in_tok != out_tok)
-            {
-                lookups
-                    .entry((tx_key.0, out_cp))
-                    .or_default()
-                    .insert(tx_key);
-            }
-        }
+        endpoints.for_each_swap_counterparty(|cp| {
+            lookups.entry((tx_key.0, cp)).or_default().insert(tx_key);
+        });
     }
     lookups
 }
@@ -3907,6 +3946,100 @@ mod tests {
             .map(|r| r.request.topics[0].as_ref().unwrap().len())
             .collect();
         assert_eq!(lengths, vec![64, 64, 2]);
+    }
+
+    #[test]
+    fn swap_counterparties_match_the_pair_scan() {
+        let addr = Address::repeat_byte;
+        let a = addr(10);
+        let b = addr(11);
+        for n in [0, 1, 32, 56, 57, 64, 128, 256] {
+            // Stop at an early hit, resume for a second token, then force a full
+            // miss. Subsequent matches must see the whole previously scanned prefix.
+            let mut endpoints = TxTransferEndpoints {
+                inflows: vec![(addr(5), b), (addr(2), a), (addr(3), b)],
+                outflows: vec![(addr(2), b), (addr(2), a), (addr(4), a)],
+            };
+            endpoints
+                .inflows
+                .extend(std::iter::repeat_n((addr(1), a), n));
+            endpoints
+                .inflows
+                .extend([(addr(2), b), (addr(5), a), (addr(5), b)]);
+            endpoints
+                .outflows
+                .extend(std::iter::repeat_n((addr(1), a), n));
+            endpoints
+                .outflows
+                .extend([(addr(5), b), (addr(3), b), (addr(3), a), (addr(2), a)]);
+            for i in (20..=u8::MAX).take(n) {
+                endpoints.inflows.push((addr(i), a));
+                endpoints
+                    .outflows
+                    .push((addr(i), if i % 2 == 0 { a } else { b }));
+            }
+
+            let mut expected = BTreeSet::new();
+            for &(cp, token) in &endpoints.outflows {
+                if endpoints
+                    .inflows
+                    .iter()
+                    .any(|&(other, asset)| other == cp && asset != token)
+                {
+                    expected.insert(cp);
+                }
+            }
+            let mut actual = BTreeSet::new();
+            endpoints.for_each_swap_counterparty(|cp| {
+                actual.insert(cp);
+            });
+            assert_eq!(actual, expected, "transfer count {n}");
+        }
+    }
+
+    #[test]
+    fn counterparty_lookups_require_metadata_and_skip_existing_swaps() {
+        let cp = Address::repeat_byte(1);
+        let hash = B256::repeat_byte(2);
+        let mut footprint = WalletLogFootprint::default();
+        for tx_index in 0..5 {
+            for (offset, direction, asset) in [
+                (0, InteractionDirection::Outflow, Address::repeat_byte(3)),
+                (1, InteractionDirection::Inflow, Address::repeat_byte(4)),
+            ] {
+                let log_index = tx_index * 2 + offset;
+                footprint.interactions.push(DiscoveredInteraction {
+                    block_number: 42,
+                    tx_hash: if tx_index == 4 { hash } else { B256::ZERO },
+                    tx_index,
+                    log_index,
+                    emitter: asset,
+                    protocol: ProtocolId::Weth,
+                    event_name: "ERC20.Transfer",
+                    direction,
+                    asset,
+                    amount: U256::from(1),
+                    token_id: None,
+                });
+                if (tx_index, offset) != (1, 0) && (tx_index, offset) != (2, 1) {
+                    footprint.erc20_transfer_meta.insert(
+                        (42, tx_index, log_index),
+                        TransferCounterpartyMeta {
+                            from: (offset == 1).then_some(cp),
+                            to: (offset == 0).then_some(cp),
+                        },
+                    );
+                }
+            }
+        }
+        footprint.dex_swaps.insert((42, B256::ZERO, 3), Vec::new());
+        assert_eq!(
+            collect_counterparty_swap_lookups(&footprint),
+            BTreeMap::from([(
+                (42, cp),
+                BTreeSet::from([(42, B256::ZERO, 0), (42, hash, 0)])
+            )])
+        );
     }
 
     #[test]
