@@ -1939,15 +1939,131 @@ fn token_id_to_asset(
 )]
 mod tests {
     use alloy_primitives::B256;
+    use core::num::NonZeroUsize;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use hpm_domain::BlockRef;
     use hpm_pool_state::{
         AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolLocator,
         PoolSnapshotHeader, TokenFlags, TokenMeta,
     };
     use proptest::collection::vec as prop_vec;
-    use proptest::prelude::{ProptestConfig, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, proptest};
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
 
     use super::*;
+
+    const MAX_REPLAY_TEST_WORKERS: usize = 12;
+
+    fn replay_test_workers(work_items: usize) -> usize {
+        std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_REPLAY_TEST_WORKERS)
+            .min(work_items.max(1))
+    }
+
+    fn run_proptest_lpt_parallel<S, W, F>(total_cases: u32, strategy: S, weight_of: W, check: F)
+    where
+        S: Strategy,
+        S::Value: Sync + core::fmt::Debug,
+        W: Fn(&S::Value) -> usize,
+        F: Fn(&S::Value) -> Result<(), String> + Sync,
+    {
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: total_cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let case_count = usize::try_from(total_cases).unwrap_or(0);
+        let mut trees: Vec<S::Tree> = Vec::with_capacity(case_count);
+        let mut values: Vec<S::Value> = Vec::with_capacity(case_count);
+        for _ in 0..case_count {
+            let tree = strategy
+                .new_tree(&mut runner)
+                .expect("proptest strategy rejected input");
+            values.push(tree.current());
+            trees.push(tree);
+        }
+
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|&a, &b| {
+            let wa = values.get(a).map_or(0, &weight_of);
+            let wb = values.get(b).map_or(0, &weight_of);
+            wb.cmp(&wa).then_with(|| a.cmp(&b))
+        });
+
+        let workers = replay_test_workers(order.len());
+        let next_pos = AtomicUsize::new(0);
+        let order_ref = order.as_slice();
+        let values_ref = values.as_slice();
+        let check_ref = &check;
+        let run_worker = || -> Vec<(usize, String)> {
+            let mut local_failures = Vec::new();
+            loop {
+                let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                let Some(&case_idx) = order_ref.get(pos) else {
+                    break;
+                };
+                let Some(val) = values_ref.get(case_idx) else {
+                    continue;
+                };
+                if let Err(err) = check_ref(val) {
+                    local_failures.push((case_idx, err));
+                }
+            }
+            local_failures
+        };
+
+        let failures: Vec<(usize, String)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            let mut merged = run_worker();
+            for handle in handles {
+                match handle.join() {
+                    Ok(batch) => merged.extend(batch),
+                    Err(_) => merged.push((usize::MAX, "proptest worker panicked".to_owned())),
+                }
+            }
+            merged
+        });
+
+        if let Some((case_idx, mut err)) = failures.into_iter().min_by_key(|(idx, _)| *idx) {
+            if let Some(tree) = trees.get_mut(case_idx) {
+                let mut best = tree.current();
+                let max_shrink_iters = runner.config().max_shrink_iters();
+                let mut shrink_iters = 0u32;
+                if tree.simplify() {
+                    while shrink_iters < max_shrink_iters {
+                        shrink_iters = shrink_iters.saturating_add(1);
+                        let candidate = tree.current();
+                        match check(&candidate) {
+                            Err(shrunk_err) => {
+                                best = candidate;
+                                err = shrunk_err;
+                                if !tree.simplify() {
+                                    break;
+                                }
+                            }
+                            Ok(()) => {
+                                if !tree.complicate() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    err.is_empty(),
+                    "proptest case #{case_idx} failed on {best:?}: {err}"
+                );
+            }
+            assert!(err.is_empty(), "proptest case #{case_idx} failed: {err}");
+        }
+    }
 
     #[test]
     fn executable_replay_spends_the_guaranteed_intermediate() {
@@ -2112,16 +2228,70 @@ mod tests {
             })
     }
 
-    /// Probe outputs at `1..=max` and whether each replay agrees with the full replay.
+    /// Probe outputs at `1..=max` in parallel across bounded work-stealing chunks.
     fn probe_series(snap: &PoolSnapshot, shape: &SplitShape, max: u64) -> Vec<U256> {
-        let mut probe = ShapeProbe::new(snap, shape);
-        (1..=max)
-            .map(|x| {
-                probe
-                    .total_out(U256::from(x))
-                    .expect("pool-disjoint CP legs replay")
-            })
-            .collect()
+        let total = usize::try_from(max).unwrap_or(0);
+        let workers = replay_test_workers(total / 256);
+        let mut out = Vec::with_capacity(total);
+        if workers <= 1 || total < 512 {
+            let mut probe = ShapeProbe::new(snap, shape);
+            for x in 1..=max {
+                out.push(
+                    probe
+                        .total_out(U256::from(x))
+                        .expect("pool-disjoint CP legs replay"),
+                );
+            }
+            return out;
+        }
+        let chunk_size = max.div_ceil(u64::try_from(workers).unwrap_or(1));
+        let mut ranges = Vec::with_capacity(workers);
+        let mut start = 1u64;
+        while start <= max {
+            let end = start.saturating_add(chunk_size - 1).min(max);
+            ranges.push((start, end));
+            start = end.saturating_add(1);
+        }
+        let next_range = AtomicUsize::new(0);
+        let ranges_ref = ranges.as_slice();
+        let run_worker = || -> Vec<(u64, Vec<U256>)> {
+            let mut probe = ShapeProbe::new(snap, shape);
+            let mut local = Vec::new();
+            loop {
+                let idx = next_range.fetch_add(1, Ordering::Relaxed);
+                let Some(&(s, e)) = ranges_ref.get(idx) else {
+                    break;
+                };
+                let mut part = Vec::with_capacity(usize::try_from(e - s + 1).unwrap_or(0));
+                for x in s..=e {
+                    part.push(
+                        probe
+                            .total_out(U256::from(x))
+                            .expect("pool-disjoint CP legs replay"),
+                    );
+                }
+                local.push((s, part));
+            }
+            local
+        };
+        let mut chunks: Vec<(u64, Vec<U256>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            let mut merged = run_worker();
+            for handle in handles {
+                merged.extend(handle.join().expect("probe_series worker panicked"));
+            }
+            merged
+        });
+        chunks.sort_by_key(|(s, _)| *s);
+        for (_, part) in chunks {
+            out.extend(part);
+        }
+        out
     }
 
     #[test]
@@ -2137,15 +2307,18 @@ mod tests {
         for legs in shapes {
             let (snap, shape) = disjoint_shape(&legs).expect("shape");
             let outputs = probe_series(&snap, &shape, 5_000);
-            assert!(
-                outputs.windows(2).all(|w| w.first() <= w.get(1)),
-                "nondecreasing: {legs:?}"
-            );
-            let first_live = outputs.iter().position(|out| !out.is_zero());
-            assert!(
-                first_live.is_some_and(|i| outputs.iter().skip(i).all(|out| !out.is_zero())),
-                "the dead region is a prefix: {legs:?}"
-            );
+            let mut prev = U256::ZERO;
+            let mut seen_live = false;
+            for &cur in &outputs {
+                assert!(prev <= cur, "nondecreasing: {legs:?}");
+                prev = cur;
+                if cur.is_zero() {
+                    assert!(!seen_live, "the dead region is a prefix: {legs:?}");
+                } else {
+                    seen_live = true;
+                }
+            }
+            assert!(seen_live, "the dead region is a prefix: {legs:?}");
         }
     }
 
@@ -2200,7 +2373,7 @@ mod tests {
     /// positive weight with the largest `w / (seats + 1)`, ties to `tie_first` and then to the
     /// lower index.
     struct SeatByUnit {
-        weights: Vec<u64>,
+        weights: Vec<u128>,
         tie_first: usize,
         seats: Vec<u64>,
     }
@@ -2208,34 +2381,35 @@ mod tests {
     impl SeatByUnit {
         fn new(weights: &[u64], tie_first: usize) -> Self {
             Self {
-                weights: weights.to_vec(),
+                weights: weights.iter().map(|&w| u128::from(w)).collect(),
                 tie_first,
                 seats: vec![0; weights.len()],
             }
         }
 
-        fn rank(&self, i: usize) -> (bool, usize) {
-            (i != self.tie_first, i)
-        }
-
         fn seat_one(&mut self) {
-            let mut best: Option<usize> = None;
-            for (i, &w) in self.weights.iter().enumerate() {
+            let mut best_idx = usize::MAX;
+            let mut best_w = 0u128;
+            let mut best_div = 1u128;
+            let mut best_not_tie = true;
+            for (i, (&w, &s)) in self.weights.iter().zip(&self.seats).enumerate() {
                 if w == 0 {
                     continue;
                 }
-                let better = best.is_none_or(|b| {
-                    let (wb, sb) = (self.weights.get(b).copied(), self.seats.get(b).copied());
-                    let (wb, sb) = (u128::from(wb.unwrap_or(0)), u128::from(sb.unwrap_or(0)));
-                    let si = u128::from(self.seats.get(i).copied().unwrap_or(0));
-                    let (mine, theirs) = (u128::from(w) * (sb + 1), wb * (si + 1));
-                    mine > theirs || (mine == theirs && self.rank(i) < self.rank(b))
-                });
-                if better {
-                    best = Some(i);
+                let div = u128::from(s) + 1;
+                let not_tie = i != self.tie_first;
+                let mine = w * best_div;
+                let theirs = best_w * div;
+                let tie_wins =
+                    (!not_tie && best_not_tie) || (not_tie == best_not_tie && i < best_idx);
+                if best_idx == usize::MAX || mine > theirs || (mine == theirs && tie_wins) {
+                    best_idx = i;
+                    best_w = w;
+                    best_div = div;
+                    best_not_tie = not_tie;
                 }
             }
-            if let Some(seat) = best.and_then(|b| self.seats.get_mut(b)) {
+            if let Some(seat) = self.seats.get_mut(best_idx) {
                 *seat += 1;
             }
         }
@@ -2269,23 +2443,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prop_split_allocation_equals_seat_by_seat_highest_averages() {
+        let strategy = (
+            prop_vec(0u64..=50, 1..=6)
+                .prop_filter("no positive weight", |w| w.iter().any(|&v| v > 0)),
+            0usize..6,
+        );
+        run_proptest_lpt_parallel(
+            96,
+            strategy,
+            |(weights, _)| weights.len(),
+            |(weights, tie_seed)| {
+                let tie_first = *tie_seed % weights.len();
+                let mut reference = SeatByUnit::new(weights, tie_first);
+                for x in 1..=2_000u64 {
+                    reference.seat_one();
+                    let got = quantize_split_amounts_u256(U256::from(x), weights, tie_first)
+                        .expect("positive weights and input");
+                    let matches = got.len() == reference.seats.len()
+                        && got.iter().zip(&reference.seats).all(|(a, &s)| {
+                            let [l0, l1, l2, l3] = *a.as_limbs();
+                            l0 == s && (l1 | l2 | l3) == 0
+                        });
+                    if !matches {
+                        let expected = reference.amounts();
+                        return Err(format!(
+                            "x={x} weights={weights:?} tie={tie_first}: got={got:?} expected={expected:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
-
-        #[test]
-        fn prop_split_allocation_equals_seat_by_seat_highest_averages(
-            weights in prop_vec(0u64..=50, 1..=6),
-            tie_seed in 0usize..6,
-        ) {
-            prop_assume_positive(&weights)?;
-            let tie_first = tie_seed % weights.len();
-            let mut reference = SeatByUnit::new(&weights, tie_first);
-            for x in 1..=2_000u64 {
-                reference.seat_one();
-                let got = quantized(U256::from(x), &weights, tie_first);
-                assert_eq!(got, reference.amounts(), "x={x} weights={weights:?} tie={tie_first}");
-            }
-        }
 
         #[test]
         fn prop_split_allocation_is_house_monotone_and_within_quota(
@@ -2443,6 +2637,74 @@ mod tests {
         Ok(amounts)
     }
 
+    fn verify_boundary_matrix_parallel(
+        boundary_weight_sets: &[Vec<u128>],
+        boundary_totals: &[U256],
+    ) {
+        let mut jobs: Vec<(usize, usize)> =
+            Vec::with_capacity(boundary_weight_sets.len() * boundary_totals.len());
+        for w_idx in (0..boundary_weight_sets.len()).rev() {
+            for t_idx in 0..boundary_totals.len() {
+                jobs.push((w_idx, t_idx));
+            }
+        }
+        let next_job = AtomicUsize::new(0);
+        let jobs_ref = jobs.as_slice();
+        let workers = replay_test_workers(jobs.len());
+        let run_worker = || -> Result<(), String> {
+            loop {
+                let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                let Some(&(w_idx, t_idx)) = jobs_ref.get(idx) else {
+                    break;
+                };
+                let (Some(weights), Some(&total)) =
+                    (boundary_weight_sets.get(w_idx), boundary_totals.get(t_idx))
+                else {
+                    continue;
+                };
+                for tie_first in [
+                    0usize,
+                    1,
+                    weights.len() / 2,
+                    weights.len() - 1,
+                    weights.len() + 5,
+                ] {
+                    let actual =
+                        quantize_split_amounts_u256(total, weights, tie_first).expect("actual");
+                    let expected =
+                        dhondt_reference_u512(total, weights, tie_first).expect("reference");
+                    if actual.as_slice() != expected.as_slice() {
+                        return Err(format!(
+                            "mismatch for total={total}, k={}, tie_first={tie_first}: actual={actual:?} expected={expected:?}",
+                            weights.len()
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        let first_err: Option<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            let mut err = run_worker().err();
+            for handle in handles {
+                match handle.join() {
+                    Ok(Err(e)) if err.is_none() => err = Some(e),
+                    Err(_) if err.is_none() => {
+                        err = Some("boundary parity worker panicked".to_owned());
+                    }
+                    Ok(Ok(()) | Err(_)) | Err(_) => {}
+                }
+            }
+            err
+        });
+        assert!(first_err.is_none(), "{first_err:?}");
+    }
+
     #[test]
     fn split_allocation_tiered_fast_paths_and_heap_match_u512_reference_across_boundaries() {
         // Error shapes
@@ -2498,27 +2760,6 @@ mod tests {
                 .collect(),
         ];
 
-        for weights in &boundary_weight_sets {
-            for &total in &boundary_totals {
-                for tie_first in [
-                    0usize,
-                    1,
-                    weights.len() / 2,
-                    weights.len() - 1,
-                    weights.len() + 5,
-                ] {
-                    let actual =
-                        quantize_split_amounts_u256(total, weights, tie_first).expect("actual");
-                    let expected =
-                        dhondt_reference_u512(total, weights, tie_first).expect("reference");
-                    assert_eq!(
-                        actual.as_slice(),
-                        expected.as_slice(),
-                        "mismatch for total={total}, k={}, tie_first={tie_first}",
-                        weights.len()
-                    );
-                }
-            }
-        }
+        verify_boundary_matrix_parallel(&boundary_weight_sets, &boundary_totals);
     }
 }
