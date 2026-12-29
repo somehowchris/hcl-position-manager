@@ -2132,7 +2132,7 @@ impl HpmDesktopApp {
     ///
     /// Strictly zero hardcoded fake nonces (`84`), addresses (`0x1111...`), or fallback wallet fields (`P0-05`)!
     #[must_use]
-    pub fn handoff_sheet_props(&self) -> HandoffSheetProps {
+    pub fn handoff_sheet_props(&self) -> HandoffSheetProps<&str> {
         let ho = &self.snapshot.signing_handoff;
         let rev = &self.snapshot.review;
         let sh = &self.snapshot.shell;
@@ -2267,7 +2267,7 @@ impl HpmDesktopApp {
         HandoffSheetProps {
             intent_id_short: intent_id,
             sas_code: sas_display,
-            qr_payload: self.link_qr_payload.clone(),
+            qr_payload: self.link_qr_payload.as_str(),
             plan_id_display,
             approval_digest_hex6: digest_hex6,
             transport_label: ho.preferred_transport.display_name().to_owned(),
@@ -2294,7 +2294,7 @@ impl HpmDesktopApp {
             shelf_life_label,
             show_raw_payload: self.handoff_show_raw_payload,
             unsigned_payload_json: if auth.can_export_unsigned_json {
-                unsigned_exec.map(|u| u.unsigned_payload_json.clone())
+                unsigned_exec.map(|u| u.unsigned_payload_json.as_str())
             } else {
                 None
             },
