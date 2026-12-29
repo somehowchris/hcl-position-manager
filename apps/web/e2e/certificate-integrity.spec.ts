@@ -3,13 +3,9 @@ import { buildReviewLatestFixture, buildUnsignedExecuteFixture, FROZEN_ISO, FROZ
 
 type Wire = Record<string, unknown>;
 
-test("Review counts transit and the shorter Execute lifetime before releasing cached JSON", async ({ page }) => {
-  // The Execute fixture has just one second left. Only the simulated transit
-  // and expiry below should consume certificate time on a busy runner.
-  await page.clock.install({ time: new Date((FROZEN_UNIX_SECS - 60) * 1000) });
-  await page.clock.pauseAt(new Date(FROZEN_ISO));
-  // The shared SSE fixture ends after one event. A reconnect would fetch the
-  // review again and advance the clock by another 3.1 s for each request.
+test.beforeEach(async ({ page }) => {
+  // These tests control review changes explicitly. The default one-event stream
+  // reconnects and can invalidate a pending export or repeat the simulated transit.
   await page.addInitScript(() => {
     class QuietStream extends EventTarget {
       onopen: (() => void) | null = null;
@@ -21,6 +17,13 @@ test("Review counts transit and the shorter Execute lifetime before releasing ca
     }
     Object.defineProperty(window, "EventSource", { value: QuietStream });
   });
+});
+
+test("Review counts transit and the shorter Execute lifetime before releasing cached JSON", async ({ page }) => {
+  // The Execute fixture has just one second left. Only the simulated transit
+  // and expiry below should consume certificate time on a busy runner.
+  await page.clock.install({ time: new Date((FROZEN_UNIX_SECS - 60) * 1000) });
+  await page.clock.pauseAt(new Date(FROZEN_ISO));
   await installFixtureRoutes(page);
   let reviews = 0;
   let executions = 0;
