@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_consensus::{Header, TxLegacy};
 use alloy_eips::BlockNumHash;
@@ -45,24 +45,368 @@ use hpm_reth_mainnet::{
     validate_mainnet_chain_spec,
 };
 use hpm_sim::{SimError, SimStateRead};
-use reth_chainspec::{HOLESKY, MAINNET, SEPOLIA};
+use reth_chainspec::{
+    Chain as RethChainId, ChainSpec, ChainSpecBuilder, HOLESKY, MAINNET, SEPOLIA,
+};
+use reth_db::test_utils::create_test_rw_db_with_path;
 use reth_ethereum_primitives::{
     Block, BlockBody, EthPrimitives, Receipt, Transaction, TransactionSigned, TxType,
 };
 use reth_execution_types::{Chain as RethChain, ExecutionOutcome};
-use reth_exex::{ExExEvent, ExExNotification};
+use reth_exex::{ExExContext, ExExEvent, ExExNotification, ExExNotifications, Wal};
 use reth_exex_test_utils::{
-    PollOnce, TestExExHandle, test_exex_context, test_exex_context_with_chain_spec,
+    Adapter as TestExExAdapter, PollOnce, TestExExHandle, TestNode, TmpDB,
+    test_exex_context_with_chain_spec,
 };
+use reth_node_api::{FullNodeComponents, NodeTypesWithDBAdapter};
+use reth_node_builder::NodeAdapter;
+use reth_node_builder::components::Components;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock};
-use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-use reth_provider::{BlockWriter, StateProviderFactory};
-use reth_transaction_pool::test_utils::MockTransaction;
+use reth_provider::providers::{BlockchainProvider, ProviderFactory, StaticFileProvider};
+use reth_provider::test_utils::{ExtendedAccount, MockEthProvider, NoopProvider};
+use reth_provider::{
+    BlockWriter, MetadataWriter, RocksDBProviderFactory, StateProviderFactory,
+    StaticFileProviderFactory, StorageSettings, StorageSettingsCache,
+};
+use reth_transaction_pool::test_utils::{MockTransaction, testing_pool};
 use reth_transaction_pool::{TransactionOrigin, TransactionPool, ValidPoolTransaction};
 use revm::database::states::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 use revm::primitives::HashMap as RevmHashMap;
 use revm::state::AccountInfo;
 use tempfile::TempDir;
+
+/// Lightweight Ethereum Mainnet (`chain_id = 1`, Cancun activated) [`ChainSpec`] with an empty
+/// genesis allocation so integration tests avoid repeatedly initializing all 8,893 historical
+/// mainnet genesis accounts in fresh MDBX/MPT instances.
+#[expect(
+    clippy::default_trait_access,
+    reason = "Genesis is transitive through reth-chainspec; Default avoids adding a direct dep"
+)]
+fn lightweight_mainnet_spec() -> Arc<ChainSpec> {
+    static SPEC: OnceLock<Arc<ChainSpec>> = OnceLock::new();
+    Arc::clone(SPEC.get_or_init(|| {
+        Arc::new(
+            ChainSpecBuilder::default()
+                .chain(RethChainId::mainnet())
+                .genesis(Default::default())
+                .cancun_activated()
+                .build(),
+        )
+    }))
+}
+
+async fn lightweight_test_exex_context()
+-> eyre::Result<(ExExContext<TestExExAdapter>, TestExExHandle)> {
+    Box::pin(test_exex_context_with_chain_spec(lightweight_mainnet_spec())).await
+}
+
+/// Lightweight per-ExEx handle attached to an already-booted Reth test node, mirroring a real
+/// multi-ExEx Reth host where `hpm-indexer` and `hpm-sentinel` share one node/MDBX provider while
+/// receiving independent notification/event channels and WAL handles.
+struct ForkedExExHandle {
+    events_rx: tokio::sync::mpsc::UnboundedReceiver<ExExEvent>,
+    notifications_tx: tokio::sync::mpsc::Sender<ExExNotification>,
+    _wal_dir: TempDir,
+}
+
+impl ForkedExExHandle {
+    async fn send_notification_chain_committed(
+        &self,
+        chain: RethChain<EthPrimitives>,
+    ) -> eyre::Result<()> {
+        self.notifications_tx
+            .send(ExExNotification::ChainCommitted {
+                new: Arc::new(chain),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn send_notification_chain_reorged(
+        &self,
+        old: RethChain<EthPrimitives>,
+        new: RethChain<EthPrimitives>,
+    ) -> eyre::Result<()> {
+        self.notifications_tx
+            .send(ExExNotification::ChainReorged {
+                old: Arc::new(old),
+                new: Arc::new(new),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn send_notification_chain_reverted(
+        &self,
+        chain: RethChain<EthPrimitives>,
+    ) -> eyre::Result<()> {
+        self.notifications_tx
+            .send(ExExNotification::ChainReverted {
+                old: Arc::new(chain),
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+fn fork_exex_context(
+    base: &ExExContext<TestExExAdapter>,
+) -> (ExExContext<TestExExAdapter>, ForkedExExHandle) {
+    let wal_dir = TempDir::new().expect("forked wal tempdir");
+    let wal = Wal::new(wal_dir.path()).expect("forked wal");
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notifications_tx, notifications_rx) = tokio::sync::mpsc::channel(1);
+    let notifications = ExExNotifications::new(
+        base.head,
+        base.provider().clone(),
+        base.components.evm_config().clone(),
+        notifications_rx,
+        wal.handle(),
+    );
+    let ctx = ExExContext {
+        head: base.head,
+        config: base.config.clone(),
+        reth_config: base.reth_config.clone(),
+        events: events_tx,
+        notifications,
+        components: base.components.clone(),
+    };
+    (
+        ctx,
+        ForkedExExHandle {
+            events_rx,
+            notifications_tx,
+            _wal_dir: wal_dir,
+        },
+    )
+}
+
+struct GenesisDiskTemplate {
+    mdbx_dat: Vec<u8>,
+    static_files: Vec<(String, Vec<u8>)>,
+}
+
+struct SharedGenesisNode {
+    ctx: ExExContext<TestExExAdapter>,
+    handle: TestExExHandle,
+    template: GenesisDiskTemplate,
+    _rt: tokio::runtime::Runtime,
+}
+
+fn shared_genesis_node() -> &'static SharedGenesisNode {
+    static SHARED: OnceLock<SharedGenesisNode> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        // Initialize on a dedicated OS thread with its own persistent Tokio runtime so Reth's
+        // `Runtime::test()` attaches to `_rt` rather than a transient `#[tokio::test]` runtime.
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("shared genesis tokio runtime");
+            let (ctx, handle) = rt
+                .block_on(lightweight_test_exex_context())
+                .expect("shared genesis test_exex_context");
+            // Switch genesis storage settings to `v1` (pure MDBX, zero RocksDB writes) before
+            // snapshotting `mdbx.dat` so cloned per-test writable MDBX instances stay 100% isolated
+            // without opening a fresh C++ RocksDB column-family environment per test.
+            {
+                let rw = handle.provider_factory.provider_rw().expect("v1 rw");
+                rw.write_storage_settings(StorageSettings::v1())
+                    .expect("write v1 storage settings");
+                rw.commit().expect("commit v1 storage settings");
+            }
+            handle
+                .provider_factory
+                .set_storage_settings_cache(StorageSettings::v1());
+            let db_path = handle.provider_factory.clone().into_db();
+            let mdbx_dat =
+                std::fs::read(db_path.path().join("mdbx.dat")).expect("read genesis mdbx.dat");
+            let sf_dir = handle.provider_factory.static_file_provider();
+            let mut static_files = Vec::new();
+            for entry in std::fs::read_dir(sf_dir.directory()).expect("read genesis static_files") {
+                let entry = entry.expect("static_file entry");
+                if entry.file_type().expect("file_type").is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = std::fs::read(entry.path()).expect("read static_file bytes");
+                    static_files.push((name, bytes));
+                }
+            }
+            SharedGenesisNode {
+                ctx,
+                handle,
+                template: GenesisDiskTemplate {
+                    mdbx_dat,
+                    static_files,
+                },
+                _rt: rt,
+            }
+        })
+        .join()
+        .expect("shared genesis init thread")
+    })
+}
+
+/// Forks an independent [`ExExContext`] from a single read-only genesis Mainnet Reth node for
+/// tests that never write blocks to MDBX or submit mempool transactions.
+fn shared_genesis_exex_context() -> (ExExContext<TestExExAdapter>, ForkedExExHandle) {
+    fork_exex_context(&shared_genesis_node().ctx)
+}
+
+/// Writable per-test `ExEx` handle backed by isolated MDBX + static files + `TestPool` (using
+/// `StorageSettings::v1()` so zero writes touch `RocksDB`), reusing the shared Reth `Runtime` and
+/// `NetworkHandle` to avoid spawning 32 Rayon threads and network sockets per test.
+struct WritableExExHandle {
+    provider_factory: ProviderFactory<NodeTypesWithDBAdapter<TestNode, TmpDB>>,
+    events_rx: tokio::sync::mpsc::UnboundedReceiver<ExExEvent>,
+    notifications_tx: tokio::sync::mpsc::Sender<ExExNotification>,
+    _sf_dir: TempDir,
+    _wal_dir: TempDir,
+}
+
+impl WritableExExHandle {
+    async fn send_notification_chain_committed(
+        &self,
+        chain: RethChain<EthPrimitives>,
+    ) -> eyre::Result<()> {
+        self.notifications_tx
+            .send(ExExNotification::ChainCommitted {
+                new: Arc::new(chain),
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+fn fresh_writable_exex_context() -> (ExExContext<TestExExAdapter>, WritableExExHandle) {
+    let shared = shared_genesis_node();
+    let db_dir = TempDir::new().expect("cloned mdbx tempdir");
+    std::fs::write(db_dir.path().join("mdbx.dat"), &shared.template.mdbx_dat)
+        .expect("write cloned mdbx.dat");
+    let db = create_test_rw_db_with_path(db_dir.keep());
+
+    let sf_dir = TempDir::new().expect("cloned static_files tempdir");
+    for (name, bytes) in &shared.template.static_files {
+        std::fs::write(sf_dir.path().join(name), bytes).expect("write cloned static_file");
+    }
+    let static_files =
+        StaticFileProvider::read_write(sf_dir.path()).expect("cloned static file provider");
+
+    let provider_factory = ProviderFactory::<NodeTypesWithDBAdapter<TestNode, TmpDB>>::new(
+        db,
+        lightweight_mainnet_spec(),
+        static_files,
+        shared.handle.provider_factory.rocksdb_provider(),
+        shared.ctx.components.task_executor.clone(),
+    )
+    .expect("cloned provider_factory");
+    provider_factory.set_storage_settings_cache(StorageSettings::v1());
+    let provider =
+        BlockchainProvider::new(provider_factory.clone()).expect("cloned blockchain provider");
+
+    let base_components = &shared.ctx.components.components;
+    let components = NodeAdapter {
+        components: Components {
+            transaction_pool: testing_pool(),
+            evm_config: base_components.evm_config.clone(),
+            consensus: base_components.consensus.clone(),
+            network: base_components.network.clone(),
+            payload_builder_handle: base_components.payload_builder_handle.clone(),
+        },
+        task_executor: shared.ctx.components.task_executor.clone(),
+        provider: provider.clone(),
+    };
+
+    let wal_dir = TempDir::new().expect("cloned wal tempdir");
+    let wal = Wal::new(wal_dir.path()).expect("cloned wal");
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notifications_tx, notifications_rx) = tokio::sync::mpsc::channel(1);
+    let notifications = ExExNotifications::new(
+        shared.ctx.head,
+        provider,
+        base_components.evm_config.clone(),
+        notifications_rx,
+        wal.handle(),
+    );
+
+    let ctx = ExExContext {
+        head: shared.ctx.head,
+        config: shared.ctx.config.clone(),
+        reth_config: shared.ctx.reth_config.clone(),
+        events: events_tx,
+        notifications,
+        components,
+    };
+
+    (
+        ctx,
+        WritableExExHandle {
+            provider_factory,
+            events_rx,
+            notifications_tx,
+            _sf_dir: sf_dir,
+            _wal_dir: wal_dir,
+        },
+    )
+}
+
+/// Builds a read-only [`ExExContext`] bound to an alternate [`ChainSpec`] (e.g. `SEPOLIA`) without
+/// spawning a fresh Reth `Runtime`, `NetworkManager`, or `RocksDB` instance.
+fn read_only_exex_context_with_spec(
+    chain_spec: Arc<ChainSpec>,
+) -> (ExExContext<TestExExAdapter>, ForkedExExHandle) {
+    let shared = shared_genesis_node();
+    let base_pf = &shared.handle.provider_factory;
+    let provider_factory = ProviderFactory::<NodeTypesWithDBAdapter<TestNode, TmpDB>>::new(
+        base_pf.clone().into_db(),
+        chain_spec,
+        base_pf.static_file_provider(),
+        base_pf.rocksdb_provider(),
+        shared.ctx.components.task_executor.clone(),
+    )
+    .expect("alt spec provider_factory");
+    let provider = BlockchainProvider::new(provider_factory).expect("alt spec blockchain provider");
+
+    let base_components = &shared.ctx.components.components;
+    let components = NodeAdapter {
+        components: Components {
+            transaction_pool: base_components.transaction_pool.clone(),
+            evm_config: base_components.evm_config.clone(),
+            consensus: base_components.consensus.clone(),
+            network: base_components.network.clone(),
+            payload_builder_handle: base_components.payload_builder_handle.clone(),
+        },
+        task_executor: shared.ctx.components.task_executor.clone(),
+        provider: provider.clone(),
+    };
+    let wal_dir = TempDir::new().expect("alt spec wal tempdir");
+    let wal = Wal::new(wal_dir.path()).expect("alt spec wal");
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notifications_tx, notifications_rx) = tokio::sync::mpsc::channel(1);
+    let notifications = ExExNotifications::new(
+        shared.ctx.head,
+        provider,
+        base_components.evm_config.clone(),
+        notifications_rx,
+        wal.handle(),
+    );
+    let ctx = ExExContext {
+        head: shared.ctx.head,
+        config: shared.ctx.config.clone(),
+        reth_config: shared.ctx.reth_config.clone(),
+        events: events_tx,
+        notifications,
+        components,
+    };
+    (
+        ctx,
+        ForkedExExHandle {
+            events_rx,
+            notifications_tx,
+            _wal_dir: wal_dir,
+        },
+    )
+}
 
 fn make_signed_legacy_tx(nonce: u64, to: Address) -> TransactionSigned {
     let tx = TxLegacy {
@@ -123,7 +467,7 @@ fn make_empty_chain(
     (chain, hash)
 }
 
-fn commit_chain_blocks_to_handle(handle: &TestExExHandle, chain: &RethChain<EthPrimitives>) {
+fn commit_chain_blocks_to_handle(handle: &WritableExExHandle, chain: &RethChain<EthPrimitives>) {
     let hashed_state = handle
         .provider_factory
         .latest()
@@ -572,7 +916,7 @@ fn assert_sentinel_reverted_state(config: &MainnetExExConfig, genesis_hash: B256
     assert_eq!(ckpt.block_hash.to_b256(), genesis_hash);
     assert_eq!(ckpt.reorg_epoch, 1);
 
-    let mock = MockEthProvider::default();
+    let mock = NoopProvider::default();
     let state_box = mock.state_by_block_hash(genesis_hash).expect("mock state");
     let handle_db = MdbxStateBridge::spawn(Chain::EthereumMainnet, 0, genesis_hash, state_box, 8)
         .expect("spawn bridge");
@@ -597,9 +941,7 @@ fn assert_sentinel_reverted_state(config: &MainnetExExConfig, genesis_hash: B256
 
 #[tokio::test]
 async fn reth_mainnet_indexer_exex_commits_reverts_and_reorgs_with_strict_finished_height() {
-    let (ctx, mut handle) = Box::pin(test_exex_context())
-        .await
-        .expect("reth test_exex_context");
+    let (ctx, mut handle) = shared_genesis_exex_context();
     let genesis_hash = ctx.head.hash;
     assert_eq!(ctx.head.number, 0);
 
@@ -707,12 +1049,8 @@ async fn reth_mainnet_indexer_exex_commits_reverts_and_reorgs_with_strict_finish
 
 #[tokio::test]
 async fn reth_mainnet_sentinel_exex_streams_mempool_shares_bus_and_guards_revert() {
-    let (idx_ctx, mut idx_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("indexer test_exex_context");
-    let (sent_ctx, mut sent_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("sentinel test_exex_context");
+    let (idx_ctx, mut idx_handle) = fresh_writable_exex_context();
+    let (sent_ctx, mut sent_handle) = fork_exex_context(&idx_ctx);
     let genesis_hash = sent_ctx.head.hash;
     let pool = sent_ctx.pool().clone();
 
@@ -755,9 +1093,8 @@ async fn reth_mainnet_sentinel_exex_streams_mempool_shares_bus_and_guards_revert
             .expect("sentinel screens pending pool tx cleanly");
 
         let (chain1, block1_hash) = make_empty_chain(1, genesis_hash, 1_750_000_012);
-        // Commit block 1 into Reth MDBX so strict fail-closed W2-03 pinning finds block 1 state!
+        // Commit block 1 into the shared Reth MDBX so strict fail-closed W2-03 pinning finds block 1 state!
         commit_chain_blocks_to_handle(&idx_handle, &chain1);
-        commit_chain_blocks_to_handle(&sent_handle, &chain1);
 
         idx_handle
             .send_notification_chain_committed(chain1.clone())
@@ -1072,12 +1409,8 @@ fn flood_priority_lane_past_overflow(publisher: &SnapshotPublisher, extra_events
 /// live mainnet Sentinel pipeline!
 #[tokio::test]
 async fn w2_01_live_mempool_tx_and_risk_signal_drive_sentinel_pipeline_to_observable_outcomes() {
-    let (idx_ctx, idx_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("indexer test_exex_context");
-    let (sent_ctx, mut sent_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("sentinel test_exex_context");
+    let (idx_ctx, idx_handle) = fresh_writable_exex_context();
+    let (sent_ctx, mut sent_handle) = fork_exex_context(&idx_ctx);
     let genesis_hash = sent_ctx.head.hash;
     let pool = sent_ctx.pool().clone();
 
@@ -1111,7 +1444,6 @@ async fn w2_01_live_mempool_tx_and_risk_signal_drive_sentinel_pipeline_to_observ
     sentinel.poll_once().await.expect("sentinel watchlist ack");
 
     commit_chain_blocks_to_handle(&idx_handle, &chain1);
-    commit_chain_blocks_to_handle(&sent_handle, &chain1);
     idx_handle
         .send_notification_chain_committed(chain1.clone())
         .await
@@ -1201,12 +1533,8 @@ async fn w2_02_shared_bus_retains_publisher_when_indexer_publishes_before_sentin
 
     // 2. End-to-end dual-ExEx test: poll indexer to completion of init BEFORE constructing
     //    `run_sentinel_exex`!
-    let (idx_ctx, _idx_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("idx test_exex_context");
-    let (sent_ctx, _sent_handle) = Box::pin(test_exex_context())
-        .await
-        .expect("sent test_exex_context");
+    let (idx_ctx, _idx_handle) = shared_genesis_exex_context();
+    let (sent_ctx, _sent_handle) = fork_exex_context(&idx_ctx);
     let dir2 = TempDir::new().expect("tempdir2");
     let proxy_addr = Address::repeat_byte(0x66);
     let mut cfg = MainnetExExConfig::new(dir2.path());
@@ -1262,9 +1590,7 @@ async fn w2_02_shared_bus_retains_publisher_when_indexer_publishes_before_sentin
 /// `MdbxBridgeError::ProviderPin` instead of substituting `provider_factory.latest()`!
 #[tokio::test]
 async fn w2_03_mdbx_pin_fails_closed_when_historical_block_unavailable_never_substituting_latest() {
-    let (ctx, handle) = Box::pin(test_exex_context())
-        .await
-        .expect("reth test_exex_context");
+    let (ctx, handle) = shared_genesis_exex_context();
     let genesis_hash = ctx.head.hash;
 
     // Confirm `latest()` succeeds on this Reth provider so we prove we did NOT fall back to it!
@@ -1324,9 +1650,7 @@ async fn w2_03_mdbx_pin_fails_closed_when_historical_block_unavailable_never_sub
 /// `ExExEvent::FinishedHeight` emission from `outcome.finished_block_to_emit`!
 #[tokio::test]
 async fn w2_05a_multi_block_transitions_decompose_per_block_diffs_and_pin_parent_pre_state() {
-    let (ctx, mut handle) = Box::pin(test_exex_context())
-        .await
-        .expect("reth test_exex_context");
+    let (ctx, mut handle) = shared_genesis_exex_context();
     let genesis_hash = ctx.head.hash;
     let pool_addr = Address::repeat_byte(0x22);
     let created_addr = Address::repeat_byte(0x33);
@@ -1431,6 +1755,7 @@ async fn w2_05a_multi_block_transitions_decompose_per_block_diffs_and_pin_parent
     );
 }
 
+#[derive(Clone, Copy)]
 enum SyncedPoolPresence {
     Empty,
     DeployedUniV2 {
@@ -1439,16 +1764,14 @@ enum SyncedPoolPresence {
     },
 }
 
-async fn build_synced_block1_context(
+fn build_synced_block1_context(
     presence: SyncedPoolPresence,
 ) -> (
     reth_exex::ExExContext<reth_exex_test_utils::Adapter>,
-    TestExExHandle,
+    WritableExExHandle,
     B256,
 ) {
-    let (mut ctx, handle) = Box::pin(test_exex_context())
-        .await
-        .expect("test_exex_context");
+    let (mut ctx, handle) = fresh_writable_exex_context();
     let genesis_hash = ctx.head.hash;
     let block1 = make_recovered_block(1, genesis_hash, 1_750_000_012, Vec::new());
     let block1_hash = block1.hash();
@@ -1510,8 +1833,18 @@ async fn w2_05b_fresh_non_genesis_bootstrap_loads_seed_snapshot_hydrates_mdbx_an
     let reserve1: u128 = 1_500_000_000_000_000_000_000;
     let slot8_word = encode_univ2_slot8(reserve0, reserve1, 1_750_000_012);
 
+    // Build the empty-MDBX and deployed-pool-MDBX block-1 contexts, and fork the read-only
+    // seed-snapshot context from `ctx_empty` (identical empty block-1 MDBX state).
+    let (ctx_empty, _h1, empty_b1_hash) = build_synced_block1_context(SyncedPoolPresence::Empty);
+    let (ctx_mdbx, _h2, block1_hash) =
+        build_synced_block1_context(SyncedPoolPresence::DeployedUniV2 {
+            pool_addr,
+            slot8_word,
+        });
+    let (ctx_seed, _h3) = fork_exex_context(&ctx_empty);
+    let seed_head_hash = empty_b1_hash;
+
     // 1. Fresh dir at non-genesis block 1 with NO seed snapshot and NO pools in MDBX MUST fail closed!
-    let (ctx_empty, _h1, _b1_hash) = build_synced_block1_context(SyncedPoolPresence::Empty).await;
     let empty_dir = TempDir::new().expect("empty_dir");
     let cfg_empty = MainnetExExConfig::new(empty_dir.path());
     let mut indexer_empty = pin!(run_indexer_exex(
@@ -1530,12 +1863,6 @@ async fn w2_05b_fresh_non_genesis_bootstrap_loads_seed_snapshot_hydrates_mdbx_an
     );
 
     // 2. Fresh dir at non-genesis block 1 WITH live pool in MDBX hydrates reserves before checkpoint!
-    let (ctx_mdbx, _h2, block1_hash) =
-        build_synced_block1_context(SyncedPoolPresence::DeployedUniV2 {
-            pool_addr,
-            slot8_word,
-        })
-        .await;
     let mdbx_dir = TempDir::new().expect("mdbx_dir");
     let mut cfg_mdbx = MainnetExExConfig::new(mdbx_dir.path());
     cfg_mdbx.bootstrap_pools.push(BootstrapPoolSpec {
@@ -1578,8 +1905,6 @@ async fn w2_05b_fresh_non_genesis_bootstrap_loads_seed_snapshot_hydrates_mdbx_an
 
     // 3. Fresh dir at non-genesis block 1 loading `--hpm.seed-snapshot <PATH>` restores the exact
     //    pre-existing `.rkyv` pool market without touching live MDBX pools!
-    let (ctx_seed, _h3, seed_head_hash) =
-        build_synced_block1_context(SyncedPoolPresence::Empty).await;
     assert_eq!(seed_head_hash, block1_hash);
     let seed_dir = TempDir::new().expect("seed_dir");
     let mut cfg_seed = MainnetExExConfig::new(seed_dir.path());
@@ -1714,20 +2039,19 @@ fn w2_08_onnx_client_config_enforces_peer_uid_allowlist_and_pinned_model_digests
 #[tokio::test]
 async fn w2_09_mainnet_host_rejects_non_mainnet_chain_ids_and_sepolia_exex_context() {
     validate_mainnet_chain_id(1).expect("mainnet chain_id 1 accepted");
-    validate_mainnet_chain_spec(MAINNET.as_ref()).expect("MAINNET chain spec accepted");
-
     assert!(validate_mainnet_chain_id(11_155_111).is_err());
     assert!(validate_mainnet_chain_id(17_000).is_err());
     assert!(validate_mainnet_chain_id(8_453).is_err());
+
+    validate_mainnet_chain_spec(MAINNET.as_ref()).expect("MAINNET chain spec accepted");
     assert!(validate_mainnet_chain_spec(SEPOLIA.as_ref()).is_err());
     assert!(validate_mainnet_chain_spec(HOLESKY.as_ref()).is_err());
 
+    let (sepolia_idx_ctx, _h1) = read_only_exex_context_with_spec(SEPOLIA.clone());
+    let (sepolia_sent_ctx, _h2) = fork_exex_context(&sepolia_idx_ctx);
     let dir = TempDir::new().expect("tempdir");
     let cfg = MainnetExExConfig::new(dir.path());
 
-    let (sepolia_idx_ctx, _h1) = Box::pin(test_exex_context_with_chain_spec(SEPOLIA.clone()))
-        .await
-        .expect("sepolia indexer context");
     let idx_err = run_indexer_exex(sepolia_idx_ctx, cfg.clone(), SharedMainnetExExBus::new())
         .await
         .expect_err("run_indexer_exex MUST reject Sepolia");
@@ -1736,9 +2060,6 @@ async fn w2_09_mainnet_host_rejects_non_mainnet_chain_ids_and_sepolia_exex_conte
         "unexpected indexer chain mismatch error: {idx_err}"
     );
 
-    let (sepolia_sent_ctx, _h2) = Box::pin(test_exex_context_with_chain_spec(SEPOLIA.clone()))
-        .await
-        .expect("sepolia sentinel context");
     let sent_err = Box::pin(run_sentinel_exex(
         sepolia_sent_ctx,
         cfg,
@@ -1770,25 +2091,12 @@ fn w3_mainnet_persistent_mdbx_bridge_reorg_safety_code_cache_and_lazy_transition
     let blk2_hash = B256::repeat_byte(0x22);
     let reorg_hash = B256::repeat_byte(0x33);
 
-    let p1 = MockEthProvider::default();
-    p1.add_account(
+    let provider = MockEthProvider::default();
+    provider.add_account(
         pool,
         ExtendedAccount::new(1, U256::from(10u64))
             .with_bytecode(Bytes::clone(&valid_code))
             .extend_storage([(B256::from(slot), U256::from(111u64))]),
-    );
-
-    let p2 = MockEthProvider::default();
-    p2.add_account(
-        pool,
-        ExtendedAccount::new(2, U256::from(20u64))
-            .extend_storage([(B256::from(slot), U256::from(222u64))]),
-    );
-    let p_reorg = MockEthProvider::default();
-    p_reorg.add_account(
-        pool,
-        ExtendedAccount::new(9, U256::from(90u64))
-            .extend_storage([(B256::from(slot), U256::from(999u64))]),
     );
 
     let shared_cache = SharedCodeCache::new(64);
@@ -1806,7 +2114,7 @@ fn w3_mainnet_persistent_mdbx_bridge_reorg_safety_code_cache_and_lazy_transition
         Chain::EthereumMainnet,
         10,
         blk1_hash,
-        p1.latest().expect("p1 provider"),
+        provider.latest().expect("p1 provider"),
         DEFAULT_STATE_CHANNEL_CAPACITY,
         shared_cache.share(),
     )
@@ -1828,8 +2136,14 @@ fn w3_mainnet_persistent_mdbx_bridge_reorg_safety_code_cache_and_lazy_transition
         Err(SimError::MissingWitness { .. })
     ));
 
+    provider.accounts.lock().clear();
+    provider.add_account(
+        pool,
+        ExtendedAccount::new(2, U256::from(20u64))
+            .extend_storage([(B256::from(slot), U256::from(222u64))]),
+    );
     let h2 = bridge
-        .switch_head(11, blk2_hash, p2.latest().expect("p2 provider"))
+        .switch_head(11, blk2_hash, provider.latest().expect("p2 provider"))
         .expect("switch blk2");
     assert_eq!(
         h2.storage_at(pool, slot).expect("slot blk2"),
@@ -1847,8 +2161,14 @@ fn w3_mainnet_persistent_mdbx_bridge_reorg_safety_code_cache_and_lazy_transition
         valid_code.as_ref()
     );
 
+    provider.accounts.lock().clear();
+    provider.add_account(
+        pool,
+        ExtendedAccount::new(9, U256::from(90u64))
+            .extend_storage([(B256::from(slot), U256::from(999u64))]),
+    );
     let h_reorg = bridge
-        .switch_head(11, reorg_hash, p_reorg.latest().expect("reorg provider"))
+        .switch_head(11, reorg_hash, provider.latest().expect("reorg provider"))
         .expect("switch reorg");
     assert_eq!(
         h_reorg.storage_at(pool, slot).expect("slot reorg"),
