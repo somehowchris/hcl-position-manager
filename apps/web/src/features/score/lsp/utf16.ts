@@ -21,6 +21,7 @@ interface LinePoint {
 
 const ORIGIN = { utf16: 0, bytes: 0, line: 1, lineStart: 0 };
 const STRIDE = 512;
+const LINE_SAMPLE_STRIDES = 8;
 const MAX_SOURCE_UNITS = 8 * 1024 * 1024;
 let indexedSource = "";
 let bytePoints: BytePoint[] = [ORIGIN];
@@ -28,12 +29,25 @@ let linePoints: LinePoint[] = [ORIGIN];
 
 // Keep one exact source, with at most 16,384 checkpoints per table beyond the origin.
 // Build byte and line prefixes independently so a line-only lookup never counts UTF-8 bytes.
-function prepareIndex(source: string): void {
-  if (source !== indexedSource) {
+function prepareIndex(source: string, key: "utf16" | "bytes" | "line", target: number): boolean {
+  const eligible = source.length >= STRIDE && source.length <= MAX_SOURCE_UNITS;
+  // Avoid comparing entire equal-length documents for lookups near the top.
+  if (
+    eligible &&
+    target < STRIDE &&
+    (key !== "line" || nextLinePoint(source, ORIGIN).line > target)
+  ) {
+    return false;
+  }
+
+  // Switching to a short or oversized document also releases the previous index.
+  const next = eligible ? source : "";
+  if (next !== indexedSource) {
     bytePoints = [ORIGIN];
     linePoints = [ORIGIN];
   }
-  indexedSource = source;
+  indexedSource = next;
+  return eligible;
 }
 
 function atOrBefore<K extends string, T extends Record<K, number>>(
@@ -58,8 +72,7 @@ function readCodePoint(source: string, i: number): number {
 }
 
 function bytePoint(source: string, key: keyof BytePoint, target: number): BytePoint {
-  if (target < STRIDE || source.length < STRIDE || source.length > MAX_SOURCE_UNITS) return ORIGIN;
-  prepareIndex(source);
+  if (!prepareIndex(source, key, target)) return ORIGIN;
 
   let last = bytePoints[bytePoints.length - 1]!;
   while (last[key] + STRIDE <= target && last.utf16 + STRIDE <= source.length) {
@@ -82,33 +95,36 @@ function bytePoint(source: string, key: keyof BytePoint, target: number): BytePo
   return atOrBefore(bytePoints, key, target);
 }
 
-function nextLinePoint(source: string, last: LinePoint): LinePoint {
+function nextLinePoint(source: string, last: LinePoint, sampleStart: LinePoint = ORIGIN): LinePoint {
   const utf16 = last.utf16 + STRIDE;
-  const chunk = source.slice(last.utf16, utf16);
   let { line, lineStart } = last;
-  for (let i = 0; i < chunk.length; i++) {
-    // Skip runs of text with native search, counting consecutive LFs directly.
-    if (chunk.charCodeAt(i) !== 0x0a) {
-      i = chunk.indexOf("\n", i + 1);
-      if (i === -1) break;
+  // Scan the first chunk directly. Keep doing so while recent lines average at most
+  // eight units, where repeated short indexOf calls are more expensive.
+  if (last.utf16 - sampleStart.utf16 <= (last.line - sampleStart.line) * 8) {
+    for (let i = last.utf16; i < utf16; i++) {
+      if (source.charCodeAt(i) === 0x0a) {
+        line++;
+        lineStart = i + 1;
+      }
     }
-    line++;
-    lineStart = last.utf16 + i + 1;
+  } else {
+    const chunk = source.slice(last.utf16, utf16);
+    for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", i + 1)) {
+      line++;
+      lineStart = last.utf16 + i + 1;
+    }
   }
   return { utf16, line, lineStart };
 }
 
 function linePoint(source: string, key: "utf16" | "line", target: number): LinePoint {
-  if (source.length < STRIDE || source.length > MAX_SOURCE_UNITS) return ORIGIN;
-  // Avoid comparing entire equal-length documents for lookups near the top.
-  if (target < STRIDE && (key === "utf16" || nextLinePoint(source, ORIGIN).line > target)) {
-    return ORIGIN;
-  }
-  prepareIndex(source);
+  if (!prepareIndex(source, key, target)) return ORIGIN;
 
   let last = linePoints[linePoints.length - 1]!;
   while (last[key] <= target && last.utf16 + STRIDE <= source.length) {
-    last = nextLinePoint(source, last);
+    // Smooth out alternating chunks, but let a dense prefix age out on long lines.
+    const sampleStart = linePoints[Math.max(0, linePoints.length - 1 - LINE_SAMPLE_STRIDES)]!;
+    last = nextLinePoint(source, last, sampleStart);
     linePoints.push(last);
   }
   // The last checkpoint on a line also records its start, even across many strides.

@@ -61,6 +61,23 @@ test("line lookups keep the actual line start across long lines and split CRLF",
   assert.deepEqual(utf16OffsetToLineCol(source, start), { line: 512, col: 1 });
 });
 
+test("line-only edits switch between dense and sparse chunks without losing CRLF boundaries", () => {
+  const dense = "a\r\n\n".repeat(128);
+  const sparse = "🧊".repeat(255) + "\r\n";
+  for (const first of [dense, sparse, dense]) {
+    const source = first + dense + sparse.repeat(10) + dense + "end";
+    const lines = source.split(/\r?\n/);
+    for (const offset of [source.length, 512, 1024, 1536, 1534, 511, 6144, 6145]) {
+      const prefix = source.slice(0, offset);
+      const line = prefix.split("\n").length;
+      const start = prefix.lastIndexOf("\n") + 1;
+      assert.deepEqual(utf16OffsetToLineCol(source, offset), { line, col: offset - start + 1 });
+      assert.equal(lineColToUtf16Offset(source, line, 1), start);
+      assert.equal(lineColToUtf16Offset(source, line, Infinity), start + lines[line - 1]!.length);
+    }
+  }
+});
+
 test("fractional, non-finite and out-of-range inputs keep the scalar scan semantics", () => {
   const source = "x".repeat(1024) + "\ny\n";
   assert.equal(utf8ByteOffsetToUtf16(source, NaN), source.length);
