@@ -137,6 +137,50 @@ test("Strata virtualizes large trees with one shared pattern defs block and pres
   expect(remountedRows).toBeLessThan(60);
 });
 
+test("Strata drops a removed row's measured height on a same-size portfolio refresh", async ({ page }) => {
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("refresh-positions", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  await installFixtureRoutes(page);
+  const large = buildLargeStrataFixture(220);
+  const { positions } = large.portfolio as { positions: JsonRecord[] };
+  const extra = { ...positions[0], position_id: "tall", children: [] };
+  positions.unshift(extra);
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: large }));
+  await page.goto("/positions");
+  const grid = page.getByTestId("strata-treegrid");
+  const height = () => grid.evaluate((el) => el.getBoundingClientRect().height);
+  const first = grid.getByTestId("strata-select-tall");
+  await expect(first).toBeVisible();
+  const initialHeight = await height();
+  await page.addStyleTag({ content: '[data-testid="strata-row-tall"] { height: 600px }' });
+  await expect.poll(height).toBeGreaterThan(initialHeight + 400);
+
+  // Move the tall row outside the mounted window so DOM measurement cannot correct a stale key.
+  await first.press("End");
+  const selected = grid.locator('tbody tr[aria-selected="true"]');
+  await expect(selected).toHaveAttribute("aria-rowindex", "222");
+  await expect(first).toHaveCount(0);
+  const tallHeight = await height();
+  positions.shift();
+  positions.push({ ...extra, position_id: "replacement" });
+  await page.evaluate(() => window.dispatchEvent(new Event("refresh-positions")));
+  await expect(selected).toHaveAttribute("aria-rowindex", "221");
+  await expect.poll(height).toBeLessThan(tallHeight - 400);
+  await expect(selected.locator('[aria-pressed="true"]')).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(grid.getByTestId("strata-select-replacement")).toBeFocused();
+});
+
 test("Review horizon renders pre-rasterized WebP without inline SVG ellipses", async ({ page }) => {
   await page.clock.setFixedTime(new Date(FROZEN_ISO));
   await installFixtureRoutes(page);
@@ -336,6 +380,12 @@ test("Strata virtualizer matches 48px coarse-pointer row height at >=48rem", asy
     expect(metrics.rowHeight).toBeGreaterThanOrEqual(48);
     // 220 rows * 48px = 10,560px (plus thead/tfoot), well above the fine-pointer 40px * 220 = 8,800px.
     expect(metrics.scrollHeight).toBeGreaterThanOrEqual(220 * 48);
+
+    const scrollHeight = () => page.locator(".strata-claim-scroll").evaluate((el) => el.scrollHeight);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(scrollHeight).toBeGreaterThan(220 * 100);
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await expect.poll(scrollHeight).toBeLessThan(220 * 80);
 
     const firstSelect = grid.locator('[data-testid^="strata-select-"][tabindex="0"]');
     await firstSelect.focus();
