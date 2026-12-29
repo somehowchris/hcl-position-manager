@@ -567,6 +567,34 @@ impl RedbJournal {
         chain: Chain,
         block_number: u64,
     ) -> Result<Option<Vec<u8>>, PoolStateError> {
+        self.map_aux_delta(chain, block_number, <[u8]>::to_vec)
+    }
+
+    /// Checks the committed auxiliary row against all candidate prefixes in one read,
+    /// without copying the payload. A missing row or an empty list of prefixes returns false.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage read error.
+    pub fn aux_delta_starts_with_any(
+        &self,
+        chain: Chain,
+        block_number: u64,
+        prefixes: &[&[u8]],
+    ) -> Result<bool, PoolStateError> {
+        Ok(self
+            .map_aux_delta(chain, block_number, |raw| {
+                prefixes.iter().any(|prefix| raw.starts_with(prefix))
+            })?
+            .unwrap_or(false))
+    }
+
+    fn map_aux_delta<T>(
+        &self,
+        chain: Chain,
+        block_number: u64,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, PoolStateError> {
         let cid = chain.chain_id().0;
         let read_txn = self
             .db
@@ -578,7 +606,7 @@ impl RedbJournal {
         Ok(table
             .get((cid, block_number))
             .map_err(|e| PoolStateError::Journal(format!("{e}")))?
-            .map(|g| g.value().to_vec()))
+            .map(|g| read(g.value())))
     }
 
     /// Non-destructive read-only rollback preview returning paired [`PlannedBlockUnwind`] entries
@@ -2356,6 +2384,74 @@ mod tests {
             matches!(RedbJournal::open(&path), Err(PoolStateError::Journal(e)) if e.contains("aux_deltas")),
             "opening all five table names must still validate their types"
         );
+    }
+
+    #[test]
+    fn aux_prefixes_match_owned_reads_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Chain::Base;
+        let rows: &[&[u8]] = &[
+            b"",
+            b"HPM-AUX-7",
+            b"HPM-AUX-8L",
+            b"HPM-AUX-8L\xff",
+            b"other-HPM-AUX-5\0",
+            b"HPM-AUX-5\0",
+            b"HPM-AUX-7\0\xff",
+            b"HPM-AUX-8L\0",
+            b"HPM-AUX-8L\0payload",
+            b"HPM-AUX-8\0payload",
+        ];
+        for journal in [
+            RedbJournal::open_in_memory().unwrap(),
+            RedbJournal::open(&dir.path().join("index.redb")).unwrap(),
+        ] {
+            let write = journal.db.begin_write().unwrap();
+            {
+                let mut table = write.open_table(AUX_DELTAS_TABLE).unwrap();
+                for (block, &raw) in (1_u64..).zip(rows) {
+                    table.insert((chain.chain_id().0, block), raw).unwrap();
+                }
+            }
+            write.commit().unwrap();
+
+            // Block zero has no row. An empty prefix matches even an empty row, but never a miss.
+            let probes: &[&[&[u8]]] = &[
+                &[],
+                &[b""],
+                &[b"HPM-AUX-5\0", b"HPM-AUX-7\0"],
+                &[b"HPM-AUX-8L\0"],
+            ];
+            let expected_rows = std::iter::once(None).chain(rows.iter().copied().map(Some));
+            for (block, expected) in (0_u64..).zip(expected_rows) {
+                let owned = journal.aux_delta_bytes(chain, block).unwrap();
+                assert_eq!(owned.as_deref(), expected, "block {block}");
+                for &prefixes in probes {
+                    assert_eq!(
+                        journal
+                            .aux_delta_starts_with_any(chain, block, prefixes)
+                            .unwrap(),
+                        expected.is_some_and(|raw| prefixes.iter().any(|p| raw.starts_with(p))),
+                        "block {block}, prefixes {prefixes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aux_prefix_check_propagates_the_same_table_error_as_an_owned_read() {
+        let journal = RedbJournal::open_in_memory().unwrap();
+        let write = journal.db.begin_write().unwrap();
+        assert!(write.delete_table(AUX_DELTAS_TABLE).unwrap());
+        write.commit().unwrap();
+
+        let owned = journal.aux_delta_bytes(Chain::Base, 1).unwrap_err();
+        let probe = journal
+            .aux_delta_starts_with_any(Chain::Base, 1, &[b"x"])
+            .unwrap_err();
+        assert!(matches!(probe, PoolStateError::Journal(_)));
+        assert_eq!(probe.to_string(), owned.to_string());
     }
 
     #[test]

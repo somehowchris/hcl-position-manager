@@ -3782,10 +3782,28 @@ async fn fluid_and_carbon_quote_native_curves_and_restore_them_after_reorg() {
 }
 
 #[test]
-fn store_checkpoints_pre_v7_auxiliary_journal_and_preserves_snapshot() {
+fn store_checkpoints_only_v5_and_v7_auxiliary_journals_and_preserves_snapshot() {
+    for (raw, checkpoint) in [
+        (Some(b"HPM-AUX-5\0".as_slice()), true),
+        (Some(b"HPM-AUX-7\0\xff"), true),
+        (Some(b"HPM-AUX-7"), false),
+        (Some(b"HPM-AUX-5\xff"), false),
+        (Some(b"HPM-AUX-8L\0"), false),
+        (Some(b"HPM-AUX-8\0"), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            auxiliary_tip_was_checkpointed(raw),
+            checkpoint,
+            "row {raw:?}"
+        );
+    }
+}
+
+fn auxiliary_tip_was_checkpointed(raw: Option<&[u8]>) -> bool {
     let dir = TempDir::new().unwrap();
     let chain = Chain::Base;
-    let pinned = make_header(chain, 40_000_000, keccak256(b"pre-v7-auxiliary-checkpoint"));
+    let pinned = make_header(chain, 40_000_000, keccak256(b"auxiliary-checkpoint"));
     let store = IndexerStore::open(dir.path()).unwrap();
     let csr = hpm_pool_state::PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
     let snapshot = PoolSnapshot::new(
@@ -3810,13 +3828,19 @@ fn store_checkpoints_pre_v7_auxiliary_journal_and_preserves_snapshot() {
         uni_v2_deltas: Vec::new(),
         clmm_deltas: Vec::new(),
     };
-    store
-        .journal()
-        .append_block_delta_with_aux(chain, header, &delta, b"HPM-AUX-5\0")
-        .unwrap();
+    if let Some(raw) = raw {
+        store
+            .journal()
+            .append_block_delta_with_aux(chain, header, &delta, raw)
+            .unwrap();
+    } else {
+        store
+            .journal()
+            .append_block_delta(chain, header, &delta)
+            .unwrap();
+    }
     drop(store);
     let migrated = IndexerStore::open(dir.path()).unwrap();
-    assert!(migrated.journal().latest_block(chain).unwrap().is_none());
     assert_eq!(
         migrated
             .active_snapshot(chain)
@@ -3824,12 +3848,15 @@ fn store_checkpoints_pre_v7_auxiliary_journal_and_preserves_snapshot() {
             .header
             .block_hash
             .to_b256(),
-        pinned.block_hash
+        pinned.block_hash,
+        "recovery must preserve the pinned snapshot for row {raw:?}"
     );
     assert_eq!(
         migrated.persisted_snapshot_format_version().unwrap(),
-        Some(8)
+        Some(8),
+        "recovery must preserve the current snapshot format for row {raw:?}"
     );
+    migrated.journal().latest_block(chain).unwrap().is_none()
 }
 
 #[tokio::test]
