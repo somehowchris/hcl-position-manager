@@ -42,6 +42,11 @@ pub struct LogScanRequest {
     /// When `None`, dynamic AIMD may grow past `initial_chunk_size` on sparse ranges up to
     /// `initial_chunk_size.max(DEFAULT_MAX_ADAPTIVE_LOG_CHUNK_BLOCKS)`.
     pub max_chunk_size: Option<u64>,
+    /// First block whose logs the gateway must not answer from its cache.
+    ///
+    /// The gateway keeps logs of unfinalized blocks for some seconds, also after a reorg replaced
+    /// those blocks. `None` allows cached answers for the whole range.
+    pub uncached_from_block: Option<u64>,
 }
 
 impl LogScanRequest {
@@ -57,6 +62,7 @@ impl LogScanRequest {
             topics: [None, None, None, None],
             initial_chunk_size: DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS,
             max_chunk_size: None,
+            uncached_from_block: None,
         }
     }
 

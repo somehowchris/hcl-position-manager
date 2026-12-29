@@ -1586,8 +1586,9 @@ fn spawn_gated_archive_mock(
             let result = match req["method"].as_str().unwrap_or("") {
                 "eth_getBlockByNumber" => {
                     let param = req["params"][0].as_str().unwrap_or("latest");
-                    let number = if param == "latest" {
-                        let _ = head_reads.fetch_add(1, Ordering::SeqCst);
+                    let number = if matches!(param, "latest" | "finalized") {
+                        let _ =
+                            head_reads.fetch_add(usize::from(param == "latest"), Ordering::SeqCst);
                         200
                     } else {
                         u64::from_str_radix(param.trim_start_matches("0x"), 16).unwrap()

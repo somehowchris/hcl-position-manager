@@ -415,6 +415,15 @@ impl Deref for ResolvedRpcClient<'_> {
     }
 }
 
+/// Cache mode for `eth_getLogs` over a range that ends at `last_block`.
+fn log_cache_mode(uncached_from: Option<u64>, last_block: u64) -> CacheReadMode {
+    if uncached_from.is_some_and(|from| last_block >= from) {
+        CacheReadMode::SkipCacheRead
+    } else {
+        CacheReadMode::AllowCache
+    }
+}
+
 fn make_rpc_client(
     url: &Url,
     connect_timeout: Duration,
@@ -764,8 +773,9 @@ impl ErpcClient {
         method: &'static str,
         params: P,
         tier: PermitTier,
+        cache_mode: CacheReadMode,
     ) -> Result<R, RpcError> {
-        let client = self.client_for(chain)?;
+        let client = self.resolve_client_for(chain, cache_mode)?;
         self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
             .map_err(|failure| failure.error)
@@ -777,8 +787,14 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, RpcError> {
-        self.request_with_permit(chain, method, params, PermitTier::Standard)
-            .await
+        self.request_with_permit(
+            chain,
+            method,
+            params,
+            PermitTier::Standard,
+            CacheReadMode::AllowCache,
+        )
+        .await
     }
 
     async fn request_uncached<P: RpcSend, R: RpcRecv>(
@@ -787,10 +803,14 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, RpcError> {
-        let client = self.uncached_client_for(chain)?;
-        self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard)
-            .await
-            .map_err(|failure| failure.error)
+        self.request_with_permit(
+            chain,
+            method,
+            params,
+            PermitTier::Standard,
+            CacheReadMode::SkipCacheRead,
+        )
+        .await
     }
 
     /// Fetches and pins a [`SnapshotHeader`] via `eth_getBlockByNumber(block, false)`.
@@ -5277,7 +5297,8 @@ impl ErpcClient {
         if let Some(topic) = t3 {
             filter = filter.topic3(topic.clone());
         }
-        self.get_logs_with_filter(req.chain, filter, cursor).await
+        self.get_logs_with_filter(req.chain, filter, cursor, req.uncached_from_block)
+            .await
     }
 
     /// Scans the filter's emitters and topics through the pinned header and rechecks its hash.
@@ -5313,7 +5334,7 @@ impl ErpcClient {
                 header.block_number,
                 DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
             )?;
-            self.get_logs_with_filter(header.chain, filter, cursor)
+            self.get_logs_with_filter(header.chain, filter, cursor, None)
                 .await?
         };
         let invalid_log = || RpcError::BlockContextMismatch {
@@ -5396,20 +5417,27 @@ impl ErpcClient {
         &self,
         chain: Chain,
         filter: &Filter,
+        cache_mode: CacheReadMode,
     ) -> Result<Vec<Log>, RpcError> {
         self.request_with_permit::<_, Vec<Log>>(
             chain,
             "eth_getLogs",
             (filter,),
             PermitTier::LogScan,
+            cache_mode,
         )
         .await
     }
 
-    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
+    async fn request_eth_logs(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+        cache_mode: CacheReadMode,
+    ) -> Result<Vec<Log>, RpcError> {
         let mut attempt = 0_u32;
         loop {
-            let backoff_ms = match self.request_eth_logs_once(chain, filter).await {
+            let backoff_ms = match self.request_eth_logs_once(chain, filter, cache_mode).await {
                 Err(RpcError::RpcCallFailed { ref detail, .. })
                     if is_log_rate_limit_error(detail) && attempt < 3 =>
                 {
@@ -5432,6 +5460,7 @@ impl ErpcClient {
         chain: Chain,
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
+        uncached_from: Option<u64>,
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
         let mut initial_limit = None;
@@ -5444,7 +5473,8 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
             };
-            match self.request_eth_logs(chain, &filter).await {
+            let cache_mode = log_cache_mode(uncached_from, to);
+            match self.request_eth_logs(chain, &filter, cache_mode).await {
                 Ok(mut page) => {
                     logs.append(&mut page);
                     cursor.on_success(to);
@@ -5471,7 +5501,7 @@ impl ErpcClient {
             LOG_SCAN_WINDOW_CONCURRENCY,
             LOG_SCAN_MAX_BATCH_SIZE,
         )?;
-        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
+        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs, uncached_from)
             .await
     }
 
@@ -5481,6 +5511,7 @@ impl ErpcClient {
         filter: &Filter,
         mut scheduler: LogScanScheduler,
         mut logs: Vec<Log>,
+        uncached_from: Option<u64>,
     ) -> Result<Vec<Log>, RpcError> {
         let mut completed_pages: Vec<(u64, Vec<Log>)> = Vec::new();
         let mut in_flight = FuturesUnordered::new();
@@ -5503,7 +5534,7 @@ impl ErpcClient {
                     BatchSupport::Disabled
                 };
                 while let Some(unit) = scheduler.next_work_unit(batch_support) {
-                    in_flight.push(self.execute_log_work_unit(chain, filter, unit));
+                    in_flight.push(self.execute_log_work_unit(chain, filter, unit, uncached_from));
                 }
             }
 
@@ -5537,7 +5568,10 @@ impl ErpcClient {
         chain: Chain,
         template: &Filter,
         unit: LogWorkUnit,
+        uncached_from: Option<u64>,
     ) -> LogUnitOutcome {
+        let last_block = unit.windows.iter().map(|window| window.to).max();
+        let cache_mode = log_cache_mode(uncached_from, last_block.unwrap_or(0));
         if unit.windows.len() <= 1 {
             let Some(window) = unit.windows.into_iter().next() else {
                 return LogUnitOutcome::Items {
@@ -5550,14 +5584,14 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(window.from)),
                 to_block: Some(BlockNumberOrTag::Number(window.to)),
             };
-            let res = self.request_eth_logs_once(chain, &filter).await;
+            let res = self.request_eth_logs_once(chain, &filter, cache_mode).await;
             return LogUnitOutcome::Items {
                 was_batch: LogUnitBatchKind::Single,
                 results: vec![(window, res)],
             };
         }
 
-        let client = match self.client_for(chain) {
+        let client = match self.resolve_client_for(chain, cache_mode) {
             Ok(client) => client,
             Err(err) => return LogUnitOutcome::Fatal(err),
         };

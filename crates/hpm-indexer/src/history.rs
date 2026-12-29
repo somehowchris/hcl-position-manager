@@ -2258,6 +2258,12 @@ async fn reconstruct_wallet_history_core(
                 .await
                 .map(|fp| (fp, None))
             };
+        let scan_res = scan_res.and_then(|(footprint, disc_state)| {
+            for checkpoint in &schedule {
+                footprint.check_branch(&checkpoint.header)?;
+            }
+            Ok((footprint, disc_state))
+        });
         let (footprint, mut disc_state) = match scan_res {
             Ok(pair) => pair,
             Err(IndexerError::Rpc(
@@ -2295,10 +2301,12 @@ async fn reconstruct_wallet_history_core(
                 HISTORY_RPC_CONCURRENCY,
                 missing_cf_blocks.into_iter().map(|blk| {
                     let rc = run_cache.share();
+                    let footprint = &footprint;
                     async move {
                         let (hdr, _, _) =
                             fetch_or_cached_header_with_cache(client, store, req.chain, blk, rc)
                                 .await?;
+                        footprint.check_branch(&hdr)?;
                         Ok(hdr)
                     }
                 }),
