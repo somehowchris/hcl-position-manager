@@ -123,7 +123,7 @@ pub fn glacier_input_style(
     theme: &DesktopTheme,
 ) -> impl Fn(&iced::Theme, iced::widget::text_input::Status) -> iced::widget::text_input::Style + use<>
 {
-    let p = theme.palette;
+    let p = &theme.palette;
     let bg = to_iced(p.raised);
     let disabled_bg = to_iced(p.well);
     let border_rest = to_iced(p.line_control);

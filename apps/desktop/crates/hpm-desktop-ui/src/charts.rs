@@ -15,11 +15,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use hpm_desktop_theme::{DesktopTheme, GlacierPalette};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineDash, Path, Stroke, Text};
-use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::color::{font_mono, font_sans, font_sans_medium, to_iced};
 
@@ -45,28 +46,214 @@ impl CachedCanvasState {
     }
 }
 
-fn hash_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
-    p.config.hash(h);
-    p.canvas.hex.hash(h);
-    p.well.hex.hash(h);
-    p.surface.hex.hash(h);
-    p.ink.hex.hash(h);
-    p.ink_2.hex.hash(h);
-    p.ink_3.hex.hash(h);
-    p.line_hair.hex.hash(h);
-    p.line_control.hex.hash(h);
-    p.lagoon_mark.hex.hash(h);
-    p.lagoon_ink.hex.hash(h);
-    p.ember_mark.hex.hash(h);
-    p.ember_wash.hex.hash(h);
-    p.ember_ink.hex.hash(h);
-    p.garnet_mark.hex.hash(h);
-    p.saffron_mark.hex.hash(h);
-    p.saffron_ink.hex.hash(h);
-    p.signal_core.hex.hash(h);
-    p.signal_ink.hex.hash(h);
-    p.slate_mark.hex.hash(h);
-    p.lilac_ink.hex.hash(h);
+#[derive(Clone, Copy)]
+struct StrataMicrobarColors {
+    palette_key: u64,
+    line_hair: Color,
+    ember_wash: Color,
+    ember_mark: Color,
+    ember_ink: Color,
+    lagoon_mark: Color,
+    canvas: Color,
+    lilac_ink: Color,
+    ink: Color,
+}
+
+impl StrataMicrobarColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.line_hair.argb_u32,
+            p.ember_wash.argb_u32,
+            p.ember_mark.argb_u32,
+            p.ember_ink.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.canvas.argb_u32,
+            p.lilac_ink.argb_u32,
+            p.ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            line_hair: to_iced(p.line_hair),
+            ember_wash: to_iced(p.ember_wash),
+            ember_mark: to_iced(p.ember_mark),
+            ember_ink: to_iced(p.ember_ink),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            canvas: to_iced(p.canvas),
+            lilac_ink: to_iced(p.lilac_ink),
+            ink: to_iced(p.ink),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EquityCurveColors {
+    palette_key: u64,
+    canvas: Color,
+    well: Color,
+    line_hair: Color,
+    ink_2: Color,
+    ink_3: Color,
+    lagoon_mark: Color,
+    signal_core: Color,
+    signal_ink: Color,
+}
+
+impl EquityCurveColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.canvas.argb_u32,
+            p.well.argb_u32,
+            p.line_hair.argb_u32,
+            p.ink_2.argb_u32,
+            p.ink_3.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.signal_core.argb_u32,
+            p.signal_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            canvas: to_iced(p.canvas),
+            well: to_iced(p.well),
+            line_hair: to_iced(p.line_hair),
+            ink_2: to_iced(p.ink_2),
+            ink_3: to_iced(p.ink_3),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            signal_core: to_iced(p.signal_core),
+            signal_ink: to_iced(p.signal_ink),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExitGapStripColors {
+    palette_key: u64,
+    well: Color,
+    line_hair: Color,
+    ink_3: Color,
+    ember_mark: Color,
+    slate_mark: Color,
+}
+
+impl ExitGapStripColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.well.argb_u32,
+            p.line_hair.argb_u32,
+            p.ink_3.argb_u32,
+            p.ember_mark.argb_u32,
+            p.slate_mark.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            well: to_iced(p.well),
+            line_hair: to_iced(p.line_hair),
+            ink_3: to_iced(p.ink_3),
+            ember_mark: to_iced(p.ember_mark),
+            slate_mark: to_iced(p.slate_mark),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PearlChainColors {
+    palette_key: u64,
+    surface: Color,
+    ink: Color,
+    ink_2: Color,
+    line_hair: Color,
+    line_control: Color,
+    lagoon_mark: Color,
+    lagoon_ink: Color,
+    signal_core: Color,
+    signal_ink: Color,
+    saffron_mark: Color,
+    saffron_ink: Color,
+}
+
+impl PearlChainColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.surface.argb_u32,
+            p.ink.argb_u32,
+            p.ink_2.argb_u32,
+            p.line_hair.argb_u32,
+            p.line_control.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.lagoon_ink.argb_u32,
+            p.signal_core.argb_u32,
+            p.signal_ink.argb_u32,
+            p.saffron_mark.argb_u32,
+            p.saffron_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            surface: to_iced(p.surface),
+            ink: to_iced(p.ink),
+            ink_2: to_iced(p.ink_2),
+            line_hair: to_iced(p.line_hair),
+            line_control: to_iced(p.line_control),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            lagoon_ink: to_iced(p.lagoon_ink),
+            signal_core: to_iced(p.signal_core),
+            signal_ink: to_iced(p.signal_ink),
+            saffron_mark: to_iced(p.saffron_mark),
+            saffron_ink: to_iced(p.saffron_ink),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GapMapColors {
+    palette_key: u64,
+    canvas: Color,
+    line_hair: Color,
+    ink: Color,
+    ink_3: Color,
+    lagoon_mark: Color,
+    saffron_ink: Color,
+    garnet_mark: Color,
+    signal_ink: Color,
+}
+
+impl GapMapColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.canvas.argb_u32,
+            p.line_hair.argb_u32,
+            p.ink.argb_u32,
+            p.ink_3.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.saffron_ink.argb_u32,
+            p.garnet_mark.argb_u32,
+            p.signal_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            canvas: to_iced(p.canvas),
+            line_hair: to_iced(p.line_hair),
+            ink: to_iced(p.ink),
+            ink_3: to_iced(p.ink_3),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            saffron_ink: to_iced(p.saffron_ink),
+            garnet_mark: to_iced(p.garnet_mark),
+            signal_ink: to_iced(p.signal_ink),
+        }
+    }
 }
 
 fn f32_to_usize_floor(val: f32) -> usize {
@@ -188,7 +375,7 @@ pub fn strata_microbar<'a, Message: 'a>(
     Canvas::new(StrataMicrobarProgram {
         data,
         shared_scale_bps: None,
-        palette: theme.palette,
+        colors: StrataMicrobarColors::from_palette(&theme.palette),
     })
     .width(Length::Fixed(width_px))
     .height(Length::Fixed(18.0))
@@ -208,7 +395,7 @@ pub fn strata_microbar_scaled<'a, Message: 'a>(
     Canvas::new(StrataMicrobarProgram {
         data,
         shared_scale_bps: Some(shared_scale_bps.max(1)),
-        palette: theme.palette,
+        colors: StrataMicrobarColors::from_palette(&theme.palette),
     })
     .width(Length::Fixed(width_px))
     .height(Length::Fixed(18.0))
@@ -229,7 +416,7 @@ pub fn composition_bar<'a, Message: 'a>(
 struct StrataMicrobarProgram {
     data: StrataMicrobarData,
     shared_scale_bps: Option<u32>,
-    palette: GlacierPalette,
+    colors: StrataMicrobarColors,
 }
 
 impl StrataMicrobarProgram {
@@ -239,7 +426,7 @@ impl StrataMicrobarProgram {
         self.data.earned_bps.hash(&mut hasher);
         self.data.incentive_bps.hash(&mut hasher);
         self.shared_scale_bps.hash(&mut hasher);
-        hash_palette(&self.palette, &mut hasher);
+        self.colors.palette_key.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -258,7 +445,7 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
         let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(48.0);
             let h = bounds.height.max(12.0);
             let bar_y = 4.0;
@@ -272,7 +459,7 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
             frame.fill_rectangle(
                 Point::new(0.0, bar_y + bar_h * 0.5 - 0.5),
                 Size::new(w, 1.0),
-                to_iced(p.line_hair),
+                c.line_hair,
             );
 
             // Segment 1: Costs left of zero (`▓` cross-hatched ember-mark, omitted if < 2px)
@@ -281,7 +468,7 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
                 frame.fill_rectangle(
                     Point::new(x0, bar_y),
                     Size::new(cost_px, bar_h),
-                    to_iced(p.ember_wash),
+                    c.ember_wash,
                 );
                 let hatch_path = Path::new(|b| {
                     let mut hx = x0 - bar_h;
@@ -299,15 +486,11 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
                 });
                 frame.stroke(
                     &hatch_path,
-                    Stroke::default()
-                        .with_color(to_iced(p.ember_mark))
-                        .with_width(1.3),
+                    Stroke::default().with_color(c.ember_mark).with_width(1.3),
                 );
                 frame.stroke(
                     &Path::rectangle(Point::new(x0, bar_y), Size::new(cost_px, bar_h)),
-                    Stroke::default()
-                        .with_color(to_iced(p.ember_ink))
-                        .with_width(0.9),
+                    Stroke::default().with_color(c.ember_ink).with_width(0.9),
                 );
             }
 
@@ -317,7 +500,7 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
                 frame.fill_rectangle(
                     Point::new(cx, bar_y),
                     Size::new(earned_px, bar_h),
-                    to_iced(p.lagoon_mark),
+                    c.lagoon_mark,
                 );
                 cx += earned_px;
             }
@@ -327,9 +510,9 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
                 frame.fill_rectangle(
                     Point::new(cx, bar_y),
                     Size::new(incentive_px, bar_h),
-                    to_iced(p.canvas),
+                    c.canvas,
                 );
-                let dot_c = to_iced(p.lilac_ink).scale_alpha(0.75);
+                let dot_c = c.lilac_ink.scale_alpha(0.75);
                 let dots_path = Path::new(|b| {
                     let mut dx = cx + 2.5;
                     while dx < cx + incentive_px - 1.5 {
@@ -343,16 +526,14 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
                         Point::new(cx + 0.5, bar_y + 0.5),
                         Size::new((incentive_px - 1.0).max(0.5), bar_h - 1.0),
                     ),
-                    Stroke::default()
-                        .with_color(to_iced(p.lilac_ink))
-                        .with_width(1.1),
+                    Stroke::default().with_color(c.lilac_ink).with_width(1.1),
                 );
             }
 
             // Fixed zero-origin hairline tick
             frame.stroke(
                 &Path::line(Point::new(zero_x, 1.0), Point::new(zero_x, h - 1.0)),
-                Stroke::default().with_color(to_iced(p.ink)).with_width(1.4),
+                Stroke::default().with_color(c.ink).with_width(1.4),
             );
         })]
     }
@@ -388,6 +569,58 @@ pub struct EquityYAxisLabels {
     pub min_label: String,
 }
 
+/// Pre-hashed, `Arc`-shareable History chart series for aligned canvases.
+///
+/// Shared across both the top Equity Curve and the aligned Exit-Gap Strip canvases so `120 Hz`
+/// scrolling and hovering perform `O(1)` cloning and `O(1)` `canvas::Cache` key checks instead
+/// of re-allocating and re-hashing `N` checkpoints per frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedHistorySeries {
+    points: Vec<HistoryChartPoint>,
+    equity_data_hash: u64,
+    gaps_data_hash: u64,
+    max_gap_bps: u32,
+}
+
+impl SharedHistorySeries {
+    /// Construct a pre-hashed [`SharedHistorySeries`] from normalized [`HistoryChartPoint`]s.
+    #[must_use]
+    pub fn from_points(points: Vec<HistoryChartPoint>) -> Self {
+        let mut eq_h = DefaultHasher::new();
+        points.len().hash(&mut eq_h);
+        let mut gap_h = DefaultHasher::new();
+        points.len().hash(&mut gap_h);
+        let mut max_gap = 0u32;
+        for pt in &points {
+            pt.mark_scaled.hash(&mut eq_h);
+            pt.realizable_scaled.hash(&mut eq_h);
+            pt.pinned.hash(&mut eq_h);
+            pt.gap_bps.hash(&mut gap_h);
+            if let Some(g) = pt.gap_bps {
+                max_gap = max_gap.max(g);
+            }
+        }
+        if let Some(first) = points.first() {
+            first.label.hash(&mut eq_h);
+        }
+        if let Some(last) = points.last() {
+            last.label.hash(&mut eq_h);
+        }
+        Self {
+            points,
+            equity_data_hash: eq_h.finish(),
+            gaps_data_hash: gap_h.finish(),
+            max_gap_bps: max_gap.max(50),
+        }
+    }
+
+    /// Borrow the underlying normalized [`HistoryChartPoint`] slice.
+    #[must_use]
+    pub fn points(&self) -> &[HistoryChartPoint] {
+        &self.points
+    }
+}
+
 /// Render the top History Equity Curve canvas (`dashed mark` vs `solid realizable`, with honest
 /// `Unpriced` gap breaks — `SPEC-16 §5.3 #6`).
 #[must_use]
@@ -396,9 +629,9 @@ pub fn equity_curve_canvas<'a, Message: 'a>(
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
     Canvas::new(EquityCurveProgram {
-        points: points.to_vec(),
+        series: Arc::new(SharedHistorySeries::from_points(points.to_vec())),
         y_axis: None,
-        palette: theme.palette,
+        colors: EquityCurveColors::from_palette(&theme.palette),
     })
     .width(Length::Fill)
     .height(Length::Fixed(190.0))
@@ -413,10 +646,24 @@ pub fn equity_curve_canvas_labeled<'a, Message: 'a>(
     y_axis: EquityYAxisLabels,
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
+    equity_curve_canvas_shared(
+        Arc::new(SharedHistorySeries::from_points(points.to_vec())),
+        y_axis,
+        theme,
+    )
+}
+
+/// Zero-copy `O(1)` History Equity Curve canvas backed by a cached [`SharedHistorySeries`].
+#[must_use]
+pub fn equity_curve_canvas_shared<'a, Message: 'a>(
+    series: Arc<SharedHistorySeries>,
+    y_axis: EquityYAxisLabels,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
     Canvas::new(EquityCurveProgram {
-        points: points.to_vec(),
+        series,
         y_axis: Some(y_axis),
-        palette: theme.palette,
+        colors: EquityCurveColors::from_palette(&theme.palette),
     })
     .width(Length::Fill)
     .height(Length::Fixed(190.0))
@@ -429,9 +676,21 @@ pub fn exit_gap_strip_canvas<'a, Message: 'a>(
     points: &[HistoryChartPoint],
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
+    exit_gap_strip_canvas_shared(
+        Arc::new(SharedHistorySeries::from_points(points.to_vec())),
+        theme,
+    )
+}
+
+/// Zero-copy `O(1)` aligned bottom `bps` Exit-Gap Strip backed by a cached [`SharedHistorySeries`].
+#[must_use]
+pub fn exit_gap_strip_canvas_shared<'a, Message: 'a>(
+    series: Arc<SharedHistorySeries>,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
     Canvas::new(ExitGapStripProgram {
-        gaps: points.iter().map(|pt| pt.gap_bps).collect(),
-        palette: theme.palette,
+        series,
+        colors: ExitGapStripColors::from_palette(&theme.palette),
     })
     .width(Length::Fill)
     .height(Length::Fixed(74.0))
@@ -439,32 +698,21 @@ pub fn exit_gap_strip_canvas<'a, Message: 'a>(
 }
 
 struct EquityCurveProgram {
-    points: Vec<HistoryChartPoint>,
+    series: Arc<SharedHistorySeries>,
     y_axis: Option<EquityYAxisLabels>,
-    palette: GlacierPalette,
+    colors: EquityCurveColors,
 }
 
 impl EquityCurveProgram {
     fn cache_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.points.len().hash(&mut hasher);
-        for pt in &self.points {
-            pt.mark_scaled.hash(&mut hasher);
-            pt.realizable_scaled.hash(&mut hasher);
-            pt.pinned.hash(&mut hasher);
-        }
-        if let Some(first) = self.points.first() {
-            first.label.hash(&mut hasher);
-        }
-        if let Some(last) = self.points.last() {
-            last.label.hash(&mut hasher);
-        }
+        self.series.equity_data_hash.hash(&mut hasher);
         if let Some(y) = &self.y_axis {
             y.max_label.hash(&mut hasher);
             y.mid_label.hash(&mut hasher);
             y.min_label.hash(&mut hasher);
         }
-        hash_palette(&self.palette, &mut hasher);
+        self.colors.palette_key.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -483,7 +731,8 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
         let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
+            let points = &self.series.points;
             let w = bounds.width.max(40.0);
             let h = bounds.height.max(40.0);
             let pad_l = HISTORY_PAD_L;
@@ -494,7 +743,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             let plot_h = (h - pad_t - pad_b).max(10.0);
 
             // Open unboxed canvas directly on `canvas` ground
-            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.canvas));
+            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.canvas);
 
             // Combine all 5 horizontal gridlines into a single Path
             let grid_path = Path::new(|b| {
@@ -507,9 +756,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             });
             frame.stroke(
                 &grid_path,
-                Stroke::default()
-                    .with_color(to_iced(p.line_hair))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_hair).with_width(1.0),
             );
 
             let draw_y_tick = |frame: &mut Frame, label: &str, y: f32| {
@@ -519,7 +766,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                 frame.fill_text(Text {
                     content: label.to_owned(),
                     position: Point::new(x, y),
-                    color: to_iced(p.ink_3),
+                    color: c.ink_3,
                     size: 11.0.into(),
                     font: font_mono(),
                     ..Text::default()
@@ -538,7 +785,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             draw_y_tick(frame, mid_lbl, pad_t + plot_h * 0.5 - 6.0);
             draw_y_tick(frame, min_lbl, pad_t + plot_h - 7.0);
 
-            let n = self.points.len();
+            let n = points.len();
             if n < 2 {
                 return;
             }
@@ -554,8 +801,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             } else {
                 1
             };
-            let mark_path =
-                build_series_path(&self.points, stride, |pt| pt.mark_scaled, x_for, y_for);
+            let mark_path = build_series_path(points, stride, |pt| pt.mark_scaled, x_for, y_for);
             frame.stroke(
                 &mark_path,
                 Stroke {
@@ -566,22 +812,15 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                     },
                     ..Stroke::default()
                 }
-                .with_color(to_iced(p.ink_2)),
+                .with_color(c.ink_2),
             );
 
             // Solid Ice Realizable series (`lagoon-mark` / `cvd-gain-mark`, broken cleanly at `None`!) in 1 Path
-            let ice_path = build_series_path(
-                &self.points,
-                stride,
-                |pt| pt.realizable_scaled,
-                x_for,
-                y_for,
-            );
+            let ice_path =
+                build_series_path(points, stride, |pt| pt.realizable_scaled, x_for, y_for);
             frame.stroke(
                 &ice_path,
-                Stroke::default()
-                    .with_color(to_iced(p.lagoon_mark))
-                    .with_width(2.4),
+                Stroke::default().with_color(c.lagoon_mark).with_width(2.4),
             );
 
             // Cap X-axis labels to <= 8–10 evenly spaced non-overlapping ticks for large series
@@ -598,7 +837,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             // Batch gap highlight bands into 1 Path
             let mut gap_label_xs: Vec<f32> = Vec::new();
             let gap_bands = Path::new(|b| {
-                for (i, pt) in self.points.iter().enumerate() {
+                for (i, pt) in points.iter().enumerate() {
                     if pt.realizable_scaled.is_none() || pt.mark_scaled.is_none() {
                         let x = x_for(i);
                         b.rectangle(Point::new(x - 6.0, pad_t), Size::new(12.0, plot_h));
@@ -610,12 +849,12 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                 }
             });
             if !gap_label_xs.is_empty() {
-                frame.fill(&gap_bands, to_iced(p.well).scale_alpha(0.85));
+                frame.fill(&gap_bands, c.well.scale_alpha(0.85));
                 for x in gap_label_xs {
                     frame.fill_text(Text {
                         content: "gap".to_owned(),
                         position: Point::new(x - 10.0, pad_t + 4.0),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(),
                         font: font_mono(),
                         ..Text::default()
@@ -623,25 +862,18 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                 }
             }
 
-            for (i, pt) in self.points.iter().enumerate() {
+            for (i, pt) in points.iter().enumerate() {
                 let x = x_for(i);
                 if pt.pinned {
                     frame.stroke(
                         &Path::line(Point::new(x, pad_t), Point::new(x, pad_t + plot_h)),
-                        Stroke::default()
-                            .with_color(to_iced(p.signal_ink))
-                            .with_width(1.5),
+                        Stroke::default().with_color(c.signal_ink).with_width(1.5),
                     );
                     if let Some(val) = pt.realizable_scaled {
-                        frame.fill(
-                            &Path::circle(Point::new(x, y_for(val)), 4.5),
-                            to_iced(p.signal_core),
-                        );
+                        frame.fill(&Path::circle(Point::new(x, y_for(val)), 4.5), c.signal_core);
                         frame.stroke(
                             &Path::circle(Point::new(x, y_for(val)), 4.5),
-                            Stroke::default()
-                                .with_color(to_iced(p.signal_ink))
-                                .with_width(1.5),
+                            Stroke::default().with_color(c.signal_ink).with_width(1.5),
                         );
                     }
                 }
@@ -654,7 +886,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                     frame.fill_text(Text {
                         content: pt.label.clone(),
                         position: Point::new((x - 18.0).max(4.0), h - 18.0),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(),
                         font: font_mono(),
                         ..Text::default()
@@ -666,18 +898,15 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
 }
 
 struct ExitGapStripProgram {
-    gaps: Vec<Option<u32>>,
-    palette: GlacierPalette,
+    series: Arc<SharedHistorySeries>,
+    colors: ExitGapStripColors,
 }
 
 impl ExitGapStripProgram {
     fn cache_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.gaps.len().hash(&mut hasher);
-        for gap in &self.gaps {
-            gap.hash(&mut hasher);
-        }
-        hash_palette(&self.palette, &mut hasher);
+        self.series.gaps_data_hash.hash(&mut hasher);
+        self.colors.palette_key.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -696,7 +925,8 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
         let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
+            let points = &self.series.points;
             let w = bounds.width.max(40.0);
             let h = bounds.height.max(24.0);
             let pad_l = HISTORY_PAD_L;
@@ -704,25 +934,23 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             let plot_w = (w - pad_l - pad_r).max(10.0);
             let plot_h = (h - 22.0).max(10.0);
 
-            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.well));
-            let max_bps = self
-                .gaps
-                .iter()
-                .filter_map(|&g| g)
-                .max()
-                .unwrap_or(100)
-                .max(50);
-            let n = self.gaps.len().max(1);
-            let ember_c = to_iced(p.ember_mark);
-            let slate_c = to_iced(p.slate_mark);
+            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.well);
+            let max_bps = if points.iter().any(|pt| pt.gap_bps.is_some()) {
+                self.series.max_gap_bps
+            } else {
+                100
+            };
+            let n = points.len().max(1);
+            let ember_c = c.ember_mark;
+            let slate_c = c.slate_mark;
 
             let bin_w = 3.0_f32;
             let bin_count = f32_to_usize_floor(plot_w / bin_w).max(1);
             if n > bin_count {
                 // Aggregate dense series into 3px bins (max gap per bin) with fast non-AA fill_rectangle!
                 let mut bin_max_bps: Vec<Option<u32>> = vec![None; bin_count];
-                for (i, &maybe_bps) in self.gaps.iter().enumerate() {
-                    if let Some(bps) = maybe_bps {
+                for (i, pt) in points.iter().enumerate() {
+                    if let Some(bps) = pt.gap_bps {
                         let cx = history_x_for(i, n, pad_l, plot_w);
                         let bin = f32_to_usize_floor((cx - pad_l) / bin_w)
                             .min(bin_count.saturating_sub(1));
@@ -753,8 +981,8 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
                     plot_w
                 };
                 let bar_w = (step_w * 0.28).clamp(6.0, 22.0);
-                for (i, &maybe_bps) in self.gaps.iter().enumerate() {
-                    if let Some(bps) = maybe_bps {
+                for (i, pt) in points.iter().enumerate() {
+                    if let Some(bps) = pt.gap_bps {
                         let permille = u64::from(bps).saturating_mul(1_000) / u64::from(max_bps);
                         let frac = f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000))
                             / 1_000.0;
@@ -777,7 +1005,7 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             frame.fill_text(Text {
                 content: "gap".to_owned(),
                 position: Point::new((pad_l - 8.0 - 18.9).max(2.0), 8.0),
-                color: to_iced(p.ink_3),
+                color: c.ink_3,
                 size: 11.0.into(),
                 font: font_mono(),
                 ..Text::default()
@@ -785,16 +1013,14 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             frame.fill_text(Text {
                 content: max_bps_txt,
                 position: Point::new((pad_l - 8.0 - max_bps_w).max(2.0), 24.0),
-                color: to_iced(p.ink_3),
+                color: c.ink_3,
                 size: 11.0.into(),
                 font: font_mono(),
                 ..Text::default()
             });
             frame.stroke(
                 &Path::line(Point::new(0.0, 0.5), Point::new(w, 0.5)),
-                Stroke::default()
-                    .with_color(to_iced(p.line_hair))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_hair).with_width(1.0),
             );
         })]
     }
@@ -913,7 +1139,7 @@ pub fn pearl_chain_canvas<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Canvas::new(PearlChainProgram {
         stages: stages.to_vec(),
-        palette: theme.palette,
+        colors: PearlChainColors::from_palette(&theme.palette),
     })
     .width(Length::Fill)
     .height(Length::Fixed(58.0))
@@ -922,7 +1148,7 @@ pub fn pearl_chain_canvas<'a, Message: 'a>(
 
 struct PearlChainProgram {
     stages: Vec<PearlStage>,
-    palette: GlacierPalette,
+    colors: PearlChainColors,
 }
 
 impl PearlChainProgram {
@@ -934,7 +1160,7 @@ impl PearlChainProgram {
             st.state.hash(&mut hasher);
             st.is_diamond.hash(&mut hasher);
         }
-        hash_palette(&self.palette, &mut hasher);
+        self.colors.palette_key.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -953,7 +1179,7 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
         let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(120.0);
             let cy = 22.0;
             let pad_x = 46.0;
@@ -969,10 +1195,10 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
             for i in 0..n.saturating_sub(1) {
                 let st_curr = self.stages.get(i).map_or(0, |s| s.state);
                 let seg_color = match st_curr {
-                    2 => to_iced(p.lagoon_mark),
-                    1 => to_iced(p.signal_ink),
-                    3 => to_iced(p.saffron_mark),
-                    _ => to_iced(p.line_hair),
+                    2 => c.lagoon_mark,
+                    1 => c.signal_ink,
+                    3 => c.saffron_mark,
+                    _ => c.line_hair,
                 };
                 frame.stroke(
                     &Path::line(Point::new(x_of(i), cy), Point::new(x_of(i + 1), cy)),
@@ -983,10 +1209,10 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
             for (i, stage) in self.stages.iter().enumerate() {
                 let cx = x_of(i);
                 let (fill, stroke_c) = match stage.state {
-                    2 => (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink)),
-                    1 => (to_iced(p.signal_core), to_iced(p.signal_ink)),
-                    3 => (to_iced(p.saffron_mark), to_iced(p.saffron_ink)),
-                    _ => (to_iced(p.surface), to_iced(p.line_control)),
+                    2 => (c.lagoon_mark, c.lagoon_ink),
+                    1 => (c.signal_core, c.signal_ink),
+                    3 => (c.saffron_mark, c.saffron_ink),
+                    _ => (c.surface, c.line_control),
                 };
                 if stage.is_diamond {
                     let d = Path::new(|b| {
@@ -1011,11 +1237,7 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
                 frame.fill_text(Text {
                     content: stage.label.clone(),
                     position: Point::new((cx - approx_half).max(2.0), cy + 14.0),
-                    color: if stage.state == 1 {
-                        to_iced(p.ink)
-                    } else {
-                        to_iced(p.ink_2)
-                    },
+                    color: if stage.state == 1 { c.ink } else { c.ink_2 },
                     size: 11.0.into(),
                     font: font_sans_medium(),
                     ..Text::default()
@@ -1107,6 +1329,7 @@ fn build_gap_map_program(
     privacy_redacted: bool,
     palette: &GlacierPalette,
 ) -> GapMapProgram {
+    let colors = GapMapColors::from_palette(palette);
     let mut compact = Vec::with_capacity(dots.len());
     let mut outliers: Vec<(u64, u32, String)> = Vec::with_capacity(2);
     let mut hasher = DefaultHasher::new();
@@ -1135,7 +1358,7 @@ fn build_gap_map_program(
             is_selected: d.is_selected,
         });
     }
-    hash_palette(palette, &mut hasher);
+    colors.palette_key.hash(&mut hasher);
     let cache_key = hasher.finish();
 
     GapMapProgram {
@@ -1143,7 +1366,7 @@ fn build_gap_map_program(
         outliers,
         cache_key,
         privacy_redacted,
-        palette: *palette,
+        colors,
     }
 }
 
@@ -1170,7 +1393,7 @@ struct GapMapProgram {
     outliers: Vec<(u64, u32, String)>,
     cache_key: u64,
     privacy_redacted: bool,
-    palette: GlacierPalette,
+    colors: GapMapColors,
 }
 
 impl<Message> canvas::Program<Message> for GapMapProgram {
@@ -1187,7 +1410,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         let key = self.cache_key;
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(120.0);
             let h = bounds.height.max(100.0);
             let pad_l = 36.0;
@@ -1198,7 +1421,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             let ph = (h - pad_t - pad_b).max(20.0);
 
             // Open editorial — renders straight onto opaque `canvas` with ZERO outer border box!
-            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.canvas));
+            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.canvas);
 
             let data_max_bps = self.dots.iter().map(|d| d.gap_bps).max().unwrap_or(0);
             let max_bps = data_max_bps.max(500);
@@ -1226,9 +1449,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             });
             frame.stroke(
                 &grid_path,
-                Stroke::default()
-                    .with_color(to_iced(p.line_hair))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_hair).with_width(1.0),
             );
 
             for tick_bps in [10_u32, 25, 50, 100, 250, max_bps] {
@@ -1244,12 +1465,12 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                             },
                             ..Stroke::default()
                         }
-                        .with_color(to_iced(p.saffron_ink).scale_alpha(0.75)),
+                        .with_color(c.saffron_ink.scale_alpha(0.75)),
                     );
                     frame.fill_text(Text {
                         content: "250 bps default cap".to_owned(),
                         position: Point::new(pad_l + 4.0, y - 15.0),
-                        color: to_iced(p.saffron_ink),
+                        color: c.saffron_ink,
                         size: 11.0.into(),
                         font: font_sans(),
                         ..Text::default()
@@ -1258,7 +1479,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 frame.fill_text(Text {
                     content: format!("{tick_bps}"),
                     position: Point::new(if tick_bps < 100 { 14.0 } else { 8.0 }, y - 6.0),
-                    color: to_iced(p.ink_3),
+                    color: c.ink_3,
                     size: 11.0.into(),
                     font: font_mono(),
                     ..Text::default()
@@ -1271,7 +1492,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 frame.fill_text(Text {
                     content: "•••• · Relative realizable size (redacted)".to_owned(),
                     position: Point::new(pad_l + 4.0, pad_t + ph + 4.0),
-                    color: to_iced(p.ink_3),
+                    color: c.ink_3,
                     size: 11.0.into(),
                     font: font_mono(),
                     ..Text::default()
@@ -1294,7 +1515,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                     frame.fill_text(Text {
                         content: lbl.to_owned(),
                         position: Point::new(x - 12.0, pad_t + ph + 4.0),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(),
                         font: font_mono(),
                         ..Text::default()
@@ -1304,7 +1525,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             frame.fill_text(Text {
                 content: "Realizable size (USDC, log₁₀) · exit gap (bps, log₁₀)".to_owned(),
                 position: Point::new(pad_l + (pw * 0.25).max(0.0), h - 12.0),
-                color: to_iced(p.ink_3),
+                color: c.ink_3,
                 size: 11.0.into(),
                 font: font_sans(),
                 ..Text::default()
@@ -1372,7 +1593,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                         }
                     }
                 });
-                frame.fill(&path, to_iced(p.lagoon_mark).scale_alpha(0.78));
+                frame.fill(&path, c.lagoon_mark.scale_alpha(0.78));
             }
             if !caution_pts.is_empty() {
                 let path = Path::new(|b| {
@@ -1385,9 +1606,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 });
                 frame.stroke(
                     &path,
-                    Stroke::default()
-                        .with_color(to_iced(p.saffron_ink))
-                        .with_width(1.3),
+                    Stroke::default().with_color(c.saffron_ink).with_width(1.3),
                 );
             }
             if !critical_pts.is_empty() {
@@ -1400,7 +1619,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                         b.close();
                     }
                 });
-                frame.fill(&path, to_iced(p.garnet_mark));
+                frame.fill(&path, c.garnet_mark);
             }
             if !selected_pts.is_empty() {
                 let path = Path::new(|b| {
@@ -1410,9 +1629,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 });
                 frame.stroke(
                     &path,
-                    Stroke::default()
-                        .with_color(to_iced(p.signal_ink))
-                        .with_width(1.8),
+                    Stroke::default().with_color(c.signal_ink).with_width(1.8),
                 );
             }
 
@@ -1427,13 +1644,13 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 frame.stroke(
                     &Path::line(Point::new(ox, oy - 6.0), Point::new(ox, label_y + 11.0)),
                     Stroke::default()
-                        .with_color(to_iced(p.ink_3).scale_alpha(0.65))
+                        .with_color(c.ink_3.scale_alpha(0.65))
                         .with_width(0.9),
                 );
                 frame.fill_text(Text {
                     content: caption.clone(),
                     position: Point::new(lx, label_y),
-                    color: to_iced(p.ink),
+                    color: c.ink,
                     size: 11.0.into(),
                     font: font_sans_medium(),
                     ..Text::default()
@@ -1647,61 +1864,68 @@ mod tests {
             let cvd_p = GlacierPalette::resolve(cvd_cfg);
             let hc_p = GlacierPalette::resolve(hc_cfg);
 
+            assert!(std::mem::size_of::<StrataMicrobarProgram>() <= 200);
+            assert!(std::mem::size_of::<EquityCurveProgram>() <= 256);
+            assert!(std::mem::size_of::<ExitGapStripProgram>() <= 160);
+            assert!(std::mem::size_of::<PearlChainProgram>() <= 256);
+            assert!(std::mem::size_of::<GapMapProgram>() <= 256);
+
             let micro_base = StrataMicrobarProgram {
                 data: sample_micro,
                 shared_scale_bps: Some(1_000),
-                palette: base_p,
+                colors: StrataMicrobarColors::from_palette(&base_p),
             }
             .cache_key();
             let micro_cvd = StrataMicrobarProgram {
                 data: sample_micro,
                 shared_scale_bps: Some(1_000),
-                palette: cvd_p,
+                colors: StrataMicrobarColors::from_palette(&cvd_p),
             }
             .cache_key();
             let micro_hc = StrataMicrobarProgram {
                 data: sample_micro,
                 shared_scale_bps: Some(1_000),
-                palette: hc_p,
+                colors: StrataMicrobarColors::from_palette(&hc_p),
             }
             .cache_key();
             assert_ne!(micro_base, micro_cvd);
             assert_ne!(micro_base, micro_hc);
 
+            let shared_series = Arc::new(SharedHistorySeries::from_points(sample_points.clone()));
             let eq_base = EquityCurveProgram {
-                points: sample_points.clone(),
+                series: Arc::clone(&shared_series),
                 y_axis: None,
-                palette: base_p,
+                colors: EquityCurveColors::from_palette(&base_p),
             }
             .cache_key();
             let eq_cvd = EquityCurveProgram {
-                points: sample_points.clone(),
+                series: Arc::clone(&shared_series),
                 y_axis: None,
-                palette: cvd_p,
+                colors: EquityCurveColors::from_palette(&cvd_p),
             }
             .cache_key();
             let eq_hc = EquityCurveProgram {
-                points: sample_points.clone(),
+                series: Arc::clone(&shared_series),
                 y_axis: None,
-                palette: hc_p,
+                colors: EquityCurveColors::from_palette(&hc_p),
             }
             .cache_key();
             assert_ne!(eq_base, eq_cvd);
             assert_ne!(eq_base, eq_hc);
 
             let gap_strip_base = ExitGapStripProgram {
-                gaps: vec![Some(80), Some(120)],
-                palette: base_p,
+                series: Arc::clone(&shared_series),
+                colors: ExitGapStripColors::from_palette(&base_p),
             }
             .cache_key();
             let gap_strip_cvd = ExitGapStripProgram {
-                gaps: vec![Some(80), Some(120)],
-                palette: cvd_p,
+                series: Arc::clone(&shared_series),
+                colors: ExitGapStripColors::from_palette(&cvd_p),
             }
             .cache_key();
             let gap_strip_hc = ExitGapStripProgram {
-                gaps: vec![Some(80), Some(120)],
-                palette: hc_p,
+                series: Arc::clone(&shared_series),
+                colors: ExitGapStripColors::from_palette(&hc_p),
             }
             .cache_key();
             assert_ne!(gap_strip_base, gap_strip_cvd);
@@ -1709,17 +1933,17 @@ mod tests {
 
             let pearl_base = PearlChainProgram {
                 stages: sample_stages.clone(),
-                palette: base_p,
+                colors: PearlChainColors::from_palette(&base_p),
             }
             .cache_key();
             let pearl_cvd = PearlChainProgram {
                 stages: sample_stages.clone(),
-                palette: cvd_p,
+                colors: PearlChainColors::from_palette(&cvd_p),
             }
             .cache_key();
             let pearl_hc = PearlChainProgram {
                 stages: sample_stages.clone(),
-                palette: hc_p,
+                colors: PearlChainColors::from_palette(&hc_p),
             }
             .cache_key();
             assert_ne!(pearl_base, pearl_cvd);
