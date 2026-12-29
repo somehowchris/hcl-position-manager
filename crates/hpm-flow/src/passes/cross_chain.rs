@@ -74,7 +74,7 @@ pub(crate) fn run_pass5_cross_chain_with_topo(
     cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<Vec<GraphIdx>, FlowGraphError> {
     eliminate_round_trip_bridges(arena, acc)?;
-    cancel_bidirectional_bridges(arena, acc)?;
+    cancel_bidirectional_bridges(arena, acc, cached_topo)?;
     let consolidated = consolidate_same_direction_bridges(arena, acc)?;
     if consolidated == TopologyChange::Mutated {
         *cached_topo = None;
@@ -86,6 +86,146 @@ pub(crate) fn run_pass5_cross_chain_with_topo(
     };
     partition_waves_and_bundles(arena, config, &topo, acc)?;
     Ok(topo)
+}
+
+/// Exact reverse target-bucket reachability computed once in `O(V + E)` so Pass 5A-1 skips
+/// sources that cannot reach their reciprocal bucket or whose reaching neighbors are all active
+/// intervening writes without running per-source BFS.
+enum RoundTripTargetReach {
+    Masks(Vec<u16>),
+    Any(Vec<bool>),
+}
+
+impl RoundTripTargetReach {
+    fn build(
+        in_adj: &[SmallVec<[usize; 4]>],
+        bucket_of_node: &[Option<NonZeroU32>],
+        bucket_count: usize,
+    ) -> Self {
+        let n = in_adj.len();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        if bucket_count <= 16 {
+            let mut masks = vec![0u16; n];
+            for (v, tag_opt) in bucket_of_node.iter().enumerate() {
+                if let Some(tag) = *tag_opt
+                    && let Some(shift) = tag.get().checked_sub(1)
+                    && let Some(bit) = 1u16.checked_shl(shift)
+                    && let Some(slot) = masks.get_mut(v)
+                {
+                    *slot |= bit;
+                    queue.push_back(v);
+                }
+            }
+            while let Some(v) = queue.pop_front() {
+                let v_mask = masks.get(v).copied().unwrap_or(0);
+                if let Some(preds) = in_adj.get(v) {
+                    for &p in preds {
+                        if let Some(p_slot) = masks.get_mut(p) {
+                            let next = *p_slot | v_mask;
+                            if next != *p_slot {
+                                *p_slot = next;
+                                queue.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Masks(masks)
+        } else {
+            let mut any = vec![false; n];
+            for (v, tag_opt) in bucket_of_node.iter().enumerate() {
+                if tag_opt.is_some()
+                    && let Some(slot) = any.get_mut(v)
+                {
+                    *slot = true;
+                    queue.push_back(v);
+                }
+            }
+            while let Some(v) = queue.pop_front() {
+                if let Some(preds) = in_adj.get(v) {
+                    for &p in preds {
+                        if let Some(p_slot) = any.get_mut(p)
+                            && !*p_slot
+                        {
+                            *p_slot = true;
+                            queue.push_back(p);
+                        }
+                    }
+                }
+            }
+            Self::Any(any)
+        }
+    }
+
+    #[inline]
+    fn can_reach(&self, node: usize, recip_tag: NonZeroU32) -> bool {
+        match self {
+            Self::Masks(masks) => recip_tag
+                .get()
+                .checked_sub(1)
+                .and_then(|shift| 1u16.checked_shl(shift))
+                .is_some_and(|bit| (masks.get(node).copied().unwrap_or(0) & bit) != 0),
+            Self::Any(any) => any.get(node).copied().unwrap_or(false),
+        }
+    }
+}
+
+enum RoundTripOut {
+    Skip,
+    Single(usize),
+    Multi,
+}
+
+#[inline]
+fn bucket_flag(flags: &[bool], tag: NonZeroU32) -> bool {
+    usize::try_from(tag.get().saturating_sub(1))
+        .ok()
+        .and_then(|id| flags.get(id).copied())
+        .unwrap_or(false)
+}
+
+/// Checks outgoing neighbors of `b1_i` against `target_reach`: returns [`RoundTripOut::Skip`] if
+/// no target in `recip_tag` is reachable OR if every reaching neighbor `u != b1_i` is an active
+/// on-chain write outside `recip_tag` (guaranteeing every path `b1_i -> u ->+ b2` crosses an
+/// intervening write).
+fn classify_round_trip_source_out(
+    arena: &FlowDagArena,
+    out_adj: &[SmallVec<[usize; 4]>],
+    bucket_of_node: &[Option<NonZeroU32>],
+    target_reach: &RoundTripTargetReach,
+    b1_i: usize,
+    recip_tag: NonZeroU32,
+) -> RoundTripOut {
+    let Some(nbrs) = out_adj.get(b1_i) else {
+        return RoundTripOut::Skip;
+    };
+    let mut reaching_count: usize = 0;
+    let mut first_reaching: usize = 0;
+    let mut all_blocking_writes = true;
+    for &u in nbrs {
+        if u == b1_i || !target_reach.can_reach(u, recip_tag) {
+            continue;
+        }
+        if reaching_count == 0 {
+            first_reaching = u;
+        }
+        reaching_count = reaching_count.saturating_add(1);
+        let is_blocking_write = bucket_of_node.get(u).copied().flatten() != Some(recip_tag)
+            && arena
+                .vertices()
+                .get(u)
+                .is_some_and(|v| v.is_active() && v.is_onchain_write());
+        if !is_blocking_write {
+            all_blocking_writes = false;
+        }
+    }
+    if reaching_count == 0 || all_blocking_writes {
+        RoundTripOut::Skip
+    } else if reaching_count == 1 {
+        RoundTripOut::Single(first_reaching)
+    } else {
+        RoundTripOut::Multi
+    }
 }
 
 /// 5A-1: Collapses `Chain A -> Chain B -> Chain A` round-trip bridges for the same fungible asset
@@ -117,18 +257,18 @@ fn eliminate_round_trip_bridges(
     }
 
     let any_reachable_pair = plan.ordered_sources.iter().any(|&(b1, recip_tag)| {
-        usize::try_from(b1.0).is_ok_and(|b1_i| {
-            usize::try_from(recip_tag.get().saturating_sub(1))
+        bucket_flag(&has_live_target_in_bucket, recip_tag)
+            && usize::try_from(b1.0)
                 .ok()
-                .and_then(|id| has_live_target_in_bucket.get(id).copied())
-                .unwrap_or(false)
-                && out_adj.get(b1_i).is_some_and(|nbrs| !nbrs.is_empty())
-        })
+                .and_then(|b1_i| out_adj.get(b1_i))
+                .is_some_and(|nbrs| !nbrs.is_empty())
     });
     if !any_reachable_pair {
         return Ok(());
     }
 
+    let target_reach =
+        RoundTripTargetReach::build(&in_adj, &plan.bucket_of_node, plan.bucket_count);
     let mut bfs = RoundTripBfsScratch::with_nodes(n);
     let mut write_tracker = InterveningWriteTracker::with_nodes(n);
     let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
@@ -138,29 +278,27 @@ fn eliminate_round_trip_bridges(
         let Ok(b1_i) = usize::try_from(b1.0) else {
             continue;
         };
-        let has_live_target = usize::try_from(recip_tag.get().saturating_sub(1))
-            .ok()
-            .and_then(|id| has_live_target_in_bucket.get(id).copied())
-            .unwrap_or(false);
-        if !has_live_target
+        if !bucket_flag(&has_live_target_in_bucket, recip_tag)
             || out_adj.get(b1_i).is_none_or(SmallVec::is_empty)
             || extract_bridge_info(arena, b1).is_none()
         {
             continue;
         }
-
-        // Exact O(1) negative-result reuse across in-degree-0 sources sharing the same single
-        // outgoing neighbor and reciprocal bucket (invalidated whenever any cancellation occurs).
-        let sole_next_key = if in_adj.get(b1_i).is_some_and(SmallVec::is_empty)
-            && let Some(&[sole_next]) = out_adj.get(b1_i).map(SmallVec::as_slice)
-        {
-            Some((sole_next, recip_tag))
-        } else {
-            None
+        let sole_next_key = match classify_round_trip_source_out(
+            arena,
+            &out_adj,
+            &plan.bucket_of_node,
+            &target_reach,
+            b1_i,
+            recip_tag,
+        ) {
+            RoundTripOut::Skip => continue,
+            RoundTripOut::Single(sole_next) if in_adj.get(b1_i).is_some_and(SmallVec::is_empty) => {
+                Some((sole_next, recip_tag))
+            }
+            RoundTripOut::Single(_) | RoundTripOut::Multi => None,
         };
-        if let Some(key) = sole_next_key
-            && blocked_sole_next.contains(&key)
-        {
+        if sole_next_key.is_some_and(|key| blocked_sole_next.contains(&key)) {
             continue;
         }
 
@@ -172,7 +310,7 @@ fn eliminate_round_trip_bridges(
             continue;
         }
 
-        let outcome = cancel_round_trip_targets_for_source(
+        match cancel_round_trip_targets_for_source(
             arena,
             b1,
             b1_i,
@@ -182,11 +320,8 @@ fn eliminate_round_trip_bridges(
             &mut write_tracker,
             &mut cleared_boundaries,
             acc,
-        )?;
-        match outcome {
-            RoundTripSourceOutcome::Cancelled => {
-                blocked_sole_next.clear();
-            }
+        )? {
+            RoundTripSourceOutcome::Cancelled => blocked_sole_next.clear(),
             RoundTripSourceOutcome::AllBlocked => {
                 if let Some(key) = sole_next_key {
                     blocked_sole_next.insert(key);
@@ -641,6 +776,75 @@ impl RoundTripBfsScratch {
     }
 }
 
+fn collect_bidirectional_groups(arena: &FlowDagArena) -> Vec<(Vec<GraphIdx>, Vec<GraphIdx>)> {
+    type PairKey<'a> = (
+        CustodyKeyRef<'a>,
+        Address,
+        Address,
+        Chain,
+        Chain,
+        AssetId,
+        AssetId,
+    );
+    let mut forward: BTreeMap<PairKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+    let mut reverse: BTreeMap<PairKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+
+    for vertex in arena.vertices() {
+        if !vertex.is_active()
+            || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf
+            || !vertex.entitlements.is_empty()
+        {
+            continue;
+        }
+        if let FlowNodePayload::BridgeLeg {
+            source_chain,
+            dest_chain,
+            asset_in,
+            asset_out,
+            amount,
+            amount_resolution: AmountResolution::Resolved,
+            intermediate_yield: IntermediateYieldRequirement::None,
+            ..
+        } = &vertex.payload
+        {
+            if *amount == 0 || source_chain == dest_chain {
+                continue;
+            }
+            let custody = CustodyKeyRef::from_vertex(vertex);
+            let (low, high, low_asset, high_asset, is_forward) = if source_chain < dest_chain {
+                (*source_chain, *dest_chain, *asset_in, *asset_out, true)
+            } else {
+                (*dest_chain, *source_chain, *asset_out, *asset_in, false)
+            };
+            let key = (
+                custody,
+                vertex.sender,
+                vertex.executor,
+                low,
+                high,
+                low_asset,
+                high_asset,
+            );
+            if is_forward {
+                forward.entry(key).or_default().push(vertex.idx);
+            } else {
+                reverse.entry(key).or_default().push(vertex.idx);
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (key, mut fwd_nodes) in forward {
+        let Some(mut rev_nodes) = reverse.remove(&key) else {
+            continue;
+        };
+        fwd_nodes.sort_unstable();
+        rev_nodes.sort_unstable();
+        pairs.push((fwd_nodes, rev_nodes));
+    }
+    pairs
+}
+
 /// 5A-2: Cancels concurrent opposing bidirectional bridges (`A -> B` and `B -> A`) within the same
 /// custody owner/scope, sender/executor, and exact reciprocal `(asset_in, asset_out)` pair,
 /// strictly requiring empty receipt entitlements, preserving `IntermediateYieldRequirement`, and
@@ -648,84 +852,20 @@ impl RoundTripBfsScratch {
 fn cancel_bidirectional_bridges(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
+    cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<(), FlowGraphError> {
-    let matched_groups: Vec<(Vec<GraphIdx>, Vec<GraphIdx>)> = {
-        type PairKey<'a> = (
-            CustodyKeyRef<'a>,
-            Address,
-            Address,
-            Chain,
-            Chain,
-            AssetId,
-            AssetId,
-        );
-        let mut forward: BTreeMap<PairKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-        let mut reverse: BTreeMap<PairKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-
-        for vertex in arena.vertices() {
-            if !vertex.is_active()
-                || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf
-                || !vertex.entitlements.is_empty()
-            {
-                continue;
-            }
-            if let FlowNodePayload::BridgeLeg {
-                source_chain,
-                dest_chain,
-                asset_in,
-                asset_out,
-                amount,
-                amount_resolution: AmountResolution::Resolved,
-                intermediate_yield: IntermediateYieldRequirement::None,
-                ..
-            } = &vertex.payload
-            {
-                if *amount == 0 || source_chain == dest_chain {
-                    continue;
-                }
-                let custody = CustodyKeyRef::from_vertex(vertex);
-                let (low, high, low_asset, high_asset, is_forward) = if source_chain < dest_chain {
-                    (*source_chain, *dest_chain, *asset_in, *asset_out, true)
-                } else {
-                    (*dest_chain, *source_chain, *asset_out, *asset_in, false)
-                };
-                let key = (
-                    custody,
-                    vertex.sender,
-                    vertex.executor,
-                    low,
-                    high,
-                    low_asset,
-                    high_asset,
-                );
-                if is_forward {
-                    forward.entry(key).or_default().push(vertex.idx);
-                } else {
-                    reverse.entry(key).or_default().push(vertex.idx);
-                }
-            }
-        }
-
-        let mut pairs = Vec::new();
-        for (key, mut fwd_nodes) in forward {
-            let Some(mut rev_nodes) = reverse.remove(&key) else {
-                continue;
-            };
-            fwd_nodes.sort_unstable();
-            rev_nodes.sort_unstable();
-            pairs.push((fwd_nodes, rev_nodes));
-        }
-        pairs
-    };
-
+    let matched_groups = collect_bidirectional_groups(arena);
     if matched_groups.is_empty() {
         return Ok(());
     }
 
+    let n = arena.node_count();
     let out_adj = arena.build_out_adjacency();
     let in_adj = arena.build_in_adjacency();
-    let mut reach_cache = BidirReachCache::with_nodes(arena.node_count());
+    let mut reach_cache = BidirReachCache::with_nodes(n);
+    let mut group_cones = BidirGroupCones::with_nodes(n);
     let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
+    let mut topo_attempted = cached_topo.is_some();
 
     for (fwd_nodes, rev_nodes) in matched_groups {
         // If the smaller transfers would leave no positive residual floor
@@ -737,12 +877,40 @@ fn cancel_bidirectional_bridges(
         {
             continue;
         }
+        let coupled = group_cones.mark_rev_cones(&out_adj, &in_adj, &fwd_nodes, &rev_nodes);
+        if coupled {
+            let slabs = rev_nodes.len().div_ceil(64);
+            let use_bitset_size = fwd_nodes.len() >= 4
+                && rev_nodes.len() >= 2
+                && slabs <= 64
+                && fwd_nodes.len().saturating_mul(slabs) <= 262_144;
+            if use_bitset_size && !topo_attempted {
+                *cached_topo = arena.topo_order_verified().ok();
+                topo_attempted = true;
+            }
+            if use_bitset_size
+                && let Some(topo) = cached_topo.as_deref()
+                && topo.len() == n
+            {
+                cancel_bidirectional_group_bitset(
+                    arena,
+                    &fwd_nodes,
+                    &rev_nodes,
+                    &out_adj,
+                    topo,
+                    &mut cleared_boundaries,
+                    acc,
+                )?;
+                continue;
+            }
+        }
         cancel_bidirectional_group(
             arena,
             &fwd_nodes,
             &rev_nodes,
             &out_adj,
             &in_adj,
+            coupled.then_some(&group_cones),
             &mut reach_cache,
             &mut cleared_boundaries,
             acc,
@@ -776,6 +944,294 @@ fn all_residuals_blocked(arena: &FlowDagArena, larger: &[GraphIdx], smaller: &[G
     })
 }
 
+/// Multi-source `O(V + E)` forward/backward reachability cones of one bidirectional group's
+/// `rev_nodes`, letting uncoupled forward bridges skip causal checks in `O(1)`.
+struct BidirGroupCones {
+    anc_stamps: Vec<u32>,
+    desc_stamps: Vec<u32>,
+    epoch: u32,
+    queue: VecDeque<usize>,
+}
+
+impl BidirGroupCones {
+    fn with_nodes(n: usize) -> Self {
+        Self {
+            anc_stamps: vec![0u32; n],
+            desc_stamps: vec![0u32; n],
+            epoch: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn mark_rev_cones(
+        &mut self,
+        out_adj: &[SmallVec<[usize; 4]>],
+        in_adj: &[SmallVec<[usize; 4]>],
+        fwd_nodes: &[GraphIdx],
+        rev_nodes: &[GraphIdx],
+    ) -> bool {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.anc_stamps.fill(0);
+            self.desc_stamps.fill(0);
+            self.epoch = 1;
+        }
+        let ep = self.epoch;
+
+        self.queue.clear();
+        for &r in rev_nodes {
+            if let Ok(r_i) = usize::try_from(r.0)
+                && let Some(slot) = self.anc_stamps.get_mut(r_i)
+                && *slot != ep
+            {
+                *slot = ep;
+                self.queue.push_back(r_i);
+            }
+        }
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(preds) = in_adj.get(u) {
+                for &p in preds {
+                    if let Some(slot) = self.anc_stamps.get_mut(p)
+                        && *slot != ep
+                    {
+                        *slot = ep;
+                        self.queue.push_back(p);
+                    }
+                }
+            }
+        }
+
+        self.queue.clear();
+        for &r in rev_nodes {
+            if let Ok(r_i) = usize::try_from(r.0)
+                && let Some(slot) = self.desc_stamps.get_mut(r_i)
+                && *slot != ep
+            {
+                *slot = ep;
+                self.queue.push_back(r_i);
+            }
+        }
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    if let Some(slot) = self.desc_stamps.get_mut(v)
+                        && *slot != ep
+                    {
+                        *slot = ep;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+
+        fwd_nodes.iter().any(|&f| {
+            usize::try_from(f.0)
+                .is_ok_and(|f_i| self.can_reach_rev(f_i) || self.reached_by_rev(f_i))
+        })
+    }
+
+    #[inline]
+    fn can_reach_rev(&self, node: usize) -> bool {
+        self.anc_stamps.get(node).copied() == Some(self.epoch)
+    }
+
+    #[inline]
+    fn reached_by_rev(&self, node: usize) -> bool {
+        self.desc_stamps.get(node).copied() == Some(self.epoch)
+    }
+}
+
+#[inline]
+fn clear_rev_slab_bit(rev_viable: &mut [u64], slab: usize, bit: usize) {
+    if let Some(slot) = rev_viable.get_mut(slab)
+        && let Ok(shift) = u32::try_from(bit)
+        && let Some(mask_bit) = 1u64.checked_shl(shift)
+    {
+        *slot &= !mask_bit;
+    }
+}
+
+/// Builds per-`(fwd_pos, slab)` 64-bit masks of `rev_nodes` causally coupled (`f ->* r` or
+/// `r ->* f`) via `O((V + E) * ceil(|R| / 64))` forward/reverse topological bitwise sweeps.
+fn build_bidir_blocked_slabs(
+    fwd_nodes: &[GraphIdx],
+    rev_nodes: &[GraphIdx],
+    rev_viable: &[u64],
+    out_adj: &[SmallVec<[usize; 4]>],
+    topo: &[GraphIdx],
+) -> Vec<u64> {
+    let slabs = rev_viable.len();
+    let n = out_adj.len();
+    let mut blocked = vec![0u64; fwd_nodes.len().saturating_mul(slabs)];
+    let mut anc_bits = vec![0u64; n];
+    let mut desc_bits = vec![0u64; n];
+
+    for (slab, &live_mask) in rev_viable.iter().enumerate() {
+        if live_mask == 0 {
+            continue;
+        }
+        anc_bits.fill(0);
+        desc_bits.fill(0);
+        let slab_base = slab.saturating_mul(64);
+        let mut seed_mask = live_mask;
+        while seed_mask != 0 {
+            let bit = usize::try_from(seed_mask.trailing_zeros()).unwrap_or(usize::MAX);
+            seed_mask &= seed_mask.wrapping_sub(1);
+            if let Some(&r_idx) = rev_nodes.get(slab_base.saturating_add(bit))
+                && let Ok(r_i) = usize::try_from(r_idx.0)
+                && let Ok(shift) = u32::try_from(bit)
+                && let Some(mask_bit) = 1u64.checked_shl(shift)
+            {
+                if let Some(a) = anc_bits.get_mut(r_i) {
+                    *a |= mask_bit;
+                }
+                if let Some(d) = desc_bits.get_mut(r_i) {
+                    *d |= mask_bit;
+                }
+            }
+        }
+
+        for &u in topo {
+            if let Ok(u_i) = usize::try_from(u.0) {
+                let d = desc_bits.get(u_i).copied().unwrap_or(0);
+                if d != 0
+                    && let Some(nbrs) = out_adj.get(u_i)
+                {
+                    for &v in nbrs {
+                        if let Some(slot) = desc_bits.get_mut(v) {
+                            *slot |= d;
+                        }
+                    }
+                }
+            }
+        }
+        for &u in topo.iter().rev() {
+            if let Ok(u_i) = usize::try_from(u.0)
+                && let Some(nbrs) = out_adj.get(u_i)
+                && !nbrs.is_empty()
+            {
+                let mut acc_a = anc_bits.get(u_i).copied().unwrap_or(0);
+                for &v in nbrs {
+                    acc_a |= anc_bits.get(v).copied().unwrap_or(0);
+                }
+                if let Some(slot) = anc_bits.get_mut(u_i) {
+                    *slot = acc_a;
+                }
+            }
+        }
+
+        for (f_pos, &f_idx) in fwd_nodes.iter().enumerate() {
+            if let Ok(f_i) = usize::try_from(f_idx.0) {
+                let b_mask = anc_bits.get(f_i).copied().unwrap_or(0)
+                    | desc_bits.get(f_i).copied().unwrap_or(0);
+                if let Some(slot) =
+                    blocked.get_mut(f_pos.saturating_mul(slabs).saturating_add(slab))
+                {
+                    *slot = b_mask;
+                }
+            }
+        }
+    }
+    blocked
+}
+
+/// Exact `O((V + E) * ceil(|R| / 64))` DAG bitset-slab matcher for causally coupled bidirectional
+/// groups: precomputes exact bidirectional reachability masks across `64`-node slabs of
+/// `rev_nodes` in forward/reverse topological order, then iterates only non-blocked viable
+/// `rev_nodes` in strict ascending index order via `trailing_zeros()`.
+fn cancel_bidirectional_group_bitset(
+    arena: &mut FlowDagArena,
+    fwd_nodes: &[GraphIdx],
+    rev_nodes: &[GraphIdx],
+    out_adj: &[SmallVec<[usize; 4]>],
+    topo: &[GraphIdx],
+    cleared_boundaries: &mut Vec<BoundaryId>,
+    acc: &mut OptimizationAccumulator,
+) -> Result<(), FlowGraphError> {
+    let slabs = rev_nodes.len().div_ceil(64);
+    let mut rev_viable = vec![0u64; slabs];
+    let mut any_rev_viable = false;
+    for (r_pos, &r_idx) in rev_nodes.iter().enumerate() {
+        let viable = extract_bridge_info(arena, r_idx)
+            .is_some_and(|info| info.amount > 0 && info.min_dest_amount <= info.amount);
+        if viable
+            && let Some(slot) = rev_viable.get_mut(r_pos / 64)
+            && let Ok(shift) = u32::try_from(r_pos % 64)
+            && let Some(bit) = 1u64.checked_shl(shift)
+        {
+            *slot |= bit;
+            any_rev_viable = true;
+        }
+    }
+    if !any_rev_viable {
+        return Ok(());
+    }
+
+    let blocked = build_bidir_blocked_slabs(fwd_nodes, rev_nodes, &rev_viable, out_adj, topo);
+    for (f_pos, &f_idx) in fwd_nodes.iter().enumerate() {
+        if extract_bridge_info(arena, f_idx)
+            .is_none_or(|info| info.amount == 0 || info.min_dest_amount > info.amount)
+        {
+            continue;
+        }
+        let row_base = f_pos.saturating_mul(slabs);
+        'slabs: for slab in 0..slabs {
+            let live = rev_viable.get(slab).copied().unwrap_or(0);
+            if live == 0 {
+                continue;
+            }
+            let blk = blocked
+                .get(row_base.saturating_add(slab))
+                .copied()
+                .unwrap_or(0);
+            let mut avail = live & !blk;
+            let slab_base = slab.saturating_mul(64);
+            while avail != 0 {
+                let bit = usize::try_from(avail.trailing_zeros()).unwrap_or(usize::MAX);
+                avail &= avail.wrapping_sub(1);
+                let Some(&r_idx) = rev_nodes.get(slab_base.saturating_add(bit)) else {
+                    continue;
+                };
+                let Some(f_info) = extract_bridge_info(arena, f_idx) else {
+                    break 'slabs;
+                };
+                if f_info.amount == 0 {
+                    break 'slabs;
+                }
+                let Some(r_info) = extract_bridge_info(arena, r_idx) else {
+                    clear_rev_slab_bit(&mut rev_viable, slab, bit);
+                    continue;
+                };
+                if !bridge_pair_is_cancellable(&f_info, &r_info) {
+                    continue;
+                }
+                if try_cancel_bridge_pair_deferred(
+                    arena,
+                    f_idx,
+                    r_idx,
+                    BridgeCancellationMode::Bidirectional,
+                    acc,
+                    cleared_boundaries,
+                )?
+                .is_some()
+                {
+                    if extract_bridge_info(arena, r_idx)
+                        .is_none_or(|info| info.amount == 0 || info.min_dest_amount > info.amount)
+                    {
+                        clear_rev_slab_bit(&mut rev_viable, slab, bit);
+                    }
+                    if extract_bridge_info(arena, f_idx)
+                        .is_none_or(|info| info.amount == 0 || info.min_dest_amount > info.amount)
+                    {
+                        break 'slabs;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Amortized per-forward-bridge reachability cache over static `out_adj`/`in_adj` during Pass
 /// 5A-2, reusing single-neighbor markings (`out_adj[f] == [u]` / `in_adj[f] == [p]`) across hub
 /// fan-in/fan-out bridges so `O(S * R * (V + E))` pairwise checks collapse to `O(1)` lookups.
@@ -804,23 +1260,26 @@ impl BidirReachCache {
         &mut self,
         out_adj: &[SmallVec<[usize; 4]>],
         in_adj: &[SmallVec<[usize; 4]>],
+        cones: &BidirGroupCones,
         f_i: usize,
         r_i: usize,
         mode: BidirQueryMode,
     ) -> bool {
-        let f_has_out = out_adj.get(f_i).is_some_and(|n| !n.is_empty());
-        let f_has_in = in_adj.get(f_i).is_some_and(|n| !n.is_empty());
-        if !f_has_out && !f_has_in {
+        let may_reach_rev =
+            cones.can_reach_rev(f_i) && out_adj.get(f_i).is_some_and(|n| !n.is_empty());
+        let rev_may_reach =
+            cones.reached_by_rev(f_i) && in_adj.get(f_i).is_some_and(|n| !n.is_empty());
+        if !may_reach_rev && !rev_may_reach {
             return false;
         }
         if mode == BidirQueryMode::SingleRev {
             self.fwd_key = None;
             self.bwd_key = None;
-            return self.scratch.has_path_bidir(out_adj, in_adj, f_i, r_i)
-                || self.scratch.has_path_bidir(out_adj, in_adj, r_i, f_i);
+            return (may_reach_rev && self.scratch.has_path_bidir(out_adj, in_adj, f_i, r_i))
+                || (rev_may_reach && self.scratch.has_path_bidir(out_adj, in_adj, r_i, f_i));
         }
 
-        if f_has_out {
+        if may_reach_rev {
             // Because `f_i != r_i` strictly (disjoint source/dest chains), `out_adj[f_i] == [u]`
             // implies `has_path(f_i, r_i) <=> has_path(u, r_i)`, letting all fan-in bridges reuse
             // one shared `mark_reachable(out_adj, u)`.
@@ -837,7 +1296,7 @@ impl BidirReachCache {
             }
         }
 
-        if f_has_in {
+        if rev_may_reach {
             let target_bwd = match in_adj.get(f_i).map(SmallVec::as_slice) {
                 Some(&[sole_prev]) => sole_prev,
                 _ => f_i,
@@ -856,7 +1315,7 @@ impl BidirReachCache {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal Pass 5A-2 helper threading static adjacency, reach cache, and deferred boundary clears"
+    reason = "internal Pass 5A-2 helper threading static adjacency, optional group cones, reach cache, and deferred boundary clears"
 )]
 fn cancel_bidirectional_group(
     arena: &mut FlowDagArena,
@@ -864,6 +1323,7 @@ fn cancel_bidirectional_group(
     rev_nodes: &[GraphIdx],
     out_adj: &[SmallVec<[usize; 4]>],
     in_adj: &[SmallVec<[usize; 4]>],
+    cones: Option<&BidirGroupCones>,
     reach_cache: &mut BidirReachCache,
     cleared_boundaries: &mut Vec<BoundaryId>,
     acc: &mut OptimizationAccumulator,
@@ -921,14 +1381,14 @@ fn cancel_bidirectional_group(
             let Some(r_info) = extract_bridge_info(arena, r_idx) else {
                 continue;
             };
-            if !bridge_pair_is_cancellable(&f_info, &r_info)
-                || !same_custody_domain(arena, f_idx, r_idx)
-            {
+            if !bridge_pair_is_cancellable(&f_info, &r_info) {
                 continue;
             }
             // Causally dependent opposing bridges are round-trips handled by 5A-1; never
             // cancel across an intervening destination write or required yield hop.
-            if reach_cache.has_causal_path(out_adj, in_adj, f_i, r_i, query_mode) {
+            if let Some(group_cones) = cones
+                && reach_cache.has_causal_path(out_adj, in_adj, group_cones, f_i, r_i, query_mode)
+            {
                 blocked = blocked.saturating_add(1);
                 continue;
             }
@@ -1173,15 +1633,33 @@ fn apply_bridge_group_consolidation(
         if let Some(rep_b) = rep_boundary {
             rep_node.produced_boundary = Some(rep_b);
         }
-        for req_b in extra_required_boundaries {
-            if !rep_node.required_boundaries.contains(&req_b) {
-                rep_node.required_boundaries.push(req_b);
-            }
+        if extra_required_boundaries.is_empty() {
+            rep_node.required_boundaries.sort_unstable();
+        } else {
+            rep_node
+                .required_boundaries
+                .extend(extra_required_boundaries);
+            rep_node.required_boundaries.sort_unstable();
+            rep_node.required_boundaries.dedup();
         }
-        rep_node.required_boundaries.sort_unstable();
-        for res in extra_resources {
-            if !rep_node.resources.contains(&res) {
-                rep_node.resources.push(res);
+        if extra_resources.len() > 16 {
+            let mut seen: HashSet<hpm_execution_ir::ResourceAccess> = HashSet::with_capacity(
+                rep_node
+                    .resources
+                    .len()
+                    .saturating_add(extra_resources.len()),
+            );
+            seen.extend(rep_node.resources.iter().copied());
+            for res in extra_resources {
+                if seen.insert(res) {
+                    rep_node.resources.push(res);
+                }
+            }
+        } else {
+            for res in extra_resources {
+                if !rep_node.resources.contains(&res) {
+                    rep_node.resources.push(res);
+                }
             }
         }
     }
@@ -1306,6 +1784,31 @@ fn partition_waves_and_bundles(
     topo: &[GraphIdx],
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
+    let has_bridge_or_boundary = arena.vertices().iter().any(|v| {
+        !v.required_boundaries.is_empty()
+            || (v.is_active()
+                && matches!(
+                    v.payload,
+                    FlowNodePayload::BridgeLeg {
+                        amount,
+                        amount_resolution,
+                        ..
+                    } if amount > 0 || amount_resolution == AmountResolution::Unresolved
+                ))
+    }) || arena
+        .edges()
+        .iter()
+        .any(|e| e.kind == DependencyKind::AsyncBridgeArrival);
+    if !has_bridge_or_boundary {
+        let n = arena.node_count();
+        for vertex in arena.vertices_mut() {
+            if usize::try_from(vertex.idx.0).is_ok_and(|i| i < n) {
+                vertex.wave = 0;
+            }
+        }
+        return materialize_bundles_and_boundaries(arena, topo, &[], acc);
+    }
+
     let mut bridge_info = collect_bridges_and_depths(arena, config, topo, acc)?;
     let waves = assign_execution_waves(arena, config, topo, &mut bridge_info, acc);
 
@@ -2797,6 +3300,75 @@ impl DeferredJoins {
     }
 }
 
+/// Fast path when every active on-chain write shares one `(wave, chain, target, sender,
+/// executor, batch_id)` key (or none exist): no external bundle can interpose to split convexity
+/// and the contracted bundle DAG has zero inter-bundle edges, skipping adjacency construction.
+fn try_materialize_single_bundle(
+    arena: &mut FlowDagArena,
+    topo: &[GraphIdx],
+    active_bridges: &[BridgeSummary],
+    acc: &mut OptimizationAccumulator,
+) -> Result<bool, FlowGraphError> {
+    let n = arena.node_count();
+    let mut single_key: Option<BundleKey> = None;
+    let mut single_members: Vec<GraphIdx> = Vec::new();
+    for &idx in topo {
+        if usize::try_from(idx.0).is_err() {
+            continue;
+        }
+        let Some(vertex) = arena.get(idx) else {
+            continue;
+        };
+        if !vertex.is_active() || !vertex.is_onchain_write() {
+            continue;
+        }
+        let key: BundleKey = (
+            vertex.wave,
+            vertex.chain,
+            TargetSortKey::from(vertex.target),
+            vertex.sender,
+            vertex.executor,
+            vertex.batch_id,
+        );
+        match single_key {
+            None => {
+                single_key = Some(key);
+                single_members.push(idx);
+            }
+            Some(prev) if prev == key => single_members.push(idx),
+            Some(_) => return Ok(false),
+        }
+    }
+
+    let Some(key) = single_key else {
+        acc.atomic_bundles.clear();
+        acc.planned_bundles.clear();
+        acc.required_bundle_guards.clear();
+        acc.async_boundaries.clear();
+        return Ok(true);
+    };
+    let node_to_bundle = if active_bridges.is_empty() {
+        Vec::new()
+    } else {
+        let mut map = vec![None; n];
+        for &m in &single_members {
+            if let Ok(i) = usize::try_from(m.0)
+                && let Some(slot) = map.get_mut(i)
+            {
+                *slot = Some(0);
+            }
+        }
+        map
+    };
+    let mat = build_bundle_outputs(arena, vec![(key, single_members)])?;
+    let boundaries = emit_async_boundaries(arena, active_bridges, &node_to_bundle, &mat.bundles);
+    acc.atomic_bundles = mat.bundles;
+    acc.planned_bundles = mat.planned_bundles;
+    acc.required_bundle_guards = mat.required_bundle_guards;
+    acc.async_boundaries = boundaries;
+    Ok(true)
+}
+
 /// Materializes convex, acyclic [`AtomicBundle`]s respecting explicit `batch_id`s and splitting any
 /// group where an external bundle sits on a directed path `A1 -> B1 -> A2`, then verifies the
 /// contracted bundle graph via `hpm_kernel::verify_topo_order` and populates explicit
@@ -2807,6 +3379,10 @@ fn materialize_bundles_and_boundaries(
     active_bridges: &[BridgeSummary],
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
+    if try_materialize_single_bundle(arena, topo, active_bridges, acc)? {
+        return Ok(());
+    }
+
     let n = arena.node_count();
     let in_adj = arena.build_in_adjacency();
     let mut node_to_bundle: Vec<Option<u32>> = vec![None; n];
@@ -2897,7 +3473,9 @@ fn materialize_bundles_and_boundaries(
         bundle_dag.link_predecessors(chosen_bundle, pred_slice, placement)?;
     }
 
-    verify_contracted_bundle_dag_acyclic(&bundle_dag.out_adj)?;
+    if bundle_dag.has_edges {
+        verify_contracted_bundle_dag_acyclic(&bundle_dag.out_adj)?;
+    }
 
     let mat = build_bundle_outputs(arena, bundle_members)?;
     let boundaries = emit_async_boundaries(arena, active_bridges, &node_to_bundle, &mat.bundles);
@@ -3041,6 +3619,7 @@ struct BundleDagBuilder {
     hub_edges: HashMap<usize, HashSet<usize>>,
     level_heap: BinaryHeap<Reverse<(u32, usize)>>,
     scratch: ReachabilityScratch,
+    has_edges: bool,
 }
 
 impl BundleDagBuilder {
@@ -3051,6 +3630,7 @@ impl BundleDagBuilder {
             hub_edges: HashMap::new(),
             level_heap: BinaryHeap::new(),
             scratch: ReachabilityScratch::default(),
+            has_edges: false,
         }
     }
 
@@ -3076,6 +3656,7 @@ impl BundleDagBuilder {
         {
             if set.insert(to) {
                 adj.push(to);
+                self.has_edges = true;
             }
             return;
         }
@@ -3084,6 +3665,7 @@ impl BundleDagBuilder {
         if placement == BundlePlacement::Fresh {
             if adj.last() != Some(&to) {
                 adj.push(to);
+                self.has_edges = true;
             }
             return;
         }
@@ -3094,12 +3676,14 @@ impl BundleDagBuilder {
             }
             if set.insert(to) {
                 adj.push(to);
+                self.has_edges = true;
             }
             self.hub_edges.insert(from, set);
             return;
         }
         if !adj.contains(&to) {
             adj.push(to);
+            self.has_edges = true;
         }
     }
 
@@ -3610,6 +4194,7 @@ struct BridgeSummary {
     expected_p95_secs: u64,
 }
 
+#[cfg(test)]
 fn same_custody_domain(arena: &FlowDagArena, a: GraphIdx, b: GraphIdx) -> bool {
     let (Some(va), Some(vb)) = (arena.get(a), arena.get(b)) else {
         return false;
@@ -7395,5 +7980,286 @@ mod tests {
             opt_acc.eliminated_bridges_count, 3,
             "s2 cancels t (1), s2 consolidates into s1 (1), and c_indep consolidates into c_0 (1)"
         );
+    }
+
+    #[test]
+    fn round_trip_target_reach_overflow_over_16_buckets_matches_reference() {
+        let mut arena = FlowDagArena::new();
+        let owner = Address::repeat_byte(0x41);
+        for b in 0u8..18 {
+            let src_a = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0x10 + b));
+            let dst_a = AssetId::erc20(Chain::Base, Address::repeat_byte(0x50 + b));
+            let s = arena
+                .push_vertex(make_unlock_test_bridge(
+                    &format!("rt_s_{b}"),
+                    owner,
+                    Chain::EthereumMainnet,
+                    Chain::Base,
+                    src_a,
+                    dst_a,
+                    100,
+                ))
+                .expect("push s");
+            let t = arena
+                .push_vertex(make_unlock_test_bridge(
+                    &format!("rt_t_{b}"),
+                    owner,
+                    Chain::Base,
+                    Chain::EthereumMainnet,
+                    dst_a,
+                    src_a,
+                    100,
+                ))
+                .expect("push t");
+            if b % 2 == 0 {
+                push_test_edge(&mut arena, s, t);
+            } else {
+                let blocker = arena
+                    .push_vertex(make_test_node_vertex(
+                        format!("rt_w_{b}"),
+                        FlowNodeKind::Deposit,
+                        Chain::Base,
+                        owner,
+                    ))
+                    .expect("push blocker");
+                push_test_edge(&mut arena, s, blocker);
+                push_test_edge(&mut arena, blocker, t);
+            }
+        }
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::EthereumMainnet));
+        let mut opt_arena = arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_topo = run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc).expect("opt");
+        let mut ref_arena = arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc).expect("ref");
+        assert_eq!(opt_topo, ref_topo);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_arena, ref_arena);
+        assert_eq!(opt_acc.eliminated_bridges_count, 18);
+    }
+
+    #[test]
+    fn round_trip_live_write_elimination_unblocks_shared_sole_next_source() {
+        let mut arena = FlowDagArena::new();
+        let owner = Address::repeat_byte(0x41);
+        let eth_usdc = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xA1));
+        let base_usdc = AssetId::erc20(Chain::Base, Address::repeat_byte(0xB1));
+        let s_first = arena
+            .push_vertex(make_unlock_test_bridge(
+                "s_first",
+                owner,
+                Chain::EthereumMainnet,
+                Chain::Base,
+                eth_usdc,
+                base_usdc,
+                50,
+            ))
+            .expect("push s_first");
+        let s_after = arena
+            .push_vertex(make_unlock_test_bridge(
+                "s_after",
+                owner,
+                Chain::EthereumMainnet,
+                Chain::Base,
+                eth_usdc,
+                base_usdc,
+                50,
+            ))
+            .expect("push s_after");
+        let mid = arena
+            .push_vertex(make_unlock_test_bridge(
+                "mid",
+                owner,
+                Chain::Base,
+                Chain::EthereumMainnet,
+                base_usdc,
+                eth_usdc,
+                50,
+            ))
+            .expect("push mid");
+        let t_after = arena
+            .push_vertex(make_unlock_test_bridge(
+                "t_after",
+                owner,
+                Chain::Base,
+                Chain::EthereumMainnet,
+                base_usdc,
+                eth_usdc,
+                50,
+            ))
+            .expect("push t_after");
+        push_test_edge(&mut arena, s_first, mid);
+        push_test_edge(&mut arena, s_after, mid);
+        push_test_edge(&mut arena, mid, t_after);
+
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::EthereumMainnet));
+        let mut opt_arena = arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_topo = run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc).expect("opt");
+        let mut ref_arena = arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc).expect("ref");
+        assert_eq!(opt_topo, ref_topo);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_arena, ref_arena);
+        assert_eq!(
+            opt_arena.get(t_after).map(|v| v.state),
+            Some(NodeStateDto::OptimizedAway),
+            "eliminating mid must unblock s_after -> mid -> t_after"
+        );
+    }
+
+    #[test]
+    fn bidirectional_multi_slab_bitset_matches_reference_across_70_reverse_bridges() {
+        let mut arena = FlowDagArena::new();
+        let owner = Address::repeat_byte(0x42);
+        let eth_weth = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xC1));
+        let arb_weth = AssetId::erc20(Chain::ArbitrumOne, Address::repeat_byte(0xC2));
+
+        let mut fwd = Vec::with_capacity(12);
+        let mut rev = Vec::with_capacity(70);
+        let blocker = arena
+            .push_vertex(make_test_node_vertex(
+                "hub_write".to_owned(),
+                FlowNodeKind::Deposit,
+                Chain::ArbitrumOne,
+                owner,
+            ))
+            .expect("push blocker");
+
+        for i in 0u32..12 {
+            let f = arena
+                .push_vertex(make_unlock_test_bridge(
+                    &format!("f_{i}"),
+                    owner,
+                    Chain::EthereumMainnet,
+                    Chain::ArbitrumOne,
+                    eth_weth,
+                    arb_weth,
+                    u128::from(20 + (i % 5) * 10),
+                ))
+                .expect("push f");
+            fwd.push(f);
+        }
+        for j in 0u32..70 {
+            let r = arena
+                .push_vertex(make_unlock_test_bridge(
+                    &format!("r_{j}"),
+                    owner,
+                    Chain::ArbitrumOne,
+                    Chain::EthereumMainnet,
+                    arb_weth,
+                    eth_weth,
+                    u128::from(15 + (j % 3) * 5),
+                ))
+                .expect("push r");
+            rev.push(r);
+        }
+
+        // Couple subsets via forward (`f -> blocker -> r`) and reverse (`r -> f`) edges across
+        // both slab 0 (`0..64`) and slab 1 (`64..70`), leaving other reverse bridges free.
+        for (i, &f) in fwd.iter().enumerate() {
+            if i < 6 {
+                push_test_edge(&mut arena, f, blocker);
+            }
+            if i >= 8
+                && let Some(&r) = rev.get(64 + (i - 8))
+            {
+                push_test_edge(&mut arena, r, f);
+            }
+        }
+        for (j, &r) in rev.iter().enumerate() {
+            if j % 3 != 0 {
+                push_test_edge(&mut arena, blocker, r);
+            }
+        }
+
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::EthereumMainnet));
+        let mut opt_arena = arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_topo =
+            run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc).expect("opt pass5");
+
+        let mut ref_arena = arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc).expect("ref pass5");
+
+        assert_eq!(opt_topo, ref_topo);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_arena, ref_arena);
+        assert!(opt_acc.eliminated_bridges_count > 0);
+    }
+
+    #[test]
+    fn partition_waves_fast_path_handles_stale_wave_readonly_and_async_arrival_edge() {
+        let owner = Address::repeat_byte(0x43);
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+
+        // 1. Single-chain no-bridge graph with stale `wave = 3` resets cleanly to wave 0.
+        let mut single_arena = FlowDagArena::new();
+        let mut w0 =
+            make_test_node_vertex("w0".to_owned(), FlowNodeKind::Deposit, Chain::Base, owner);
+        w0.wave = 3;
+        let mut w1 =
+            make_test_node_vertex("w1".to_owned(), FlowNodeKind::Deposit, Chain::Base, owner);
+        w1.wave = 2;
+        let i0 = single_arena.push_vertex(w0).expect("push w0");
+        let i1 = single_arena.push_vertex(w1).expect("push w1");
+        push_test_edge(&mut single_arena, i0, i1);
+
+        let mut opt_a = single_arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_t = run_pass5_cross_chain(&mut opt_a, &cfg, &mut opt_acc).expect("opt");
+        let mut ref_a = single_arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_t = run_pass5_reference(&mut ref_a, &cfg, &mut ref_acc).expect("ref");
+        assert_eq!(opt_t, ref_t);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_a, ref_a);
+        assert_eq!(opt_a.get(i0).map(|v| v.wave), Some(0));
+        assert_eq!(opt_acc.atomic_bundles.len(), 1);
+
+        // 2. Graph with zero active bridges but a pre-tagged `AsyncBridgeArrival` edge MUST
+        // NOT skip wave propagation.
+        let mut arrival_arena = FlowDagArena::new();
+        let a0 = arrival_arena
+            .push_vertex(make_test_node_vertex(
+                "a0".to_owned(),
+                FlowNodeKind::Deposit,
+                Chain::Base,
+                owner,
+            ))
+            .expect("push a0");
+        let a1 = arrival_arena
+            .push_vertex(make_test_node_vertex(
+                "a1".to_owned(),
+                FlowNodeKind::Deposit,
+                Chain::Base,
+                owner,
+            ))
+            .expect("push a1");
+        arrival_arena
+            .push_edge(crate::dag::FlowGraphEdge {
+                from: a0,
+                to: a1,
+                kind: DependencyKind::AsyncBridgeArrival,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            })
+            .expect("push arrival edge");
+
+        let mut opt_arr = arrival_arena.clone();
+        let mut opt_arr_acc = OptimizationAccumulator::default();
+        let opt_arr_t =
+            run_pass5_cross_chain(&mut opt_arr, &cfg, &mut opt_arr_acc).expect("opt arr");
+        let mut ref_arr = arrival_arena;
+        let mut ref_arr_acc = OptimizationAccumulator::default();
+        let ref_arr_t = run_pass5_reference(&mut ref_arr, &cfg, &mut ref_arr_acc).expect("ref arr");
+        assert_eq!(opt_arr_t, ref_arr_t);
+        assert_eq!(opt_arr_acc, ref_arr_acc);
+        assert_eq!(opt_arr, ref_arr);
+        assert_eq!(opt_arr.get(a1).map(|v| v.wave), Some(1));
     }
 }
