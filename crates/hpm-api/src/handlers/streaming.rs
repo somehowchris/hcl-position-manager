@@ -684,15 +684,11 @@ async fn handle_ws_command(
             handle_ws_check_hcl(state, session_key, path, source, sender).await
         }
         Ok(WsClientCommand::Replay { since_seq }) => {
-            match state
+            let events = match state
                 .events()
                 .replay_since_for_session(since_seq, session_key)
             {
-                ReplayResult::Events(events) => {
-                    for ev in &events {
-                        send_ws_event(sender, ev.as_ref()).await?;
-                    }
-                }
+                ReplayResult::Events(events) => events,
                 ReplayResult::ResyncRequired {
                     oldest_available_seq,
                     tail,
@@ -702,13 +698,16 @@ async fn handle_ws_command(
                         oldest_available_seq,
                         now_unix_ms(),
                     );
-                    send_ws_event(sender, &resync).await?;
-                    for ev in &tail {
-                        send_ws_event(sender, ev.as_ref()).await?;
-                    }
+                    feed_ws_event(sender, &resync).await?;
+                    tail
                 }
+            };
+            // Keep one message per event. Each feed awaits sink readiness, so large
+            // replays drain through the socket's write buffer under backpressure.
+            for ev in &events {
+                feed_ws_event(sender, ev).await?;
             }
-            Ok(())
+            sender.flush().await.map_err(|_| ())
         }
         Err(err) => {
             let message = format!("invalid WebSocket command JSON: {err}");
@@ -728,9 +727,17 @@ async fn send_ws_event(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     ev: &StreamEventEnvelope,
 ) -> Result<(), ()> {
+    feed_ws_event(sender, ev).await?;
+    sender.flush().await.map_err(|_| ())
+}
+
+async fn feed_ws_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ev: &StreamEventEnvelope,
+) -> Result<(), ()> {
     let text = encode_ws_event_frame(ev).map_err(|_| ())?;
     sender
-        .send(Message::Text(text.into()))
+        .feed(Message::Text(text.into()))
         .await
         .map_err(|_| ())
 }
