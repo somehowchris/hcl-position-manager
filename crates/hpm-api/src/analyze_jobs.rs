@@ -1314,4 +1314,22 @@ mod tests {
                 .expect("a sweeper in the new runtime");
         });
     }
+
+    #[test]
+    fn any_later_request_frees_expired_results_of_an_ended_runtime() {
+        let ttl = Duration::from_millis(5);
+        let jobs = AnalyzeJobs::new(AnalyzeJobLimits {
+            result_ttl: ttl,
+            ..limits()
+        });
+        let _ = current_thread_runtime()
+            .block_on(async { jobs.ask(key("a", 1), async { body(b"x") }).await });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 1);
+        current_thread_runtime().block_on(async {
+            sleep(ttl).await;
+            // This one leaves no result itself.
+            let _ = jobs.ask(key("a", 2), async { failure() }).await;
+        });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 0);
+    }
 }
