@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
@@ -96,6 +97,12 @@ pub struct DiscoveredInteraction {
     pub amount: U256,
     /// Optional ERC-721 token ID (for CLMM NFPM `Transfer` events).
     pub token_id: Option<U256>,
+}
+
+impl DiscoveredInteraction {
+    fn is_contract_touch(&self) -> bool {
+        self.token_id.is_none() && !is_dex_swap_event_name(self.event_name)
+    }
 }
 
 /// Classification of a reconstructed wallet position.
@@ -465,28 +472,50 @@ pub(crate) struct CheckpointFootprints<'a> {
     interactions: std::iter::Peekable<std::slice::Iter<'a, DiscoveredInteraction>>,
     transfers: std::iter::Peekable<std::slice::Iter<'a, NftTransferRecord>>,
     through: u64,
-    current: WalletLogFootprint,
+    current: Arc<WalletLogFootprint>,
 }
 
 impl CheckpointFootprints<'_> {
-    pub(crate) fn at_block(&mut self, block: u64) -> Cow<'_, WalletLogFootprint> {
+    pub(crate) fn at_block(&mut self, block: u64) -> Arc<WalletLogFootprint> {
         // Keep the forward cursor intact for subsequent checkpoints. A prefix is
         // only causal for ordered ledgers and cannot answer an earlier query.
         if !self.ordered || block < self.through {
-            return Cow::Owned(self.source.at_block(block));
+            return Arc::new(self.source.at_block(block));
         }
-        while let Some(inter) = self.interactions.next_if(|i| i.block_number <= block) {
-            self.current.observe_interaction(inter);
-        }
-        while let Some(ev) = self.transfers.next_if(|ev| ev.block_number <= block) {
-            self.current.observe_transfer(ev);
+
+        // Only fork a queued snapshot if probe evidence changes. A new last-seen
+        // height matters even when the cache fingerprint stays the same.
+        let mut touches =
+            std::iter::from_fn(|| self.interactions.next_if(|i| i.block_number <= block))
+                .filter(|i| i.is_contract_touch())
+                .peekable();
+        let mut transfers =
+            std::iter::from_fn(|| self.transfers.next_if(|ev| ev.block_number <= block)).peekable();
+        if touches.peek().is_some() || transfers.peek().is_some() {
+            let current = Arc::make_mut(&mut self.current);
+            for inter in touches {
+                current.observe_contract(inter);
+            }
+            for ev in transfers {
+                current.observe_transfer(ev);
+            }
         }
         self.through = block;
-        Cow::Borrowed(&self.current)
+        Arc::clone(&self.current)
     }
 }
 
 impl WalletLogFootprint {
+    /// After cashflow classification history needs only the two ordered ledgers.
+    /// Release the full-range maps before building the first checkpoint.
+    pub(crate) fn into_checkpoint_ledger(self) -> Self {
+        Self {
+            interactions: self.interactions,
+            nft_transfers: self.nft_transfers,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn checkpoint_footprints(&self) -> CheckpointFootprints<'_> {
         CheckpointFootprints {
             source: self,
@@ -495,14 +524,11 @@ impl WalletLogFootprint {
             interactions: self.interactions.iter().peekable(),
             transfers: self.nft_transfers.iter().peekable(),
             through: 0,
-            current: Self::default(),
+            current: Arc::default(),
         }
     }
 
-    fn observe_interaction(&mut self, inter: &DiscoveredInteraction) {
-        if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
-            return;
-        }
+    fn observe_contract(&mut self, inter: &DiscoveredInteraction) {
         self.touched_contracts
             .entry(inter.emitter)
             .and_modify(|entry| {
@@ -528,8 +554,8 @@ impl WalletLogFootprint {
     pub(crate) fn at_block(&self, max_block: u64) -> Self {
         let mut result = Self::default();
         for inter in &self.interactions {
-            if inter.block_number <= max_block {
-                result.observe_interaction(inter);
+            if inter.block_number <= max_block && inter.is_contract_touch() {
+                result.observe_contract(inter);
             }
         }
         for ev in &self.nft_transfers {
