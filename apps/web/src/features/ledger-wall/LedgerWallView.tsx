@@ -37,6 +37,11 @@ import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
 import { useStableLedger } from "./useStableLedger";
 import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
+import {
+  isWorkbenchSseConnected,
+  isWorkbenchSseReleased,
+  onWorkbenchDisconnect,
+} from "@/lib/api/sse-store";
 import type { ApiResult, FleetPositionRow, PortfolioData } from "@/lib/api/types";
 import {
   formatBps,
@@ -55,6 +60,8 @@ type RiskBand = FleetPositionRow["riskBand"];
 const EXCEPTION_TOKEN = "needs:review";
 const SSE_COALESCE_WINDOW_MS = 600;
 const SSE_TRAILING_DEBOUNCE_MS = 220;
+/** A stream opens in a few ms, or 0.6 s on 3G. Waiting for it saves a second download. */
+const RETURN_STREAM_WAIT_MS = 1_000;
 
 const SEVERITY_RANK: Record<RiskBand, number> = {
   critical: 0,
@@ -184,13 +191,23 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const lastSseStartRef = useRef<number | null>(null);
   const sseTimerRef = useRef<number | null>(null);
 
+  const downloadRef = useRef<AbortController | null>(null);
+  const download = useCallback(
+    () =>
+      fetchPortfolioCached(() => {
+        downloadRef.current = new AbortController();
+        return fetchPortfolioPositions(downloadRef.current.signal);
+      }),
+    [],
+  );
+
   const refresh = useCallback(async () => {
     const id = ++requestId.current;
-    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
+    const fresh = await download();
     if (mountedRef.current && id === requestId.current) {
       setResult(fresh);
     }
-  }, []);
+  }, [download]);
 
   /**
    * Coalesces rapid `portfolio.updated` SSE bursts using leading-edge single-flight + trailing
@@ -211,7 +228,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     lastSseStartRef.current = performance.now();
     const id = ++requestId.current;
     try {
-      const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
+      const fresh = await download();
       if (mountedRef.current && id === requestId.current) {
         setResult(fresh);
       }
@@ -226,7 +243,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         }, SSE_TRAILING_DEBOUNCE_MS);
       }
     }
-  }, []);
+  }, [download]);
 
   const scheduleSseRefresh = useCallback(() => {
     if (inFlightRef.current) {
@@ -263,11 +280,46 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   useEffect(() => {
     mountedRef.current = true;
-    if (initialResolved.shouldFetch) {
+    // A large book takes seconds to download. In hidden tabs, a few of these use up the browser's
+    // connections: start none there, and cancel a running one once the tab gives up its stream.
+    // Showing the tab makes its stream reconnect, which reads the book. `readIfOutdated` is for a
+    // stream that fails or takes too long.
+    let outdated = document.hidden && !isWorkbenchSseConnected();
+    if (initialResolved.shouldFetch && !outdated) {
       void refresh();
     }
-    const unsubscribe = subscribePortfolioInvalidation(scheduleSseRefresh);
+    const unsubscribe = subscribePortfolioInvalidation(() => {
+      outdated = false;
+      scheduleSseRefresh();
+    });
+    const readIfOutdated = () => {
+      if (!outdated || document.hidden) return;
+      outdated = false;
+      scheduleSseRefresh();
+    };
+    let returnTimer: number | undefined;
+    const onVisibilityChange = () => {
+      window.clearTimeout(returnTimer);
+      if (!document.hidden) returnTimer = window.setTimeout(readIfOutdated, RETURN_STREAM_WAIT_MS);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribeDisconnect = onWorkbenchDisconnect(() => {
+      // Not only in a hidden tab: a stream kept for too long is given up on return.
+      if (isWorkbenchSseReleased()) {
+        outdated = true;
+        requestId.current++;
+        pendingSseRef.current = false;
+        if (sseTimerRef.current !== null) window.clearTimeout(sseTimerRef.current);
+        sseTimerRef.current = null;
+        downloadRef.current?.abort();
+      } else {
+        readIfOutdated();
+      }
+    });
     return () => {
+      window.clearTimeout(returnTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unsubscribeDisconnect();
       mountedRef.current = false;
       requestId.current++;
       if (sseTimerRef.current !== null) {

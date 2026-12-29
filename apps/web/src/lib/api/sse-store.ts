@@ -10,10 +10,15 @@
  * - On disconnect (`onerror`), immediately notifies disconnect listeners (so client caches evict
  *   and bypass warm entries while disconnected) and schedules bounded exponential-backoff
  *   reconnects (`1s -> 2s -> 4s -> ... -> 30s`), cancelling timers cleanly on unmount.
+ * - Gives the connection up while the tab is hidden, but only on pages that allow it
+ *   (`allowWorkbenchSseRelease`): browsers allow 6 HTTP/1.1 connections per origin across ALL tabs,
+ *   so streams in hidden tabs starve every other request. To the rest of the app this is an
+ *   ordinary disconnect, and showing the tab again an ordinary reconnect.
  */
 
 import { useSyncExternalStore } from "react";
 import type { SseTelemetryEvent } from "@/lib/api/types";
+import { clockSample, elapsedMs, type ClockSample } from "@/lib/domain/certificate";
 
 const NAMED_SSE_TOPICS = [
   "heartbeat",
@@ -35,6 +40,11 @@ export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
 export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
+/**
+ * A glance at another tab costs no reconnect and no refetch. Only a stream that was open for
+ * `SSE_STABLE_OPEN_MS` gets this grace, so flipping through tabs leaves no row of streams behind.
+ */
+export const SSE_HIDDEN_GRACE_MS = 5_000;
 
 export interface SseStoreSnapshot {
   readonly connected: boolean;
@@ -70,11 +80,16 @@ class GlacierSseStore {
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  private openedAt: ClockSample | null = null;
+  private mayRelease = false;
+  /** The stream was given up. Showing the tab takes it back. */
+  private released = false;
+  private grace: { since: ClockSample; timer: ReturnType<typeof setTimeout> } | null = null;
 
   public subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     if (typeof window !== "undefined" && !this.started) {
-      this.connect();
+      this.start();
     }
     return () => {
       this.listeners.delete(listener);
@@ -85,6 +100,11 @@ class GlacierSseStore {
   };
 
   public getSnapshot = (): SseStoreSnapshot => this.snapshot;
+
+  public isConnected = (): boolean => this.snapshot.connected;
+
+  /** Tells a disconnect listener that the stream was given up, and not lost. */
+  public isReleased = (): boolean => this.released;
 
   public getServerSnapshot = (): SseStoreSnapshot => INITIAL_SNAPSHOT;
 
@@ -124,16 +144,100 @@ class GlacierSseStore {
       clearTimeout(this.stableOpenTimer);
       this.stableOpenTimer = null;
     }
+    this.openedAt = null;
   }
 
-  private stop(): void {
+  private closeStream(): void {
     this.clearTimers();
+    this.endGrace();
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
     }
-    this.started = false;
     this.reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
+  }
+
+  private start(): void {
+    this.started = true;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+      window.addEventListener("pageshow", this.handlePageShow);
+      if (document.hidden && this.mayRelease) this.release();
+    }
+    if (!this.released) this.connect();
+  }
+
+  private stop(): void {
+    this.closeStream();
+    if (this.started && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+      window.removeEventListener("pageshow", this.handlePageShow);
+    }
+    this.started = false;
+    this.released = false;
+  }
+
+  /**
+   * Whether the page on screen may give its stream up while the tab is hidden. Not allowed unless
+   * said so: a page that exports, approves or signs must keep hearing of newer evidence.
+   */
+  public allowRelease = (allowed: boolean): void => {
+    this.mayRelease = allowed;
+    if (!this.started || typeof document === "undefined" || !document.hidden) return;
+    // A navigation can finish after the tab was hidden.
+    if (allowed) {
+      if (!this.released) this.release();
+    } else {
+      this.endGrace();
+      if (this.released) this.reclaim();
+    }
+  };
+
+  private endGrace(): void {
+    if (this.grace !== null) clearTimeout(this.grace.timer);
+    this.grace = null;
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      if (!this.mayRelease || this.released || this.grace !== null) return;
+      const now = clockSample();
+      if (this.openedAt !== null && elapsedMs(this.openedAt, now) >= SSE_STABLE_OPEN_MS) {
+        this.grace = { since: now, timer: setTimeout(this.release, SSE_HIDDEN_GRACE_MS) };
+      } else {
+        this.release();
+      }
+      return;
+    }
+    // Browsers delay and freeze timers in hidden tabs, so ask the clock whether the grace is over.
+    if (this.grace !== null && elapsedMs(this.grace.since, clockSample()) >= SSE_HIDDEN_GRACE_MS) {
+      this.release();
+    }
+    this.endGrace();
+    if (this.released) this.reclaim();
+  };
+
+  /** A page restored from the back/forward cache cannot trust the stream it was frozen with. */
+  private handlePageShow = (event: PageTransitionEvent): void => {
+    if (!event.persisted || !this.mayRelease) return;
+    if (this.openedAt !== null) this.release();
+    if (this.released && !document.hidden) this.reclaim();
+  };
+
+  private release = (): void => {
+    if (typeof EventSource === "undefined") return;
+    this.closeStream();
+    this.released = true;
+    // The reconnect refetches everything. Replaying missed events on top would only repeat that,
+    // and after a server restart an old cursor makes the server withhold new ones.
+    this.pendingEvents = [];
+    this.snapshot = { ...this.snapshot, lastEventId: null };
+    this.markDisconnected();
+  };
+
+  private reclaim(): void {
+    this.released = false;
+    this.connect();
   }
 
   public resetForTest = (): void => {
@@ -142,6 +246,7 @@ class GlacierSseStore {
     this.pendingEvents = [];
     this.rafScheduled = false;
     this.hadDisconnect = false;
+    this.mayRelease = false;
     this.listeners.clear();
     this.topicListeners.clear();
     this.disconnectListeners.clear();
@@ -167,14 +272,18 @@ class GlacierSseStore {
     }, delay);
   }
 
-  private handleDisconnect(): void {
-    this.clearTimers();
+  private markDisconnected(): void {
     this.hadDisconnect = true;
     this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
     this.emit();
     for (const listener of this.disconnectListeners) {
       listener();
     }
+  }
+
+  private handleDisconnect(): void {
+    this.clearTimers();
+    this.markDisconnected();
     this.scheduleReconnect();
   }
 
@@ -244,7 +353,6 @@ class GlacierSseStore {
   }
 
   private connect(): void {
-    this.started = true;
     this.clearTimers();
     if (typeof EventSource === "undefined") return;
 
@@ -259,6 +367,7 @@ class GlacierSseStore {
         if (this.eventSource !== es) return;
         const reconnected = this.hadDisconnect;
         this.hadDisconnect = false;
+        this.openedAt = clockSample();
         this.stableOpenTimer = setTimeout(() => {
           this.stableOpenTimer = null;
           if (this.eventSource === es) {
@@ -305,6 +414,9 @@ export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
 export const onWorkbenchReconnect = singletonStore.onReconnect;
+export const allowWorkbenchSseRelease = singletonStore.allowRelease;
+export const isWorkbenchSseConnected = singletonStore.isConnected;
+export const isWorkbenchSseReleased = singletonStore.isReleased;
 export const hasWorkbenchSseDisconnected = singletonStore.hasDisconnected;
 export const resetWorkbenchSseForTest = singletonStore.resetForTest;
 
