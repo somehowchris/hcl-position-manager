@@ -1763,22 +1763,12 @@ impl AppCore {
             AppCommand::MoveHclCursor { cursor_utf16 } => {
                 if self.snapshot.score.cursor_utf16 != cursor_utf16 {
                     self.snapshot.score.cursor_utf16 = cursor_utf16;
-                    let resp = self
+                    let completions = self
                         .intel_cache
-                        .complete(&self.snapshot.score.buffer, cursor_utf16);
-                    if !resp.items.is_empty() {
+                        .score_completions(&self.snapshot.score.buffer, cursor_utf16);
+                    if !completions.is_empty() {
                         self.score_synced_cursor = None;
-                        self.snapshot.score.analysis.completions = resp
-                            .items
-                            .into_iter()
-                            .take(32)
-                            .map(|item| crate::intel::HclCompletionItem {
-                                label: item.label,
-                                insert_text: item.insert_text,
-                                kind: format!("{:?}", item.kind).to_ascii_lowercase(),
-                                detail: item.detail,
-                            })
-                            .collect();
+                        self.snapshot.score.analysis.completions = completions;
                     }
                     dirty.mark(DirtySlices::SCORE);
                 }
