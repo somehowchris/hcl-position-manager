@@ -37,9 +37,12 @@ import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitive
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
   fetchPortfolioCached,
+  getPortfolioCacheVersion,
+  invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatBps, formatDecimalString, formatInteger } from "@/lib/format/amount";
@@ -51,6 +54,8 @@ import {
   humanizeStrataFlag,
 } from "./StrataRow";
 import "./strata.css";
+
+const portfolioCache = { invalidate: invalidatePortfolioCache };
 
 /** Render small tables directly (SSR/SEO/CUJ parity); virtualize larger claim graphs. */
 const VIRTUALIZE_THRESHOLD = 80;
@@ -251,11 +256,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
     serverCoarsePointerSnapshot,
   );
 
-  const requestId = useRef(0);
-  const refresh = useCallback(async () => {
-    const id = ++requestId.current;
-    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
-    if (id !== requestId.current) return;
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
+    const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
+    if (!canDisplay(fresh)) return;
     setResult(fresh);
     if (fresh.ok) {
       if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
@@ -265,20 +268,13 @@ export function StrataView({ initialResult }: StrataViewProps) {
       setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
     }
   }, []);
-
-  // Skip redundant mount fetch when SSR already delivered a live snapshot (matches ScoreEditorView).
-  useEffect(() => {
-    if (initialResolved.shouldFetch) {
-      void refresh();
-    }
-    const unsubscribe = subscribePortfolioInvalidation(() => {
-      void refresh();
-    });
-    return () => {
-      requestId.current++;
-      unsubscribe();
-    };
-  }, [initialResolved.shouldFetch, refresh]);
+  const refresh = useInvalidationRefresh(
+    initialResolved.shouldFetch,
+    subscribePortfolioInvalidation,
+    getPortfolioCacheVersion,
+    read,
+    portfolioCache,
+  );
 
   const treeControlPrefix = useId();
   const treeControlId = useCallback(

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
@@ -231,6 +231,111 @@ test("History uses a single hit rect, batched gap strip, and virtualized lots fo
   await page.mouse.click(box.x + 80, box.y + box.height * 0.45);
   await expect(pinSummary).not.toHaveText(beforePin);
 });
+
+for (const route of ["/rails", "/positions"] as const) {
+  test(`${route} catches up after a burst and keeps updating under sustained SSE traffic`, async ({ page }) => {
+    const rails = route === "/rails";
+    const topics = rails ? ["plan.created", "simulation.completed"] : ["portfolio.updated"];
+    function snapshot(label: string, planId?: string) {
+      const json = rails ? buildReviewLatestFixture("clean") : buildStrataPositionsFixture();
+      if (rails) {
+        const plan = json.plan as { plan_id: string; dag: { nodes: JsonRecord[] } };
+        if (planId) plan.plan_id = planId;
+        plan.dag.nodes[2]!.label = label;
+      } else {
+        const portfolio = json.portfolio as { positions: JsonRecord[] };
+        portfolio.positions[1]!.label = label;
+      }
+      return json;
+    }
+
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await page.addInitScript((topics) => {
+      class BurstStream extends EventTarget {
+        constructor() {
+          super();
+          window.addEventListener("burst", () => {
+            for (const topic of topics) this.dispatchEvent(new MessageEvent(topic, { data: "{}" }));
+          });
+        }
+        close() {}
+      }
+      Object.defineProperty(window, "EventSource", { value: BurstStream });
+    }, topics);
+    await installFixtureRoutes(page);
+    await page.goto(route, { waitUntil: "domcontentloaded" });
+    const content = rails ? page.locator("#rail-selected-step") : page.getByTestId("strata-treegrid");
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    const zoom = page.getByTestId("rail-zoom-readout");
+    if (rails) {
+      await page.getByTestId("rail-reset-view").click();
+      await expect(zoom).toHaveText("100%");
+    }
+    await page.clock.pauseAt(new Date(Date.parse(FROZEN_ISO) + 60_000));
+
+    const reads: Route[] = [];
+    const path = rails ? "review/latest" : "positions";
+    await page.route(`**/api/hpm/v1/${path}`, (read) => { reads.push(read); });
+    async function sendFrames(count: number, interval: number) {
+      for (let i = 0; i < count; i++) {
+        await page.evaluate(() => window.dispatchEvent(new Event("burst")));
+        await page.clock.runFor(interval);
+      }
+    }
+    async function finish(count: number, label: string, planId?: string) {
+      await expect.poll(() => reads.length).toBe(count);
+      await reads[count - 1]!.fulfill({ json: snapshot(label, planId) });
+      await expect(content).toContainText(label);
+    }
+
+    const aborted = page.waitForEvent("requestfailed", (request) =>
+      request.url().endsWith(`/api/hpm/v1/${path}`),
+    );
+    await sendFrames(24, 20);
+    await aborted;
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    await page.clock.runFor(100);
+    await finish(2, "After burst");
+
+    // At 10 Hz the stream outpaces the API. Let a live read finish while
+    // newer events are queued, then require a read started after the last one.
+    await sendFrames(13, 100);
+    await finish(4, "During stream");
+    await page.clock.runFor(20);
+    await finish(5, "Caught up");
+    await page.clock.runFor(1000);
+    expect(reads).toHaveLength(5);
+    if (rails) {
+      // A snapshot of the same plan must not reset a user's camera. A
+      // different plan should still get its initial fit, even at equal size.
+      await expect(zoom).toHaveText("100%");
+      await sendFrames(1, 100);
+      await finish(6, "Different plan", "0x" + "a".repeat(64));
+      await page.clock.runFor(100);
+      await expect(zoom).not.toHaveText("100%");
+    }
+
+    // Navigate with a GET still in flight. Only the portfolio request
+    // belongs to the cache and can serve the next view.
+    const next = reads.length;
+    await sendFrames(1, 100);
+    await expect.poll(() => reads.length).toBe(next + 1);
+    const pending = reads[next]!;
+    const cancelled = rails
+      ? page.waitForEvent("requestfailed", (request) => request === pending.request())
+      : null;
+    await page.clock.resume();
+    await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+    await expect(page).toHaveURL(/\/fleet$/);
+    if (cancelled) {
+      await cancelled;
+    } else {
+      await pending.fulfill({ json: snapshot("Shared portfolio") });
+      await expect(page.getByTestId("fleet-virtual-list")).toContainText("Shared portfolio");
+    }
+    expect(reads).toHaveLength(next + 1);
+  });
+}
 
 test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bursts", async ({ page }) => {
   await page.addInitScript(() => {
