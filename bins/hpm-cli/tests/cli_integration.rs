@@ -1319,6 +1319,8 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     Ok(())
 }
 
+const ANALYZE_FORMATS: [&str; 4] = ["human", "compact", "json", "ndjson"];
+
 // Give each process an empty cache so the RPC/cache counts in its report are comparable.
 fn run_mock_analyze(
     workdir: &Path,
@@ -1365,19 +1367,28 @@ async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() 
             assert_exit(&out, 0, name)?;
             Ok(out)
         };
+        let json = run("json", "json", &[])?;
+        let ndjson = run("ndjson", "ndjson", &[])?;
+        for format in ANALYZE_FORMATS {
+            let forced = run(&format!("forced-{format}"), format, &["--json"])?;
+            let expected = if format == "ndjson" { &ndjson } else { &json };
+            ensure!(
+                forced.stdout == expected.stdout,
+                "--format {format} --json changed the machine output"
+            );
+        }
         Ok::<_, String>((
             run("full", "human", &["--reconcile-export", "history.csv"])?,
             run("human", "human", &[])?,
             run("compact", "compact", &[])?,
-            run("override", "compact", &["--json"])?,
-            run("json", "json", &[])?,
-            run("ndjson", "ndjson", &[])?,
+            json,
+            ndjson,
         ))
     })
     .await
     .map_err(|e| format!("join analyze: {e}"))??;
     let _ = shutdown.send(());
-    let (full, human, compact, forced, json, ndjson) = outputs;
+    let (full, human, compact, json, ndjson) = outputs;
 
     // Only the artifact section should disappear, including when lot warnings are present.
     let full_text = stdout_str(&full);
@@ -1396,8 +1407,11 @@ async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() 
     ensure_eq!(stdout_str(&compact), expected);
 
     let machine = parse_stdout_json(&json)?;
-    ensure_eq!(parse_stdout_json(&forced)?, machine);
     ensure_eq!(parse_stdout_json(&ndjson)?, machine);
+    ensure!(
+        stdout_str(&json).lines().count() > 1,
+        "expected pretty JSON"
+    );
     ensure_eq!(stdout_str(&ndjson).lines().count(), 1);
     let series = machine
         .pointer("/analytics/series")
@@ -1413,70 +1427,116 @@ async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() 
 }
 
 #[tokio::test]
-async fn cli_analyze_priced_summary_and_failures_match_reconciliation() -> TestResult {
+async fn cli_analyze_priced_summary_matches_reconciliation() -> TestResult {
     let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let wallet = Address::repeat_byte(0x11);
     let (port, shutdown) =
         spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::NativeOnly).await?;
     let result = tokio::task::spawn_blocking(move || {
-        let run = |name: &str, format: &str, end: &str, target: Option<&str>| {
-            let mut extra = vec!["--base-currency", "ETH"];
-            if let Some(path) = target {
-                extra.extend(["--reconcile-export", path]);
+        // Half-day checkpoints insert a real zero between 4 ETH and 3 ETH.
+        // Unlike a missing price, zero breaks the return link on recovery.
+        for (interval, rows, twr, display, drawdown) in [
+            ("daily", 2, Some(-2500), "−2500 bps", 2500),
+            ("blocks:21600", 3, None, "n/a", 10_000),
+        ] {
+            let run = |format: &str, extra: &[&str]| {
+                let mut flags = vec!["--base-currency", "ETH", "--interval", interval];
+                flags.extend_from_slice(extra);
+                let cache = format!("{format}-{rows}");
+                run_mock_analyze(
+                    dir.path(),
+                    wallet,
+                    port,
+                    &cache,
+                    format,
+                    "1760106400",
+                    &flags,
+                )
+            };
+            let path = format!("history-{rows}.json");
+            let human = run("human", &[])?;
+            let compact = run("compact", &["--reconcile-export", &path])?;
+            let expected = format!(
+                "│  Start NAV : {:<28} │ End NAV      : 3.00 ETH\n\
+                 │  Net Flow  : {:<28} │ Total PnL    : −1.00 ETH\n\
+                 │  Cum. TWR  : {display:<28} │ Cum. MWR     : −2500 bps · Max DD: {drawdown} bps",
+                "4.00 ETH", "0.000000 ETH"
+            );
+            for output in [&human, &compact] {
+                assert_exit(output, 0, interval)?;
+                let text = stdout_str(output);
+                ensure!(
+                    text.contains(&expected),
+                    "unexpected {interval} summary:\n{text}"
+                );
             }
-            run_mock_analyze(dir.path(), wallet, port, name, format, end, &extra)
+            let raw = fs::read(dir.path().join(path)).map_err(|e| format!("read export: {e}"))?;
+            let export: hpm_domain::HistoricalAnalyticsExport =
+                serde_json::from_slice(&raw).map_err(|e| format!("parse export: {e}"))?;
+            ensure_eq!(export.series.len(), rows);
+            if rows == 3 {
+                ensure_eq!(
+                    export
+                        .series
+                        .get(1)
+                        .and_then(|row| row.onchain_mark_base_raw.as_deref()),
+                    Some("0")
+                );
+            }
+            ensure_eq!(
+                export.summary.total_pnl_base_raw.as_deref(),
+                Some("-1000000000000000000")
+            );
+            ensure_eq!(export.summary.cumulative_twr_bps, twr);
+            ensure_eq!(export.summary.cumulative_mwr_bps, Some(-2500));
+            ensure_eq!(export.summary.max_drawdown_bps, drawdown);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))?;
+    let _ = shutdown.send(());
+    result
+}
+
+#[tokio::test]
+async fn cli_analyze_failures_match_reconciliation() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::NativeOnly).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let run = |name: &str, format: &str, end: &str, extra: &[&str]| {
+            let mut flags = vec!["--base-currency", "ETH"];
+            flags.extend_from_slice(extra);
+            run_mock_analyze(dir.path(), wallet, port, name, format, end, &flags)
         };
 
-        let human = run("human", "human", "1760106400", None)?;
-        let compact = run("compact", "compact", "1760106400", Some("history.json"))?;
-        assert_exit(&human, 0, "priced summary")?;
-        assert_exit(&compact, 0, "priced reconciliation")?;
-        let expected = format!(
-            "│  Start NAV : {:<28} │ End NAV      : 3.00 ETH\n\
-             │  Net Flow  : {:<28} │ Total PnL    : −1.00 ETH\n\
-             │  Cum. TWR  : {:<28} │ Cum. MWR     : −2500 bps · Max DD: 2500 bps",
-            "4.00 ETH", "0.000000 ETH", "−2500 bps"
+        let full = run(
+            "full",
+            "human",
+            "1760192800",
+            &["--reconcile-export", "failed.json"],
+        )?;
+        assert_exit(&full, 5, "reconciliation overflow")?;
+        ensure!(full.stdout.is_empty(), "overflow emitted a partial report");
+        let diagnostic = stderr_str(&full);
+        ensure!(
+            diagnostic.contains("accounting error: kernel math error: arithmetic overflow"),
+            "wrong failure: {diagnostic}"
         );
-        for output in [&human, &compact] {
-            let text = stdout_str(output);
-            ensure!(
-                text.contains(&expected),
-                "unexpected priced summary:\n{text}"
-            );
-        }
-        let raw =
-            fs::read(dir.path().join("history.json")).map_err(|e| format!("read export: {e}"))?;
-        let export: hpm_domain::HistoricalAnalyticsExport =
-            serde_json::from_slice(&raw).map_err(|e| format!("parse export: {e}"))?;
-        ensure_eq!(
-            export.summary.total_pnl_base_raw.as_deref(),
-            Some("-1000000000000000000")
-        );
-        ensure_eq!(export.summary.cumulative_twr_bps, Some(-2500));
-        ensure_eq!(export.summary.cumulative_mwr_bps, Some(-2500));
-        ensure_eq!(export.summary.max_drawdown_bps, 2500);
-        ensure_eq!(export.series.len(), 2);
-
-        let short = run("short", "compact", "1760192800", None)?;
-        let full = run("full", "human", "1760192800", Some("failed.json"))?;
-        for output in [&short, &full] {
-            assert_exit(output, 5, "accounting overflow")?;
+        for format in ANALYZE_FORMATS {
+            let output = run(&format!("overflow-{format}"), format, "1760192800", &[])?;
+            assert_exit(&output, 5, format)?;
             ensure!(
                 output.stdout.is_empty(),
-                "overflow emitted a partial report"
+                "{format} overflow emitted a partial report"
             );
-            ensure!(
-                stderr_str(output)
-                    .contains("accounting error: kernel math error: arithmetic overflow"),
-                "wrong failure: {}",
-                stderr_str(output)
+            ensure_eq!(
+                stderr_str(&output).lines().last(),
+                diagnostic.lines().last()
             );
         }
-
-        ensure_eq!(
-            stderr_str(&short).lines().last(),
-            stderr_str(&full).lines().last()
-        );
         ensure!(
             !dir.path().join("failed.json").exists(),
             "overflow wrote an export"
@@ -1484,12 +1544,24 @@ async fn cli_analyze_priced_summary_and_failures_match_reconciliation() -> TestR
 
         fs::create_dir(dir.path().join("blocked.csv"))
             .map_err(|e| format!("block CSV path: {e}"))?;
-        let blocked = run("blocked", "compact", "1760106400", Some("blocked.csv"))?;
-        assert_exit(&blocked, 7, "CSV write failure")?;
-        ensure!(
-            blocked.stdout.is_empty() && stderr_str(&blocked).contains("write reconcile CSV"),
-            "CSV write failure was hidden or printed a success report"
-        );
+        for format in ANALYZE_FORMATS {
+            for (mode, flags) in [
+                ("plain", &["--reconcile-export", "blocked.csv"][..]),
+                (
+                    "forced",
+                    &["--reconcile-export", "blocked.csv", "--json"][..],
+                ),
+            ] {
+                let name = format!("blocked-{format}-{mode}");
+                let blocked = run(&name, format, "1760106400", flags)?;
+                assert_exit(&blocked, 7, &name)?;
+                ensure!(
+                    blocked.stdout.is_empty()
+                        && stderr_str(&blocked).contains("write reconcile CSV"),
+                    "{name} hid the CSV write failure or printed a success report"
+                );
+            }
+        }
         Ok(())
     })
     .await
