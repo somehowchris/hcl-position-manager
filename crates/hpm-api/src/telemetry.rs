@@ -313,6 +313,10 @@ pub struct OtlpSpanExporter {
     tx: Option<mpsc::Sender<CompletedHttpSpan>>,
 }
 
+const OTLP_QUEUE_CAPACITY: usize = 256;
+const OTLP_MAX_BODY_BYTES: usize = 128 * 1024;
+const OTLP_FALLBACK_BATCH: usize = 16;
+
 impl OtlpSpanExporter {
     /// Creates a disabled no-op exporter (zero background tasks).
     #[must_use]
@@ -324,6 +328,11 @@ impl OtlpSpanExporter {
     ///
     /// Gracefully returns a no-op exporter if no Tokio runtime handle is active or `endpoint` is
     /// `None` / empty.
+    ///
+    /// Each best-effort POST carries up to 256 queued spans and 128 KiB of JSON. An individual
+    /// span exceeding that limit counts as one export failure. A failed POST can lose the whole
+    /// batch. Only explicit HTTP 413 rejections of larger batches trigger a split into groups
+    /// of at most 16, which also limits future batches for this exporter.
     #[must_use]
     pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
         let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -344,35 +353,8 @@ impl OtlpSpanExporter {
             return Self::disabled();
         };
 
-        let (tx, mut rx) = mpsc::channel::<CompletedHttpSpan>(256);
-        handle.spawn(async move {
-            while let Some(first) = rx.recv().await {
-                let mut batch = Vec::with_capacity(16);
-                batch.push(first);
-                while batch.len() < 16 {
-                    match rx.try_recv() {
-                        Ok(next) => batch.push(next),
-                        Err(_) => break,
-                    }
-                }
-                let payload_bytes = encode_otlp_json_bytes(&batch);
-                let count = u64::try_from(batch.len()).unwrap_or(1);
-                match client
-                    .post(&traces_url)
-                    .header("content-type", "application/json")
-                    .body(payload_bytes)
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        metrics.record_otlp_exported(count);
-                    }
-                    Ok(_) | Err(_) => {
-                        metrics.record_otlp_failure();
-                    }
-                }
-            }
-        });
+        let (tx, rx) = mpsc::channel(OTLP_QUEUE_CAPACITY);
+        handle.spawn(export_otlp_queue(rx, client, traces_url, metrics));
         Self { tx: Some(tx) }
     }
 
@@ -387,6 +369,58 @@ impl OtlpSpanExporter {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.tx.is_some()
+    }
+}
+
+async fn export_otlp_queue(
+    mut rx: mpsc::Receiver<CompletedHttpSpan>,
+    client: reqwest::Client,
+    traces_url: String,
+    metrics: Arc<ApiMetrics>,
+) {
+    let mut batch = Vec::new();
+    let mut limit = OTLP_QUEUE_CAPACITY;
+    // recv_many waits for the first span only, including when draining a closed queue.
+    while rx.recv_many(&mut batch, limit).await != 0 {
+        let mut pending = batch.as_slice();
+        let mut size = pending.len();
+        while !pending.is_empty() {
+            let (chunk, rest) = pending.split_at(size);
+            let status = match encode_otlp_json_bytes(chunk) {
+                Some(body) => client
+                    .post(&traces_url)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .ok()
+                    .map(|resp| resp.status()),
+                None if size > 1 => {
+                    // Fit a shorter prefix before sending any of these spans.
+                    size /= 2;
+                    continue;
+                }
+                None => None,
+            };
+            if status.is_some_and(|s| s.is_success()) {
+                let count = u64::try_from(size).unwrap_or(1);
+                metrics.record_otlp_exported(count);
+            } else {
+                metrics.record_otlp_failure();
+                // Only an explicit size rejection permits replay. Never resend after
+                // an ambiguous transport failure, or recursively retry small requests.
+                if status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+                    && size > OTLP_FALLBACK_BATCH
+                {
+                    limit = OTLP_FALLBACK_BATCH;
+                    size = limit;
+                    continue;
+                }
+            }
+            pending = rest;
+            size = limit.min(pending.len());
+        }
+        batch.clear();
     }
 }
 
@@ -634,9 +668,11 @@ impl Serialize for OtlpSpanSeq<'_> {
     }
 }
 
-/// Zero-DOM streaming OTLP/HTTP JSON encoder producing byte-for-byte identical JSON to
-/// `serde_json::to_vec(&encode_otlp_json_batch(spans))` with a single pre-sized buffer allocation.
-fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Vec<u8> {
+/// Stream the same JSON as `encode_otlp_json_batch`, returning `None` if the encoded
+/// request (including the envelope and JSON escaping) exceeds the worker's byte limit.
+fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Option<Vec<u8>> {
+    use bytes::BufMut;
+
     let payload = OtlpExportTraceRequest {
         resource_spans: [OtlpResourceSpans {
             resource: OtlpResource {
@@ -664,11 +700,9 @@ fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Vec<u8> {
         }],
     };
     let capacity = 256_usize.saturating_add(spans.len().saturating_mul(440));
-    let mut out = Vec::with_capacity(capacity);
-    if serde_json::to_writer(&mut out, &payload).is_ok() {
-        return out;
-    }
-    serde_json::to_vec(&encode_otlp_json_batch(spans)).unwrap_or_default()
+    let mut out = Vec::with_capacity(capacity.min(OTLP_MAX_BODY_BYTES));
+    serde_json::to_writer((&mut out).limit(OTLP_MAX_BODY_BYTES).writer(), &payload).ok()?;
+    Some(out)
 }
 
 /// Initializes structured JSON `tracing-subscriber` logging to `stderr` (idempotent; safe if a
@@ -1037,6 +1071,9 @@ pub fn now_unix_nanos() -> u128 {
 }
 
 #[cfg(test)]
+mod otlp_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1094,7 +1131,8 @@ mod tests {
             .expect("DOM OTLP batch serialization must succeed");
         let fast_bytes = encode_otlp_json_bytes(spans);
         assert_eq!(
-            fast_bytes, dom_bytes,
+            fast_bytes,
+            Some(dom_bytes),
             "zero-DOM OTLP JSON must match encode_otlp_json_batch byte-for-byte for case '{label}'"
         );
     }
