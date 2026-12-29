@@ -37,8 +37,8 @@ const MIETTE_TAB_WIDTH: usize = 4;
 const FAST_MAX_MESSAGE_LEN: usize = 108;
 /// Conservative safe upper bound for printable ASCII help / fix-it lines so `textwrap` is identity.
 const FAST_MAX_HELP_LINE_LEN: usize = 100;
-/// Conservative safe upper bound for source context and label lines so layout never wraps.
-const FAST_MAX_SOURCE_LINE_LEN: usize = 100;
+/// Conservative bound for the text attached to a highlight.
+const FAST_MAX_LABEL_LEN: usize = 100;
 /// Conservative safe upper bound for rendered file path inside the header box.
 const FAST_MAX_PATH_LEN: usize = 80;
 
@@ -618,7 +618,7 @@ fn plan_fast_snippet<'a>(
             _ => return None,
         },
     };
-    if lbl_msg.len() > FAST_MAX_SOURCE_LINE_LEN || !is_printable_ascii(lbl_msg) {
+    if lbl_msg.len() > FAST_MAX_LABEL_LEN || !is_printable_ascii(lbl_msg) {
         return None;
     }
 
@@ -656,7 +656,9 @@ fn plan_fast_snippet<'a>(
         None
     };
 
-    let line_safe = |s: &str| s.len() <= FAST_MAX_SOURCE_LINE_LEN && is_printable_ascii(s);
+    // miette wraps messages and help, but prints source lines in full. For printable
+    // ASCII each byte occupies one column, even past the report width.
+    let line_safe = is_printable_ascii;
     if !line_safe(cur_line)
         || before_line.is_some_and(|s| !line_safe(s))
         || after_line.is_some_and(|s| !line_safe(s))
@@ -1163,8 +1165,131 @@ mod tests {
         }
     }
 
+    const THEMES: [RenderTheme; 3] = [
+        RenderTheme::UnicodeNoColor,
+        RenderTheme::AsciiNoColor,
+        RenderTheme::UnicodeColor,
+    ];
+
     #[test]
-    fn fallback_handles_multi_label_multi_line_tabs_wide_lines_and_unicode_identically() {
+    fn printable_source_and_context_match_miette_past_the_report_width() {
+        for (width, eol) in [
+            (8, "\n"),
+            (100, "\r\n"),
+            (101, "\n"),
+            (120, "\r\n"),
+            (121, "\n"),
+            (65_536, "\r\n"),
+        ] {
+            // A highlight on line 99 makes the gutter grow to fit context line 100.
+            let prefix = eol.repeat(97);
+            let before = format!("{prefix}before{eol}");
+            let line = format!(" {}~ ", "x".repeat(width - 3));
+            let text = format!("{before}{line}{eol}after");
+            let src = SourceFile::new(FileId(0), "wide.hcl", text).expect("source");
+            let start = before.len();
+            let end = start + width;
+            let mut env = DiagnosticEnvelope::default();
+            for (offset, len) in [
+                (prefix.len(), 1),    // wide following context
+                (start, width),       // even and odd underlines
+                (end - 2, 2),         // '~' and trailing space
+                (end - 1, 1),         // last column
+                (end + eol.len(), 1), // wide preceding context, EOF without newline
+            ] {
+                let span = SourceSpan::new(
+                    FileId(0),
+                    u32::try_from(offset).expect("offset"),
+                    u32::try_from(offset + len).expect("end"),
+                );
+                let diag = Diagnostic::new(DiagCode::E1001, "unexpected value")
+                    .with_span(span)
+                    .with_help("a long help message that wraps across lines ".repeat(4));
+                env.push(diag);
+            }
+            let table = LineTable::new(src.text());
+            for theme in THEMES {
+                for diag in &env.diagnostics {
+                    let mut out = String::new();
+                    assert!(
+                        try_render_fast_snippet(&mut out, diag, &src, &table, theme),
+                        "expected fast path for width {width}, {theme:?}, {:?}",
+                        diag.primary_span
+                    );
+                }
+                assert_eq!(
+                    render_envelope(&env, &src, theme),
+                    reference_render_envelope(&env, &src, theme),
+                    "width {width}, {theme:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_source_preserves_display_width_and_wrapping_fallbacks() {
+        let wide = "x".repeat(128);
+        for (text, message, label) in [
+            (format!("{wide}\t\nhere"), "message", "label"),
+            (format!("here\n{wide}é"), "message", "label"),
+            (format!("{wide}\there"), "message", "label"),
+            (format!("{wide}界here"), "message", "label"),
+            (format!("here{wide}\x1f"), "message", "label"),
+            (format!("{wide}\x7fhere"), "message", "label"),
+            (format!("{wide}here"), wide.as_str(), "label"),
+            (format!("{wide}here"), "message", wide.as_str()),
+        ] {
+            let start = u32::try_from(text.find("here").expect("highlight")).expect("offset");
+            let src = SourceFile::new(FileId(0), "wide.hcl", text.as_str()).expect("source");
+            let diag = make_diag_with_severity(
+                Severity::Warning,
+                DiagCode::W2005,
+                message,
+                SourceSpan::new(FileId(0), start, start + 4),
+                Some(label),
+            );
+            let table = LineTable::new(src.text());
+            let mut env = DiagnosticEnvelope::default();
+            env.push(diag.clone());
+            for theme in THEMES {
+                let mut out = String::new();
+                assert!(
+                    !try_render_fast_snippet(&mut out, &diag, &src, &table, theme),
+                    "expected fallback for {text:?}, {theme:?}"
+                );
+                assert!(out.is_empty(), "fallback must leave the buffer untouched");
+                assert_eq!(
+                    render_envelope(&env, &src, theme),
+                    reference_render_envelope(&env, &src, theme),
+                    "{theme:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn highlight_padding_beyond_rust_format_width_limit() {
+        // miette 7.6 passes the start column as a dynamic format width, which
+        // panics above u16::MAX. Check the first such column directly.
+        let start = u32::from(u16::MAX) + 1;
+        let padding = " ".repeat(usize::try_from(start).expect("offset"));
+        let src = SourceFile::new(FileId(0), "wide.hcl", format!("{padding}x")).expect("source");
+        let diag = Diagnostic::new(DiagCode::E1001, "error").with_span(SourceSpan::new(
+            FileId(0),
+            start,
+            start + 1,
+        ));
+        let expected = format!(
+            "E1001\n\n  × error\n   ╭─[wide.hcl:1:65537]\n 1 │ {padding}x\n   · {padding}┬\n   · {padding}╰── here\n   ╰────\n"
+        );
+        assert_eq!(
+            render_diagnostic(&diag, &src, RenderTheme::UnicodeNoColor),
+            expected
+        );
+    }
+
+    #[test]
+    fn fallback_handles_multi_label_multi_line_tabs_and_unicode_identically() {
         let wide_line = format!("value = \"{}\"", "a".repeat(125));
         let text =
             format!("first = \"café € 🚀\"\n\tindented = 1\n{wide_line}\nalpha = 1\nbeta = 2\n");
@@ -1194,7 +1319,7 @@ mod tests {
             Some("tabbed"),
         ));
 
-        // 3. Wide line (> 120 cols)
+        // 3. Wide line with tabbed context
         let wide_pos = text.find("value =").expect("wide");
         env.push(make_diag_with_severity(
             Severity::Error,
