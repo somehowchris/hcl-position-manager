@@ -1610,6 +1610,14 @@ impl Receipt<'_> {
             && spend.tx_hash == self.tx_hash
             && matches!(spend.destination, SpendDestination::Bucket(_))
     }
+
+    fn check_spend_owner(&self, spend: &EarmarkSpend) -> Result<(), StateError> {
+        if self.owns(spend) {
+            Ok(())
+        } else {
+            Err(invalid(RecordRefusal::SpendNotOwned))
+        }
+    }
 }
 
 /// Writes the binding and the basis of a settled receipt, and drops a destroyed binding, which
@@ -1847,13 +1855,22 @@ fn settle_earmarks(
         }
         earmarks.put_row(&EarmarkRow::new(holder, None, created), None)?;
     }
-    for (key, spend) in &receipt.outcome.spends {
-        if !receipt.owns(spend) {
-            return Err(invalid(RecordRefusal::SpendNotOwned));
-        }
+    let mut spends = receipt.outcome.spends.iter().peekable();
+    while let Some((key, spend)) = spends.next() {
+        receipt.check_spend_owner(spend)?;
         let mut row = holder_earmark(&earmarks.primary, holder, key)?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
         row.record = spent(row.record, spend.clone())?;
+        // Keep the row across adjacent bucket spends, checking each intermediate
+        // state where put_row would. A misfiled row writes to a different key,
+        // so the next lookup must still read the original entry in that case.
+        while row.record.key == *key
+            && let Some((_, next)) = spends.next_if(|(other, _)| other == key)
+        {
+            check_earmark(&row.record)?;
+            receipt.check_spend_owner(next)?;
+            row.record = spent(row.record, next.clone())?;
+        }
         earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
