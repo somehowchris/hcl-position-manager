@@ -4425,24 +4425,21 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
+fn shipped_config(path: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(path)).expect("shipped eRPC config readable")
+}
+
 /// eRPC gives each vote to one node before it checks whether that node has the block. By default it
 /// also takes 15 s to notice nodes that answered late at start. Both leave too few votes.
 #[test]
 fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
-    for (path, config) in [
-        (
-            "infra/erpc/erpc.yaml",
-            include_str!("../../../infra/erpc/erpc.yaml"),
-        ),
-        (
-            "infra/k8s/base/03-erpc.yaml",
-            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
-        ),
-        (
-            "infra/helm/hpm-stack/templates/erpc.yaml",
-            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
-        ),
+    for path in [
+        "infra/erpc/erpc.yaml",
+        "infra/k8s/base/03-erpc.yaml",
+        "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
+        let config = shipped_config(path);
         assert!(config.contains("maxAvailableRecentBlocks:"), "{path}");
         let policy: Vec<&str> = config
             .lines()
@@ -4510,16 +4507,11 @@ fn shipped_gateways_wait_a_second_for_slower_votes() {
 /// that have the block left to ask, a third or fourth attempt just delays the refusal.
 #[test]
 fn kubernetes_gateways_stop_asking_after_two_attempts() {
-    for (path, config) in [
-        (
-            "infra/k8s/base/03-erpc.yaml",
-            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
-        ),
-        (
-            "infra/helm/hpm-stack/templates/erpc.yaml",
-            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
-        ),
+    for path in [
+        "infra/k8s/base/03-erpc.yaml",
+        "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
+        let config = shipped_config(path);
         let attempts: Vec<&str> = config
             .lines()
             .map(str::trim)
