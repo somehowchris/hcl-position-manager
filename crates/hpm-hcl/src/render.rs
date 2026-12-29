@@ -631,12 +631,15 @@ fn plan_fast_snippet<'a>(
         return None;
     }
     let line_start = table.line_start(li)?;
+    let cur_line = table.line_slice(text, li)?;
     let col0 = offset.checked_sub(line_start)?;
-    let highlighted = table.line_range(text, li, end_li)?;
+    let highlighted = if li == end_li {
+        cur_line
+    } else {
+        table.line_range(text, li, end_li)?
+    };
     // miette's context rules change when the first or last byte is a terminator.
-    if matches!(text.as_bytes().get(offset), Some(b'\r' | b'\n'))
-        || col0.saturating_add(span_len) > highlighted.len()
-    {
+    if col0 >= cur_line.len() || col0.saturating_add(span_len) > highlighted.len() {
         return None;
     }
 
@@ -650,15 +653,15 @@ fn plan_fast_snippet<'a>(
     };
 
     let line_safe = |s: &str| s.len() <= FAST_MAX_SOURCE_LINE_LEN && is_printable_ascii(s);
-    let highlight_safe = if li == end_li {
-        line_safe(highlighted)
-    } else {
-        highlighted.lines().all(line_safe)
-    };
-    if !highlight_safe
+    if !line_safe(cur_line)
         || before_line.is_some_and(|s| !line_safe(s))
         || after_line.is_some_and(|s| !line_safe(s))
     {
+        return None;
+    }
+
+    // The first highlighted line and its context were checked above.
+    if li != end_li && !highlighted.lines().skip(1).all(line_safe) {
         return None;
     }
 
@@ -1396,11 +1399,14 @@ mod tests {
     #[test]
     fn uncertain_multiline_layouts_decline_without_touching_output() {
         for (text, start, end, label) in [
+            ("\t{\n}", 1, 4, "tab before start"),
             ("{\n\tx\n}", 0, 6, "tab"),
             ("{\nπ\n}", 0, 6, "unicode"),
+            ("{\n}π", 0, 3, "unicode after end"),
             ("{\n}\nπ", 0, 3, "context"),
             ("{\r}", 0, 3, "bare CR"),
             ("{\r\nx\r\n}", 1, 7, "starts on CR"),
+            ("{\r\nx\r\n}", 2, 7, "starts on LF"),
             ("{\r\nx\r\n}", 0, 5, "ends on CR"),
             ("{\n}\nnext", 0, 4, "ends on LF"),
             ("{\n}", 0, 3, "two\nlines"),
