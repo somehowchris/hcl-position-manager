@@ -2,7 +2,6 @@
 
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    hpm_cli::run_cli().await
+fn main() -> ExitCode {
+    hpm_cli::run_cli_sync()
 }
