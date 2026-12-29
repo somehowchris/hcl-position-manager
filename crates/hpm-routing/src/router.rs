@@ -21,9 +21,9 @@ use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::convex::{
-    ContinuousSplitCandidate, DualFallback, Stage3PathModelCache, path_supports_readonly_eval,
-    quote_path_readonly_u256_with_cache, solve_clarabel_conic_with_cache,
-    solve_dual_decomposition_with_fallback,
+    ContinuousSplitCandidate, DualFallback, Stage3PathModelCache, certify_fast_split_duality_gap,
+    path_supports_readonly_eval, quote_path_readonly_u256_with_cache,
+    solve_clarabel_conic_with_cache, solve_dual_decomposition_with_fallback,
 };
 use crate::cover_splits::{CoverTarget, EXACT_GRID_CEILING, pool_disjoint, search_cover_splits};
 use crate::cow::{
@@ -1606,11 +1606,18 @@ fn search_trade_with_pricer<'s>(
         });
     }
 
-    // Stage 2: Continuous Convex Relaxation (Fast KKT/FW warm-start + Clarabel CSC Conic + Dual Decomp).
+    // Stage 2: Continuous Convex Relaxation (Fast KKT/FW warm-start + Certified Lagrangian Duality
+    // Gate + Clarabel CSC Conic / Component 1D KKT + Dual Decomp).
     let s2_t0 = gate.now_us();
     let mut seeds: SmallVec<[ContinuousSplitCandidate; 4]> = SmallVec::new();
     let mut stats = SearchStats::default();
     let mut model_cache = Stage3PathModelCache::with_slippage(amount_in, request.max_slippage_bps);
+    for &(sub_idx, _, eval_idx) in &singles.single_path_scores {
+        if let (Some(p), Some(ev)) = (subgraph.paths.get(sub_idx), singles.evaluated.get(eval_idx))
+        {
+            let _ = model_cache.seed_full_out(p, ev.replay.total_amount_out);
+        }
+    }
     let mut fast_ran_fw = false;
     let mut fast_kkt_globally_optimal = false;
     if request.max_splits >= 2 && subgraph.paths.len() >= 2 {
@@ -1621,6 +1628,34 @@ fn search_trade_with_pricer<'s>(
             fast_kkt_globally_optimal = fast.backend == ConvexBackendUsed::BracketedKkt
                 && model_cache.all_paths_exact_analytical(&path_refs)
                 && subgraph_is_internally_vertex_disjoint(subgraph);
+            if !fast_kkt_globally_optimal {
+                let known_single_out = if let [only_path] = fast.paths.as_slice() {
+                    singles
+                        .single_path_scores
+                        .iter()
+                        .find_map(|&(sub_idx, _, eval_idx)| {
+                            subgraph
+                                .paths
+                                .get(sub_idx)
+                                .filter(|p| p.hops == only_path.hops)
+                                .and_then(|_| singles.evaluated.get(eval_idx))
+                                .map(|ev| ev.replay.total_amount_out)
+                        })
+                } else {
+                    None
+                };
+                fast_kkt_globally_optimal = certify_fast_split_duality_gap(
+                    view,
+                    subgraph,
+                    amount_in,
+                    request.max_splits,
+                    request.max_slippage_bps,
+                    &fast,
+                    known_single_out,
+                    ctx.chain,
+                    hop_cache,
+                );
+            }
             stats.dual_iterations = stats.dual_iterations.saturating_add(fast.iterations);
             seeds.push(fast);
         }
@@ -7270,5 +7305,378 @@ mod tests {
             );
         }
         assert_eq!(opt_res.finalists.len(), ref_prefixes.len());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized E2E differential test comparing certified duality gate vs uncertified Clarabel across 48 mixed-protocol DeFi graphs"
+    )]
+    fn certified_duality_gate_matches_uncertified_clarabel_across_randomized_graphs() {
+        use crate::convex::solve_clarabel_conic;
+        use crate::gas::{GasContext, select_active_sets_with_fixed_gas};
+        use crate::math::clmm_sqrt_ratio_at_tick;
+        use crate::subgraph::extract_candidate_subgraph;
+        use crate::types::PathFamilies;
+        use hpm_pool_state::{RangeU32, SolidlyCurveKind, SubgraphFilterFlags, TickWordCoverage};
+
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng_state
+        };
+
+        let mut realistic_certified = 0usize;
+        let mut realistic_total = 0usize;
+        let weth_1e18 = 1_000_000_000_000_000_000u128;
+        let usdc_1e6 = 1_000_000u128;
+        let clean =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+
+        // First 24 cases: realistic post-MEV DeFi spreads (±15 bps) -> high certification rate.
+        // Next 24 cases: wide ±80 bps mispricings with real arbitrage cycles -> fail-closed parity.
+        for case_idx in 0..48usize {
+            let is_realistic = case_idx < 24;
+            let mut addrs = Vec::new();
+            let mut tokens = Vec::new();
+            for i in 0..5u8 {
+                let mut b = [0u8; 20];
+                b[19] = i.saturating_add(1);
+                let addr = Address::from(b);
+                addrs.push(addr);
+                let (dec, hint) = match i {
+                    1..=3 => (6, weth_1e18),
+                    _ => (18, 3_000u128 * weth_1e18),
+                };
+                tokens.push(TokenMeta {
+                    address: AddressBytes::from(addr),
+                    decimals: dec,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    flags: TokenFlags::NONE,
+                    base_price_hint_e18: hint,
+                });
+            }
+            tokens.push(TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                custody_kind: CustodyKind::Native,
+                flags: TokenFlags::NONE,
+                base_price_hint_e18: 3_000u128 * weth_1e18,
+            });
+
+            let mut next_pid = 0u32;
+            let mut next_aero_row = 0u32;
+            let mut next_bal_row = 0u32;
+            let mut next_v3_row = 0u32;
+            let mut pair_list: Vec<[TokenId; 2]> = Vec::new();
+            let mut locators: Vec<PoolLocator> = Vec::new();
+            let mut uni_v2 = hpm_pool_state::UniV2SoA::default();
+            let mut aero_v2 = hpm_pool_state::AeroV2SoA::default();
+            let mut balancer = hpm_pool_state::BalancerSoA::default();
+            let mut uni_v3 = hpm_pool_state::ClmmSoA::default();
+
+            let pairs: [(usize, usize); 7] =
+                [(0, 1), (0, 2), (2, 1), (0, 3), (3, 1), (2, 3), (0, 4)];
+            for (v2_idx, &(ta, tb)) in pairs.iter().enumerate() {
+                let next_v2_row = u32::try_from(v2_idx).unwrap();
+                let is_weth_a = ta == 0 || ta == 4;
+                let is_weth_b = tb == 0 || tb == 4;
+                let base_usd = 400_000u128 + u128::from(next_u64() % 2_500_000);
+                let jitter_bps = if is_realistic {
+                    9_985u128 + u128::from(next_u64() % 30)
+                } else {
+                    9_920u128 + u128::from(next_u64() % 160)
+                };
+                let r0_u128 = if is_weth_a {
+                    (base_usd / 3_000).max(50) * weth_1e18
+                } else {
+                    base_usd * usdc_1e6
+                };
+                let r1_u128 = if is_weth_b {
+                    ((base_usd * jitter_bps / 10_000) / 3_000).max(50) * weth_1e18
+                } else {
+                    (base_usd * jitter_bps / 10_000) * usdc_1e6
+                };
+                let t_pair = [
+                    TokenId(u32::try_from(ta).unwrap()),
+                    TokenId(u32::try_from(tb).unwrap()),
+                ];
+
+                // UniV2 pool on every pair.
+                let pid = PoolId(next_pid);
+                next_pid += 1;
+                uni_v2.pool_ids.push(pid);
+                uni_v2
+                    .addresses
+                    .push(AddressBytes::from(Address::from_word(B256::from(
+                        U256::from(u64::from(next_pid) + 100),
+                    ))));
+                uni_v2.reserve0.push(r0_u128);
+                uni_v2.reserve1.push(r1_u128);
+                uni_v2.fee_bps.push(30);
+                pair_list.push(t_pair);
+                locators.push(PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    row_index: next_v2_row,
+                    flags: clean,
+                });
+
+                // Add AeroV2 Volatile or Stable (stable on stable-stable pair 2<->3).
+                if ta == 0 || (ta == 2 && tb == 3) {
+                    let pid = PoolId(next_pid);
+                    next_pid += 1;
+                    let is_stable = ta == 2 && tb == 3;
+                    aero_v2.pool_ids.push(pid);
+                    aero_v2
+                        .addresses
+                        .push(AddressBytes::from(Address::from_word(B256::from(
+                            U256::from(u64::from(next_pid) + 200),
+                        ))));
+                    aero_v2.reserve0.push(U256Bytes::from(U256::from(r0_u128)));
+                    aero_v2.reserve1.push(U256Bytes::from(U256::from(r1_u128)));
+                    aero_v2.curve_kind.push(if is_stable {
+                        SolidlyCurveKind::Stable
+                    } else {
+                        SolidlyCurveKind::Volatile
+                    });
+                    aero_v2
+                        .dec0_scale
+                        .push(U256Bytes::from(U256::from(if is_weth_a {
+                            weth_1e18
+                        } else {
+                            usdc_1e6
+                        })));
+                    aero_v2
+                        .dec1_scale
+                        .push(U256Bytes::from(U256::from(if is_weth_b {
+                            weth_1e18
+                        } else {
+                            usdc_1e6
+                        })));
+                    aero_v2.fee_ppm.push(if is_stable { 200 } else { 2_500 });
+                    pair_list.push(t_pair);
+                    locators.push(PoolLocator {
+                        protocol_tag: PoolKindTag::AeroV2,
+                        row_index: next_aero_row,
+                        flags: clean,
+                    });
+                    next_aero_row += 1;
+                }
+
+                // Add Balancer 80/20 on WETH/USDC and WETH/USDT.
+                if ta == 0 && (tb == 1 || tb == 2) {
+                    let pid = PoolId(next_pid);
+                    next_pid += 1;
+                    let start = u32::try_from(balancer.balances.len()).unwrap();
+                    balancer.pool_ids.push(pid);
+                    balancer
+                        .addresses
+                        .push(AddressBytes::from(Address::from_word(B256::from(
+                            U256::from(u64::from(next_pid) + 300),
+                        ))));
+                    balancer.token_range.push(RangeU32 { start, len: 2 });
+                    balancer
+                        .balances
+                        .push(U256Bytes::from(U256::from(r0_u128 * 4)));
+                    balancer.balances.push(U256Bytes::from(U256::from(r1_u128)));
+                    balancer
+                        .weights_wad
+                        .push(U256Bytes::from(U256::from(800_000_000_000_000_000u128)));
+                    balancer
+                        .weights_wad
+                        .push(U256Bytes::from(U256::from(200_000_000_000_000_000u128)));
+                    balancer
+                        .scaling_factors
+                        .push(U256Bytes::from(U256::from(weth_1e18)));
+                    balancer.scaling_factors.push(U256Bytes::from(U256::from(
+                        1_000_000_000_000u128 * weth_1e18,
+                    )));
+                    balancer.swap_fee_wad.push(1_500_000_000_000_000u64);
+                    balancer.amplification.push(0);
+                    pair_list.push(t_pair);
+                    locators.push(PoolLocator {
+                        protocol_tag: PoolKindTag::Balancer,
+                        row_index: next_bal_row,
+                        flags: clean,
+                    });
+                    next_bal_row += 1;
+                }
+
+                // Add UniV3 CLMM on direct WETH/USDC (alternating wide and narrow liquidity).
+                if ta == 0 && tb == 1 {
+                    let pid = PoolId(next_pid);
+                    next_pid += 1;
+                    let tick_shift = if is_realistic {
+                        i32::try_from(next_u64() % 20).unwrap() - 10
+                    } else {
+                        i32::try_from(next_u64() % 120).unwrap() - 60
+                    };
+                    let active_tick = -196_255 + tick_shift;
+                    let sqrt_p = clmm_sqrt_ratio_at_tick(active_tick).expect("sqrt_p");
+                    let liq_unit = if case_idx % 3 == 0 {
+                        3_000_000_000_000_000_000u128
+                    } else {
+                        40_000_000_000_000_000_000u128
+                    };
+                    let liq_i = i128::try_from(liq_unit).unwrap();
+                    let entries = [(-202_260, liq_i), (-190_260, -liq_i)];
+                    let range = uni_v3.ticks.push_page(&entries).expect("page");
+                    uni_v3.pool_ids.push(pid);
+                    uni_v3
+                        .addresses
+                        .push(AddressBytes::from(Address::from_word(B256::from(
+                            U256::from(u64::from(next_pid) + 400),
+                        ))));
+                    uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+                    uni_v3.tick.push(active_tick);
+                    uni_v3.liquidity.push(liq_unit);
+                    uni_v3.fee_ppm.push(500);
+                    uni_v3.tick_spacing.push(10);
+                    uni_v3.tick_page_range.push(range);
+                    uni_v3
+                        .hydrated_word_bounds
+                        .push(TickWordCoverage::inclusive(-80, -73));
+                    pair_list.push([TokenId(0), TokenId(1)]);
+                    locators.push(PoolLocator {
+                        protocol_tag: PoolKindTag::UniV3,
+                        row_index: next_v3_row,
+                        flags: clean,
+                    });
+                    next_v3_row += 1;
+                }
+            }
+
+            let pair_slices: Vec<&[TokenId]> =
+                pair_list.iter().map(<[TokenId; 2]>::as_slice).collect();
+            let csr = PoolGraphCsr::build(6, &pair_slices, locators).expect("csr");
+            let mut bitmaps = PoolBitmaps::from_csr(&csr);
+            for pid in 0..next_pid {
+                bitmaps.liquid_tier_pools.insert(pid);
+            }
+            let header = PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 22_000_000,
+                block_hash: B256::ZERO.into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            };
+            let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+            snap.uni_v2 = uni_v2;
+            snap.aero_v2 = aero_v2;
+            snap.balancer = balancer;
+            snap.uni_v3 = uni_v3;
+
+            let amount_weth = 5u128 + u128::from(next_u64() % 240);
+            let amount_in = U256::from(amount_weth * weth_1e18);
+            let slippage_bps = [0u16, 50u16, 200u16]
+                .get(case_idx % 3)
+                .copied()
+                .unwrap_or(50);
+            let max_splits = [2u8, 3u8, 4u8].get(case_idx % 3).copied().unwrap_or(4);
+
+            let weth_asset = AssetId::erc20(Chain::Base, *addrs.first().expect("weth addr"));
+            let usdc_asset = AssetId::erc20(Chain::Base, *addrs.get(1).expect("usdc addr"));
+            let mut req = RouteRequest::single_swap(
+                BlockRef {
+                    chain: Chain::Base,
+                    number: 22_000_000,
+                    hash: B256::ZERO,
+                    parent_hash: B256::ZERO,
+                    state_root: B256::ZERO,
+                    timestamp: 1_750_000_000,
+                },
+                TokenDemand::simple(weth_asset, usdc_asset, amount_in, U256::ZERO),
+                usdc_asset,
+                50_000_000,
+            );
+            req.netting = NettingMode::FlowOnly;
+            req.max_slippage_bps = slippage_bps;
+            req.max_splits = max_splits;
+            req.budget = SolveBudget::DETERMINISTIC;
+
+            let mut router = ConvexRouter::new();
+            let opt_res = router.route_v2(&snap, &req).expect("opt route_v2");
+            let Some(TradeOutcome::Routed(opt_trade)) = opt_res.trades.first() else {
+                assert!(
+                    matches!(opt_res.trades.first(), Some(TradeOutcome::Routed(_))),
+                    "case {case_idx} did not route"
+                );
+                continue;
+            };
+            if is_realistic {
+                realistic_total += 1;
+                if opt_trade.telemetry.conic_iterations == 0 {
+                    realistic_certified += 1;
+                }
+            }
+
+            // Uncertified reference: force Clarabel + Fast into Stage 3.
+            let eligible = filter_eligible_pools(
+                &snap,
+                ProtocolMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            let mut scratch = RoutingScratchpad::new();
+            let subgraph = extract_candidate_subgraph(
+                &snap,
+                &eligible,
+                TokenId(0),
+                TokenId(1),
+                3,
+                PathFamilies::Mixed,
+                &mut scratch,
+            )
+            .expect("subgraph");
+            let mut ref_seeds = Vec::new();
+            let path_refs: Vec<_> = subgraph.paths.iter().collect();
+            if let Ok(fast) = crate::convex::solve_fast_convex_split(&snap, &path_refs, amount_in) {
+                ref_seeds.push(fast);
+            }
+            if let Ok(conic) =
+                solve_clarabel_conic(&snap, &subgraph, amount_in, req.budget, &mut scratch)
+            {
+                ref_seeds.push(conic);
+            }
+            let clock = SolveClock::default();
+            let gate = BudgetGate::new(req.budget, &clock);
+            let gas_ctx = GasContext::new(50_000_000, None, usdc_asset, TokenId(1));
+            let ref_s3 = select_active_sets_with_fixed_gas(
+                &snap,
+                Chain::Base,
+                &subgraph,
+                &ref_seeds,
+                amount_in,
+                max_splits,
+                slippage_bps,
+                3,
+                gas_ctx,
+                &gate,
+            )
+            .expect("ref stage3");
+            let ref_best = ref_s3.ranked_candidates.first().expect("ref best");
+            let opt_net = opt_trade
+                .amount_out
+                .saturating_sub(opt_trade.gas_cost_out_token);
+            let ref_net = ref_best.net_output_after_gas;
+            let conic_it = opt_trade.telemetry.conic_iterations;
+            if opt_net < ref_net {
+                let diff = ref_net.saturating_sub(opt_net);
+                // Must NEVER exceed the certified 1e-5 (0.1 bps) duality gap tolerance.
+                let max_tol = ref_net / U256::from(100_000u64) + U256::from(10u64);
+                assert!(
+                    diff <= max_tol,
+                    "case {case_idx} (slippage={slippage_bps}, splits={max_splits}, conic_it={conic_it}): \
+                     opt_net={opt_net} < ref_net={ref_net} (diff={diff} > max_tol={max_tol})"
+                );
+            }
+        }
+        assert!(
+            realistic_certified >= 5 && realistic_total == 24,
+            "expected duality gate to certify realistic optimal mixed-protocol graphs while failing closed on truncated/cyclic cases, got {realistic_certified}/{realistic_total}"
+        );
     }
 }
