@@ -2114,6 +2114,172 @@ fn run_example_cli_task(
     Ok(())
 }
 
+// Write only the published archive. Opening IndexerStore would also create the
+// two redb files, which makes an unnecessary open observable without timing it.
+fn write_plan_snapshot(data_dir: &Path, pools: u32) -> TestResult {
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+        PoolSnapshot, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta,
+    };
+
+    let tokens = [0x11, 0x22]
+        .map(|byte| TokenMeta {
+            address: Address::repeat_byte(byte).into(),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        })
+        .to_vec();
+    let pairs =
+        vec![&[TokenId(0), TokenId(1)][..]; usize::try_from(pools).map_err(|e| e.to_string())?];
+    let locators = (0..pools)
+        .map(|row_index| PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: PoolFlags::new(PoolFlags::ACTIVE),
+            row_index,
+        })
+        .collect();
+    let csr = PoolGraphCsr::build(2, &pairs, locators).map_err(|e| e.to_string())?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::Base,
+        number: 50_000_000,
+        hash: B256::repeat_byte(0xAA),
+        parent_hash: B256::repeat_byte(0x99),
+        state_root: B256::repeat_byte(0x88),
+        timestamp: 1_795_000_000,
+    });
+    let mut snapshot = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    for id in 0..pools {
+        let address = Address::from_word(B256::from(U256::from(id) + U256::from(1000)));
+        snapshot.uni_v2.pool_ids.push(PoolId(id));
+        snapshot.uni_v2.addresses.push(address.into());
+        snapshot.uni_v2.reserve0.push(1_000_000);
+        snapshot.uni_v2.reserve1.push(2_000_000);
+        snapshot.uni_v2.fee_bps.push(30);
+        snapshot.uni_v2.gas_overhead.push(95_000);
+    }
+    snapshot.validate_invariants().map_err(|e| e.to_string())?;
+    let dir = data_dir.join("indexer/snapshots");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    snapshot
+        .write_rkyv_file(&dir.join("latest-chain-8453.rkyv"))
+        .map_err(|e| e.to_string())
+}
+
+const WRAP_EXAMPLE: &str = "examples/04-weth-wrap-minimal.hcl";
+
+// A malformed eRPC URL stops routed plans before network access. Unlike
+// --rpc-url, it cannot itself trigger live validation of a compiled swap.
+fn offline_plan(data: &Path, file: &str, flags: &[&str]) -> TestResult<Output> {
+    let dir = data.to_string_lossy();
+    let mut args = vec![
+        "--data-dir",
+        &dir,
+        "--erpc-url=invalid",
+        "plan",
+        "--json",
+        file,
+    ];
+    args.extend_from_slice(flags);
+    run_hpm(&args, &workspace_root()?)
+}
+
+fn assert_plan_error(output: &Output, code: i32, expected: &str) -> TestResult {
+    assert_exit(output, code, expected)?;
+    let stderr = stderr_str(output);
+    ensure!(
+        stderr.contains(expected),
+        "expected {expected:?} in {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_plan_without_swaps_leaves_small_and_large_stores_unopened() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let plan = || offline_plan(tmp.path(), WRAP_EXAMPLE, &[]);
+    let empty = plan()?;
+    assert_exit(&empty, 0, "wrap with no index")?;
+    for pools in [1, 100_000] {
+        write_plan_snapshot(tmp.path(), pools)?;
+        let indexed = plan()?;
+        assert_exit(&indexed, 0, "wrap with local snapshot")?;
+        ensure!(
+            indexed.stdout == empty.stdout,
+            "plan changed with {pools} pools"
+        );
+    }
+    // The source contains swaps, but manual mode compiles them out.
+    let gated = offline_plan(
+        tmp.path(),
+        "examples/02-aerodrome-cl-autocompound.hcl",
+        &["--var", "trigger_mode=manual", "--rpc-url", "invalid"],
+    )?;
+    assert_exit(&gated, 0, "gated swaps")?;
+    for file in ["index.redb", "history_cache.redb"] {
+        ensure!(
+            !tmp.path().join("indexer").join(file).exists(),
+            "unexpected {file}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_plan_opens_snapshots_for_compiled_and_explicit_swaps() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let explicit = |token| {
+        offline_plan(
+            tmp.path(),
+            WRAP_EXAMPLE,
+            &[
+                "--swap-in",
+                token,
+                "--swap-out",
+                "0x2222222222222222222222222222222222222222",
+                "--swap-amount",
+                "1",
+            ],
+        )
+    };
+    // Missing snapshots still take precedence over invalid swap arguments.
+    assert_plan_error(&explicit("bad")?, 7, "no active PoolSnapshot")?;
+    write_plan_snapshot(tmp.path(), 1)?;
+    assert_plan_error(&explicit("bad")?, 7, "invalid --swap-in address")?;
+    let routed = explicit("0x1111111111111111111111111111111111111111")?;
+    assert_plan_error(&routed, 5, "invalid RPC URL syntax")?;
+    let compiled = offline_plan(tmp.path(), "examples/03-base-stablecoin-portfolio.hcl", &[])?;
+    assert_plan_error(&compiled, 5, "invalid RPC URL syntax")
+}
+
+#[test]
+fn cli_plan_preserves_store_lookup_for_partial_swap_flags_and_comparison() -> TestResult {
+    for flags in [
+        &["--swap-in", "bad"][..],
+        &["--swap-out", "bad"],
+        &["--swap-amount", "bad"],
+        &["--compare-1inch"],
+    ] {
+        let tmp = TempDir::new().map_err(|e| e.to_string())?;
+        let indexer = tmp.path().join("indexer");
+        fs::create_dir_all(indexer.join("snapshots")).map_err(|e| e.to_string())?;
+        let output = offline_plan(tmp.path(), WRAP_EXAMPLE, flags)?;
+        if flags.contains(&"--compare-1inch") {
+            assert_plan_error(&output, 7, "--compare-1inch requires --swap-in")?;
+        } else {
+            assert_exit(&output, 0, "partial route flags")?;
+        }
+        ensure!(
+            indexer.join("index.redb").is_file(),
+            "store skipped for {flags:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn cli_examples_suite_check_strict_and_plan_all_pass() -> TestResult {
     let root = workspace_root()?;
