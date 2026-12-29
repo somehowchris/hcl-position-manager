@@ -510,10 +510,29 @@ fn rollback_crash_child() {
     let tip = store.active_snapshot(CHAIN).unwrap().header.block_number;
     let pin = rollback_one(&store, tip).unwrap();
     assert_eq!(pin.generation, 13);
-    snapshot_at(tip - 2)
-        .unwrap()
-        .write_rkyv_file(&store.snapshot_dir().join("snapshot-chain-8453-gen-14.rkyv"))
-        .unwrap();
+    let pending = store.snapshot_dir().join("snapshot-chain-8453-gen-14.rkyv");
+    #[cfg(unix)]
+    {
+        // Allow rename but deny the subsequent directory sync inside the real rollback.
+        set_mode(store.snapshot_dir(), NO_SYNC).unwrap();
+        if std::fs::File::open(store.snapshot_dir()).is_err() {
+            let failed = rollback_one(&store, tip - 1);
+            assert!(matches!(failed, Err(PoolStateError::Io(_))));
+            assert!(pending.is_file());
+        }
+        set_mode(store.snapshot_dir(), 0o700).unwrap();
+    }
+    // On platforms where permissions cannot force the failure, stage the same orphan.
+    if !pending.exists() {
+        snapshot_at(tip - 2)
+            .unwrap()
+            .write_rkyv_file(&pending)
+            .unwrap();
+    }
+    assert_eq!(
+        store.journal().current_generation(CHAIN).unwrap(),
+        Some(pin)
+    );
     println!("rollback committed");
     loop {
         std::thread::park();
@@ -616,6 +635,10 @@ async fn rollback_history_protects_recovery_and_future_files_across_restart() {
     let active = reopened.active_snapshot(CHAIN).unwrap();
     assert_eq!(active.header, expected.header);
     assert_eq!(active.uni_v2.reserve0, expected.uni_v2.reserve0);
+    assert!(
+        generation(14).is_file(),
+        "removed an uncommitted generation"
+    );
     assert_eq!(
         IndexerStore::load_snapshot_file(&latest).unwrap().header,
         expected.header

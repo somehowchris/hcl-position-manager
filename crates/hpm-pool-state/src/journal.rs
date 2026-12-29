@@ -210,12 +210,16 @@ impl RedbJournal {
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(Self {
+        Ok(Self::from_db(db))
+    }
+
+    fn from_db(db: Database) -> Self {
+        Self {
             db,
             cleanup_directory: None,
             resets_started: AtomicU64::new(0),
             resets_finished: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Returns the latest committed recoverable [`JournalGeneration`] for `chain`, if any.
@@ -1021,10 +1025,12 @@ impl RedbJournal {
         // Phase 3: durably publish staged snapshot file BEFORE committing journal tip truncation.
         let snapshot_file = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
         let path = snapshot_publish_dir.join(&snapshot_file);
-        staged_snapshot.write_rkyv_file(&path)?;
-        #[cfg(unix)]
-        if self.can_prune_snapshots_in(snapshot_publish_dir) {
-            retention::record_snapshot_file(&write_txn, cid, next_gen_num, &path)?;
+        let track_file = cfg!(unix) && self.cleanup_directory.is_some();
+        if let Some(file) =
+            PoolSnapshot::publish_rkyv_bytes(&staged_snapshot.to_rkyv_bytes()?, &path, track_file)?
+            && self.can_prune_snapshots_in(snapshot_publish_dir)
+        {
+            retention::record_snapshot_file(&write_txn, cid, next_gen_num, &file)?;
         }
 
         let generation = JournalGeneration {

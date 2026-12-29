@@ -131,14 +131,13 @@ const fn identity(_: &Metadata) -> Option<FileIdentity> {
 
 /// Register only a file durably published by this rollback, in its existing transaction.
 /// A failed transaction leaves no record authorizing deletion of the orphaned file.
-#[cfg(unix)]
 pub(super) fn record_snapshot_file(
     txn: &redb::WriteTransaction,
     cid: u64,
     generation: u64,
-    path: &Path,
+    published: &File,
 ) -> Result<(), PoolStateError> {
-    let Some(file) = path.symlink_metadata().ok().and_then(|m| identity(&m)) else {
+    let Some(file) = published.metadata().ok().and_then(|m| identity(&m)) else {
         return Ok(());
     };
     if let Some(mut files) = file_table(txn)? {
@@ -511,4 +510,58 @@ pub(super) fn prune_expired_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use redb::ReadableTableMetadata;
+
+    #[test]
+    fn a_replacement_before_registration_never_becomes_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot-chain-8453-gen-1.rkyv");
+        let writer = PoolSnapshot::publish_rkyv_bytes(b"snapshot", &path, true)
+            .unwrap()
+            .unwrap();
+        let replacement = dir.path().join("copy");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let journal = RedbJournal::open_in_memory().unwrap();
+        let txn = journal.db.begin_write().unwrap();
+        record_snapshot_file(&txn, 8453, 1, &writer).unwrap();
+        assert!(txn.open_table(FILES).unwrap().is_empty().unwrap());
+    }
+
+    #[test]
+    fn identity_slots_wrap_per_chain_and_survive_an_aborted_overwrite() {
+        let journal = RedbJournal::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("snapshot")).unwrap();
+        let cid = Chain::Base.chain_id().0;
+        let other = Chain::ArbitrumOne.chain_id().0;
+        let txn = journal.db.begin_write().unwrap();
+        record_snapshot_file(&txn, other, 1, &file).unwrap();
+        for n in 1..=2 * FILE_SLOTS {
+            record_snapshot_file(&txn, cid, n, &file).unwrap();
+        }
+        txn.commit().unwrap();
+        let txn = journal.db.begin_write().unwrap();
+        record_snapshot_file(&txn, cid, 2 * FILE_SLOTS + 1, &file).unwrap();
+        txn.abort().unwrap();
+        {
+            let files = journal.db.begin_read().unwrap().open_table(FILES).unwrap();
+            assert_eq!(files.len().unwrap(), FILE_SLOTS + 1);
+            for n in FILE_SLOTS + 1..=2 * FILE_SLOTS {
+                assert_eq!(
+                    files.get((cid, n % FILE_SLOTS)).unwrap().unwrap().value().0,
+                    n
+                );
+            }
+        }
+        journal.reset_chain(Chain::Base).unwrap();
+        let files = journal.db.begin_read().unwrap().open_table(FILES).unwrap();
+        assert_eq!(files.len().unwrap(), 1);
+        assert!(files.get((other, 1)).unwrap().is_some());
+    }
 }

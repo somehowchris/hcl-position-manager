@@ -1657,6 +1657,16 @@ impl PoolSnapshot {
     ///
     /// Returns [`PoolStateError::Io`] on filesystem write, sync, or rename error.
     pub fn write_preencoded_rkyv_file(bytes: &[u8], path: &Path) -> Result<(), PoolStateError> {
+        Self::publish_rkyv_bytes(bytes, path, false).map(drop)
+    }
+
+    /// A tracked rollback needs the writer's own handle after rename and directory sync.
+    /// Looking up the destination again could register a replacement as ours.
+    pub(crate) fn publish_rkyv_bytes(
+        bytes: &[u8],
+        path: &Path,
+        keep_open: bool,
+    ) -> Result<Option<fs::File>, PoolStateError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = path
             .parent()
@@ -1676,13 +1686,14 @@ impl PoolSnapshot {
             .create_new(true)
             .open(&tmp_path)?;
         let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
+        let published = keep_open.then_some(file);
         if let Err(err) = write_result.and_then(|()| fs::rename(&tmp_path, path)) {
+            drop(published);
             let _ = fs::remove_file(&tmp_path);
             return Err(PoolStateError::Io(err));
         }
         fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(published)
     }
 
     /// Persists an `rkyv` snapshot crash-atomically to `path` via sibling temporary file,
