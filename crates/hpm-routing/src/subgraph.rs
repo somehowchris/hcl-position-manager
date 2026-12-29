@@ -114,6 +114,8 @@ pub struct RoutingScratchpad {
     dst_overflow_slot: Vec<u32>,
     /// Cached per-snapshot venue executability & per-`ProtocolId` Roaring bitmaps.
     venue_index: Option<VenueRoutingIndex>,
+    /// CSR IDs of pools with tick or bin pages. Never caches coverage or eligibility.
+    page_pools: Option<(VenueIndexFingerprint, RoaringBitmap)>,
     /// Cached per-snapshot depth-sorted CSR & pair index.
     graph_index: Option<Arc<GraphRoutingIndex>>,
     /// Optional shared base graph index with sparse post-swap live depth overrides (used by
@@ -145,6 +147,7 @@ impl RoutingScratchpad {
             best_to_dst: Vec::new(),
             dst_overflow_slot: Vec::new(),
             venue_index: None,
+            page_pools: None,
             graph_index: None,
             shared_overlay: None,
         }
@@ -160,6 +163,7 @@ impl RoutingScratchpad {
             best_to_dst: Vec::new(),
             dst_overflow_slot: Vec::new(),
             venue_index: None,
+            page_pools: None,
             graph_index: None,
             shared_overlay: None,
         }
@@ -183,7 +187,7 @@ impl RoutingScratchpad {
         let _ = self.ensure_graph_index(snapshot);
     }
 
-    /// Drops any cached per-snapshot Stage-1 venue and graph indices.
+    /// Drops the cached venue, page-pool and graph indices.
     ///
     /// Normally unnecessary because cached indices are keyed by [`PoolSnapshot::instance_id`],
     /// [`PoolSnapshot::venue_meta_revision`], and [`PoolSnapshot::state_revision`]; exposed as an
@@ -192,8 +196,54 @@ impl RoutingScratchpad {
     /// [`PoolSnapshot::bump_venue_meta_revision`].
     pub fn invalidate_cache(&mut self) {
         self.venue_index = None;
+        self.page_pools = None;
         self.graph_index = None;
         self.shared_overlay = None;
+    }
+
+    /// Filter only the hydration probe. The full graph can use a V2 pool
+    /// to reach a missing page. Borrow the original set for the fallback scan.
+    pub(crate) fn route_page_candidates<'a>(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        eligible: &'a RoaringBitmap,
+    ) -> std::borrow::Cow<'a, RoaringBitmap> {
+        let locators = &snapshot.csr.pool_locator;
+        let count = usize::try_from(eligible.len()).unwrap_or(usize::MAX);
+        // Avoid a full locator pass for selective requests or page-heavy snapshots.
+        // Table sizes only choose the algorithm, never which IDs are checked.
+        let page_rows = snapshot
+            .uni_v3
+            .pool_ids
+            .len()
+            .saturating_add(snapshot.aero_cl.pool_ids.len())
+            .saturating_add(snapshot.uni_v4.clmm.pool_ids.len())
+            .saturating_add(snapshot.discrete_bin.pool_ids.len());
+        if count < locators.len() / 4 || page_rows >= count.div_ceil(2) {
+            return std::borrow::Cow::Borrowed(eligible);
+        }
+
+        let fp = VenueIndexFingerprint::compute(snapshot);
+        if self.page_pools.as_ref().is_some_and(|(key, _)| *key != fp) {
+            self.page_pools = None;
+        }
+        let (_, ids) = self.page_pools.get_or_insert_with(|| {
+            // Match the authority used by PoolSnapshot::needs_route_pages even
+            // when a manually constructed by_protocol bitmap disagrees with it.
+            let ids = locators
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, loc)| match loc.protocol_tag {
+                    PoolKindTag::UniV3
+                    | PoolKindTag::AeroCl
+                    | PoolKindTag::UniV4
+                    | PoolKindTag::DiscreteBin => u32::try_from(idx).ok(),
+                    _ => None,
+                })
+                .collect();
+            (fp, ids)
+        });
+        std::borrow::Cow::Owned(&*ids & eligible)
     }
 
     /// Intersects `eligible` with the cached precomputed `executable_venue_pools` `RoaringBitmap`
@@ -6680,6 +6730,16 @@ mod tests {
                 assert_eq!(
                     via_scratch, expected,
                     "RoutingScratchpad retain_executable_venues mismatch ({num_venues} venues)"
+                );
+                // The hydration probe must also respect the final intersection
+                // of executable venues, flags, allowlist and both exclusions.
+                let candidates = scratch.route_page_candidates(&snap, &via_scratch);
+                let missing = |&id: &u32| snap.needs_route_pages(PoolId(id));
+                assert!(
+                    candidates
+                        .iter()
+                        .filter(missing)
+                        .eq(expected.iter().filter(missing))
                 );
             }
 
