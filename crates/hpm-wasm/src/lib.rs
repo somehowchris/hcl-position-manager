@@ -2,7 +2,7 @@
 
 //! Thin `wasm-bindgen` entrypoint exposing the sans-IO HCL Language Intelligence & Live Solved DAG
 //! engine via JSON-in / JSON-out functions (`init_catalog`, `analyze`, `analyze_incremental`,
-//! `active_node_at_cursor`, `complete`, `hover`, `definition`).
+//! `active_node_at_cursor`, `query_cached`, `complete`, `hover`, `definition`).
 
 pub mod analyzer;
 
@@ -11,16 +11,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use hpm_hcl::intel::{
-    AsyncStrategyDto, GraphModeDto, HclCompletionsResponse, HclDefinitionResponse,
-    HclHoverResponse, LiveGraphDto, LiveGraphSummaryDto,
-};
+use hpm_hcl::intel::{AsyncStrategyDto, GraphModeDto, LiveGraphDto, LiveGraphSummaryDto};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::analyzer::{
     CachedDoc, HclAnalyzeDeltaResponse, HclAnalyzeRequest, HclAnalyzeResponse, HclCursorRequest,
     InitCatalogResponse, LoadedCatalog, RetainCache, SchemaGenerationDto, analyze_hcl_internal,
-    complete_hcl_with_cache, definition_hcl_with_cache, hover_hcl_with_cache,
+    complete_hcl, definition_hcl, hover_hcl,
 };
 
 thread_local! {
@@ -273,46 +270,75 @@ pub fn active_node_at_cursor(
     encode_json_or_fallback(&miss, DELTA_MISS_FALLBACK_JSON)
 }
 
+/// Queries the current analyzed document without retransmitting its source. Returns the
+/// same JSON as [`complete`], [`hover`], or [`definition`], or `undefined` on a cache miss.
+#[wasm_bindgen]
+pub fn query_cached(kind: &str, client_doc_version: u32, cursor_utf16: usize) -> Option<String> {
+    DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let doc = slot.as_mut()?;
+        if client_doc_version == 0 || doc.doc_version() != client_doc_version {
+            return None;
+        }
+        let catalog = current_catalog();
+        match kind {
+            "complete" => serde_json::to_string(&doc.complete(catalog.as_deref(), cursor_utf16)),
+            "hover" => serde_json::to_string(&doc.hover(catalog.as_deref(), cursor_utf16)),
+            "definition" => {
+                serde_json::to_string(&doc.definition(catalog.as_deref(), cursor_utf16))
+            }
+            _ => return None,
+        }
+        .ok()
+    })
+}
+
+fn cursor_query<T: serde::Serialize>(
+    req_json: &str,
+    fallback: &str,
+    uncached: impl FnOnce(Option<&LoadedCatalog>, &HclCursorRequest) -> T,
+    cached: impl FnOnce(&mut CachedDoc, Option<&LoadedCatalog>, usize) -> T,
+) -> String {
+    let Ok(req) = serde_json::from_str::<HclCursorRequest>(req_json) else {
+        return String::from(fallback);
+    };
+    let catalog = current_catalog();
+    let resp = DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match slot.as_mut().filter(|doc| doc.matches_source(&req.source)) {
+            Some(doc) => cached(doc, catalog.as_deref(), req.cursor_utf16),
+            None => uncached(catalog.as_deref(), &req),
+        }
+    });
+    encode_json_or_fallback(&resp, fallback)
+}
+
 /// Computes instant context-aware HCL completions for a JSON-encoded [`analyzer::HclCursorRequest`].
 #[wasm_bindgen]
 pub fn complete(req_json: &str) -> String {
-    let Ok(req) = serde_json::from_str::<HclCursorRequest>(req_json) else {
-        return String::from(r#"{"items":[],"replace_from_utf16":0}"#);
-    };
-    let catalog = current_catalog();
-    let resp: HclCompletionsResponse = DOC_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        complete_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
-    });
-    encode_json_or_fallback(&resp, r#"{"items":[],"replace_from_utf16":0}"#)
+    cursor_query(
+        req_json,
+        r#"{"items":[],"replace_from_utf16":0}"#,
+        complete_hcl,
+        CachedDoc::complete,
+    )
 }
 
 /// Computes instant hover metadata for a JSON-encoded [`analyzer::HclCursorRequest`].
 #[wasm_bindgen]
 pub fn hover(req_json: &str) -> String {
-    let Ok(req) = serde_json::from_str::<HclCursorRequest>(req_json) else {
-        return String::from(r#"{"hover":null}"#);
-    };
-    let catalog = current_catalog();
-    let resp: HclHoverResponse = DOC_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        hover_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
-    });
-    encode_json_or_fallback(&resp, r#"{"hover":null}"#)
+    cursor_query(req_json, r#"{"hover":null}"#, hover_hcl, CachedDoc::hover)
 }
 
 /// Resolves go-to-definition for a JSON-encoded [`analyzer::HclCursorRequest`].
 #[wasm_bindgen]
 pub fn definition(req_json: &str) -> String {
-    let Ok(req) = serde_json::from_str::<HclCursorRequest>(req_json) else {
-        return String::from(r#"{"definition":null}"#);
-    };
-    let catalog = current_catalog();
-    let resp: HclDefinitionResponse = DOC_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        definition_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
-    });
-    encode_json_or_fallback(&resp, r#"{"definition":null}"#)
+    cursor_query(
+        req_json,
+        r#"{"definition":null}"#,
+        definition_hcl,
+        CachedDoc::definition,
+    )
 }
 
 fn encode_json_or_fallback<T: serde::Serialize>(value: &T, fallback: &str) -> String {
@@ -332,7 +358,42 @@ fn encode_incremental_full_response(doc_version: u32, resp: &HclAnalyzeResponse)
 
 #[cfg(test)]
 mod tests {
+    use hpm_hcl::intel::{HclCompletionsResponse, HclDefinitionResponse, HclHoverResponse};
+
     use super::*;
+
+    #[test]
+    fn cached_queries_match_json_and_reject_stale_versions() {
+        let full = "# Zürich 🦀\r\nasset \"usdc\" {\n  decimals = 6\n}\nposition \"p\" {\n  receipt_asset = asset.usdc\n}\n";
+        let partial = full.trim_end_matches("usdc\n}\n");
+        let mut previous = 0;
+        for (source, bindings) in [
+            (full, None),
+            (full, Some(r#"{"amount":"1"}"#.to_owned())),
+            (partial, None),
+            (full, None),
+        ] {
+            let analysis: HclAnalyzeDeltaResponse = serde_json::from_str(&analyze_incremental(
+                source, None, previous, None, None, bindings,
+            ))
+            .unwrap();
+            let version = analysis.doc_version;
+            assert_ne!(version, 0);
+            assert_ne!(version, previous);
+            let cursor = source.trim_end_matches("usdc\n}\n").encode_utf16().count();
+            let request = serde_json::json!({"source": source, "cursor_utf16": cursor}).to_string();
+            for (kind, expected) in [
+                ("complete", complete(&request)),
+                ("hover", hover(&request)),
+                ("definition", definition(&request)),
+            ] {
+                assert_eq!(query_cached(kind, previous, cursor), None);
+                assert_eq!(query_cached(kind, version, cursor), Some(expected));
+            }
+            assert_eq!(query_cached("unknown", version, cursor), None);
+            previous = version;
+        }
+    }
 
     #[test]
     fn json_entrypoints_fail_closed_on_malformed_json_without_panicking() {

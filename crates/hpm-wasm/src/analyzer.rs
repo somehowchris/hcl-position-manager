@@ -1,7 +1,7 @@
 //! Pure-Rust sans-IO HCL analyzer combining `hpm-hcl::intel`, `hpm-registry`, and `hpm-flow`.
 //!
 //! Testable natively on `x86_64` via `cargo nextest run -p hpm-wasm` and exposed to `wasm32`
-//! through [`crate`]'s five `#[wasm_bindgen]` JSON entrypoints.
+//! through [`crate`]'s `#[wasm_bindgen]` JSON entrypoints.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -368,6 +368,81 @@ impl CachedDoc {
         self.input_bindings = input_bindings;
         self.last_response = Some(resp);
     }
+
+    pub(crate) fn complete(
+        &mut self,
+        catalog: Option<&LoadedCatalog>,
+        cursor_utf16: usize,
+    ) -> HclCompletionsResponse {
+        let source = self.source.as_str();
+        let cat_index = catalog.map(|c| &c.index);
+        let registry = catalog.map(|c| &c.registry);
+        let mapper = Utf16Mapper::from_index(source, &self.line_index);
+        if !self.has_syntax_errors {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            return complete_at_cursor_with_arena(
+                source,
+                cursor_utf16,
+                &mapper,
+                &self.arena,
+                syms,
+                cat_index,
+                registry,
+            );
+        }
+        complete_at_cursor_with_mapper(source, cursor_utf16, &mapper, cat_index, registry)
+    }
+
+    pub(crate) fn hover(
+        &mut self,
+        catalog: Option<&LoadedCatalog>,
+        cursor_utf16: usize,
+    ) -> HclHoverResponse {
+        let source = self.source.as_str();
+        let cat_index = catalog.map(|c| &c.index);
+        let registry = catalog.map(|c| &c.registry);
+        let mapper = Utf16Mapper::from_index(source, &self.line_index);
+        if !self.has_syntax_errors {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            return hover_at_cursor_with_arena(
+                source,
+                cursor_utf16,
+                &mapper,
+                &self.arena,
+                syms,
+                cat_index,
+                registry,
+            );
+        }
+        hover_at_cursor_with_mapper(source, cursor_utf16, &mapper, cat_index, registry)
+    }
+
+    pub(crate) fn definition(
+        &mut self,
+        catalog: Option<&LoadedCatalog>,
+        cursor_utf16: usize,
+    ) -> HclDefinitionResponse {
+        let source = self.source.as_str();
+        let cat_index = catalog.map(|c| &c.index);
+        let mapper = Utf16Mapper::from_index(source, &self.line_index);
+        if !self.has_syntax_errors {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            return definition_at_cursor_with_symbols(
+                source,
+                cursor_utf16,
+                &mapper,
+                syms,
+                cat_index,
+            );
+        }
+        definition_at_cursor_with_mapper(source, cursor_utf16, &mapper, cat_index)
+    }
 }
 
 /// Controls whether `analyze_hcl_internal` retains parsed artifacts for the WASM document cache.
@@ -526,49 +601,6 @@ pub fn complete_hcl(
     )
 }
 
-/// Computes completions borrowing a cached [`CachedDoc`] when it matches `req.source`.
-pub(crate) fn complete_hcl_with_cache(
-    catalog: Option<&LoadedCatalog>,
-    req: &HclCursorRequest,
-    cache: Option<&mut CachedDoc>,
-) -> HclCompletionsResponse {
-    if req.source.len() > MAX_WASM_SOURCE_BYTES {
-        return HclCompletionsResponse {
-            items: Vec::new(),
-            replace_from_utf16: 0,
-        };
-    }
-    let cat_index = catalog.map(|c| &c.index);
-    let registry = catalog.map(|c| &c.registry);
-    if let Some(doc) = cache
-        && doc.matches_source(req.source.as_str())
-    {
-        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
-            let syms = doc
-                .syms
-                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-            return complete_at_cursor_with_arena(
-                req.source.as_str(),
-                req.cursor_utf16,
-                &mapper,
-                &doc.arena,
-                syms,
-                cat_index,
-                registry,
-            );
-        }
-        return complete_at_cursor_with_mapper(
-            req.source.as_str(),
-            req.cursor_utf16,
-            &mapper,
-            cat_index,
-            registry,
-        );
-    }
-    complete_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
-}
-
 /// Computes instant hover metadata at `req.cursor_utf16`.
 #[must_use]
 pub fn hover_hcl(catalog: Option<&LoadedCatalog>, req: &HclCursorRequest) -> HclHoverResponse {
@@ -581,46 +613,6 @@ pub fn hover_hcl(catalog: Option<&LoadedCatalog>, req: &HclCursorRequest) -> Hcl
         catalog.map(|c| &c.index),
         catalog.map(|c| &c.registry),
     )
-}
-
-/// Computes hover metadata borrowing a cached [`CachedDoc`] when it matches `req.source`.
-pub(crate) fn hover_hcl_with_cache(
-    catalog: Option<&LoadedCatalog>,
-    req: &HclCursorRequest,
-    cache: Option<&mut CachedDoc>,
-) -> HclHoverResponse {
-    if req.source.len() > MAX_WASM_SOURCE_BYTES {
-        return HclHoverResponse { hover: None };
-    }
-    let cat_index = catalog.map(|c| &c.index);
-    let registry = catalog.map(|c| &c.registry);
-    if let Some(doc) = cache
-        && doc.matches_source(req.source.as_str())
-    {
-        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
-            let syms = doc
-                .syms
-                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-            return hover_at_cursor_with_arena(
-                req.source.as_str(),
-                req.cursor_utf16,
-                &mapper,
-                &doc.arena,
-                syms,
-                cat_index,
-                registry,
-            );
-        }
-        return hover_at_cursor_with_mapper(
-            req.source.as_str(),
-            req.cursor_utf16,
-            &mapper,
-            cat_index,
-            registry,
-        );
-    }
-    hover_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
 }
 
 /// Resolves go-to-definition at `req.cursor_utf16`.
@@ -637,42 +629,6 @@ pub fn definition_hcl(
         req.cursor_utf16,
         catalog.map(|c| &c.index),
     )
-}
-
-/// Resolves go-to-definition borrowing a cached [`CachedDoc`] when it matches `req.source`.
-pub(crate) fn definition_hcl_with_cache(
-    catalog: Option<&LoadedCatalog>,
-    req: &HclCursorRequest,
-    cache: Option<&mut CachedDoc>,
-) -> HclDefinitionResponse {
-    if req.source.len() > MAX_WASM_SOURCE_BYTES {
-        return HclDefinitionResponse { definition: None };
-    }
-    let cat_index = catalog.map(|c| &c.index);
-    if let Some(doc) = cache
-        && doc.matches_source(req.source.as_str())
-    {
-        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
-            let syms = doc
-                .syms
-                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-            return definition_at_cursor_with_symbols(
-                req.source.as_str(),
-                req.cursor_utf16,
-                &mapper,
-                syms,
-                cat_index,
-            );
-        }
-        return definition_at_cursor_with_mapper(
-            req.source.as_str(),
-            req.cursor_utf16,
-            &mapper,
-            cat_index,
-        );
-    }
-    definition_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index)
 }
 
 // ============================================================================
@@ -2378,18 +2334,17 @@ swap "swap_on_base" {
             cursor_utf16: Some(wei_utf16),
             input_bindings: BTreeMap::new(),
         };
-        let (resp, mut cached) = analyze_hcl_internal(Some(&cat), &req, RetainCache::Populate);
+        let (resp, cached) = analyze_hcl_internal(Some(&cat), &req, RetainCache::Populate);
         assert!(resp.ok, "cached analyze must succeed");
-        if let Some(doc) = cached.as_mut() {
-            doc.store_response_with_key(1, req.source, req.path, req.input_bindings, resp);
-        }
+        let mut doc = cached.expect("starter fits the document cache");
+        doc.store_response_with_key(1, req.source, req.path, req.input_bindings, resp);
 
         let cursor_req_wei = HclCursorRequest {
             source: starter.clone(),
             cursor_utf16: wei_utf16,
             path: None,
         };
-        let cached_hover = hover_hcl_with_cache(Some(&cat), &cursor_req_wei, cached.as_mut());
+        let cached_hover = doc.hover(Some(&cat), wei_utf16);
         let direct_hover = hover_hcl(Some(&cat), &cursor_req_wei);
         assert_eq!(
             cached_hover, direct_hover,
@@ -2401,7 +2356,7 @@ swap "swap_on_base" {
             cursor_utf16: pos_ref_utf16,
             path: None,
         };
-        let cached_def = definition_hcl_with_cache(Some(&cat), &cursor_req_def, cached.as_mut());
+        let cached_def = doc.definition(Some(&cat), pos_ref_utf16);
         let direct_def = definition_hcl(Some(&cat), &cursor_req_def);
         assert_eq!(
             cached_def, direct_def,
