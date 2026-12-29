@@ -44,9 +44,9 @@ A read returns an error when upstreams disagree or too few respond. Two upstream
 
 ### Log reads
 
-In the Kubernetes and Helm configs, only archive upstreams may serve `eth_getLogs` on a chain that has two or more of them. The Helm chart, and Terraform through it, removes `eth_getLogs` there from every upstream that sets `maxAvailableRecentBlocks`. With fewer archives, the recent-only upstreams keep serving logs, and old ranges fail. In a static manifest, leave `eth_getLogs` out of that upstream's own `allowMethods`. Otherwise eRPC can pick it for an old block range, reject it, and fail the whole read.
+In the Kubernetes and Helm configs, only archive upstreams serve `eth_getLogs` on a chain that has three or more of them. The Helm chart, and Terraform through it, removes `eth_getLogs` there from every upstream that sets `maxAvailableRecentBlocks`. In a static manifest, leave `eth_getLogs` out of that upstream's own `allowMethods`. Otherwise eRPC can pick it for an old block range, reject it, and fail the whole read. A log read needs two archives to answer, so it survives the loss of one.
 
-A log read that is not in the cache therefore needs two working archives, even for the newest blocks. A read that ends above a lagging archive's newest block fails until that archive catches up. Optimism has exactly two archives, so its uncached log reads fail while either one is down or rate-limiting. Arbitrum has none and is exempt from this rule: log reads by block number work only for the last 128 blocks.
+With fewer than three archives, the recent-only upstreams keep serving logs. Optimism has two archives: its recent logs survive an archive outage, but reads of old ranges often fail. Add a third archive upstream to make them reliable. Arbitrum has none: log reads by block number work only for the last 128 blocks.
 
 ## Helm chart and manifests
 

@@ -453,37 +453,6 @@ data:
             type: evm
             endpoint: https://optimism-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
-            allowMethods:
-              - "eth_blockNumber"
-              - "eth_call"
-              - "eth_chainId"
-              - "eth_createAccessList"
-              - "eth_estimateGas"
-              - "eth_feeHistory"
-              - "eth_gasPrice"
-              - "eth_getBalance"
-              - "eth_getBlockByHash"
-              - "eth_getBlockByNumber"
-              - "eth_getBlockReceipts"
-              - "eth_getCode"
-              - "eth_getProof"
-              - "eth_getStorageAt"
-              - "eth_getTransactionByHash"
-              - "eth_getTransactionCount"
-              - "eth_getTransactionReceipt"
-              - "eth_maxPriorityFeePerGas"
-              - "eth_sendRawTransaction"
-              - "net_version"
-              - "web3_clientVersion"
-            ignoreMethods:
-              - "*"
-              - "eth_sendTransaction"
-              - "eth_sign*"
-              - "personal_*"
-              - "debug_*"
-              - "admin_*"
-              - "anvil_*"
-              - "hardhat_*"
             evm:
               chainId: 10
               maxAvailableRecentBlocks: 128
@@ -583,7 +552,7 @@ spec:
         helm.sh/chart: hpm-stack-1.0.0
         app.kubernetes.io/version: "1.0.0"
       annotations:
-        hpm.dev/erpc-config-sha256: "63a85dfed18341174c91cf5adf2787548eb5cbbb23ca6074bbccfa48c36800f7"
+        hpm.dev/erpc-config-sha256: "a95e6955de0864f15d76eebe2aac41df65faa3d4458c5738346f94e7eac5604c"
     spec:
       automountServiceAccountToken: false
       securityContext:

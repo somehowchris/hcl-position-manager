@@ -48,8 +48,9 @@ Live probing against both tip `eth_call` (`WETH.symbol()`) and deep historical `
   - **Base (`8453`)**: `https://base-rpc.publicnode.com`
   - **Optimism (`10`)**: `https://optimism-rpc.publicnode.com`
   - **Arbitrum (`42161`)**: `https://arb1.arbitrum.io/rpc`, `https://arbitrum-one-rpc.publicnode.com`, `https://arbitrum.drpc.org`
-- **Log reads in the Kubernetes and Helm configs: Tier A alone votes on `eth_getLogs`.** Every Tier B upstream on Ethereum, Base and Optimism carries its own `allowMethods`: the default list without `eth_getLogs`. eRPC does not skip a Tier B upstream when it picks consensus voters for an old range; it rejects it locally and cancels the archive requests in flight, so the read fails. The Helm chart applies this to any chain with two or more archives, whatever the values or Terraform inputs are. CI enforces the rule for these configs.
-  - Cost: an uncached log read needs two healthy archives, also at the tip. Optimism has exactly two, so its uncached log reads fail while either one is down or rate-limiting. On eRPC 0.5.0, a read that ends above a lagging archive's head fails until that archive catches up.
+- **Log reads in the Kubernetes and Helm configs: Tier A alone votes on `eth_getLogs` where a chain has three or more archives.** The Tier B upstream on Ethereum and on Base carries its own `allowMethods`: the default list without `eth_getLogs`. eRPC does not skip a Tier B upstream when it picks consensus voters for an old range; it rejects it locally and cancels the archive requests in flight, so the read fails. The Helm chart applies this to any chain with three or more archives, whatever the values or Terraform inputs are. CI enforces the rule for these configs.
+  - An uncached log read there needs two healthy archives, also at the tip, so one can go down. While one is down, a read that ends above another archive's lagging head fails until that archive catches up (eRPC 0.5.0).
+  - Optimism has only two Tier A upstreams, so its Tier B upstream keeps voting: recent logs survive an archive outage, but reads of old ranges often fail until a third archive is added.
   - Arbitrum has no Tier A upstream and is exempt: an `eth_getLogs` block range older than 128 blocks fails there.
 
 ### 2.2 Finality-Aware Multi-Tier Caching, 2-of-3 Quorum Consensus & Rate-Limit Protection

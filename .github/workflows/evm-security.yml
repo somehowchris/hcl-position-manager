@@ -564,12 +564,14 @@ jobs:
                   return h1 == h2 and (ns1 is None or ns2 is None or ns1 == ns2)
               return False
 
-          # Chains with too few archives for a log quorum: old eth_getLogs fails there whoever votes.
-          NO_ARCHIVE_CHAINS = {42161}
+          # Chains without a spare archive beyond the log quorum. Their recent-only upstreams keep voting on
+          # eth_getLogs, so that recent reads survive an archive outage; old ranges are unreliable or fail.
+          FEW_ARCHIVE_CHAINS = {10, 42161}
 
           def validate_log_voters(label, proj):
-              """Archives alone vote on eth_getLogs: a recent-only voter (maxAvailableRecentBlocks) rejects old
-              ranges locally and makes eRPC cancel the archive requests in flight."""
+              """Where a spare archive exists, archives alone vote on eth_getLogs: a recent-only voter
+              (maxAvailableRecentBlocks) rejects old ranges locally and makes eRPC cancel the archive requests in
+              flight. Every chain must keep its log quorum when one voter goes down."""
               pid = proj.get("id")
               defaults = proj.get("upstreamDefaults") or {}
               default_allowed = defaults.get("allowMethods") or []
@@ -587,6 +589,11 @@ jobs:
                   assert not unknown, (
                       f"{label} ({pid} upstream={up.get('id')}): evm keys this check cannot interpret: "
                       f"{sorted(unknown)}; use maxAvailableRecentBlocks for a recent-only upstream"
+                  )
+                  window = up["evm"].get("maxAvailableRecentBlocks", 0)
+                  assert type(window) is int and window >= 0, (
+                      f"{label} ({pid} upstream={up.get('id')}): maxAvailableRecentBlocks must be a whole number, "
+                      f"got {window!r}"
                   )
               for net in proj.get("networks") or []:
                   nid = net["evm"]["chainId"]
@@ -611,15 +618,14 @@ jobs:
                   ]
                   recent = [up.get("id") for up in voters if up["evm"].get("maxAvailableRecentBlocks")]
                   archives = [up.get("id") for up in voters if not up["evm"].get("maxAvailableRecentBlocks")]
-                  assert len(voters) >= need, f"{scope}: only {len(voters)} upstreams serve eth_getLogs, need >= {need}"
-                  if nid in NO_ARCHIVE_CHAINS:
-                      assert len(archives) < min(thresholds), (
-                          f"{scope}: archives {archives} can now form a log quorum; "
-                          f"remove the chain from NO_ARCHIVE_CHAINS"
+                  assert len(voters) > need, f"{scope}: only {len(voters)} upstreams serve eth_getLogs, need > {need}"
+                  if nid in FEW_ARCHIVE_CHAINS:
+                      assert len(archives) <= need, (
+                          f"{scope}: archives {archives} now include a spare; remove the chain from FEW_ARCHIVE_CHAINS"
                       )
                       continue
-                  assert len(archives) >= need, (
-                      f"{scope}: only {len(archives)} archive upstreams serve eth_getLogs, need >= {need}"
+                  assert len(archives) > need, (
+                      f"{scope}: only {len(archives)} archive upstreams serve eth_getLogs, need > {need}"
                   )
                   assert not recent, f"{scope}: recent-only upstreams {recent} must not allow eth_getLogs"
 
