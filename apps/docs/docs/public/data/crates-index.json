@@ -15,6 +15,7 @@
         "aggregate_held_dual_valuations",
         "aggregate_held_dual_valuations_with_portfolio_joint",
         "build_historical_analytics_export",
+        "build_historical_performance_summary",
         "build_portfolio_snapshot",
         "checked_mul_div_u256_val",
         "classify_spread_status",
@@ -22,8 +23,7 @@
         "compute_gap_bps_u256",
         "compute_mwr_bps",
         "compute_mwr_outcome",
-        "compute_mwr_outcome_wide",
-        "compute_prefix_mwr_series"
+        "compute_mwr_outcome_wide"
       ],
       "key_structs": [
         "AcquisitionRequest",
@@ -43,7 +43,7 @@
       "public_api_counts": {
         "consts": 2,
         "enums": 7,
-        "functions": 22,
+        "functions": 23,
         "structs": 32,
         "traits": 0,
         "type_aliases": 0
@@ -1420,7 +1420,7 @@
         "consts": 11,
         "enums": 8,
         "functions": 21,
-        "structs": 25,
+        "structs": 26,
         "traits": 0,
         "type_aliases": 0
       },
