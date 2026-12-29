@@ -4425,6 +4425,43 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
+/// eRPC gives each vote to one node before it checks whether that node has the block. By default it
+/// also takes 15 s to notice nodes that answered late at start. Both leave too few votes.
+#[test]
+fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
+    for (path, config) in [
+        (
+            "infra/erpc/erpc.yaml",
+            include_str!("../../../infra/erpc/erpc.yaml"),
+        ),
+        (
+            "infra/k8s/base/03-erpc.yaml",
+            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
+        ),
+    ] {
+        assert!(config.contains("maxAvailableRecentBlocks:"), "{path}");
+        let policy: Vec<&str> = config
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "networkDefaults:")
+            .take_while(|line| *line != "upstreamDefaults:")
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            policy,
+            [
+                "networkDefaults:",
+                "selectionPolicy:",
+                "evalPerBoundary: true",
+                "evalInterval: 1s",
+            ],
+            "{path}"
+        );
+        // A network with its own policy would not get the defaults.
+        assert_eq!(config.matches("selectionPolicy:").count(), 1, "{path}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultScript {
     None,
