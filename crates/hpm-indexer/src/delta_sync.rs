@@ -10829,10 +10829,19 @@ mod pipeline_batch_tests {
                     } else {
                         ("200 OK", rpc.read().reply(&val).to_string())
                     };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                        reply.len()
-                    );
+                    let resp = if let Some(tail) = rpc.read().gateway.streamed_tail
+                        && reply.len() > 8 * 1024 * 1024
+                        && let Some(prefix) = reply.strip_suffix(']')
+                    {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{prefix}{tail}"
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                    };
                     let _ = stream.write_all(resp.as_bytes()).await;
                 });
             }

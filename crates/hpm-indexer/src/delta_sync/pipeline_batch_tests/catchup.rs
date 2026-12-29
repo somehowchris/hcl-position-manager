@@ -51,6 +51,7 @@ pub(super) struct Gateway {
     omit: Option<u64>,
     duplicate: bool,
     pub(super) overflow: Option<Overflow>,
+    pub(super) streamed_tail: Option<&'static str>,
 }
 
 impl Gateway {
@@ -629,7 +630,7 @@ async fn sparse_probe_then_dense_replies_retry_only_failed_heights() {
 }
 
 #[tokio::test]
-async fn locally_oversized_array_fails_without_replaying_any_height() {
+async fn oversized_incomplete_or_blank_body_fails_without_replay() {
     for overflow in [Overflow::Declared, Overflow::Streamed] {
         let (mut rpc, base, _) = chain(64);
         rpc.gateway.overflow = Some(overflow);
@@ -641,4 +642,88 @@ async fn locally_oversized_array_fails_without_replaying_any_height() {
         );
         assert_eq!(rpc.read().gateway.posts, [16]);
     }
+}
+
+#[tokio::test]
+async fn oversized_wave_preserves_reverse_order_parent_and_missing_id_priority() {
+    // The first 16 blocks are sparse. Even with one omitted reply the reversed
+    // 50-block array exceeds 8 MiB and the lowest heights arrive in the last buffer.
+    for (broken, missing) in [
+        (None, None),
+        (Some(1_018), Some(1_062)),
+        (Some(1_062), Some(1_018)),
+    ] {
+        let (mut rpc, base, tip) = chain(66);
+        rpc.gateway.sparse_until = 1_016;
+        rpc.gateway.transactions = 2_600;
+        rpc.gateway.omit = missing;
+        if let Some(n) = broken {
+            rpc.blocks_by_num.get_mut(&n).unwrap().parent_hash = B256::ZERO;
+            rpc.gateway.streamed_tail = Some("] \r\n");
+        }
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_066, base.hash).await;
+        match broken {
+            None => {
+                let (headers, mismatch) = result.unwrap();
+                assert_eq!(headers.len(), 66);
+                assert_eq!(headers.last().unwrap().block_hash, tip);
+                assert_eq!(mismatch, None);
+            }
+            Some(1_018) => {
+                let (headers, mismatch) = result.unwrap();
+                assert_eq!(headers.len(), 17);
+                assert_eq!(mismatch.unwrap().0, 1_018);
+            }
+            _ => assert!(
+                matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. }))
+                    if detail.contains("missing response"))
+            ),
+        }
+        assert_eq!(rpc.read().gateway.posts, [16, 50]);
+    }
+}
+
+#[tokio::test]
+async fn malformed_oversized_array_never_commits_the_decoded_prefix() {
+    let (mut rpc, base, _) = chain(66);
+    rpc.gateway.sparse_until = 1_016;
+    rpc.gateway.transactions = 2_500;
+    rpc.gateway.streamed_tail = Some(",]");
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let mut visited = Vec::new();
+    let result = client
+        .visit_snapshot_headers(Chain::Base, base.number + 1..=1_066, |h| {
+            visited.push(h.block_number);
+            std::ops::ControlFlow::<()>::Continue(())
+        })
+        .await;
+    assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+    assert_eq!(visited, (1_001..=1_016).collect::<Vec<_>>());
+    assert_eq!(rpc.read().gateway.posts, [16, 50]);
+}
+
+#[tokio::test]
+async fn true_oversized_singleton_is_terminal_and_never_replayed() {
+    // The last array contains a single valid block with over 8 MiB of transaction
+    // hashes. It must not bypass the local bound via an unbounded single read.
+    let (mut rpc, base, _) = chain(67);
+    rpc.gateway.sparse_until = 1_066;
+    rpc.gateway.transactions = 122_000;
+    rpc.gateway.trace = Some(BTreeMap::new());
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_067, base.hash).await;
+    assert!(
+        matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. }))
+            if detail.contains("8 MiB"))
+    );
+    let rpc = rpc.read();
+    assert_eq!(
+        rpc.gateway.trace.as_ref().unwrap()[&1_067],
+        [Outcome::Served]
+    );
+    assert_eq!(rpc.gateway.posts.len(), 3);
 }

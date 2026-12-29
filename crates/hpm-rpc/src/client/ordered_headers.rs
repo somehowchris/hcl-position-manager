@@ -4,7 +4,7 @@ use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::VecDeque;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_json_rpc::{BorrowedResponsePacket, Id, Request, ResponsePayload};
+use alloy_json_rpc::{BorrowedResponse, BorrowedResponsePacket, Id, Request, ResponsePayload};
 use alloy_rpc_types_eth::Block;
 use alloy_transport_http::reqwest;
 use futures_util::stream::{self, FuturesOrdered, StreamExt};
@@ -26,9 +26,10 @@ const BATCH_WINDOW: usize = 5;
 // Even with full transactions disabled, a block includes its transaction hashes.
 // Estimate the next POST from the last wave, targeting about 1 MiB of hex digits.
 const HASHES_PER_POST: usize = 16_384;
-// An abrupt change can invalidate the estimate. Bound actual JSON bytes too,
-// including replies without a Content-Length. A local overflow is terminal.
-const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+// A sparse wave can underestimate the next reply. Keep the same bounded buffer
+// for the entire array, draining complete JSON-RPC members when it fills.
+const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const OVERSIZED: &str = "header member exceeds 8 MiB response limit";
 const METHOD: &str = "eth_getBlockByNumber";
 
 enum Slot {
@@ -65,8 +66,8 @@ impl ErpcClient {
     /// # Errors
     ///
     /// As for [`Self::fetch_snapshot_header`], plus [`RpcError::BlockContextMismatch`]
-    /// when a returned header does not have the requested height. An array body
-    /// above 8 MiB fails closed without replay, as does an ambiguous response ID.
+    /// when a returned header does not have the requested height. An array member
+    /// too large for the 8 MiB buffer fails closed without replay.
     pub async fn visit_snapshot_headers<B>(
         &self,
         chain: Chain,
@@ -286,7 +287,7 @@ impl Reader<'_> {
             .acquire()
             .await
             .map_err(|e| self.failed(e.to_string()))?;
-        let mut response = match http.post(url.clone()).json(&requests).send().await {
+        let response = match http.post(url.clone()).json(&requests).send().await {
             Ok(reply) => reply,
             Err(error) => {
                 return self.transport_error(
@@ -300,19 +301,39 @@ impl Reader<'_> {
             .acquire()
             .await
             .map_err(|e| self.failed(e.to_string()))?;
+        self.collect_response(heights, attempt, response).await
+    }
+
+    async fn collect_response(
+        &self,
+        heights: &[u64],
+        attempt: Attempt,
+        mut response: reqwest::Response,
+    ) -> Result<Vec<Slot>, RpcError> {
         let status = response.status();
+        // Only successful arrays may span multiple buffers. A status failure,
+        // singleton or non-progressing body must never amplify into more reads.
+        let limit = if status.is_success() {
+            heights.len() * MAX_BUFFER_BYTES
+        } else {
+            MAX_BUFFER_BYTES
+        };
         let length = response
             .content_length()
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0);
-        if length > MAX_BATCH_BYTES {
-            return Err(self.failed("header array exceeds 8 MiB response limit"));
+            .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        if length > limit {
+            return Err(self.failed(OVERSIZED));
         }
-        let mut bytes = Vec::with_capacity(length);
+        let mut bytes = Vec::with_capacity(length.min(MAX_BUFFER_BYTES));
+        let mut received = 0_usize;
+        let mut ordered: Vec<_> = heights.iter().map(|_| None).collect();
         loop {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
+                Err(_) if length > MAX_BUFFER_BYTES || received > MAX_BUFFER_BYTES => {
+                    return Err(self.failed("incomplete header array beyond 8 MiB response limit"));
+                }
                 Err(error) => {
                     return self.transport_error(
                         heights,
@@ -321,116 +342,201 @@ impl Reader<'_> {
                     );
                 }
             };
-            let needed = bytes.len().saturating_add(chunk.len());
-            if needed > MAX_BATCH_BYTES {
-                return Err(self.failed("header array exceeds 8 MiB response limit"));
+            received = received.saturating_add(chunk.len());
+            if received > limit {
+                return Err(self.failed(OVERSIZED));
             }
-            // For unknown lengths, round up within the power-of-two cap instead
-            // of letting Vec double an arbitrary initial chunk past the cap.
-            if needed > bytes.capacity() {
-                bytes.reserve_exact(needed.next_power_of_two() - bytes.len());
+            let mut rest = chunk.as_ref();
+            while !rest.is_empty() {
+                if bytes.len() == MAX_BUFFER_BYTES {
+                    let used = self.drain_members(heights, attempt, &bytes, &mut ordered)?;
+                    if used == 0 {
+                        return Err(self.failed(OVERSIZED));
+                    }
+                    bytes.drain(..used);
+                }
+                let take = rest.len().min(MAX_BUFFER_BYTES - bytes.len());
+                let (part, next) = rest.split_at(take);
+                let needed = bytes.len() + take;
+                if needed > bytes.capacity() {
+                    bytes.reserve_exact(needed.next_power_of_two() - bytes.len());
+                }
+                bytes.extend_from_slice(part);
+                rest = next;
             }
-            bytes.extend_from_slice(&chunk);
         }
-        self.decode_chunk(heights, attempt, status, &bytes)
+        self.finish_response(heights, attempt, status, &bytes, ordered)
     }
 
-    fn decode_chunk(
+    fn finish_response(
         &self,
         heights: &[u64],
         attempt: Attempt,
         status: reqwest::StatusCode,
         bytes: &[u8],
+        mut ordered: Vec<Option<Slot>>,
     ) -> Result<Vec<Slot>, RpcError> {
-        let replies = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(bytes) {
-            Ok(BorrowedResponsePacket::Batch(replies))
-                if status.is_success()
-                    || replies.iter().any(alloy_json_rpc::Response::is_error) =>
+        if ordered.iter().any(Option::is_some) {
+            // At least one member has been drained, so this is the array suffix.
+            let used = self.drain_members(heights, attempt, bytes, &mut ordered)?;
+            let tail = bytes.get(used..).unwrap_or_default();
+            if skip_json_whitespace(tail)
+                .strip_prefix(b"]")
+                .is_none_or(|end| !skip_json_whitespace(end).is_empty())
             {
-                replies
+                return Err(self.failed("invalid header batch response"));
             }
-            // A plain HTTP rejection has no member results to preserve. Never replay
-            // a truncated or malformed JSON envelope as though it were a blank 413.
-            Err(_)
-                if !status.is_success()
-                    && !matches!(bytes.trim_ascii_start().first(), Some(b'[' | b'{')) =>
-            {
-                if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-                    return Ok(heights
-                        .iter()
-                        .map(|_| size_rejection(heights.len(), attempt))
-                        .collect());
+        } else {
+            let replies = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(bytes) {
+                Ok(BorrowedResponsePacket::Batch(replies))
+                    if status.is_success()
+                        || replies.iter().any(alloy_json_rpc::Response::is_error) =>
+                {
+                    replies
                 }
-                return self.transport_error(heights, attempt, format!("HTTP error {status}"));
-            }
-            _ => return Err(self.failed("invalid header batch response")),
-        };
-        // Leave holes in their actual positions: a prior broken parent still wins.
-        let mut ordered: Vec<_> = heights.iter().map(|_| None).collect();
-        for reply in replies {
-            let index = match reply.id {
-                Id::Number(n) => usize::try_from(n).ok(),
-                _ => None,
+                Err(_)
+                    if !status.is_success()
+                        && !matches!(bytes.trim_ascii_start().first(), Some(b'[' | b'{')) =>
+                {
+                    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        return Ok(heights
+                            .iter()
+                            .map(|_| size_rejection(heights.len(), attempt))
+                            .collect());
+                    }
+                    return self.transport_error(heights, attempt, format!("HTTP error {status}"));
+                }
+                _ => return Err(self.failed("invalid header batch response")),
             };
-            let slot = index
-                .and_then(|n| ordered.get_mut(n))
-                .ok_or_else(|| self.failed("unexpected header response ID"))?;
-            *slot = Some(if slot.is_some() {
-                Err(self.failed("duplicate header response ID"))
-            } else {
-                Ok(reply.payload)
-            });
+            for reply in replies {
+                self.record_member(heights, attempt, reply, &mut ordered)?;
+            }
         }
-        let mut slots = Vec::with_capacity(heights.len());
-        for (&height, payload) in heights.iter().zip(ordered) {
-            let slot = match payload {
-                None => Slot::Failed(self.failed("missing response for header request")),
-                Some(Err(error)) => Slot::Failed(error),
-                Some(Ok(ResponsePayload::Success(raw))) => {
-                    match serde_json::from_str::<Option<Block>>(raw.get()) {
-                        Ok(Some(block)) => Slot::Header(
-                            snapshot_header(self.chain, &block.header),
-                            block.transactions.len(),
-                        ),
-                        Ok(None) => Slot::Failed(RpcError::BlockNotFound {
-                            chain: self.chain,
-                            selector: format!("{:?}", BlockNumberOrTag::Number(height)),
-                        }),
-                        Err(e) => Slot::Failed(self.failed(e.to_string())),
-                    }
-                }
-                Some(Ok(ResponsePayload::Failure(payload))) => {
-                    let detail = payload.to_string();
-                    let transient =
-                        classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail);
-                    let failure = self.failed(detail);
-                    let message = payload.message.to_ascii_lowercase();
-                    match transient {
-                        Some(kind) => Slot::Recover(Recovery::Retry(kind)),
-                        None if failure.is_payload_limit()
-                            && !message.contains("revert")
-                            && super::is_batch_payload_limit(&message) =>
-                        {
-                            size_rejection(heights.len(), attempt)
-                        }
-                        None if matches!(payload.code, -32602..=-32600)
-                            && message.contains("batch")
-                            && (message.contains("unsupported")
-                                || message.contains("not supported")) =>
-                        {
-                            Slot::Recover(Recovery::Single)
-                        }
-                        None => Slot::Failed(failure),
-                    }
-                }
-            };
-            let failed = matches!(slot, Slot::Failed(_));
-            slots.push(slot);
-            if failed {
+        let mut slots = Vec::with_capacity(ordered.len());
+        for slot in ordered {
+            let Some(slot) = slot else {
+                slots.push(Slot::Failed(
+                    self.failed("missing response for header request"),
+                ));
                 break;
-            }
+            };
+            slots.push(slot);
         }
         Ok(slots)
+    }
+
+    // Consume a delimiter and a complete object together. Leave the last incomplete
+    // object (including its comma) for the next buffer. Serde locates each object's
+    // end, including strings and nested transaction arrays. Never visit a height
+    // before the complete envelope has been checked for holes and duplicate IDs.
+    fn drain_members(
+        &self,
+        heights: &[u64],
+        attempt: Attempt,
+        bytes: &[u8],
+        ordered: &mut Vec<Option<Slot>>,
+    ) -> Result<usize, RpcError> {
+        let mut remaining = bytes;
+        let mut delimiter = if ordered.iter().any(Option::is_some) {
+            b','
+        } else {
+            b'['
+        };
+        while let Some(input) = skip_json_whitespace(remaining).strip_prefix(&[delimiter]) {
+            let mut members =
+                serde_json::Deserializer::from_slice(input).into_iter::<BorrowedResponse<'_>>();
+            let reply = match members.next() {
+                Some(Ok(reply)) => reply,
+                None => break,
+                Some(Err(error)) if error.is_eof() => break,
+                Some(Err(_)) => return Err(self.failed("invalid header batch response")),
+            };
+            self.record_member(heights, attempt, reply, ordered)?;
+            remaining = input.get(members.byte_offset()..).unwrap_or_default();
+            delimiter = b',';
+        }
+        Ok(bytes.len() - remaining.len())
+    }
+
+    fn record_member(
+        &self,
+        heights: &[u64],
+        attempt: Attempt,
+        reply: BorrowedResponse<'_>,
+        ordered: &mut Vec<Option<Slot>>,
+    ) -> Result<(), RpcError> {
+        let index = match reply.id {
+            Id::Number(n) => usize::try_from(n).ok(),
+            _ => None,
+        };
+        let (index, &height) = index
+            .and_then(|n| heights.get(n).map(|h| (n, h)))
+            .ok_or_else(|| self.failed("unexpected header response ID"))?;
+        let Some(slot) = ordered.get_mut(index) else {
+            // Already past a known failure at a lower requested height.
+            return Ok(());
+        };
+        let result = if slot.is_some() {
+            Slot::Failed(self.failed("duplicate header response ID"))
+        } else {
+            self.decode_member(height, heights.len(), attempt, reply.payload)
+        };
+        let failed = matches!(result, Slot::Failed(_));
+        *slot = Some(result);
+        if failed {
+            // Retain only the first diagnostic in height order, even for a long
+            // series of large error responses arriving in reverse order.
+            ordered.truncate(index + 1);
+        }
+        Ok(())
+    }
+
+    fn decode_member(
+        &self,
+        height: u64,
+        count: usize,
+        attempt: Attempt,
+        payload: alloy_json_rpc::BorrowedResponsePayload<'_>,
+    ) -> Slot {
+        match payload {
+            ResponsePayload::Success(raw) => {
+                match serde_json::from_str::<Option<Block>>(raw.get()) {
+                    Ok(Some(block)) => Slot::Header(
+                        snapshot_header(self.chain, &block.header),
+                        block.transactions.len(),
+                    ),
+                    Ok(None) => Slot::Failed(RpcError::BlockNotFound {
+                        chain: self.chain,
+                        selector: format!("{:?}", BlockNumberOrTag::Number(height)),
+                    }),
+                    Err(e) => Slot::Failed(self.failed(e.to_string())),
+                }
+            }
+            ResponsePayload::Failure(payload) => {
+                let detail = payload.to_string();
+                let transient =
+                    classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail);
+                let failure = self.failed(detail);
+                let message = payload.message.to_ascii_lowercase();
+                match transient {
+                    Some(kind) => Slot::Recover(Recovery::Retry(kind)),
+                    None if failure.is_payload_limit()
+                        && !message.contains("revert")
+                        && super::is_batch_payload_limit(&message) =>
+                    {
+                        size_rejection(count, attempt)
+                    }
+                    None if matches!(payload.code, -32602..=-32600)
+                        && message.contains("batch")
+                        && (message.contains("unsupported")
+                            || message.contains("not supported")) =>
+                    {
+                        Slot::Recover(Recovery::Single)
+                    }
+                    None => Slot::Failed(failure),
+                }
+            }
+        }
     }
 
     fn transport_error(
@@ -458,4 +564,11 @@ fn size_rejection(len: usize, attempt: Attempt) -> Slot {
     } else {
         Slot::Recover(Recovery::Single)
     }
+}
+
+const fn skip_json_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((b' ' | b'\n' | b'\r' | b'\t', rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    bytes
 }
