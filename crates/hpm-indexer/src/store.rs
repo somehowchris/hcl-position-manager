@@ -1745,6 +1745,57 @@ pub struct CachedTimestampBracket {
     pub upper: Option<SnapshotHeader>,
 }
 
+/// Route-local index of matching redb keys. Each list follows the seed table's
+/// iteration order. Never retain a payload or a row matching only the union.
+pub(crate) struct RouteSeedScan {
+    union: std::collections::BTreeSet<[u8; 20]>,
+    keys: BTreeMap<std::collections::BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
+    generation: Option<(Chain, u64, Arc<()>)>,
+}
+
+impl RouteSeedScan {
+    pub(crate) fn new(scopes: impl Iterator<Item = std::collections::BTreeSet<Address>>) -> Self {
+        let mut union = std::collections::BTreeSet::new();
+        let mut keys = BTreeMap::new();
+        for scope in scopes {
+            let tokens: std::collections::BTreeSet<_> =
+                scope.into_iter().map(Address::into_array).collect();
+            union.extend(&tokens);
+            keys.insert(tokens, Vec::new());
+        }
+        Self {
+            union,
+            keys,
+            generation: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        archived: &ArchivedPersistedDiscoveredPool,
+        key: [u8; 32],
+        remaining: &mut usize,
+    ) {
+        if self.keys.is_empty()
+            || !IndexerStore::archived_seed_touches_pair(&archived.seed, &self.union)
+        {
+            return;
+        }
+        for (scope, keys) in &mut self.keys {
+            if IndexerStore::archived_seed_touches_pair(&archived.seed, scope) {
+                if *remaining == 0 {
+                    // Dense true hits (e.g. shared hubs) can fan out to every pair.
+                    // Disable reuse for the rest of this route, never truncate a result.
+                    self.keys.clear();
+                    return;
+                }
+                *remaining -= 1;
+                keys.push(key);
+            }
+        }
+    }
+}
+
 /// Durable storage & lock-free active snapshot registry backing `hpm-indexer`.
 #[derive(Debug)]
 pub struct IndexerStore {
@@ -1753,6 +1804,8 @@ pub struct IndexerStore {
     in_memory: bool,
     journal: RedbJournal,
     meta_db: Database,
+    /// All changes to `DISCOVERED_POOL_SEEDS_TABLE` must use `commit_seed_write`.
+    seed_generation: SyncMutex<Arc<()>>,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
@@ -1830,6 +1883,7 @@ impl IndexerStore {
             in_memory: true,
             journal,
             meta_db,
+            seed_generation: SyncMutex::default(),
             active_snapshots: scc::HashMap::new(),
             chain_sync_locks: scc::HashMap::new(),
             chain_publish_locks: scc::HashMap::new(),
@@ -1879,6 +1933,7 @@ impl IndexerStore {
             in_memory: false,
             journal,
             meta_db,
+            seed_generation: SyncMutex::default(),
             active_snapshots,
             chain_sync_locks,
             chain_publish_locks,
@@ -1915,6 +1970,18 @@ impl IndexerStore {
             .commit()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
         Ok(())
+    }
+
+    // Invalidate even on a failed commit. Readers that overlap the commit
+    // simply take an independent redb snapshot without reusing or saving keys.
+    fn commit_seed_write(
+        &self,
+        txn: redb::WriteTransaction,
+        ctx: &str,
+    ) -> Result<(), IndexerError> {
+        let mut generation = self.seed_generation.lock();
+        *generation = Arc::new(());
+        self.commit_durable_meta_write(txn, ctx)
     }
 
     fn commit_durable_meta_write(
@@ -2412,7 +2479,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        self.commit_durable_meta_write(write_txn, "commit chain reset txn")?;
+        self.commit_seed_write(write_txn, "commit chain reset txn")?;
 
         // 3. Clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`, `ts_to_block`,
         //    `generations`) for `chain` in ONE ACID write transaction LAST.
@@ -2515,7 +2582,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        self.commit_durable_meta_write(write_txn, "commit orphan discovery purge txn")?;
+        self.commit_seed_write(write_txn, "commit orphan discovery purge txn")?;
         Ok(())
     }
 
@@ -3901,7 +3968,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        self.commit_durable_meta_write(write_txn, "commit discovered pools")
+        self.commit_seed_write(write_txn, "commit discovered pools")
     }
 
     /// Loads all persisted discovered pool seed records for `chain`.
@@ -4145,6 +4212,7 @@ impl IndexerStore {
         chain: Chain,
         max_block: u64,
         target_tokens: &std::collections::BTreeSet<Address>,
+        scan: Option<&SyncMutex<RouteSeedScan>>,
     ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
         if target_tokens.len() < 2 {
             return Ok(Vec::new());
@@ -4152,9 +4220,13 @@ impl IndexerStore {
         let target_bytes: std::collections::BTreeSet<[u8; 20]> =
             target_tokens.iter().map(|addr| addr.into_array()).collect();
         let cid = chain.chain_id().0;
+        // Couple the generation to this exact read transaction. Release the
+        // guard before opening tables, scanning, or polling another future.
+        let generation = scan.and_then(|_| self.seed_generation.try_lock());
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin discovered pools read: {e}")))
         })?;
+        let generation = generation.map(|guard| Arc::clone(&guard));
         let table = read_txn
             .open_table(DISCOVERED_POOL_SEEDS_TABLE)
             .map_err(|e| {
@@ -4162,11 +4234,50 @@ impl IndexerStore {
             })?;
         let mut out = Vec::new();
         let mut aligned = AlignedVec::<16>::new();
+        let mut shared = scan.zip(generation).and_then(|(cache, current)| {
+            let scan = cache.try_lock()?;
+            scan.keys
+                .contains_key(&target_bytes)
+                .then_some((scan, current))
+        });
+        if let Some((scan, current)) = &mut shared {
+            if scan
+                .generation
+                .as_ref()
+                .is_some_and(|(chain_id, block, previous)| {
+                    *chain_id == chain && *block == max_block && Arc::ptr_eq(previous, current)
+                })
+                && let Some(keys) = scan.keys.get(&target_bytes)
+            {
+                for &key in keys {
+                    let value = table
+                        .get((cid, key))
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("get discovered pool: {e}")))
+                        })?
+                        .ok_or(IndexerError::Store(Cow::Borrowed(
+                            "missing discovered pool in current generation",
+                        )))?;
+                    out.push(decode_discovered_pool_with_buf(
+                        value.value(),
+                        &mut aligned,
+                    )?);
+                }
+                return Ok(out);
+            }
+            scan.generation = None;
+            for keys in scan.keys.values_mut() {
+                *keys = Vec::new();
+            }
+        }
+
+        // At most 512 KiB of key data (excluding spare capacity) across all scopes.
+        let mut remaining = 16_384;
         for entry in table
             .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
         {
-            let (_, v) = entry.map_err(|e| {
+            let (k, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
             })?;
             aligned.clear();
@@ -4176,15 +4287,23 @@ impl IndexerStore {
                     .map_err(|e| {
                         IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
                     })?;
-            if archived.discovered_block.to_native() <= max_block
-                && Self::archived_seed_touches_pair(&archived.seed, &target_bytes)
-            {
+            if archived.discovered_block.to_native() > max_block {
+                continue;
+            }
+            if let Some((scan, _)) = &mut shared {
+                scan.record(archived, k.value().1, &mut remaining);
+            }
+            if Self::archived_seed_touches_pair(&archived.seed, &target_bytes) {
                 let rec = rkyv::deserialize::<PersistedDiscoveredPool, RkyvError>(archived)
                     .map_err(|e| {
                         IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
                     })?;
                 out.push(rec);
             }
+        }
+        // Publish only after validating the whole chain, including future rows.
+        if let Some((mut scan, current)) = shared {
+            scan.generation = Some((chain, max_block, current));
         }
         Ok(out)
     }
@@ -4235,10 +4354,7 @@ impl IndexerStore {
                 .insert((cid, key), raw)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert raw pool: {e}"))))?;
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit raw pool test write: {e}")))
-        })?;
-        Ok(())
+        self.commit_seed_write(write_txn, "commit raw pool test write")
     }
 
     #[cfg(test)]
@@ -4905,7 +5021,7 @@ impl IndexerStore {
                     )))
                 })?;
         }
-        self.commit_durable_meta_write(write_txn, "commit history invalidation")
+        self.commit_seed_write(write_txn, "commit history invalidation")
     }
 
     /// Reconciles the active snapshot for `chain` with committed `RedbJournal` + atomic auxiliary
@@ -5224,7 +5340,7 @@ impl IndexerStore {
             FACTORY_WATERMARK_BY_BLOCK_INDEX,
             (cid, 0u64, [0; 20])..=(cid, u64::MAX, [0xff; 20]),
         )?;
-        self.commit_durable_meta_write(write, "commit v5 discovery migration")
+        self.commit_seed_write(write, "commit v5 discovery migration")
     }
 
     #[expect(
@@ -6478,6 +6594,113 @@ mod cursor_tests {
     }
 
     #[test]
+    fn route_seed_keys_follow_writes_rewinds_and_failed_scans() {
+        use super::{
+            ArchivedPoolSeedPayload, IndexerError, PersistedDiscoveredPool, RouteSeedScan,
+            SyncMutex,
+        };
+        use std::collections::BTreeSet;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let [a, b, c, d] = [1, 2, 3, 4].map(Address::repeat_byte);
+        let left = BTreeSet::from([a, b]);
+        let right = BTreeSet::from([c, d]);
+        let scan = SyncMutex::new(RouteSeedScan::new(
+            [left.clone(), right.clone()].into_iter(),
+        ));
+        let read =
+            |targets| store.load_discovered_pools_for_tokens(chain, 100, targets, Some(&scan));
+        let pool = |i, t0: Address, t1: Address, block| PersistedDiscoveredPool {
+            discovered_block: block,
+            factory_address: Address::repeat_byte(99).into(),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: Address::repeat_byte(i).into(),
+                token0: t0.into(),
+                token1: t1.into(),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store
+            .upsert_discovered_pools(
+                chain,
+                &[pool(1, a, b, 99), pool(2, a, d, 99), pool(3, c, d, 101)],
+            )
+            .unwrap();
+        {
+            let _committing = store.seed_generation.lock();
+            assert_eq!(read(&left).unwrap(), [pool(1, a, b, 99)]);
+            assert!(
+                scan.lock().generation.is_none(),
+                "a racing read must bypass reuse"
+            );
+        }
+        assert_eq!(read(&left).unwrap(), [pool(1, a, b, 99)]);
+        assert_eq!(
+            scan.lock().keys.values().map(Vec::len).sum::<usize>(),
+            1,
+            "cross-pair and future rows must not be retained"
+        );
+        assert_eq!(read(&right).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        // Replace under an existing key, add a new key, and move a future row inside the pin.
+        store
+            .upsert_discovered_pools(
+                chain,
+                &[pool(1, c, d, 99), pool(4, c, d, 100), pool(3, c, d, 100)],
+            )
+            .unwrap();
+        assert_eq!(read(&left).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        let rows = read(&right).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows,
+            store
+                .load_discovered_pools_for_tokens(chain, 100, &right, None)
+                .unwrap()
+        );
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert_eq!(read(&right).unwrap(), [pool(1, c, d, 99)]);
+        store.reset_chain_state_for_rehydrate(chain).unwrap();
+        assert_eq!(read(&right).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        store
+            .upsert_discovered_pools(chain, &[pool(1, a, b, 99)])
+            .unwrap();
+        assert_eq!(read(&left).unwrap().len(), 1);
+        // 129 shared pools times 128 scopes exceeds the route key budget.
+        let shared: Vec<_> = (1..=129).map(|i| pool(i, a, b, 99)).collect();
+        store.upsert_discovered_pools(chain, &shared).unwrap();
+        let dense = SyncMutex::new(RouteSeedScan::new(
+            (3..=130).map(|i| BTreeSet::from([a, b, Address::repeat_byte(i)])),
+        ));
+        for third in [c, d] {
+            let targets = BTreeSet::from([a, b, third]);
+            assert_eq!(
+                store
+                    .load_discovered_pools_for_tokens(chain, 100, &targets, Some(&dense))
+                    .unwrap()
+                    .len(),
+                shared.len()
+            );
+            assert_eq!(dense.lock().keys.len(), 0, "abandon reuse on overflow");
+        }
+        assert_eq!(read(&left).unwrap().len(), shared.len());
+        store
+            .insert_raw_discovered_pool_for_test(chain, [0xff; 32], &[1])
+            .unwrap();
+        for scope in [&right, &left] {
+            assert!(
+                matches!(read(scope), Err(IndexerError::Archive(_))),
+                "never use partial matches from a corrupt scan"
+            );
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "exhaustive parity test covering all 21 ArchivedPoolSeedPayload variants, block cutoffs, chain isolation, and corrupt-byte fail-closed handling"
@@ -6810,14 +7033,14 @@ mod cursor_tests {
         // Empty and 1-token sets always return empty.
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &BTreeSet::new())
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &BTreeSet::new(), None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
         let one_tok: BTreeSet<Address> = std::iter::once(tok_a).collect();
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &one_tok)
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &one_tok, None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
@@ -6842,10 +7065,37 @@ mod cursor_tests {
                 .collect()
         };
 
+        // Populate with the other scope first, then reuse the same scan at different
+        // cutoffs and chains. Every result must stay in the original redb order.
+        let other = BTreeSet::from([tok_a, tok_x, tok_y]);
+        let scan = super::SyncMutex::new(super::RouteSeedScan::new(
+            [other.clone(), targets.clone()].into_iter(),
+        ));
+        for (chain, block) in [
+            (Chain::Base, 99),
+            (Chain::Base, 100),
+            (Chain::Base, 101),
+            (Chain::EthereumMainnet, 101),
+        ] {
+            let first = store
+                .load_discovered_pools_for_tokens(chain, block, &other, Some(&scan))
+                .unwrap();
+            assert_eq!(
+                first,
+                store
+                    .load_discovered_pools_for_tokens(chain, block, &other, None)
+                    .unwrap()
+            );
+            let second = store
+                .load_discovered_pools_for_tokens(chain, block, &targets, Some(&scan))
+                .unwrap();
+            assert_eq!(second, reference_filter(chain, block));
+        }
+
         // Block cutoff 99 -> 0 matches.
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, 99, &targets)
+                .load_discovered_pools_for_tokens(Chain::Base, 99, &targets, None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
@@ -6853,21 +7103,21 @@ mod cursor_tests {
 
         // Block cutoff 100 -> exact 21 matches across all 21 variants.
         let at_100 = store
-            .load_discovered_pools_for_tokens(Chain::Base, 100, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 100, &targets, None)
             .unwrap();
         assert_eq!(at_100.len(), 21);
         assert_eq!(at_100, reference_filter(Chain::Base, 100));
 
         // Block cutoff 101 -> exact 42 matches across all 21 variants x 2 blocks.
         let at_101 = store
-            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap();
         assert_eq!(at_101.len(), 42);
         assert_eq!(at_101, reference_filter(Chain::Base, 101));
 
         // Multi-chain isolation check on EthereumMainnet.
         let eth_at_50 = store
-            .load_discovered_pools_for_tokens(Chain::EthereumMainnet, 50, &targets)
+            .load_discovered_pools_for_tokens(Chain::EthereumMainnet, 50, &targets, None)
             .unwrap();
         assert_eq!(eth_at_50.len(), 21);
         assert_eq!(eth_at_50, reference_filter(Chain::EthereumMainnet, 50));
@@ -6877,7 +7127,7 @@ mod cursor_tests {
             .insert_raw_discovered_pool_for_test(Chain::Base, [0xEEu8; 32], &[0xBA, 0xAD, 0xF0])
             .unwrap();
         let err = store
-            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap_err();
         assert!(matches!(err, IndexerError::Archive(_)));
     }
