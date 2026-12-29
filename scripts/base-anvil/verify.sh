@@ -17,6 +17,7 @@
 #        REPLAY_SAMPLE       how many router-style transactions to replay (default 40)
 #        READ_WORKERS        concurrent RPC workers per endpoint in reads (default 8)
 #        READ_BATCH_SIZE     max eth_call items per JSON-RPC batch in reads (default 10; 1 disables batching)
+#        READ_PORT           local loopback port for the forked anvil node in reads (default 18760)
 #        REPLAY_WORKERS      concurrent cast-run workers forwarded to replay_diff.py (default 2)
 # Public endpoints rate-limit and differ in what they serve. Point both at your own RPC if you can.
 set -euo pipefail
@@ -57,7 +58,11 @@ conformance() {
 
 reads() {
   echo "== 2. read parity: forked node versus the chain at the same block"
-  local port=18760
+  local port=${READ_PORT:-18760}
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    echo "   invalid READ_PORT: $port" >&2
+    return 1
+  fi
   # A read counts only when both calls succeed: two identical errors are not parity.
   # Runs head lookup, anvil startup/readiness polling, and concurrent batched keep-alive
   # JSON-RPC eth_call parity in one Python process so chain queries at pinned block (head - 5)
