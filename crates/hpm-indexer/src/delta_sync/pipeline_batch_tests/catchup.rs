@@ -88,6 +88,8 @@ impl Gateway {
     }
 }
 
+// The allocation scanner reads this fixture separately from its test-only parent.
+#[cfg(test)]
 impl TestRpc {
     pub(super) fn reply(&self, request: &Value) -> Value {
         if let Some(items) = request.as_array() {
@@ -138,6 +140,7 @@ impl TestRpc {
     }
 }
 
+#[cfg(test)]
 fn chain(blocks: u64) -> (TestRpc, TestBlock, B256) {
     let base = TestBlock {
         number: 1_000,

@@ -287,7 +287,7 @@ impl Reader<'_> {
             .acquire()
             .await
             .map_err(|e| self.failed(e.to_string()))?;
-        let response = match http.post(url.clone()).json(&requests).send().await {
+        let response = match http.post(url.as_str()).json(&requests).send().await {
             Ok(reply) => reply,
             Err(error) => {
                 return self.transport_error(
