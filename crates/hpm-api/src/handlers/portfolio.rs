@@ -732,7 +732,7 @@ pub async fn get_saga_by_id(
         (status = 400, description = "Invalid wallet address, chain, or time window", body = ProblemDetailsDto),
         (status = 422, description = "Historical reconstruction produced no checkpoints", body = ProblemDetailsDto),
         (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto),
-        (status = 504, description = "Request exceeded configured request_timeout_secs, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
+        (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
     )
 )]
 pub async fn post_analyze(
@@ -814,37 +814,34 @@ async fn analysis_still_ends_at(
         })
 }
 
-/// Checks the block after `end`: it has to follow `end` and lie past the window. That one read
-/// vouches for every block of the window, and also notices a head that moved back.
+/// Checks the block after `end`, which has to follow `end` and lie past the window. That vouches
+/// for every block of the window. Also checks that the requested block bound still exists.
+///
+/// While `end` is the chain head there is no such block, and the analysis just runs again.
 async fn window_still_ends_at(
     erpc: &ErpcClient,
     chain: hpm_domain::Chain,
     req: &AnalyzeRequest,
     end: EndBlock,
 ) -> Result<bool, RpcError> {
-    // This read skips the gateway's cache, which can hold a replaced block for some seconds.
-    let read = async |number: u64| match erpc.fetch_headers_by_number_batch(chain, &[number]).await
-    {
-        Ok(mut headers) => Ok(headers.remove(&number)),
-        Err(RpcError::BlockNotFound { .. }) => Ok(None),
-        Err(err) => Err(err),
-    };
     let Some(next_number) = end.number.checked_add(1) else {
         return Ok(false);
     };
-    if let Some(next) = read(next_number).await? {
+    let bound = req.search_high_block.unwrap_or(end.number).max(next_number);
+    // This read skips the gateway's cache, which can hold a replaced block for some seconds.
+    let headers = match erpc
+        .fetch_headers_by_number_batch(chain, &[next_number, bound])
+        .await
+    {
+        Ok(headers) => headers,
+        Err(RpcError::BlockNotFound { .. }) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(headers.get(&next_number).is_some_and(|next| {
         // Blocks can share a timestamp, so the window can also end at the requested block bound.
-        let past_window =
-            next.timestamp > req.to_unix_secs || req.search_high_block == Some(end.number);
-        return Ok(past_window && next.parent_hash == end.hash);
-    }
-    // `end` can still be the chain head, but a new analysis is refused if the window ends after it.
-    if end.timestamp < req.to_unix_secs {
-        return Ok(false);
-    }
-    Ok(read(end.number)
-        .await?
-        .is_some_and(|live| live.block_hash == end.hash))
+        next.parent_hash == end.hash
+            && (next.timestamp > req.to_unix_secs || req.search_high_block == Some(end.number))
+    }))
 }
 
 async fn run_analyze(
@@ -1129,7 +1126,6 @@ async fn build_analyze_response(
     let end = EndBlock {
         number: end_header.block_number,
         hash: end_header.block_hash,
-        timestamp: end_header.timestamp,
     };
     Ok((response, end))
 }

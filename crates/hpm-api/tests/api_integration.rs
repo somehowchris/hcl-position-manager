@@ -30,7 +30,7 @@ use hpm_api::dto::{
 use hpm_api::{
     ApiConfig, ApiState, PROBLEM_JSON_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, ProblemDetailsDto,
     RpcOverridePolicy, SESSION_HEADER, SessionAuthMode, TRACEPARENT_HEADER, build_router,
-    default_base_usdc, empty_portfolio_snapshot, spawn_ephemeral_server,
+    default_base_usdc, empty_portfolio_snapshot, serve_with_shutdown, spawn_ephemeral_server,
 };
 use hpm_bridge::{BridgeProtocol, CreateSagaRequest, CrossChainSagaStore};
 use hpm_domain::{
@@ -1572,6 +1572,8 @@ struct AnalyzeNodeCtl {
     /// Every request gets a JSON-RPC error.
     broken: AtomicBool,
     head: AtomicU64,
+    /// The next block is mined right after a request for a block that does not exist yet.
+    mines_on_miss: AtomicBool,
     /// First block of another branch, if the chain was reorganised.
     fork_at: AtomicU64,
     /// The same as seen by reads that allow the gateway's cache.
@@ -1602,6 +1604,7 @@ impl AnalyzeNode {
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             head: AtomicU64::new(200),
+            mines_on_miss: AtomicBool::new(false),
             fork_at: AtomicU64::new(u64::MAX),
             cached_fork_at: AtomicU64::new(u64::MAX),
             requests: AtomicUsize::new(0),
@@ -1683,32 +1686,43 @@ impl AnalyzeNodeCtl {
                 &self.cached_fork_at
             }
             .load(Ordering::SeqCst);
-            let result = match req["method"].as_str().unwrap_or("") {
-                "eth_getBlockByNumber" => self.block(req["params"][0].as_str().unwrap(), fork_at),
-                "eth_getLogs" => serde_json::json!([]),
-                "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
-                "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
-                _ => serde_json::Value::Null,
-            };
+            let answer = req.as_array().map_or_else(
+                || self.answer(&req, fork_at),
+                |calls| {
+                    calls
+                        .iter()
+                        .map(|call| self.answer(call, fork_at))
+                        .collect()
+                },
+            );
             if !self.held_until_open(&mut stream) {
                 continue;
             }
-            let body = if self.broken.load(Ordering::SeqCst) {
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "error": {"code": -32_000, "message": "node is broken"}
-                })
-            } else {
-                serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
-            }
-            .to_string();
+            let body = answer.to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
+    }
+
+    fn answer(&self, call: &serde_json::Value, fork_at: u64) -> serde_json::Value {
+        if self.broken.load(Ordering::SeqCst) {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32_000, "message": "node is broken"}
+            });
+        }
+        let result = match call["method"].as_str().unwrap_or("") {
+            "eth_getBlockByNumber" => self.block(call["params"][0].as_str().unwrap(), fork_at),
+            "eth_getLogs" => serde_json::json!([]),
+            "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+            "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
+            _ => serde_json::Value::Null,
+        };
+        serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
     }
 
     /// Returns `false` if the client went away first.
@@ -1733,10 +1747,15 @@ impl AnalyzeNodeCtl {
         let number = if tag == "latest" {
             let _ = self.analyses.fetch_add(1, Ordering::SeqCst);
             head
+        } else if tag == "finalized" {
+            0
         } else {
             u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
         };
         if number > head {
+            if self.mines_on_miss.load(Ordering::SeqCst) {
+                let _ = self.head.fetch_add(1, Ordering::SeqCst);
+            }
             return serde_json::Value::Null;
         }
         let hash = |number| analyze_block_hash(number, u64::from(number >= fork_at));
@@ -1937,6 +1956,7 @@ fn openapi_tells_analyze_callers_how_to_resume_after_a_timeout() {
     let description = timeout["description"].as_str().unwrap_or_default();
     for part in [
         "request_timeout_secs",
+        "RPC node did not answer in time",
         "1 hour",
         "identical request",
         "X-HPM-Session",
@@ -1964,25 +1984,60 @@ async fn analyze_result_survives_a_node_failure_during_its_check() {
 }
 
 #[tokio::test]
-async fn analyze_result_is_served_again_for_a_window_ending_at_the_head_or_a_block_bound() {
-    let mut at_head = analyze_window();
-    at_head["to_unix_secs"] = serde_json::json!(ANALYZE_GENESIS + 200 * 12);
-    let mut bounded = analyze_window();
-    bounded["search_low_block"] = serde_json::json!(90);
+async fn analyze_result_is_served_again_for_a_window_ending_at_its_block_bound() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
     // Block 120 has the same timestamp, but lies after the bound.
-    bounded["search_high_block"] = serde_json::json!(119);
-    for window in [at_head, bounded] {
-        let node = AnalyzeNode::start();
-        let (state, _dir) = node.api_state(test_api_config());
-        let app = build_router(state);
-        let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
-        let first = ask().await;
-        assert_eq!(first.0, StatusCode::OK);
-        assert_eq!(ask().await, first);
-        assert_eq!(node.analyses(), 1);
-        node.reorg_from(110);
-        assert_ne!(ask().await, first);
-    }
+    window["search_high_block"] = serde_json::json!(119);
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    let first = ask().await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(ask().await, first);
+    assert_eq!(node.analyses(), 1);
+    node.reorg_from(110);
+    assert_ne!(ask().await, first);
+}
+
+#[tokio::test]
+async fn analyze_retry_is_refused_like_a_new_run_once_the_head_is_below_its_block_bound() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
+    window["search_high_block"] = serde_json::json!(200);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let again = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!((again, node.analyses()), (first, 1));
+    // The window ends at block 120, long before the new head.
+    node.ctl.head.store(150, Ordering::SeqCst);
+    let retry = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+    assert_eq!(new_run.0, StatusCode::BAD_REQUEST);
+    assert_eq!(retry.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn analyze_retry_includes_a_block_mined_during_its_check() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let window = analyze_window();
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    // Blocks 119 and 120 have the same timestamp, which is the end of the window.
+    node.ctl.head.store(119, Ordering::SeqCst);
+    let first = ask().await;
+    assert_eq!(first.0, StatusCode::OK);
+    node.ctl.mines_on_miss.store(true, Ordering::SeqCst);
+    let retried = ask().await;
+    assert_eq!(node.ctl.head.load(Ordering::SeqCst), 120);
+    let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+    assert_eq!(retried, new_run);
+    assert_ne!(retried, first);
 }
 
 #[tokio::test]
@@ -2029,19 +2084,18 @@ async fn analyze_and_disconnect(addr: std::net::SocketAddr, node: &AnalyzeNode) 
 #[tokio::test]
 async fn analyze_survives_a_dropped_connection_and_the_end_of_another_server() {
     let node = AnalyzeNode::start_held();
-    let (state, _dir) = node.api_state(test_api_config());
-    let (first, stop_first) = spawn_ephemeral_server(state.share()).await.unwrap();
-    let (second, _stop_second) = spawn_ephemeral_server(state).await.unwrap();
-    // Only an answered request proves that the second server is up.
-    let up = reqwest::get(format!("http://{second}/healthz")).await;
-    assert_eq!(up.unwrap().status(), StatusCode::OK);
-    analyze_and_disconnect(first, &node).await;
-    stop_first.send(()).unwrap();
-    while TcpStream::connect(first).await.is_ok() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let (state, _dir) = node.api_state(ApiConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..test_api_config()
+    });
+    let (addr, _stop) = spawn_ephemeral_server(state.share()).await.unwrap();
+    analyze_and_disconnect(addr, &node).await;
+    // Another server on the same state starts and ends completely.
+    serve_with_shutdown(state, std::future::ready(()))
+        .await
+        .unwrap();
     node.ctl.open.store(true, Ordering::SeqCst);
-    let retried = send_analyze(second).await.unwrap();
+    let retried = send_analyze(addr).await.unwrap();
     assert_eq!(retried.status(), StatusCode::OK);
     let _: AnalyzeResponse = serde_json::from_slice(&retried.bytes().await.unwrap()).unwrap();
     assert_eq!(node.analyses(), 1, "the retry took over the first run");

@@ -96,7 +96,6 @@ impl AnalyzeJobKey {
 pub(crate) struct EndBlock {
     pub number: u64,
     pub hash: B256,
-    pub timestamp: u64,
 }
 
 /// What an analysis produced, in a form several requests can share.
@@ -116,6 +115,8 @@ impl From<ApiError> for AnalyzeOutcome {
 }
 
 struct Job {
+    /// Tells apart the runs of one key.
+    run_id: u64,
     outcome: watch::Sender<Option<AnalyzeOutcome>>,
     joined: Notify,
     /// Ends the job without an outcome.
@@ -123,15 +124,9 @@ struct Job {
 }
 
 struct FinishedJob {
-    key: AnalyzeJobKey,
-    finished_at: Instant,
-    generation: u64,
-}
-
-struct FinishedEntry {
     body: Bytes,
     end: EndBlock,
-    generation: u64,
+    run_id: u64,
 }
 
 /// Per-table `RandomState`-seeded universal hasher specialized for [`AnalyzeJobKey`]'s
@@ -203,13 +198,12 @@ impl BuildHasher for KeyedDigestBuildHasher {
 #[derive(Default)]
 struct Jobs {
     running: HashMap<AnalyzeJobKey, Arc<Job>, KeyedDigestBuildHasher>,
-    /// Oldest first, governing FIFO TTL expiration and byte-budget eviction. An entry whose
-    /// generation is no longer in the index stands for a body that is already gone.
-    finished: VecDeque<FinishedJob>,
-    /// O(1) lookup index mapping active retained keys to their latest body and generation.
-    finished_index: HashMap<AnalyzeJobKey, FinishedEntry, KeyedDigestBuildHasher>,
-    next_finished_generation: u64,
+    /// Retained results.
+    finished: HashMap<AnalyzeJobKey, FinishedJob, KeyedDigestBuildHasher>,
+    /// Exactly the keys of `finished` with their time of completion, oldest first.
+    expiry: VecDeque<(AnalyzeJobKey, Instant)>,
     finished_bytes: usize,
+    next_run_id: u64,
     /// The one task running [`sweep_finished`], while there are results to expire.
     sweeper: Option<AbortHandle>,
     /// Servers currently answering requests from this table.
@@ -218,12 +212,8 @@ struct Jobs {
 
 impl Jobs {
     fn drop_oldest_finished(&mut self) {
-        if let Some(oldest) = self.finished.pop_front()
-            && self
-                .finished_index
-                .get(&oldest.key)
-                .is_some_and(|entry| entry.generation == oldest.generation)
-            && let Some(removed) = self.finished_index.remove(&oldest.key)
+        if let Some((key, _)) = self.expiry.pop_front()
+            && let Some(removed) = self.finished.remove(&key)
         {
             self.finished_bytes = self.finished_bytes.saturating_sub(removed.body.len());
         }
@@ -231,60 +221,54 @@ impl Jobs {
 
     fn drop_expired(&mut self, ttl: Duration) {
         while self
-            .finished
+            .expiry
             .front()
-            .is_some_and(|oldest| oldest.finished_at.elapsed() >= ttl)
+            .is_some_and(|(_, finished_at)| finished_at.elapsed() >= ttl)
         {
             self.drop_oldest_finished();
         }
     }
 
-    fn forget_finished(&mut self, key: &AnalyzeJobKey) {
-        if let Some(removed) = self.finished_index.remove(key) {
+    fn drop_finished(&mut self, key: &AnalyzeJobKey) {
+        if let Some(removed) = self.finished.remove(key) {
             self.finished_bytes = self.finished_bytes.saturating_sub(removed.body.len());
+            self.expiry.retain(|(kept, _)| kept != key);
         }
     }
 
-    /// Returns `false` if `body` alone is over the bound and was not kept.
-    fn keep_finished(
-        &mut self,
-        key: AnalyzeJobKey,
-        body: Bytes,
-        end: EndBlock,
-        max_bytes: usize,
-    ) -> bool {
-        if body.len() > max_bytes {
+    /// Returns `false` if the body alone is over the bound and was not kept.
+    fn keep_finished(&mut self, key: AnalyzeJobKey, finished: FinishedJob, max: usize) -> bool {
+        let len = finished.body.len();
+        if len > max {
             return false;
         }
-        self.forget_finished(&key);
-        while self.finished_bytes.saturating_add(body.len()) > max_bytes
-            && !self.finished.is_empty()
-        {
+        self.drop_finished(&key);
+        while self.finished_bytes.saturating_add(len) > max && !self.expiry.is_empty() {
             self.drop_oldest_finished();
         }
-        let generation = self.next_finished_generation;
-        self.next_finished_generation = self.next_finished_generation.wrapping_add(1);
-        self.finished_bytes = self.finished_bytes.saturating_add(body.len());
-        let _ = self.finished_index.insert(
-            key,
-            FinishedEntry {
-                body,
-                end,
-                generation,
-            },
-        );
-        self.finished.push_back(FinishedJob {
-            key,
-            finished_at: Instant::now(),
-            generation,
-        });
+        self.finished_bytes = self.finished_bytes.saturating_add(len);
+        let _ = self.finished.insert(key, finished);
+        self.expiry.push_back((key, Instant::now()));
         true
+    }
+
+    /// Stops every running job and forgets every result.
+    fn stop_all(&mut self) {
+        self.finished.clear();
+        self.expiry.clear();
+        self.finished_bytes = 0;
+        for (_, job) in self.running.drain() {
+            job.stop.notify_one();
+        }
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
+        }
     }
 }
 
 enum Admission<F> {
-    Finished(Bytes, EndBlock, Pin<Box<F>>),
-    Joined(watch::Receiver<Option<AnalyzeOutcome>>, Pin<Box<F>>),
+    Finished(FinishedJob, Pin<Box<F>>),
+    Joined(watch::Receiver<Option<AnalyzeOutcome>>, u64, Pin<Box<F>>),
     Started(watch::Receiver<Option<AnalyzeOutcome>>),
     AtCapacity(Pin<Box<F>>),
 }
@@ -340,9 +324,13 @@ impl AnalyzeJobs {
         let mut work = Box::pin(work);
         async move {
             loop {
-                let (outcome, unused) = match self.admit(key, work) {
-                    Admission::Finished(body, end, work) => (AnalyzeOutcome::Body(body, end), work),
-                    Admission::Joined(outcome, work) => (delivered(outcome).await?, work),
+                let (outcome, run_id, unused) = match self.admit(key, work) {
+                    Admission::Finished(FinishedJob { body, end, run_id }, work) => {
+                        (AnalyzeOutcome::Body(body, end), run_id, work)
+                    }
+                    Admission::Joined(outcome, run_id, work) => {
+                        (delivered(outcome).await?, run_id, work)
+                    }
                     Admission::Started(outcome) => return delivered(outcome).await,
                     Admission::AtCapacity(work) => return Some(work.await),
                 };
@@ -353,7 +341,7 @@ impl AnalyzeJobs {
                     Ok(true) => return Some(outcome),
                     Ok(false) => {
                         tracing::info!(end_block = end.number, "analyze_result_reorged");
-                        self.forget(&key, end);
+                        self.forget(&key, run_id);
                         work = unused;
                     }
                     Err(err) => return Some(AnalyzeOutcome::from(err)),
@@ -372,15 +360,15 @@ impl AnalyzeJobs {
         }
     }
 
-    /// Drops the retained result for `key`, unless a newer run already replaced it.
-    fn forget(&self, key: &AnalyzeJobKey, end: EndBlock) {
+    /// Drops the result of run `run_id`, but not one that a newer run left for `key` since.
+    fn forget(&self, key: &AnalyzeJobKey, run_id: u64) {
         let mut jobs = self.shared.jobs.lock();
         if jobs
-            .finished_index
+            .finished
             .get(key)
-            .is_some_and(|finished| finished.end == end)
+            .is_some_and(|finished| finished.run_id == run_id)
         {
-            jobs.forget_finished(key);
+            jobs.drop_finished(key);
         }
     }
 
@@ -392,14 +380,20 @@ impl AnalyzeJobs {
         let (listing, outcome) = {
             let mut jobs = self.shared.jobs.lock();
             jobs.drop_expired(limits.result_ttl);
-            if let Some(finished) = jobs.finished_index.get(&key) {
-                return Admission::Finished(Bytes::clone(&finished.body), finished.end, work);
+            if let Some(&FinishedJob {
+                ref body,
+                end,
+                run_id,
+            }) = jobs.finished.get(&key)
+            {
+                let body = Bytes::clone(body);
+                return Admission::Finished(FinishedJob { body, end, run_id }, work);
             }
             if let Some(job) = jobs.running.get(&key) {
                 // In this order: the job can wake at once and must then already see this request.
                 let outcome = job.outcome.subscribe();
                 job.joined.notify_one();
-                return Admission::Joined(outcome, work);
+                return Admission::Joined(outcome, job.run_id, work);
             }
             let of_session = jobs
                 .running
@@ -413,7 +407,10 @@ impl AnalyzeJobs {
             }
 
             let (sender, outcome) = watch::channel(None);
+            let run_id = jobs.next_run_id;
+            jobs.next_run_id = run_id.wrapping_add(1);
             let job = Arc::new(Job {
+                run_id,
                 outcome: sender,
                 joined: Notify::new(),
                 stop: Notify::new(),
@@ -434,25 +431,6 @@ async fn delivered(mut outcome: watch::Receiver<Option<AnalyzeOutcome>>) -> Opti
     done.as_ref().cloned()
 }
 
-impl Shared {
-    /// Stops every running job and forgets every result.
-    fn stop_all(&self) {
-        let (running, sweeper) = {
-            let mut jobs = self.jobs.lock();
-            jobs.finished.clear();
-            jobs.finished_index.clear();
-            jobs.finished_bytes = 0;
-            (std::mem::take(&mut jobs.running), jobs.sweeper.take())
-        };
-        for job in running.values() {
-            job.stop.notify_one();
-        }
-        if let Some(sweeper) = sweeper {
-            sweeper.abort();
-        }
-    }
-}
-
 /// See [`AnalyzeJobs::serve`].
 #[must_use]
 pub(crate) struct ServingJobs {
@@ -461,13 +439,11 @@ pub(crate) struct ServingJobs {
 
 impl Drop for ServingJobs {
     fn drop(&mut self) {
-        let last = {
-            let mut jobs = self.shared.jobs.lock();
-            jobs.servers = jobs.servers.saturating_sub(1);
-            jobs.servers == 0
-        };
-        if last {
-            self.shared.stop_all();
+        // Under one lock, so that a server that registers next finds the table already cleared.
+        let mut jobs = self.shared.jobs.lock();
+        jobs.servers = jobs.servers.saturating_sub(1);
+        if jobs.servers == 0 {
+            jobs.stop_all();
         }
     }
 }
@@ -481,7 +457,7 @@ struct Listing {
 }
 
 impl Listing {
-    /// Removes the entry and returns `true`, unless [`Shared::stop_all`] removed it before. By then
+    /// Removes the entry and returns `true`, unless [`Jobs::stop_all`] removed it before. By then
     /// a newer job can have the key.
     fn unlist(&self, jobs: &mut Jobs) -> bool {
         let own = jobs
@@ -536,12 +512,14 @@ fn publish(listing: &Listing, outcome: AnalyzeOutcome) {
         let mut jobs = shared.jobs.lock();
         let own = listing.unlist(&mut jobs);
         let kept = match &outcome {
-            AnalyzeOutcome::Body(body, end) if own => jobs.keep_finished(
-                *key,
-                Bytes::clone(body),
-                *end,
-                shared.limits.max_result_bytes,
-            ),
+            AnalyzeOutcome::Body(body, end) if own => {
+                let finished = FinishedJob {
+                    body: Bytes::clone(body),
+                    end: *end,
+                    run_id: job.run_id,
+                };
+                jobs.keep_finished(*key, finished, shared.limits.max_result_bytes)
+            }
             _ => false,
         };
         // A sweeper also counts as finished if its runtime is gone.
@@ -570,17 +548,21 @@ fn publish(listing: &Listing, outcome: AnalyzeOutcome) {
 }
 
 /// Frees each retained body when it expires, and returns once none is left.
+///
+/// If the runtime of this task ends while another one still serves the table, expired bodies stay
+/// in memory until the next request there, within `max_result_bytes`. They are never served:
+/// [`AnalyzeJobs::admit`] drops expired results first.
 async fn sweep_finished(shared: Arc<Shared>) {
     let ttl = shared.limits.result_ttl;
     loop {
         let remaining = {
             let mut jobs = shared.jobs.lock();
             jobs.drop_expired(ttl);
-            let Some(oldest) = jobs.finished.front() else {
+            let Some((_, finished_at)) = jobs.expiry.front() else {
                 jobs.sweeper = None;
                 return;
             };
-            ttl.saturating_sub(oldest.finished_at.elapsed())
+            ttl.saturating_sub(finished_at.elapsed())
         };
         tokio::time::sleep(remaining).await;
     }
@@ -624,7 +606,6 @@ mod tests {
     const END: EndBlock = EndBlock {
         number: 7,
         hash: B256::repeat_byte(7),
-        timestamp: 70,
     };
 
     impl AnalyzeJobs {
@@ -916,7 +897,7 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let kept = |to| {
             let jobs = jobs.shared.jobs.lock();
-            jobs.finished.iter().any(|f| f.key == key("a", to))
+            jobs.finished.contains_key(&key("a", to))
         };
         for (to, len) in [(1, 40), (2, 40), (3, 40)] {
             let bytes = CHUNK.get(..len).expect("within chunk");
@@ -970,7 +951,7 @@ mod tests {
             jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
             async {
                 settle().await;
-                jobs.shared.stop_all();
+                jobs.shared.jobs.lock().stop_all();
             }
         );
         assert_eq!(aborted, None);
@@ -1000,14 +981,14 @@ mod tests {
         {
             let table = jobs.shared.jobs.lock();
             assert_eq!(table.finished.len(), 64);
-            assert_eq!(table.finished_index.len(), 64);
+            assert_eq!(table.expiry.len(), 64);
             assert_eq!(table.finished_bytes, 512);
             for evicted in 0u64..192 {
-                assert!(!table.finished_index.contains_key(&key("scale", evicted)));
+                assert!(!table.finished.contains_key(&key("scale", evicted)));
             }
             for retained in 192u64..256 {
                 let entry = table
-                    .finished_index
+                    .finished
                     .get(&key("scale", retained))
                     .expect("retained key present in O(1) index");
                 assert_eq!(entry.body.as_ref(), &retained.to_le_bytes());
@@ -1032,24 +1013,30 @@ mod tests {
         {
             let mut table = jobs.shared.jobs.lock();
             let dup_key = key("scale", 200);
-            assert!(table.keep_finished(dup_key, Bytes::from_static(&[0xAB; 16]), END, 512));
-            let live_sum: usize = table.finished_index.values().map(|e| e.body.len()).sum();
+            let replacement = FinishedJob {
+                body: Bytes::from_static(&[0xAB; 16]),
+                end: END,
+                run_id: 1_000,
+            };
+            assert!(table.keep_finished(dup_key, replacement, 512));
+            assert_eq!(table.expiry.len(), table.finished.len());
+            let live_sum: usize = table.finished.values().map(|e| e.body.len()).sum();
             assert_eq!(table.finished_bytes, live_sum);
             assert!(table.finished_bytes <= 512);
             // Drain queue completely and confirm both index and byte counter reach zero.
-            while !table.finished.is_empty() {
+            while !table.expiry.is_empty() {
                 table.drop_oldest_finished();
             }
-            assert!(table.finished_index.is_empty());
+            assert!(table.finished.is_empty());
             assert_eq!(table.finished_bytes, 0);
         }
 
         // `stop_all` clears both queue and O(1) index cleanly.
         let _ = jobs.ask(key("a", 1), async { body(b"keep") }).await;
-        jobs.shared.stop_all();
+        jobs.shared.jobs.lock().stop_all();
         let table = jobs.shared.jobs.lock();
         assert!(table.finished.is_empty());
-        assert!(table.finished_index.is_empty());
+        assert!(table.expiry.is_empty());
         assert_eq!(table.finished_bytes, 0);
     }
 
@@ -1072,7 +1059,7 @@ mod tests {
         assert_eq!(ask(true, b"unused").await, Some(body(b"new")));
         assert_eq!(work.counts(), (2, 2, 0));
         let table = jobs.shared.jobs.lock();
-        assert_eq!((table.finished_index.len(), table.finished_bytes), (1, 3));
+        assert_eq!((table.expiry.len(), table.finished_bytes), (1, 3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1112,16 +1099,34 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_late_verdict_on_an_old_result_leaves_its_replacement_alone() {
         let jobs = AnalyzeJobs::new(limits());
-        let replacement = EndBlock {
-            hash: B256::repeat_byte(8),
-            ..END
+        let _ = jobs.ask(key("a", 9), async { body(b"old") }).await;
+        // While this request checks the old result, another one replaces it. The chain went back
+        // and forth, so that both end at the same block.
+        let still_ends_at = |_| async {
+            if jobs.shared.jobs.lock().next_run_id == 1 {
+                jobs.shared.jobs.lock().drop_finished(&key("a", 9));
+                let _ = jobs.ask(key("a", 9), async { body(b"new") }).await;
+                return Ok(false);
+            }
+            Ok(true)
         };
-        let outcome = AnalyzeOutcome::Body(Bytes::from_static(b"new"), replacement);
-        let _ = jobs.ask(key("a", 9), async { outcome }).await;
-        jobs.forget(&key("a", 9), END);
-        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 3);
-        jobs.forget(&key("a", 9), replacement);
-        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 0);
+        let served = jobs
+            .run(key("a", 9), async { body(b"third") }, still_ends_at)
+            .await;
+        assert_eq!(served, Some(body(b"new")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidated_results_leave_nothing_behind() {
+        let jobs = AnalyzeJobs::new(limits());
+        for _ in 0..5 {
+            let work = async { body(b"x") };
+            let _ = jobs
+                .run(key("a", 9), work, |_| std::future::ready(Ok(false)))
+                .await;
+            let table = jobs.shared.jobs.lock();
+            assert_eq!((table.finished.len(), table.expiry.len()), (1, 1));
+        }
     }
 
     /// Records how many requests a job had at the moment it was woken.
@@ -1162,6 +1167,7 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let shared = Arc::clone(&jobs.shared);
         let job = Arc::new(Job {
+            run_id: 0,
             outcome: watch::channel(None).0,
             joined: Notify::new(),
             stop: Notify::new(),
@@ -1222,7 +1228,7 @@ mod tests {
             let successor = Arc::clone(&successor);
             async move {
                 // Everything here happens in the poll that also completes the old job.
-                jobs.shared.stop_all();
+                jobs.shared.jobs.lock().stop_all();
                 let mut ask = pin!(jobs.ask(key("a", 9), successor.run(body(b"new"))));
                 assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
                 body(b"old")
@@ -1252,6 +1258,33 @@ mod tests {
         settle().await;
         assert_eq!(work.counts(), (1, 0, 1));
         assert!(jobs.shared.jobs.lock().running.is_empty());
+    }
+
+    #[test]
+    fn the_table_is_never_seen_without_servers_but_with_jobs() {
+        let runtime = current_thread_runtime();
+        let _runtime = runtime.enter();
+        let stop = AtomicBool::new(false);
+        let jobs = AnalyzeJobs::new(limits());
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let mut torn = 0_usize;
+                while !stop.load(Ordering::SeqCst) {
+                    let table = jobs.shared.jobs.lock();
+                    if table.servers == 0 && !table.running.is_empty() {
+                        torn = torn.saturating_add(1);
+                    }
+                }
+                torn
+            });
+            for _ in 0..20_000 {
+                let serving = jobs.serve();
+                let _ = jobs.admit(key("a", 9), Box::pin(std::future::pending()));
+                drop(serving);
+            }
+            stop.store(true, Ordering::SeqCst);
+            assert_eq!(observer.join().expect("observer"), 0);
+        });
     }
 
     #[tokio::test(start_paused = true)]
@@ -1301,5 +1334,23 @@ mod tests {
                 .await
                 .expect("a sweeper in the new runtime");
         });
+    }
+
+    #[test]
+    fn any_later_request_frees_expired_results_of_an_ended_runtime() {
+        let ttl = Duration::from_millis(5);
+        let jobs = AnalyzeJobs::new(AnalyzeJobLimits {
+            result_ttl: ttl,
+            ..limits()
+        });
+        let _ = current_thread_runtime()
+            .block_on(async { jobs.ask(key("a", 1), async { body(b"x") }).await });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 1);
+        current_thread_runtime().block_on(async {
+            sleep(ttl).await;
+            // This one leaves no result itself.
+            let _ = jobs.ask(key("a", 2), async { failure() }).await;
+        });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 0);
     }
 }
