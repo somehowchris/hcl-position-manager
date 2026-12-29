@@ -12,6 +12,7 @@
 //!    zero-log silent-write transactions targeting watched pools, proving `MAX_CH3_TXS_PER_BLOCK`
 //!    (`32`) selective `evm2` replay cap + `W9251` shedding stays strictly under `< 20 ms` Base /
 //!    `< 50 ms` L1 SLOs.
+//! 4. `batch_admission_25k`: admit new pools across the inline token lookup boundary.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::arithmetic_side_effects)]
@@ -93,8 +94,9 @@ fn build_base_denim_25k_snapshot(
     block_number: u64,
     block_hash: B256,
     timestamp: u64,
+    num_tokens: u32,
 ) -> PoolSnapshot {
-    let tokens: Vec<TokenMeta> = (0..NUM_TOKENS)
+    let tokens: Vec<TokenMeta> = (0..num_tokens)
         .map(|i| TokenMeta {
             address: AddressBytes::from(token_address(i)),
             decimals: 18,
@@ -112,7 +114,7 @@ fn build_base_denim_25k_snapshot(
     for p in 0..NUM_POOLS {
         let t0 = TokenId(p % 8);
         let t1 = TokenId(
-            p.checked_rem(NUM_TOKENS.saturating_sub(1))
+            p.checked_rem(num_tokens.saturating_sub(1))
                 .unwrap_or(0)
                 .saturating_add(1),
         );
@@ -124,7 +126,7 @@ fn build_base_denim_25k_snapshot(
         });
     }
     let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
-    let csr = PoolGraphCsr::build(NUM_TOKENS, &slices, locators).expect("build 25k CSR");
+    let csr = PoolGraphCsr::build(num_tokens, &slices, locators).expect("build 25k CSR");
     let mut bitmaps = PoolBitmaps::from_csr(&csr);
     bitmaps.liquid_tier_pools.insert_range(0..NUM_POOLS);
     bitmaps.touching_hubs.insert_range(0..NUM_POOLS);
@@ -304,7 +306,8 @@ fn bench_indexer(c: &mut Criterion) {
     // 1. 25,000-pool Base Denim 200ms block: 3-Channel extract + in-memory
     //    Tier-A materialization + ReversibleBlockDelta construction
     // ------------------------------------------------------------------------
-    let mut snap_mem = build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts);
+    let mut snap_mem =
+        build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts, NUM_TOKENS);
     let extractor = ThreeChannelExtractor::new(Chain::Base);
     let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
     for p in 0..MUTATED_POOLS_PER_BLOCK {
@@ -399,7 +402,8 @@ fn bench_indexer(c: &mut Criterion) {
             1,
         );
     }
-    let baseline_25k = build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts);
+    let baseline_25k =
+        build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts, NUM_TOKENS);
     let mut engine = ExExIndexerEngine::open(
         cfg,
         baseline_25k,
@@ -497,7 +501,7 @@ fn bench_indexer(c: &mut Criterion) {
         );
     }
     let group_baseline_25k =
-        build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts);
+        build_base_denim_25k_snapshot(BASE_GENESIS_BLOCK, genesis_hash, base_ts, NUM_TOKENS);
     let mut group_engine = ExExIndexerEngine::open(
         group_cfg,
         group_baseline_25k,
@@ -619,5 +623,85 @@ fn bench_indexer(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_indexer);
+fn bench_batch_admission(c: &mut Criterion) {
+    use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+    use hpm_exex_indexer::discovery::{SAFETY_FLAGS_ALL_CLEAN, pool_kind_to_u8};
+    use hpm_exex_indexer::{
+        DiscoveredEntityRecord, DiscoveredPoolParams, InitialLiquidity, build_pool_addr_index,
+    };
+
+    const TOKEN_COUNT: u32 = 25_000;
+    let mut group = c.benchmark_group("hpm_exex_indexer/batch_admission_25k");
+    group.sample_size(20);
+    let snapshot = build_base_denim_25k_snapshot(
+        BASE_GENESIS_BLOCK,
+        block_hash_for(BASE_GENESIS_BLOCK),
+        BASE_DENIM_TIMESTAMP.saturating_add(3_600),
+        TOKEN_COUNT,
+    );
+    let index = build_pool_addr_index(&snapshot);
+    for (case, count) in [("tail_16", 16), ("mixed_16", 16), ("tail_17", 17)] {
+        let records: Vec<_> = (0..count)
+            .map(|i: u32| {
+                let offset = i.saturating_mul(2);
+                let (a, b) = if case == "mixed_16" {
+                    (TOKEN_COUNT.saturating_add(offset), offset.saturating_add(1))
+                } else {
+                    (
+                        TOKEN_COUNT.saturating_sub(offset).saturating_sub(1),
+                        TOKEN_COUNT.saturating_sub(offset).saturating_sub(2),
+                    )
+                };
+                DiscoveredEntityRecord {
+                    chain_id: Chain::Base.chain_id().0,
+                    block_number: BASE_GENESIS_BLOCK.saturating_add(1),
+                    block_hash: block_hash_for(BASE_GENESIS_BLOCK.saturating_add(1)).into(),
+                    tx_hash: B256Bytes([0x22; 32]),
+                    codehash: B256Bytes([0x33; 32]),
+                    impl_address: None,
+                    impl_codehash: None,
+                    safety_flags: SAFETY_FLAGS_ALL_CLEAN,
+                    entity: DiscoveredEntityKind::AmmPool {
+                        address: pool_address(NUM_POOLS.saturating_add(i)).into(),
+                        pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV2),
+                        singleton_pool_id: None,
+                        tokens: vec![token_address(a).into(), token_address(b).into()],
+                        wire_abi: 1,
+                        trust_tier: DiscoveryTrustTier::RegistryVerified,
+                    },
+                    pool_params: DiscoveredPoolParams {
+                        fee_ppm: Some(3_000),
+                        token0_decimals: Some(6),
+                        ..DiscoveredPoolParams::default()
+                    },
+                }
+            })
+            .collect();
+        let refs: Vec<_> = records.iter().map(|r| (r, None)).collect();
+        group.bench_function(case, |b| {
+            b.iter_batched_ref(
+                || (snapshot.clone(), index.clone()),
+                |(snap, idx)| {
+                    let ids = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+                        snap,
+                        &refs,
+                        InitialLiquidity::NonZero,
+                        idx,
+                    )
+                    .expect("admit batch");
+                    assert_eq!(
+                        ids.len(),
+                        refs.len(),
+                        "every benchmark pool must be admitted"
+                    );
+                    ids
+                },
+                criterion::BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_indexer, bench_batch_admission);
 criterion_main!(benches);

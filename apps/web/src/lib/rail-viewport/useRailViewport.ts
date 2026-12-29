@@ -46,10 +46,10 @@ export interface UseRailViewportOptions extends ViewportOptions {
   /**
    * Optional imperative frame callback invoked whenever the live GPU transform
    * updates (coalesced via `requestAnimationFrame` during pointer drag, immediate
-   * on gesture end / zoom / programmatic moves). Allows consumers to update
-   * compositor-only overlays (e.g. sticky lane labels) with zero React re-renders.
+   * on gesture end / zoom / programmatic moves). On resize the same callback
+   * receives the new stage width, avoiding layout reads during a drag.
    */
-  readonly onLiveTransform?: (state: ViewportState) => void;
+  readonly onLiveTransform?: (state: ViewportState, resizedWidth?: number) => void;
   /**
    * Optional callback invoked once a drag gesture ends or a non-drag viewport
    * transition settles (zoom, reset, fitBounds, revealBounds, keyboard pan).
@@ -184,6 +184,9 @@ export function useRailViewport(options: UseRailViewportOptions = {}): UseRailVi
           const h = Math.round(entry.contentRect.height);
           if (w > 0 && h > 0) {
             containerSizeRef.current = { width: w, height: h };
+            if (controllerRef.current) {
+              onLiveTransformRef.current?.(controllerRef.current.getState(), w);
+            }
           }
         });
         ro.observe(container);

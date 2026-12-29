@@ -1144,6 +1144,18 @@ pub const fn across_refund_event_topics() -> [B256; 2] {
     ]
 }
 
+/// Returns the canonical topic0 hash for Across v3 `ClaimedRelayerRefund`.
+#[must_use]
+pub(crate) const fn across_claimed_relayer_refund_topic() -> B256 {
+    raw_sol::ClaimedRelayerRefund::SIGNATURE_HASH
+}
+
+/// Returns the canonical topic0 hash for Across v3 `ExecutedRelayerRefundRoot`.
+#[must_use]
+pub(crate) const fn across_executed_relayer_refund_root_topic() -> B256 {
+    raw_sol::ExecutedRelayerRefundRoot::SIGNATURE_HASH
+}
+
 /// Decodes either `FilledV3Relay` or `FilledRelay` from an RPC log.
 ///
 /// # Errors
@@ -1494,6 +1506,91 @@ pub fn compute_cctp_v2_body_correlation(
     w.finalize()
 }
 
+/// Zero-hash decoded CCTP v2 `MessageReceived` header + raw `messageBody` payload.
+pub(crate) struct DecodedCctpMessageReceivedRaw<'a> {
+    pub(crate) source_domain: u32,
+    pub(crate) nonce: B256,
+    pub(crate) finality_threshold_executed: u32,
+    pub(crate) body: std::borrow::Cow<'a, [u8]>,
+}
+
+/// Decodes CCTP v2 `MessageReceived` log with identical ABI validation to
+/// [`decode_cctp_message_received`] without eagerly hashing `messageBody`.
+pub(crate) fn decode_cctp_message_received_raw<'a>(
+    topics: &[B256],
+    data: &'a [u8],
+) -> Result<DecodedCctpMessageReceivedRaw<'a>, BridgeError> {
+    if let [sig, _caller, nonce, finality_topic] = topics
+        && *sig == raw_sol::MessageReceived::SIGNATURE_HASH
+        && let Some(source_domain) = abi_u32(data, 0)
+        && let Some(_sender) = abi_word(data, 32)
+        && let Some(finality_threshold_executed) = abi_u32_from_word(&finality_topic.0)
+        && let Some(body) = abi_bytes_slice(data, 0, 64)
+    {
+        return Ok(DecodedCctpMessageReceivedRaw {
+            source_domain,
+            nonce: *nonce,
+            finality_threshold_executed,
+            body: std::borrow::Cow::Borrowed(body),
+        });
+    }
+    let ev =
+        raw_sol::MessageReceived::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
+            BridgeError::AbiDecode {
+                protocol: BridgeProtocol::CctpV2,
+                detail: e.to_string().into(),
+            }
+        })?;
+    Ok(DecodedCctpMessageReceivedRaw {
+        source_domain: ev.sourceDomain,
+        nonce: ev.nonce,
+        finality_threshold_executed: ev.finalityThresholdExecuted,
+        body: std::borrow::Cow::Owned(ev.messageBody.into()),
+    })
+}
+
+/// Evaluates whether a decoded CCTP v2 `MessageReceived` `body` matches `expected_nonce` under
+/// either canonical immutable BLAKE3 correlation or legacy Keccak-256 fallback correlation,
+/// computing Keccak-256 hashes lazily only when the immutable check does not match.
+#[must_use]
+pub(crate) fn cctp_message_received_body_matches_correlation(
+    source_domain: u32,
+    expected_dst_domain: u32,
+    expected_recipient: Address,
+    expected_nonce: B256,
+    body: &[u8],
+) -> bool {
+    const ZERO_64: [u8; 64] = [0u8; 64];
+    let burn_mint_recipient = decode_cctp_v2_burn_mint_recipient(body);
+    if burn_mint_recipient == Some(expected_recipient)
+        && hash_cctp_v2_immutable_burn_body(body).is_some_and(|body_hash| {
+            compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, body_hash)
+                == expected_nonce
+        })
+    {
+        return true;
+    }
+    if burn_mint_recipient.is_some_and(|rcpt| rcpt != expected_recipient) {
+        return false;
+    }
+    let message_body_hash = alloy_primitives::keccak256(body);
+    if !message_body_hash.is_zero()
+        && compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, message_body_hash)
+            == expected_nonce
+    {
+        return true;
+    }
+    if body.len() >= CCTP_V2_BURN_MESSAGE_MIN_LEN
+        && body.get(CCTP_V2_BURN_IMMUTABLE_PREFIX_END..CCTP_V2_BURN_MESSAGE_MIN_LEN)
+            != Some(ZERO_64.as_slice())
+        && let Some(legacy_hash) = hash_cctp_v2_legacy_source_burn_body(body)
+    {
+        return compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, legacy_hash)
+            == expected_nonce;
+    }
+    false
+}
+
 /// Decodes CCTP v2 `MessageReceived` log.
 ///
 /// # Errors
@@ -1503,32 +1600,12 @@ pub fn decode_cctp_message_received(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedCctpMessageReceived, BridgeError> {
-    if let [sig, _caller, nonce, finality_topic] = topics
-        && *sig == raw_sol::MessageReceived::SIGNATURE_HASH
-        && let Some(source_domain) = abi_u32(data, 0)
-        && let Some(_sender) = abi_word(data, 32)
-        && let Some(finality_threshold_executed) = abi_u32_from_word(&finality_topic.0)
-        && let Some(body) = abi_bytes_slice(data, 0, 64)
-    {
-        return Ok(build_decoded_cctp_message_received(
-            source_domain,
-            *nonce,
-            finality_threshold_executed,
-            body,
-        ));
-    }
-    let ev =
-        raw_sol::MessageReceived::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
-            BridgeError::AbiDecode {
-                protocol: BridgeProtocol::CctpV2,
-                detail: e.to_string().into(),
-            }
-        })?;
+    let raw = decode_cctp_message_received_raw(topics, data)?;
     Ok(build_decoded_cctp_message_received(
-        ev.sourceDomain,
-        ev.nonce,
-        ev.finalityThresholdExecuted,
-        ev.messageBody.as_ref(),
+        raw.source_domain,
+        raw.nonce,
+        raw.finality_threshold_executed,
+        raw.body.as_ref(),
     ))
 }
 
@@ -2407,6 +2484,67 @@ pub fn decode_relay_native_solver_call(
             return None;
         }
         return Some((ev.to, ev.amount));
+    }
+    None
+}
+
+/// Decodes Relay `SolverCallExecuted` for a native ETH transfer using loop-hoisted
+/// `expected_recipient` and `expected_v3_hash = keccak256(expected_request_id)`, rejecting
+/// non-matching recipients in 20 bytes without per-log hashing or ABI decoding.
+#[must_use]
+pub(crate) fn match_relay_native_solver_call_prehashed(
+    topics: &[B256],
+    data: &[u8],
+    expected_recipient: Address,
+    expected_request_id: B256,
+    expected_v3_hash: B256,
+) -> Option<U256> {
+    if expected_request_id.is_zero() {
+        return None;
+    }
+    let sig_topic = *topics.first()?;
+    if sig_topic == raw_sol::SolverCallExecuted::SIGNATURE_HASH {
+        if topics.len() == 1 && data.get(12..32) != Some(expected_recipient.as_slice()) {
+            return None;
+        }
+        if let Some((to, call, amount)) = try_decode_relay_solver_call_v2_fields(topics, data) {
+            if to != expected_recipient
+                || amount.is_zero()
+                || call != expected_request_id.as_slice()
+            {
+                return None;
+            }
+            return Some(amount);
+        }
+        let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.to != expected_recipient
+            || ev.amount.is_zero()
+            || ev.data.as_ref() != expected_request_id.as_slice()
+        {
+            return None;
+        }
+        return Some(ev.amount);
+    }
+    if sig_topic == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH {
+        if topics.len() == 1 && data.get(12..32) != Some(expected_recipient.as_slice()) {
+            return None;
+        }
+        if let [_] = topics
+            && let Some(to) = abi_address(data, 0)
+            && let Some(data_hash) = abi_b256(data, 32)
+            && let Some(amount) = abi_u256(data, 64)
+        {
+            if to != expected_recipient || amount.is_zero() || data_hash != expected_v3_hash {
+                return None;
+            }
+            return Some(amount);
+        }
+        let ev =
+            relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.to != expected_recipient || ev.amount.is_zero() || ev.dataHash != expected_v3_hash {
+            return None;
+        }
+        return Some(ev.amount);
     }
     None
 }

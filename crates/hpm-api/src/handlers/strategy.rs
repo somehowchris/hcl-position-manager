@@ -175,8 +175,7 @@ fn compile_and_cache_json(
                 })
             };
             let resp_m = CompileResponse::from_outcome(&outcome, src, rendered);
-            let bytes =
-                serde_json::to_vec(&resp_m).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+            let bytes = CachedCompileArtifact::miette_bytes(&resp_m);
             return state.attach_compile_miette_json(&cache_key, bytes);
         }
         return Bytes::clone(&existing.response_no_miette_json);
@@ -1821,14 +1820,9 @@ pub async fn post_diff(
             Option<DiagnosticEnvelopeDto>,
         ) = if let Some(ref key) = cache_key
             && let Some(cached) = worker_state.get_cached_compile(key)
-            && !cached.has_errors
-            && let Some(prog) = cached.program.as_ref()
+            && let Some((prog, response)) = cached.diff_inputs()
         {
-            (
-                Arc::clone(prog),
-                Some(Arc::clone(&cached.response_no_miette)),
-                None,
-            )
+            (prog, Some(response), None)
         } else {
             let outcome = if req.input_bindings.is_empty() {
                 compile_str(
@@ -1883,7 +1877,7 @@ pub async fn post_diff(
                     bindings_bytes,
                     MietteRenderMode::Disabled,
                 ));
-                let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
+                let Some((prog, resp_arc)) = artifact.diff_inputs() else {
                     return Err(ApiError::Unprocessable {
                         diag_code: DiagCode::E0001,
                         title: "HCL Compilation Produced No Program",
@@ -1893,7 +1887,6 @@ pub async fn post_diff(
                         diagnostics: Vec::new(),
                     });
                 };
-                let resp_arc = Arc::clone(&artifact.response_no_miette);
                 let _ = worker_state.insert_cached_compile(key, artifact);
                 (prog, Some(resp_arc), None)
             } else {

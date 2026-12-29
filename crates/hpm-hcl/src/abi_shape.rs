@@ -978,7 +978,7 @@ pub fn encode_value(value: &AbiValue, shape: &AbiShape) -> Result<DynSolValue, A
 /// position, each argument with [`encode_value`]'s rules).
 ///
 /// Validates all arguments and precomputes the exact encoded size (plus named-tuple field
-/// permutations) in one zero-copy pass over a precompiled [`ShapePlan`], then allocates a single
+/// permutations) in one zero-copy pass over a precompiled `ShapePlan`, then allocates a single
 /// zero-initialized output buffer starting with `selector` and writes ABI words directly.
 ///
 /// # Errors

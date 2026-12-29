@@ -91,8 +91,16 @@ const VERIFIED_CODEHASHES_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'sta
 
 /// `(chain_id, pool_key_address) -> rkyv PoolVenueMeta` for durable 29-protocol venue metadata
 /// discovered alongside pool seeds (archived using `ProtocolIdRkyv`).
+const DISCOVERED_VENUE_META_NAME: &str = "discovered_venue_meta";
 const DISCOVERED_VENUE_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
-    TableDefinition::new("discovered_venue_meta");
+    TableDefinition::new(DISCOVERED_VENUE_META_NAME);
+// redb gives &[u8; N] the same encoding and ordering as [u8; N]. Borrow the key
+// during scans to avoid allocating a temporary Vec for every owned array decode.
+const DISCOVERED_VENUE_META_SCAN: TableDefinition<
+    'static,
+    (u64, &'static [u8; 20]),
+    &'static [u8],
+> = TableDefinition::new(DISCOVERED_VENUE_META_NAME);
 
 /// `meta_key -> u32` schema/format version metadata for snapshot migration.
 const STORE_SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
@@ -1745,6 +1753,57 @@ pub struct CachedTimestampBracket {
     pub upper: Option<SnapshotHeader>,
 }
 
+/// Route-local index of matching redb keys. Each list follows the seed table's
+/// iteration order. Never retain a payload or a row matching only the union.
+pub(crate) struct RouteSeedScan {
+    union: std::collections::BTreeSet<[u8; 20]>,
+    keys: BTreeMap<std::collections::BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
+    generation: Option<(Chain, u64, Arc<()>)>,
+}
+
+impl RouteSeedScan {
+    pub(crate) fn new(scopes: impl Iterator<Item = std::collections::BTreeSet<Address>>) -> Self {
+        let mut union = std::collections::BTreeSet::new();
+        let mut keys = BTreeMap::new();
+        for scope in scopes {
+            let tokens: std::collections::BTreeSet<_> =
+                scope.into_iter().map(Address::into_array).collect();
+            union.extend(&tokens);
+            keys.insert(tokens, Vec::new());
+        }
+        Self {
+            union,
+            keys,
+            generation: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        archived: &ArchivedPersistedDiscoveredPool,
+        key: [u8; 32],
+        remaining: &mut usize,
+    ) {
+        if self.keys.is_empty()
+            || !IndexerStore::archived_seed_touches_pair(&archived.seed, &self.union)
+        {
+            return;
+        }
+        for (scope, keys) in &mut self.keys {
+            if IndexerStore::archived_seed_touches_pair(&archived.seed, scope) {
+                if *remaining == 0 {
+                    // Dense true hits (e.g. shared hubs) can fan out to every pair.
+                    // Disable reuse for the rest of this route, never truncate a result.
+                    self.keys.clear();
+                    return;
+                }
+                *remaining -= 1;
+                keys.push(key);
+            }
+        }
+    }
+}
+
 /// One read snapshot for the synchronous checkpoint preflight. Its headers still need live
 /// canonicality checks before use.
 pub(crate) struct CheckpointCacheRead {
@@ -1785,6 +1844,8 @@ pub struct IndexerStore {
     in_memory: bool,
     journal: RedbJournal,
     meta_db: Database,
+    /// All changes to `DISCOVERED_POOL_SEEDS_TABLE` must use `commit_seed_write`.
+    seed_generation: SyncMutex<Arc<()>>,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
@@ -1862,11 +1923,14 @@ impl IndexerStore {
             in_memory: true,
             journal,
             meta_db,
+            seed_generation: SyncMutex::default(),
             active_snapshots: scc::HashMap::new(),
             chain_sync_locks: scc::HashMap::new(),
             chain_publish_locks: scc::HashMap::new(),
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
+            durable_snapshots: scc::HashMap::new(),
+            journal_windows: scc::HashMap::new(),
         })
     }
 
@@ -1909,6 +1973,7 @@ impl IndexerStore {
             in_memory: false,
             journal,
             meta_db,
+            seed_generation: SyncMutex::default(),
             active_snapshots,
             chain_sync_locks,
             chain_publish_locks,
@@ -1945,6 +2010,18 @@ impl IndexerStore {
             .commit()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
         Ok(())
+    }
+
+    // Invalidate even on a failed commit. Readers that overlap the commit
+    // simply take an independent redb snapshot without reusing or saving keys.
+    fn commit_seed_write(
+        &self,
+        txn: redb::WriteTransaction,
+        ctx: &str,
+    ) -> Result<(), IndexerError> {
+        let mut generation = self.seed_generation.lock();
+        *generation = Arc::new(());
+        self.commit_durable_meta_write(txn, ctx)
     }
 
     fn commit_durable_meta_write(
@@ -2442,7 +2519,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        self.commit_durable_meta_write(write_txn, "commit chain reset txn")?;
+        self.commit_seed_write(write_txn, "commit chain reset txn")?;
 
         // 3. Clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`, `ts_to_block`,
         //    `generations`) for `chain` in ONE ACID write transaction LAST.
@@ -2545,7 +2622,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        self.commit_durable_meta_write(write_txn, "commit orphan discovery purge txn")?;
+        self.commit_seed_write(write_txn, "commit orphan discovery purge txn")?;
         Ok(())
     }
 
@@ -3030,7 +3107,7 @@ impl IndexerStore {
     ///   `RedbJournal`, log watermarks, or pending chain reset markers.
     /// - Callers buffer fetched headers, proven timestamp resolutions, and checkpoints in memory
     ///   and invoke this method ONLY after the live `R2-M6` canonicality barrier succeeds.
-    /// - Commits via [`Self::commit_durable_meta_write`] (`Durability::Immediate`), guaranteeing
+    /// - Commits via `Self::commit_durable_meta_write` (`Durability::Immediate`), guaranteeing
     ///   all-or-nothing rollback on abort/crash, zero orphaned secondary-index entries, and
     ///   promoting any earlier [`redb::Durability::None`] ephemeral cache writes in the same sync.
     ///
@@ -3957,7 +4034,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        self.commit_durable_meta_write(write_txn, "commit discovered pools")
+        self.commit_seed_write(write_txn, "commit discovered pools")
     }
 
     /// Loads all persisted discovered pool seed records for `chain`.
@@ -3979,6 +4056,7 @@ impl IndexerStore {
                 IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
             })?;
         let mut out = Vec::new();
+        let mut scratch = AlignedVec::<16>::new();
         for entry in table
             .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
@@ -3986,7 +4064,7 @@ impl IndexerStore {
             let (_, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
             })?;
-            out.push(decode_discovered_pool(v.value())?);
+            out.push(decode_discovered_pool_with_buf(v.value(), &mut scratch)?);
         }
         Ok(out)
     }
@@ -4068,6 +4146,7 @@ impl IndexerStore {
             IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
         })?;
         let mut out = Vec::new();
+        let mut scratch = AlignedVec::<16>::new();
         for entry in table
             .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered tokens: {e}"))))?
@@ -4075,7 +4154,7 @@ impl IndexerStore {
             let (_, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered tokens: {e}")))
             })?;
-            out.push(decode_discovered_token(v.value())?);
+            out.push(decode_discovered_token_with_buf(v.value(), &mut scratch)?);
         }
         Ok(out)
     }
@@ -4201,6 +4280,7 @@ impl IndexerStore {
         chain: Chain,
         max_block: u64,
         target_tokens: &std::collections::BTreeSet<Address>,
+        scan: Option<&SyncMutex<RouteSeedScan>>,
     ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
         if target_tokens.len() < 2 {
             return Ok(Vec::new());
@@ -4208,9 +4288,13 @@ impl IndexerStore {
         let target_bytes: std::collections::BTreeSet<[u8; 20]> =
             target_tokens.iter().map(|addr| addr.into_array()).collect();
         let cid = chain.chain_id().0;
+        // Couple the generation to this exact read transaction. Release the
+        // guard before opening tables, scanning, or polling another future.
+        let generation = scan.and_then(|_| self.seed_generation.try_lock());
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin discovered pools read: {e}")))
         })?;
+        let generation = generation.map(|guard| Arc::clone(&guard));
         let table = read_txn
             .open_table(DISCOVERED_POOL_SEEDS_TABLE)
             .map_err(|e| {
@@ -4218,11 +4302,50 @@ impl IndexerStore {
             })?;
         let mut out = Vec::new();
         let mut aligned = AlignedVec::<16>::new();
+        let mut shared = scan.zip(generation).and_then(|(cache, current)| {
+            let scan = cache.try_lock()?;
+            scan.keys
+                .contains_key(&target_bytes)
+                .then_some((scan, current))
+        });
+        if let Some((scan, current)) = &mut shared {
+            if scan
+                .generation
+                .as_ref()
+                .is_some_and(|(chain_id, block, previous)| {
+                    *chain_id == chain && *block == max_block && Arc::ptr_eq(previous, current)
+                })
+                && let Some(keys) = scan.keys.get(&target_bytes)
+            {
+                for &key in keys {
+                    let value = table
+                        .get((cid, key))
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("get discovered pool: {e}")))
+                        })?
+                        .ok_or(IndexerError::Store(Cow::Borrowed(
+                            "missing discovered pool in current generation",
+                        )))?;
+                    out.push(decode_discovered_pool_with_buf(
+                        value.value(),
+                        &mut aligned,
+                    )?);
+                }
+                return Ok(out);
+            }
+            scan.generation = None;
+            for keys in scan.keys.values_mut() {
+                *keys = Vec::new();
+            }
+        }
+
+        // At most 512 KiB of key data (excluding spare capacity) across all scopes.
+        let mut remaining = 16_384;
         for entry in table
             .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
         {
-            let (_, v) = entry.map_err(|e| {
+            let (k, v) = entry.map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
             })?;
             aligned.clear();
@@ -4232,15 +4355,23 @@ impl IndexerStore {
                     .map_err(|e| {
                         IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
                     })?;
-            if archived.discovered_block.to_native() <= max_block
-                && Self::archived_seed_touches_pair(&archived.seed, &target_bytes)
-            {
+            if archived.discovered_block.to_native() > max_block {
+                continue;
+            }
+            if let Some((scan, _)) = &mut shared {
+                scan.record(archived, k.value().1, &mut remaining);
+            }
+            if Self::archived_seed_touches_pair(&archived.seed, &target_bytes) {
                 let rec = rkyv::deserialize::<PersistedDiscoveredPool, RkyvError>(archived)
                     .map_err(|e| {
                         IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
                     })?;
                 out.push(rec);
             }
+        }
+        // Publish only after validating the whole chain, including future rows.
+        if let Some((mut scan, current)) = shared {
+            scan.generation = Some((chain, max_block, current));
         }
         Ok(out)
     }
@@ -4291,10 +4422,7 @@ impl IndexerStore {
                 .insert((cid, key), raw)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert raw pool: {e}"))))?;
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit raw pool test write: {e}")))
-        })?;
-        Ok(())
+        self.commit_seed_write(write_txn, "commit raw pool test write")
     }
 
     #[cfg(test)]
@@ -4515,25 +4643,64 @@ impl IndexerStore {
         &self,
         chain: Chain,
     ) -> Result<BTreeMap<Address, PoolVenueMeta>, IndexerError> {
+        let mut out = BTreeMap::new();
+        self.scan_discovered_venue_meta(chain, |addr, meta| {
+            out.insert(addr, meta);
+        })?;
+        Ok(out)
+    }
+
+    /// Returns one metadata slot per cached seed, preserving misses and duplicate addresses.
+    /// Even if no seed has a fee-cap address, a cache hit must validate the entire chain.
+    pub(crate) fn load_pair_venue_meta(
+        &self,
+        chain: Chain,
+        addresses: impl ExactSizeIterator<Item = Option<Address>>,
+    ) -> Result<Vec<Option<PoolVenueMeta>>, IndexerError> {
+        let mut out = vec![None; addresses.len()];
+        let mut requested = Vec::with_capacity(addresses.len());
+        for (address, slot) in addresses.zip(&mut out) {
+            if let Some(addr) = address {
+                requested.push((addr, slot));
+            }
+        }
+        // Merge the sorted requests with redb's (chain, address) range in a single pass.
+        requested.sort_unstable_by_key(|&(addr, _)| addr);
+        let mut pending = requested.into_iter().peekable();
+        self.scan_discovered_venue_meta(chain, |addr, meta| {
+            while let Some((wanted, slot)) = pending.next_if(|&(wanted, _)| wanted <= addr) {
+                if wanted == addr {
+                    *slot = Some(meta);
+                }
+            }
+        })?;
+        Ok(out)
+    }
+
+    fn scan_discovered_venue_meta(
+        &self,
+        chain: Chain,
+        mut visit: impl FnMut(Address, PoolVenueMeta),
+    ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
         let read_txn = self
             .meta_db
             .begin_read()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin venue meta read: {e}"))))?;
         let table = read_txn
-            .open_table(DISCOVERED_VENUE_META_TABLE)
+            .open_table(DISCOVERED_VENUE_META_SCAN)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("open venue meta table: {e}"))))?;
-        let mut out = BTreeMap::new();
+        let mut aligned = AlignedVec::<16>::new();
         for entry in table
-            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .range((cid, &[0u8; 20])..=(cid, &[0xFFu8; 20]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range venue meta: {e}"))))?
         {
             let (k, v) = entry
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter venue meta: {e}"))))?;
-            let addr = Address::new(k.value().1);
-            out.insert(addr, decode_venue_meta(v.value())?);
+            let addr = Address::new(*k.value().1);
+            visit(addr, decode_venue_meta(v.value(), &mut aligned)?);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Loads all persisted factory pool-creation events for `chain` in canonical block/log order.
@@ -4961,7 +5128,7 @@ impl IndexerStore {
                     )))
                 })?;
         }
-        self.commit_durable_meta_write(write_txn, "commit history invalidation")
+        self.commit_seed_write(write_txn, "commit history invalidation")
     }
 
     /// Reconciles the active snapshot for `chain` with committed `RedbJournal` + atomic auxiliary
@@ -5280,7 +5447,7 @@ impl IndexerStore {
             FACTORY_WATERMARK_BY_BLOCK_INDEX,
             (cid, 0u64, [0; 20])..=(cid, u64::MAX, [0xff; 20]),
         )?;
-        self.commit_durable_meta_write(write, "commit v5 discovery migration")
+        self.commit_seed_write(write, "commit v5 discovery migration")
     }
 
     #[expect(
@@ -6322,11 +6489,6 @@ fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode refresh meta: {e}"))))
 }
 
-fn decode_discovered_pool(raw: &[u8]) -> Result<PersistedDiscoveredPool, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    decode_discovered_pool_with_buf(raw, &mut aligned)
-}
-
 fn decode_discovered_pool_with_buf(
     raw: &[u8],
     aligned: &mut AlignedVec<16>,
@@ -6335,11 +6497,6 @@ fn decode_discovered_pool_with_buf(
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PersistedDiscoveredPool, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}"))))
-}
-
-fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    decode_discovered_token_with_buf(raw, &mut aligned)
 }
 
 fn decode_discovered_token_with_buf(
@@ -6359,8 +6516,11 @@ fn decode_codehash_record(raw: &[u8]) -> Result<PersistedCodehashRecord, Indexer
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode codehash record: {e}"))))
 }
 
-fn decode_venue_meta(raw: &[u8]) -> Result<PoolVenueMeta, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+fn decode_venue_meta(
+    raw: &[u8],
+    aligned: &mut AlignedVec<16>,
+) -> Result<PoolVenueMeta, IndexerError> {
+    aligned.clear();
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PoolVenueMeta, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode venue meta: {e}"))))
@@ -6369,6 +6529,9 @@ fn decode_venue_meta(raw: &[u8]) -> Result<PoolVenueMeta, IndexerError> {
 #[cfg(test)]
 mod cursor_tests {
     use super::{Address, B256, Chain, IndexerStore, SnapshotHeader};
+
+    // Empty, truncated, and long enough for either record but with invalid enum tags.
+    const INVALID_DISCOVERY_ROWS: [&[u8]; 3] = [&[], &[0xDE, 0xAD, 0xBE], &[0xFF; 1024]];
 
     #[test]
     fn discovery_cursors_survive_reopen_and_rewind_to_canonical_state() {
@@ -6439,6 +6602,10 @@ mod cursor_tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_discovered_tokens(Chain::Base).unwrap(),
+            Vec::<PersistedDiscoveredToken>::new()
+        );
 
         let make_token = |byte: u8, block: u64, decimals: u8| PersistedDiscoveredToken {
             discovered_block: block,
@@ -6488,9 +6655,9 @@ mod cursor_tests {
         .into_iter()
         .collect();
 
-        let expected: Vec<PersistedDiscoveredToken> = store
-            .load_discovered_tokens(Chain::Base)
-            .unwrap()
+        let full = store.load_discovered_tokens(Chain::Base).unwrap();
+        assert_eq!(full, base_records);
+        let expected: Vec<PersistedDiscoveredToken> = full
             .into_iter()
             .filter(|rec| query.contains(&rec.address.to_address()))
             .collect();
@@ -6516,9 +6683,15 @@ mod cursor_tests {
         // Corrupt bytes for a queried address fail closed with Archive error, while querying
         // only healthy addresses still succeeds.
         let corrupt_addr = Address::repeat_byte(0xFE);
-        store
-            .insert_raw_discovered_token_for_test(Chain::Base, corrupt_addr, &[0xDE, 0xAD, 0xBE])
-            .unwrap();
+        for raw in INVALID_DISCOVERY_ROWS {
+            store
+                .insert_raw_discovered_token_for_test(Chain::Base, corrupt_addr, raw)
+                .unwrap();
+            assert!(matches!(
+                store.load_discovered_tokens(Chain::Base),
+                Err(IndexerError::Archive(_))
+            ));
+        }
         assert_eq!(
             store
                 .load_discovered_tokens_by_addresses(Chain::Base, &query)
@@ -6531,6 +6704,113 @@ mod cursor_tests {
             .load_discovered_tokens_by_addresses(Chain::Base, &corrupt_query)
             .unwrap_err();
         assert!(matches!(err, IndexerError::Archive(_)));
+    }
+
+    #[test]
+    fn route_seed_keys_follow_writes_rewinds_and_failed_scans() {
+        use super::{
+            ArchivedPoolSeedPayload, IndexerError, PersistedDiscoveredPool, RouteSeedScan,
+            SyncMutex,
+        };
+        use std::collections::BTreeSet;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let [a, b, c, d] = [1, 2, 3, 4].map(Address::repeat_byte);
+        let left = BTreeSet::from([a, b]);
+        let right = BTreeSet::from([c, d]);
+        let scan = SyncMutex::new(RouteSeedScan::new(
+            [left.clone(), right.clone()].into_iter(),
+        ));
+        let read =
+            |targets| store.load_discovered_pools_for_tokens(chain, 100, targets, Some(&scan));
+        let pool = |i, t0: Address, t1: Address, block| PersistedDiscoveredPool {
+            discovered_block: block,
+            factory_address: Address::repeat_byte(99).into(),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: Address::repeat_byte(i).into(),
+                token0: t0.into(),
+                token1: t1.into(),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store
+            .upsert_discovered_pools(
+                chain,
+                &[pool(1, a, b, 99), pool(2, a, d, 99), pool(3, c, d, 101)],
+            )
+            .unwrap();
+        {
+            let _committing = store.seed_generation.lock();
+            assert_eq!(read(&left).unwrap(), [pool(1, a, b, 99)]);
+            assert!(
+                scan.lock().generation.is_none(),
+                "a racing read must bypass reuse"
+            );
+        }
+        assert_eq!(read(&left).unwrap(), [pool(1, a, b, 99)]);
+        assert_eq!(
+            scan.lock().keys.values().map(Vec::len).sum::<usize>(),
+            1,
+            "cross-pair and future rows must not be retained"
+        );
+        assert_eq!(read(&right).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        // Replace under an existing key, add a new key, and move a future row inside the pin.
+        store
+            .upsert_discovered_pools(
+                chain,
+                &[pool(1, c, d, 99), pool(4, c, d, 100), pool(3, c, d, 100)],
+            )
+            .unwrap();
+        assert_eq!(read(&left).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        let rows = read(&right).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows,
+            store
+                .load_discovered_pools_for_tokens(chain, 100, &right, None)
+                .unwrap()
+        );
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert_eq!(read(&right).unwrap(), [pool(1, c, d, 99)]);
+        store.reset_chain_state_for_rehydrate(chain).unwrap();
+        assert_eq!(read(&right).unwrap(), Vec::<PersistedDiscoveredPool>::new());
+        store
+            .upsert_discovered_pools(chain, &[pool(1, a, b, 99)])
+            .unwrap();
+        assert_eq!(read(&left).unwrap().len(), 1);
+        // 129 shared pools times 128 scopes exceeds the route key budget.
+        let shared: Vec<_> = (1..=129).map(|i| pool(i, a, b, 99)).collect();
+        store.upsert_discovered_pools(chain, &shared).unwrap();
+        let dense = SyncMutex::new(RouteSeedScan::new(
+            (3..=130).map(|i| BTreeSet::from([a, b, Address::repeat_byte(i)])),
+        ));
+        for third in [c, d] {
+            let targets = BTreeSet::from([a, b, third]);
+            assert_eq!(
+                store
+                    .load_discovered_pools_for_tokens(chain, 100, &targets, Some(&dense))
+                    .unwrap()
+                    .len(),
+                shared.len()
+            );
+            assert_eq!(dense.lock().keys.len(), 0, "abandon reuse on overflow");
+        }
+        assert_eq!(read(&left).unwrap().len(), shared.len());
+        store
+            .insert_raw_discovered_pool_for_test(chain, [0xff; 32], &[1])
+            .unwrap();
+        for scope in [&right, &left] {
+            assert!(
+                matches!(read(scope), Err(IndexerError::Archive(_))),
+                "never use partial matches from a corrupt scan"
+            );
+        }
     }
 
     #[test]
@@ -6803,6 +7083,10 @@ mod cursor_tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_discovered_pools(Chain::Base).unwrap(),
+            Vec::<PersistedDiscoveredPool>::new()
+        );
 
         // 1. All 21 variants touching (tok_a, tok_b) at block 100 -> MUST match at max_block >= 100.
         let matching_100 = make_all_variants(tok_a, tok_b, 0x10, 100);
@@ -6863,17 +7147,21 @@ mod cursor_tests {
             .upsert_discovered_pools(Chain::EthereumMainnet, &eth_pools)
             .unwrap();
 
+        // The full scan must preserve every field and key order across variable-length archives.
+        all_base.sort_by_cached_key(|rec| rec.seed.storage_key_hash());
+        assert_eq!(store.load_discovered_pools(Chain::Base).unwrap(), all_base);
+
         // Empty and 1-token sets always return empty.
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &BTreeSet::new())
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &BTreeSet::new(), None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
         let one_tok: BTreeSet<Address> = std::iter::once(tok_a).collect();
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &one_tok)
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &one_tok, None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
@@ -6898,10 +7186,37 @@ mod cursor_tests {
                 .collect()
         };
 
+        // Populate with the other scope first, then reuse the same scan at different
+        // cutoffs and chains. Every result must stay in the original redb order.
+        let other = BTreeSet::from([tok_a, tok_x, tok_y]);
+        let scan = super::SyncMutex::new(super::RouteSeedScan::new(
+            [other.clone(), targets.clone()].into_iter(),
+        ));
+        for (chain, block) in [
+            (Chain::Base, 99),
+            (Chain::Base, 100),
+            (Chain::Base, 101),
+            (Chain::EthereumMainnet, 101),
+        ] {
+            let first = store
+                .load_discovered_pools_for_tokens(chain, block, &other, Some(&scan))
+                .unwrap();
+            assert_eq!(
+                first,
+                store
+                    .load_discovered_pools_for_tokens(chain, block, &other, None)
+                    .unwrap()
+            );
+            let second = store
+                .load_discovered_pools_for_tokens(chain, block, &targets, Some(&scan))
+                .unwrap();
+            assert_eq!(second, reference_filter(chain, block));
+        }
+
         // Block cutoff 99 -> 0 matches.
         assert_eq!(
             store
-                .load_discovered_pools_for_tokens(Chain::Base, 99, &targets)
+                .load_discovered_pools_for_tokens(Chain::Base, 99, &targets, None)
                 .unwrap(),
             Vec::<PersistedDiscoveredPool>::new()
         );
@@ -6909,31 +7224,37 @@ mod cursor_tests {
 
         // Block cutoff 100 -> exact 21 matches across all 21 variants.
         let at_100 = store
-            .load_discovered_pools_for_tokens(Chain::Base, 100, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 100, &targets, None)
             .unwrap();
         assert_eq!(at_100.len(), 21);
         assert_eq!(at_100, reference_filter(Chain::Base, 100));
 
         // Block cutoff 101 -> exact 42 matches across all 21 variants x 2 blocks.
         let at_101 = store
-            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap();
         assert_eq!(at_101.len(), 42);
         assert_eq!(at_101, reference_filter(Chain::Base, 101));
 
         // Multi-chain isolation check on EthereumMainnet.
         let eth_at_50 = store
-            .load_discovered_pools_for_tokens(Chain::EthereumMainnet, 50, &targets)
+            .load_discovered_pools_for_tokens(Chain::EthereumMainnet, 50, &targets, None)
             .unwrap();
         assert_eq!(eth_at_50.len(), 21);
         assert_eq!(eth_at_50, reference_filter(Chain::EthereumMainnet, 50));
 
         // Corrupt bytes in DISCOVERED_POOL_SEEDS_TABLE MUST fail closed with Archive error.
-        store
-            .insert_raw_discovered_pool_for_test(Chain::Base, [0xEEu8; 32], &[0xBA, 0xAD, 0xF0])
-            .unwrap();
+        for raw in INVALID_DISCOVERY_ROWS {
+            store
+                .insert_raw_discovered_pool_for_test(Chain::Base, [0xFF; 32], raw)
+                .unwrap();
+            assert!(matches!(
+                store.load_discovered_pools(Chain::Base),
+                Err(IndexerError::Archive(_))
+            ));
+        }
         let err = store
-            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap_err();
         assert!(matches!(err, IndexerError::Archive(_)));
     }
@@ -7334,6 +7655,95 @@ mod cursor_tests {
             Some(v4_view)
         );
         assert!(!meta.contains_key(&other_chain_pool));
+    }
+
+    #[test]
+    fn pair_venue_meta_preserves_seed_order_duplicates_misses_and_chain_bounds() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, PoolVenueMeta};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let other = Chain::EthereumMainnet;
+        let addr = Address::repeat_byte;
+        let meta = |i: u8| PoolVenueMeta {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(addr(i)),
+            base_gas_units: 95_000 + u32::from(i),
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+        let rows = (0..=u8::MAX)
+            .filter(|&i| i != 17)
+            .map(|i| (addr(i), meta(i)))
+            .collect::<BTreeMap<_, _>>();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+        store
+            .upsert_discovered_venue_meta(other, &BTreeMap::from([(addr(0), meta(1))]))
+            .unwrap();
+        drop(store);
+
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_discovered_venue_meta(chain).unwrap(), rows);
+        let requests = [
+            Some(addr(255)),
+            None,
+            Some(addr(17)),
+            Some(addr(0)),
+            Some(addr(255)),
+        ];
+        assert_eq!(
+            store
+                .load_pair_venue_meta(chain, requests.into_iter())
+                .unwrap(),
+            [Some(meta(255)), None, None, Some(meta(0)), Some(meta(255))]
+        );
+        assert_eq!(
+            store
+                .load_pair_venue_meta(other, requests.into_iter())
+                .unwrap(),
+            [None, None, None, Some(meta(1)), None]
+        );
+        let dense = rows.keys().rev().copied().map(Some);
+        assert_eq!(
+            store.load_pair_venue_meta(chain, dense).unwrap(),
+            rows.values().rev().copied().map(Some).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pair_venue_meta_reports_the_first_bad_archive_even_outside_the_request() {
+        use super::IndexerError;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let first = Address::repeat_byte(1);
+        let second = Address::repeat_byte(2);
+        // An invalid protocol discriminant precedes a truncated requested row.
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, first, &[0xFF; 32])
+            .unwrap();
+        let expected = store.load_discovered_venue_meta(chain).unwrap_err();
+        assert!(matches!(expected, IndexerError::Archive(_)));
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, second, &[0xDE, 0xAD])
+            .unwrap();
+        for request in [Some(Address::ZERO), Some(first), Some(second), None] {
+            let error = store
+                .load_pair_venue_meta(chain, std::iter::once(request))
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        assert_eq!(
+            store
+                .load_pair_venue_meta(Chain::EthereumMainnet, std::iter::once(Some(first)))
+                .unwrap(),
+            [None]
+        );
     }
 
     #[test]

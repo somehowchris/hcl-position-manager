@@ -1143,7 +1143,7 @@ mod resource_address_tests {
         }
         // Unicode escape sequences decode cleanly through serde_json.
         let escaped: ResourceAddress =
-            serde_json::from_str(r#""\u0070osition.mag7[\"nvda\"]""#).expect("escaped");
+            serde_json::from_str(r#""position\u002emag7[\"nvda\"]""#).expect("escaped");
         assert_eq!(escaped, address("mag7", Some("nvda")));
     }
 }

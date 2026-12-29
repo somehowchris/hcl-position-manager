@@ -4274,8 +4274,8 @@ impl ErpcClient {
 
     /// Speculatively batch-fetches block headers for every height in `numbers` via
     /// `eth_getBlockByNumber(n, false)` using JSON-RPC array batches chunked at 256 calls (up to
-    /// 8 concurrent batches), with per-item partial retry for transient lagging-replica errors
-    /// and transparent fallback to bounded concurrent single reads if batching is unsupported.
+    /// 8 concurrent batches). Transient send failures and per-item lagging-replica errors share
+    /// one retry budget. Unsupported batches fall back to bounded concurrent single reads.
     ///
     /// Missing blocks are omitted from the returned map. Callers requiring `FC-08` reorg immunity
     /// MUST verify the returned headers cryptographically along an unbroken `parent_hash` chain
@@ -4370,45 +4370,65 @@ impl ErpcClient {
         chain: Chain,
         initial: &[u64],
     ) -> Result<HeaderChunkOutcome, RpcError> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let failed = |detail| RpcError::RpcCallFailed {
+            chain,
+            method: METHOD,
+            detail,
+        };
         let client = self.client_for(chain)?;
         let mut pending: Vec<u64> = initial.to_vec();
         let mut collected: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
 
-        for attempt in 1_u64..=4 {
+        for attempt in 0..=MAX_TRANSIENT_READ_RETRIES {
             if pending.is_empty() {
                 break;
             }
+            let lag_delay = Duration::from_millis(50 * (u64::from(attempt) + 1));
             let mut batch = client.new_batch();
             let mut waiters: Vec<(u64, Waiter<Option<Block>>)> = Vec::with_capacity(pending.len());
             for &num in &pending {
                 let waiter = batch
-                    .add_call::<_, Option<Block>>(
-                        "eth_getBlockByNumber",
-                        &(BlockNumberOrTag::Number(num), false),
-                    )
-                    .map_err(|err| RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBlockByNumber",
-                        detail: err.to_string(),
-                    })?;
+                    .add_call::<_, Option<Block>>(METHOD, &(BlockNumberOrTag::Number(num), false))
+                    .map_err(|err| failed(err.to_string()))?;
                 waiters.push((num, waiter));
             }
 
-            if let Err(rpc_err) = self
-                .send_batch_with_permit(chain, "eth_getBlockByNumber", batch)
-                .await
-            {
+            // Keep the Alloy error and its source chain for transport classification. Release
+            // the permit before backing off, then rebuild only the still-pending calls.
+            let sent = {
+                let _permit = self
+                    .rpc_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|e| failed(format!("rpc concurrency semaphore closed: {e}")))?;
+                batch.send().await
+            };
+            if let Err(err) = sent {
+                let rpc_err = failed(err.to_string());
                 if is_batch_fallback_error(&rpc_err) {
                     return Ok(HeaderChunkOutcome::BatchUnsupported {
                         partial: collected,
                         remaining: pending,
                     });
                 }
-                if attempt <= 3 && rpc_err.can_retry_pinned_read() {
-                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
-                    continue;
+                if attempt == MAX_TRANSIENT_READ_RETRIES {
+                    return Err(rpc_err);
                 }
-                return Err(rpc_err);
+                let delay = if rpc_err.can_retry_pinned_read() {
+                    lag_delay
+                } else if let Some(kind) = classify_transient_transport_detail(
+                    RpcFailureLayer::from_alloy_error(&err),
+                    &format_error_chain(&err),
+                ) {
+                    self.transient_retry_delay(kind, attempt)
+                } else {
+                    return Err(rpc_err);
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                continue;
             }
 
             let mut retry_next: Vec<u64> = Vec::new();
@@ -4419,11 +4439,7 @@ impl ErpcClient {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        let rpc_err = RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getBlockByNumber",
-                            detail: err.to_string(),
-                        };
+                        let rpc_err = failed(err.to_string());
                         if is_batch_fallback_error(&rpc_err) {
                             let mut remaining = retry_next;
                             if let Some(rest) = pending.get(pos..) {
@@ -4434,7 +4450,7 @@ impl ErpcClient {
                                 remaining,
                             });
                         }
-                        if attempt <= 3 && rpc_err.can_retry_pinned_read() {
+                        if attempt < MAX_TRANSIENT_READ_RETRIES && rpc_err.can_retry_pinned_read() {
                             retry_next.push(num);
                         } else {
                             return Err(rpc_err);
@@ -4447,20 +4463,16 @@ impl ErpcClient {
                 return Ok(HeaderChunkOutcome::Completed(collected));
             }
             pending = retry_next;
-            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+            tokio::time::sleep(lag_delay).await;
         }
 
         if pending.is_empty() {
             Ok(HeaderChunkOutcome::Completed(collected))
         } else {
-            Err(RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getBlockByNumber",
-                detail: format!(
-                    "exhausted retries for {} block-header batch items",
-                    pending.len()
-                ),
-            })
+            Err(failed(format!(
+                "exhausted retries for {} block-header batch items",
+                pending.len()
+            )))
         }
     }
 

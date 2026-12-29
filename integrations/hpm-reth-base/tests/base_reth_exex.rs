@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeBounds;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_consensus::{BlockBody, BlockHeader, Eip658Value, Header, Receipt, Sealable};
 use alloy_eips::{BlockId, BlockNumHash, BlockNumberOrTag};
@@ -105,10 +105,15 @@ struct MockBaseProvider {
     per_block_states: HashMap<B256, MockBlockStateOverride>,
 }
 
+fn shared_base_mainnet_spec() -> Arc<BaseChainSpec> {
+    static SPEC: OnceLock<Arc<BaseChainSpec>> = OnceLock::new();
+    Arc::clone(SPEC.get_or_init(|| Arc::new(BaseChainSpec::mainnet())))
+}
+
 impl MockBaseProvider {
     fn new() -> Self {
         Self {
-            noop: NoopProvider::new(Arc::new(BaseChainSpec::mainnet())),
+            noop: NoopProvider::new(shared_base_mainnet_spec()),
             accounts: HashMap::new(),
             bytecodes: HashMap::new(),
             storage: HashMap::new(),
@@ -2829,7 +2834,7 @@ fn w2_08_base_onnx_client_config_pins_uid_allowlist_and_both_model_sha256_digest
 fn w2_09_base_host_rejects_non_mainnet_chain_ids_including_base_sepolia() -> eyre::Result<()> {
     // Base Mainnet (8453) is accepted.
     validate_base_mainnet_chain_id(BASE_CHAIN.chain_id().0)?;
-    validate_base_chain_spec(&BaseChainSpec::mainnet())?;
+    validate_base_chain_spec(shared_base_mainnet_spec().as_ref())?;
 
     // Base Sepolia (84532) is rejected fail-closed!
     let sepolia_spec = BaseChainSpec::sepolia();

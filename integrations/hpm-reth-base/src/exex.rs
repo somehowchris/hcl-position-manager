@@ -43,10 +43,10 @@ use futures::TryStreamExt;
 use hpm_domain::{BlockRef, CanonicalWriter, Chain};
 use hpm_exex_core::{
     BundleConditioningMode, CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent,
-    CommittedBlockTransition, DEFAULT_INDEXER_SOCKET_PATH, DEFAULT_STATE_CHANNEL_CAPACITY,
-    DualLaneItem, ExExCheckpoint, ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier,
-    IndexerIpcEvent, OverlayPin, PeerUidAllowlist, ProtocolRiskKind, ProtocolRiskSignal,
-    RawCommittedTx, SentinelWatchlistSync, SharedCodeCache, StateOverlayStack, WatchlistAck,
+    DEFAULT_INDEXER_SOCKET_PATH, DEFAULT_STATE_CHANNEL_CAPACITY, DualLaneItem, ExExCheckpoint,
+    ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OverlayPin,
+    PeerUidAllowlist, ProtocolRiskKind, ProtocolRiskSignal, RawCommittedTx, SentinelWatchlistSync,
+    SharedCodeCache, StateOverlayStack, WatchlistAck,
 };
 use hpm_exex_indexer::{
     DEFAULT_WATCHLIST_CHANNEL_CAPACITY, ExExIndexerConfig, ExExIndexerEngine, ExExIndexerError,
@@ -86,7 +86,8 @@ pub use crate::bootstrap::{
 };
 use crate::mdbx_bridge::{BaseMdbxStateBridge, MdbxBridgeError, PersistentBaseMdbxBridge};
 pub use crate::transitions::{
-    TierAProbePolicy, chain_to_block_frames, chain_to_block_frames_filtered, chain_to_bundle_diff,
+    TierAProbePolicy, chain_to_block_frames, chain_to_block_frames_filtered,
+    chain_to_block_frames_for_sentinel_with_policy, chain_to_bundle_diff,
     chain_to_committed_transitions, chain_to_committed_transitions_filtered,
     chain_to_committed_transitions_for_sentinel,
     chain_to_committed_transitions_for_sentinel_with_policy,
@@ -1751,18 +1752,13 @@ impl BaseSentinelExExDriver {
                 } else {
                     TierAProbePolicy::Include
                 };
-                let transitions = chain_to_committed_transitions_for_sentinel_with_policy(
+                let frames = chain_to_block_frames_for_sentinel_with_policy(
                     new,
                     self.engine.watchlist(),
                     probe_policy,
                 )?;
-                self.handle_committed_transitions(
-                    transitions,
-                    provider,
-                    now_unix_secs,
-                    &mut signal_actions,
-                )
-                .await?
+                self.handle_committed_frames(frames, provider, now_unix_secs, &mut signal_actions)
+                    .await?
             }
             ExExNotification::ChainReorged { old, new } => {
                 if old.is_empty() || new.is_empty() {
@@ -1773,7 +1769,7 @@ impl BaseSentinelExExDriver {
                     .map(|b| recovered_block_to_ref(b))
                     .collect();
                 let frames = chain_to_block_frames_filtered(new, |_, _, _, _, _, _| false);
-                let consolidated_diff = Arc::new(chain_to_bundle_diff(new));
+                let consolidated_diff = Arc::new(hpm_exex_core::BundleDiffView::default());
                 self.handle_reorged_chain(
                     BASE_CHAIN,
                     reverted_blocks,
@@ -1825,9 +1821,9 @@ impl BaseSentinelExExDriver {
         })
     }
 
-    async fn handle_committed_transitions<P>(
+    async fn handle_committed_frames<P>(
         &mut self,
-        transitions: Vec<CommittedBlockTransition>,
+        frames: Vec<CanonicalBlockFrame>,
         provider: &P,
         now_unix_secs: u64,
         signal_actions: &mut Vec<BaseSentinelSignalAction>,
@@ -1835,15 +1831,16 @@ impl BaseSentinelExExDriver {
     where
         P: StateProviderFactory,
     {
-        let mut chain_outcomes = Vec::with_capacity(transitions.len());
+        let mut chain_outcomes = Vec::with_capacity(frames.len());
         let mut finished_height: Option<BlockNumHash> = None;
+        let empty_diff = Arc::new(hpm_exex_core::BundleDiffView::default());
 
         // Step each canonical block sequentially:
         // 1. Evaluate canonical block transactions touching watched positions against the pre-block
         //    overlay via `SentinelEngine::evaluate_candidate_tx` (`W2-01`).
         // 2. Open fail-closed post-block MDBX state reader (`W2-03`) and advance `StateOverlayStack`
         //    with strict `(prev_number + 1, parent_hash == prev_hash)` continuity (`E9003`).
-        for CommittedBlockTransition { frame, diff } in transitions {
+        for frame in frames {
             let block_actions = self
                 .evaluate_canonical_block_candidates(&frame, now_unix_secs)
                 .await;
@@ -1858,7 +1855,7 @@ impl BaseSentinelExExDriver {
             let single_event = ChainFeedEvent::CanonicalCommitted {
                 chain: BASE_CHAIN,
                 blocks: vec![frame],
-                diff,
+                diff: Arc::clone(&empty_diff),
             };
             let outcome = self
                 .engine

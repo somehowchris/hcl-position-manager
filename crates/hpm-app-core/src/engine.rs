@@ -1371,11 +1371,32 @@ impl AppCore {
     }
 
     /// Pure deterministic state transition entry point (`AppCommand -> DispatchOutput`).
+    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+        self.dispatch_with_fleet_filter_delta(cmd).0
+    }
+
+    /// Dispatch as usual and report the previous Fleet revision if only its filter
+    /// controls were touched. A shell mirroring that revision can keep its rows,
+    /// including their order, and copy just the search query and chain filter.
+    /// Saturated revisions cannot establish continuity.
+    pub fn dispatch_with_fleet_filter_delta(
+        &mut self,
+        cmd: AppCommand,
+    ) -> (DispatchOutput, Option<u64>) {
+        let previous = self.snapshot.slice_revs.fleet_rev;
+        let mut filter_only = false;
+        let out = self.dispatch_inner(cmd, &mut filter_only);
+        (
+            out,
+            (filter_only && previous != u64::MAX).then_some(previous),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1631,6 +1652,7 @@ impl AppCore {
                 apply_fleet_filter_in_place(
                     &mut self.snapshot.fleet,
                     &mut self.hidden_fleet_rows,
+                    filter_only,
                     search_query,
                     chain_filter,
                     sort_by,
@@ -1741,22 +1763,12 @@ impl AppCore {
             AppCommand::MoveHclCursor { cursor_utf16 } => {
                 if self.snapshot.score.cursor_utf16 != cursor_utf16 {
                     self.snapshot.score.cursor_utf16 = cursor_utf16;
-                    let resp = self
+                    let completions = self
                         .intel_cache
-                        .complete(&self.snapshot.score.buffer, cursor_utf16);
-                    if !resp.items.is_empty() {
+                        .score_completions(&self.snapshot.score.buffer, cursor_utf16);
+                    if !completions.is_empty() {
                         self.score_synced_cursor = None;
-                        self.snapshot.score.analysis.completions = resp
-                            .items
-                            .into_iter()
-                            .take(32)
-                            .map(|item| crate::intel::HclCompletionItem {
-                                label: item.label,
-                                insert_text: item.insert_text,
-                                kind: format!("{:?}", item.kind).to_ascii_lowercase(),
-                                detail: item.detail,
-                            })
-                            .collect();
+                        self.snapshot.score.analysis.completions = completions;
                     }
                     dirty.mark(DirtySlices::SCORE);
                 }
@@ -3192,12 +3204,20 @@ impl AppCore {
                 let rem_ms = intent.expires_at_unix_ms.saturating_sub(now_unix_ms);
                 let prev_tone = self.snapshot.signing_handoff.tone;
                 if rem_ms == 0 {
-                    self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
-                    self.snapshot.signing_handoff.tone = StatusTone::Garnet;
-                    self.snapshot.signing_handoff.status_message =
-                        String::from(crate::model::EXPIRED_SIGN_LABEL);
-                    dirty.mark(DirtySlices::SIGNING_HANDOFF);
-                    if prev_tone != StatusTone::Garnet {
+                    let entering_garnet = prev_tone != StatusTone::Garnet;
+                    // A wallet error can change the message while the clock and tone stay expired.
+                    if entering_garnet
+                        || self.snapshot.signing_handoff.ttl_clock_display != "00:00"
+                        || self.snapshot.signing_handoff.status_message
+                            != crate::model::EXPIRED_SIGN_LABEL
+                    {
+                        self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
+                        self.snapshot.signing_handoff.tone = StatusTone::Garnet;
+                        self.snapshot.signing_handoff.status_message =
+                            String::from(crate::model::EXPIRED_SIGN_LABEL);
+                        dirty.mark(DirtySlices::SIGNING_HANDOFF);
+                    }
+                    if entering_garnet {
                         effects.push(AppEffect::UpdateLiveActivity {
                             kind: String::from("signing_handoff"),
                             entity_id: String::from(intent.intent_id.as_str()),

@@ -54,10 +54,11 @@ use crate::prefilter::{
     CandidateTxSummary, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
 };
 use crate::simulator::{
-    CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
-    SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
+    CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, CowDeltaDigestAcc,
+    FiredTrigger, MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
+    SharedMempoolOverlay, SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
     clear_warm_tls_session_for_engine, evaluate_risk_signal, simulate_counterfactual_tx_warm_tls,
+    tx_hashes_fingerprint,
 };
 
 static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -365,6 +366,8 @@ pub struct SentinelEngine {
     overlay: StateOverlayStack,
     warm_canonical_arc: Arc<CanonicalStateReader>,
     warm_overlay_reader: Arc<SharedOverlayReader>,
+    overlay_swap_sentinel: Arc<SharedOverlayReader>,
+    mempool_digest_acc: Option<CowDeltaDigestAcc>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -439,6 +442,11 @@ impl SentinelEngine {
             &overlay,
             Arc::clone(&warm_canonical_arc),
         ));
+        let overlay_swap_sentinel = Arc::new(SharedOverlayReader::canonical_only(
+            pin,
+            Arc::clone(&warm_canonical_arc),
+        ));
+        let mempool_digest_acc = overlay.mempool.as_ref().map(CowDeltaDigestAcc::from_delta);
         let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
@@ -447,6 +455,8 @@ impl SentinelEngine {
             overlay,
             warm_canonical_arc,
             warm_overlay_reader,
+            overlay_swap_sentinel,
+            mempool_digest_acc,
             state_store,
             policy,
             policy_id,
@@ -514,30 +524,110 @@ impl SentinelEngine {
     }
 
     /// Merges a pre-computed Layer-2 pending mempool [`CoWStateDelta`] onto the active overlay
-    /// stack and atomically refreshes the shared overlay reader and warm simulation caches.
+    /// stack and atomically refreshes the shared overlay reader and warm simulation caches in
+    /// `O(|delta|)` without cloning or re-hashing Layer-1 `preconf` or prior cumulative Layer-2
+    /// state.
     pub fn apply_pending_mempool_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
+        // 1. Update additive L2 content digest accumulator against pre-merge state in `O(|delta|)`.
+        match (
+            self.overlay.mempool.as_ref(),
+            self.mempool_digest_acc.as_mut(),
+        ) {
+            (Some(existing), Some(acc)) => acc.apply_incoming(existing, &delta),
+            (Some(existing), None) => {
+                let mut acc = CowDeltaDigestAcc::from_delta(existing);
+                acc.apply_incoming(existing, &delta);
+                self.mempool_digest_acc = Some(acc);
+            }
+            (None, _) => {
+                self.mempool_digest_acc = Some(CowDeltaDigestAcc::from_delta(&delta));
+            }
+        }
+
+        // 2. Reuse L1 `preconf` in `O(1)` and advance L2 mempool storage in `O(|delta|)` BEFORE
+        //    moving `delta` into `self.overlay`. Temporarily swap the private sentinel into
+        //    `self.warm_overlay_reader` with zero allocation so `Arc::try_unwrap` succeeds
+        //    whenever no external worker holds an older snapshot.
+        let prev_reader = core::mem::replace(
+            &mut self.warm_overlay_reader,
+            Arc::clone(&self.overlay_swap_sentinel),
+        );
+        let prev_identity = prev_reader.identity();
+        let (preconf_arc, mempool_step) =
+            SharedOverlayReader::advance_mempool_layer(prev_reader, &delta);
+
+        // 3. Move `delta` into `self.overlay` (`O(|delta|)` `merge_owned`).
         self.overlay.apply_pending_delta(tx_hash, delta);
-        self.refresh_overlay_state();
+
+        // 4. Finalize exact bit-identical 3-layer identity and publish a fresh `Arc` revision so
+        //    `WARM_TLS_SIM_SESSION` and off-reactor workers immediately observe the new snapshot.
+        let mempool_digest = self
+            .overlay
+            .mempool
+            .as_ref()
+            .zip(self.mempool_digest_acc)
+            .map(|(merged, acc)| acc.finalize(merged));
+        let next_mempool = mempool_step.finish(self.overlay.mempool.as_ref());
+        let identity = OverlayStateIdentity {
+            pin: self.overlay.pin(),
+            preconf_payload_id: self.overlay.active_preconf_payload_id(),
+            preconf_digest: prev_identity.preconf_digest,
+            mempool_txs_digest: tx_hashes_fingerprint(self.overlay.pending_tx_hashes()),
+            mempool_digest,
+        };
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+            &identity,
+            Arc::clone(&self.warm_canonical_arc),
+            preconf_arc,
+            next_mempool,
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     /// Evicts Layer-2 speculative pending mempool overlay state and atomically refreshes the
-    /// shared overlay reader and warm simulation caches.
+    /// shared overlay reader and warm simulation caches in `O(1)` (reusing unchanged Layer-1
+    /// `preconf` via `Arc::clone`).
     pub fn evict_pending_mempool(&mut self) {
         self.overlay.evict_pending_mempool();
-        self.refresh_overlay_state();
+        self.mempool_digest_acc = None;
+        let prev_identity = self.warm_overlay_reader.identity();
+        let preconf_arc = self.warm_overlay_reader.clone_preconf_arc();
+        let identity = OverlayStateIdentity {
+            pin: self.overlay.pin(),
+            preconf_payload_id: self.overlay.active_preconf_payload_id(),
+            preconf_digest: prev_identity.preconf_digest,
+            mempool_txs_digest: None,
+            mempool_digest: None,
+        };
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+            &identity,
+            Arc::clone(&self.warm_canonical_arc),
+            preconf_arc,
+            SharedMempoolOverlay::Empty,
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     /// Clears Layer-1 preconfirmation overlay state, evicts any dependent Layer-2 pending mempool
     /// overlay state derived atop that preconfirmation, and atomically refreshes the shared
-    /// overlay reader and warm simulation caches.
+    /// overlay reader and warm simulation caches in `O(1)`.
     pub fn clear_preconf_overlay(&mut self) {
         self.overlay.clear_preconf();
         self.overlay.evict_pending_mempool();
-        self.refresh_overlay_state();
+        self.mempool_digest_acc = None;
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::canonical_only(
+            self.overlay.pin(),
+            Arc::clone(&self.warm_canonical_arc),
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     fn refresh_canonical_and_overlay_state(&mut self) {
         self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
+        self.overlay_swap_sentinel = Arc::new(SharedOverlayReader::canonical_only(
+            self.overlay.pin(),
+            Arc::clone(&self.warm_canonical_arc),
+        ));
         self.refresh_overlay_state();
     }
 
@@ -546,6 +636,15 @@ impl SentinelEngine {
             &self.overlay,
             Arc::clone(&self.warm_canonical_arc),
         ));
+        self.mempool_digest_acc = self
+            .overlay
+            .mempool
+            .as_ref()
+            .map(CowDeltaDigestAcc::from_delta);
+        self.clear_overlay_dependent_caches();
+    }
+
+    fn clear_overlay_dependent_caches(&mut self) {
         self.pre_probe_cache.clear();
         self.multi_pos_tx_cache.clear();
         self.mempool_account_meta_cache.clear_accounts(
@@ -1068,7 +1167,37 @@ impl SentinelEngine {
             subblock,
             self.sim_config.memory_limit_bytes,
         )?;
-        self.refresh_overlay_state();
+        // When a contiguous non-initial Flashblock carries 0 txs, Layer-1 `preconf` state is
+        // unchanged and Layer-2 mempool was evicted: reuse `preconf` `Arc` + digest in `O(1)`.
+        if matches!(
+            outcome,
+            PreconfApplyOutcome::Applied {
+                preconf_index,
+                tx_count: 0,
+                ..
+            } if preconf_index > 0
+        ) && self.warm_overlay_reader.has_preconf() == self.overlay.preconf.is_some()
+        {
+            self.mempool_digest_acc = None;
+            let prev_identity = self.warm_overlay_reader.identity();
+            let preconf_arc = self.warm_overlay_reader.clone_preconf_arc();
+            let identity = OverlayStateIdentity {
+                pin: self.overlay.pin(),
+                preconf_payload_id: self.overlay.active_preconf_payload_id(),
+                preconf_digest: prev_identity.preconf_digest,
+                mempool_txs_digest: None,
+                mempool_digest: None,
+            };
+            self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+                &identity,
+                Arc::clone(&self.warm_canonical_arc),
+                preconf_arc,
+                SharedMempoolOverlay::Empty,
+            ));
+            self.clear_overlay_dependent_caches();
+        } else {
+            self.refresh_overlay_state();
+        }
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -6177,5 +6306,483 @@ policy "protect" "onnx_e2e_shield" {{
             ),
             "expected DispatchedTier0Webhook restoring canonical verdict, got {outcome_canonical:?}"
         );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized 240-step differential parity & snapshot immutability audit across Flat, Layered, Compaction, and Evict paths"
+    )]
+    #[test]
+    fn incremental_overlay_digest_and_reader_randomized_differential_parity() {
+        use hpm_sim::{AccountStorageOverlay, SimAccountInfo, SimBytecode};
+
+        struct SnapshotCheck {
+            reader: Arc<SharedOverlayReader>,
+            identity: OverlayStateIdentity,
+            accounts: Vec<Option<SimAccountInfo>>,
+            storage: Vec<U256>,
+            block_hashes: Vec<B256>,
+        }
+
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1337;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let addrs: Vec<Address> = (0u8..10)
+            .map(|i| Address::repeat_byte(0x10u8.wrapping_add(i)))
+            .collect();
+        let slots: Vec<U256> = (0u64..5).map(U256::from).collect();
+        let codes: Vec<(B256, SimBytecode)> = (0u8..4)
+            .map(|i| {
+                let raw = vec![0x60u8, i.wrapping_add(1), 0x00, 0xfe];
+                let hash = alloy_primitives::keccak256(&raw);
+                let bc = SimBytecode::from_raw_checked(raw.into()).expect("valid bytecode");
+                (hash, bc)
+            })
+            .collect();
+        let block_nums: [u64; 4] = [100, 101, 102, 103];
+
+        let now_secs = 1_793_901_800;
+        let hdr = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 25_000_000,
+            block_hash: B256::repeat_byte(0x71),
+            parent_hash: B256::repeat_byte(0x70),
+            state_root: B256::repeat_byte(0x72),
+            timestamp: now_secs,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x73)),
+        };
+
+        // Seed L0 canonical witness with accounts, storage, contracts, and block hashes.
+        let mut witness = OfflineWitnessSnapshot::pinned_to(hdr);
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            witness.insert_eoa(addr, U256::from(10_000u64.saturating_add(idx_u64)), idx_u64);
+            for (s_idx, &slot) in slots.iter().enumerate() {
+                let s_u64 = u64::try_from(s_idx).unwrap_or(0);
+                witness.insert_storage(
+                    addr,
+                    slot,
+                    U256::from(1_000u64.saturating_add(idx_u64 * 10 + s_u64)),
+                );
+            }
+        }
+        for &bn in &block_nums {
+            witness.insert_block_hash(bn, B256::repeat_byte(u8::try_from(bn & 0xff).unwrap_or(1)));
+        }
+
+        let canonical = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let mut stack = StateOverlayStack::new(
+            OverlayPin::from_block_ref(
+                hdr.to_block_ref(),
+                hdr.base_fee_per_gas,
+                hdr.prevrandao.unwrap_or(B256::ZERO),
+                0,
+            ),
+            canonical,
+        );
+
+        // Seed non-trivial L1 preconf overlay on top of L0.
+        let mut preconf = CoWStateDelta::new();
+        for (idx, &addr) in addrs.iter().take(6).enumerate() {
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            preconf.insert_account(
+                addr,
+                SimAccountInfo::new(
+                    U256::from(50_000u64.saturating_add(idx_u64)),
+                    idx_u64.saturating_add(10),
+                    KECCAK256_EMPTY,
+                    None,
+                ),
+            );
+            for &slot in slots.iter().take(3) {
+                preconf.insert_storage(addr, slot, U256::from(777u64.saturating_add(idx_u64)));
+            }
+        }
+        preconf.insert_block_hash(100, B256::repeat_byte(0xaa));
+        stack.preconf = Some(preconf);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("sentinel.redb")).expect("store");
+        let mut engine = SentinelEngine::new(
+            stack,
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        let capture_state = |reader: &Arc<SharedOverlayReader>| -> SnapshotCheck {
+            let mut accounts = Vec::with_capacity(addrs.len());
+            let mut storage = Vec::with_capacity(addrs.len() * slots.len());
+            for &addr in &addrs {
+                accounts.push(reader.basic_account(addr).expect("basic_account"));
+                for &slot in &slots {
+                    storage.push(reader.storage_at(addr, slot).expect("storage_at"));
+                }
+            }
+            let block_hashes = block_nums
+                .iter()
+                .map(|&bn| reader.block_hash(bn).expect("block_hash"))
+                .collect();
+            SnapshotCheck {
+                identity: reader.identity(),
+                reader: Arc::clone(reader),
+                accounts,
+                storage,
+                block_hashes,
+            }
+        };
+
+        let verify_reader_matches_stack = |engine: &SentinelEngine, step: usize| {
+            let expected_id = OverlayStateIdentity::from_overlay_stack(&engine.overlay);
+            assert_eq!(
+                engine.overlay_identity(),
+                expected_id,
+                "step {step}: incremental OverlayStateIdentity drifted from full scan"
+            );
+            let reader = engine.shared_overlay_reader();
+            assert_eq!(
+                reader.is_canonical_only(),
+                engine.overlay.preconf.is_none() && engine.overlay.mempool.is_none(),
+                "step {step}: is_canonical_only drifted"
+            );
+            for &addr in &addrs {
+                assert_eq!(
+                    reader.basic_account(addr).expect("reader basic_account"),
+                    engine
+                        .overlay
+                        .basic_account(addr)
+                        .expect("stack basic_account"),
+                    "step {step}: basic_account mismatch for {addr}"
+                );
+                for &slot in &slots {
+                    assert_eq!(
+                        reader.storage_at(addr, slot).expect("reader storage_at"),
+                        engine
+                            .overlay
+                            .storage_at(addr, slot)
+                            .expect("stack storage_at"),
+                        "step {step}: storage_at mismatch for ({addr}, {slot})"
+                    );
+                }
+            }
+            for (hash, _) in &codes {
+                assert_eq!(
+                    reader.code_by_hash(*hash).ok().map(|c| c.original_bytes()),
+                    engine
+                        .overlay
+                        .code_by_hash(*hash)
+                        .ok()
+                        .map(|c| c.original_bytes()),
+                    "step {step}: code_by_hash mismatch for {hash}"
+                );
+            }
+            assert_eq!(
+                reader
+                    .code_by_hash(KECCAK256_EMPTY)
+                    .expect("empty code")
+                    .len(),
+                0
+            );
+            assert_eq!(reader.code_by_hash(B256::ZERO).expect("zero code").len(), 0);
+            for &bn in &block_nums {
+                assert_eq!(
+                    reader.block_hash(bn).expect("reader block_hash"),
+                    engine.overlay.block_hash(bn).expect("stack block_hash"),
+                    "step {step}: block_hash mismatch for {bn}"
+                );
+            }
+        };
+
+        let mut retained: Vec<SnapshotCheck> = Vec::new();
+
+        // Explicit adversarial edge sequence first:
+        // 1) Empty delta as first mempool delta (`is_canonical_only` must become false).
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x01), CoWStateDelta::new());
+        verify_reader_matches_stack(&engine, 0);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        // 2) Manual `accounts.insert(addr, None)` WITHOUT `storage[addr].wiped = true`, followed
+        //    by recreating `Some(info)` on the same address while `retained` forces `Layered`!
+        let first_target = *addrs.first().expect("first_target");
+        let second_slot = *slots.get(1).expect("second_slot");
+        let mut del_only = CoWStateDelta::new();
+        del_only.accounts.insert(first_target, None);
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x02), del_only);
+        verify_reader_matches_stack(&engine, 1);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        let mut recreate = CoWStateDelta::new();
+        recreate.insert_account(
+            first_target,
+            SimAccountInfo::new(U256::from(42u64), 9, KECCAK256_EMPTY, None),
+        );
+        recreate.insert_storage(first_target, second_slot, U256::from(999u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x03), recreate);
+        verify_reader_matches_stack(&engine, 2);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        // 3) 240 pseudo-random operations covering wipes, empty storage overlays, overwrites,
+        //    multi-compaction retained snapshots (> 16 layers), snapshot drops (fold-back to Flat),
+        //    evict_pending_mempool, and clear_preconf_overlay.
+        for step in 3usize..243 {
+            let op = next_u64() % 100;
+            match op.cmp(&5) {
+                core::cmp::Ordering::Less => {
+                    engine.evict_pending_mempool();
+                }
+                core::cmp::Ordering::Equal => {
+                    engine.clear_preconf_overlay();
+                }
+                core::cmp::Ordering::Greater => {
+                    let mut delta = CoWStateDelta::new();
+                    if op < 12 {
+                        // Explicitly exercise empty delta on Flat & Layered paths.
+                    } else {
+                        let num_mutations = usize::try_from((next_u64() % 5) + 1).unwrap_or(1);
+                        for _ in 0..num_mutations {
+                            let a_idx = usize::try_from(next_u64() % 10).unwrap_or(0);
+                            let addr = *addrs.get(a_idx).expect("addr");
+                            match next_u64() % 9 {
+                                0 => {
+                                    delta.insert_account(
+                                        addr,
+                                        SimAccountInfo::new(
+                                            U256::from(next_u64() % 1_000_000),
+                                            next_u64() % 50,
+                                            KECCAK256_EMPTY,
+                                            None,
+                                        ),
+                                    );
+                                }
+                                1 => {
+                                    delta.delete_account(addr);
+                                }
+                                2 => {
+                                    // Manual account-only deletion without storage wipe.
+                                    delta.accounts.insert(addr, None);
+                                }
+                                3 => {
+                                    let s_idx = usize::try_from(next_u64() % 5).unwrap_or(0);
+                                    let slot = *slots.get(s_idx).expect("slot");
+                                    delta.insert_storage(addr, slot, U256::from(next_u64() % 100));
+                                }
+                                4 => {
+                                    delta.wipe_storage(addr);
+                                }
+                                5 => {
+                                    delta.wipe_storage(addr);
+                                    let s_idx = usize::try_from(next_u64() % 5).unwrap_or(0);
+                                    let slot = *slots.get(s_idx).expect("slot");
+                                    delta.insert_storage(addr, slot, U256::from(next_u64() % 100));
+                                }
+                                6 => {
+                                    // Empty AccountStorageOverlay (`wiped=false, slots={}`).
+                                    let _: &mut AccountStorageOverlay =
+                                        delta.storage.entry(addr).or_default();
+                                }
+                                7 => {
+                                    let c_idx = usize::try_from(next_u64() % 4).unwrap_or(0);
+                                    let (ch, ref bc) = *codes.get(c_idx).expect("code");
+                                    delta.insert_contract(ch, bc.share());
+                                }
+                                _ => {
+                                    let b_idx = usize::try_from(next_u64() % 4).unwrap_or(0);
+                                    let bn = *block_nums.get(b_idx).expect("block_num");
+                                    delta.insert_block_hash(
+                                        bn,
+                                        B256::repeat_byte(
+                                            u8::try_from((next_u64() & 0xfe) | 1).unwrap_or(1),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut tx_bytes = [0u8; 32];
+                    let step_u64 = u64::try_from(step).unwrap_or(0);
+                    tx_bytes[..8].copy_from_slice(&step_u64.to_le_bytes());
+                    engine.apply_pending_mempool_delta(B256::from(tx_bytes), delta);
+                }
+            }
+
+            verify_reader_matches_stack(&engine, step);
+
+            // Retain snapshots heavily between steps 10..70 (crossing 16-entry compaction multiple
+            // times), then release them around step 70 and 150 to exercise sole-owner fold-back.
+            if (10..70).contains(&step) && step % 2 == 0 {
+                retained.push(capture_state(&engine.shared_overlay_reader()));
+            } else if step == 72 || step == 150 {
+                retained.clear();
+            } else if step > 150 && step % 15 == 0 {
+                retained.push(capture_state(&engine.shared_overlay_reader()));
+            }
+
+            // Assert ALL retained historical snapshots remained 100% immutable!
+            for (snap_idx, snap) in retained.iter().enumerate() {
+                assert_eq!(
+                    snap.reader.identity(),
+                    snap.identity,
+                    "step {step} snap {snap_idx}: historical identity mutated"
+                );
+                for (a_i, &addr) in addrs.iter().enumerate() {
+                    assert_eq!(
+                        snap.reader.basic_account(addr).expect("snap basic_account"),
+                        *snap.accounts.get(a_i).expect("snap account"),
+                        "step {step} snap {snap_idx}: historical account mutated for {addr}"
+                    );
+                    for (s_i, &slot) in slots.iter().enumerate() {
+                        assert_eq!(
+                            snap.reader.storage_at(addr, slot).expect("snap storage_at"),
+                            *snap
+                                .storage
+                                .get(a_i * slots.len() + s_i)
+                                .expect("snap storage"),
+                            "step {step} snap {snap_idx}: historical storage mutated"
+                        );
+                    }
+                }
+                for (b_i, &bn) in block_nums.iter().enumerate() {
+                    assert_eq!(
+                        snap.reader.block_hash(bn).expect("snap block_hash"),
+                        *snap.block_hashes.get(b_i).expect("snap block_hash"),
+                        "step {step} snap {snap_idx}: historical block_hash mutated"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies WARM_TLS_SIM_SESSION invalidation across 3 sole-owner in-place mempool advances plus 0-tx Flashblock L1 reuse"
+    )]
+    async fn sole_owner_in_place_mempool_advance_invalidates_warm_tls_and_preconf_zero_tx() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // Apply L1 preconf subblock 0, then verify contiguous empty subblock 1 reuses L1 cleanly.
+        let _ = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x66),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("preconf 0");
+        assert_eq!(
+            engine.overlay_identity(),
+            OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+        );
+
+        // Apply 3 consecutive sole-owner pending mempool deltas (NO external Arc clones held!)
+        // oscillating slot 0 between 750B (NoTrigger) -> 1_100B (Fire) -> 720B (NoTrigger),
+        // verifying WARM_TLS_SIM_SESSION invalidates on EVERY in-place update!
+        let cases = [
+            (0x01u8, 750_000_000_000u64, false),
+            (0x02u8, 1_100_000_000_000u64, true),
+            (0x03u8, 720_000_000_000u64, false),
+        ];
+        for (tag, pre_slot_val, should_fire) in cases {
+            let mut d = CoWStateDelta::new();
+            d.insert_storage(harness.token, U256::ZERO, U256::from(pre_slot_val));
+            engine.apply_pending_mempool_delta(B256::repeat_byte(tag), d);
+            assert_eq!(
+                engine.overlay_identity(),
+                OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+            );
+            let eval = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+            let out = engine
+                .evaluate_candidate_tx(&eval)
+                .await
+                .expect("warm eval");
+            if should_fire {
+                assert!(
+                    matches!(out, CandidateEvalOutcome::DispatchedTier0Webhook { .. }),
+                    "tag {tag}: expected fire, got {out:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        out,
+                        CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                            if sim_result.v_pre_base == U256::from(pre_slot_val / 2)
+                    ),
+                    "tag {tag}: expected NoTriggerFired with exact pre_base, got {out:?}"
+                );
+            }
+        }
+
+        // Contiguous empty Flashblock subblock 1 (`tx_count == 0`): evicts L2, preserves L1.
+        let out_sub1 = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x66),
+                    preconf_index: 1,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(400),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("preconf 1");
+        assert!(matches!(
+            out_sub1,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 1,
+                    tx_count: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+        assert_eq!(
+            engine.overlay_identity(),
+            OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+        );
+        assert!(engine.overlay_identity().mempool_digest.is_none());
+        assert!(engine.overlay_identity().preconf_digest.is_some());
     }
 }

@@ -30,8 +30,11 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use alloy_primitives::{Address, B256, U256, Uint, address, keccak256};
+#[cfg(test)]
+use alloy_primitives::Uint;
+use alloy_primitives::{Address, B256, U256, address, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{AssetId, AssetKind, Chain};
@@ -39,7 +42,7 @@ use hpm_pool_state::PancakeInfinityPoolKey;
 use hpm_registry::ContractRegistry;
 use smallvec::SmallVec;
 
-use crate::makina::{write_abi_address, write_abi_usize};
+use crate::makina::{abi_padded_len, write_abi_address, write_abi_usize};
 
 mod additional_venues;
 mod settlement;
@@ -1048,6 +1051,7 @@ pub enum SwapVenueEncoding {
 
 impl SwapVenueEncoding {
     /// Human-readable canonical venue name.
+    #[inline]
     #[must_use]
     pub const fn venue_name(self) -> &'static str {
         match self {
@@ -1086,6 +1090,7 @@ impl SwapVenueEncoding {
     }
 
     /// Returns the execution target contract for this leg.
+    #[inline]
     #[must_use]
     pub const fn target(self, pool_address: Address) -> Address {
         match self {
@@ -1139,6 +1144,7 @@ impl SwapVenueEncoding {
 
     /// Returns `true` iff this venue accepts an explicit `recipient` parameter so terminal outputs
     /// can be delivered directly to `holder` even when invoked by a non-holder private executor.
+    #[inline]
     #[must_use]
     pub const fn supports_explicit_recipient(self) -> bool {
         match self {
@@ -1197,6 +1203,7 @@ impl SwapVenueEncoding {
 
     /// Returns `true` iff this venue lacks an on-chain `minAmountOut` revert argument and MUST be
     /// paired with an external post-condition balance floor guard (`HpmPostConditionGuard`).
+    #[inline]
     #[must_use]
     pub const fn requires_external_output_guard(self) -> bool {
         matches!(
@@ -1209,6 +1216,7 @@ impl SwapVenueEncoding {
     }
 
     /// Returns the contract that pulls the input token for this venue.
+    #[inline]
     #[must_use]
     pub const fn approval_spender(self, pool_address: Address) -> Address {
         match self {
@@ -1227,6 +1235,7 @@ impl SwapVenueEncoding {
     /// amounts (`AmbientCroc`, `EkuboCore`, Carbon `DeFi`), and venues whose input amount lives
     /// inside a dynamic ABI tail (`AeroMetaRouter`, `BalancerV2Vault`, `CurveLiquidity`
     /// StableSwap-NG deposits, `UniV4`, `PancakeInfinity*`) return `false`.
+    #[inline]
     #[must_use]
     pub const fn supports_runtime_piped_amount(self) -> bool {
         match self {
@@ -1293,6 +1302,7 @@ impl SwapVenueEncoding {
     }
 
     /// How input tokens must be funded to the target prior to calling this leg.
+    #[inline]
     #[must_use]
     const fn funding_mode(self) -> LegFundingMode {
         match self {
@@ -2161,12 +2171,14 @@ pub fn encode_swap_leg_call(
             venue: leg.venue.venue_name(),
         });
     }
+    let target = leg.venue.target(leg.pool_address);
+    let _ = validate_venue_and_calldata_len(leg_index, leg, target, in_addr, out_addr, deadline)?;
 
-    match leg.venue {
-        SwapVenueEncoding::UniV2 { router } => encode_univ2_leg(
-            leg_index, leg, in_addr, out_addr, recipient, deadline, router,
-        ),
-        SwapVenueEncoding::AeroV2 {
+    match &leg.venue {
+        &SwapVenueEncoding::UniV2 { router } => Ok(encode_univ2_leg(
+            leg, in_addr, out_addr, recipient, deadline, router,
+        )),
+        &SwapVenueEncoding::AeroV2 {
             router,
             factory,
             stable,
@@ -2176,16 +2188,15 @@ pub fn encode_swap_leg_call(
             } else {
                 SolidlyPoolStyle::Volatile
             };
-            encode_aerov2_leg(
-                leg_index, leg, in_addr, out_addr, recipient, deadline, router, factory, style,
-            )
+            Ok(encode_aerov2_leg(
+                leg, in_addr, out_addr, recipient, deadline, router, factory, style,
+            ))
         }
-        SwapVenueEncoding::UniV3 {
+        &SwapVenueEncoding::UniV3 {
             router,
             fee_ppm,
             has_deadline,
-        } => encode_univ3_leg(
-            leg_index,
+        } => Ok(encode_univ3_leg(
             leg,
             in_addr,
             out_addr,
@@ -2194,12 +2205,11 @@ pub fn encode_swap_leg_call(
             router,
             fee_ppm,
             has_deadline,
-        ),
-        SwapVenueEncoding::AeroCl {
+        )),
+        &SwapVenueEncoding::AeroCl {
             router,
             tick_spacing,
-        } => encode_aerocl_leg(
-            leg_index,
+        } => Ok(encode_aerocl_leg(
             leg,
             in_addr,
             out_addr,
@@ -2207,33 +2217,27 @@ pub fn encode_swap_leg_call(
             deadline,
             router,
             tick_spacing,
-        ),
-        SwapVenueEncoding::CurveNg { i, j } => encode_curve_exchange_leg(
-            leg_index,
+        )),
+        &SwapVenueEncoding::CurveNg { i, j } => Ok(encode_curve_exchange_leg(
             leg,
             recipient,
             leg.pool_address,
             CurveSelectorKind::NgReceiver,
             i,
             j,
-            "curve_ng",
-        ),
-        SwapVenueEncoding::Erc4626 { is_deposit } => {
+        )),
+        &SwapVenueEncoding::Erc4626 { is_deposit } => {
             Ok(encode_erc4626_leg(leg, recipient, owner, is_deposit))
         }
-        SwapVenueEncoding::Pendle {
+        &SwapVenueEncoding::Pendle {
             router,
             market,
             sy_to_pt,
-        } => encode_pendle_leg(leg_index, leg, recipient, router, market, sy_to_pt),
-        SwapVenueEncoding::Balancer {
-            router,
-            pool,
-            permit2,
-        } => encode_balancer_leg(
-            leg_index, leg, in_addr, out_addr, deadline, router, pool, permit2,
-        ),
-        SwapVenueEncoding::UniV4 {
+        } => Ok(encode_pendle_leg(leg, recipient, router, market, sy_to_pt)),
+        &SwapVenueEncoding::Balancer { router, pool, .. } => Ok(encode_balancer_leg(
+            leg, in_addr, out_addr, deadline, router, pool,
+        )),
+        &SwapVenueEncoding::UniV4 {
             universal_router,
             currency0,
             currency1,
@@ -2254,73 +2258,67 @@ pub fn encode_swap_leg_call(
             tick_spacing,
             hooks,
         ),
-        SwapVenueEncoding::PancakeInfinityCl {
+        &SwapVenueEncoding::PancakeInfinityCl {
             universal_router,
-            permit2,
             pool_key,
+            ..
         }
-        | SwapVenueEncoding::PancakeInfinityBin {
+        | &SwapVenueEncoding::PancakeInfinityBin {
             universal_router,
-            permit2,
             pool_key,
-        } => {
-            reject_public_multicall3_approval(permit2)?;
-            require_nonzero_venue_addr(permit2, leg_index, leg.venue.venue_name(), "permit2")?;
-            encode_pancake_infinity_leg(
-                leg_index,
-                leg,
-                (in_addr, out_addr),
-                recipient,
-                deadline,
-                universal_router,
-                pool_key,
-            )
-        }
-        SwapVenueEncoding::AeroMetaRouter {
+            ..
+        } => encode_pancake_infinity_leg(
+            leg_index,
+            leg,
+            (in_addr, out_addr),
+            recipient,
+            deadline,
+            universal_router,
+            pool_key,
+        ),
+        &SwapVenueEncoding::AeroMetaRouter {
             router,
             pool,
             is_cl,
-        } => encode_aero_metarouter_leg(
-            leg_index, leg, in_addr, recipient, deadline, router, pool, is_cl,
-        ),
-        SwapVenueEncoding::AlgebraV3 { router } => encode_algebra_v3_leg(
-            leg_index, leg, in_addr, out_addr, recipient, deadline, router,
-        ),
-        SwapVenueEncoding::CurveExchange {
+        } => Ok(encode_aero_metarouter_leg(
+            leg, in_addr, recipient, deadline, router, pool, is_cl,
+        )),
+        &SwapVenueEncoding::AlgebraV3 { router } => Ok(encode_algebra_v3_leg(
+            leg, in_addr, out_addr, recipient, deadline, router,
+        )),
+        &SwapVenueEncoding::CurveExchange {
             pool,
             selector_kind,
             i,
             j,
-        } => encode_curve_exchange_leg(
-            leg_index,
+        } => Ok(encode_curve_exchange_leg(
             leg,
             recipient,
             pool,
             selector_kind,
             i,
             j,
-            "curve_exchange",
-        ),
-        SwapVenueEncoding::BalancerV2Vault { vault, pool_id } => encode_balancer_v2_vault_leg(
-            leg_index, leg, in_addr, out_addr, recipient, owner, deadline, vault, pool_id,
-        ),
-        SwapVenueEncoding::LiquidityBook {
+        )),
+        &SwapVenueEncoding::BalancerV2Vault { vault, pool_id } => Ok(encode_balancer_v2_vault_leg(
+            leg, in_addr, out_addr, recipient, owner, deadline, vault, pool_id,
+        )),
+        &SwapVenueEncoding::LiquidityBook {
             router,
             bin_step,
             version,
-        } => encode_liquidity_book_leg(
-            leg_index, leg, in_addr, out_addr, recipient, deadline, router, bin_step, version,
-        ),
-        SwapVenueEncoding::MaverickV2 { router, pool } => {
-            encode_maverick_v2_leg(leg_index, leg, in_addr, out_addr, recipient, router, pool)
-        }
-        SwapVenueEncoding::FluidDex { pool } => {
-            encode_fluid_dex_leg(leg_index, leg, in_addr, out_addr, recipient, pool)
-        }
-        SwapVenueEncoding::AmbientCroc { dex, pool_idx } => {
+        } => Ok(encode_liquidity_book_leg(
+            leg, in_addr, out_addr, recipient, deadline, router, bin_step, version,
+        )),
+        &SwapVenueEncoding::MaverickV2 { router, pool } => Ok(encode_maverick_v2_leg(
+            leg, in_addr, out_addr, recipient, router, pool,
+        )),
+        &SwapVenueEncoding::FluidDex { pool } => Ok(encode_fluid_dex_leg(
+            leg, in_addr, out_addr, recipient, pool,
+        )),
+        &SwapVenueEncoding::AmbientCroc { dex, pool_idx } => {
             encode_ambient_croc_leg(leg_index, leg, in_addr, out_addr, dex, pool_idx)
         }
-        SwapVenueEncoding::EkuboCore {
+        &SwapVenueEncoding::EkuboCore {
             router,
             fee,
             tick_spacing,
@@ -2335,42 +2333,31 @@ pub fn encode_swap_leg_call(
             tick_spacing,
             extension,
         ),
-        SwapVenueEncoding::DodoProxy { proxy, pool } => encode_dodo_proxy_leg(
-            leg_index,
+        &SwapVenueEncoding::DodoProxy { proxy, pool } => Ok(encode_dodo_proxy_leg(
             leg,
             (in_addr, out_addr),
             deadline,
             proxy,
             pool,
             u8::from(in_addr > out_addr),
-        ),
-        SwapVenueEncoding::DodoProxyWithFunding {
+        )),
+        &SwapVenueEncoding::DodoProxyWithFunding {
             proxy,
             pool,
-            approval_spender,
             sell_base,
-        } => {
-            reject_public_multicall3_approval(approval_spender)?;
-            require_nonzero_venue_addr(
-                approval_spender,
-                leg_index,
-                "dodo_proxy",
-                "approval spender",
-            )?;
-            encode_dodo_proxy_leg(
-                leg_index,
-                leg,
-                (in_addr, out_addr),
-                deadline,
-                proxy,
-                pool,
-                u8::from(!sell_base),
-            )
-        }
-        SwapVenueEncoding::WooFiRouter { router } => {
-            encode_woofi_router_leg(leg_index, leg, in_addr, out_addr, recipient, router)
-        }
-        SwapVenueEncoding::ShiftedDirect { router, wire_kind } => encode_shifted_direct_leg(
+            ..
+        } => Ok(encode_dodo_proxy_leg(
+            leg,
+            (in_addr, out_addr),
+            deadline,
+            proxy,
+            pool,
+            u8::from(!sell_base),
+        )),
+        &SwapVenueEncoding::WooFiRouter { router } => Ok(encode_woofi_router_leg(
+            leg, in_addr, out_addr, recipient, router,
+        )),
+        &SwapVenueEncoding::ShiftedDirect { router, wire_kind } => encode_shifted_direct_leg(
             leg_index, leg, in_addr, out_addr, recipient, deadline, router, wire_kind,
         ),
         SwapVenueEncoding::CamelotV2 { .. }
@@ -2382,11 +2369,11 @@ pub fn encode_swap_leg_call(
         | SwapVenueEncoding::ConvexCrvDepositor { .. } => {
             additional_venues::encode(leg_index, leg, in_addr, out_addr, recipient, deadline)
         }
-        SwapVenueEncoding::ConvexBooster {
+        &SwapVenueEncoding::ConvexBooster {
             booster,
             pid,
             is_deposit,
-        } => encode_convex_booster_leg(leg_index, leg, booster, pid, is_deposit),
+        } => Ok(encode_convex_booster_leg(leg, booster, pid, is_deposit)),
     }
 }
 
@@ -2397,17 +2384,15 @@ enum SolidlyPoolStyle {
 }
 
 fn encode_univ2_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     recipient: Address,
     deadline: u64,
     router: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "uni_v2", "router")?;
+) -> LoweringCall {
     let path_tail = encode_address_array_tail(&[in_addr, out_addr]);
-    Ok(build_call(
+    build_call(
         router,
         UNIV2_SWAP_EXACT_TOKENS_SELECTOR,
         vec![
@@ -2417,7 +2402,7 @@ fn encode_univ2_leg(
             static_word(b256_address(recipient), CallArgRole::Recipient),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 #[expect(
@@ -2425,7 +2410,6 @@ fn encode_univ2_leg(
     reason = "explicit Solidly v2 leg fields avoid temporary wrapper allocation"
 )]
 fn encode_aerov2_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
@@ -2434,11 +2418,9 @@ fn encode_aerov2_leg(
     router: Address,
     factory: Address,
     style: SolidlyPoolStyle,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "aero_v2", "router")?;
-    require_nonzero_venue_addr(factory, leg_index, "aero_v2", "factory")?;
+) -> LoweringCall {
     let routes_tail = encode_solidly_single_route_tail(in_addr, out_addr, style, factory);
-    Ok(build_call(
+    build_call(
         router,
         AEROV2_SWAP_EXACT_TOKENS_SELECTOR,
         vec![
@@ -2448,7 +2430,7 @@ fn encode_aerov2_leg(
             static_word(b256_address(recipient), CallArgRole::Recipient),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 #[expect(
@@ -2460,7 +2442,6 @@ fn encode_aerov2_leg(
     reason = "the venue flag selects the deadline-bearing ABI overload"
 )]
 fn encode_univ3_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
@@ -2469,17 +2450,9 @@ fn encode_univ3_leg(
     router: Address,
     fee_ppm: u32,
     has_deadline: bool,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "uni_v3", "router")?;
-    if fee_ppm == 0 || fee_ppm > 0x00ff_ffff {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "uni_v3",
-            detail: format!("fee_ppm {fee_ppm} outside valid uint24 range (1..=16777215)"),
-        });
-    }
+) -> LoweringCall {
     if has_deadline {
-        Ok(build_call(
+        build_call(
             router,
             UNIV3_V1_EXACT_INPUT_SINGLE_SELECTOR,
             vec![
@@ -2492,9 +2465,9 @@ fn encode_univ3_leg(
                 static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
                 static_word(b256_u256(U256::ZERO), CallArgRole::TickOrParam),
             ],
-        ))
+        )
     } else {
-        Ok(build_call(
+        build_call(
             router,
             UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
             vec![
@@ -2506,16 +2479,11 @@ fn encode_univ3_leg(
                 static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
                 static_word(b256_u256(U256::ZERO), CallArgRole::TickOrParam),
             ],
-        ))
+        )
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit Slipstream CL leg fields avoid temporary wrapper allocation"
-)]
 fn encode_aerocl_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
@@ -2523,16 +2491,8 @@ fn encode_aerocl_leg(
     deadline: u64,
     router: Address,
     tick_spacing: i32,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "aero_cl", "router")?;
-    if tick_spacing <= 0 || tick_spacing > 0x007f_ffff {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "aero_cl",
-            detail: format!("tick_spacing {tick_spacing} outside positive int24 range"),
-        });
-    }
-    Ok(build_call(
+) -> LoweringCall {
+    build_call(
         router,
         AEROCL_EXACT_INPUT_SINGLE_SELECTOR,
         vec![
@@ -2548,40 +2508,21 @@ fn encode_aerocl_leg(
             static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
             static_word(b256_u256(U256::ZERO), CallArgRole::TickOrParam),
         ],
-    ))
+    )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit Curve exchange fields handle all 4 selector variants without allocation"
-)]
 fn encode_curve_exchange_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     recipient: Address,
     pool: Address,
     selector_kind: CurveSelectorKind,
     i: i128,
     j: i128,
-    venue: &'static str,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(pool, leg_index, venue, "pool")?;
-    let invalid_indices = || SwapBatchError::InvalidVenueParams {
-        leg_index,
-        venue,
-        detail: format!("invalid Curve coin indices i={i}, j={j}"),
-    };
-    if i < 0 || j < 0 || i == j {
-        return Err(invalid_indices());
-    }
+) -> LoweringCall {
     let (i_word, j_word) = match selector_kind {
         CurveSelectorKind::V2Uint256 | CurveSelectorKind::CryptoReceiver => (
-            b256_u256(U256::from(
-                u128::try_from(i).map_err(|_| invalid_indices())?,
-            )),
-            b256_u256(U256::from(
-                u128::try_from(j).map_err(|_| invalid_indices())?,
-            )),
+            b256_u256(U256::from(i.unsigned_abs())),
+            b256_u256(U256::from(j.unsigned_abs())),
         ),
         _ => (b256_signed_i128(i), b256_signed_i128(j)),
     };
@@ -2597,7 +2538,7 @@ fn encode_curve_exchange_leg(
     ) {
         args.push(static_word(b256_address(recipient), CallArgRole::Recipient));
     }
-    Ok(build_call(pool, selector_kind.selector(), args))
+    build_call(pool, selector_kind.selector(), args)
 }
 
 #[expect(
@@ -2637,17 +2578,14 @@ fn encode_erc4626_leg(
     reason = "the direction flag selects the deployed Pendle ABI overload"
 )]
 fn encode_pendle_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     recipient: Address,
     router: Address,
     market: Address,
     sy_to_pt: bool,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "pendle", "router")?;
-    require_nonzero_venue_addr(market, leg_index, "pendle", "market")?;
+) -> LoweringCall {
     if sy_to_pt {
-        Ok(build_call(
+        build_call(
             router,
             PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR,
             vec![
@@ -2656,10 +2594,10 @@ fn encode_pendle_leg(
                 static_word(b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
                 static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
             ],
-        ))
+        )
     } else {
         let empty_limit_tail = encode_empty_pendle_limit_order_tail();
-        Ok(build_call(
+        build_call(
             router,
             PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR,
             vec![
@@ -2669,29 +2607,19 @@ fn encode_pendle_leg(
                 static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
                 pinned_dynamic_tail(empty_limit_tail, CallArgRole::GenericStaticWord),
             ],
-        ))
+        )
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit Balancer v3 leg fields avoid temporary wrapper allocation"
-)]
 fn encode_balancer_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     deadline: u64,
     router: Address,
     pool: Address,
-    permit2: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "balancer", "router")?;
-    require_nonzero_venue_addr(pool, leg_index, "balancer", "pool")?;
-    validate_canonical_permit2(leg_index, permit2)?;
-    validate_permit2_bounds(leg_index, leg.amount_in, deadline)?;
-    Ok(build_call(
+) -> LoweringCall {
+    build_call(
         router,
         BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR,
         vec![
@@ -2708,49 +2636,7 @@ fn encode_balancer_leg(
                 mutability: ArgMutability::Pinned,
             },
         ],
-    ))
-}
-
-/// Computes the exact ABI calldata byte length of a static/dynamic [`LoweringCall`] without
-/// allocating a calldata buffer.
-pub(crate) fn estimate_lowering_call_calldata_len(
-    call: &LoweringCall,
-) -> Result<usize, SwapBatchError> {
-    let selector = call
-        .selector
-        .ok_or_else(|| SwapBatchError::CalldataEncoding {
-            detail: "call missing 4-byte selector".to_owned(),
-        })?;
-    let head_bytes = call.args.len().saturating_mul(32);
-    let mut tail_bytes: usize = 0;
-
-    for arg in &call.args {
-        match arg {
-            CallArg::StaticWord { .. } => {}
-            CallArg::DynamicBytes { data, .. } => {
-                tail_bytes = tail_bytes
-                    .saturating_add(32)
-                    .saturating_add(crate::makina::abi_padded_len(data.len()));
-            }
-            CallArg::AbiEncodedDynamicTail { data, .. } => {
-                tail_bytes = tail_bytes.saturating_add(data.len());
-            }
-            CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {
-                return Err(SwapBatchError::CalldataEncoding {
-                    detail: "direct calldata serialization cannot encode runtime/receipt args"
-                        .to_owned(),
-                });
-            }
-        }
-    }
-
-    if crate::approval::has_unsafe_static_approval_call(call, selector) {
-        return Err(SwapBatchError::UnsafePublicMulticall3Approval {
-            address: MULTICALL3_ADDRESS,
-        });
-    }
-
-    Ok(4usize.saturating_add(head_bytes).saturating_add(tail_bytes))
+    )
 }
 
 /// Serializes any static/dynamic [`LoweringCall`] built by this module into exact EVM ABI calldata
@@ -2775,7 +2661,7 @@ pub fn encode_lowering_call_calldata(call: &LoweringCall) -> Result<Vec<u8>, Swa
             CallArg::DynamicBytes { data, .. } => {
                 tail_bytes = tail_bytes
                     .saturating_add(32)
-                    .saturating_add(crate::makina::abi_padded_len(data.len()));
+                    .saturating_add(abi_padded_len(data.len()));
             }
             CallArg::AbiEncodedDynamicTail { data, .. } => {
                 tail_bytes = tail_bytes.saturating_add(data.len());
@@ -2800,7 +2686,7 @@ pub fn encode_lowering_call_calldata(call: &LoweringCall) -> Result<Vec<u8>, Swa
                 write_abi_usize(&mut out, offset);
                 tail_cursor = tail_cursor
                     .saturating_add(32)
-                    .saturating_add(crate::makina::abi_padded_len(data.len()));
+                    .saturating_add(abi_padded_len(data.len()));
             }
             CallArg::AbiEncodedDynamicTail { data, .. } => {
                 let offset = head_bytes.saturating_add(tail_cursor);
@@ -2852,47 +2738,18 @@ fn encode_univ4_leg_call(
     tick_spacing: i32,
     hooks: Address,
 ) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(universal_router, leg_index, "uni_v4", "universal_router")?;
-    if currency0 >= currency1 {
-        return Err(SwapBatchError::InvalidVenueParams {
+    let amount_in_u128 = u128::try_from(leg.amount_in).map_err(|_| {
+        invalid_amount_err(
             leg_index,
-            venue: "uni_v4",
-            detail: "PoolKey requires canonical ordering currency0 < currency1".to_owned(),
-        });
-    }
-    let zero_for_one = if in_addr == currency0 && out_addr == currency1 {
-        true
-    } else if in_addr == currency1 && out_addr == currency0 {
-        false
-    } else {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "uni_v4",
-            detail: "leg token_in/token_out do not match UniV4 PoolKey currencies".to_owned(),
-        });
-    };
-    let _ = Uint::<24, 1>::try_from(fee_ppm).map_err(|_| SwapBatchError::InvalidVenueParams {
-        leg_index,
-        venue: "uni_v4",
-        detail: format!("fee_ppm {fee_ppm} overflows uint24"),
+            "UniV4 exactInputSingle amountIn overflows uint128",
+        )
     })?;
-    let _ = alloy_primitives::Signed::<24, 1>::try_from(tick_spacing).map_err(|_| {
-        SwapBatchError::InvalidVenueParams {
+    let min_out_u128 = u128::try_from(leg.min_amount_out).map_err(|_| {
+        invalid_amount_err(
             leg_index,
-            venue: "uni_v4",
-            detail: format!("tick_spacing {tick_spacing} overflows int24"),
-        }
+            "UniV4 exactInputSingle amountOutMinimum overflows uint128",
+        )
     })?;
-    let amount_in_u128 =
-        u128::try_from(leg.amount_in).map_err(|_| SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "UniV4 exactInputSingle amountIn overflows uint128".to_owned(),
-        })?;
-    let min_out_u128 =
-        u128::try_from(leg.min_amount_out).map_err(|_| SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "UniV4 exactInputSingle amountOutMinimum overflows uint128".to_owned(),
-        })?;
 
     Ok(encode_action_router_call(
         universal_router,
@@ -2908,7 +2765,7 @@ fn encode_univ4_leg_call(
             fee_ppm,
             tick_spacing,
             hooks,
-            zero_for_one,
+            zero_for_one: in_addr == currency0,
             amount_in: amount_in_u128,
             min_out: min_out_u128,
         },
@@ -2928,43 +2785,14 @@ fn encode_pancake_infinity_leg(
     universal_router: Address,
     pool_key: PancakeInfinityPoolKey,
 ) -> Result<LoweringCall, SwapBatchError> {
-    let venue = leg.venue.venue_name();
-    let pool_manager = Address::from(pool_key.pool_manager.0);
-    require_nonzero_venue_addr(universal_router, leg_index, venue, "universal_router")?;
-    require_nonzero_venue_addr(pool_manager, leg_index, venue, "pool_manager")?;
-    reject_public_multicall3_approval(pool_manager)?;
     let currency0 = Address::from(pool_key.currency0.0);
     let currency1 = Address::from(pool_key.currency1.0);
-    let invalid_key = |detail: &str| SwapBatchError::InvalidVenueParams {
-        leg_index,
-        venue,
-        detail: detail.to_owned(),
-    };
-    if currency0 >= currency1
-        || (tokens != (currency0, currency1) && tokens != (currency1, currency0))
-    {
-        return Err(invalid_key(
-            "leg tokens must match the ordered Infinity PoolKey currencies",
-        ));
-    }
-    let _ = Uint::<24, 1>::try_from(pool_key.fee)
-        .map_err(|_| invalid_key("Infinity PoolKey fee overflows uint24"))?;
     let is_bin = matches!(leg.venue, SwapVenueEncoding::PancakeInfinityBin { .. });
-    let amount_in = u128::try_from(leg.amount_in).map_err(|_| SwapBatchError::InvalidAmount {
-        leg_index,
-        detail: "Infinity exact-input amount overflows uint128".to_owned(),
+    let amount_in = u128::try_from(leg.amount_in).map_err(|_| {
+        invalid_amount_err(leg_index, "Infinity exact-input amount overflows uint128")
     })?;
-    if is_bin && i128::try_from(amount_in).is_err() {
-        return Err(SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "Infinity Bin exact-input amount overflows int128".to_owned(),
-        });
-    }
-    let min_out =
-        u128::try_from(leg.min_amount_out).map_err(|_| SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "Infinity minimum output overflows uint128".to_owned(),
-        })?;
+    let min_out = u128::try_from(leg.min_amount_out)
+        .map_err(|_| invalid_amount_err(leg_index, "Infinity minimum output overflows uint128"))?;
     let swap_action = if is_bin {
         PANCAKE_INFINITY_BIN_SWAP_EXACT_IN_SINGLE
     } else {
@@ -2978,7 +2806,7 @@ fn encode_pancake_infinity_leg(
             currency0,
             currency1,
             hooks: Address::from(pool_key.hooks.0),
-            pool_manager,
+            pool_manager: Address::from(pool_key.pool_manager.0),
             fee_ppm: pool_key.fee,
             parameters: B256::from(pool_key.parameters.0),
             direction: tokens.0 == currency0,
@@ -3163,15 +2991,10 @@ fn encode_action_router_call(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "explicit Aero MetaRouter leg fields avoid temporary wrapper allocation"
-)]
-#[expect(
     clippy::fn_params_excessive_bools,
     reason = "the venue flag selects the CL or V2 command"
 )]
 fn encode_aero_metarouter_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     recipient: Address,
@@ -3179,9 +3002,7 @@ fn encode_aero_metarouter_leg(
     router: Address,
     pool: Address,
     is_cl: bool,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "aero_meta_router", "router")?;
-    require_nonzero_venue_addr(pool, leg_index, "aero_meta_router", "pool")?;
+) -> LoweringCall {
     let cmd_byte: &'static [u8] = if is_cl {
         &[AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN]
     } else {
@@ -3207,7 +3028,7 @@ fn encode_aero_metarouter_leg(
     write_abi_u64(&mut buf, 1);
     write_abi_address(&mut buf, pool);
 
-    Ok(build_call(
+    build_call(
         router,
         AERO_METAROUTER_EXECUTE_SELECTOR,
         vec![
@@ -3219,20 +3040,18 @@ fn encode_aero_metarouter_leg(
             pinned_dynamic_tail(Bytes::from(buf), CallArgRole::RawBytesPayload),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 fn encode_algebra_v3_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     recipient: Address,
     deadline: u64,
     router: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "algebra_v3", "router")?;
-    Ok(build_call(
+) -> LoweringCall {
+    build_call(
         router,
         ALGEBRA_V3_EXACT_INPUT_SINGLE_SELECTOR,
         vec![
@@ -3244,7 +3063,7 @@ fn encode_algebra_v3_leg(
             static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
             static_word(b256_u256(U256::ZERO), CallArgRole::TickOrParam),
         ],
-    ))
+    )
 }
 
 #[expect(
@@ -3252,7 +3071,6 @@ fn encode_algebra_v3_leg(
     reason = "explicit Balancer v2 Vault swap fields avoid temporary wrapper allocation"
 )]
 fn encode_balancer_v2_vault_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
@@ -3261,15 +3079,7 @@ fn encode_balancer_v2_vault_leg(
     deadline: u64,
     vault: Address,
     pool_id: B256,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(vault, leg_index, "balancer_v2_vault", "vault")?;
-    if pool_id.is_zero() {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "balancer_v2_vault",
-            detail: "Balancer v2 pool_id must be non-zero".to_owned(),
-        });
-    }
+) -> LoweringCall {
     // Single-buffer `IBalancerV2Vault::SingleSwap` tail body (7 words = 224 bytes):
     // poolId, kind=0 (GIVEN_IN), assetIn, assetOut, amount, userData offset=0xc0, userData.len=0.
     let mut buf = Vec::with_capacity(224);
@@ -3280,7 +3090,7 @@ fn encode_balancer_v2_vault_leg(
     buf.extend_from_slice(&leg.amount_in.to_be_bytes::<32>());
     write_abi_u64(&mut buf, 192);
     write_abi_zero(&mut buf);
-    Ok(build_call(
+    build_call(
         vault,
         BALANCER_V2_VAULT_SWAP_SELECTOR,
         vec![
@@ -3293,7 +3103,7 @@ fn encode_balancer_v2_vault_leg(
             static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 #[expect(
@@ -3301,7 +3111,6 @@ fn encode_balancer_v2_vault_leg(
     reason = "explicit Liquidity Book leg fields avoid temporary wrapper allocation"
 )]
 fn encode_liquidity_book_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
@@ -3310,22 +3119,7 @@ fn encode_liquidity_book_leg(
     router: Address,
     bin_step: u16,
     version: u8,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "liquidity_book", "router")?;
-    if bin_step == 0 {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "liquidity_book",
-            detail: "bin_step must be > 0".to_owned(),
-        });
-    }
-    if version > 3 {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "liquidity_book",
-            detail: format!("LBRouter version {version} outside valid enum range (0..=3)"),
-        });
-    }
+) -> LoweringCall {
     // Single-buffer `ILbRouter::Path` tail body (10 words = 320 bytes):
     // offsets [0x60, 0xa0, 0xe0], pairBinSteps=[bin_step], versions=[version], tokenPath=[in, out].
     let mut buf = Vec::with_capacity(320);
@@ -3339,7 +3133,7 @@ fn encode_liquidity_book_leg(
     write_abi_u64(&mut buf, 2);
     write_abi_address(&mut buf, in_addr);
     write_abi_address(&mut buf, out_addr);
-    Ok(build_call(
+    build_call(
         router,
         LIQUIDITY_BOOK_SWAP_EXACT_TOKENS_SELECTOR,
         vec![
@@ -3349,22 +3143,19 @@ fn encode_liquidity_book_leg(
             static_word(b256_address(recipient), CallArgRole::Recipient),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 fn encode_maverick_v2_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     recipient: Address,
     router: Address,
     pool: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "maverick_v2", "router")?;
-    require_nonzero_venue_addr(pool, leg_index, "maverick_v2", "pool")?;
+) -> LoweringCall {
     let token_a_in = u8::from(in_addr < out_addr);
-    Ok(build_call(
+    build_call(
         router,
         MAVERICK_V2_EXACT_INPUT_SINGLE_SELECTOR,
         vec![
@@ -3374,21 +3165,19 @@ fn encode_maverick_v2_leg(
             static_word(b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
             static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
         ],
-    ))
+    )
 }
 
 fn encode_fluid_dex_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     recipient: Address,
     pool: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(pool, leg_index, "fluid_dex", "pool")?;
+) -> LoweringCall {
     // The Fluid DEX T1 factory requires its pool currencies in ascending address order.
     let swap0_to_1 = u8::from(in_addr < out_addr);
-    Ok(build_call(
+    build_call(
         pool,
         FLUID_DEX_SWAP_IN_SELECTOR,
         vec![
@@ -3397,7 +3186,7 @@ fn encode_fluid_dex_leg(
             static_word(b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
             static_word(b256_address(recipient), CallArgRole::Recipient),
         ],
-    ))
+    )
 }
 
 fn encode_ambient_croc_leg(
@@ -3408,23 +3197,10 @@ fn encode_ambient_croc_leg(
     dex: Address,
     pool_idx: U256,
 ) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(dex, leg_index, "ambient_croc", "dex")?;
-    if pool_idx.is_zero() {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue: "ambient_croc",
-            detail: "Ambient pool_idx must be > 0".to_owned(),
-        });
-    }
-    let qty_u128 = u128::try_from(leg.amount_in).map_err(|_| SwapBatchError::InvalidAmount {
-        leg_index,
-        detail: "Ambient CrocSwap qty overflows uint128".to_owned(),
-    })?;
-    let min_out_u128 =
-        u128::try_from(leg.min_amount_out).map_err(|_| SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "Ambient CrocSwap minOut overflows uint128".to_owned(),
-        })?;
+    let qty_u128 = u128::try_from(leg.amount_in)
+        .map_err(|_| invalid_amount_err(leg_index, "Ambient CrocSwap qty overflows uint128"))?;
+    let min_out_u128 = u128::try_from(leg.min_amount_out)
+        .map_err(|_| invalid_amount_err(leg_index, "Ambient CrocSwap minOut overflows uint128"))?;
     let is_buy = in_addr < out_addr;
     let (base, quote) = if is_buy {
         (in_addr, out_addr)
@@ -3482,23 +3258,14 @@ fn encode_ekubo_core_leg(
     tick_spacing: u32,
     extension: Address,
 ) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "ekubo_core", "router")?;
-    if tick_spacing > 698_605 {
-        return Err(SwapBatchError::InvalidVenueParams {
+    let amount = i128::try_from(leg.amount_in)
+        .map_err(|_| invalid_amount_err(leg_index, "Ekubo exact-input amount overflows int128"))?;
+    let min_out = i128::try_from(leg.min_amount_out).map_err(|_| {
+        invalid_amount_err(
             leg_index,
-            venue: "ekubo_core",
-            detail: "Ekubo V2 tick spacing exceeds MAX_TICK_SPACING (698605)".to_owned(),
-        });
-    }
-    let amount = i128::try_from(leg.amount_in).map_err(|_| SwapBatchError::InvalidAmount {
-        leg_index,
-        detail: "Ekubo exact-input amount overflows int128".to_owned(),
+            "Ekubo output floor exceeds the int128 swap delta range",
+        )
     })?;
-    let min_out =
-        i128::try_from(leg.min_amount_out).map_err(|_| SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: "Ekubo output floor exceeds the int128 swap delta range".to_owned(),
-        })?;
     let (token0, token1) = (in_addr.min(out_addr), in_addr.max(out_addr));
     let mut config = B256::ZERO;
     config.0[..20].copy_from_slice(extension.as_slice());
@@ -3527,19 +3294,16 @@ fn encode_ekubo_core_leg(
 }
 
 fn encode_dodo_proxy_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     (in_addr, out_addr): (Address, Address),
     deadline: u64,
     proxy: Address,
     pool: Address,
     directions: u8,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(proxy, leg_index, "dodo_proxy", "proxy")?;
-    require_nonzero_venue_addr(pool, leg_index, "dodo_proxy", "pool")?;
+) -> LoweringCall {
     let pairs_tail = encode_address_array_tail(&[pool]);
     // DODO direction bitmask: 0 = sell base (token0), 1 = sell quote (token1).
-    Ok(build_call(
+    build_call(
         proxy,
         DODO_V2_PROXY_SWAP_SELECTOR,
         vec![
@@ -3552,19 +3316,17 @@ fn encode_dodo_proxy_leg(
             static_word(b256_u256(U256::ZERO), CallArgRole::GenericStaticWord),
             static_word(b256_u256(U256::from(deadline)), CallArgRole::Deadline),
         ],
-    ))
+    )
 }
 
 fn encode_woofi_router_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     in_addr: Address,
     out_addr: Address,
     recipient: Address,
     router: Address,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "woofi_router", "router")?;
-    Ok(build_call(
+) -> LoweringCall {
+    build_call(
         router,
         WOOFI_ROUTER_SWAP_SELECTOR,
         vec![
@@ -3576,7 +3338,7 @@ fn encode_woofi_router_leg(
             // `rebateTo = address(0)` uses `GenericStaticWord` so FC-03 address-role non-zero check passes.
             static_word(b256_address(Address::ZERO), CallArgRole::GenericStaticWord),
         ],
-    ))
+    )
 }
 
 #[expect(
@@ -3593,7 +3355,6 @@ fn encode_shifted_direct_leg(
     router: Address,
     wire_kind: ShiftedWireKind,
 ) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(router, leg_index, "shifted_direct", "router")?;
     match wire_kind {
         ShiftedWireKind::SmarDex => {
             let path_tail = encode_address_array_tail(&[in_addr, out_addr]);
@@ -3639,23 +3400,18 @@ fn encode_shifted_direct_leg(
             ],
         )),
         ShiftedWireKind::Carbon { strategy_id } => {
-            if strategy_id.is_zero() {
-                return Err(SwapBatchError::InvalidVenueParams {
+            let amount_u128 = u128::try_from(leg.amount_in).map_err(|_| {
+                invalid_amount_err(
                     leg_index,
-                    venue: "shifted_direct",
-                    detail: "Carbon strategy ID must be nonzero".to_owned(),
-                });
-            }
-            let amount_u128 =
-                u128::try_from(leg.amount_in).map_err(|_| SwapBatchError::InvalidAmount {
+                    "Carbon tradeBySourceAmount amount overflows uint128",
+                )
+            })?;
+            let min_return_u128 = u128::try_from(leg.min_amount_out).map_err(|_| {
+                invalid_amount_err(
                     leg_index,
-                    detail: "Carbon tradeBySourceAmount amount overflows uint128".to_owned(),
-                })?;
-            let min_return_u128 =
-                u128::try_from(leg.min_amount_out).map_err(|_| SwapBatchError::InvalidAmount {
-                    leg_index,
-                    detail: "Carbon tradeBySourceAmount minReturn overflows uint128".to_owned(),
-                })?;
+                    "Carbon tradeBySourceAmount minReturn overflows uint128",
+                )
+            })?;
             let actions_tail = encode_carbon_single_trade_action_tail(strategy_id, amount_u128);
             Ok(build_call(
                 router,
@@ -3691,15 +3447,13 @@ fn encode_shifted_direct_leg(
     reason = "the venue flag selects deposit or withdraw"
 )]
 fn encode_convex_booster_leg(
-    leg_index: usize,
     leg: &SwapBatchLeg,
     booster: Address,
     pid: u32,
     is_deposit: bool,
-) -> Result<LoweringCall, SwapBatchError> {
-    require_nonzero_venue_addr(booster, leg_index, "convex_booster", "booster")?;
+) -> LoweringCall {
     if is_deposit {
-        Ok(build_call(
+        build_call(
             booster,
             CONVEX_BOOSTER_DEPOSIT_SELECTOR,
             vec![
@@ -3708,16 +3462,16 @@ fn encode_convex_booster_leg(
                 // `_stake = false` delivers 1:1 transferable Convex deposit token directly to caller.
                 static_word(b256_u256(U256::ZERO), CallArgRole::GenericStaticWord),
             ],
-        ))
+        )
     } else {
-        Ok(build_call(
+        build_call(
             booster,
             CONVEX_BOOSTER_WITHDRAW_SELECTOR,
             vec![
                 static_word(b256_u256(U256::from(pid)), CallArgRole::TickOrParam),
                 static_word(b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
             ],
-        ))
+        )
     }
 }
 
@@ -3972,47 +3726,88 @@ fn validate_leg_basics(
     Ok(())
 }
 
-fn validate_canonical_permit2(leg_index: usize, permit2: Address) -> Result<(), SwapBatchError> {
+#[cold]
+#[inline(never)]
+fn canonical_permit2_err(leg_index: usize, permit2: Address) -> SwapBatchError {
     if permit2.is_zero() {
-        return Err(SwapBatchError::InvalidVenueParams {
+        SwapBatchError::InvalidVenueParams {
             leg_index,
             venue: "balancer",
             detail: "canonical Permit2 contract address is required (address(0) refused)"
                 .to_owned(),
-        });
-    }
-    if permit2 != CANONICAL_PERMIT2_ADDRESS {
-        return Err(SwapBatchError::InvalidVenueParams {
+        }
+    } else {
+        SwapBatchError::InvalidVenueParams {
             leg_index,
             venue: "balancer",
             detail: format!(
                 "Balancer V3 Permit2 address {permit2:#x} does not match canonical Permit2 {CANONICAL_PERMIT2_ADDRESS:#x}"
             ),
-        });
+        }
+    }
+}
+
+#[inline]
+fn validate_canonical_permit2(leg_index: usize, permit2: Address) -> Result<(), SwapBatchError> {
+    if permit2 != CANONICAL_PERMIT2_ADDRESS {
+        return Err(canonical_permit2_err(leg_index, permit2));
     }
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn permit2_bounds_err(leg_index: usize, amount: U256, expiration: u64) -> SwapBatchError {
+    if amount >= MAX_PERMIT2_AMOUNT_U160 {
+        SwapBatchError::InvalidAmount {
+            leg_index,
+            detail: format!(
+                "Permit2 allowance amount {amount} must be below the unlimited uint160::MAX sentinel ({MAX_PERMIT2_AMOUNT_U160})"
+            ),
+        }
+    } else {
+        SwapBatchError::InvalidAmount {
+            leg_index,
+            detail: format!(
+                "Permit2 expiration {expiration} outside valid uint48 range (1..={MAX_PERMIT2_EXPIRATION_U48})"
+            ),
+        }
+    }
+}
+
+#[inline]
 fn validate_permit2_bounds(
     leg_index: usize,
     amount: U256,
     expiration: u64,
 ) -> Result<(), SwapBatchError> {
-    if amount >= MAX_PERMIT2_AMOUNT_U160 {
-        return Err(SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: format!(
-                "Permit2 allowance amount {amount} must be below the unlimited uint160::MAX sentinel ({MAX_PERMIT2_AMOUNT_U160})"
-            ),
-        });
+    if amount >= MAX_PERMIT2_AMOUNT_U160
+        || expiration == 0
+        || expiration > MAX_PERMIT2_EXPIRATION_U48
+    {
+        return Err(permit2_bounds_err(leg_index, amount, expiration));
     }
-    if expiration == 0 || expiration > MAX_PERMIT2_EXPIRATION_U48 {
-        return Err(SwapBatchError::InvalidAmount {
-            leg_index,
-            detail: format!(
-                "Permit2 expiration {expiration} outside valid uint48 range (1..={MAX_PERMIT2_EXPIRATION_U48})"
-            ),
-        });
+    Ok(())
+}
+
+#[inline]
+fn accumulate_erc20_approval(
+    totals: &mut FastApprovalTotals<(Address, Address)>,
+    token: Address,
+    spender: Address,
+    amount: U256,
+) -> Result<(), SwapBatchError> {
+    reject_public_multicall3_approval(token)?;
+    reject_public_multicall3_approval(spender)?;
+    let next = totals
+        .add_checked(
+            (token, spender),
+            addr_tail_u64(token) ^ addr_tail_u64(spender),
+            amount,
+        )
+        .ok_or(SwapBatchError::ApprovalCapViolation { token, spender })?;
+    if next == U256::MAX {
+        return Err(SwapBatchError::ApprovalCapViolation { token, spender });
     }
     Ok(())
 }
@@ -4023,19 +3818,16 @@ fn collect_exact_approvals(
     deadline: u64,
     zero_reset_tokens: &BTreeSet<(Chain, Address)>,
 ) -> Result<(Vec<SwapApprovalPlan>, Vec<SwapPermit2ApprovalPlan>), SwapBatchError> {
-    if legs.len() <= 16 {
-        return collect_exact_approvals_small(chain, legs, deadline, zero_reset_tokens);
-    }
-
-    let mut erc20_totals: HashMap<(Address, Address), U256> = HashMap::with_capacity(legs.len());
-    let mut permit2_totals: HashMap<(Address, Address, Address), U256> = HashMap::new();
+    let mut erc20_totals: FastApprovalTotals<(Address, Address)> = FastApprovalTotals::new();
+    let mut permit2_totals: FastApprovalTotals<(Address, Address, Address)> =
+        FastApprovalTotals::new();
 
     for (leg_idx, leg) in legs.iter().enumerate() {
         match leg.venue.funding_mode() {
             LegFundingMode::ApproveSpender => {
                 let token = erc20_addr(leg.token_in, leg_idx)?;
                 let spender = leg.venue.approval_spender(leg.pool_address);
-                accumulate_bounded_approval(&mut erc20_totals, token, spender, leg.amount_in)?;
+                accumulate_erc20_approval(&mut erc20_totals, token, spender, leg.amount_in)?;
             }
             LegFundingMode::Permit2Allowance { permit2 } => {
                 let router = leg.venue.target(leg.pool_address);
@@ -4046,186 +3838,53 @@ fn collect_exact_approvals(
                     validate_canonical_permit2(leg_idx, permit2)?;
                 }
                 let token = erc20_addr(leg.token_in, leg_idx)?;
-                // ERC-20 approval targets the Permit2 deployment configured in the router.
-                accumulate_bounded_approval(&mut erc20_totals, token, permit2, leg.amount_in)?;
-                // Permit2 allowance targets the router (strictly below uint160::MAX).
-                let entry = permit2_totals
-                    .entry((token, permit2, router))
-                    .or_insert(U256::ZERO);
-                let next = entry.checked_add(leg.amount_in).ok_or(
-                    SwapBatchError::ApprovalCapViolation {
+                accumulate_erc20_approval(&mut erc20_totals, token, permit2, leg.amount_in)?;
+                let next = permit2_totals
+                    .add_checked(
+                        (token, permit2, router),
+                        addr_tail_u64(token) ^ addr_tail_u64(permit2) ^ addr_tail_u64(router),
+                        leg.amount_in,
+                    )
+                    .ok_or(SwapBatchError::ApprovalCapViolation {
                         token,
                         spender: router,
-                    },
-                )?;
+                    })?;
                 validate_permit2_bounds(leg_idx, next, deadline)?;
-                *entry = next;
             }
             LegFundingMode::BurnFromCaller => {}
         }
     }
 
-    let mut approvals = Vec::with_capacity(erc20_totals.len());
-    for ((token, spender), exact_amount) in erc20_totals {
-        let requires_zero_reset = zero_reset_tokens.contains(&(chain, token))
-            || (chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS);
-        approvals.push(SwapApprovalPlan {
-            token,
-            spender,
-            exact_amount,
-            requires_zero_reset,
-        });
-    }
-    approvals.sort_unstable_by_key(|a| (a.token, a.spender));
-
-    let mut permit2_approvals = Vec::with_capacity(permit2_totals.len());
-    for ((token, permit2, spender), exact_amount) in permit2_totals {
-        permit2_approvals.push(SwapPermit2ApprovalPlan {
-            permit2,
-            token,
-            spender,
-            exact_amount,
-            expiration: deadline,
-        });
-    }
-    permit2_approvals.sort_unstable_by_key(|p| (p.token, p.permit2, p.spender));
-
-    Ok((approvals, permit2_approvals))
-}
-
-fn collect_exact_approvals_small(
-    chain: Chain,
-    legs: &[SwapBatchLeg],
-    deadline: u64,
-    zero_reset_tokens: &BTreeSet<(Chain, Address)>,
-) -> Result<(Vec<SwapApprovalPlan>, Vec<SwapPermit2ApprovalPlan>), SwapBatchError> {
-    let mut approvals = Vec::with_capacity(legs.len());
-    let mut permit2_approvals: Vec<SwapPermit2ApprovalPlan> = Vec::new();
-
-    for (leg_idx, leg) in legs.iter().enumerate() {
-        match leg.venue.funding_mode() {
-            LegFundingMode::ApproveSpender => {
-                let token = erc20_addr(leg.token_in, leg_idx)?;
-                let spender = leg.venue.approval_spender(leg.pool_address);
-                accumulate_bounded_approval_small(
-                    &mut approvals,
-                    chain,
-                    zero_reset_tokens,
-                    token,
-                    spender,
-                    leg.amount_in,
-                )?;
-            }
-            LegFundingMode::Permit2Allowance { permit2 } => {
-                let router = leg.venue.target(leg.pool_address);
-                reject_public_multicall3_approval(router)?;
-                reject_public_multicall3_approval(permit2)?;
-                require_nonzero_venue_addr(permit2, leg_idx, leg.venue.venue_name(), "permit2")?;
-                if matches!(leg.venue, SwapVenueEncoding::Balancer { .. }) {
-                    validate_canonical_permit2(leg_idx, permit2)?;
-                }
-                let token = erc20_addr(leg.token_in, leg_idx)?;
-                accumulate_bounded_approval_small(
-                    &mut approvals,
-                    chain,
-                    zero_reset_tokens,
-                    token,
-                    permit2,
-                    leg.amount_in,
-                )?;
-                if let Some(existing) = permit2_approvals
-                    .iter_mut()
-                    .find(|p| p.token == token && p.permit2 == permit2 && p.spender == router)
-                {
-                    let next = existing.exact_amount.checked_add(leg.amount_in).ok_or(
-                        SwapBatchError::ApprovalCapViolation {
-                            token,
-                            spender: router,
-                        },
-                    )?;
-                    validate_permit2_bounds(leg_idx, next, deadline)?;
-                    existing.exact_amount = next;
-                } else {
-                    validate_permit2_bounds(leg_idx, leg.amount_in, deadline)?;
-                    permit2_approvals.push(SwapPermit2ApprovalPlan {
-                        permit2,
-                        token,
-                        spender: router,
-                        exact_amount: leg.amount_in,
-                        expiration: deadline,
-                    });
-                }
-            }
-            LegFundingMode::BurnFromCaller => {}
-        }
-    }
-
+    let mut approvals = erc20_totals.into_vec(|(token, spender), exact_amount| SwapApprovalPlan {
+        token,
+        spender,
+        exact_amount,
+        requires_zero_reset: (!zero_reset_tokens.is_empty()
+            && zero_reset_tokens.contains(&(chain, token)))
+            || (chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS),
+    });
     if approvals.len() > 1 {
         approvals.sort_unstable_by_key(|a| (a.token, a.spender));
     }
+
+    let mut permit2_approvals =
+        permit2_totals.into_vec(|(token, permit2, spender), exact_amount| {
+            SwapPermit2ApprovalPlan {
+                permit2,
+                token,
+                spender,
+                exact_amount,
+                expiration: deadline,
+            }
+        });
     if permit2_approvals.len() > 1 {
         permit2_approvals.sort_unstable_by_key(|p| (p.token, p.permit2, p.spender));
     }
+
     Ok((approvals, permit2_approvals))
 }
 
-fn accumulate_bounded_approval_small(
-    approvals: &mut Vec<SwapApprovalPlan>,
-    chain: Chain,
-    zero_reset_tokens: &BTreeSet<(Chain, Address)>,
-    token: Address,
-    spender: Address,
-    amount: U256,
-) -> Result<(), SwapBatchError> {
-    reject_public_multicall3_approval(token)?;
-    reject_public_multicall3_approval(spender)?;
-    if let Some(existing) = approvals
-        .iter_mut()
-        .find(|a| a.token == token && a.spender == spender)
-    {
-        let next = existing
-            .exact_amount
-            .checked_add(amount)
-            .ok_or(SwapBatchError::ApprovalCapViolation { token, spender })?;
-        if next == U256::MAX {
-            return Err(SwapBatchError::ApprovalCapViolation { token, spender });
-        }
-        existing.exact_amount = next;
-    } else {
-        if amount == U256::MAX {
-            return Err(SwapBatchError::ApprovalCapViolation { token, spender });
-        }
-        let requires_zero_reset = zero_reset_tokens.contains(&(chain, token))
-            || (chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS);
-        approvals.push(SwapApprovalPlan {
-            token,
-            spender,
-            exact_amount: amount,
-            requires_zero_reset,
-        });
-    }
-    Ok(())
-}
-
-fn accumulate_bounded_approval(
-    totals: &mut HashMap<(Address, Address), U256>,
-    token: Address,
-    spender: Address,
-    amount: U256,
-) -> Result<(), SwapBatchError> {
-    reject_public_multicall3_approval(token)?;
-    reject_public_multicall3_approval(spender)?;
-    let entry = totals.entry((token, spender)).or_insert(U256::ZERO);
-    let next = entry
-        .checked_add(amount)
-        .ok_or(SwapBatchError::ApprovalCapViolation { token, spender })?;
-    if next == U256::MAX {
-        return Err(SwapBatchError::ApprovalCapViolation { token, spender });
-    }
-    *entry = next;
-    Ok(())
-}
-
+#[inline]
 fn reject_public_multicall3_approval(address: Address) -> Result<(), SwapBatchError> {
     if address == MULTICALL3_ADDRESS {
         return Err(SwapBatchError::UnsafePublicMulticall3Approval { address });
@@ -4233,6 +3892,7 @@ fn reject_public_multicall3_approval(address: Address) -> Result<(), SwapBatchEr
     Ok(())
 }
 
+#[inline]
 fn erc20_addr(asset: AssetId, leg_index: usize) -> Result<Address, SwapBatchError> {
     match asset.kind {
         AssetKind::Erc20(addr) => {
@@ -4246,6 +3906,21 @@ fn erc20_addr(asset: AssetId, leg_index: usize) -> Result<Address, SwapBatchErro
     }
 }
 
+#[cold]
+#[inline(never)]
+fn nonzero_venue_addr_err(
+    leg_index: usize,
+    venue: &'static str,
+    field: &'static str,
+) -> SwapBatchError {
+    SwapBatchError::InvalidVenueParams {
+        leg_index,
+        venue,
+        detail: format!("{field} address must be non-zero"),
+    }
+}
+
+#[inline]
 fn require_nonzero_venue_addr(
     addr: Address,
     leg_index: usize,
@@ -4253,11 +3928,7 @@ fn require_nonzero_venue_addr(
     field: &'static str,
 ) -> Result<(), SwapBatchError> {
     if addr.is_zero() {
-        return Err(SwapBatchError::InvalidVenueParams {
-            leg_index,
-            venue,
-            detail: format!("{field} address must be non-zero"),
-        });
+        return Err(nonzero_venue_addr_err(leg_index, venue, field));
     }
     Ok(())
 }
@@ -4446,6 +4117,734 @@ pub fn selector_of(signature: &str) -> [u8; 4] {
         out.copy_from_slice(prefix);
     }
     out
+}
+
+/// Deterministic non-cryptographic hasher for internal `Address` tuple maps in swap-batch
+/// lowering (avoids `SipHash` overhead on fixed-width 20-byte EVM addresses).
+#[derive(Default)]
+pub(super) struct FastAddrHasher(u64);
+
+impl Hasher for FastAddrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &arr in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(arr)).wrapping_mul(K);
+        }
+        if let Ok(arr) = <[u8; 4]>::try_from(rem) {
+            h = (h.rotate_left(5) ^ u64::from(u32::from_ne_bytes(arr))).wrapping_mul(K);
+        } else {
+            for &b in rem {
+                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+            }
+        }
+        self.0 = h;
+    }
+}
+
+pub(super) type FastAddrMap<K, V> = HashMap<K, V, BuildHasherDefault<FastAddrHasher>>;
+
+#[inline]
+fn addr_tail_u64(addr: Address) -> u64 {
+    addr.as_slice()
+        .get(12..20)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_ne_bytes)
+}
+
+/// Inline 32-slot open-addressed table for `<= 16` unique approval keys (zero heap allocation on
+/// multi-leg splits), with out-of-line `#[cold]` spill to [`FastAddrMap`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived stack-only accumulator avoids heap allocation for <= 16 unique approval keys"
+)]
+enum FastApprovalTotals<K> {
+    Small {
+        index: [u8; 32],
+        keys: SmallVec<[K; 16]>,
+        totals: SmallVec<[U256; 16]>,
+    },
+    Large(FastAddrMap<K, U256>),
+}
+
+impl<K: Copy + Eq + Hash> FastApprovalTotals<K> {
+    #[inline]
+    fn new() -> Self {
+        Self::Small {
+            index: [0u8; 32],
+            keys: SmallVec::new(),
+            totals: SmallVec::new(),
+        }
+    }
+
+    #[inline]
+    fn add_checked(&mut self, key: K, hash_mix: u64, amount: U256) -> Option<U256> {
+        let Self::Small {
+            index,
+            keys,
+            totals,
+        } = self
+        else {
+            return self.add_checked_large(key, amount);
+        };
+        let mut slot =
+            usize::try_from(hash_mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59).unwrap_or(0);
+        for _ in 0..32usize {
+            let tag = index.get(slot).copied().unwrap_or(0);
+            if tag == 0 {
+                if keys.len() < 16 {
+                    let idx = keys.len();
+                    keys.push(key);
+                    totals.push(amount);
+                    if let Some(cell) = index.get_mut(slot) {
+                        *cell = u8::try_from(idx.saturating_add(1)).unwrap_or(0);
+                    }
+                    return Some(amount);
+                }
+                return Some(self.spill_and_insert(key, amount));
+            }
+            let idx = usize::from(tag.saturating_sub(1));
+            if keys.get(idx).is_some_and(|existing| *existing == key) {
+                let total = totals.get_mut(idx)?;
+                let next = total.checked_add(amount)?;
+                *total = next;
+                return Some(next);
+            }
+            slot = slot.saturating_add(1) & 31;
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_insert(&mut self, key: K, amount: U256) -> U256 {
+        if let Self::Small { keys, totals, .. } = self {
+            let mut map = FastAddrMap::with_capacity_and_hasher(64, BuildHasherDefault::default());
+            for (k, v) in keys.drain(..).zip(totals.drain(..)) {
+                map.insert(k, v);
+            }
+            map.insert(key, amount);
+            *self = Self::Large(map);
+        }
+        amount
+    }
+
+    #[inline(never)]
+    fn add_checked_large(&mut self, key: K, amount: U256) -> Option<U256> {
+        let Self::Large(map) = self else {
+            return None;
+        };
+        let entry = map.entry(key).or_insert(U256::ZERO);
+        let next = entry.checked_add(amount)?;
+        *entry = next;
+        Some(next)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small { keys, .. } => keys.len(),
+            Self::Large(map) => map.len(),
+        }
+    }
+
+    fn into_vec<T>(self, mut f: impl FnMut(K, U256) -> T) -> Vec<T> {
+        match self {
+            Self::Small { keys, totals, .. } => {
+                keys.into_iter().zip(totals).map(|(k, v)| f(k, v)).collect()
+            }
+            Self::Large(map) => map.into_iter().map(|(k, v)| f(k, v)).collect(),
+        }
+    }
+}
+
+/// Summary produced by a single fused pass over [`SwapBatchPlan::legs`] with zero call,
+/// argument, or ABI-tail allocations.
+pub(super) struct SwapBatchPlanEstimate {
+    pub(super) approval_call_count: usize,
+    pub(super) permit2_call_count: usize,
+    pub(super) direct_swap_calldata_bytes: usize,
+    pub(super) multicall_padded_swap_bytes: usize,
+    pub(super) local_boundary_count: usize,
+    pub(super) settle_transfer_count: usize,
+    pub(super) residual_sweep_count: usize,
+    pub(super) requires_output_floor_guard: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_venue_err(leg_index: usize, venue: &'static str, detail: &str) -> SwapBatchError {
+    SwapBatchError::InvalidVenueParams {
+        leg_index,
+        venue,
+        detail: detail.to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_amount_err(leg_index: usize, detail: &str) -> SwapBatchError {
+    SwapBatchError::InvalidAmount {
+        leg_index,
+        detail: detail.to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+const fn conservation_err(detail: String) -> SwapBatchError {
+    SwapBatchError::ConservationMismatch { detail }
+}
+
+const fn curve_liquidity_accepts_coins(abi: CurveLiquidityAbi, count: u8) -> bool {
+    match abi {
+        CurveLiquidityAbi::StableNg => count >= 2 && count <= 8,
+        CurveLiquidityAbi::StableLegacy { fixed_coins } => {
+            count >= 2 && count <= 4 && count == fixed_coins
+        }
+        CurveLiquidityAbi::CryptoLegacy | CurveLiquidityAbi::CryptoNg => count == 2 || count == 3,
+        CurveLiquidityAbi::TricryptoNgWeth => count == 3,
+    }
+}
+
+/// Single-source-of-truth venue validation and exact ABI calldata byte sizing across all 31
+/// [`SwapVenueEncoding`] variants (shared by [`encode_swap_leg_call`] and
+/// [`estimate_swap_batch_plan_shape`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive venue validation and exact ABI byte sizing across all 31 variants"
+)]
+#[inline]
+fn validate_venue_and_calldata_len(
+    leg_index: usize,
+    leg: &SwapBatchLeg,
+    target: Address,
+    in_addr: Address,
+    out_addr: Address,
+    deadline: u64,
+) -> Result<usize, SwapBatchError> {
+    if target.is_zero() {
+        return Err(nonzero_venue_addr_err(
+            leg_index,
+            leg.venue.venue_name(),
+            "target",
+        ));
+    }
+    let chk_bits = |val: U256, max_bits: usize| -> Result<(), SwapBatchError> {
+        if val.bit_len() > max_bits {
+            return Err(invalid_amount_err(
+                leg_index,
+                "amount overflows narrow ABI int",
+            ));
+        }
+        Ok(())
+    };
+    let len = match &leg.venue {
+        SwapVenueEncoding::UniV2 { .. } => 260,
+        SwapVenueEncoding::AlgebraV3 { .. } => 228,
+        SwapVenueEncoding::WooFiRouter { .. } => 196,
+        SwapVenueEncoding::FluidDex { .. } => 132,
+        SwapVenueEncoding::ConvexCrvDepositor { .. } => 68,
+        SwapVenueEncoding::Erc4626 { is_deposit } => {
+            if *is_deposit {
+                68
+            } else {
+                100
+            }
+        }
+        SwapVenueEncoding::ConvexBooster { is_deposit, .. } => {
+            if *is_deposit {
+                100
+            } else {
+                68
+            }
+        }
+        SwapVenueEncoding::AeroV2 { factory: b, .. }
+        | SwapVenueEncoding::Pendle { market: b, .. }
+        | SwapVenueEncoding::AeroMetaRouter { pool: b, .. }
+        | SwapVenueEncoding::MaverickV2 { pool: b, .. }
+        | SwapVenueEncoding::MaverickV1 { pool: b, .. }
+        | SwapVenueEncoding::DodoProxy { pool: b, .. } => {
+            if b.is_zero() {
+                return Err(nonzero_venue_addr_err(
+                    leg_index,
+                    leg.venue.venue_name(),
+                    "pool",
+                ));
+            }
+            match &leg.venue {
+                SwapVenueEncoding::AeroV2 { .. } | SwapVenueEncoding::DodoProxy { .. } => 324,
+                SwapVenueEncoding::Pendle { sy_to_pt: true, .. } => 132,
+                SwapVenueEncoding::Pendle {
+                    sy_to_pt: false, ..
+                } => 420,
+                SwapVenueEncoding::AeroMetaRouter { .. } => 580,
+                SwapVenueEncoding::MaverickV2 { .. } => 164,
+                _ => 260,
+            }
+        }
+        SwapVenueEncoding::DodoProxyWithFunding {
+            pool,
+            approval_spender,
+            ..
+        } => {
+            reject_public_multicall3_approval(*approval_spender)?;
+            require_nonzero_venue_addr(
+                *approval_spender,
+                leg_index,
+                "dodo_proxy",
+                "approval spender",
+            )?;
+            require_nonzero_venue_addr(*pool, leg_index, "dodo_proxy", "pool")?;
+            324
+        }
+        SwapVenueEncoding::UniV3 {
+            fee_ppm,
+            has_deadline,
+            ..
+        } => {
+            if *fee_ppm == 0 || *fee_ppm > 0x00ff_ffff {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "uni_v3",
+                    "fee_ppm out of uint24 range",
+                ));
+            }
+            if *has_deadline { 260 } else { 228 }
+        }
+        SwapVenueEncoding::AeroCl { tick_spacing, .. } => {
+            if *tick_spacing <= 0 || *tick_spacing > 0x007f_ffff {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "aero_cl",
+                    "tick_spacing out of int24 range",
+                ));
+            }
+            260
+        }
+        SwapVenueEncoding::CurveNg { i, j } => {
+            if *i < 0 || *j < 0 || *i == *j {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "curve_ng",
+                    "invalid Curve coin indices",
+                ));
+            }
+            164
+        }
+        SwapVenueEncoding::CurveExchange {
+            selector_kind,
+            i,
+            j,
+            ..
+        } => {
+            if *i < 0 || *j < 0 || *i == *j {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "curve_exchange",
+                    "invalid Curve coin indices",
+                ));
+            }
+            if matches!(
+                selector_kind,
+                CurveSelectorKind::NgReceiver | CurveSelectorKind::CryptoReceiver
+            ) {
+                164
+            } else {
+                132
+            }
+        }
+        SwapVenueEncoding::Balancer { pool, permit2, .. } => {
+            require_nonzero_venue_addr(*pool, leg_index, "balancer", "pool")?;
+            validate_canonical_permit2(leg_index, *permit2)?;
+            validate_permit2_bounds(leg_index, leg.amount_in, deadline)?;
+            292
+        }
+        SwapVenueEncoding::UniV4 {
+            currency0,
+            currency1,
+            fee_ppm,
+            tick_spacing,
+            ..
+        } => {
+            if *currency0 >= *currency1
+                || ((in_addr, out_addr) != (*currency0, *currency1)
+                    && (in_addr, out_addr) != (*currency1, *currency0))
+                || *fee_ppm > 0x00ff_ffff
+                || !(-0x0080_0000..=0x007f_ffff).contains(tick_spacing)
+            {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "uni_v4",
+                    "invalid UniV4 PoolKey",
+                ));
+            }
+            chk_bits(leg.amount_in, 128)?;
+            chk_bits(leg.min_amount_out, 128)?;
+            1156
+        }
+        SwapVenueEncoding::PancakeInfinityCl {
+            permit2, pool_key, ..
+        }
+        | SwapVenueEncoding::PancakeInfinityBin {
+            permit2, pool_key, ..
+        } => {
+            let is_bin = matches!(&leg.venue, SwapVenueEncoding::PancakeInfinityBin { .. });
+            let venue = if is_bin {
+                "pancake_infinity_bin"
+            } else {
+                "pancake_infinity_cl"
+            };
+            let pm = Address::from(pool_key.pool_manager.0);
+            reject_public_multicall3_approval(*permit2)?;
+            require_nonzero_venue_addr(*permit2, leg_index, venue, "permit2")?;
+            require_nonzero_venue_addr(pm, leg_index, venue, "pool_manager")?;
+            reject_public_multicall3_approval(pm)?;
+            let (c0, c1) = (
+                Address::from(pool_key.currency0.0),
+                Address::from(pool_key.currency1.0),
+            );
+            if c0 >= c1
+                || ((in_addr, out_addr) != (c0, c1) && (in_addr, out_addr) != (c1, c0))
+                || pool_key.fee > 0x00ff_ffff
+            {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    venue,
+                    "invalid Infinity PoolKey",
+                ));
+            }
+            chk_bits(leg.amount_in, if is_bin { 127 } else { 128 })?;
+            chk_bits(leg.min_amount_out, 128)?;
+            1188
+        }
+        SwapVenueEncoding::BalancerV2Vault { pool_id, .. } => {
+            if pool_id.is_zero() {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "balancer_v2_vault",
+                    "zero pool_id",
+                ));
+            }
+            452
+        }
+        SwapVenueEncoding::LiquidityBook {
+            bin_step, version, ..
+        } => {
+            if *bin_step == 0 || *version > 3 {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "liquidity_book",
+                    "invalid bin_step/version",
+                ));
+            }
+            484
+        }
+        SwapVenueEncoding::AmbientCroc { pool_idx, .. } => {
+            if pool_idx.is_zero() {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "ambient_croc",
+                    "pool_idx must be > 0",
+                ));
+            }
+            chk_bits(leg.amount_in, 128)?;
+            chk_bits(leg.min_amount_out, 128)?;
+            420
+        }
+        SwapVenueEncoding::EkuboCore { tick_spacing, .. } => {
+            if *tick_spacing > 698_605 {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "ekubo_core",
+                    "tick_spacing > MAX_TICK_SPACING",
+                ));
+            }
+            chk_bits(leg.amount_in, 127)?;
+            chk_bits(leg.min_amount_out, 127)?;
+            292
+        }
+        SwapVenueEncoding::ShiftedDirect { wire_kind, .. } => match wire_kind {
+            ShiftedWireKind::SmarDex => 260,
+            ShiftedWireKind::KyberDmm => 356,
+            ShiftedWireKind::BancorV3 => 196,
+            ShiftedWireKind::Carbon { strategy_id } => {
+                if strategy_id.is_zero() {
+                    return Err(invalid_venue_err(
+                        leg_index,
+                        "shifted_direct",
+                        "zero strategy_id",
+                    ));
+                }
+                chk_bits(leg.amount_in, 128)?;
+                chk_bits(leg.min_amount_out, 128)?;
+                260
+            }
+            ShiftedWireKind::CowAmm => 164,
+        },
+        SwapVenueEncoding::CamelotV2 { referrer, .. } => {
+            reject_public_multicall3_approval(*referrer)?;
+            292
+        }
+        SwapVenueEncoding::KyberElastic {
+            fee, limit_sqrt_p, ..
+        } => {
+            if *fee > 0x00ff_ffff || limit_sqrt_p.bit_len() > 160 {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "kyber_elastic",
+                    "fee/limit_sqrt_p out of range",
+                ));
+            }
+            260
+        }
+        SwapVenueEncoding::LiquidityBookV20 { bin_step, .. } => {
+            if *bin_step == 0 {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "liquidity_book_v20",
+                    "bin_step must be > 0",
+                ));
+            }
+            356
+        }
+        SwapVenueEncoding::ConvexSidechainBooster {
+            booster,
+            reward_pool,
+            is_deposit,
+            ..
+        } => {
+            require_nonzero_venue_addr(*booster, leg_index, "convex_sidechain_booster", "booster")?;
+            require_nonzero_venue_addr(
+                *reward_pool,
+                leg_index,
+                "convex_sidechain_booster",
+                "reward pool",
+            )?;
+            if (if *is_deposit { out_addr } else { in_addr }) != *reward_pool {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "convex_sidechain_booster",
+                    "receipt != reward_pool",
+                ));
+            }
+            68
+        }
+        SwapVenueEncoding::CurveLiquidity {
+            abi,
+            coin_index,
+            coin_count,
+            is_deposit,
+            ..
+        } => {
+            if *coin_index >= *coin_count || !curve_liquidity_accepts_coins(*abi, *coin_count) {
+                return Err(invalid_venue_err(
+                    leg_index,
+                    "curve_liquidity",
+                    "invalid Curve coin params",
+                ));
+            }
+            let extra = usize::from(*abi == CurveLiquidityAbi::TricryptoNgWeth)
+                .saturating_add(usize::from(abi.has_receiver()));
+            if !*is_deposit {
+                4usize.saturating_add(3usize.saturating_add(extra).saturating_mul(32))
+            } else if *abi == CurveLiquidityAbi::StableNg {
+                100usize.saturating_add(
+                    usize::from(*coin_count)
+                        .saturating_add(1)
+                        .saturating_mul(32),
+                )
+            } else {
+                4usize.saturating_add(
+                    usize::from(*coin_count)
+                        .saturating_add(1)
+                        .saturating_add(extra)
+                        .saturating_mul(32),
+                )
+            }
+        }
+    };
+    Ok(len)
+}
+
+/// Validates every conservation, approval-cap, and venue precondition of `plan` in a single fused
+/// pass over `plan.legs` and returns exact envelope byte/call counts with zero call allocations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fused plan validation, approval accounting, and closed-form sizing"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single boolean selects DirectHolder vs PrivateExecutor settlement accounting"
+)]
+pub(super) fn estimate_swap_batch_plan_shape(
+    plan: &SwapBatchPlan<'_>,
+    is_private_executor: bool,
+) -> Result<SwapBatchPlanEstimate, SwapBatchError> {
+    validate_plan_header(plan)?;
+    let _in_addr = erc20_addr(plan.token_in, 0)?;
+    let _out_addr = erc20_addr(plan.token_out, 0)?;
+
+    let mut root_in_sum = U256::ZERO;
+    let mut available_intermediate = IntermediateBalances::new();
+    let mut has_terminal_leg = false;
+    let mut terminal_floor_sum = U256::ZERO;
+    let mut erc20_totals: FastApprovalTotals<(Address, Address)> = FastApprovalTotals::new();
+    let mut permit2_totals: FastApprovalTotals<(Address, Address, Address)> =
+        FastApprovalTotals::new();
+    let mut direct_swap_calldata_bytes: usize = 0;
+    let mut multicall_padded_swap_bytes: usize = 0;
+    let mut local_boundary_count: usize = 0;
+    let mut settle_transfer_count: usize = 0;
+    let mut requires_output_floor_guard = false;
+
+    for (leg_idx, leg) in plan.legs.iter().enumerate() {
+        validate_leg_basics(leg_idx, leg, plan)?;
+        let in_addr = erc20_addr(leg.token_in, leg_idx)?;
+        let out_addr = erc20_addr(leg.token_out, leg_idx)?;
+        reject_public_multicall3_approval(in_addr)?;
+        reject_public_multicall3_approval(out_addr)?;
+        if in_addr == out_addr {
+            return Err(SwapBatchError::InvalidToken {
+                leg_index: leg_idx,
+                detail: "leg token_in and token_out must be distinct".to_owned(),
+            });
+        }
+        if leg.pool_address.is_zero() {
+            return Err(SwapBatchError::ZeroAddress { label: "pool" });
+        }
+
+        if leg.token_in == plan.token_in {
+            root_in_sum = root_in_sum
+                .checked_add(leg.amount_in)
+                .ok_or_else(|| invalid_amount_err(leg_idx, "root input sum overflowed U256"))?;
+        } else if let Err(observed) = available_intermediate.consume(in_addr, leg.amount_in) {
+            return Err(conservation_err(format!(
+                "leg {leg_idx} consumes {} of intermediate token {in_addr:#x}, exceeding {observed}",
+                leg.amount_in
+            )));
+        }
+
+        if leg.token_out == plan.token_in {
+            return Err(conservation_err(format!(
+                "leg {leg_idx} cycles output back into root input token {}",
+                plan.token_in
+            )));
+        }
+        let is_terminal = leg.token_out == plan.token_out;
+        if is_terminal {
+            has_terminal_leg = true;
+            terminal_floor_sum = terminal_floor_sum
+                .checked_add(leg.min_amount_out)
+                .ok_or_else(|| invalid_amount_err(leg_idx, "output floor sum overflowed U256"))?;
+        } else if available_intermediate
+            .produce(out_addr, leg.min_amount_out)
+            .is_none()
+        {
+            return Err(invalid_amount_err(
+                leg_idx,
+                "intermediate output sum overflowed U256",
+            ));
+        }
+
+        let target = leg.venue.target(leg.pool_address);
+        reject_public_multicall3_approval(target)?;
+        let calldata_len = validate_venue_and_calldata_len(
+            leg_idx,
+            leg,
+            target,
+            in_addr,
+            out_addr,
+            plan.deadline,
+        )?;
+
+        match leg.venue.funding_mode() {
+            LegFundingMode::ApproveSpender => {
+                let spender = leg.venue.approval_spender(leg.pool_address);
+                accumulate_erc20_approval(&mut erc20_totals, in_addr, spender, leg.amount_in)?;
+            }
+            LegFundingMode::Permit2Allowance { permit2 } => {
+                accumulate_erc20_approval(&mut erc20_totals, in_addr, permit2, leg.amount_in)?;
+                let next_p2 = permit2_totals
+                    .add_checked(
+                        (in_addr, permit2, target),
+                        addr_tail_u64(in_addr) ^ addr_tail_u64(permit2) ^ addr_tail_u64(target),
+                        leg.amount_in,
+                    )
+                    .ok_or(SwapBatchError::ApprovalCapViolation {
+                        token: in_addr,
+                        spender: target,
+                    })?;
+                validate_permit2_bounds(leg_idx, next_p2, plan.deadline)?;
+            }
+            LegFundingMode::BurnFromCaller => {}
+        }
+
+        let ext_guard = leg.venue.requires_external_output_guard();
+        requires_output_floor_guard |= ext_guard;
+        if is_private_executor {
+            let settle_to_holder = is_terminal && !leg.venue.supports_explicit_recipient();
+            if settle_to_holder || (!is_terminal && ext_guard) {
+                local_boundary_count = local_boundary_count.saturating_add(1);
+            }
+            if settle_to_holder {
+                settle_transfer_count = settle_transfer_count.saturating_add(1);
+            }
+            multicall_padded_swap_bytes =
+                multicall_padded_swap_bytes.saturating_add(abi_padded_len(calldata_len));
+        } else {
+            direct_swap_calldata_bytes = direct_swap_calldata_bytes.saturating_add(calldata_len);
+        }
+    }
+
+    if root_in_sum != plan.total_amount_in {
+        return Err(conservation_err(format!(
+            "sum of root input legs ({root_in_sum}) != plan total_amount_in ({})",
+            plan.total_amount_in
+        )));
+    }
+    if !has_terminal_leg {
+        return Err(conservation_err(format!(
+            "swap batch produces zero legs delivering terminal output {}",
+            plan.token_out
+        )));
+    }
+
+    let check_reset = |token: Address| -> usize {
+        let needs_reset = (!plan.zero_reset_tokens.is_empty()
+            && plan.zero_reset_tokens.contains(&(plan.chain, token)))
+            || (plan.chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS);
+        if needs_reset { 2 } else { 1 }
+    };
+    let approval_call_count: usize = match &erc20_totals {
+        FastApprovalTotals::Small { keys, .. } => {
+            keys.iter().map(|(token, _)| check_reset(*token)).sum()
+        }
+        FastApprovalTotals::Large(map) => map.keys().map(|(token, _)| check_reset(*token)).sum(),
+    };
+    let residual_sweep_count = match &available_intermediate {
+        IntermediateBalances::Small(entries) => {
+            entries.iter().filter(|(_, a)| !a.is_zero()).count()
+        }
+        IntermediateBalances::Large(map) => map.values().filter(|a| !a.is_zero()).count(),
+    };
+
+    Ok(SwapBatchPlanEstimate {
+        approval_call_count,
+        permit2_call_count: permit2_totals.len(),
+        direct_swap_calldata_bytes,
+        multicall_padded_swap_bytes,
+        local_boundary_count,
+        settle_transfer_count,
+        residual_sweep_count,
+        requires_output_floor_guard,
+    })
 }
 
 /// Sentinel default executor (`Address::ZERO`).

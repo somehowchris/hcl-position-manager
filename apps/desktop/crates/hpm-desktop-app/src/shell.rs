@@ -1738,7 +1738,7 @@ impl CachedPalette {
         if self.live_api_url.as_deref() != expected_url {
             return false;
         }
-        let rows = &app.snapshot.fleet.rows;
+        let rows = app.live_fleet_rows();
         let top_len = rows.len().min(6);
         if self.top_rows.len() != top_len {
             return false;
@@ -1756,9 +1756,7 @@ impl CachedPalette {
     fn from_app(app: &HpmDesktopApp) -> Self {
         let sh = &app.snapshot.shell;
         let top_rows = app
-            .snapshot
-            .fleet
-            .rows
+            .live_fleet_rows()
             .iter()
             .take(6)
             .map(|r| CachedPaletteRowKey {
@@ -2050,7 +2048,7 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
         });
     }
 
-    for pos in app.snapshot.fleet.rows.iter().take(6) {
+    for pos in app.live_fleet_rows().iter().take(6) {
         entries.push(PaletteEntry {
             id: format!("pos-{}", pos.id),
             category: "Position".to_owned(),

@@ -1,7 +1,7 @@
 //! Transaction settlement for routed swaps. Every backend consumes the same venue and funding
 //! information. Atomic backends check wallet balances relative to in-transaction snapshots.
 
-use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolValue, sol};
@@ -10,11 +10,11 @@ use hpm_domain::{DiagCode, ExecutionTarget, MakinaDialect};
 use smallvec::SmallVec;
 
 use super::{
-    ApprovalEmissionState, EncodedSwapBatch, LegFundingMode, SwapBatchError, SwapBatchPlan,
-    SwapIntermediateCheck, SwapOutputFloor, SwapVenueEncoding, ValidatedBatchLedger, b256_address,
-    build_call, build_erc20_approve_call, build_erc20_transfer_call,
+    ApprovalEmissionState, EncodedSwapBatch, FastAddrMap, LegFundingMode, SwapBatchError,
+    SwapBatchPlan, SwapIntermediateCheck, SwapOutputFloor, SwapVenueEncoding, ValidatedBatchLedger,
+    b256_address, build_call, build_erc20_approve_call, build_erc20_transfer_call,
     build_erc20_transfer_from_call, collect_exact_approvals, encode_address_array_tail,
-    encode_route_plan_calls, encode_swap_leg_call, erc20_addr, estimate_lowering_call_calldata_len,
+    encode_route_plan_calls, encode_swap_leg_call, erc20_addr, estimate_swap_batch_plan_shape,
     pinned_dynamic_tail, static_word, validate_plan_invariants, write_abi_u64, write_abi_zero,
 };
 use crate::guard::{
@@ -23,8 +23,7 @@ use crate::guard::{
     snapshotBalancesCall,
 };
 use crate::makina::{
-    abi_padded_len, require_makina_authorization, verify_makina_program_and_estimate_len,
-    write_abi_address,
+    require_makina_authorization, verify_makina_program_and_estimate_len, write_abi_address,
 };
 use crate::spec::{
     CallArg, CallArgRole, CallKind, CallList, LoweringCall, LoweringPolicy, LoweringRequest,
@@ -148,11 +147,70 @@ pub struct SwapBatchEnvelopeEstimate {
     pub atomic_singleton_eligible: bool,
 }
 
+const ERC20_APPROVE_CALLDATA_LEN: usize = 68;
+const PERMIT2_APPROVE_CALLDATA_LEN: usize = 132;
+const ERC20_APPROVE_PADDED_LEN: usize = 96;
+const ERC20_TRANSFER_PADDED_LEN: usize = 96;
+const ERC20_TRANSFER_FROM_PADDED_LEN: usize = 128;
+const PERMIT2_APPROVE_PADDED_LEN: usize = 160;
+const SINGLE_TOKEN_SNAPSHOT_PADDED_LEN: usize = 160;
+const ASSERT_LEG_DELTA_PADDED_LEN: usize = 224;
+const PRIVATE_TERMINAL_GUARD_PADDED_LEN: usize = 1088;
+
+fn estimate_private_executor_envelope(
+    plan: &SwapBatchPlan<'_>,
+    guard: Address,
+) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+    validate_guard(guard)?;
+    if plan.executor == plan.holder {
+        return Err(invalid(
+            "private Multicall settlement requires a distinct executor",
+        ));
+    }
+    let est = estimate_swap_batch_plan_shape(plan, true)?;
+    if plan.deadline == 0 || plan.total_amount_in == U256::MAX {
+        return Err(invalid(
+            "atomic swap requires a bounded spend and a positive deadline",
+        ));
+    }
+    let total_calls = 5usize
+        .saturating_add(est.approval_call_count)
+        .saturating_add(est.permit2_call_count)
+        .saturating_add(plan.legs.len())
+        .saturating_add(est.local_boundary_count.saturating_mul(2))
+        .saturating_add(est.settle_transfer_count)
+        .saturating_add(est.residual_sweep_count);
+    let padded_payload = SINGLE_TOKEN_SNAPSHOT_PADDED_LEN
+        .saturating_mul(3usize.saturating_add(est.local_boundary_count))
+        .saturating_add(ASSERT_LEG_DELTA_PADDED_LEN.saturating_mul(est.local_boundary_count))
+        .saturating_add(ERC20_TRANSFER_FROM_PADDED_LEN)
+        .saturating_add(ERC20_APPROVE_PADDED_LEN.saturating_mul(est.approval_call_count))
+        .saturating_add(PERMIT2_APPROVE_PADDED_LEN.saturating_mul(est.permit2_call_count))
+        .saturating_add(
+            ERC20_TRANSFER_PADDED_LEN.saturating_mul(
+                est.settle_transfer_count
+                    .saturating_add(est.residual_sweep_count),
+            ),
+        )
+        .saturating_add(est.multicall_padded_swap_bytes)
+        .saturating_add(PRIVATE_TERMINAL_GUARD_PADDED_LEN);
+    Ok(SwapBatchEnvelopeEstimate {
+        tx_count: 1,
+        approval_call_count: est.approval_call_count,
+        permit2_call_count: est.permit2_call_count,
+        total_calldata_bytes: 68usize
+            .saturating_add(total_calls.saturating_mul(160))
+            .saturating_add(padded_payload),
+        atomic_singleton_eligible: true,
+    })
+}
+
 /// Computes exact envelope counts and byte size over the same preparation and authorization as
 /// sealing.
 ///
-/// Uses closed-form ABI sizing without materializing outer envelope buffers while preserving full
-/// Makina Weiroll `FC-03` and Merkle root verification.
+/// Uses a single-pass fused closed-form estimator with zero call/ABI materialization for
+/// `DirectHolder` and `PrivateExecutor`, closed-form Weiroll ABI sizing for `Weiroll`, and full
+/// Makina Weiroll `FC-03` + Merkle root verification for `Makina`.
 ///
 /// # Errors
 ///
@@ -162,24 +220,48 @@ pub fn estimate_swap_batch_envelope(
     plan: &SwapBatchPlan<'_>,
     backend: SwapBatchBackend<'_>,
 ) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+    match backend {
+        SwapBatchBackend::DirectHolder => {
+            if plan.executor != plan.holder {
+                return Err(invalid("a direct swap must execute as the holder"));
+            }
+            let est = estimate_swap_batch_plan_shape(plan, false)?;
+            if est.requires_output_floor_guard {
+                return Err(LoweringError::UnsupportedCapability {
+                    code: DiagCode::E4005,
+                    target: ExecutionTarget::RawCalldata,
+                    capability: "ATOMIC_POSTCONDITION_GUARD",
+                    detail: "the route requires an atomic output guard".to_owned(),
+                });
+            }
+            let tx_count = est
+                .approval_call_count
+                .saturating_add(est.permit2_call_count)
+                .saturating_add(plan.legs.len());
+            let total_calldata_bytes = est
+                .approval_call_count
+                .saturating_mul(ERC20_APPROVE_CALLDATA_LEN)
+                .saturating_add(
+                    est.permit2_call_count
+                        .saturating_mul(PERMIT2_APPROVE_CALLDATA_LEN),
+                )
+                .saturating_add(est.direct_swap_calldata_bytes);
+            return Ok(SwapBatchEnvelopeEstimate {
+                tx_count,
+                approval_call_count: est.approval_call_count,
+                permit2_call_count: est.permit2_call_count,
+                total_calldata_bytes,
+                atomic_singleton_eligible: tx_count == 1,
+            });
+        }
+        SwapBatchBackend::PrivateExecutor { guard } => {
+            return estimate_private_executor_envelope(plan, guard);
+        }
+        SwapBatchBackend::Weiroll(_) | SwapBatchBackend::Makina { .. } => {}
+    }
+
     let policy = default_policy();
     let (calls, outer_size) = match backend {
-        SwapBatchBackend::DirectHolder => (prepare_direct(plan)?, None),
-        SwapBatchBackend::PrivateExecutor { guard } => {
-            let program = prepare_private(plan, guard)?;
-            let calls = program.calls;
-            let any_value = calls.iter().any(|c| !c.native_value.is_zero());
-            let per_call_fixed = if any_value { 160usize } else { 128usize };
-            // 4B selector + 32B array offset + 32B array len + N*32B element offsets
-            let mut size = 68usize.saturating_add(calls.len().saturating_mul(32));
-            for call in &calls {
-                let data_len = estimate_lowering_call_calldata_len(call)?;
-                size = size
-                    .saturating_add(per_call_fixed)
-                    .saturating_add(abi_padded_len(data_len));
-            }
-            (calls, Some(size))
-        }
         SwapBatchBackend::Weiroll(config) => {
             let program = prepare_vm_swap_batch(plan, config)?;
             let shape = estimate_weiroll_program_shape(
@@ -187,7 +269,6 @@ pub fn estimate_swap_batch_envelope(
                 WeirollDialect::EnsoPinnedVm,
                 policy,
             )?;
-            // 4B selector + 64B offsets + 32B cmds len + cmds*32 + 32B state len + state*32 + tails
             let size = 132usize
                 .saturating_add(
                     shape
@@ -196,7 +277,7 @@ pub fn estimate_swap_batch_envelope(
                         .saturating_mul(32),
                 )
                 .saturating_add(shape.state_tail_bytes);
-            (program.calls, Some(size))
+            (program.calls, size)
         }
         SwapBatchBackend::Makina { config, context } => {
             if context.expected_root.is_zero() {
@@ -211,32 +292,32 @@ pub fn estimate_swap_batch_envelope(
                 context,
                 policy,
             )?;
-            (program.calls, Some(size))
+            (program.calls, size)
+        }
+        SwapBatchBackend::DirectHolder | SwapBatchBackend::PrivateExecutor { .. } => {
+            return Err(invalid("unreachable swap batch backend"));
         }
     };
-    let mut estimate = SwapBatchEnvelopeEstimate {
-        tx_count: outer_size.map_or(calls.len(), |_| 1),
-        total_calldata_bytes: outer_size.unwrap_or_default(),
-        ..SwapBatchEnvelopeEstimate::default()
-    };
-    estimate.atomic_singleton_eligible = estimate.tx_count == 1;
+    let mut approval_call_count: usize = 0;
+    let mut permit2_call_count: usize = 0;
     for call in &calls {
         match call.selector {
             Some(ERC20_APPROVE_SELECTOR) => {
-                estimate.approval_call_count = estimate.approval_call_count.saturating_add(1);
+                approval_call_count = approval_call_count.saturating_add(1);
             }
             Some(PERMIT2_APPROVE_SELECTOR) => {
-                estimate.permit2_call_count = estimate.permit2_call_count.saturating_add(1);
+                permit2_call_count = permit2_call_count.saturating_add(1);
             }
             _ => {}
         }
-        if outer_size.is_none() {
-            estimate.total_calldata_bytes = estimate
-                .total_calldata_bytes
-                .saturating_add(estimate_lowering_call_calldata_len(call)?);
-        }
     }
-    Ok(estimate)
+    Ok(SwapBatchEnvelopeEstimate {
+        tx_count: 1,
+        approval_call_count,
+        permit2_call_count,
+        total_calldata_bytes: outer_size,
+        atomic_singleton_eligible: true,
+    })
 }
 
 /// Seals holder-originated transactions including all funding calls.
@@ -1012,7 +1093,8 @@ fn plan_runtime_pipes(
             );
         }
     } else {
-        let mut slots: HashMap<Address, TokenPipeSlot> = HashMap::with_capacity(n);
+        let mut slots: FastAddrMap<Address, TokenPipeSlot> =
+            FastAddrMap::with_capacity_and_hasher(n, BuildHasherDefault::default());
         for (index, leg) in plan.legs.iter().enumerate() {
             if leg.token_in != plan.token_in {
                 let in_addr = erc20_addr(leg.token_in, index)?;
@@ -2070,5 +2152,925 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn materialized_direct_or_private_estimate(
+        plan: &SwapBatchPlan<'_>,
+        backend: SwapBatchBackend<'_>,
+    ) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+        let (calls, is_private) = match backend {
+            SwapBatchBackend::DirectHolder => (prepare_direct(plan)?, false),
+            SwapBatchBackend::PrivateExecutor { guard } => {
+                (prepare_private(plan, guard)?.calls, true)
+            }
+            _ => return Err(invalid("expected direct or private backend")),
+        };
+        let mut approval_call_count: usize = 0;
+        let mut permit2_call_count: usize = 0;
+        let mut total_calldata_bytes = if is_private {
+            68usize.saturating_add(calls.len().saturating_mul(32))
+        } else {
+            0
+        };
+        let any_value = calls.iter().any(|c| !c.native_value.is_zero());
+        let per_call_fixed = if any_value { 160usize } else { 128usize };
+        for call in &calls {
+            match call.selector {
+                Some(ERC20_APPROVE_SELECTOR) => {
+                    approval_call_count = approval_call_count.saturating_add(1);
+                }
+                Some(PERMIT2_APPROVE_SELECTOR) => {
+                    permit2_call_count = permit2_call_count.saturating_add(1);
+                }
+                _ => {}
+            }
+            let raw = encode_lowering_call_calldata(call)?;
+            if is_private {
+                total_calldata_bytes = total_calldata_bytes
+                    .saturating_add(per_call_fixed)
+                    .saturating_add(crate::makina::abi_padded_len(raw.len()));
+            } else {
+                total_calldata_bytes = total_calldata_bytes.saturating_add(raw.len());
+            }
+        }
+        let tx_count = if is_private { 1 } else { calls.len() };
+        Ok(SwapBatchEnvelopeEstimate {
+            tx_count,
+            approval_call_count,
+            permit2_call_count,
+            total_calldata_bytes,
+            atomic_singleton_eligible: tx_count == 1,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustively verifies closed-form envelope parity across all 31 venue encodings"
+    )]
+    #[test]
+    fn fused_envelope_estimator_matches_materialized_across_all_31_venues() -> Result<(), String> {
+        use crate::swap_batch::{CANONICAL_PERMIT2_ADDRESS, CurveSelectorKind, ShiftedWireKind};
+        use hpm_pool_state::{AddressBytes, B256Bytes, PancakeInfinityPoolKey};
+
+        let chain = Chain::Base;
+        let tok_a = addr_seed(10);
+        let tok_b = addr_seed(20);
+        let pool = addr_seed(30);
+        let router = addr_seed(40);
+        let aux = addr_seed(50);
+        let zero_reset = BTreeSet::new();
+
+        let inf_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes(tok_a.0.0),
+            currency1: AddressBytes(tok_b.0.0),
+            hooks: AddressBytes(Address::ZERO.0.0),
+            pool_manager: AddressBytes(aux.0.0),
+            fee: 500,
+            parameters: B256Bytes([0x11; 32]),
+        };
+
+        let assert_exhaustive = |v: SwapVenueEncoding| match v {
+            SwapVenueEncoding::UniV2 { .. }
+            | SwapVenueEncoding::AeroV2 { .. }
+            | SwapVenueEncoding::UniV3 { .. }
+            | SwapVenueEncoding::AeroCl { .. }
+            | SwapVenueEncoding::CurveNg { .. }
+            | SwapVenueEncoding::Erc4626 { .. }
+            | SwapVenueEncoding::Pendle { .. }
+            | SwapVenueEncoding::Balancer { .. }
+            | SwapVenueEncoding::UniV4 { .. }
+            | SwapVenueEncoding::PancakeInfinityCl { .. }
+            | SwapVenueEncoding::PancakeInfinityBin { .. }
+            | SwapVenueEncoding::AeroMetaRouter { .. }
+            | SwapVenueEncoding::AlgebraV3 { .. }
+            | SwapVenueEncoding::CurveExchange { .. }
+            | SwapVenueEncoding::BalancerV2Vault { .. }
+            | SwapVenueEncoding::LiquidityBook { .. }
+            | SwapVenueEncoding::MaverickV2 { .. }
+            | SwapVenueEncoding::FluidDex { .. }
+            | SwapVenueEncoding::AmbientCroc { .. }
+            | SwapVenueEncoding::EkuboCore { .. }
+            | SwapVenueEncoding::DodoProxy { .. }
+            | SwapVenueEncoding::DodoProxyWithFunding { .. }
+            | SwapVenueEncoding::WooFiRouter { .. }
+            | SwapVenueEncoding::ShiftedDirect { .. }
+            | SwapVenueEncoding::ConvexBooster { .. }
+            | SwapVenueEncoding::ConvexSidechainBooster { .. }
+            | SwapVenueEncoding::ConvexCrvDepositor { .. }
+            | SwapVenueEncoding::CurveLiquidity { .. }
+            | SwapVenueEncoding::CamelotV2 { .. }
+            | SwapVenueEncoding::MaverickV1 { .. }
+            | SwapVenueEncoding::KyberElastic { .. }
+            | SwapVenueEncoding::LiquidityBookV20 { .. } => {}
+        };
+
+        let cases: Vec<(SwapVenueEncoding, Address, Address)> = vec![
+            (SwapVenueEncoding::UniV2 { router }, tok_a, tok_b),
+            (
+                SwapVenueEncoding::AeroV2 {
+                    router,
+                    factory: aux,
+                    stable: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::UniV3 {
+                    router,
+                    fee_ppm: 500,
+                    has_deadline: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::UniV3 {
+                    router,
+                    fee_ppm: 3000,
+                    has_deadline: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::AeroCl {
+                    router,
+                    tick_spacing: 100,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (SwapVenueEncoding::CurveNg { i: 0, j: 1 }, tok_a, tok_b),
+            (
+                SwapVenueEncoding::Erc4626 { is_deposit: true },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::Erc4626 { is_deposit: false },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::Pendle {
+                    router,
+                    market: aux,
+                    sy_to_pt: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::Pendle {
+                    router,
+                    market: aux,
+                    sy_to_pt: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::Balancer {
+                    router,
+                    pool: aux,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::UniV4 {
+                    universal_router: router,
+                    currency0: tok_a,
+                    currency1: tok_b,
+                    fee_ppm: 500,
+                    tick_spacing: 10,
+                    hooks: Address::ZERO,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::PancakeInfinityCl {
+                    universal_router: router,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                    pool_key: inf_key,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::PancakeInfinityBin {
+                    universal_router: router,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                    pool_key: inf_key,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::AeroMetaRouter {
+                    router,
+                    pool: aux,
+                    is_cl: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (SwapVenueEncoding::AlgebraV3 { router }, tok_a, tok_b),
+            (
+                SwapVenueEncoding::CurveExchange {
+                    pool,
+                    selector_kind: CurveSelectorKind::V1Int128,
+                    i: 0,
+                    j: 1,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveExchange {
+                    pool,
+                    selector_kind: CurveSelectorKind::CryptoReceiver,
+                    i: 0,
+                    j: 1,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::BalancerV2Vault {
+                    vault: router,
+                    pool_id: B256::repeat_byte(0xab),
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::LiquidityBook {
+                    router,
+                    bin_step: 20,
+                    version: 2,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::MaverickV2 { router, pool: aux },
+                tok_a,
+                tok_b,
+            ),
+            (SwapVenueEncoding::FluidDex { pool }, tok_a, tok_b),
+            (
+                SwapVenueEncoding::AmbientCroc {
+                    dex: router,
+                    pool_idx: U256::from(420u64),
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::EkuboCore {
+                    router,
+                    fee: 100,
+                    tick_spacing: 60,
+                    extension: Address::ZERO,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::DodoProxy {
+                    proxy: router,
+                    pool: aux,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::DodoProxyWithFunding {
+                    proxy: router,
+                    pool: aux,
+                    approval_spender: addr_seed(55),
+                    sell_base: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (SwapVenueEncoding::WooFiRouter { router }, tok_a, tok_b),
+            (
+                SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::SmarDex,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::KyberDmm,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::BancorV3,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::Carbon {
+                        strategy_id: U256::from(7u64),
+                    },
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::CowAmm,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ConvexBooster {
+                    booster: router,
+                    pid: 9,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ConvexBooster {
+                    booster: router,
+                    pid: 9,
+                    is_deposit: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ConvexSidechainBooster {
+                    booster: router,
+                    reward_pool: tok_b,
+                    pid: 3,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ConvexSidechainBooster {
+                    booster: router,
+                    reward_pool: tok_a,
+                    pid: 3,
+                    is_deposit: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::ConvexCrvDepositor {
+                    depositor: router,
+                    lock: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CamelotV2 {
+                    router,
+                    referrer: Address::ZERO,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::MaverickV1 {
+                    router,
+                    pool: aux,
+                    sqrt_price_limit_d18: U256::from(1u64),
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::KyberElastic {
+                    router,
+                    fee: 300,
+                    limit_sqrt_p: U256::from(1u64),
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::LiquidityBookV20 {
+                    router,
+                    bin_step: 15,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::StableNg,
+                    coin_index: 1,
+                    coin_count: 4,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::StableNg,
+                    coin_index: 1,
+                    coin_count: 4,
+                    is_deposit: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::StableLegacy { fixed_coins: 3 },
+                    coin_index: 0,
+                    coin_count: 3,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::CryptoLegacy,
+                    coin_index: 1,
+                    coin_count: 2,
+                    is_deposit: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::CryptoNg,
+                    coin_index: 0,
+                    coin_count: 2,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::TricryptoNgWeth,
+                    coin_index: 2,
+                    coin_count: 3,
+                    is_deposit: true,
+                },
+                tok_a,
+                tok_b,
+            ),
+            (
+                SwapVenueEncoding::CurveLiquidity {
+                    pool,
+                    abi: CurveLiquidityAbi::TricryptoNgWeth,
+                    coin_index: 2,
+                    coin_count: 3,
+                    is_deposit: false,
+                },
+                tok_a,
+                tok_b,
+            ),
+        ];
+
+        for (venue, t_in, t_out) in cases {
+            assert_exhaustive(venue);
+            let leg = SwapBatchLeg {
+                pool_address: pool,
+                token_in: AssetId::erc20(chain, t_in),
+                token_out: AssetId::erc20(chain, t_out),
+                amount_in: U256::from(10_000u64),
+                min_amount_out: U256::from(9_500u64),
+                venue,
+            };
+            let direct_plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: HOLDER,
+                token_in: leg.token_in,
+                token_out: leg.token_out,
+                total_amount_in: leg.amount_in,
+                deadline: DEADLINE,
+                legs: std::slice::from_ref(&leg),
+                zero_reset_tokens: &zero_reset,
+            };
+            let fast_direct =
+                estimate_swap_batch_envelope(&direct_plan, SwapBatchBackend::DirectHolder);
+            let ref_direct = materialized_direct_or_private_estimate(
+                &direct_plan,
+                SwapBatchBackend::DirectHolder,
+            );
+            assert_eq!(
+                fast_direct.is_ok(),
+                ref_direct.is_ok(),
+                "DirectHolder Ok/Err mismatch for venue {}",
+                venue.venue_name()
+            );
+            if let (Ok(fast), Ok(expected)) = (fast_direct, ref_direct) {
+                assert_eq!(
+                    fast,
+                    expected,
+                    "DirectHolder envelope mismatch for venue {}",
+                    venue.venue_name()
+                );
+            }
+
+            let priv_plan = SwapBatchPlan {
+                executor: EXECUTOR,
+                ..direct_plan
+            };
+            let fast_priv = estimate_swap_batch_envelope(
+                &priv_plan,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD },
+            )
+            .map_err(|e| format!("fast private failed for {}: {e}", venue.venue_name()))?;
+            let ref_priv = materialized_direct_or_private_estimate(
+                &priv_plan,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD },
+            )
+            .map_err(|e| format!("ref private failed for {}: {e}", venue.venue_name()))?;
+            assert_eq!(
+                fast_priv,
+                ref_priv,
+                "PrivateExecutor envelope mismatch for venue {}",
+                venue.venue_name()
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies spill boundaries, USDT resets, Permit2, residual sweeps, and E4005"
+    )]
+    #[test]
+    fn fused_envelope_estimator_matches_materialized_splits_chains_usdt_permit2_and_spill()
+    -> Result<(), String> {
+        use crate::swap_batch::{CANONICAL_PERMIT2_ADDRESS, MAINNET_USDT_ADDRESS};
+
+        let chain = Chain::EthereumMainnet;
+        let tok_out = AssetId::erc20(chain, addr_seed(9_000));
+        let usdt = AssetId::erc20(chain, MAINNET_USDT_ADDRESS);
+        let extra_reset = addr_seed(7_777);
+        let mut zero_reset = BTreeSet::new();
+        zero_reset.insert((chain, extra_reset));
+
+        // 1. Cross the 16-key FastApprovalTotals spill boundary on both ERC-20 and Permit2.
+        for count in [1usize, 10, 16, 17, 64] {
+            let mut legs = Vec::with_capacity(count);
+            for i in 0..count {
+                let seed = u32::try_from(100usize.saturating_add(i))
+                    .map_err(|_| "seed overflow".to_owned())?;
+                let venue = if i % 4 == 0 {
+                    SwapVenueEncoding::Balancer {
+                        router: addr_seed(seed),
+                        pool: addr_seed(seed.saturating_add(500)),
+                        permit2: CANONICAL_PERMIT2_ADDRESS,
+                    }
+                } else {
+                    SwapVenueEncoding::UniV3 {
+                        router: addr_seed(seed),
+                        fee_ppm: 500,
+                        has_deadline: i % 2 == 1,
+                    }
+                };
+                legs.push(SwapBatchLeg {
+                    pool_address: addr_seed(seed.saturating_add(1_000)),
+                    token_in: usdt,
+                    token_out: tok_out,
+                    amount_in: U256::from(1_000u64),
+                    min_amount_out: U256::from(950u64),
+                    venue,
+                });
+            }
+            let total_in = U256::from(1_000u64).saturating_mul(U256::from(
+                u64::try_from(count).map_err(|_| "count overflow".to_owned())?,
+            ));
+            let direct_plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: HOLDER,
+                token_in: usdt,
+                token_out: tok_out,
+                total_amount_in: total_in,
+                deadline: DEADLINE,
+                legs: &legs,
+                zero_reset_tokens: &zero_reset,
+            };
+            assert_eq!(
+                estimate_swap_batch_envelope(&direct_plan, SwapBatchBackend::DirectHolder)
+                    .map_err(|e| e.to_string())?,
+                materialized_direct_or_private_estimate(
+                    &direct_plan,
+                    SwapBatchBackend::DirectHolder
+                )
+                .map_err(|e| e.to_string())?,
+                "DirectHolder spill mismatch at N={count}"
+            );
+            let priv_plan = SwapBatchPlan {
+                executor: EXECUTOR,
+                ..direct_plan
+            };
+            assert_eq!(
+                estimate_swap_batch_envelope(
+                    &priv_plan,
+                    SwapBatchBackend::PrivateExecutor { guard: GUARD }
+                )
+                .map_err(|e| e.to_string())?,
+                materialized_direct_or_private_estimate(
+                    &priv_plan,
+                    SwapBatchBackend::PrivateExecutor { guard: GUARD }
+                )
+                .map_err(|e| e.to_string())?,
+                "PrivateExecutor spill mismatch at N={count}"
+            );
+        }
+
+        // 2. Multi-hop chain with intermediate Erc4626 guard, explicit zero-reset, residual sweep,
+        //    and terminal settle-to-holder (`Balancer` has no explicit recipient).
+        let tok_mid1 = AssetId::erc20(chain, extra_reset);
+        let tok_mid2 = AssetId::erc20(chain, addr_seed(7_778));
+        let chain_legs = [
+            SwapBatchLeg {
+                pool_address: addr_seed(801),
+                token_in: usdt,
+                token_out: tok_mid1,
+                amount_in: U256::from(5_000u64),
+                min_amount_out: U256::from(4_000u64),
+                venue: SwapVenueEncoding::Erc4626 { is_deposit: true },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(802),
+                token_in: tok_mid1,
+                token_out: tok_mid2,
+                amount_in: U256::from(3_000u64), // leaves 1_000 residual in tok_mid1!
+                min_amount_out: U256::from(2_500u64),
+                venue: SwapVenueEncoding::Erc4626 { is_deposit: false },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(803),
+                token_in: tok_mid2,
+                token_out: tok_out,
+                amount_in: U256::from(2_000u64), // leaves 500 residual in tok_mid2!
+                min_amount_out: U256::from(1_900u64),
+                venue: SwapVenueEncoding::Balancer {
+                    router: addr_seed(804),
+                    pool: addr_seed(805),
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                },
+            },
+        ];
+        let priv_chain = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: EXECUTOR,
+            token_in: usdt,
+            token_out: tok_out,
+            total_amount_in: U256::from(5_000u64),
+            deadline: DEADLINE,
+            legs: &chain_legs,
+            zero_reset_tokens: &zero_reset,
+        };
+        assert_eq!(
+            estimate_swap_batch_envelope(
+                &priv_chain,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD }
+            )
+            .map_err(|e| e.to_string())?,
+            materialized_direct_or_private_estimate(
+                &priv_chain,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD }
+            )
+            .map_err(|e| e.to_string())?,
+            "PrivateExecutor multi-hop chain with residual sweeps & local boundaries mismatch"
+        );
+        // DirectHolder must refuse the same chain with E4005 because of Erc4626.
+        let direct_chain = SwapBatchPlan {
+            executor: HOLDER,
+            ..priv_chain
+        };
+        assert!(matches!(
+            estimate_swap_batch_envelope(&direct_chain, SwapBatchBackend::DirectHolder),
+            Err(LoweringError::UnsupportedCapability {
+                code: DiagCode::E4005,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies fail-closed error parity across invalid venue, cap, and conservation inputs"
+    )]
+    #[test]
+    fn fused_envelope_estimator_fail_closed_error_parity() {
+        use crate::swap_batch::{CANONICAL_PERMIT2_ADDRESS, MAX_PERMIT2_AMOUNT_U160};
+
+        let chain = Chain::Base;
+        let tok_in = AssetId::erc20(chain, addr_seed(1));
+        let tok_out = AssetId::erc20(chain, addr_seed(2));
+        let pool = addr_seed(3);
+        let router = addr_seed(4);
+        let zero_reset = BTreeSet::new();
+
+        let valid_leg = SwapBatchLeg {
+            pool_address: pool,
+            token_in: tok_in,
+            token_out: tok_out,
+            amount_in: U256::from(1_000u64),
+            min_amount_out: U256::from(900u64),
+            venue: SwapVenueEncoding::UniV3 {
+                router,
+                fee_ppm: 500,
+                has_deadline: false,
+            },
+        };
+
+        let invalid_legs: Vec<SwapBatchLeg> = vec![
+            // Zero router
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::UniV2 {
+                    router: Address::ZERO,
+                },
+                ..valid_leg
+            },
+            // Multicall3 router
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::UniV2 {
+                    router: MULTICALL3_ADDRESS,
+                },
+                ..valid_leg
+            },
+            // Zero pool_address
+            SwapBatchLeg {
+                pool_address: Address::ZERO,
+                ..valid_leg
+            },
+            // Invalid UniV3 fee
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::UniV3 {
+                    router,
+                    fee_ppm: 0,
+                    has_deadline: false,
+                },
+                ..valid_leg
+            },
+            // Invalid Curve indices
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::CurveNg { i: 1, j: 1 },
+                ..valid_leg
+            },
+            // Permit2 overflow (>= uint160::MAX)
+            SwapBatchLeg {
+                amount_in: MAX_PERMIT2_AMOUNT_U160,
+                venue: SwapVenueEncoding::Balancer {
+                    router,
+                    pool,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                },
+                ..valid_leg
+            },
+            // Non-canonical Permit2 on Balancer
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::Balancer {
+                    router,
+                    pool,
+                    permit2: addr_seed(99),
+                },
+                ..valid_leg
+            },
+            // Ekubo tick spacing overflow
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::EkuboCore {
+                    router,
+                    fee: 100,
+                    tick_spacing: 700_000,
+                    extension: Address::ZERO,
+                },
+                ..valid_leg
+            },
+            // Multicall3 approval_spender on DodoProxyWithFunding
+            SwapBatchLeg {
+                venue: SwapVenueEncoding::DodoProxyWithFunding {
+                    proxy: router,
+                    pool,
+                    approval_spender: MULTICALL3_ADDRESS,
+                    sell_base: true,
+                },
+                ..valid_leg
+            },
+            // U256::MAX approval cap violation
+            SwapBatchLeg {
+                amount_in: U256::MAX,
+                ..valid_leg
+            },
+        ];
+
+        for leg in &invalid_legs {
+            let direct_plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: HOLDER,
+                token_in: tok_in,
+                token_out: tok_out,
+                total_amount_in: leg.amount_in,
+                deadline: DEADLINE,
+                legs: std::slice::from_ref(leg),
+                zero_reset_tokens: &zero_reset,
+            };
+            assert!(
+                estimate_swap_batch_envelope(&direct_plan, SwapBatchBackend::DirectHolder).is_err(),
+                "DirectHolder must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+            assert!(
+                prepare_direct(&direct_plan).is_err(),
+                "prepare_direct reference must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+
+            let priv_plan = SwapBatchPlan {
+                executor: EXECUTOR,
+                ..direct_plan
+            };
+            assert!(
+                estimate_swap_batch_envelope(
+                    &priv_plan,
+                    SwapBatchBackend::PrivateExecutor { guard: GUARD }
+                )
+                .is_err(),
+                "PrivateExecutor must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+            assert!(
+                prepare_private(&priv_plan, GUARD).is_err(),
+                "prepare_private reference must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+        }
+
+        // Deadline == 0 refused on PrivateExecutor.
+        let zero_deadline = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: EXECUTOR,
+            token_in: tok_in,
+            token_out: tok_out,
+            total_amount_in: valid_leg.amount_in,
+            deadline: 0,
+            legs: std::slice::from_ref(&valid_leg),
+            zero_reset_tokens: &zero_reset,
+        };
+        assert!(
+            estimate_swap_batch_envelope(
+                &zero_deadline,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD }
+            )
+            .is_err()
+        );
+        assert!(prepare_private(&zero_deadline, GUARD).is_err());
+
+        // Conservation mismatch refused on both backends.
+        let mismatch = SwapBatchPlan {
+            total_amount_in: U256::from(2_000u64),
+            deadline: DEADLINE,
+            ..zero_deadline
+        };
+        assert!(
+            estimate_swap_batch_envelope(
+                &mismatch,
+                SwapBatchBackend::PrivateExecutor { guard: GUARD }
+            )
+            .is_err()
+        );
+        assert!(prepare_private(&mismatch, GUARD).is_err());
     }
 }

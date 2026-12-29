@@ -12,9 +12,14 @@ export const UINT256_MAX_DECIMAL =
   "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 
 const UINT256_MAX_HEX = `0x${"f".repeat(64)}`;
+const UINT256_MAX_HEX_UPPER = `0x${"F".repeat(64)}`;
+const UINT256_MAX_HEX_UPPER_X = `0X${"F".repeat(64)}`;
 
-/** Returns true when `raw` denotes the maximum uint256 value in any common spelling. */
-export function isUint256Max(raw: string): boolean {
+function isAsciiTrimWhitespace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+function isUint256MaxSlow(raw: string): boolean {
   const v = raw.trim().replace(/[_,’' ]/g, "").toLowerCase();
   return (
     v === UINT256_MAX_DECIMAL ||
@@ -25,6 +30,88 @@ export function isUint256Max(raw: string): boolean {
     v === "2**256-1" ||
     v === "max_uint256"
   );
+}
+
+/** Returns true when `raw` denotes the maximum uint256 value in any common spelling. */
+export function isUint256Max(raw: string): boolean {
+  const rawLen = raw.length;
+  if (rawLen < 7) return false;
+
+  let start = 0;
+  let end = rawLen;
+  let c0 = raw.charCodeAt(0);
+  let cEnd = raw.charCodeAt(rawLen - 1);
+  if (c0 <= 32 || cEnd <= 32) {
+    while (start < end && isAsciiTrimWhitespace(raw.charCodeAt(start))) start += 1;
+    while (end > start && isAsciiTrimWhitespace(raw.charCodeAt(end - 1))) end -= 1;
+    if (end - start < 7) return false;
+    c0 = raw.charCodeAt(start);
+    cEnd = raw.charCodeAt(end - 1);
+  }
+
+  if (c0 >= 128 || cEnd >= 128) {
+    return isUint256MaxSlow(raw);
+  }
+
+  const len = end - start;
+
+  // Exact 0x + 64x 'f'/'F' fast path; rejects shorter hex values (addresses/selectors) in O(1).
+  if (c0 === 48) {
+    if (len < 66) return false;
+    if (len === 66) {
+      const s = start === 0 && end === rawLen ? raw : raw.slice(start, end);
+      if (
+        s === UINT256_MAX_HEX ||
+        s === UINT256_MAX_HEX_UPPER ||
+        s === UINT256_MAX_HEX_UPPER_X
+      ) {
+        return true;
+      }
+      const c1 = s.charCodeAt(1);
+      if (c1 !== 120 && c1 !== 88) return false;
+      for (let i = 2; i < 66; i += 1) {
+        const ch = s.charCodeAt(i);
+        if (ch !== 102 && ch !== 70) return false;
+      }
+      return true;
+    }
+    return isUint256MaxSlow(raw);
+  }
+
+  // Exact 78-digit decimal fast path; rejects shorter decimal amounts in O(1).
+  if (c0 === 49) {
+    if (len < 78) return false;
+    if (len === 78) {
+      return (start === 0 && end === rawLen ? raw : raw.slice(start, end)) === UINT256_MAX_DECIMAL;
+    }
+    return isUint256MaxSlow(raw);
+  }
+
+  // '2' can only match "2^256-1" / "2**256-1"; reject decimal numbers like "25000000" in O(1).
+  if (c0 === 50) {
+    const c1 = raw.charCodeAt(start + 1);
+    if (c1 >= 48 && c1 <= 57) return false;
+    return isUint256MaxSlow(raw);
+  }
+
+  if (c0 === 116 && len === 17 && start === 0 && end === rawLen && raw === "type(uint256).max") {
+    return true;
+  }
+
+  // Named spellings ('t'/'T' -> type(uint256).max, 'u'/'U' -> uint256.max) or leading strippables.
+  if (
+    c0 === 84 ||
+    c0 === 116 ||
+    c0 === 85 ||
+    c0 === 117 ||
+    c0 === 95 ||
+    c0 === 44 ||
+    c0 === 39
+  ) {
+    return isUint256MaxSlow(raw);
+  }
+
+  return false;
 }
 
 /** Human label for the maximum uint256 allowance. */
@@ -202,7 +289,7 @@ export function splitDecodedCall(raw: string): DecodedCallParts | null {
   return { fn, args, trailing };
 }
 
-const ACRONYMS: Record<string, string> = {
+const ACRONYMS: Record<string, string | undefined> = Object.assign(Object.create(null), {
   amm: "AMM",
   apy: "APY",
   clmm: "CLMM",
@@ -229,30 +316,221 @@ const ACRONYMS: Record<string, string> = {
   v2: "v2",
   v3: "v3",
   v4: "v4",
-};
+});
 
 const HUMANIZE_CACHE_MAX = 512;
 const humanizeCache = new Map<string, string>();
 
-/** `clmm_narrow_tick_band` → "CLMM narrow tick band"; `onchain_weth` → "Onchain WETH". */
-export function humanizeIdentifier(raw: string): string {
-  const cached = humanizeCache.get(raw);
-  if (cached !== undefined) return cached;
+function isAsciiWordSep(code: number): boolean {
+  return code === 95 || code === 45 || code === 32 || (code >= 9 && code <= 13);
+}
+
+function toLowerAscii(code: number): number {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+/**
+ * Zero-slice, zero-allocation exact ASCII lookup for the 26 known acronyms (lengths 2, 3, 4, 6).
+ * Preserves head-word capitalization for all-lowercase acronyms (`bps`, `v2`, `v3`, `v4`).
+ */
+function matchKnownAcronym(
+  raw: string,
+  start: number,
+  len: number,
+  isFirst: boolean,
+): string | undefined {
+  if (len === 2) {
+    const k = (toLowerAscii(raw.charCodeAt(start)) << 8) | toLowerAscii(raw.charCodeAt(start + 1));
+    switch (k) {
+      case 0x6866:
+        return "HF";
+      case 0x7074:
+        return "PT";
+      case 0x7974:
+        return "YT";
+      case 0x6c31:
+        return "L1";
+      case 0x6c32:
+        return "L2";
+      case 0x6461:
+        return "DA";
+      case 0x7632:
+        return isFirst ? "V2" : "v2";
+      case 0x7633:
+        return isFirst ? "V3" : "v3";
+      case 0x7634:
+        return isFirst ? "V4" : "v4";
+      default:
+        return undefined;
+    }
+  }
+  if (len === 3) {
+    const k =
+      (toLowerAscii(raw.charCodeAt(start)) << 16) |
+      (toLowerAscii(raw.charCodeAt(start + 1)) << 8) |
+      toLowerAscii(raw.charCodeAt(start + 2));
+    switch (k) {
+      case 0x616d6d:
+        return "AMM";
+      case 0x617079:
+        return "APY";
+      case 0x636c6d:
+        return "CLM";
+      case 0x657263:
+        return "ERC";
+      case 0x65766d:
+        return "EVM";
+      case 0x6c7476:
+        return "LTV";
+      case 0x6e6176:
+        return "NAV";
+      case 0x727063:
+        return "RPC";
+      case 0x74766c:
+        return "TVL";
+      case 0x657468:
+        return "ETH";
+      case 0x646169:
+        return "DAI";
+      case 0x627073:
+        return isFirst ? "Bps" : "bps";
+      default:
+        return undefined;
+    }
+  }
+  if (len === 4) {
+    const k =
+      ((toLowerAscii(raw.charCodeAt(start)) << 24) |
+        (toLowerAscii(raw.charCodeAt(start + 1)) << 16) |
+        (toLowerAscii(raw.charCodeAt(start + 2)) << 8) |
+        toLowerAscii(raw.charCodeAt(start + 3))) >>>
+      0;
+    switch (k) {
+      case 0x636c6d6d:
+        return "CLMM";
+      case 0x7265766d:
+        return "REVM";
+      case 0x77657468:
+        return "WETH";
+      case 0x75736463:
+        return "USDC";
+      default:
+        return undefined;
+    }
+  }
+  if (len === 6) {
+    if (
+      toLowerAscii(raw.charCodeAt(start)) === 0x77 &&
+      toLowerAscii(raw.charCodeAt(start + 1)) === 0x73 &&
+      toLowerAscii(raw.charCodeAt(start + 2)) === 0x74 &&
+      toLowerAscii(raw.charCodeAt(start + 3)) === 0x65 &&
+      toLowerAscii(raw.charCodeAt(start + 4)) === 0x74 &&
+      toLowerAscii(raw.charCodeAt(start + 5)) === 0x68
+    ) {
+      return "wstETH";
+    }
+  }
+  return undefined;
+}
+
+function humanizeIdentifierSlow(raw: string): string {
   const words = raw
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .split(/[\s_-]+/)
     .filter(Boolean)
-    .map((w) => ACRONYMS[w.toLowerCase()] ?? w.toLowerCase());
-  let out: string;
-  if (words.length === 0) {
-    out = raw;
-  } else {
-    const first = words[0] ?? "";
-    const head =
-      first === first.toLowerCase() ? first.charAt(0).toUpperCase() + first.slice(1) : first;
-    out = [head, ...words.slice(1)].join(" ");
+    .map((w) => {
+      const lower = w.toLowerCase();
+      return ACRONYMS[lower] ?? lower;
+    });
+  if (words.length === 0) return raw;
+  const first = words[0] ?? "";
+  const head =
+    first === first.toLowerCase() ? first.charAt(0).toUpperCase() + first.slice(1) : first;
+  return [head, ...words.slice(1)].join(" ");
+}
+
+function formatAsciiIdentifierWord(
+  raw: string,
+  start: number,
+  end: number,
+  hasUpper: boolean,
+  isFirst: boolean,
+): string {
+  const wLen = end - start;
+  if (wLen >= 2 && wLen <= 6) {
+    const acronym = matchKnownAcronym(raw, start, wLen, isFirst);
+    if (acronym !== undefined) return acronym;
   }
+  const lower = hasUpper ? raw.slice(start, end).toLowerCase() : raw.slice(start, end);
+  if (isFirst) {
+    const c0 = lower.charCodeAt(0);
+    if (c0 >= 97 && c0 <= 122) {
+      return String.fromCharCode(c0 - 32) + lower.slice(1);
+    }
+  }
+  return lower;
+}
+
+function humanizeIdentifierAscii(raw: string): string {
+  const len = raw.length;
+  let out = "";
+  let wordCount = 0;
+  let wordStart = -1;
+  let hasUpper = false;
+  let prev = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 128) {
+      return humanizeIdentifierSlow(raw);
+    }
+    if (isAsciiWordSep(code)) {
+      if (wordStart !== -1) {
+        const formatted = formatAsciiIdentifierWord(raw, wordStart, i, hasUpper, wordCount === 0);
+        out = wordCount === 0 ? formatted : `${out} ${formatted}`;
+        wordCount += 1;
+        wordStart = -1;
+        hasUpper = false;
+      }
+      prev = code;
+      continue;
+    }
+
+    const isUpper = code >= 65 && code <= 90;
+    if (wordStart === -1) {
+      wordStart = i;
+      hasUpper = isUpper;
+    } else if (
+      isUpper &&
+      ((prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57))
+    ) {
+      // Split camelCase boundary `([a-z0-9])([A-Z])`.
+      const formatted = formatAsciiIdentifierWord(raw, wordStart, i, hasUpper, wordCount === 0);
+      out = wordCount === 0 ? formatted : `${out} ${formatted}`;
+      wordCount += 1;
+      wordStart = i;
+      hasUpper = true;
+    } else if (isUpper) {
+      hasUpper = true;
+    }
+    prev = code;
+  }
+
+  if (wordStart !== -1) {
+    const formatted = formatAsciiIdentifierWord(raw, wordStart, len, hasUpper, wordCount === 0);
+    out = wordCount === 0 ? formatted : `${out} ${formatted}`;
+    wordCount += 1;
+  }
+
+  return wordCount === 0 ? raw : out;
+}
+
+/** `clmm_narrow_tick_band` → "CLMM narrow tick band"; `onchain_weth` → "Onchain WETH". */
+export function humanizeIdentifier(raw: string): string {
+  const cached = humanizeCache.get(raw);
+  if (cached !== undefined) return cached;
+  const out = humanizeIdentifierAscii(raw);
   if (humanizeCache.size >= HUMANIZE_CACHE_MAX) {
     const oldest = humanizeCache.keys().next().value;
     if (oldest !== undefined) humanizeCache.delete(oldest);

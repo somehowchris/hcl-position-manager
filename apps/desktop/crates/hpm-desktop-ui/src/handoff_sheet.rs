@@ -108,14 +108,17 @@ fn humanize_device_text(raw: &str) -> Cow<'_, str> {
 }
 
 /// Immutable view props for [`handoff_sheet`].
+///
+/// The desktop app borrows both payloads as `&str` from its current snapshot and QR store.
+/// The default keeps callers that supply owned strings independent of the view lifetime.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HandoffSheetProps {
+pub struct HandoffSheetProps<Payload = String> {
     /// Short session / intent identifier (`"Unsigned preview"` or `"intent_0001_bc8299"`).
     pub intent_id_short: String,
     /// 6-character uppercase hyphenated BLAKE3 visual SAS (`"23B-886"`), or empty if unpaired.
     pub sas_code: String,
     /// Full `HPM-LINK/1` URI / envelope payload encoded into the QR code (never unsigned tx JSON when locked).
-    pub qr_payload: String,
+    pub qr_payload: Payload,
     /// Abbreviated `PlanId` (strictly distinct from `approval_digest_hex6`, `P0-05`).
     pub plan_id_display: String,
     /// 6-hex internal BLAKE3 `approval_digest` fingerprint (e.g. `"bc8299"`).
@@ -168,7 +171,7 @@ pub struct HandoffSheetProps {
     /// Whether the raw serialized payload drawer is expanded (`false` default).
     pub show_raw_payload: bool,
     /// Verified executable unsigned transaction JSON (present ONLY when `can_export_unsigned_json`).
-    pub unsigned_payload_json: Option<String>,
+    pub unsigned_payload_json: Option<Payload>,
     /// True when `PrivacyMode::Redacted` is active (masks monetary values inside the sheet).
     pub privacy_redacted: bool,
     /// True when `unsigned_payload_json` was just copied to clipboard.
@@ -198,7 +201,7 @@ pub struct HandoffSheetActions<Message> {
 /// (`hpm.signing.handoff-sheet`).
 #[must_use]
 pub fn handoff_sheet<'a, Message: Clone + 'a>(
-    props: &HandoffSheetProps,
+    props: &HandoffSheetProps<impl AsRef<str> + Clone + Into<Cow<'a, str>>>,
     qr_data: Option<&'a qr_code::Data>,
     theme: &DesktopTheme,
     actions: HandoffSheetActions<Message>,
@@ -688,15 +691,17 @@ pub fn handoff_sheet<'a, Message: Clone + 'a>(
     }
 
     if props.show_raw_payload {
-        let raw_payload_text = if props.can_export_unsigned_json
+        // The element outlives the temporary props. Cloning a borrowed payload copies only the slice.
+        let raw_payload_text: Cow<'a, str> = if props.can_export_unsigned_json
             && let Some(unsigned) = &props.unsigned_payload_json
         {
-            unsigned.clone()
-        } else if props.show_pairing_qr && !props.qr_payload.trim().is_empty() {
-            props.qr_payload.clone()
+            unsigned.clone().into()
+        } else if props.show_pairing_qr && !props.qr_payload.as_ref().trim().is_empty() {
+            props.qr_payload.clone().into()
         } else {
-            "Unsigned transaction JSON is locked until a fresh live simulation passes all checks."
-                .to_owned()
+            Cow::Borrowed(
+                "Unsigned transaction JSON is locked until a fresh live simulation passes all checks.",
+            )
         };
         body_col = body_col.push(
             container(

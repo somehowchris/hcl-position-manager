@@ -306,6 +306,24 @@ pub struct BackendHealthInfo {
     pub observed_unix_ms: u64,
 }
 
+/// Keep the portfolio identity local to the desktop transport and store.
+#[derive(Clone)]
+pub struct FetchedLiveSnapshot {
+    /// Top-level portfolio owner, independent of address casing and position IDs.
+    pub owner: Option<[u8; 20]>,
+    /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
+    pub payload: LiveSnapshotPayload,
+}
+
+impl std::fmt::Debug for FetchedLiveSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedLiveSnapshot")
+            .field("block_number", &self.payload.block_number)
+            .field("row_count", &self.payload.fleet_rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Arbitrary-wallet history query result plus canonical CSV/JSON exports bound to `completed_address`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedHistoryBundle {
@@ -822,11 +840,23 @@ struct PositionNodeWire {
 #[derive(Deserialize)]
 struct PortfolioSnapshotWire {
     #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
     block_refs: Vec<BlockRefWire>,
     #[serde(default)]
     observed_unix_ms: u64,
     #[serde(default)]
     positions: Vec<PositionNodeWire>,
+}
+
+impl PortfolioSnapshotWire {
+    fn owner_address(&self) -> Option<[u8; 20]> {
+        let owner = self.owner.as_deref()?.trim();
+        let digits = owner
+            .strip_prefix("0x")
+            .or_else(|| owner.strip_prefix("0X"))?;
+        hex::FromHex::from_hex(digits).ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1092,7 +1122,7 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 
 /// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
 /// concurrently over pooled HTTP/1.1 keep-alive connections from self-hosted `hpm serve`.
-pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, BackendError> {
+pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
         let sagas_handle = scope
@@ -1116,6 +1146,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             detail: err.to_string(),
         })?;
 
+    let owner = snap.owner_address();
     let mut fleet_rows = Vec::new();
     flatten_positions(&snap.positions, &mut fleet_rows);
 
@@ -1155,7 +1186,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             )
         };
 
-    Ok(LiveSnapshotPayload {
+    let payload = LiveSnapshotPayload {
         server_now_unix_ms: observed_ms,
         chain_id,
         chain_label,
@@ -1163,7 +1194,8 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
         block_hash,
         fleet_rows,
         sagas,
-    })
+    };
+    Ok(FetchedLiveSnapshot { owner, payload })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -2018,6 +2050,8 @@ struct SseStreamLineDecoder {
     awaiting_chunk_crlf: bool,
     chunk_hdr_buf: String,
     decoded_bytes: Vec<u8>,
+    // Length of the prefix already checked for LF, retained across partial reads and timeouts.
+    scanned_len: usize,
 }
 
 impl SseStreamLineDecoder {
@@ -2029,6 +2063,7 @@ impl SseStreamLineDecoder {
             awaiting_chunk_crlf: false,
             chunk_hdr_buf: String::new(),
             decoded_bytes: Vec::new(),
+            scanned_len: 0,
         }
     }
 
@@ -2061,11 +2096,15 @@ impl SseStreamLineDecoder {
         // Chunked HTTP/1.1 streaming SSE decoder
         let mut made_progress = false;
         loop {
-            if let Some(nl_pos) = self.decoded_bytes.iter().position(|&b| b == b'\n') {
-                let tail = self.decoded_bytes.split_off(nl_pos + 1);
+            if let Some(suffix) = self.decoded_bytes.get(self.scanned_len..)
+                && let Some(offset) = suffix.iter().position(|&b| b == b'\n')
+            {
+                let tail = self.decoded_bytes.split_off(self.scanned_len + offset + 1);
+                self.scanned_len = 0;
                 let line_bytes = std::mem::replace(&mut self.decoded_bytes, tail);
                 return SseLineRead::Line(String::from_utf8_lossy(&line_bytes).into_owned());
             }
+            self.scanned_len = self.decoded_bytes.len();
 
             if self.awaiting_chunk_crlf {
                 match reader.read_line(&mut self.chunk_hdr_buf) {
@@ -2659,6 +2698,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn portfolio_identity_uses_only_the_full_top_level_address() {
+        let parse = |json: &str| {
+            serde_json::from_str::<PortfolioSnapshotWire>(json)
+                .expect("portfolio")
+                .owner_address()
+        };
+        for encoded in ["ab", "aB", "AB"] {
+            let json = format!(r#"{{"owner":"0x{}"}}"#, encoded.repeat(20));
+            assert_eq!(parse(&json), Some([0xab; 20]));
+        }
+        for json in [
+            "{}",
+            r#"{"owner":null}"#,
+            r#"{"owner":"••••"}"#,
+            r#"{"owner":"0x1234"}"#,
+            r#"{"owner":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}"#,
+        ] {
+            assert_eq!(parse(json), None);
+        }
+    }
+
     fn read_full_http_request(sock: &mut std::net::TcpStream) -> String {
         let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
         let mut received = Vec::new();
@@ -2839,6 +2900,11 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert_eq!(
+            snap.owner.map(hex::encode),
+            Some("1111000000000000000000000000000000001111".to_owned())
+        );
+        let snap = snap.payload;
         assert_eq!(snap.block_number, 54_218_499);
         assert_eq!(snap.fleet_rows.len(), 1);
         assert_eq!(
@@ -2976,7 +3042,9 @@ mod tests {
 
         let base_url = format!("http://127.0.0.1:{port}");
         for _ in 0..3 {
-            let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
+            let snap = fetch_live_snapshot(&base_url)
+                .expect("snapshot fetch")
+                .payload;
             assert_eq!(snap.block_number, 54_218_499);
         }
         // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
@@ -3179,5 +3247,71 @@ mod tests {
         assert_eq!(cursor.lock().as_deref(), Some("803"));
         drop(stop_handle);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn chunked_sse_resumes_split_utf8_and_crlf_after_timeouts() {
+        struct Timeout(std::io::ErrorKind);
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            let mut decoder = SseStreamLineDecoder::new(true);
+            // Pause inside é in the first chunk. The SSE line's LF starts the next chunk.
+            let mut first = BufReader::new(b"9\r\ndata: \xc3".as_slice().chain(Timeout(kind)));
+            assert!(matches!(
+                decoder.next_line(&mut first),
+                SseLineRead::Progress
+            ));
+            for _ in 0..2 {
+                assert!(matches!(
+                    decoder.next_line(&mut first),
+                    SseLineRead::Timeout
+                ));
+                assert_eq!(decoder.scanned_len, b"data: \xc3".len());
+            }
+
+            let mut rest = b"\xa9\r\r\n3\r\n\n\r\n\r\n0\r\n\r\n".as_slice();
+            for expected in ["data: é\r\n", "\r\n"] {
+                assert!(
+                    matches!(decoder.next_line(&mut rest), SseLineRead::Line(s) if s == expected)
+                );
+            }
+            assert!(matches!(decoder.next_line(&mut rest), SseLineRead::Eof(_)));
+        }
+    }
+
+    #[test]
+    fn chunked_sse_preserves_all_buffered_frames_after_a_split_line() {
+        let tail =
+            "alive\n\nid: 1\nevent: heartbeat\ndata: {}\n\nid: 2\nevent: heartbeat\ndata: {}\n\n";
+        let wire = format!("6\r\n: keep\r\n{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len());
+        let mut reader = wire.as_bytes();
+        let mut decoder = SseStreamLineDecoder::new(true);
+        for expected in format!(": keep{tail}").split_inclusive('\n') {
+            assert!(
+                matches!(decoder.next_line(&mut reader), SseLineRead::Line(s) if s == expected)
+            );
+        }
+        assert!(
+            matches!(decoder.next_line(&mut reader), SseLineRead::Eof(reason)
+            if reason == "chunked SSE stream terminated cleanly")
+        );
+    }
+
+    #[test]
+    fn chunked_sse_does_not_emit_partial_lines_on_disconnect() {
+        for (wire, reason) in [
+            ("a\r\ndata: ", "chunked SSE stream truncated"),
+            ("6\r\ndata: \r\n", "chunked SSE stream closed"),
+        ] {
+            let mut decoder = SseStreamLineDecoder::new(true);
+            assert!(
+                matches!(decoder.next_line(&mut wire.as_bytes()), SseLineRead::Eof(s) if s == reason)
+            );
+        }
     }
 }

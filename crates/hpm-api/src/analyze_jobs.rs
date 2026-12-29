@@ -18,9 +18,11 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on these crate-internal items"
 )]
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,22 +117,102 @@ struct RunningJob {
 
 struct FinishedJob {
     key: AnalyzeJobKey,
-    body: Bytes,
     finished_at: Instant,
+    generation: u64,
+}
+
+struct FinishedEntry {
+    body: Bytes,
+    generation: u64,
+}
+
+/// Per-table `RandomState`-seeded universal hasher specialized for [`AnalyzeJobKey`]'s
+/// 64-byte `(BLAKE3(session), BLAKE3(request))` digest pair.
+///
+/// Preserves per-table `HashDoS` resistance via secret 128-bit keys derived from OS randomness
+/// while avoiding `SipHash`'s per-byte loop over 64 pre-hashed digest bytes.
+#[derive(Clone, Copy)]
+struct KeyedDigestBuildHasher {
+    k0: u64,
+    k1: u64,
+}
+
+impl Default for KeyedDigestBuildHasher {
+    fn default() -> Self {
+        let state = RandomState::new();
+        let k0 = state.hash_one(0x243F_6A88_85A3_08D3u64) | 1;
+        let k1 = state.hash_one(0x1319_8A2E_0370_7344u64) | 1;
+        Self { k0, k1 }
+    }
+}
+
+struct KeyedDigestHasher {
+    acc: u64,
+    k0: u64,
+    k1: u64,
+}
+
+impl Hasher for KeyedDigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.acc;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        x ^= x >> 33;
+        x
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        let mut h = self.acc;
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            h = h.wrapping_add(word).wrapping_mul(self.k0) ^ self.k1;
+            h = h.rotate_left(23);
+        }
+        for &byte in rem {
+            h = h.wrapping_add(u64::from(byte)).wrapping_mul(self.k0) ^ self.k1;
+            h = h.rotate_left(7);
+        }
+        self.acc = h;
+    }
+}
+
+impl BuildHasher for KeyedDigestBuildHasher {
+    type Hasher = KeyedDigestHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        KeyedDigestHasher {
+            acc: self.k0 ^ self.k1,
+            k0: self.k0,
+            k1: self.k1,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Jobs {
-    running: HashMap<AnalyzeJobKey, RunningJob>,
-    /// Oldest first.
+    running: HashMap<AnalyzeJobKey, RunningJob, KeyedDigestBuildHasher>,
+    /// Oldest first, governing FIFO TTL expiration and byte-budget eviction.
     finished: VecDeque<FinishedJob>,
+    /// O(1) lookup index mapping active retained keys to their latest body and generation.
+    finished_index: HashMap<AnalyzeJobKey, FinishedEntry, KeyedDigestBuildHasher>,
+    next_finished_generation: u64,
     finished_bytes: usize,
 }
 
 impl Jobs {
     fn drop_oldest_finished(&mut self) {
-        if let Some(oldest) = self.finished.pop_front() {
-            self.finished_bytes = self.finished_bytes.saturating_sub(oldest.body.len());
+        if let Some(oldest) = self.finished.pop_front()
+            && self
+                .finished_index
+                .get(&oldest.key)
+                .is_some_and(|entry| entry.generation == oldest.generation)
+            && let Some(removed) = self.finished_index.remove(&oldest.key)
+        {
+            self.finished_bytes = self.finished_bytes.saturating_sub(removed.body.len());
         }
     }
 
@@ -149,14 +231,24 @@ impl Jobs {
         if body.len() > max_bytes {
             return false;
         }
-        while self.finished_bytes.saturating_add(body.len()) > max_bytes {
+        if let Some(replaced) = self.finished_index.remove(&key) {
+            self.finished_bytes = self.finished_bytes.saturating_sub(replaced.body.len());
+        }
+        while self.finished_bytes.saturating_add(body.len()) > max_bytes
+            && !self.finished.is_empty()
+        {
             self.drop_oldest_finished();
         }
+        let generation = self.next_finished_generation;
+        self.next_finished_generation = self.next_finished_generation.wrapping_add(1);
         self.finished_bytes = self.finished_bytes.saturating_add(body.len());
+        let _ = self
+            .finished_index
+            .insert(key, FinishedEntry { body, generation });
         self.finished.push_back(FinishedJob {
             key,
-            body,
             finished_at: Instant::now(),
+            generation,
         });
         true
     }
@@ -237,7 +329,7 @@ impl AnalyzeJobs {
         let limits = &self.shared.limits;
         let mut jobs = self.shared.jobs.lock();
         jobs.drop_expired(limits.result_ttl);
-        if let Some(finished) = jobs.finished.iter().find(|finished| finished.key == key) {
+        if let Some(finished) = jobs.finished_index.get(&key) {
             return Admission::Finished(Bytes::clone(&finished.body));
         }
         if let Some(running) = jobs.running.get(&key) {
@@ -726,5 +818,79 @@ mod tests {
         assert_eq!(work.counts(), (1, 0, 1));
         let retry = jobs.run(key("a", 9), async { body(b"x") }).await;
         assert_eq!(retry, Some(body(b"x")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finished_index_stays_consistent_across_scale_eviction_replacement_and_abort() {
+        let mut lim = limits();
+        lim.max_result_bytes = 512;
+        let jobs = AnalyzeJobs::new(lim);
+
+        // Insert 256 distinct 8-byte results (2,048 B total > 512 B cap -> keeps latest 64).
+        for idx in 0u64..256 {
+            let payload = Bytes::from(idx.to_le_bytes().to_vec());
+            let expected = Some(AnalyzeOutcome::Body(Bytes::clone(&payload)));
+            let out = jobs
+                .run(
+                    key("scale", idx),
+                    async move { AnalyzeOutcome::Body(payload) },
+                )
+                .await;
+            assert_eq!(out, expected);
+        }
+
+        {
+            let table = jobs.shared.jobs.lock();
+            assert_eq!(table.finished.len(), 64);
+            assert_eq!(table.finished_index.len(), 64);
+            assert_eq!(table.finished_bytes, 512);
+            for evicted in 0u64..192 {
+                assert!(!table.finished_index.contains_key(&key("scale", evicted)));
+            }
+            for retained in 192u64..256 {
+                let entry = table
+                    .finished_index
+                    .get(&key("scale", retained))
+                    .expect("retained key present in O(1) index");
+                assert_eq!(entry.body.as_ref(), &retained.to_le_bytes());
+            }
+        }
+
+        // Verify cache hit serves retained body without re-running work.
+        let hit = jobs
+            .run(key("scale", 255), async {
+                panic!("cached result must not re-run work")
+            })
+            .await;
+        assert_eq!(
+            hit,
+            Some(AnalyzeOutcome::Body(Bytes::from(
+                255u64.to_le_bytes().to_vec()
+            )))
+        );
+
+        // Direct duplicate-key replacement preserves exact byte accounting across later eviction.
+        {
+            let mut table = jobs.shared.jobs.lock();
+            let dup_key = key("scale", 200);
+            assert!(table.keep_finished(dup_key, Bytes::from_static(&[0xAB; 16]), 512));
+            let live_sum: usize = table.finished_index.values().map(|e| e.body.len()).sum();
+            assert_eq!(table.finished_bytes, live_sum);
+            assert!(table.finished_bytes <= 512);
+            // Drain queue completely and confirm both index and byte counter reach zero.
+            while !table.finished.is_empty() {
+                table.drop_oldest_finished();
+            }
+            assert!(table.finished_index.is_empty());
+            assert_eq!(table.finished_bytes, 0);
+        }
+
+        // `abort_all` clears both queue and O(1) index cleanly.
+        let _ = jobs.run(key("a", 1), async { body(b"keep") }).await;
+        jobs.abort_all();
+        let table = jobs.shared.jobs.lock();
+        assert!(table.finished.is_empty());
+        assert!(table.finished_index.is_empty());
+        assert_eq!(table.finished_bytes, 0);
     }
 }

@@ -2616,6 +2616,122 @@ fn pass2_netting_differential_parity_random_dags() {
 // Pass 1 Differential Parity Tests
 // ============================================================================
 
+fn push_read_pair(
+    arena: &mut FlowDagArena,
+    i: usize,
+) -> Result<(GraphIdx, GraphIdx), FlowGraphError> {
+    let read = arena.push_vertex(make_vertex(
+        format!("r_{i}"),
+        FlowNodeKind::OffchainRead,
+        Chain::Base,
+        PositionId::new(format!("pr_{i}")).ok(),
+        OWNER,
+        PreAsyncSafetyFlags::default(),
+        FlowNodePayload::OffchainRead {
+            snapshot_id: B256::repeat_byte(0x01),
+            target: ROUTER,
+            selector: [0x11, 0x22, 0x33, 0x44],
+            encoded_args: Bytes::new(),
+        },
+    ))?;
+    let write = arena.push_vertex(make_generic_write(format!("wr_{i}"), Chain::Base))?;
+    Ok((read, write))
+}
+
+/// Each identical read is immediately followed by its own write in arena order.
+fn build_read_pairs(
+    count: usize,
+    links: &[(GraphIdx, GraphIdx)],
+) -> Result<FlowDagArena, FlowGraphError> {
+    let mut arena = FlowDagArena::new();
+    for i in 0..count {
+        let (read, write) = push_read_pair(&mut arena, i)?;
+        push_edge(&mut arena, read, write, DependencyKind::SnapshotGuard)?;
+    }
+    for &(from, to) in links {
+        push_edge(&mut arena, from, to, DependencyKind::SnapshotGuard)?;
+    }
+    Ok(arena)
+}
+
+#[test]
+fn pass1_pooling_differential_parity_read_chains_and_misses() {
+    let cfg = FlowPlannerConfig::new(AssetId::erc20(Chain::Base, BASE_USDC_ADDR));
+    let check = |case: &str, count, links: &[(GraphIdx, GraphIdx)], pooled| {
+        let arena = build_read_pairs(count, links).expect("read pairs");
+        let mut actual = arena.clone();
+        let mut expected = arena.clone();
+        let mut acc = OptimizationAccumulator::default();
+        let mut ref_acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut actual, &cfg, &mut acc).expect("pool reads");
+        ref_run_pass1_pooling(&mut expected, &cfg, &mut ref_acc).expect("reference pooling");
+        assert_eq!(acc.pooled_reads_count, pooled, "{case} pooled reads");
+        assert_eq!(actual, expected, "{case} arena and edge order");
+        assert_eq!(acc, ref_acc, "{case} accumulator");
+        let (id, ref_id) = verify_full_plan_parity(arena, &cfg).expect("plan read pairs");
+        assert_eq!(id, ref_id, "{case} plan ID");
+    };
+    let [r0, w0, r1, w1, r2, w2, r3, w3, r4, w4] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(GraphIdx);
+    check("singleton", 1, &[], 0);
+    check("pair", 2, &[(w0, r1)], 0);
+    check("independent", 4, &[], 3);
+    check("forward", 4, &[(w0, r1), (w1, r2), (w2, r3)], 0);
+    check("reverse", 4, &[(w3, r2), (w2, r1), (w1, r0)], 0);
+    check("reordered", 4, &[(w2, r0), (w0, r3), (w3, r1)], 0);
+    check("direct edges", 4, &[(r0, r1), (r1, r2), (r2, r3)], 3);
+    check("direction change", 3, &[(w0, r1), (w2, r1)], 1);
+    check("independent tail", 4, &[(w0, r1), (w1, r2)], 1);
+    check(
+        "merge into r1",
+        4,
+        &[(w0, r1), (w1, r2), (w0, r3), (w3, r2)],
+        1,
+    );
+    // The witness w0 -> r1 falls outside the bounded second-hop scan.
+    check(
+        "high fanout",
+        5,
+        &[
+            (w0, w1),
+            (w0, w2),
+            (w0, w3),
+            (w0, w4),
+            (w0, r1),
+            (w1, r2),
+            (w2, r3),
+            (w3, r4),
+        ],
+        0,
+    );
+}
+
+#[test]
+fn pass1_read_chain_rejects_cyclic_witnesses() {
+    let cfg = FlowPlannerConfig::new(AssetId::erc20(Chain::Base, BASE_USDC_ADDR));
+    let [a, b, wb, c] = [0, 2, 3, 4].map(GraphIdx);
+    // The planner rejects both inputs before pooling. Standalone Pass 1 must
+    // still merge a direct neighbor when the apparent two-hop chain uses
+    // a self-loop (a -> a -> b) or another candidate (a -> c -> b -> wb -> c).
+    for (links, merged) in [
+        ([(a, a), (a, b), (wb, c)], b),
+        ([(a, c), (c, b), (wb, c)], c),
+    ] {
+        let mut arena = build_read_pairs(3, &links).expect("cyclic reads");
+        let error = run_reference_full_plan_id(arena.clone(), &cfg).expect_err("cycle");
+        assert!(matches!(error, FlowGraphError::CycleDetected { .. }));
+        let result = FlowPlanner::new(cfg.clone()).plan(arena.clone(), Vec::new());
+        assert_eq!(result.err(), Some(error), "cycle path for {links:?}");
+
+        let mut acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut arena, &cfg, &mut acc).expect("standalone pooling");
+        assert_eq!(acc.pooled_reads_count, 1, "direct merge for {links:?}");
+        assert_eq!(
+            arena.get(merged).expect("merged read").state,
+            NodeStateDto::OptimizedAway
+        );
+    }
+}
+
 #[test]
 fn pass1_pooling_differential_parity_k200_chained_writes() {
     let base_usdc = AssetId::erc20(Chain::Base, BASE_USDC_ADDR);
@@ -2627,25 +2743,7 @@ fn pass1_pooling_differential_parity_k200_chained_writes() {
     let mut prev_a: Option<GraphIdx> = None;
     let mut prev_c: Option<GraphIdx> = None;
     for i in 0..200usize {
-        let r = chained
-            .push_vertex(make_vertex(
-                format!("r_{i}"),
-                FlowNodeKind::OffchainRead,
-                Chain::Base,
-                PositionId::new(format!("pr_{i}")).ok(),
-                OWNER,
-                PreAsyncSafetyFlags::default(),
-                FlowNodePayload::OffchainRead {
-                    snapshot_id: B256::repeat_byte(0x01),
-                    target: ROUTER,
-                    selector: [0x11, 0x22, 0x33, 0x44],
-                    encoded_args: Bytes::new(),
-                },
-            ))
-            .expect("r");
-        let wr = chained
-            .push_vertex(make_generic_write(format!("wr_{i}"), Chain::Base))
-            .expect("wr");
+        let (r, wr) = push_read_pair(&mut chained, i).expect("read and write");
         if let Some(p) = prev_r {
             push_edge(&mut chained, p, r, DependencyKind::SnapshotGuard).expect("pr");
         }

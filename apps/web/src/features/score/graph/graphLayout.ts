@@ -239,8 +239,20 @@ export function formatCategoryCode(category: LiveGraphNodeDto["category"]): stri
  * atomic bundle corner-tick bounds, async boundary diamond positions, and SVG edge paths.
  */
 export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
+  return prepareGraphLayout(graph).getGraphLayout();
+}
+
+/**
+ * Both views navigate the same positioned nodes. Defer shapes and routing until
+ * Graph is shown, then reuse them across toggles for this graph snapshot.
+ */
+export function prepareGraphLayout(graph: LiveGraphDto): {
+  readonly nodes: readonly PositionedNode[];
+  readonly getGraphLayout: () => GraphLayoutResult;
+} {
+  let layout: ReturnType<typeof positionGraphNodes> | GraphLayoutResult;
   if (graph.nodes.length === 0) {
-    return {
+    layout = {
       lanes: [],
       waves: [],
       nodes: [],
@@ -250,8 +262,21 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       worldWidth: 640,
       worldHeight: 200,
     };
+  } else {
+    layout = positionGraphNodes(graph);
   }
 
+  return {
+    nodes: layout.nodes,
+    getGraphLayout() {
+      // Replace the intermediate result so the routing maps can be collected.
+      if (!("edges" in layout)) layout = finishGraphLayout(graph, layout);
+      return layout;
+    },
+  };
+}
+
+function positionGraphNodes(graph: LiveGraphDto) {
   // 1. Canonical chain swimlane order
   const chainSet = new Set<string>([
     ...graph.chains,
@@ -496,6 +521,35 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     return a.y - b.y;
   });
 
+  return {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth: Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT),
+    worldHeight: Math.max(190, cursorY + STAGE_PAD_BOTTOM),
+  };
+}
+
+function finishGraphLayout(
+  graph: LiveGraphDto,
+  positions: ReturnType<typeof positionGraphNodes>,
+): GraphLayoutResult {
+  const {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth,
+    worldHeight,
+  } = positions;
+
   // 7. Compute atomic bundle corner-tick brackets + per-node max bundle bottom index
   const positionedBundles: PositionedBundle[] = [];
   const maxBundleBottomByNodeId = new Map<string, number>();
@@ -678,9 +732,6 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       crossLane,
     });
   }
-
-  const worldWidth = Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT);
-  const worldHeight = Math.max(190, cursorY + STAGE_PAD_BOTTOM);
 
   return {
     lanes: positionedLanes,
