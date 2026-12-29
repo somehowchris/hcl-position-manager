@@ -175,6 +175,14 @@ pub struct OwnedFleetGapProjection {
     pub selected_idx: Option<usize>,
 }
 
+/// Still Water queues sorts even when the table starts empty. In that case the
+/// original empty-row fallback keeps following the live snapshot.
+enum FleetRowSource {
+    Live,
+    FrozenInSnapshot,
+    Retained { rev: u64, rows: Vec<FleetRowView> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct A11ySyncKey {
     route: Route,
@@ -761,8 +769,8 @@ pub struct HpmDesktopApp {
     pub fleet_pending_moves: u32,
     /// Queued sort column accumulated while Still Water freeze is active (applied on flush!).
     pub fleet_pending_sort: Option<FleetSortBy>,
-    /// Stable frozen Fleet row order retained while Still Water freeze is active.
-    pub fleet_frozen_rows: Vec<FleetRowView>,
+    /// The snapshot owns the visible rows until a Fleet update would replace them.
+    fleet_row_source: FleetRowSource,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
     /// Selected Fleet row ID highlighted in the scatter plot and table.
@@ -783,10 +791,8 @@ pub struct HpmDesktopApp {
     fleet_gap_counts: FleetGapCounts,
     /// Index of the selected Fleet row inside `fleet_gap_dots` (for `O(1)` selection toggles).
     fleet_gap_selected_idx: Option<usize>,
-    /// `slice_revs.fleet_rev` at the time `fleet_gap_dots` was projected.
+    /// Revision of the visible rows, which can predate the live Fleet revision.
     fleet_gap_cached_rev: u64,
-    /// `fleet_still_water_frozen` flag at the time `fleet_gap_dots` was projected.
-    fleet_gap_cached_frozen: bool,
     /// Cached `O(N)` Strata visibility & `has_children` index (invalidated on `DirtySlices::STRATA`).
     pub strata_index_cache: StrataIndexCache,
     /// Current vertical scroll offset (`px`) for virtualized Strata tables (`> 80` rows).
@@ -943,7 +949,7 @@ impl HpmDesktopApp {
             fleet_still_water_frozen: false,
             fleet_pending_moves: 0,
             fleet_pending_sort: None,
-            fleet_frozen_rows: Vec::new(),
+            fleet_row_source: FleetRowSource::Live,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
@@ -955,7 +961,6 @@ impl HpmDesktopApp {
             fleet_gap_counts,
             fleet_gap_selected_idx,
             fleet_gap_cached_rev,
-            fleet_gap_cached_frozen: false,
             strata_index_cache,
             strata_scroll_y: 0.0,
             strata_viewport_height: VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
@@ -1215,19 +1220,25 @@ impl HpmDesktopApp {
         }
     }
 
+    const fn visible_fleet_rev(&self) -> u64 {
+        match self.fleet_row_source {
+            FleetRowSource::Retained { rev, .. } => rev,
+            FleetRowSource::Live | FleetRowSource::FrozenInSnapshot => {
+                self.snapshot.slice_revs.fleet_rev
+            }
+        }
+    }
+
     /// Recompute cached Fleet `GapMapDot` projection & legend counts from active visible Fleet rows.
     pub fn refresh_fleet_gap_dots_cache(&mut self) {
-        let rows = if self.fleet_still_water_frozen && !self.fleet_frozen_rows.is_empty() {
-            &self.fleet_frozen_rows
-        } else {
-            &self.snapshot.fleet.rows
-        };
-        let projected = project_fleet_gap_dots(rows, self.fleet_selected_row_id.as_deref());
+        let projected = project_fleet_gap_dots(
+            self.visible_fleet_rows(),
+            self.fleet_selected_row_id.as_deref(),
+        );
         self.fleet_gap_dots = projected.dots;
         self.fleet_gap_counts = projected.counts;
         self.fleet_gap_selected_idx = projected.selected_idx;
-        self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
-        self.fleet_gap_cached_frozen = self.fleet_still_water_frozen;
+        self.fleet_gap_cached_rev = self.visible_fleet_rev();
     }
 
     /// Update only the `is_selected` flag inside cached `fleet_gap_dots` in `O(1)` (`0` allocs).
@@ -1253,8 +1264,7 @@ impl HpmDesktopApp {
     #[must_use]
     pub fn cached_fleet_gap_projection(&self) -> Option<FleetGapProjection<'_>> {
         let rows = self.visible_fleet_rows();
-        if self.fleet_gap_cached_rev == self.snapshot.slice_revs.fleet_rev
-            && self.fleet_gap_cached_frozen == self.fleet_still_water_frozen
+        if self.fleet_gap_cached_rev == self.visible_fleet_rev()
             && self.fleet_gap_dots.len() == rows.len()
         {
             Some(FleetGapProjection {
@@ -1481,6 +1491,14 @@ impl HpmDesktopApp {
             let mut guard = self.core.lock();
             let out = guard.dispatch(cmd);
             if !out.dirty.is_empty() {
+                if out.dirty.contains(DirtySlices::FLEET)
+                    && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+                {
+                    self.fleet_row_source = FleetRowSource::Retained {
+                        rev: self.snapshot.slice_revs.fleet_rev,
+                        rows: std::mem::take(&mut self.snapshot.fleet.rows),
+                    };
+                }
                 sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
             }
             out
@@ -1512,7 +1530,7 @@ impl HpmDesktopApp {
         {
             self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
         }
-        if fleet_dirty && !self.fleet_still_water_frozen {
+        if fleet_dirty && matches!(self.fleet_row_source, FleetRowSource::Live) {
             self.refresh_fleet_gap_dots_cache();
         }
         // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
@@ -3333,7 +3351,7 @@ impl HpmDesktopApp {
                 let effective_sel =
                     matched_pos.or_else(|| (!self.visible_fleet_rows().is_empty()).then_some(0));
                 self.fleet_selected_row_id = Some(id);
-                if self.fleet_gap_dots.len() == self.visible_fleet_rows().len() {
+                if self.cached_fleet_gap_projection().is_some() {
                     self.sync_fleet_gap_dots_selection(effective_sel);
                 } else {
                     self.refresh_fleet_gap_dots_cache();
@@ -3341,33 +3359,8 @@ impl HpmDesktopApp {
                 self.sync_live_accesskit();
                 Task::none()
             }
-            DesktopMessage::SetFleetStillWater(frozen) => {
-                if frozen {
-                    self.fleet_still_water_frozen = true;
-                    self.fleet_frozen_rows = self.snapshot.fleet.rows.clone();
-                    self.refresh_fleet_gap_dots_cache();
-                    Task::none()
-                } else {
-                    self.update(DesktopMessage::FlushFleetPendingMoves)
-                }
-            }
-            DesktopMessage::FlushFleetPendingMoves => {
-                self.fleet_still_water_frozen = false;
-                self.fleet_pending_moves = 0;
-                self.fleet_frozen_rows.clear();
-                if let Some(queued_sort) = self.fleet_pending_sort.take() {
-                    self.fleet_window_start = 0;
-                    let search_query = self.snapshot.fleet.search_query.clone();
-                    let chain_filter = self.snapshot.fleet.chain_filter.clone();
-                    return self.dispatch_core(AppCommand::UpdateFleetFilter {
-                        search_query,
-                        chain_filter,
-                        sort_by: queued_sort,
-                    });
-                }
-                self.refresh_fleet_gap_dots_cache();
-                Task::none()
-            }
+            DesktopMessage::SetFleetStillWater(frozen) => self.set_fleet_still_water(frozen),
+            DesktopMessage::FlushFleetPendingMoves => self.set_fleet_still_water(false),
 
             // --- History (`P0-02`) ---
             DesktopMessage::HistoryAddressChanged(addr) => {
@@ -3739,13 +3732,38 @@ impl HpmDesktopApp {
         }
     }
 
+    fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
+        // Both thaw and a repeated freeze switch back to the latest snapshot.
+        let rows_changed = matches!(self.fleet_row_source, FleetRowSource::Retained { .. });
+        self.fleet_still_water_frozen = frozen;
+        self.fleet_row_source = if frozen && !self.snapshot.fleet.rows.is_empty() {
+            FleetRowSource::FrozenInSnapshot
+        } else {
+            FleetRowSource::Live
+        };
+        if !frozen {
+            self.fleet_pending_moves = 0;
+            if let Some(sort_by) = self.fleet_pending_sort.take() {
+                self.fleet_window_start = 0;
+                return self.dispatch_core(AppCommand::UpdateFleetFilter {
+                    search_query: self.snapshot.fleet.search_query.clone(),
+                    chain_filter: self.snapshot.fleet.chain_filter.clone(),
+                    sort_by,
+                });
+            }
+        }
+        if rows_changed || self.cached_fleet_gap_projection().is_none() {
+            self.refresh_fleet_gap_dots_cache();
+        }
+        Task::none()
+    }
+
     /// Borrow the active Fleet rows to render (stable frozen snapshot when Still Water is active).
     #[must_use]
     pub fn visible_fleet_rows(&self) -> &[FleetRowView] {
-        if self.fleet_still_water_frozen && !self.fleet_frozen_rows.is_empty() {
-            &self.fleet_frozen_rows
-        } else {
-            &self.snapshot.fleet.rows
+        match &self.fleet_row_source {
+            FleetRowSource::Retained { rows, .. } => rows,
+            FleetRowSource::Live | FleetRowSource::FrozenInSnapshot => &self.snapshot.fleet.rows,
         }
     }
 
@@ -5942,6 +5960,128 @@ fn sanitize_id_segment(raw: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod fleet_freeze_tests {
+    use super::{
+        DesktopMessage, FleetSortBy, HpmDesktopApp, PrivacyMode, TestHarnessConfig,
+        project_fleet_gap_dots,
+    };
+
+    fn demo() -> HpmDesktopApp {
+        HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false)
+    }
+
+    fn assert_projection(app: &HpmDesktopApp) {
+        let expected = project_fleet_gap_dots(
+            app.visible_fleet_rows(),
+            app.fleet_selected_row_id.as_deref(),
+        );
+        assert_eq!(
+            app.cached_fleet_gap_projection()
+                .map(|p| (p.dots, p.counts, p.selected_idx)),
+            Some((
+                expected.dots.as_slice(),
+                expected.counts,
+                expected.selected_idx
+            ))
+        );
+    }
+
+    #[test]
+    fn freeze_borrows_then_moves_the_original_rows_only_once() {
+        let mut app = demo();
+        let original = app.snapshot.fleet.rows.clone();
+        let rows = app.snapshot.fleet.rows.as_ptr();
+        let dots = app.fleet_gap_dots.as_ptr();
+        let second = original.get(1).expect("fixture needs two rows");
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::ToggleTheme);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
+        assert_eq!(app.snapshot.fleet.rows.as_ptr(), rows);
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(false));
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
+        assert_eq!(app.snapshot.fleet.rows.as_slice(), []);
+        let _ = app.update(DesktopMessage::SelectFleetRow(second.id.clone()));
+        assert_eq!(app.fleet_gap_selected_idx, Some(1));
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::FleetSearchChanged(String::new()));
+        let _ = app.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        assert_eq!(app.fleet_pending_moves, 2);
+        assert_eq!(app.visible_fleet_rows(), original);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        let mut reference = demo();
+        let _ = reference.update(DesktopMessage::FleetChainFilter(Some(second.chain.clone())));
+        let _ = reference.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        assert_eq!(app.visible_fleet_rows(), reference.visible_fleet_rows());
+        assert_eq!(app.fleet_pending_moves, 0);
+        assert_eq!(app.fleet_pending_sort, None);
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn refreeze_uses_the_latest_snapshot_and_repairs_stale_projections() {
+        let mut app = demo();
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        let redacted = app.snapshot.fleet.rows.clone();
+        assert!(
+            redacted
+                .iter()
+                .all(|r| r.ice_realizable.privacy == PrivacyMode::Redacted)
+        );
+        app.fleet_gap_cached_rev = app.fleet_gap_cached_rev.wrapping_sub(1);
+        assert!(app.cached_fleet_gap_projection().is_none());
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::ToggleLocale);
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        assert_eq!(app.visible_fleet_rows(), redacted);
+        assert_ne!(app.snapshot.fleet.rows, redacted);
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        let _ = app.update(DesktopMessage::SelectFleetRow("missing".into()));
+        assert_eq!(app.fleet_gap_selected_idx, Some(0));
+        assert_projection(&app);
+        app.fleet_gap_dots.clear();
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn empty_freeze_follows_updates_but_nonempty_freeze_survives_mode_changes() {
+        let mut app = demo();
+        let original = app.snapshot.fleet.rows.clone();
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::ExitDemoMode);
+        assert_eq!(app.snapshot.fleet.rows.as_slice(), []);
+        assert_eq!(app.visible_fleet_rows(), original);
+        assert_projection(&app);
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_eq!(app.visible_fleet_rows(), []);
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::EnterDemoMode);
+        assert_eq!(app.visible_fleet_rows(), original);
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
+        assert_eq!(app.fleet_pending_moves, 1);
+        let _ = app.update(DesktopMessage::FleetSearchChanged("absent-position".into()));
+        assert_eq!(app.visible_fleet_rows(), []);
+        assert_projection(&app);
+    }
 }
 
 #[cfg(test)]
