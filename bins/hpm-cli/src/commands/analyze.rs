@@ -17,7 +17,9 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, U256};
 use clap::Args;
 use hpm_accounting::{CashFlowKind, LedgerOperation, LotLedger, SignedU256};
-use hpm_domain::{Chain, CostBasisMethod, HistoricalAnalyticsExport, Known};
+use hpm_domain::{
+    Chain, CostBasisMethod, HistoricalAnalyticsExport, HistoricalPerformanceSummary, Known,
+};
 use hpm_indexer::history::{
     bracket_archive_block_range, canonical_oracle_token_specs, fetch_canonical_block_pricing,
     validate_history_bounds,
@@ -114,7 +116,7 @@ struct CanonicalBoundaryPriceSample {
     clippy::struct_field_names,
     reason = "stable JSON field names csv_path, json_path, summary_path for machine consumers"
 )]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct ExportedArtifacts {
     csv_path: Option<String>,
     json_path: Option<String>,
@@ -163,6 +165,12 @@ struct AnalyzeCliReport {
     lot_ledger: LotLedgerSummary,
     positions: Vec<DiscoveredPositionSummary>,
     reconcile_exports: ExportedArtifacts,
+}
+
+#[derive(Serialize)]
+struct AnalyzeJsonReport {
+    #[serde(flatten)]
+    report: AnalyzeCliReport,
     analytics: HistoricalAnalyticsExport,
 }
 
@@ -317,8 +325,8 @@ pub async fn run(
         .with_erpc(Arc::clone(&erpc))
         .with_indexer_store(Arc::clone(&store));
 
-    let bundle = runtime
-        .analyze_wallet_history(&AnalyzeWalletHistoryRequest {
+    let analysis = runtime
+        .prepare_wallet_history(&AnalyzeWalletHistoryRequest {
             discovery: discovery_req,
             history: history_req,
             cost_basis_method: Some(cost_basis),
@@ -326,15 +334,62 @@ pub async fn run(
         })
         .await?;
 
-    // Consume `bundle.lot_ledger` & `bundle.lot_accounting_warnings` directly from `hpm-runtime`
-    // (opening carry-in lots reconciled from start checkpoint; zero errors silently discarded!).
-    let lot_summary = summarize_lot_ledger(
-        &bundle.lot_ledger,
-        bundle.lot_accounting_warnings,
-        cost_basis,
-    );
+    let active_positions_count = analysis
+        .discovery
+        .positions
+        .iter()
+        .filter(|p| p.status == PositionActivityStatus::Active)
+        .count();
 
-    let positions: Vec<DiscoveredPositionSummary> = bundle
+    let native_balance_wei = format_known_u256(&analysis.discovery.native_balance);
+    let discovered_interactions = analysis.discovery.interactions.len();
+    let external_cashflows_count = analysis.history.all_cashflows.len();
+    let checkpoints_count = analysis.history.checkpoints.len();
+    let rpc_timestamp_resolutions = analysis.history.rpc_timestamp_resolutions;
+    let cached_timestamp_resolutions = analysis.history.cached_timestamp_resolutions;
+
+    let json_mode = if args.json {
+        JsonMode::ForceJson
+    } else {
+        JsonMode::UseGlobal
+    };
+    let fmt = effective_output_format(global_format, json_mode);
+    let make_report = |positions: Vec<DiscoveredPositionSummary>,
+                       lot_summary,
+                       canonical_boundary_prices,
+                       reconcile_exports| {
+        let discovered_positions_total = positions.len();
+        AnalyzeCliReport {
+            schema_version: hpm_domain::SCHEMA_VERSION,
+            chain: chain_slug(chain),
+            address: owner,
+            rpc_endpoint: String::from(managed.redacted_endpoint()),
+            pricing_mode: "canonical_block_aave_v3_oracle",
+            base_currency_symbol: base.symbol,
+            base_currency_decimals: base.decimals,
+            from_unix_secs: effective_from_ts,
+            to_unix_secs: effective_to_ts,
+            search_low_block,
+            search_high_block,
+            head_block_number: head.block_number,
+            head_block_hash: format!("{:#x}", head.block_hash),
+            native_balance_wei,
+            oracle_prices_resolved,
+            canonical_boundary_prices,
+            discovered_positions_total,
+            discovered_positions_active: active_positions_count,
+            discovered_interactions,
+            external_cashflows_count,
+            checkpoints_count,
+            rpc_timestamp_resolutions,
+            cached_timestamp_resolutions,
+            lot_ledger: lot_summary,
+            positions,
+            reconcile_exports,
+        }
+    };
+
+    let positions: Vec<DiscoveredPositionSummary> = analysis
         .discovery
         .positions
         .iter()
@@ -348,14 +403,31 @@ pub async fn run(
             last_seen_block: p.last_seen_block,
         })
         .collect();
-    let active_positions_count = bundle
-        .discovery
-        .positions
-        .iter()
-        .filter(|p| p.status == PositionActivityStatus::Active)
-        .count();
 
-    let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
+    if args.reconcile_export.is_none() && matches!(fmt, OutputFormat::Human | OutputFormat::Compact)
+    {
+        let summary = analysis.performance_summary()?;
+        let lot_summary = summarize_lot_ledger(
+            &analysis.lot_ledger,
+            analysis.lot_accounting_warnings,
+            cost_basis,
+        );
+        let report = make_report(
+            positions,
+            lot_summary,
+            canonical_boundary_prices,
+            ExportedArtifacts::default(),
+        );
+        drop(managed);
+        return render_human_analytics(&report, &summary, base, style);
+    }
+
+    let bundle = analysis.into_bundle()?;
+    let lot_summary = summarize_lot_ledger(
+        &bundle.lot_ledger,
+        bundle.lot_accounting_warnings,
+        cost_basis,
+    );
     let reconcile_exports = if let Some(ref target) = args.reconcile_export {
         let enriched_csv = enrich_reconcile_csv(&bundle.csv, &lot_summary);
         let enriched_json = enrich_reconcile_json(&bundle.json, &lot_summary)?;
@@ -371,56 +443,28 @@ pub async fn run(
             &end_res.header,
         )?
     } else {
-        ExportedArtifacts {
-            csv_path: None,
-            json_path: None,
-            summary_path: None,
-        }
+        ExportedArtifacts::default()
     };
 
-    let report = AnalyzeCliReport {
-        schema_version: hpm_domain::SCHEMA_VERSION,
-        chain: chain_slug(chain),
-        address: owner,
-        rpc_endpoint: String::from(managed.redacted_endpoint()),
-        pricing_mode: "canonical_block_aave_v3_oracle",
-        base_currency_symbol: base.symbol,
-        base_currency_decimals: base.decimals,
-        from_unix_secs: effective_from_ts,
-        to_unix_secs: effective_to_ts,
-        search_low_block,
-        search_high_block,
-        head_block_number: head.block_number,
-        head_block_hash: format!("{:#x}", head.block_hash),
-        native_balance_wei,
-        oracle_prices_resolved,
-        canonical_boundary_prices,
-        discovered_positions_total: positions.len(),
-        discovered_positions_active: active_positions_count,
-        discovered_interactions: bundle.discovery.interactions.len(),
-        external_cashflows_count: bundle.history.all_cashflows.len(),
-        checkpoints_count: bundle.history.checkpoints.len(),
-        rpc_timestamp_resolutions: bundle.history.rpc_timestamp_resolutions,
-        cached_timestamp_resolutions: bundle.history.cached_timestamp_resolutions,
-        lot_ledger: lot_summary,
+    let report = make_report(
         positions,
+        lot_summary,
+        canonical_boundary_prices,
         reconcile_exports,
-        analytics: bundle.export,
-    };
-
+    );
     drop(managed);
 
-    let json_mode = if args.json {
-        JsonMode::ForceJson
-    } else {
-        JsonMode::UseGlobal
-    };
-    let fmt = effective_output_format(global_format, json_mode);
     if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
-        return write_stdout_json(&report, fmt);
+        return write_stdout_json(
+            &AnalyzeJsonReport {
+                report,
+                analytics: bundle.export,
+            },
+            fmt,
+        );
     }
 
-    render_human_analytics(&report, base, style)
+    render_human_analytics(&report, &bundle.export.summary, base, style)
 }
 
 /// Resolves both `[from_unix_secs, to_unix_secs]` archive boundary headers concurrently via
@@ -809,10 +853,10 @@ fn enrich_reconcile_json(
 )]
 fn render_human_analytics(
     report: &AnalyzeCliReport,
+    summary: &HistoricalPerformanceSummary,
     base: ResolvedBaseCurrency,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let summary = &report.analytics.summary;
     let start_nav = summary.start_nav_base_raw.as_deref().map_or_else(
         || format!("{} unpriced", glyphs::INCOMPLETE),
         |r| format_scaled_unsigned_denom(r, base.decimals, base.symbol),

@@ -1108,6 +1108,51 @@ fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput
 }
 
 #[test]
+fn historical_summary_matches_export_including_intermediate_errors() {
+    let compare = |checkpoints: &[HistoricalCheckpointInput]| {
+        let full = build_historical_analytics_export(
+            OWNER,
+            AssetId::native(Chain::Base),
+            CostBasisMethod::Fifo,
+            checkpoints,
+        )
+        .map(|export| export.summary);
+        let summary = hpm_accounting::build_historical_performance_summary(checkpoints);
+        assert_eq!(summary, full, "checkpoints: {checkpoints:?}");
+        summary
+    };
+
+    let checkpoints = build_acct003_checkpoints(1_767_225_600, 86_400);
+    assert!(
+        compare(&checkpoints).is_ok(),
+        "priced layers and withdrawals"
+    );
+    assert_eq!(compare(&[]), Err(AccountingError::EmptySeries));
+
+    let cp = |ts, nav| make_mwr_cp(ts, ts, nav, SignedU256::ZERO);
+    let start = cp(1, Some(U256::ONE));
+    let spike = cp(2, Some(U256::from(u64::MAX)));
+    let recovered = cp(3, Some(U256::ONE));
+    // The final return would fit, but the prefix return at t=2 does not fit i64.
+    assert_eq!(
+        compare(&[start.clone(), spike.clone(), recovered]),
+        Err(AccountingError::Math(KernelMathError::Overflow))
+    );
+    assert_eq!(
+        compare(&[start.clone(), spike, start.clone()]),
+        Err(AccountingError::NonMonotonicTimestamp {
+            previous: 2,
+            current: 1
+        })
+    );
+    let unpriced = make_mwr_cp(2, 2, None, SignedU256::positive(U256::ONE));
+    let summary = compare(&[start, unpriced]).expect("missing closing mark is allowed");
+    assert_eq!(summary.total_pnl_base_raw, None);
+    assert_eq!(summary.cumulative_twr_bps, None);
+    assert_eq!(summary.cumulative_mwr_bps, None);
+}
+
+#[test]
 fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
     let t0 = 1_767_225_600u64; // 2026-01-01T00:00:00Z

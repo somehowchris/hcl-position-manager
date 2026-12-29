@@ -1309,6 +1309,86 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     Ok(())
 }
 
+#[tokio::test]
+async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::Stub).await?;
+    let outputs = tokio::task::spawn_blocking(move || {
+        let address = format!("{wallet:#x}");
+        let url = format!("http://127.0.0.1:{port}");
+        let run = |name: &str, format: &str, extra: &[&str]| -> TestResult<Output> {
+            // Independent empty caches keep the rendered RPC/cache counts comparable.
+            let mut args = vec![
+                "--data-dir",
+                name,
+                "--format",
+                format,
+                "analyze",
+                "--address",
+                &address,
+                "--chain",
+                "base",
+                "--from",
+                "1760020000",
+                "--to",
+                "1760200000",
+                "--rpc-url",
+                &url,
+            ];
+            args.extend_from_slice(extra);
+            let out = run_hpm(&args, dir.path())?;
+            assert_exit(&out, 0, name)?;
+            Ok(out)
+        };
+        Ok::<_, String>((
+            run("full", "human", &["--reconcile-export", "history.csv"])?,
+            run("human", "human", &[])?,
+            run("compact", "compact", &[])?,
+            run("override", "compact", &["--json"])?,
+            run("json", "json", &[])?,
+            run("ndjson", "ndjson", &[])?,
+        ))
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))??;
+    let _ = shutdown.send(());
+    let (full, human, compact, forced, json, ndjson) = outputs;
+
+    // Only the artifact section should disappear, including when lot warnings are present.
+    let full_text = stdout_str(&full);
+    let (prefix, artifacts) = full_text
+        .split_once("├─ RECONCILIATION ARTIFACTS")
+        .ok_or_else(|| String::from("missing full reconciliation section"))?;
+    ensure!(
+        prefix.contains("INCOMPLETE LOT ACCOUNTING"),
+        "fixture must exercise lot warnings"
+    );
+    let (_, footer) = artifacts
+        .rsplit_once('╰')
+        .ok_or_else(|| String::from("missing report footer"))?;
+    let expected = format!("{prefix}╰{footer}");
+    ensure_eq!(stdout_str(&human), expected);
+    ensure_eq!(stdout_str(&compact), expected);
+
+    let machine = parse_stdout_json(&json)?;
+    ensure_eq!(parse_stdout_json(&forced)?, machine);
+    ensure_eq!(parse_stdout_json(&ndjson)?, machine);
+    ensure_eq!(stdout_str(&ndjson).lines().count(), 1);
+    let series = machine
+        .pointer("/analytics/series")
+        .and_then(Value::as_array)
+        .ok_or_else(|| String::from("missing analytics series"))?;
+    ensure!(
+        series
+            .iter()
+            .any(|row| row.get("position_id").is_some_and(Value::is_string)),
+        "machine output lost position detail"
+    );
+    Ok(())
+}
+
 #[test]
 fn cli_analyze_rejects_specific_id_and_oversized_window_in_o1() -> TestResult {
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;

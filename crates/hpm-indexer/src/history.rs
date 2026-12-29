@@ -1120,6 +1120,12 @@ pub struct WalletHistoryReport {
     pub cached_timestamp_resolutions: usize,
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointDetail {
+    Portfolio,
+    Positions,
+}
+
 impl WalletHistoryReport {
     /// Converts this reconstructed historical series directly into [`HistoricalCheckpointInput`]
     /// rows consumable by [`hpm_accounting::build_historical_analytics_export`] (`SPEC-04 §4.3`).
@@ -1129,13 +1135,36 @@ impl WalletHistoryReport {
     ///   succeeds AND `completeness != ValuationCompleteness::Unavailable`.
     /// - Missing archive state or unpriced assets yield `None` (NEVER fabricating `0`!).
     #[must_use]
+    pub fn to_accounting_checkpoints(
+        &self,
+        max_stale_blocks: u64,
+    ) -> Vec<HistoricalCheckpointInput> {
+        self.accounting_checkpoints(max_stale_blocks, CheckpointDetail::Positions)
+    }
+
+    /// Computes window performance from portfolio marks and interval cashflows alone.
+    /// Position layers here have no realizable quotes and cannot contribute a spread error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and arithmetic errors as the full accounting export.
+    pub fn performance_summary(
+        &self,
+        max_stale_blocks: u64,
+    ) -> Result<hpm_domain::HistoricalPerformanceSummary, hpm_accounting::AccountingError> {
+        let checkpoints =
+            self.accounting_checkpoints(max_stale_blocks, CheckpointDetail::Portfolio);
+        hpm_accounting::build_historical_performance_summary(&checkpoints)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "maps all checkpoints, cashflows, completeness states, and unique per-NFT position layers"
     )]
-    pub fn to_accounting_checkpoints(
+    fn accounting_checkpoints(
         &self,
         max_stale_blocks: u64,
+        detail: CheckpointDetail,
     ) -> Vec<HistoricalCheckpointInput> {
         let mut out = Vec::with_capacity(self.checkpoints.len());
         let mut cumulative_principal = SignedU256::ZERO;
@@ -1186,9 +1215,13 @@ impl WalletHistoryReport {
                 cp.completeness
             };
 
-            let mut position_layers = Vec::with_capacity(cp.balances.len());
+            let balances: &[HistoricalBalanceEntry] = match detail {
+                CheckpointDetail::Portfolio => &[],
+                CheckpointDetail::Positions => cp.balances.as_slice(),
+            };
+            let mut position_layers = Vec::with_capacity(balances.len());
             let mut pos_id_counts: BTreeMap<(ProtocolId, Address), usize> = BTreeMap::new();
-            for bal in &cp.balances {
+            for bal in balances {
                 let occ = pos_id_counts
                     .entry((bal.protocol, bal.contract))
                     .and_modify(|c| *c = c.saturating_add(1))

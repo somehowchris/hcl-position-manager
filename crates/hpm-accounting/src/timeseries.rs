@@ -311,11 +311,10 @@ struct SeriesAcc {
     prev_nav: Option<U256>,
     net_external_cf: SignedU256,
     investor_flows: Vec<WideTimedCashFlow>,
-    rows: Vec<HistoricalCheckpointRow>,
 }
 
 impl SeriesAcc {
-    fn new(checkpoint_capacity: usize, row_capacity: usize) -> Self {
+    fn new(checkpoint_capacity: usize) -> Self {
         let initial = U256::from(TWR_SCALE);
         Self {
             twr_wealth: initial,
@@ -325,7 +324,6 @@ impl SeriesAcc {
             prev_nav: None,
             net_external_cf: SignedU256::ZERO,
             investor_flows: Vec::with_capacity(checkpoint_capacity.saturating_add(1)),
-            rows: Vec::with_capacity(row_capacity),
         }
     }
 
@@ -333,6 +331,7 @@ impl SeriesAcc {
         &mut self,
         idx: usize,
         cp: &HistoricalCheckpointInput,
+        mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
     ) -> Result<(), AccountingError> {
         let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
         let cf = cp.external_cashflow_base;
@@ -363,6 +362,8 @@ impl SeriesAcc {
             }
         }
 
+        // Validate every prefix even without rows. An intermediate return can overflow
+        // i64 before the wealth index recovers by the end of the window.
         let row_twr_bps = match self.twr_state {
             TwrState::Active => Some(wealth_index_to_return_bps(self.twr_wealth)?),
             TwrState::Uninitialized | TwrState::Incomplete => None,
@@ -371,9 +372,15 @@ impl SeriesAcc {
         // Prefix MWR is NOT recomputed O(N^2) on every row; the window MWR is attached to the
         // terminal portfolio row and callers needing a full prefix curve call
         // `compute_prefix_mwr_series` on demand.
-        self.rows.push(build_portfolio_row(cp, row_twr_bps, None)?);
+        let spread = spread_bps(cp.onchain_mark_base, cp.swap_realizable_base)?;
+        if let Some(rows) = &mut rows {
+            rows.push(build_portfolio_row(cp, row_twr_bps, spread));
+        }
         for layer in &cp.position_layers {
-            self.rows.push(build_layer_row(cp, layer)?);
+            let spread = spread_bps(layer.onchain_mark_base, layer.swap_realizable_base)?;
+            if let Some(rows) = &mut rows {
+                rows.push(build_layer_row(cp, layer, spread));
+            }
         }
         Ok(())
     }
@@ -430,16 +437,22 @@ impl SeriesAcc {
     }
 }
 
+fn spread_bps(
+    mark: Option<U256>,
+    realizable: Option<U256>,
+) -> Result<Option<u32>, AccountingError> {
+    match (mark, realizable) {
+        (Some(mark), Some(real)) => compute_gap_bps_u256(mark, real).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn build_portfolio_row(
     cp: &HistoricalCheckpointInput,
     row_twr_bps: Option<i64>,
-    row_money_weighted_bps: Option<i64>,
-) -> Result<HistoricalCheckpointRow, AccountingError> {
-    let spread_bps = match (cp.onchain_mark_base, cp.swap_realizable_base) {
-        (Some(mark), Some(real)) => Some(compute_gap_bps_u256(mark, real)?),
-        _ => None,
-    };
-    Ok(HistoricalCheckpointRow {
+    spread_bps: Option<u32>,
+) -> HistoricalCheckpointRow {
+    HistoricalCheckpointRow {
         timestamp_unix_secs: cp.block_ref.timestamp,
         chain: cp.block_ref.chain,
         block_number: cp.block_ref.number,
@@ -460,20 +473,17 @@ fn build_portfolio_row(
         realized_pnl_base_raw: cp.realized_pnl_base.to_raw_signed_string(),
         unrealized_pnl_base_raw: cp.unrealized_pnl_base.to_raw_signed_string(),
         cumulative_twr_bps: row_twr_bps,
-        cumulative_mwr_bps: row_money_weighted_bps,
+        cumulative_mwr_bps: None,
         completeness: cp.completeness,
-    })
+    }
 }
 
 fn build_layer_row(
     cp: &HistoricalCheckpointInput,
     layer: &HistoricalPositionCheckpoint,
-) -> Result<HistoricalCheckpointRow, AccountingError> {
-    let layer_spread = match (layer.onchain_mark_base, layer.swap_realizable_base) {
-        (Some(mark), Some(real)) => Some(compute_gap_bps_u256(mark, real)?),
-        _ => None,
-    };
-    Ok(HistoricalCheckpointRow {
+    layer_spread: Option<u32>,
+) -> HistoricalCheckpointRow {
+    HistoricalCheckpointRow {
         timestamp_unix_secs: cp.block_ref.timestamp,
         chain: cp.block_ref.chain,
         block_number: cp.block_ref.number,
@@ -496,7 +506,7 @@ fn build_layer_row(
         cumulative_twr_bps: None,
         cumulative_mwr_bps: None,
         completeness: layer.completeness,
-    })
+    }
 }
 
 /// Builds a complete, canonically sorted [`HistoricalAnalyticsExport`] for ANY arbitrary EVM
@@ -512,6 +522,60 @@ pub fn build_historical_analytics_export(
     cost_basis_method: CostBasisMethod,
     checkpoints: &[HistoricalCheckpointInput],
 ) -> Result<HistoricalAnalyticsExport, AccountingError> {
+    let mut series = Vec::new();
+    let summary = historical_performance(checkpoints, Some(&mut series))?;
+    let first = checkpoints.first().ok_or(AccountingError::EmptySeries)?;
+    let last = checkpoints.last().ok_or(AccountingError::EmptySeries)?;
+    let from_unix_secs = first.block_ref.timestamp;
+    let to_unix_secs = last.block_ref.timestamp;
+
+    // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
+    series.sort_by(|a, b| {
+        a.timestamp_unix_secs
+            .cmp(&b.timestamp_unix_secs)
+            .then_with(|| a.chain.cmp(&b.chain))
+            .then_with(|| a.position_id.cmp(&b.position_id))
+            .then_with(|| a.layer_depth.cmp(&b.layer_depth))
+    });
+
+    // Attach window MWR to the terminal portfolio row without O(N^2) prefix recomputation.
+    if let Some(mwr_bps) = summary.cumulative_mwr_bps
+        && let Some(terminal_row) = series
+            .iter_mut()
+            .rev()
+            .find(|r| r.position_id.is_none() && r.timestamp_unix_secs == to_unix_secs)
+    {
+        terminal_row.cumulative_mwr_bps = Some(mwr_bps);
+    }
+
+    Ok(HistoricalAnalyticsExport {
+        schema_version: SCHEMA_VERSION.to_owned(),
+        address,
+        base_currency,
+        cost_basis_method,
+        from_unix_secs,
+        to_unix_secs,
+        summary,
+        series,
+    })
+}
+
+/// Computes the same window summary as [`build_historical_analytics_export`] without
+/// formatting, collecting or sorting checkpoint rows.
+///
+/// # Errors
+///
+/// Returns the same validation and arithmetic errors as the full export.
+pub fn build_historical_performance_summary(
+    checkpoints: &[HistoricalCheckpointInput],
+) -> Result<HistoricalPerformanceSummary, AccountingError> {
+    historical_performance(checkpoints, None)
+}
+
+fn historical_performance(
+    checkpoints: &[HistoricalCheckpointInput],
+    mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
+) -> Result<HistoricalPerformanceSummary, AccountingError> {
     if checkpoints.is_empty() {
         return Err(AccountingError::EmptySeries);
     }
@@ -531,25 +595,18 @@ pub fn build_historical_analytics_export(
 
     let first = checkpoints.first().ok_or(AccountingError::EmptySeries)?;
     let last = checkpoints.last().ok_or(AccountingError::EmptySeries)?;
-    let from_unix_secs = first.block_ref.timestamp;
     let to_unix_secs = last.block_ref.timestamp;
 
-    let total_rows = checkpoints.iter().fold(checkpoints.len(), |total, cp| {
-        total.saturating_add(cp.position_layers.len())
-    });
-    let mut acc = SeriesAcc::new(checkpoints.len(), total_rows);
-    for (idx, cp) in checkpoints.iter().enumerate() {
-        acc.process_checkpoint(idx, cp)?;
+    if let Some(rows) = &mut rows {
+        let total_rows = checkpoints.iter().fold(checkpoints.len(), |total, cp| {
+            total.saturating_add(cp.position_layers.len())
+        });
+        rows.reserve_exact(total_rows);
     }
-
-    // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
-    acc.rows.sort_by(|a, b| {
-        a.timestamp_unix_secs
-            .cmp(&b.timestamp_unix_secs)
-            .then_with(|| a.chain.cmp(&b.chain))
-            .then_with(|| a.position_id.cmp(&b.position_id))
-            .then_with(|| a.layer_depth.cmp(&b.layer_depth))
-    });
+    let mut acc = SeriesAcc::new(checkpoints.len());
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        acc.process_checkpoint(idx, cp, rows.as_deref_mut())?;
+    }
 
     let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
     let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
@@ -586,18 +643,7 @@ pub fn build_historical_analytics_export(
         None
     };
 
-    // Attach window MWR to the terminal portfolio row without O(N^2) prefix recomputation.
-    if let Some(mwr_bps) = window_money_weighted_bps
-        && let Some(terminal_row) = acc
-            .rows
-            .iter_mut()
-            .rev()
-            .find(|r| r.position_id.is_none() && r.timestamp_unix_secs == to_unix_secs)
-    {
-        terminal_row.cumulative_mwr_bps = Some(mwr_bps);
-    }
-
-    let summary = HistoricalPerformanceSummary {
+    Ok(HistoricalPerformanceSummary {
         start_nav_base_raw: first_nav_opt.map(format_u256_raw),
         end_nav_base_raw: last_nav_opt.map(format_u256_raw),
         net_external_cashflow_base_raw: acc.net_external_cf.to_raw_signed_string(),
@@ -605,17 +651,6 @@ pub fn build_historical_analytics_export(
         cumulative_twr_bps: window_twr_bps,
         cumulative_mwr_bps: window_money_weighted_bps,
         max_drawdown_bps: acc.max_drawdown_bps,
-    };
-
-    Ok(HistoricalAnalyticsExport {
-        schema_version: SCHEMA_VERSION.to_owned(),
-        address,
-        base_currency,
-        cost_basis_method,
-        from_unix_secs,
-        to_unix_secs,
-        summary,
-        series: acc.rows,
     })
 }
 

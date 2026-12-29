@@ -3112,6 +3112,16 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     assert_eq!(strict_inputs.get(1).unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(2).unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(3).unwrap().onchain_mark_base, None);
+    assert_eq!(
+        report.performance_summary(0),
+        build_historical_analytics_export(
+            wallet,
+            base_asset,
+            CostBasisMethod::Fifo,
+            &strict_inputs
+        )
+        .map(|export| export.summary)
+    );
 
     // 2. Policy max_stale_blocks = 10 accepts cp1 (age 5), while STILL refusing unavailable cp2 & unpriced cp3!
     let relaxed_inputs = report.to_accounting_checkpoints(10);
@@ -3130,7 +3140,9 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
         &relaxed_inputs,
     )
     .unwrap();
+    assert_eq!(report.performance_summary(10).as_ref(), Ok(&export.summary));
     assert!(export.series.len() >= 4);
+    assert!(export.series.iter().any(|row| row.position_id.is_some()));
     let csv = export_historical_csv(&export);
     assert!(csv.contains("timestamp_utc,chain_id,block_number"));
     assert!(csv.contains("unavailable"));

@@ -27,8 +27,9 @@ pub use runtime::{
     HpmRuntime, LiveRouteRequest, LowerAndSimulateOutput, LowerAndSimulateRequest,
     PlanAndRouteOutput, PlanAndRouteRequest, PlanInput, PostAsyncReapproval,
     PostAsyncResimAndApproval, RouteValidationOutput, RouteValidationRequest, SagaAdvanceOutcome,
-    SimulationContextInput, WalletAnalyticsBundle, compiled_bundle_route_request,
-    compiled_bundle_swaps, resolve_swap_leg_venue_strict, resolve_swap_leg_venue_with,
+    SimulationContextInput, WalletAnalyticsBundle, WalletHistoryAnalysis,
+    compiled_bundle_route_request, compiled_bundle_swaps, resolve_swap_leg_venue_strict,
+    resolve_swap_leg_venue_with,
 };
 #[cfg(feature = "execution")]
 pub use runtime::{ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput};
