@@ -171,10 +171,16 @@ fn classify_range_refusal(err_msg: &str) -> Option<RangeRefusal> {
 /// usually takes, so the same request can work next time. Nodes that answer differently
 /// (`ErrConsensusDispute`) are not meant. A node without old blocks can be named, because it refuses
 /// at once and so cuts off the others. If the text holds several replies, the last one decides.
+///
+/// The gateway can also pass on that the connection to one node broke (`ErrEndpointTransportFailure`)
+/// instead of counting votes. That node said nothing, so this is no refusal either.
 pub(crate) fn is_lost_vote(err_msg: &str) -> bool {
     let last_reply = err_msg.rsplit("error code ").next();
-    last_reply.is_some_and(|reply| reply.contains("ErrConsensusLowParticipants"))
-        && classify_range_refusal(err_msg).is_none()
+    last_reply.is_some_and(|reply| {
+        reply.contains("ErrConsensusLowParticipants")
+            || (reply.contains("ErrEndpointTransportFailure")
+                && !reply.contains("ErrConsensusDispute"))
+    }) && classify_range_refusal(err_msg).is_none()
         && !names_rate_limit(&err_msg.to_ascii_lowercase())
 }
 
@@ -1870,6 +1876,36 @@ mod tests {
             no_agreement(low, &[PRUNED])
         );
         assert!(!is_lost_vote(&repeated));
+        // One node's own failure, passed on by the gateway.
+        let passed_on = |message: &str, cause: &str| {
+            format!(
+                "server returned an error response: error code -32603: {message}, data: \
+                 {{\"code\":\"ErrUpstreamRequest\",\"cause\":{{\"code\":\"{cause}\"}}}}"
+            )
+        };
+        let reset = "Post \"\": read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer";
+        assert!(is_lost_vote(&passed_on(
+            reset,
+            "ErrEndpointTransportFailure"
+        )));
+        // These nodes did answer.
+        for (message, cause) in [
+            ("request limit reached", "ErrEndpointCapacityExceeded"),
+            ("not supported", "ErrEndpointUnsupported"),
+            ("missing trie node", "ErrEndpointMissingData"),
+            ("internal error", "ErrEndpointServerSideException"),
+        ] {
+            assert!(!is_lost_vote(&passed_on(message, cause)), "{cause}");
+        }
+        let dispute = no_agreement(
+            "ErrConsensusDispute",
+            &[
+                "aa11",
+                "bb22",
+                "ErrUpstreamRequest/ErrEndpointTransportFailure",
+            ],
+        );
+        assert!(!is_lost_vote(&dispute));
     }
 
     #[test]

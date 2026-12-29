@@ -715,6 +715,36 @@ async fn a_lost_vote_is_asked_for_again_but_a_dispute_is_not() {
 }
 
 #[tokio::test]
+async fn a_dropped_node_reply_that_the_gateway_passes_on_is_asked_for_again() {
+    let dropped = |id: &Value| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32603,
+            "message": "Post \"\": read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer",
+            "data": {"code": "ErrUpstreamRequest", "cause": {"code": "ErrEndpointTransportFailure"}}
+        }})
+    };
+    let (_, batch, logs) = scan_refusing_node(move |id, span, nth| {
+        if span > 100 {
+            let message = format!("range {} exceeds limit of 100", span - 1);
+            Some(rpc_err(id, -32602, &message))
+        } else {
+            (nth % 9 == 0).then(|| dropped(id))
+        }
+    })
+    .await
+    .unwrap();
+    assert_exact_log_pairs(&logs.expect("logs"), &every_500th_block());
+    assert!(batch > 1);
+
+    // A node that never answers ends the scan soon, and with an error.
+    let (widths, _, logs) = scan_refusing_node(move |id, _, _| Some(dropped(id)))
+        .await
+        .unwrap();
+    assert!(logs.is_err(), "a missing reply must not become empty");
+    assert!(widths.len() < 40, "{} requests", widths.len());
+}
+
+#[tokio::test]
 async fn a_node_that_refuses_every_width_fails_and_is_never_empty() {
     let (widths, _, logs) = scan_refusing_node(|id, _, _| {
         Some(gateway_without_agreement(
