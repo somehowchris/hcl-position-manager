@@ -1424,7 +1424,8 @@ mod tests {
 
     #[test]
     fn multiline_end_inside_utf8_after_leading_tabs_matches_miette() {
-        let text = "before\r\n  asset {\r\n\t\t# e\u{301} 東京\r\n\t🐱 }\r\nafter";
+        // Keep the accent decomposed (U+0065 followed by U+0301).
+        let text = "before\r\n  asset {\r\n\t\t# é 東京\r\n\t🐱 }\r\nafter";
         let src = SourceFile::new(FileId(0), "utf8.hcl", text).expect("source");
         let start = u32::try_from(text.find("asset").expect("start")).expect("offset");
         let emoji = text.find('🐱').expect("emoji");
