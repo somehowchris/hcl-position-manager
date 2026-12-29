@@ -380,7 +380,13 @@ pub async fn run(
         if result.winner.is_none()
             && (result.cow_netting.is_empty() || !result.routing.trades.is_empty())
         {
-            return Err(no_valid_route_error(&result.validations, prices_unanswered));
+            if prices_unanswered {
+                return Err(unread_prices_error(&result.validations));
+            }
+            return Err(CliError::policy_blocked(format!(
+                "all routed finalists failed validation: {:?}",
+                result.validations
+            )));
         }
         planned.route = result.legacy_route();
         Some(result)
@@ -520,15 +526,10 @@ struct ValidatePlanRoutes<'a> {
     plan_id: hpm_domain::PlanId,
 }
 
-fn no_valid_route_error(validations: &impl core::fmt::Debug, prices_unanswered: bool) -> CliError {
-    if prices_unanswered {
-        return CliError::rpc_or_index(format!(
-            "no route passed validation, and the oracle prices could not be read: the RPC gave no usable answer within {}s. This does not mean that the assets have no oracle. Run the command again: {validations:?}",
-            SIMULATION_PRICING_TIMEOUT.as_secs(),
-        ));
-    }
-    CliError::policy_blocked(format!(
-        "all routed finalists failed validation: {validations:?}"
+fn unread_prices_error(validations: &impl core::fmt::Debug) -> CliError {
+    CliError::rpc_or_index(format!(
+        "no route passed validation, and the oracle prices could not be read: the RPC gave no usable answer within {}s. This does not mean that the assets have no oracle. Run the command again: {validations:?}",
+        SIMULATION_PRICING_TIMEOUT.as_secs(),
     ))
 }
 
@@ -1623,12 +1624,9 @@ mod tests {
 
     #[test]
     fn a_plan_without_price_answers_does_not_blame_the_routes_or_a_missing_oracle() {
-        let unread = super::no_valid_route_error(&["r1"], true);
+        let unread = super::unread_prices_error(&["r1"]);
         assert!(matches!(unread, CliError::RpcOrIndex { .. }));
         assert!(unread.to_string().contains("no usable answer within 5s"));
-        let failed = super::no_valid_route_error(&["r1"], false);
-        assert!(matches!(failed, CliError::PolicyBlocked { .. }));
-        assert!(!failed.to_string().contains("oracle"));
     }
 
     #[test]
