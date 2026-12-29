@@ -1044,17 +1044,238 @@ impl ClaimGraph {
     }
 }
 
-/// Immutable [`ClaimGraph`] whose pledge acyclicity and attribution conservation were verified once.
-///
-/// Allows read-only scoped NAV queries without re-running full graph validation or per-root
-/// hashing on every read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidatedClaimGraph {
-    graph: ClaimGraph,
+/// Pre-aggregated `(chain, protocol)` rollup bucket for `O(B)` scoped NAV queries on an immutable
+/// [`ValidatedClaimGraph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopeNavBucket {
+    chain: Chain,
+    protocol: ProtocolId,
+    held_root_count: usize,
+    excluded_look_through_count: usize,
+    gross_mark_base: U256,
+    gross_realizable_base: U256,
+    capacity_haircut_base: U256,
+    deducted_liabilities_base: U256,
+    has_math_error: bool,
 }
 
+#[inline]
+fn hash_scope_key(chain: Chain, protocol: ProtocolId) -> u64 {
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    let h = mix_u64(SEED, chain.chain_id().0);
+    let mut proto = ProtocolHashMixer(h);
+    protocol.hash(&mut proto);
+    let mut out = proto.finish();
+    out ^= out.wrapping_shr(33);
+    out = out.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    out ^= out.wrapping_shr(33);
+    out
+}
+
+#[inline]
+fn get_or_insert_scope_bucket(
+    buckets: &mut Vec<ScopeNavBucket>,
+    index: &mut HashTable<usize>,
+    last_hit: &mut Option<(Chain, ProtocolId, usize)>,
+    chain: Chain,
+    protocol: ProtocolId,
+) -> usize {
+    if let Some((last_chain, last_proto, last_idx)) = *last_hit
+        && last_chain == chain
+        && last_proto == protocol
+    {
+        return last_idx;
+    }
+    let hash = hash_scope_key(chain, protocol);
+    let idx = match index.entry(
+        hash,
+        |&i| {
+            buckets
+                .get(i)
+                .is_some_and(|b| b.chain == chain && b.protocol == protocol)
+        },
+        |&i| {
+            buckets
+                .get(i)
+                .map_or(0, |b| hash_scope_key(b.chain, b.protocol))
+        },
+    ) {
+        Entry::Occupied(occ) => *occ.get(),
+        Entry::Vacant(vac) => {
+            let new_idx = buckets.len();
+            buckets.push(ScopeNavBucket {
+                chain,
+                protocol,
+                held_root_count: 0,
+                excluded_look_through_count: 0,
+                gross_mark_base: U256::ZERO,
+                gross_realizable_base: U256::ZERO,
+                capacity_haircut_base: U256::ZERO,
+                deducted_liabilities_base: U256::ZERO,
+                has_math_error: false,
+            });
+            vac.insert(new_idx);
+            new_idx
+        }
+    };
+    *last_hit = Some((chain, protocol, idx));
+    idx
+}
+
+fn build_scope_buckets(graph: &ClaimGraph) -> Vec<ScopeNavBucket> {
+    if graph.claims.is_empty() && graph.liabilities.is_empty() {
+        return Vec::new();
+    }
+
+    let mut buckets: Vec<ScopeNavBucket> = Vec::with_capacity(8);
+    let mut index: HashTable<usize> = HashTable::with_capacity(8);
+    let mut last_hit: Option<(Chain, ProtocolId, usize)> = None;
+
+    for claim in &graph.claims {
+        let idx = get_or_insert_scope_bucket(
+            &mut buckets,
+            &mut index,
+            &mut last_hit,
+            claim.root.chain,
+            claim.root.protocol,
+        );
+        let Some(bucket) = buckets.get_mut(idx) else {
+            continue;
+        };
+        if claim.is_effectively_held() {
+            bucket.held_root_count = bucket.held_root_count.saturating_add(1);
+            if !bucket.has_math_error {
+                match claim.capacity_bounded_realizable_base() {
+                    Ok(bounded_realizable) => {
+                        let haircut = claim
+                            .realizable_value_base
+                            .saturating_sub(bounded_realizable);
+                        if let (Some(next_mark), Some(next_real), Some(next_haircut)) = (
+                            bucket.gross_mark_base.checked_add(claim.mark_value_base),
+                            bucket.gross_realizable_base.checked_add(bounded_realizable),
+                            bucket.capacity_haircut_base.checked_add(haircut),
+                        ) {
+                            bucket.gross_mark_base = next_mark;
+                            bucket.gross_realizable_base = next_real;
+                            bucket.capacity_haircut_base = next_haircut;
+                        } else {
+                            bucket.has_math_error = true;
+                        }
+                    }
+                    Err(_) => {
+                        bucket.has_math_error = true;
+                    }
+                }
+            }
+        } else {
+            bucket.excluded_look_through_count =
+                bucket.excluded_look_through_count.saturating_add(1);
+        }
+    }
+
+    for liab in &graph.liabilities {
+        if liab.debt_repayment_mode != DebtRepaymentMode::DeductFromGrossNav {
+            continue;
+        }
+        let idx = get_or_insert_scope_bucket(
+            &mut buckets,
+            &mut index,
+            &mut last_hit,
+            liab.chain,
+            liab.protocol,
+        );
+        if let Some(bucket) = buckets.get_mut(idx)
+            && !bucket.has_math_error
+        {
+            if let Some(next_liab) = bucket.deducted_liabilities_base.checked_add(liab.debt_base) {
+                bucket.deducted_liabilities_base = next_liab;
+            } else {
+                bucket.has_math_error = true;
+            }
+        }
+    }
+
+    buckets.sort_unstable_by_key(|b| (b.chain, b.protocol));
+    buckets
+}
+
+fn fold_scope_buckets(
+    base_currency: AssetId,
+    buckets: &[ScopeNavBucket],
+    chain_filter: Option<Chain>,
+    protocol_filter: Option<&str>,
+) -> Option<DeduplicatedNavTotals> {
+    let mut held_root_count: usize = 0;
+    let mut excluded_look_through_count: usize = 0;
+    let mut gross_mark_u256 = U256::ZERO;
+    let mut gross_realizable_u256 = U256::ZERO;
+    let mut capacity_haircut_base = U256::ZERO;
+    let mut deducted_liabilities_base = U256::ZERO;
+
+    for bucket in buckets {
+        let chain_ok = chain_filter.is_none_or(|c| bucket.chain == c);
+        let proto_ok =
+            protocol_filter.is_none_or(|p| bucket.protocol.tag().eq_ignore_ascii_case(p));
+        if !chain_ok || !proto_ok {
+            continue;
+        }
+        if bucket.has_math_error {
+            return None;
+        }
+        held_root_count = held_root_count.saturating_add(bucket.held_root_count);
+        excluded_look_through_count =
+            excluded_look_through_count.saturating_add(bucket.excluded_look_through_count);
+        gross_mark_u256 = gross_mark_u256.checked_add(bucket.gross_mark_base)?;
+        gross_realizable_u256 = gross_realizable_u256.checked_add(bucket.gross_realizable_base)?;
+        capacity_haircut_base = capacity_haircut_base.checked_add(bucket.capacity_haircut_base)?;
+        deducted_liabilities_base =
+            deducted_liabilities_base.checked_add(bucket.deducted_liabilities_base)?;
+    }
+
+    let net_mark_base = gross_mark_u256.saturating_sub(deducted_liabilities_base);
+    let net_realizable_base = gross_realizable_u256.saturating_sub(deducted_liabilities_base);
+    let mark_insolvency_deficit_base = deducted_liabilities_base.saturating_sub(gross_mark_u256);
+    let realizable_insolvency_deficit_base =
+        deducted_liabilities_base.saturating_sub(gross_realizable_u256);
+
+    Some(DeduplicatedNavTotals {
+        base_currency,
+        held_root_count,
+        excluded_look_through_count,
+        gross_mark_base: gross_mark_u256,
+        gross_realizable_base: gross_realizable_u256,
+        deducted_liabilities_base,
+        net_mark_base,
+        net_realizable_base,
+        mark_insolvency_deficit_base,
+        realizable_insolvency_deficit_base,
+        capacity_haircut_base,
+    })
+}
+
+/// Immutable [`ClaimGraph`] whose pledge acyclicity, attribution conservation, and per-scope
+/// `(chain, protocol)` NAV rollups were computed once.
+///
+/// Allows read-only scoped NAV queries in `O(1)` (unfiltered) or `O(B)` (`B` = distinct
+/// `(chain, protocol)` buckets) without re-scanning all claims and liabilities on every read.
+#[derive(Clone, Debug)]
+pub struct ValidatedClaimGraph {
+    graph: ClaimGraph,
+    scope_buckets: Vec<ScopeNavBucket>,
+    unfiltered: Option<DeduplicatedNavTotals>,
+}
+
+impl PartialEq for ValidatedClaimGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.graph == other.graph
+    }
+}
+
+impl Eq for ValidatedClaimGraph {}
+
 impl ValidatedClaimGraph {
-    /// Validates pledge acyclicity and primary attribution conservation once and wraps `graph`.
+    /// Validates pledge acyclicity and primary attribution conservation once, pre-aggregates
+    /// per-`(chain, protocol)` NAV rollups, and wraps `graph`.
     ///
     /// # Errors
     ///
@@ -1062,7 +1283,13 @@ impl ValidatedClaimGraph {
     pub fn validate(graph: ClaimGraph) -> Result<Self, AccountingError> {
         graph.verify_acyclic_pledges()?;
         graph.verify_all_attributions_conservation_only()?;
-        Ok(Self { graph })
+        let scope_buckets = build_scope_buckets(&graph);
+        let unfiltered = fold_scope_buckets(graph.base_currency, &scope_buckets, None, None);
+        Ok(Self {
+            graph,
+            scope_buckets,
+            unfiltered,
+        })
     }
 
     /// Borrows the underlying immutable [`ClaimGraph`].
@@ -1077,7 +1304,9 @@ impl ValidatedClaimGraph {
         self.graph
     }
 
-    /// Computes strictly deduplicated scoped NAV totals reusing the one-time graph validation.
+    /// Computes strictly deduplicated scoped NAV totals reusing the one-time graph validation
+    /// and pre-aggregated `(chain, protocol)` rollups (`O(1)` unfiltered, `O(B)` filtered), with
+    /// exact fail-safe fallback to full scan on overflow or capacity-math error.
     ///
     /// # Errors
     ///
@@ -1087,6 +1316,20 @@ impl ValidatedClaimGraph {
         chain_filter: Option<Chain>,
         protocol_filter: Option<&str>,
     ) -> Result<DeduplicatedNavTotals, AccountingError> {
+        if chain_filter.is_none()
+            && protocol_filter.is_none()
+            && let Some(totals) = self.unfiltered
+        {
+            return Ok(totals);
+        }
+        if let Some(totals) = fold_scope_buckets(
+            self.graph.base_currency,
+            &self.scope_buckets,
+            chain_filter,
+            protocol_filter,
+        ) {
+            return Ok(totals);
+        }
         self.graph
             .aggregate_scoped_nav_totals_unchecked(chain_filter, protocol_filter)
     }
@@ -2345,5 +2588,220 @@ mod tests {
                 "canonical_hash must match reference Display BLAKE3 for {root:?}"
             );
         }
+    }
+
+    #[test]
+    fn validated_claim_graph_empty_graph_rollup_parity() {
+        let base = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+        let empty = ClaimGraph::new(base);
+        let validated_empty = ValidatedClaimGraph::validate(empty.clone()).expect("empty valid");
+        assert_eq!(
+            validated_empty.compute_scoped_nav_totals(None, None),
+            empty.compute_scoped_nav_totals(None, None)
+        );
+        assert_eq!(
+            validated_empty.compute_scoped_nav_totals(Some(Chain::Base), Some("pendle_v4")),
+            empty.compute_scoped_nav_totals(Some(Chain::Base), Some("pendle_v4"))
+        );
+    }
+
+    #[test]
+    fn validated_claim_graph_scope_rollups_match_direct_scan_across_filters() {
+        let base = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+
+        let chains = [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::ArbitrumOne,
+            Chain::Optimism,
+        ];
+        let protos = [
+            ProtocolId::PendleV4,
+            ProtocolId::AaveV3,
+            ProtocolId::BeefyClm,
+            ProtocolId::MorphoBlue,
+        ];
+        let mut g = ClaimGraph::with_capacity(base, 256);
+        for i in 0u32..256u32 {
+            let chain = *chains
+                .get(usize::try_from(i % 4).expect("mod 4"))
+                .expect("chain");
+            let protocol = *protos
+                .get(usize::try_from((i / 4) % 4).expect("mod 4"))
+                .expect("proto");
+            let receipt_asset = if i % 11 == 0 {
+                AssetId::native(chain)
+            } else {
+                AssetId::erc20(chain, test_addr(i.saturating_add(1)))
+            };
+            let root = CustodyRootKey {
+                chain,
+                owner: test_addr(10_000u32.saturating_add(i)),
+                protocol,
+                receipt_asset,
+                token_id: (i % 5 == 0).then(|| U256::from(u64::from(i))),
+            };
+            let qty = U256::from(10_000u64.saturating_add(u64::from(i)));
+            let cap = (i % 6 == 0).then(|| qty.checked_div(U256::from(2u64)).expect("non-zero"));
+            let mode = if i % 9 == 0 {
+                CustodyNodeMode::LookThroughOnly
+            } else {
+                CustodyNodeMode::Held
+            };
+            g.upsert_claim(simple_claim(
+                root,
+                qty,
+                cap,
+                mode,
+                None,
+                qty.saturating_mul(U256::from(2u64)),
+                qty,
+            ))
+            .expect("upsert");
+        }
+        // Liability-only bucket (insolvency deficit) + RepaidInsideUnwind exclusion.
+        for (chain, protocol, tag, amount, mode) in [
+            (
+                Chain::Optimism,
+                ProtocolId::CompoundV3,
+                0x77u8,
+                99_999u64,
+                DebtRepaymentMode::DeductFromGrossNav,
+            ),
+            (
+                Chain::Base,
+                ProtocolId::PendleV4,
+                0x88u8,
+                50_000u64,
+                DebtRepaymentMode::RepaidInsideUnwind,
+            ),
+        ] {
+            g.add_liability(LiabilityClaim {
+                chain,
+                owner: OWNER,
+                protocol,
+                risk_account: B256::repeat_byte(tag),
+                debt: Debt {
+                    asset: base,
+                    raw: U256::from(amount),
+                },
+                collateral_base: U256::from(10_000u64),
+                debt_base: U256::from(amount),
+                health: Health::NoDebt,
+                debt_repayment_mode: mode,
+            });
+        }
+
+        let validated = ValidatedClaimGraph::validate(g.clone()).expect("validate");
+        for (cf, pf) in [
+            (None, None),
+            (Some(Chain::Base), None),
+            (Some(Chain::Optimism), None),
+            (None, Some("aave_v3")),
+            (None, Some("PENDLE_V4")),
+            (Some(Chain::Optimism), Some("compound_v3")),
+            (Some(Chain::ArbitrumOne), Some("morpho_blue")),
+            (Some(Chain::Base), Some("unknown_protocol")),
+        ] {
+            assert_eq!(
+                validated.compute_scoped_nav_totals(cf, pf),
+                g.compute_scoped_nav_totals(cf, pf),
+                "rollup parity mismatch for ({cf:?}, {pf:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn validated_claim_graph_bucket_overflow_isolation_and_fallback_match_scan() {
+        let base = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+        let mut g = ClaimGraph::new(base);
+        // Bucket 1: Base / AaveV3 overflows internally (U256::MAX + 1).
+        for i in 0u32..2u32 {
+            let root = CustodyRootKey {
+                chain: Chain::Base,
+                owner: OWNER,
+                protocol: ProtocolId::AaveV3,
+                receipt_asset: AssetId::erc20(Chain::Base, test_addr(10u32.saturating_add(i))),
+                token_id: None,
+            };
+            let mark = if i == 0 { U256::MAX } else { U256::from(1u64) };
+            g.upsert_claim(simple_claim(
+                root,
+                U256::from(100u64),
+                None,
+                CustodyNodeMode::Held,
+                None,
+                mark,
+                U256::from(50u64),
+            ))
+            .expect("upsert");
+        }
+        // Bucket 2 (Optimism / PendleV4) fits alone, but overflows when combined with Bucket 3.
+        let op_root = CustodyRootKey {
+            chain: Chain::Optimism,
+            owner: OWNER,
+            protocol: ProtocolId::PendleV4,
+            receipt_asset: AssetId::erc20(Chain::Optimism, test_addr(20)),
+            token_id: None,
+        };
+        g.upsert_claim(simple_claim(
+            op_root,
+            U256::from(100u64),
+            None,
+            CustodyNodeMode::Held,
+            None,
+            U256::MAX,
+            U256::from(75u64),
+        ))
+        .expect("upsert");
+        let arb_root = CustodyRootKey {
+            chain: Chain::ArbitrumOne,
+            owner: OWNER,
+            protocol: ProtocolId::PendleV4,
+            receipt_asset: AssetId::erc20(Chain::ArbitrumOne, test_addr(21)),
+            token_id: None,
+        };
+        g.upsert_claim(simple_claim(
+            arb_root,
+            U256::from(100u64),
+            None,
+            CustodyNodeMode::Held,
+            None,
+            U256::from(5u64),
+            U256::from(25u64),
+        ))
+        .expect("upsert");
+
+        let validated = ValidatedClaimGraph::validate(g.clone()).expect("validate succeeds");
+        for (cf, pf) in [
+            (None, None),
+            (Some(Chain::Base), None),
+            (Some(Chain::Base), Some("aave_v3")),
+            (Some(Chain::Optimism), Some("pendle_v4")),
+            (Some(Chain::ArbitrumOne), Some("pendle_v4")),
+            (None, Some("pendle_v4")),
+        ] {
+            assert_eq!(
+                validated.compute_scoped_nav_totals(cf, pf),
+                g.compute_scoped_nav_totals(cf, pf),
+                "bucket overflow fallback must match direct scan for ({cf:?}, {pf:?})"
+            );
+        }
+        assert!(
+            validated
+                .compute_scoped_nav_totals(Some(Chain::Optimism), Some("pendle_v4"))
+                .is_ok(),
+            "healthy bucket must not be poisoned by sibling overflowing bucket"
+        );
+        assert_eq!(
+            validated.compute_scoped_nav_totals(None, Some("pendle_v4")),
+            Err(AccountingError::Math(KernelMathError::Overflow)),
+            "cross-bucket overflow must return Overflow"
+        );
+        assert_eq!(
+            validated.compute_scoped_nav_totals(Some(Chain::Base), Some("aave_v3")),
+            Err(AccountingError::Math(KernelMathError::Overflow)),
+            "in-bucket overflow must return Overflow"
+        );
     }
 }

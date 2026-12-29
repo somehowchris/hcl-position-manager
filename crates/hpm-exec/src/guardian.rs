@@ -9627,6 +9627,7 @@ fn write_unsigned_export_file(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -9641,6 +9642,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::signer::{LocalPrivateKeySigner, TxFees, sign_eoa_executable};
@@ -10350,8 +10352,57 @@ mod tests {
         Reject,
     }
 
-    async fn spawn_delayed_builder(
-        delay_ms: u64,
+    struct MockBuilderBarrier {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        target: AtomicUsize,
+        notify: Notify,
+    }
+
+    impl MockBuilderBarrier {
+        fn new(target: usize) -> Self {
+            Self {
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                target: AtomicUsize::new(target),
+                notify: Notify::new(),
+            }
+        }
+
+        fn reset(&self, target: usize) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.target.store(target, Ordering::SeqCst);
+        }
+
+        fn max_seen(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+
+        async fn arrive_and_wait(&self, timeout: Duration) {
+            let cur = self
+                .in_flight
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            let prev_max = self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            let target = self.target.load(Ordering::SeqCst);
+            if target > 0 {
+                if prev_max.max(cur) >= target {
+                    self.notify.notify_waiters();
+                } else {
+                    let mut notified = pin!(self.notify.notified());
+                    notified.as_mut().enable();
+                    if self.max_in_flight.load(Ordering::SeqCst) < target {
+                        let _ = tokio::time::timeout(timeout, notified).await;
+                    }
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_mock_builder(
+        barrier: Option<Arc<MockBuilderBarrier>>,
         behavior: MockBuilderBehavior,
     ) -> (Url, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -10363,7 +10414,9 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = sock.set_nodelay(true);
                 let cap = Arc::clone(&cap_clone);
+                let barrier = barrier.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65_536];
                     let Ok(n) = sock.read(&mut buf).await else {
@@ -10381,8 +10434,8 @@ mod tests {
                         })
                         .unwrap_or_default();
                     cap.lock().await.push((sig_hdr, body.to_owned()));
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(gate) = barrier {
+                        gate.arrive_and_wait(Duration::from_millis(500)).await;
                     }
                     let resp_body = match behavior {
                         MockBuilderBehavior::Reject => {
@@ -10410,9 +10463,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_l1_bundle_submit_and_cancel_fan_out_in_parallel_with_single_flashbots_sig()
     {
-        let (url_a, cap_a) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
-        let (url_b, cap_b) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
-        let (url_c, cap_c) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
+        let barrier = Arc::new(MockBuilderBarrier::new(3));
+        let (url_a, cap_a) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
+        let (url_b, cap_b) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
+        let (url_c, cap_c) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
 
         let auth_signer = LocalPrivateKeySigner::random_ephemeral().expect("auth signer");
         let auth_addr = auth_signer.address();
@@ -10453,8 +10510,13 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_millis();
         assert_eq!(outcome.accepted_endpoints, 3, "all 3 builders accepted");
         assert!(
+            barrier.max_seen() >= 3,
+            "all 3 builders must overlap concurrently, saw max_in_flight={}",
+            barrier.max_seen()
+        );
+        assert!(
             elapsed_ms < 450,
-            "3x180ms builders must fan out concurrently (<450ms), took {elapsed_ms}ms"
+            "3 builders must fan out concurrently (<450ms), took {elapsed_ms}ms"
         );
 
         // All 3 builders received the exact same pre-serialized body AND identical valid
@@ -10491,7 +10553,8 @@ mod tests {
         drop(b_reqs);
         drop(c_reqs);
 
-        // Concurrent cancellation across 2 UUIDs x 3 builders = 6 calls in ~180ms (NOT 1080ms!).
+        // Concurrent cancellation across 2 UUIDs x 3 builders = 6 calls overlapping in parallel.
+        barrier.reset(6);
         let t1 = Instant::now();
         let cancelled = broadcaster
             .cancel_l1_bundles(&[uuid, [0x43u8; 16]])
@@ -10500,8 +10563,13 @@ mod tests {
         let cancel_ms = t1.elapsed().as_millis();
         assert_eq!(cancelled, 2, "both UUIDs cancelled");
         assert!(
+            barrier.max_seen() >= 6,
+            "all 6 builder cancel requests must overlap concurrently, saw max_in_flight={}",
+            barrier.max_seen()
+        );
+        assert!(
             cancel_ms < 500,
-            "2x3x180ms cancels must fan out concurrently (<500ms), took {cancel_ms}ms"
+            "2x3 cancels must fan out concurrently (<500ms), took {cancel_ms}ms"
         );
     }
 
@@ -10521,8 +10589,8 @@ mod tests {
         )
         .expect("sign");
 
-        let (rej_a, _cap_ra) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
-        let (rej_b, _cap_rb) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
+        let (rej_a, _cap_ra) = spawn_mock_builder(None, MockBuilderBehavior::Reject).await;
+        let (rej_b, _cap_rb) = spawn_mock_builder(None, MockBuilderBehavior::Reject).await;
         let rej_b_str = rej_b.as_str().to_owned();
         let failing = GuardianBroadcaster::new(GuardianBroadcasterConfig {
             ethereum_builders: vec![rej_a, rej_b],
@@ -10560,8 +10628,9 @@ mod tests {
                 async move {
                     let cur = active_ref.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                     max_ref.fetch_max(cur, Ordering::SeqCst);
-                    let delay = u64::try_from(10usize.saturating_sub(idx)).unwrap_or(1);
-                    tokio::time::sleep(Duration::from_millis(delay.saturating_mul(5))).await;
+                    for _ in 0..10usize.saturating_sub(idx) {
+                        tokio::task::yield_now().await;
+                    }
                     active_ref.fetch_sub(1, Ordering::SeqCst);
                     idx.saturating_mul(10)
                 }
@@ -10573,9 +10642,10 @@ mod tests {
             vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90],
             "results must match exact input order regardless of completion order"
         );
-        assert!(
-            max_seen.load(Ordering::SeqCst) <= 3,
-            "concurrency must stay <= max_in_flight (3)"
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            3,
+            "concurrency must reach and stay bounded by max_in_flight (3)"
         );
     }
 
