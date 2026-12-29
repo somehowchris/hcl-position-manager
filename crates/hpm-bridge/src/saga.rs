@@ -1069,7 +1069,7 @@ impl CrossChainSagaStore {
                 created_at_unix_secs: req.now_unix_secs,
                 updated_at_unix_secs: req.now_unix_secs,
             };
-            let bytes = serialize_json(&rec)?;
+            let bytes = serialize_json(&rec);
             put_saga_and_sync_indexes(&mut sagas, &mut indexes, None, &rec, bytes.as_slice())?;
             let total_sagas = sagas
                 .len()
@@ -1890,7 +1890,7 @@ impl CrossChainSagaStore {
                 BridgeError::Storage("CreditReserved saga missing dst_block_number".to_owned())
             })?;
 
-            let saga_bytes = serialize_json(&saga)?;
+            let saga_bytes = serialize_json(&saga);
             put_saga_and_sync_indexes(
                 &mut sagas,
                 &mut indexes,
@@ -1952,7 +1952,7 @@ impl CrossChainSagaStore {
         else {
             return Err(BridgeError::SagaNotFound(saga_id));
         };
-        let saga: SagaRecord = serde_json::from_slice(guard.value())
+        let saga = fast_json::decode_saga_record(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
         build_verified_live_boundary_envelope(
             &saga,
@@ -2153,7 +2153,7 @@ impl CrossChainSagaStore {
                     attestation,
                     now_unix_secs,
                 )?;
-                let claim_bytes = serialize_json(&record)?;
+                let claim_bytes = serialize_json(&record);
                 staged.push((
                     saga.saga_id,
                     claim_bytes,
@@ -2402,7 +2402,7 @@ impl CrossChainSagaStore {
                     stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
                     stored.bound_nonces = Vec::from(auth.nonces.as_slice());
                     stored.envelopes_authenticated = true;
-                    staged.push((saga_id, serialize_json(&stored)?));
+                    staged.push((saga_id, serialize_json(&stored)));
                 } else if !stored.matches_authenticated_tx_hashes(&auth.tx_hashes) {
                     return Err(BridgeError::ApprovalInvalid {
                         saga_id,
@@ -2558,7 +2558,7 @@ impl CrossChainSagaStore {
                     });
                 };
                 slot.push(replacement_tx_hash);
-                staged.push((saga_id, serialize_json(&stored)?));
+                staged.push((saga_id, serialize_json(&stored)));
             }
             for (saga_id, bytes) in &staged {
                 claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
@@ -2645,7 +2645,7 @@ impl CrossChainSagaStore {
                     stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
                     stored.bound_nonces = Vec::from(auth.nonces.as_slice());
                     stored.envelopes_authenticated = true;
-                    staged.push((saga_id, serialize_json(&stored)?));
+                    staged.push((saga_id, serialize_json(&stored)));
                 } else {
                     let mut validated = validate_legacy_reauth_claim_record(
                         &saga,
@@ -2665,7 +2665,7 @@ impl CrossChainSagaStore {
                     if !validated.envelopes_authenticated || validated.bound_nonces.is_empty() {
                         validated.envelopes_authenticated = true;
                         validated.bound_nonces = Vec::from(auth.nonces.as_slice());
-                        staged.push((saga_id, serialize_json(&validated)?));
+                        staged.push((saga_id, serialize_json(&validated)));
                     }
                 }
             }
@@ -2736,7 +2736,7 @@ impl CrossChainSagaStore {
                 false
             } else {
                 stored.envelopes_authenticated = true;
-                let bytes = serialize_json(&stored)?;
+                let bytes = serialize_json(&stored);
                 claims.insert(&saga_id.0, bytes.as_slice()).map_err(|e| {
                     BridgeError::Storage(format!(
                         "submission_claims reauthentication insert failed: {e}"
@@ -2955,7 +2955,7 @@ impl CrossChainSagaStore {
         else {
             return Ok(None);
         };
-        let rec = serde_json::from_slice(guard.value())
+        let rec = fast_json::decode_submission_claim(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
         Ok(Some(rec))
     }
@@ -3018,7 +3018,7 @@ impl CrossChainSagaStore {
             rec.state = SagaState::RecoverableCustodyHold;
             rec.status_note = Some(note);
             rec.updated_at_unix_secs = now_unix_secs;
-            let bytes = serialize_json(&rec)?;
+            let bytes = serialize_json(&rec);
             put_saga_and_sync_indexes(
                 &mut sagas,
                 &mut indexes,
@@ -3142,7 +3142,7 @@ impl CrossChainSagaStore {
             saga.state = SagaState::Settled;
             saga.updated_at_unix_secs = now_unix_secs;
 
-            let saga_bytes = serialize_json(&saga)?;
+            let saga_bytes = serialize_json(&saga);
             put_saga_and_sync_indexes(
                 &mut sagas,
                 &mut indexes,
@@ -3254,7 +3254,7 @@ impl CrossChainSagaStore {
             saga.state = SagaState::RecoverableCustodyHold;
             saga.status_note = Some(note);
             saga.updated_at_unix_secs = now_unix_secs;
-            let saga_bytes = serialize_json(&saga)?;
+            let saga_bytes = serialize_json(&saga);
             put_saga_and_sync_indexes(
                 &mut sagas,
                 &mut indexes,
@@ -3305,7 +3305,7 @@ impl CrossChainSagaStore {
         else {
             return Err(BridgeError::SagaNotFound(saga_id));
         };
-        let saga: SagaRecord = serde_json::from_slice(guard.value())
+        let saga = fast_json::decode_saga_record(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
         let arrival_blk = saga.dst_block_number.unwrap_or(0);
         let (_, claim) =
@@ -3339,7 +3339,7 @@ impl CrossChainSagaStore {
         else {
             return Ok(None);
         };
-        let rec = serde_json::from_slice(guard.value())
+        let rec = fast_json::decode_saga_record(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
         Ok(Some(rec))
     }
@@ -3366,7 +3366,7 @@ impl CrossChainSagaStore {
         else {
             return Ok(None);
         };
-        let rec = serde_json::from_slice(guard.value())
+        let rec = fast_json::decode_receipt_reservation(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
         Ok(Some(rec))
     }
@@ -3389,7 +3389,13 @@ impl CrossChainSagaStore {
             .open_table(ACTIVE_SAGAS_INDEX)
             .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
 
-        let mut out = Vec::new();
+        let active_len = active_index
+            .len()
+            .map_err(|e| BridgeError::Storage(format!("active_sagas_index len failed: {e}")))?;
+        let mut out = Vec::with_capacity(usize::try_from(active_len).unwrap_or(0));
+        if active_len == 0 {
+            return Ok(out);
+        }
         for row in active_index
             .iter()
             .map_err(|e| BridgeError::Storage(format!("active_sagas_index iter failed: {e}")))?
@@ -3405,7 +3411,7 @@ impl CrossChainSagaStore {
                     "active_sagas_index references missing saga {saga_id}"
                 )));
             };
-            let rec: SagaRecord = serde_json::from_slice(guard.value())
+            let rec = fast_json::decode_saga_record(guard.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
             if !rec.state.is_terminal_or_custody_safe() {
                 out.push(rec);
@@ -3464,7 +3470,7 @@ impl CrossChainSagaStore {
             let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
             computed_fp_lo ^= row_lo;
             computed_fp_hi ^= row_hi;
-            let rec: SagaRecord = serde_json::from_slice(v.value())
+            let rec = fast_json::decode_saga_record(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt saga: {e}")))?;
             if !rec.state.is_strictly_terminal() {
                 let _ = expected_live_fps.insert(rec.saga_id, row_lo);
@@ -3480,7 +3486,7 @@ impl CrossChainSagaStore {
         {
             let (_k, v) =
                 row.map_err(|e| BridgeError::Storage(format!("receipt_res row error: {e}")))?;
-            let rec: ReceiptReservationRecord = serde_json::from_slice(v.value())
+            let rec = fast_json::decode_receipt_reservation(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res: {e}")))?;
             audit_receipt_row(&rec, &sagas)?;
             receipts.push((
@@ -3500,7 +3506,7 @@ impl CrossChainSagaStore {
         {
             let (_k, v) =
                 row.map_err(|e| BridgeError::Storage(format!("submission_claims row error: {e}")))?;
-            let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(v.value())
+            let claim = fast_json::decode_submission_claim(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims: {e}")))?;
             audit_submission_claim_row(&claim, &sagas)?;
             claims_count = claims_count.saturating_add(1);
@@ -3539,7 +3545,7 @@ impl CrossChainSagaStore {
             let mut rec = load_saga_from_table(&sagas, saga_id)?;
             let prev = (rec.boundary_id, rec.state);
             f(&mut rec)?;
-            let bytes = serialize_json(&rec)?;
+            let bytes = serialize_json(&rec);
             put_saga_and_sync_indexes(
                 &mut sagas,
                 &mut indexes,
@@ -3877,7 +3883,7 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
         let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
         fp_lo ^= row_lo;
         fp_hi ^= row_hi;
-        let rec: SagaRecord = serde_json::from_slice(v.value()).map_err(|e| {
+        let rec = fast_json::decode_saga_record(v.value()).map_err(|e| {
             BridgeError::Storage(format!("corrupt saga record during backfill: {e}"))
         })?;
         sync_saga_indexes(
@@ -3994,7 +4000,7 @@ where
     else {
         return Err(BridgeError::SagaNotFound(saga_id));
     };
-    let saga: SagaRecord = serde_json::from_slice(saga_guard.value())
+    let saga = fast_json::decode_saga_record(saga_guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
 
     let Some(claim_guard) = claims
@@ -4006,7 +4012,7 @@ where
             detail: Cow::Borrowed("no active submission claim found in store for saga"),
         });
     };
-    let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(claim_guard.value())
+    let claim = fast_json::decode_submission_claim(claim_guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
 
     validate_active_submission_claim(
@@ -4033,59 +4039,73 @@ where
     A: ReadableTable<&'static [u8; 32], ()>,
     L: ReadableTable<&'static [u8; 32], u64>,
 {
-    let mut expected_active: BTreeSet<B256> = BTreeSet::new();
-    let mut expected_by_boundary: BTreeMap<(u32, [u8; 32]), u8> = BTreeMap::new();
-    for (saga_id, saga) in sagas {
-        if !saga.state.is_terminal_or_custody_safe() {
-            let _ = expected_active.insert(*saga_id);
-            let _ = expected_by_boundary
-                .insert((saga.boundary_id.0, saga_id.0), saga_state_tag(saga.state));
+    let mut expected_by_boundary: Vec<((u32, [u8; 32]), u8)> = Vec::with_capacity(sagas.len());
+    {
+        let mut expected_active_iter = sagas
+            .iter()
+            .filter(|(_, saga)| !saga.state.is_terminal_or_custody_safe())
+            .inspect(|(saga_id, saga)| {
+                expected_by_boundary
+                    .push(((saga.boundary_id.0, saga_id.0), saga_state_tag(saga.state)));
+            })
+            .map(|(saga_id, _)| *saga_id);
+
+        for row in active_tbl
+            .iter()
+            .map_err(|e| BridgeError::Storage(format!("active_sagas_index iter failed: {e}")))?
+        {
+            let (k, _v) = row
+                .map_err(|e| BridgeError::Storage(format!("active_sagas_index row error: {e}")))?;
+            if expected_active_iter.next() != Some(B256::from(*k.value())) {
+                return Err(BridgeError::Storage(String::from(
+                    "active_sagas_index disagrees with non-terminal bridge_sagas rows",
+                )));
+            }
+        }
+        if expected_active_iter.next().is_some() {
+            return Err(BridgeError::Storage(String::from(
+                "active_sagas_index disagrees with non-terminal bridge_sagas rows",
+            )));
         }
     }
 
-    let mut actual_active: BTreeSet<B256> = BTreeSet::new();
-    for row in active_tbl
-        .iter()
-        .map_err(|e| BridgeError::Storage(format!("active_sagas_index iter failed: {e}")))?
-    {
-        let (k, _v) =
-            row.map_err(|e| BridgeError::Storage(format!("active_sagas_index row error: {e}")))?;
-        let _ = actual_active.insert(B256::from(*k.value()));
-    }
-    if actual_active != expected_active {
-        return Err(BridgeError::Storage(
-            "active_sagas_index disagrees with non-terminal bridge_sagas rows".to_owned(),
-        ));
-    }
-
-    let mut actual_by_boundary: BTreeMap<(u32, [u8; 32]), u8> = BTreeMap::new();
+    expected_by_boundary.sort_unstable_by_key(|&(k, _)| k);
+    let mut expected_boundary_iter = expected_by_boundary.into_iter();
     for row in by_boundary_tbl
         .iter()
         .map_err(|e| BridgeError::Storage(format!("saga_by_boundary iter failed: {e}")))?
     {
         let (k, v) =
             row.map_err(|e| BridgeError::Storage(format!("saga_by_boundary row error: {e}")))?;
-        let _ = actual_by_boundary.insert(k.value(), v.value());
+        if expected_boundary_iter.next() != Some((k.value(), v.value())) {
+            return Err(BridgeError::Storage(String::from(
+                "saga_by_boundary disagrees with active bridge_sagas rows",
+            )));
+        }
     }
-    if actual_by_boundary != expected_by_boundary {
-        return Err(BridgeError::Storage(
-            "saga_by_boundary disagrees with active bridge_sagas rows".to_owned(),
-        ));
+    if expected_boundary_iter.next().is_some() {
+        return Err(BridgeError::Storage(String::from(
+            "saga_by_boundary disagrees with active bridge_sagas rows",
+        )));
     }
 
-    let mut actual_live_fps: BTreeMap<B256, u64> = BTreeMap::new();
+    let mut expected_live_iter = expected_live_fps.iter();
     for row in live_fp_tbl
         .iter()
         .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index iter failed: {e}")))?
     {
         let (k, v) =
             row.map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index row error: {e}")))?;
-        let _ = actual_live_fps.insert(B256::from(*k.value()), v.value());
+        if expected_live_iter.next() != Some((&B256::from(*k.value()), &v.value())) {
+            return Err(BridgeError::Storage(String::from(
+                "live_sagas_fp_index disagrees with live/resumable bridge_sagas rows",
+            )));
+        }
     }
-    if actual_live_fps != *expected_live_fps {
-        return Err(BridgeError::Storage(
-            "live_sagas_fp_index disagrees with live/resumable bridge_sagas rows".to_owned(),
-        ));
+    if expected_live_iter.next().is_some() {
+        return Err(BridgeError::Storage(String::from(
+            "live_sagas_fp_index disagrees with live/resumable bridge_sagas rows",
+        )));
     }
 
     Ok(())
@@ -4130,24 +4150,21 @@ where
     Ok(())
 }
 
-fn serialize_json<T: Serialize>(val: &T) -> Result<Vec<u8>, BridgeError> {
-    serde_json::to_vec(val).map_err(|e| BridgeError::Storage(format!("serialize failed: {e}")))
+fn serialize_json<T: fast_json::FastJsonEncode>(val: &T) -> Vec<u8> {
+    val.encode_fast_json()
 }
 
 fn load_saga_from_table(
     table: &redb::Table<'_, &[u8; 32], &[u8]>,
     saga_id: B256,
 ) -> Result<SagaRecord, BridgeError> {
-    let bytes = {
-        let Some(guard) = table
-            .get(&saga_id.0)
-            .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
-        else {
-            return Err(BridgeError::SagaNotFound(saga_id));
-        };
-        guard.value().to_vec()
+    let Some(guard) = table
+        .get(&saga_id.0)
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
+    else {
+        return Err(BridgeError::SagaNotFound(saga_id));
     };
-    serde_json::from_slice(&bytes)
+    fast_json::decode_saga_record(guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))
 }
 
@@ -4167,7 +4184,7 @@ where
             "global receipt_res missing key {receipt_key}"
         )));
     };
-    let rec: ReceiptReservationRecord = serde_json::from_slice(guard.value())
+    let rec = fast_json::decode_receipt_reservation(guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
     if rec.owner_saga_id != expected_owner || rec.claim_count != 1 {
         return Err(BridgeError::IllegalSagaTransition {
@@ -4178,6 +4195,628 @@ where
         });
     }
     Ok(())
+}
+
+/// Zero-DOM single-pass canonical JSON encoder & decoder for durable `redb` rows
+/// ([`SagaRecord`], [`ReceiptReservationRecord`], and [`ActiveSubmissionClaimRecord`]).
+///
+/// Encoding is 100% byte-for-byte identical to `serde_json::to_vec` in a single pre-sized
+/// allocation. Decoding parses canonical compact rows directly with zero intermediate DOM or hex
+/// allocations and falls back seamlessly to `serde_json::from_slice` on any legacy, pretty-printed,
+/// reordered, escaped, or malformed input.
+mod fast_json {
+    use std::fmt::{self, Write as _};
+
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId};
+    use serde::de::DeserializeOwned;
+
+    use super::{
+        ActiveSubmissionClaimRecord, BridgeProtocol, PostAsyncApprovalRecord,
+        ReceiptReservationRecord, SagaRecord, SagaState, SourceBridgeCorrelationId,
+    };
+
+    pub(super) trait FastJsonEncode: JsonField {
+        fn encode_capacity(&self) -> usize;
+
+        fn encode_fast_json(&self) -> Vec<u8> {
+            let mut w = Writer(Vec::with_capacity(self.encode_capacity()));
+            self.write_json(&mut w);
+            w.0
+        }
+    }
+
+    impl FastJsonEncode for SagaRecord {
+        fn encode_capacity(&self) -> usize {
+            let extra = self
+                .status_note
+                .as_deref()
+                .map_or(4, |s| s.len().saturating_add(8));
+            3_072usize.saturating_add(extra)
+        }
+    }
+
+    impl FastJsonEncode for ReceiptReservationRecord {
+        fn encode_capacity(&self) -> usize {
+            512
+        }
+    }
+
+    impl FastJsonEncode for ActiveSubmissionClaimRecord {
+        fn encode_capacity(&self) -> usize {
+            let repl: usize = self.bound_replacement_tx_hashes.iter().map(Vec::len).sum();
+            1_408usize
+                .saturating_add(self.bound_tx_hashes.len().saturating_mul(69))
+                .saturating_add(self.bound_nonces.len().saturating_mul(21))
+                .saturating_add(self.bound_replacement_tx_hashes.len().saturating_mul(3))
+                .saturating_add(repl.saturating_mul(69))
+        }
+    }
+
+    pub(super) fn decode_saga_record(bytes: &[u8]) -> Result<SagaRecord, serde_json::Error> {
+        decode_json(bytes)
+    }
+
+    pub(super) fn decode_receipt_reservation(
+        bytes: &[u8],
+    ) -> Result<ReceiptReservationRecord, serde_json::Error> {
+        decode_json(bytes)
+    }
+
+    pub(super) fn decode_submission_claim(
+        bytes: &[u8],
+    ) -> Result<ActiveSubmissionClaimRecord, serde_json::Error> {
+        decode_json(bytes)
+    }
+
+    #[inline]
+    pub(super) fn try_decode_exact<T: JsonField>(bytes: &[u8]) -> Option<T> {
+        let mut c = Cursor(bytes);
+        let val = T::read_json(&mut c)?;
+        c.0.is_empty().then_some(val)
+    }
+
+    #[inline]
+    fn decode_json<T: JsonField + DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+        if let Some(val) = try_decode_exact(bytes) {
+            return Ok(val);
+        }
+        decode_json_fallback(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_json_fallback<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+
+    struct StackStr64([u8; 64], usize);
+
+    impl fmt::Write for StackStr64 {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let end = self.1.checked_add(s.len()).ok_or(fmt::Error)?;
+            self.0
+                .get_mut(self.1..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(s.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+
+    pub(super) struct Writer(Vec<u8>);
+
+    impl Writer {
+        #[inline]
+        fn raw(&mut self, lit: &[u8]) {
+            self.0.extend_from_slice(lit);
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn push_escaped_str_bytes(&mut self, bytes: &[u8]) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for &b in bytes {
+                match b {
+                    b'"' => self.raw(b"\\\""),
+                    b'\\' => self.raw(b"\\\\"),
+                    0x08 => self.raw(b"\\b"),
+                    0x0C => self.raw(b"\\f"),
+                    b'\n' => self.raw(b"\\n"),
+                    b'\r' => self.raw(b"\\r"),
+                    b'\t' => self.raw(b"\\t"),
+                    0x00..=0x1F => {
+                        self.raw(b"\\u00");
+                        self.0
+                            .push(HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'));
+                        self.0
+                            .push(HEX.get(usize::from(b & 0x0F)).copied().unwrap_or(b'0'));
+                    }
+                    _ => self.0.push(b),
+                }
+            }
+        }
+    }
+
+    pub(super) struct Cursor<'a>(&'a [u8]);
+
+    impl<'a> Cursor<'a> {
+        #[inline]
+        fn eat(&mut self, lit: &[u8]) -> Option<()> {
+            self.0 = self.0.strip_prefix(lit)?;
+            Some(())
+        }
+
+        #[inline]
+        fn read_fixed_hex<const N: usize>(&mut self) -> Option<[u8; N]> {
+            self.eat(b"\"0x")?;
+            let (hex_part, after) = self.0.split_at_checked(N.saturating_mul(2))?;
+            let tail = after.strip_prefix(b"\"")?;
+            let mut buf = [0u8; N];
+            alloy_primitives::hex::decode_to_slice(hex_part, &mut buf).ok()?;
+            self.0 = tail;
+            Some(buf)
+        }
+
+        #[inline]
+        fn read_plain_str_slice(&mut self) -> Option<&'a str> {
+            self.eat(b"\"")?;
+            for (idx, &b) in self.0.iter().enumerate() {
+                if b == b'"' {
+                    let text = str::from_utf8(self.0.get(..idx)?).ok()?;
+                    self.0 = self.0.get(idx.saturating_add(1)..)?;
+                    return Some(text);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn parse_hex_nibble_lower(ch: u8) -> Option<u64> {
+        match ch {
+            b'0'..=b'9' => Some(u64::from(ch.wrapping_sub(b'0'))),
+            b'a'..=b'f' => Some(u64::from(ch.wrapping_sub(b'a').wrapping_add(10))),
+            _ => None,
+        }
+    }
+
+    pub(super) trait JsonField: Sized {
+        fn write_json(&self, w: &mut Writer);
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self>;
+    }
+
+    impl JsonField for bool {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            w.raw(if *self { b"true" } else { b"false" });
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            if let Some(rest) = c.0.strip_prefix(b"true") {
+                c.0 = rest;
+                Some(true)
+            } else if let Some(rest) = c.0.strip_prefix(b"false") {
+                c.0 = rest;
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl JsonField for u64 {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            let mut val = *self;
+            let mut buf = [0u8; 20];
+            let mut pos = buf.len();
+            loop {
+                pos = pos.saturating_sub(1);
+                if let Some(slot) = buf.get_mut(pos) {
+                    let [low, ..] = (val % 10).to_le_bytes();
+                    *slot = b'0'.wrapping_add(low);
+                }
+                val /= 10;
+                if val == 0 {
+                    break;
+                }
+            }
+            if let Some(slice) = buf.get(pos..) {
+                w.raw(slice);
+            }
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            let (&first, mut rest) = c.0.split_first()?;
+            if first == b'0' {
+                if rest.first().is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                c.0 = rest;
+                return Some(0);
+            }
+            if !matches!(first, b'1'..=b'9') {
+                return None;
+            }
+            let mut acc = Self::from(first.wrapping_sub(b'0'));
+            while let Some((&digit, tail)) = rest.split_first() {
+                if digit.is_ascii_digit() {
+                    acc = acc
+                        .checked_mul(10)?
+                        .checked_add(Self::from(digit.wrapping_sub(b'0')))?;
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            c.0 = rest;
+            Some(acc)
+        }
+    }
+
+    impl JsonField for u32 {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            u64::from(*self).write_json(w);
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            Self::try_from(u64::read_json(c)?).ok()
+        }
+    }
+
+    macro_rules! impl_json_fixed_hex {
+        ($ty:ty, $bytes:literal, $quoted:literal) => {
+            impl JsonField for $ty {
+                #[inline]
+                fn write_json(&self, w: &mut Writer) {
+                    const { assert!($quoted == $bytes * 2 + 4) };
+                    let mut buf = [0u8; $quoted];
+                    let [b0, b1, b2, hex @ .., end] = &mut buf;
+                    *b0 = b'"';
+                    *b1 = b'0';
+                    *b2 = b'x';
+                    *end = b'"';
+                    let _ = alloy_primitives::hex::encode_to_slice(self.as_slice(), hex);
+                    w.raw(&buf);
+                }
+
+                #[inline]
+                fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+                    c.read_fixed_hex::<$bytes>().map(Self::from)
+                }
+            }
+        };
+    }
+
+    impl_json_fixed_hex!(B256, 32, 68);
+    impl_json_fixed_hex!(Address, 20, 44);
+
+    impl JsonField for U256 {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            if self.is_zero() {
+                w.raw(b"\"0x0\"");
+                return;
+            }
+            let be = self.to_be_bytes::<32>();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(31);
+            let Some(nz) = be.get(first..) else { return };
+            let mut hex_buf = [0u8; 64];
+            if let Some(dst) = hex_buf.get_mut(..nz.len().saturating_mul(2)) {
+                let _ = alloy_primitives::hex::encode_to_slice(nz, dst);
+                let skip = usize::from(dst.first() == Some(&b'0'));
+                w.raw(b"\"0x");
+                if let Some(trimmed) = dst.get(skip..) {
+                    w.raw(trimmed);
+                }
+                w.0.push(b'"');
+            }
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            if let Some(rest) = c.0.strip_prefix(b"\"0x0\"") {
+                c.0 = rest;
+                return Some(Self::ZERO);
+            }
+            c.eat(b"\"0x")?;
+            let end = c.0.iter().position(|&b| b == b'"')?;
+            let hex_part = c.0.get(..end)?;
+            let tail = c.0.get(end.saturating_add(1)..)?;
+            if hex_part.is_empty() || hex_part.len() > 64 || hex_part.first() == Some(&b'0') {
+                return None;
+            }
+            let val = if hex_part.len() <= 16 {
+                let mut acc = 0u64;
+                for &ch in hex_part {
+                    acc = (acc << 4) | parse_hex_nibble_lower(ch)?;
+                }
+                Self::from(acc)
+            } else {
+                let (mut l0, mut l1, mut l2, mut l3) = (0u64, 0u64, 0u64, 0u64);
+                for &ch in hex_part {
+                    let nib = parse_hex_nibble_lower(ch)?;
+                    let (c0, c1, c2) = (l0 >> 60, l1 >> 60, l2 >> 60);
+                    l0 = (l0 << 4) | nib;
+                    l1 = (l1 << 4) | c0;
+                    l2 = (l2 << 4) | c1;
+                    l3 = (l3 << 4) | c2;
+                }
+                Self::from_limbs([l0, l1, l2, l3])
+            };
+            c.0 = tail;
+            Some(val)
+        }
+    }
+
+    impl JsonField for String {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            w.0.push(b'"');
+            let bytes = self.as_bytes();
+            if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                w.raw(bytes);
+            } else {
+                w.push_escaped_str_bytes(bytes);
+            }
+            w.0.push(b'"');
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            c.read_plain_str_slice().map(Self::from)
+        }
+    }
+
+    impl JsonField for AssetId {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            let mut s = StackStr64([0u8; 64], 0);
+            let _ = write!(&mut s, "{self}");
+            w.0.push(b'"');
+            if let Some(slice) = s.0.get(..s.1) {
+                w.raw(slice);
+            }
+            w.0.push(b'"');
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            Self::parse(c.read_plain_str_slice()?).ok()
+        }
+    }
+
+    macro_rules! impl_json_newtype {
+        ($ty:ty, $inner:ty) => {
+            impl JsonField for $ty {
+                #[inline]
+                fn write_json(&self, w: &mut Writer) {
+                    self.0.write_json(w);
+                }
+
+                #[inline]
+                fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+                    <$inner>::read_json(c).map(Self)
+                }
+            }
+        };
+    }
+
+    impl_json_newtype!(BoundaryId, u32);
+    impl_json_newtype!(ExecutionId, B256);
+
+    impl<T: JsonField> JsonField for Option<T> {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            match self {
+                Some(v) => v.write_json(w),
+                None => w.raw(b"null"),
+            }
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            if let Some(rest) = c.0.strip_prefix(b"null") {
+                c.0 = rest;
+                return Some(None);
+            }
+            T::read_json(c).map(Some)
+        }
+    }
+
+    impl<T: JsonField> JsonField for Vec<T> {
+        #[inline]
+        fn write_json(&self, w: &mut Writer) {
+            w.0.push(b'[');
+            for (idx, item) in self.iter().enumerate() {
+                if idx > 0 {
+                    w.0.push(b',');
+                }
+                item.write_json(w);
+            }
+            w.0.push(b']');
+        }
+
+        #[inline]
+        fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+            c.eat(b"[")?;
+            let mut out = Self::new();
+            if let Some(rest) = c.0.strip_prefix(b"]") {
+                c.0 = rest;
+                return Some(out);
+            }
+            loop {
+                out.push(T::read_json(c)?);
+                if let Some(rest) = c.0.strip_prefix(b",") {
+                    c.0 = rest;
+                } else {
+                    c.eat(b"]")?;
+                    return Some(out);
+                }
+            }
+        }
+    }
+
+    macro_rules! impl_json_corr_id {
+        ($($var:ident = $lit:literal),+ $(,)?) => {
+            impl JsonField for SourceBridgeCorrelationId {
+                #[inline]
+                fn write_json(&self, w: &mut Writer) {
+                    match *self {
+                        Self::AcrossDepositId(id) => {
+                            w.raw(b"{\"across_deposit_id\":");
+                            id.write_json(w);
+                        }
+                        $(Self::$var(h) => {
+                            w.raw(concat!("{\"", $lit, "\":").as_bytes());
+                            h.write_json(w);
+                        })+
+                    }
+                    w.0.push(b'}');
+                }
+
+                #[inline]
+                fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+                    let id = if let Some(rest) = c.0.strip_prefix(b"{\"across_deposit_id\":") {
+                        c.0 = rest;
+                        Self::AcrossDepositId(U256::read_json(c)?)
+                    } else {
+                        const TAGS: &[(&[u8], fn(B256) -> SourceBridgeCorrelationId)] = &[
+                            $((concat!("{\"", $lit, "\":").as_bytes(), SourceBridgeCorrelationId::$var),)+
+                        ];
+                        let mut ctor = None;
+                        for &(tag, f) in TAGS {
+                            if let Some(rest) = c.0.strip_prefix(tag) {
+                                c.0 = rest;
+                                ctor = Some(f);
+                                break;
+                            }
+                        }
+                        ctor?(B256::read_json(c)?)
+                    };
+                    c.eat(b"}")?;
+                    Some(id)
+                }
+            }
+        };
+    }
+
+    impl_json_corr_id! {
+        CctpMessageNonce = "cctp_message_nonce", StargateGuid = "stargate_guid",
+        CcipMessageId = "ccip_message_id", EverclearIntentId = "everclear_intent_id",
+        RelayRequestId = "relay_request_id", HyperlaneMessageId = "hyperlane_message_id",
+        SuperchainMessageHash = "superchain_message_hash",
+        OpStackMessageHash = "op_stack_message_hash",
+    }
+
+    macro_rules! impl_json_enum {
+        ($ty:ty => $($var:ident = $lit:literal),+ $(,)?) => {
+            impl JsonField for $ty {
+                #[inline]
+                fn write_json(&self, w: &mut Writer) {
+                    w.raw(match self {
+                        $(Self::$var => concat!("\"", $lit, "\"").as_bytes(),)+
+                    });
+                }
+
+                #[inline]
+                fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+                    $(
+                        if let Some(rest) = c.0.strip_prefix(concat!("\"", $lit, "\"").as_bytes()) {
+                            c.0 = rest;
+                            return Some(Self::$var);
+                        }
+                    )+
+                    None
+                }
+            }
+        };
+    }
+
+    impl_json_enum!(BridgeProtocol =>
+        AcrossV3 = "across_v3", CctpV2 = "cctp_v2", StargateV2 = "stargate_v2",
+        ChainlinkCcip = "chainlink_ccip", Everclear = "everclear", Relay = "relay",
+        Hyperlane = "hyperlane", SuperchainErc20 = "superchain_erc20",
+        NativeOpStack = "native_op_stack",
+    );
+    impl_json_enum!(Chain =>
+        EthereumMainnet = "mainnet", Base = "base", Optimism = "optimism", ArbitrumOne = "arbitrum",
+    );
+    impl_json_enum!(AsyncExecutionStrategy =>
+        ParallelPreAsync = "parallel_pre_async", SequentialSourceFirst = "sequential_source_first",
+    );
+    impl_json_enum!(SagaState =>
+        Created = "created", SourceBroadcasted = "source_broadcasted",
+        SourceConfirmed = "source_confirmed", SourceReorged = "source_reorged",
+        SourceFailed = "source_failed", TimeoutReconcile = "timeout_reconcile",
+        DestFillObserved = "dest_fill_observed", DestReorged = "dest_reorged",
+        CreditReserved = "credit_reserved", PostAsyncApproved = "post_async_approved",
+        Settled = "settled", Refunded = "refunded", DuplicateSuperseded = "duplicate_superseded",
+        NeedsManualRelay = "needs_manual_relay",
+        RecoverableCustodyHold = "recoverable_custody_hold",
+    );
+
+    macro_rules! impl_json_object {
+        ($ty:ty => $first:ident $(, $field:ident)* $(,)?) => {
+            impl JsonField for $ty {
+                fn write_json(&self, w: &mut Writer) {
+                    w.raw(concat!("{\"", stringify!($first), "\":").as_bytes());
+                    self.$first.write_json(w);
+                    $(
+                        w.raw(concat!(",\"", stringify!($field), "\":").as_bytes());
+                        self.$field.write_json(w);
+                    )*
+                    w.0.push(b'}');
+                }
+
+                fn read_json(c: &mut Cursor<'_>) -> Option<Self> {
+                    c.eat(concat!("{\"", stringify!($first), "\":").as_bytes())?;
+                    let $first = JsonField::read_json(c)?;
+                    $(
+                        c.eat(concat!(",\"", stringify!($field), "\":").as_bytes())?;
+                        let $field = JsonField::read_json(c)?;
+                    )*
+                    c.eat(b"}")?;
+                    Some(Self { $first $(, $field)* })
+                }
+            }
+        };
+    }
+
+    impl_json_object!(PostAsyncApprovalRecord =>
+        version, exec_id, spend_amt, expires_at_unix_secs, approved_at_unix_secs,
+    );
+    impl_json_object!(ReceiptReservationRecord =>
+        receipt_key, owner_saga_id, claim_count, protocol, dst_block_hash, dst_block_number,
+        verified_delivered_amount, reserved_at_unix_secs,
+    );
+    impl_json_object!(ActiveSubmissionClaimRecord =>
+        claim_id, saga_id, boundary_id, receipt_key, exec_id, expected_sender, total_bundle_txs,
+        sealed_bundle_digest, bound_tx_hashes, bound_nonces, bound_replacement_tx_hashes,
+        envelopes_authenticated, dst_asset, recipient, verified_delivered_amount,
+        approved_spend_amount, certified_debit_amount, simulation_outcome_digest, approval_version,
+        approval_expires_at_unix_secs, claimed_at_unix_secs, dst_block_hash, dst_block_number,
+    );
+    impl_json_object!(SagaRecord =>
+        schema_version, saga_id, boundary_id, protocol, strategy, pre_async_executed, src_chain,
+        dst_chain, sender, recipient, expected_src_emitter, expected_dst_asset,
+        expected_dst_emitter, expected_source_bridge_id, source_receipt_verified, amount_in,
+        min_amount_out, fill_deadline_unix_secs, sla_timeout_unix_secs, state, source_exec_id,
+        source_nonce_lease_digest, source_tx_hash, source_block_hash, source_block_number,
+        observed_receipt_key, observed_dst_block_hash, observed_dst_block_number,
+        reserved_receipt_key, reserve_count, verified_delivered_amount, dst_block_hash,
+        dst_block_number, superseded_by, post_async_approval, post_async_approval_version,
+        post_async_spent, post_async_tx_hash, post_async_block_hash, post_async_block_number,
+        refund_tx_hash, status_note, created_at_unix_secs, updated_at_unix_secs,
+    );
 }
 
 /// Validates an [`ArrivalVerificationRequest`] upfront against a durable [`SagaRecord`] BEFORE
@@ -4593,7 +5232,7 @@ where
                 "saga_by_boundary references missing saga {saga_id}"
             )));
         };
-        let saga: SagaRecord = serde_json::from_slice(guard.value())
+        let saga = fast_json::decode_saga_record(guard.value())
             .map_err(|e| BridgeError::Storage(format!("corrupt saga record: {e}")))?;
         if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
             if matched.is_some() {
@@ -4771,7 +5410,7 @@ where
     else {
         return Ok(None);
     };
-    let rec: ActiveSubmissionClaimRecord = serde_json::from_slice(guard.value())
+    let rec = fast_json::decode_submission_claim(guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims record: {e}")))?;
     Ok(Some(rec))
 }
@@ -5684,7 +6323,7 @@ fn stage_bound_claim_update(
         stored.bound_tx_hashes = Vec::from(authenticated_hashes);
         stored.bound_nonces = Vec::from(authenticated_nonces);
         stored.envelopes_authenticated = true;
-        Ok(Some(serialize_json(stored)?))
+        Ok(Some(serialize_json(stored)))
     } else if stored.bound_tx_hashes.as_slice() != authenticated_hashes {
         Err(BridgeError::ApprovalInvalid {
             saga_id: stored.saga_id,
@@ -5699,7 +6338,7 @@ fn stage_bound_claim_update(
         if stored.bound_nonces.is_empty() {
             stored.bound_nonces = Vec::from(authenticated_nonces);
         }
-        Ok(Some(serialize_json(stored)?))
+        Ok(Some(serialize_json(stored)))
     }
 }
 
@@ -6098,7 +6737,7 @@ fn load_optional_receipt_res(
     else {
         return Ok(None);
     };
-    let rec = serde_json::from_slice(guard.value())
+    let rec = fast_json::decode_receipt_reservation(guard.value())
         .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res record: {e}")))?;
     Ok(Some(rec))
 }
@@ -6150,7 +6789,7 @@ fn handle_existing_receipt_cas(
     saga.state = SagaState::DuplicateSuperseded;
     saga.superseded_by = Some(existing.owner_saga_id);
     saga.updated_at_unix_secs = now_unix_secs;
-    let saga_bytes = serialize_json(saga)?;
+    let saga_bytes = serialize_json(saga);
     put_saga_and_sync_indexes(sagas, indexes, Some(prev), saga, saga_bytes.as_slice())?;
     Ok(ReservationCasOutcome::SupersededBy {
         winner_saga_id: existing.owner_saga_id,
@@ -6202,7 +6841,7 @@ fn claim_vacant_receipt_cas(
         verified_delivered_amount: arrival.delivered_amount(),
         reserved_at_unix_secs: now_unix_secs,
     };
-    let res_bytes = serialize_json(&res_record)?;
+    let res_bytes = serialize_json(&res_record);
     receipt_res
         .insert(&arrival.receipt_key().0, res_bytes.as_slice())
         .map_err(|e| BridgeError::Storage(format!("receipt_res insert failed: {e}")))?;
@@ -6222,7 +6861,7 @@ fn claim_vacant_receipt_cas(
     saga.dst_block_hash = Some(arrival.dst_block_hash());
     saga.dst_block_number = Some(arrival.dst_block_number());
     saga.updated_at_unix_secs = now_unix_secs;
-    let saga_bytes = serialize_json(saga)?;
+    let saga_bytes = serialize_json(saga);
     put_saga_and_sync_indexes(sagas, indexes, Some(prev), saga, saga_bytes.as_slice())?;
 
     Ok(ReservationCasOutcome::Reserved(ReservationGrant {
@@ -6958,5 +7597,364 @@ mod rollback_drift_tests {
             .verify_live_post_async_boundary(boundary, exec_id, spend, 1_120)
             .expect("re-approved custody-hold saga must be found via rebuilt saga_by_boundary");
         assert_eq!(verified.saga_id, saga_id);
+    }
+}
+
+#[cfg(test)]
+mod fast_json_parity_tests {
+    use alloy_primitives::{Address, B256, U256, address};
+    use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId};
+    use serde_json::{Map, Value};
+
+    use super::{
+        ActiveSubmissionClaimRecord, BridgeProtocol, PostAsyncApprovalRecord,
+        ReceiptReservationRecord, SagaRecord, SagaState, SourceBridgeCorrelationId, fast_json,
+        fast_json::FastJsonEncode as _,
+    };
+
+    const ALL_STATES: [SagaState; 15] = [
+        SagaState::Created,
+        SagaState::SourceBroadcasted,
+        SagaState::SourceConfirmed,
+        SagaState::SourceReorged,
+        SagaState::SourceFailed,
+        SagaState::TimeoutReconcile,
+        SagaState::DestFillObserved,
+        SagaState::DestReorged,
+        SagaState::CreditReserved,
+        SagaState::PostAsyncApproved,
+        SagaState::Settled,
+        SagaState::Refunded,
+        SagaState::DuplicateSuperseded,
+        SagaState::NeedsManualRelay,
+        SagaState::RecoverableCustodyHold,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum FixtureKind {
+        Minimal,
+        Populated,
+    }
+
+    fn sample_saga(kind: FixtureKind) -> SagaRecord {
+        let populated = matches!(kind, FixtureKind::Populated);
+        let usdc_eth = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let usdc_base = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        SagaRecord {
+            schema_version: 2,
+            saga_id: B256::repeat_byte(0x11),
+            boundary_id: BoundaryId(7),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: if populated {
+                AsyncExecutionStrategy::SequentialSourceFirst
+            } else {
+                AsyncExecutionStrategy::ParallelPreAsync
+            },
+            pre_async_executed: populated,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: usdc_eth,
+            recipient: usdc_base,
+            expected_src_emitter: Address::repeat_byte(0x33),
+            expected_dst_asset: if populated {
+                AssetId::erc20(Chain::Base, usdc_base)
+            } else {
+                AssetId::native(Chain::EthereumMainnet)
+            },
+            expected_dst_emitter: Address::repeat_byte(0x55),
+            expected_source_bridge_id: populated.then_some(
+                SourceBridgeCorrelationId::AcrossDepositId(U256::from(0x0123_4567_89ab_cdef_u64)),
+            ),
+            source_receipt_verified: populated,
+            amount_in: if populated { U256::MAX } else { U256::ZERO },
+            min_amount_out: U256::from(0x0fu64),
+            fill_deadline_unix_secs: if populated { u64::MAX } else { 0 },
+            sla_timeout_unix_secs: 1_760_007_200,
+            state: SagaState::PostAsyncApproved,
+            source_exec_id: populated.then_some(ExecutionId(B256::repeat_byte(0x61))),
+            source_nonce_lease_digest: populated.then_some(B256::repeat_byte(0x62)),
+            source_tx_hash: populated.then_some(B256::repeat_byte(0x63)),
+            source_block_hash: populated.then_some(B256::repeat_byte(0x64)),
+            source_block_number: populated.then_some(21_000_001),
+            observed_receipt_key: populated.then_some(B256::repeat_byte(0x65)),
+            observed_dst_block_hash: populated.then_some(B256::repeat_byte(0x66)),
+            observed_dst_block_number: populated.then_some(25_000_002),
+            reserved_receipt_key: populated.then_some(B256::repeat_byte(0x67)),
+            reserve_count: u32::from(populated),
+            verified_delivered_amount: U256::from(0x10u64),
+            dst_block_hash: populated.then_some(B256::repeat_byte(0x68)),
+            dst_block_number: populated.then_some(25_000_003),
+            superseded_by: populated.then_some(B256::repeat_byte(0x69)),
+            post_async_approval: populated.then_some(PostAsyncApprovalRecord {
+                version: 3,
+                exec_id: ExecutionId(B256::repeat_byte(0x71)),
+                spend_amt: U256::from(4_990_000_000u64),
+                expires_at_unix_secs: 1_760_010_000,
+                approved_at_unix_secs: 1_760_001_000,
+            }),
+            post_async_approval_version: 3,
+            post_async_spent: U256::from_limbs([0, 0, 1, 0]),
+            post_async_tx_hash: populated.then_some(B256::repeat_byte(0x72)),
+            post_async_block_hash: populated.then_some(B256::repeat_byte(0x73)),
+            post_async_block_number: populated.then_some(25_000_004),
+            refund_tx_hash: populated.then_some(B256::repeat_byte(0x74)),
+            status_note: populated.then(|| String::from("settled clean")),
+            created_at_unix_secs: 1_760_000_000,
+            updated_at_unix_secs: 1_760_001_500,
+        }
+    }
+
+    #[test]
+    fn encode_and_decode_saga_record_parity_across_all_enums_u256_and_notes() {
+        let correlations = [
+            None,
+            Some(SourceBridgeCorrelationId::AcrossDepositId(U256::ZERO)),
+            Some(SourceBridgeCorrelationId::AcrossDepositId(U256::from(1u64))),
+            Some(SourceBridgeCorrelationId::AcrossDepositId(U256::from(
+                0x0fu64,
+            ))),
+            Some(SourceBridgeCorrelationId::AcrossDepositId(U256::from(
+                0x10u64,
+            ))),
+            Some(SourceBridgeCorrelationId::AcrossDepositId(U256::MAX)),
+            Some(SourceBridgeCorrelationId::CctpMessageNonce(
+                B256::repeat_byte(0xA1),
+            )),
+            Some(SourceBridgeCorrelationId::StargateGuid(B256::repeat_byte(
+                0xA2,
+            ))),
+            Some(SourceBridgeCorrelationId::CcipMessageId(B256::repeat_byte(
+                0xA3,
+            ))),
+            Some(SourceBridgeCorrelationId::EverclearIntentId(
+                B256::repeat_byte(0xA4),
+            )),
+            Some(SourceBridgeCorrelationId::RelayRequestId(
+                B256::repeat_byte(0xA5),
+            )),
+            Some(SourceBridgeCorrelationId::HyperlaneMessageId(
+                B256::repeat_byte(0xA6),
+            )),
+            Some(SourceBridgeCorrelationId::SuperchainMessageHash(
+                B256::repeat_byte(0xA7),
+            )),
+            Some(SourceBridgeCorrelationId::OpStackMessageHash(
+                B256::repeat_byte(0xA8),
+            )),
+        ];
+
+        for kind in [FixtureKind::Minimal, FixtureKind::Populated] {
+            for (idx, state) in ALL_STATES.iter().copied().enumerate() {
+                let mut rec = sample_saga(kind);
+                rec.state = state;
+                rec.protocol = BridgeProtocol::ALL
+                    .get(idx % BridgeProtocol::ALL.len())
+                    .copied()
+                    .expect("protocol index");
+                rec.src_chain = Chain::ALL
+                    .get(idx % Chain::ALL.len())
+                    .copied()
+                    .expect("src chain index");
+                rec.dst_chain = Chain::ALL
+                    .get(idx.saturating_add(1) % Chain::ALL.len())
+                    .copied()
+                    .expect("dst chain index");
+                rec.expected_source_bridge_id = correlations
+                    .get(idx % correlations.len())
+                    .copied()
+                    .expect("corr index");
+
+                let fast = rec.encode_fast_json();
+                let reference = serde_json::to_vec(&rec).expect("serde_json::to_vec");
+                assert_eq!(fast, reference, "encode mismatch for state={state:?}");
+                assert_eq!(
+                    fast_json::try_decode_exact::<SagaRecord>(&fast),
+                    Some(rec.clone()),
+                    "strict fast-path decode must succeed for canonical row"
+                );
+                assert_eq!(
+                    fast_json::decode_saga_record(&reference).expect("decode"),
+                    rec
+                );
+            }
+        }
+
+        let notes = [
+            "",
+            "plain ascii",
+            "utf8: € 🚀 日本語",
+            "quote \" slash \\ controls \x08\x0c\n\r\t\x00\x01\x1f\x7f",
+        ];
+        for note in notes {
+            let mut rec = sample_saga(FixtureKind::Populated);
+            rec.status_note = Some(String::from(note));
+            let fast = rec.encode_fast_json();
+            let reference = serde_json::to_vec(&rec).expect("serde_json::to_vec");
+            assert_eq!(fast, reference, "status_note encode mismatch for {note:?}");
+            assert_eq!(
+                fast_json::decode_saga_record(&fast).expect("decode status_note"),
+                rec
+            );
+        }
+    }
+
+    #[test]
+    fn encode_and_decode_receipt_and_claim_parity() {
+        for (idx, &protocol) in BridgeProtocol::ALL.iter().enumerate() {
+            let res = ReceiptReservationRecord {
+                receipt_key: B256::repeat_byte(0x21),
+                owner_saga_id: B256::repeat_byte(0x22),
+                claim_count: 1,
+                protocol,
+                dst_block_hash: B256::repeat_byte(0x23),
+                dst_block_number: u64::try_from(idx).unwrap_or(0),
+                verified_delivered_amount: match idx % 4 {
+                    0 => U256::ZERO,
+                    1 => U256::from(15u64),
+                    2 => U256::from(u64::MAX),
+                    _ => U256::MAX,
+                },
+                reserved_at_unix_secs: 1_760_000_000,
+            };
+            let fast = res.encode_fast_json();
+            let reference = serde_json::to_vec(&res).expect("serde_json receipt");
+            assert_eq!(fast, reference, "receipt mismatch for {protocol:?}");
+            assert_eq!(
+                fast_json::try_decode_exact::<ReceiptReservationRecord>(&fast),
+                Some(res)
+            );
+        }
+
+        for empty in [true, false] {
+            let claim = ActiveSubmissionClaimRecord {
+                claim_id: B256::repeat_byte(0xC1),
+                saga_id: B256::repeat_byte(0xC2),
+                boundary_id: BoundaryId(4),
+                receipt_key: B256::repeat_byte(0xC3),
+                exec_id: ExecutionId(B256::repeat_byte(0xC4)),
+                expected_sender: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                total_bundle_txs: if empty { 0 } else { 3 },
+                sealed_bundle_digest: B256::repeat_byte(0xC5),
+                bound_tx_hashes: if empty {
+                    Vec::new()
+                } else {
+                    vec![B256::repeat_byte(0xE1), B256::repeat_byte(0xE2)]
+                },
+                bound_nonces: if empty {
+                    Vec::new()
+                } else {
+                    vec![0, 1, u64::MAX]
+                },
+                bound_replacement_tx_hashes: if empty {
+                    Vec::new()
+                } else {
+                    vec![
+                        Vec::new(),
+                        vec![B256::repeat_byte(0xE3), B256::repeat_byte(0xE4)],
+                    ]
+                },
+                envelopes_authenticated: !empty,
+                dst_asset: AssetId::erc20(
+                    Chain::Base,
+                    address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+                ),
+                recipient: address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+                verified_delivered_amount: U256::MAX,
+                approved_spend_amount: U256::from(123_456u64),
+                certified_debit_amount: U256::ZERO,
+                simulation_outcome_digest: B256::repeat_byte(0xF1),
+                approval_version: 2,
+                approval_expires_at_unix_secs: 1_760_010_000,
+                claimed_at_unix_secs: 1_760_001_000,
+                dst_block_hash: B256::repeat_byte(0xF2),
+                dst_block_number: 25_123_456,
+            };
+            let fast = claim.encode_fast_json();
+            let reference = serde_json::to_vec(&claim).expect("serde_json claim");
+            assert_eq!(fast, reference, "claim mismatch for empty={empty}");
+            assert_eq!(
+                fast_json::try_decode_exact::<ActiveSubmissionClaimRecord>(&fast),
+                Some(claim)
+            );
+        }
+    }
+
+    #[test]
+    fn decode_fallback_matches_serde_json_on_legacy_reordered_and_malformed_inputs() {
+        let rec = sample_saga(FixtureKind::Populated);
+        let canonical = rec.encode_fast_json();
+        let pretty = serde_json::to_vec_pretty(&rec).expect("pretty");
+        let mut with_ws = canonical.clone();
+        with_ws.extend_from_slice(b" \n\t");
+        let mut with_trailing = canonical.clone();
+        with_trailing.extend_from_slice(b" garbage");
+
+        // Reordered keys.
+        let val = serde_json::to_value(&rec).expect("to_value");
+        let map = val.as_object().expect("expected object").clone();
+        let reversed: Map<String, Value> = map
+            .iter()
+            .rev()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let reordered = serde_json::to_vec(&Value::Object(reversed)).expect("reordered");
+
+        // Legacy v1 missing #[serde(default)] fields.
+        let mut legacy = map;
+        for key in [
+            "schema_version",
+            "expected_src_emitter",
+            "expected_dst_asset",
+            "expected_dst_emitter",
+            "expected_source_bridge_id",
+            "source_receipt_verified",
+        ] {
+            let _ = legacy.remove(key);
+        }
+        let legacy_bytes = serde_json::to_vec(&Value::Object(legacy)).expect("legacy");
+
+        // Leading-zero U256, leading-zero integer, bad checksum, truncated.
+        let canonical_str = String::from_utf8(canonical).expect("utf8");
+        let upper_u256 = canonical_str.replace("\"0x10\"", "\"0x0010\"").into_bytes();
+        let leading_zero_int = canonical_str
+            .replace("\"schema_version\":2", "\"schema_version\":02")
+            .into_bytes();
+        let bad_eip55 = canonical_str
+            .replace(
+                "833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            )
+            .into_bytes();
+        let truncated = canonical_str.as_bytes().get(..40).expect("prefix").to_vec();
+
+        let cases: &[(&str, &[u8])] = &[
+            ("pretty", &pretty),
+            ("trailing_ws", &with_ws),
+            ("trailing_garbage", &with_trailing),
+            ("reordered", &reordered),
+            ("legacy_v1", &legacy_bytes),
+            ("leading_zero_u256", &upper_u256),
+            ("leading_zero_int", &leading_zero_int),
+            ("bad_eip55", &bad_eip55),
+            ("truncated", &truncated),
+            ("empty", b""),
+        ];
+
+        for &(label, raw) in cases {
+            assert!(
+                fast_json::try_decode_exact::<SagaRecord>(raw).is_none(),
+                "case {label} must fall back instead of matching strict fast path"
+            );
+            let fast_res = fast_json::decode_saga_record(raw);
+            let ref_res: Result<SagaRecord, _> = serde_json::from_slice(raw);
+            assert_eq!(
+                fast_res.is_ok(),
+                ref_res.is_ok(),
+                "Ok/Err mismatch on case {label}: fast={fast_res:?} ref={ref_res:?}"
+            );
+            if let (Ok(a), Ok(b)) = (fast_res, ref_res) {
+                assert_eq!(a, b, "decoded value mismatch on case {label}");
+            }
+        }
     }
 }
