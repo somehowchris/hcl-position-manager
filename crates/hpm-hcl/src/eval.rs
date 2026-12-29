@@ -8,6 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher as _;
 use std::io::Write as _;
+use std::rc::Rc;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
 use bytes::Bytes;
@@ -1023,6 +1024,31 @@ impl ConstMapIndexCache {
     }
 }
 
+/// Frozen parameters of one template or module invocation. Scheduled blocks and deferred
+/// locals share this owner within a single compilation. No mutable access to the values is
+/// exposed, so even nested map buffers stay live and unchanged for every index lookup.
+/// Replacing the owner also replaces its indexes, even for identical names and map lengths.
+#[derive(Debug)]
+pub(crate) struct ParamBindings {
+    indexes: ConstMapIndexCache,
+    values: BTreeMap<String, TypedValue>,
+}
+
+impl ParamBindings {
+    pub(crate) fn shared(values: BTreeMap<String, TypedValue>) -> Option<Rc<Self>> {
+        (!values.is_empty()).then(|| {
+            Rc::new(Self {
+                indexes: ConstMapIndexCache::new(),
+                values,
+            })
+        })
+    }
+
+    pub(crate) const fn values(&self) -> &BTreeMap<String, TypedValue> {
+        &self.values
+    }
+}
+
 /// Lifetime-scoped caching origin for a borrowed binding or constant container.
 #[derive(Clone, Copy)]
 enum BindingOrigin<'a> {
@@ -1084,7 +1110,7 @@ pub(crate) struct EvalScope<'a> {
     action_output_index: Option<&'a ActionOutputIndex>,
     env_map_cache: Option<&'a ConstMapIndexCache>,
     call_map_cache: Option<&'a ConstMapIndexCache>,
-    base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+    base_overlay: Option<&'a ParamBindings>,
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
     workspace_owner: Option<Address>,
@@ -1116,7 +1142,7 @@ impl<'a> EvalScope<'a> {
     pub(crate) const fn with_context(
         env: &'a EvalEnv,
         action_output_index: &'a ActionOutputIndex,
-        base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+        base_overlay: Option<&'a ParamBindings>,
         active_prefix: Option<&'a str>,
         active_module_ns: Option<&'a str>,
     ) -> Self {
@@ -1341,9 +1367,9 @@ impl<'a> EvalScope<'a> {
             }
         }
         if let Some(active) = self.base_overlay
-            && let Some(v) = active.get(name)
+            && let Some(v) = active.values.get(name)
         {
-            return Some((BoundValue::Typed(v), self.call_origin()));
+            return Some((BoundValue::Typed(v), BindingOrigin::Cached(&active.indexes)));
         }
         self.env
             .bindings
@@ -10469,6 +10495,59 @@ mod compound_sweep_differential_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_scheduled_parameters_share_indexes_across_expressions() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let file = SourceFile::new(
+            FileId(0),
+            "probe.hcl",
+            "
+            locals {
+              table = { a=0,b=1,c=2,d=3,e=4,f=5,g=6,h=7,i=8,j=9,k=10,l=11,m=12,n=13,o=14,p=15 }
+              read = param.row.p
+              shadow = [for row in [param.row] : row.p]
+            }
+        ",
+        )
+        .expect("fixture");
+        let arena = crate::parse_source(&file).arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let expr = |name| arena.find_attr(block, name).expect("attribute").value;
+        let mut diags = DiagnosticEnvelope::new();
+        let mut env = EvalEnv::default();
+        let table =
+            eval_expr_in_scope(&arena, expr("table"), EvalScope::from_env(&env), &mut diags)
+                .expect("table");
+        env.bindings.insert("row".to_owned(), table);
+        let params = ParamBindings::shared(env.bindings.clone()).expect("parameters");
+        let actions = ActionOutputIndex::new();
+        let cache = ConstMapIndexCache::new();
+        let scope = EvalScope::with_context(&env, &actions, Some(&params), None, None)
+            .with_map_cache(&cache);
+        let mut eval = |name, scope| {
+            eval_expr_in_scope(&arena, expr(name), scope, &mut diags)
+                .expect("valid traversal")
+                .payload
+        };
+        let value = ConstValue::Uint256(U256::from(15));
+        let fallback = EvalScope::from_env(&env).with_map_cache(&cache);
+        assert_eq!(eval("read", fallback), EvalPayload::Const(value.clone()));
+        let shadow = scope.with_map(&env.bindings);
+        assert_eq!(eval("read", shadow), EvalPayload::Const(value.clone()));
+        assert_eq!(params.indexes.indexed_map_count(), 0);
+        for _ in 0..2 {
+            assert_eq!(eval("read", scope), EvalPayload::Const(value.clone()));
+            assert_eq!(
+                eval("shadow", scope),
+                EvalPayload::Const(ConstValue::List(vec![value.clone()]))
+            );
+            assert_eq!(params.indexes.indexed_map_count(), 1);
+        }
+        assert_eq!(cache.indexed_map_count(), 0);
+        assert!(!diags.has_errors(), "{diags:?}");
+    }
 
     #[test]
     fn indexed_map_lookup_matches_linear_scan_across_sizes_duplicates_and_asset_keys() {
