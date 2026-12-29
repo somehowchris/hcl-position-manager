@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use alloy_eips::eip2930::AccessList;
 use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
-use alloy_json_rpc::{RpcRecv, RpcSend};
+use alloy_json_rpc::{RequestPacket, RpcRecv, RpcSend};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U64, U256};
 use alloy_rpc_client::{RpcClient, Waiter};
 use alloy_rpc_types_eth::{
@@ -28,8 +28,12 @@ use hpm_domain::Chain;
 use serde::Deserialize;
 use tokio::runtime::{Handle as TokioHandle, Id as TokioRuntimeId};
 use tokio::sync::{Notify, OnceCell, Semaphore, watch};
+use tower::ServiceExt;
 use url::Url;
 
+mod code_batch;
+
+use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
@@ -3047,12 +3051,14 @@ impl ErpcClient {
         let block_id = header.eip1898_block_id();
 
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
-            let mut batch = client.new_batch();
-            let mut waiters = Vec::with_capacity(chunk.len());
-            for (key, _) in chunk.iter() {
-                let params = (key.address, block_id);
-                let waiter = batch
-                    .add_call::<_, AlloyBytes>(METHOD, &params)
+            // Alloy waiters discard errors with a null id. Read the packet on
+            // the same transport so a gateway-wide rejection isn't lost.
+            let mut batch = RequestPacket::with_capacity(chunk.len());
+            let mut slots = BTreeMap::new();
+            for (index, (key, _)) in chunk.iter().enumerate() {
+                let request = client
+                    .make_request(METHOD, (key.address, block_id))
+                    .serialize()
                     .map_err(|err| {
                         BatchChunkError::Rpc(RpcError::RpcCallFailed {
                             chain,
@@ -3060,7 +3066,8 @@ impl ErpcClient {
                             detail: format_error_chain(&err),
                         })
                     })?;
-                waiters.push(waiter);
+                slots.insert(request.id().clone(), index);
+                batch.push(request);
             }
 
             let send_res = {
@@ -3074,50 +3081,65 @@ impl ErpcClient {
                 else {
                     return Ok(CodeBatchOutcome::Stopped);
                 };
-                batch.send().await
+                client.transport().clone().oneshot(batch).await
             };
 
-            if let Err(err) = send_res {
-                let detail = format_error_chain(&err);
-                if let Some(kind) = classify_transient_transport_detail(
-                    RpcFailureLayer::from_alloy_error(&err),
-                    &detail,
-                ) {
-                    if call_budget.is_closed() {
+            let err = match send_res {
+                Err(err) => err,
+                Ok(packet) => {
+                    let replies = CodeBatchReplies::decode(header, &slots, &packet)?;
+                    drop(packet);
+                    drop(slots);
+                    return self
+                        .collect_code_batch_replies(
+                            header,
+                            chunk,
+                            replies,
+                            fallback_concurrency,
+                            call_budget,
+                        )
+                        .await
+                        .map(CodeBatchOutcome::Resolved);
+                }
+            };
+            // Inspect the gateway body before letting its HTTP status trigger
+            // retries, splits or a chain-wide switch to single reads.
+            let error = RpcError::RpcCallFailed {
+                chain,
+                method: METHOD,
+                detail: format_error_chain(&err),
+            }
+            .map_pinned_canonicality(chain, header.block_hash);
+            let RpcError::RpcCallFailed { ref detail, .. } = error else {
+                return Err(BatchChunkError::Rpc(error));
+            };
+            if is_terminal_code_failure(err.as_error_resp(), detail) {
+                return Err(BatchChunkError::Rpc(error));
+            }
+            if let Some(kind) =
+                classify_transient_transport_detail(RpcFailureLayer::from_alloy_error(&err), detail)
+            {
+                if call_budget.is_closed() {
+                    return Ok(CodeBatchOutcome::Stopped);
+                }
+                if attempt < MAX_TRANSIENT_READ_RETRIES {
+                    let delay = self.transient_retry_delay(kind, attempt);
+                    if !call_budget.wait_to_retry(delay).await {
                         return Ok(CodeBatchOutcome::Stopped);
                     }
-                    if attempt < MAX_TRANSIENT_READ_RETRIES {
-                        let delay = self.transient_retry_delay(kind, attempt);
-                        if !call_budget.wait_to_retry(delay).await {
-                            return Ok(CodeBatchOutcome::Stopped);
-                        }
-                        continue;
-                    }
-                    if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
-                        return Err(BatchChunkError::BatchUnsupported);
-                    }
+                    continue;
                 }
-                // A gateway can report a reorg in the body of a 413 or a rejected
-                // batch. Check the pin before interpreting status or size hints.
-                let error = RpcError::RpcCallFailed {
-                    chain,
-                    method: METHOD,
-                    detail,
+                if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                    return Err(BatchChunkError::BatchUnsupported);
                 }
-                .map_pinned_canonicality(chain, header.block_hash);
-                return Err(classify_batch_error(error));
             }
-
-            return self
-                .collect_code_batch_waiters(
-                    header,
-                    chunk,
-                    waiters,
-                    fallback_concurrency,
-                    call_budget,
-                )
-                .await
-                .map(CodeBatchOutcome::Resolved);
+            if is_batch_payload_limit(detail) || error.is_payload_limit() {
+                return Err(BatchChunkError::PayloadTooLarge);
+            }
+            if code_batch::rejects_batches(detail) {
+                return Err(BatchChunkError::BatchUnsupported);
+            }
+            return Err(BatchChunkError::Rpc(error));
         }
 
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
@@ -3127,77 +3149,37 @@ impl ErpcClient {
         }))
     }
 
-    async fn collect_code_batch_waiters(
+    async fn collect_code_batch_replies(
         &self,
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
-        waiters: Vec<Waiter<AlloyBytes>>,
+        replies: CodeBatchReplies,
         fallback_concurrency: usize,
         call_budget: &CodeBatchBudget,
     ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
-        const METHOD: &str = "eth_getCode";
         let chain = header.chain;
         let owned_chunk = core::mem::take(chunk);
         let mut resolved = Vec::with_capacity(owned_chunk.len());
         let mut single_fallbacks = Vec::new();
-        let mut outcome = None;
-
-        // A split or switch to singles is tentative until we've checked every
-        // item for a terminal error. A reorg still outranks the first such error.
-        for ((key, guard), waiter) in owned_chunk.into_iter().zip(waiters) {
-            let failed = matches!(outcome, Some(BatchChunkError::Rpc(_)));
-            match waiter.await {
-                Ok(_) if failed || call_budget.is_closed() => {}
-                Ok(code_bytes) => {
-                    let bytes = code_bytes.0;
-                    self.telemetry.inc_code_cache_misses();
-                    self.insert_cached_code(key, Bytes::clone(&bytes)).await;
-                    guard
-                        .finish(CodeFlightState::Ready(Bytes::clone(&bytes)))
-                        .await;
-                    resolved.push((key.address, bytes));
+        for ((key, guard), code) in owned_chunk.into_iter().zip(replies.codes) {
+            if let Some(bytes) = code {
+                if call_budget.is_closed() {
+                    continue;
                 }
-                Err(err) => {
-                    let rpc_err = RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail: format_error_chain(&err),
-                    }
-                    .map_pinned_canonicality(chain, header.block_hash);
-                    let RpcError::RpcCallFailed { ref detail, .. } = rpc_err else {
-                        return Err(BatchChunkError::Rpc(rpc_err));
-                    };
-                    if failed {
-                        continue;
-                    }
-                    // A revert reason can itself contain a batch or size marker.
-                    let retry = if detail.to_ascii_lowercase().contains("revert") {
-                        false
-                    } else if is_batch_payload_limit(detail) {
-                        outcome.get_or_insert(BatchChunkError::PayloadTooLarge);
-                        true
-                    } else if is_json_rpc_batch_unsupported_error(detail) {
-                        outcome.get_or_insert(BatchChunkError::BatchUnsupported);
-                        true
-                    } else {
-                        rpc_err.can_retry_pinned_read()
-                            || classify_transient_transport_detail(
-                                RpcFailureLayer::from_alloy_error(&err),
-                                detail,
-                            )
-                            .is_some()
-                    };
-                    if retry {
-                        single_fallbacks.push((key, guard));
-                    } else {
-                        outcome = Some(BatchChunkError::Rpc(rpc_err));
-                        guard.finish(CodeFlightState::Failed).await;
-                    }
-                }
+                self.telemetry.inc_code_cache_misses();
+                self.insert_cached_code(key, Bytes::clone(&bytes)).await;
+                guard
+                    .finish(CodeFlightState::Ready(Bytes::clone(&bytes)))
+                    .await;
+                resolved.push((key.address, bytes));
+            } else if matches!(replies.outcome, Some(BatchChunkError::Rpc(_))) {
+                guard.finish(CodeFlightState::Failed).await;
+            } else {
+                single_fallbacks.push((key, guard));
             }
         }
 
-        match outcome {
+        match replies.outcome {
             Some(BatchChunkError::Rpc(err)) => return Err(BatchChunkError::Rpc(err)),
             // Split wholly rejected arrays. For a partial reply, retain the
             // successes and recover only the missing entries as singles.
@@ -3295,6 +3277,14 @@ impl ErpcClient {
                 Err(error) => error,
             };
             let detail = format_error_chain(&error);
+            if is_terminal_code_failure(error.as_error_resp(), &detail) {
+                return Err(RpcError::RpcCallFailed {
+                    chain,
+                    method: METHOD,
+                    detail,
+                }
+                .map_pinned_canonicality(chain, header.block_hash));
+            }
             let delay = if let Some(delay) = self.read_retry_delay(
                 chain,
                 METHOD,
@@ -8199,6 +8189,33 @@ mod tests {
         assert_eq!(code.as_ref(), &[0x60, 0x01]);
         assert_eq!(count.load(Ordering::SeqCst), 8);
         assert_eq!(client.telemetry().code_cache_misses, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn code_batch_single_does_not_replay_a_revert_mentioning_header_lag() {
+        let chain = Chain::EthereumMainnet;
+        let attempt = AtomicUsize::new(0);
+        let (url, count) = spawn_unit_erpc(chain, move |id, _, _| {
+            let first = attempt.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    unit_rpc_error(&id, 3, "execution reverted: header not found")
+                } else {
+                    unit_rpc_result(&id, &json!("0x6001"))
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let err = client
+            .read_code_batch_single(&header, Address::ZERO, &super::CodeBatchBudget::new(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains("execution reverted"))
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
