@@ -2,6 +2,7 @@
 //! `/data/commands.json` via `clap::CommandFactory`, and deterministic `NO_COLOR=1` offline golden
 //! terminal snapshots (`apps/docs/docs/snippets/golden/*.txt`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -9,6 +10,7 @@ use std::path::Path;
 
 use alloy_primitives::bytes::Bytes;
 use alloy_primitives::{B256, U256, address};
+use clap::builder::StyledStr;
 use clap::{Arg, ArgAction, Command, CommandFactory as _};
 use hpm_cli::Cli;
 use hpm_cli::error::{EXIT_CODES, EXIT_POLICY_OR_RISK_BLOCK};
@@ -19,7 +21,9 @@ use hpm_cli::render_safety::{
     RequestedExecution, SafetyScreenGate, SafetyScreenProvenance, render_safety_screen,
 };
 use hpm_cli::rpc_bridge::BANNED_NON_RPC_HOSTS;
-use hpm_cli::workspace::{HpmProjectConfig, ResolvedBaseCurrency, WorkspaceRegistries};
+use hpm_cli::workspace::{
+    HpmProjectConfig, HpmRiskConfig, ResolvedBaseCurrency, WorkspaceRegistries,
+};
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, BlockRef, Chain, DualValuation, ExecutionTarget, FileId,
     FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId, ProgramId, SCHEMA_VERSION,
@@ -29,7 +33,6 @@ use hpm_domain::{
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, SealedTxEnvelope};
 use hpm_flow::{FlowDagArena, FlowPlanner, FlowPlannerConfig};
 use hpm_hcl::{CompileMode, CompileOptions, RenderTheme, compile_str, render_envelope};
-use serde_json::{Value, json};
 
 use super::{GeneratedFiles, SearchIndexing, insert_unique, mdx_escape_cell, page_frontmatter};
 
@@ -45,94 +48,254 @@ pub(super) fn generate(
     files: &mut GeneratedFiles,
 ) -> Result<Vec<String>, String> {
     let root_cmd = Cli::command();
-    let global_args: Vec<Value> = root_cmd
-        .get_arguments()
-        .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
-        .map(serialize_arg)
-        .collect();
+    let default_cfg = HpmProjectConfig::default();
 
-    let mut subcommand_names = Vec::new();
-    let mut subcommand_specs = Vec::new();
-
+    let mut subcommand_names = Vec::with_capacity(COMMAND_DOCS.len());
     for sub in root_cmd.get_subcommands() {
         let name = sub.get_name();
         if name == "help" {
             continue;
         }
         subcommand_names.push(name.to_owned());
-        subcommand_specs.push(serialize_command(sub));
         emit_subcommand_mdx(sub, files)?;
     }
 
-    let exit_codes_json: Vec<Value> = EXIT_CODES
-        .iter()
-        .map(|ec| {
-            json!({
-                "code": ec.code,
-                "name": ec.name,
-                "description": ec.description,
-            })
-        })
-        .collect();
-
-    let default_cfg = HpmProjectConfig::default();
-    let commands_doc = json!({
-        "schema_version": SCHEMA_VERSION,
-        "binary": root_cmd.get_name(),
-        "about": root_cmd.get_about().map_or_default(ToString::to_string),
-        "global_args": global_args,
-        "exit_codes": exit_codes_json,
-        "default_hpm_toml": default_cfg,
-        "banned_non_rpc_hosts": BANNED_NON_RPC_HOSTS,
-        "subcommands": subcommand_specs,
-    });
-
-    let mut commands_json = serde_json::to_string_pretty(&commands_doc)
-        .map_err(|e| format!("failed encoding commands.json: {e}"))?;
-    commands_json.push('\n');
-    files.insert(
-        String::from("docs/public/data/commands.json"),
-        commands_json,
-    );
-
+    emit_commands_json(&root_cmd, &default_cfg, files)?;
     emit_cli_index_mdx(&root_cmd, &subcommand_names, &default_cfg, files)?;
     emit_golden_snippets(workspace_root, regs, files)?;
 
     Ok(subcommand_names)
 }
 
-fn serialize_arg(arg: &Arg) -> Value {
-    let long = arg.get_long().map(|l| format!("--{l}"));
-    let short = arg.get_short().map(|s| format!("-{s}"));
-    let env = arg.get_env().map(|e| e.to_string_lossy().into_owned());
-    let defaults: Vec<String> = arg
-        .get_default_values()
-        .iter()
-        .map(|v| v.to_string_lossy().into_owned())
-        .collect();
-    let possible: Vec<String> = arg
-        .get_possible_values()
-        .into_iter()
-        .filter(|v| !v.is_hide_set())
-        .map(|v| v.get_name().to_owned())
-        .collect();
-
-    json!({
-        "id": arg.get_id().as_str(),
-        "positional": arg.is_positional(),
-        "short": short,
-        "long": long,
-        "required": arg.is_required_set(),
-        "global": arg.is_global_set(),
-        "env": env,
-        "defaults": defaults,
-        "possible_values": possible,
-        "help": arg.get_help().map_or_default(ToString::to_string),
-    })
+#[inline]
+fn push_indent(out: &mut String, spaces: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = spaces;
+    while rem > 0 {
+        let take = rem.min(SPACES.len());
+        if let Some(chunk) = SPACES.get(..take) {
+            out.push_str(chunk);
+        }
+        rem = rem.saturating_sub(take);
+    }
 }
 
-fn serialize_command(cmd: &Command) -> Value {
-    let args: Vec<Value> = cmd
+#[inline]
+fn push_json_str(out: &mut String, s: &str) -> Result<(), String> {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return Ok(());
+    }
+    let escaped =
+        serde_json::to_string(s).map_err(|e| format!("failed encoding commands.json: {e}"))?;
+    out.push_str(&escaped);
+    Ok(())
+}
+
+#[inline]
+fn push_json_styled(
+    out: &mut String,
+    styled: Option<&StyledStr>,
+    scratch: &mut String,
+) -> Result<(), String> {
+    let Some(s) = styled else {
+        out.push_str("\"\"");
+        return Ok(());
+    };
+    scratch.clear();
+    let _ = write!(scratch, "{s}");
+    push_json_str(out, scratch)
+}
+
+#[inline]
+fn push_json_opt_str(out: &mut String, opt: Option<&str>) -> Result<(), String> {
+    if let Some(s) = opt {
+        push_json_str(out, s)
+    } else {
+        out.push_str("null");
+        Ok(())
+    }
+}
+
+fn push_json_str_iter<'a>(
+    out: &mut String,
+    items: impl Iterator<Item = Cow<'a, str>>,
+    close_indent: usize,
+) -> Result<(), String> {
+    let mut iter = items.peekable();
+    if iter.peek().is_none() {
+        out.push_str("[]");
+        return Ok(());
+    }
+    let item_indent = close_indent.saturating_add(2);
+    out.push_str("[\n");
+    for (idx, item) in iter.enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        push_indent(out, item_indent);
+        push_json_str(out, item.as_ref())?;
+    }
+    out.push('\n');
+    push_indent(out, close_indent);
+    out.push(']');
+    Ok(())
+}
+
+fn push_json_default_cfg(out: &mut String, cfg: &HpmProjectConfig) -> Result<(), String> {
+    let HpmProjectConfig {
+        schema_version,
+        erpc_url,
+        chains,
+        base_currency,
+        default_backend,
+        async_strategy,
+        risk:
+            HpmRiskConfig {
+                max_slippage_bps,
+                inefficiency_warn_bps,
+                max_net_loss_block_bps,
+                require_verified_codehash,
+            },
+    } = cfg;
+    out.push_str("{\n    \"async_strategy\": ");
+    push_json_str(out, async_strategy)?;
+    out.push_str(",\n    \"base_currency\": ");
+    push_json_str(out, base_currency)?;
+    out.push_str(",\n    \"chains\": ");
+    push_json_str_iter(out, chains.iter().map(|c| Cow::Borrowed(c.as_str())), 4)?;
+    out.push_str(",\n    \"default_backend\": ");
+    push_json_str(out, default_backend)?;
+    out.push_str(",\n    \"erpc_url\": ");
+    push_json_str(out, erpc_url)?;
+    let _ = write!(
+        out,
+        ",\n    \"risk\": {{\n      \"inefficiency_warn_bps\": {inefficiency_warn_bps},\n      \"max_net_loss_block_bps\": {max_net_loss_block_bps},\n      \"max_slippage_bps\": {max_slippage_bps},\n      \"require_verified_codehash\": {require_verified_codehash}\n    }},\n    \"schema_version\": "
+    );
+    push_json_str(out, schema_version)?;
+    out.push_str("\n  }");
+    Ok(())
+}
+
+fn push_json_arg(
+    out: &mut String,
+    arg: &Arg,
+    indent: usize,
+    scratch: &mut String,
+) -> Result<(), String> {
+    let field_indent = indent.saturating_add(2);
+    push_indent(out, indent);
+    out.push_str("{\n");
+
+    push_indent(out, field_indent);
+    out.push_str("\"defaults\": ");
+    push_json_str_iter(
+        out,
+        arg.get_default_values().iter().map(|v| v.to_string_lossy()),
+        field_indent,
+    )?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"env\": ");
+    let env_cow = arg.get_env().map(std::ffi::OsStr::to_string_lossy);
+    push_json_opt_str(out, env_cow.as_deref())?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str(if arg.is_global_set() {
+        "\"global\": true,\n"
+    } else {
+        "\"global\": false,\n"
+    });
+
+    push_indent(out, field_indent);
+    out.push_str("\"help\": ");
+    push_json_styled(out, arg.get_help(), scratch)?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"id\": ");
+    push_json_str(out, arg.get_id().as_str())?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"long\": ");
+    if let Some(l) = arg.get_long() {
+        scratch.clear();
+        scratch.push_str("--");
+        scratch.push_str(l);
+        push_json_str(out, scratch)?;
+    } else {
+        out.push_str("null");
+    }
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str(if arg.is_positional() {
+        "\"positional\": true,\n"
+    } else {
+        "\"positional\": false,\n"
+    });
+
+    push_indent(out, field_indent);
+    out.push_str("\"possible_values\": ");
+    let possible_vals = arg.get_possible_values();
+    push_json_str_iter(
+        out,
+        possible_vals
+            .iter()
+            .filter(|v| !v.is_hide_set())
+            .map(|v| Cow::Borrowed(v.get_name())),
+        field_indent,
+    )?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str(if arg.is_required_set() {
+        "\"required\": true,\n"
+    } else {
+        "\"required\": false,\n"
+    });
+
+    push_indent(out, field_indent);
+    out.push_str("\"short\": ");
+    if let Some(s) = arg.get_short() {
+        scratch.clear();
+        scratch.push('-');
+        scratch.push(s);
+        push_json_str(out, scratch)?;
+    } else {
+        out.push_str("null");
+    }
+
+    out.push('\n');
+    push_indent(out, indent);
+    out.push('}');
+    Ok(())
+}
+
+fn push_json_command(
+    out: &mut String,
+    cmd: &Command,
+    indent: usize,
+    scratch: &mut String,
+) -> Result<(), String> {
+    let field_indent = indent.saturating_add(2);
+    let child_indent = indent.saturating_add(4);
+    push_indent(out, indent);
+    out.push_str("{\n");
+
+    push_indent(out, field_indent);
+    out.push_str("\"about\": ");
+    push_json_styled(out, cmd.get_about(), scratch)?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"args\": ");
+    let mut args = cmd
         .get_arguments()
         .filter(|a| {
             !a.is_hide_set()
@@ -140,20 +303,140 @@ fn serialize_command(cmd: &Command) -> Value {
                 && a.get_id() != "help"
                 && a.get_id() != "version"
         })
-        .map(serialize_arg)
-        .collect();
-    let subcommands: Vec<Value> = cmd
+        .peekable();
+    if args.peek().is_none() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (idx, arg) in args.enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            push_json_arg(out, arg, child_indent, scratch)?;
+        }
+        out.push('\n');
+        push_indent(out, field_indent);
+        out.push(']');
+    }
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"name\": ");
+    push_json_str(out, cmd.get_name())?;
+
+    out.push_str(",\n");
+    push_indent(out, field_indent);
+    out.push_str("\"subcommands\": ");
+    let mut subs = cmd
         .get_subcommands()
         .filter(|s| s.get_name() != "help")
-        .map(serialize_command)
-        .collect();
+        .peekable();
+    if subs.peek().is_none() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (idx, sub) in subs.enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            push_json_command(out, sub, child_indent, scratch)?;
+        }
+        out.push('\n');
+        push_indent(out, field_indent);
+        out.push(']');
+    }
 
-    json!({
-        "name": cmd.get_name(),
-        "about": cmd.get_about().map_or_default(ToString::to_string),
-        "args": args,
-        "subcommands": subcommands,
-    })
+    out.push('\n');
+    push_indent(out, indent);
+    out.push('}');
+    Ok(())
+}
+
+fn emit_commands_json(
+    root_cmd: &Command,
+    default_cfg: &HpmProjectConfig,
+    files: &mut GeneratedFiles,
+) -> Result<(), String> {
+    let mut out = String::with_capacity(48_000);
+    let mut scratch = String::with_capacity(256);
+    out.push_str("{\n  \"about\": ");
+    push_json_styled(&mut out, root_cmd.get_about(), &mut scratch)?;
+
+    out.push_str(",\n  \"banned_non_rpc_hosts\": ");
+    push_json_str_iter(
+        &mut out,
+        BANNED_NON_RPC_HOSTS.iter().map(|h| Cow::Borrowed(*h)),
+        2,
+    )?;
+
+    out.push_str(",\n  \"binary\": ");
+    push_json_str(&mut out, root_cmd.get_name())?;
+
+    out.push_str(",\n  \"default_hpm_toml\": ");
+    push_json_default_cfg(&mut out, default_cfg)?;
+
+    out.push_str(",\n  \"exit_codes\": ");
+    if EXIT_CODES.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (idx, ec) in EXIT_CODES.iter().enumerate() {
+            out.push_str(if idx > 0 { ",\n" } else { "" });
+            let _ = write!(
+                out,
+                "    {{\n      \"code\": {},\n      \"description\": ",
+                ec.code
+            );
+            push_json_str(&mut out, ec.description)?;
+            out.push_str(",\n      \"name\": ");
+            push_json_str(&mut out, ec.name)?;
+            out.push_str("\n    }");
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str(",\n  \"global_args\": ");
+    let mut global_args = root_cmd
+        .get_arguments()
+        .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
+        .peekable();
+    if global_args.peek().is_none() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (idx, arg) in global_args.enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            push_json_arg(&mut out, arg, 4, &mut scratch)?;
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str(",\n  \"schema_version\": ");
+    push_json_str(&mut out, SCHEMA_VERSION)?;
+
+    out.push_str(",\n  \"subcommands\": ");
+    let mut subs = root_cmd
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help")
+        .peekable();
+    if subs.peek().is_none() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (idx, sub) in subs.enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            push_json_command(&mut out, sub, 4, &mut scratch)?;
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str("\n}\n");
+    files.insert(String::from("docs/public/data/commands.json"), out);
+    Ok(())
 }
 
 /// Reader-facing summary of one `hpm` subcommand.
@@ -529,34 +812,63 @@ enum ArgScope {
     Subcommand,
 }
 
-fn value_name(arg: &Arg) -> String {
-    arg.get_value_names().and_then(<[_]>::first).map_or_else(
-        || arg.get_id().as_str().to_ascii_uppercase(),
-        |v| v.as_str().to_owned(),
-    )
-}
-
-/// The argument's name as a reader types it, without its value placeholder (`--backend`, `<FILE>`).
-fn arg_name(arg: &Arg) -> String {
-    if arg.is_positional() {
-        let vn = value_name(arg);
-        return if arg.is_required_set() {
-            format!("<{vn}>")
-        } else {
-            format!("[{vn}]")
-        };
+#[inline]
+fn push_mdx_escaped(out: &mut String, raw: &str) {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b'|' | b'\n' | b'\r' | b'<' | b'>' | b'{' | b'}'))
+    {
+        out.push_str(raw);
+        return;
     }
-    arg.get_long().map_or_else(
-        || arg.get_short().map_or_default(|s| format!("-{s}")),
-        |l| format!("--{l}"),
-    )
+    out.push_str(&mdx_escape_cell(raw));
 }
 
-/// The argument's table label: both forms for options with a short alias (`-c, --config`).
-fn arg_label(arg: &Arg) -> String {
-    match (arg.is_positional(), arg.get_short(), arg.get_long()) {
-        (false, Some(s), Some(l)) => format!("-{s}, --{l}"),
-        _ => arg_name(arg),
+#[inline]
+fn push_value_name(out: &mut String, arg: &Arg) {
+    if let Some(v) = arg.get_value_names().and_then(<[_]>::first) {
+        out.push_str(v.as_str());
+    } else {
+        for b in arg.get_id().as_str().bytes() {
+            out.push(char::from(b.to_ascii_uppercase()));
+        }
+    }
+}
+
+/// Appends the argument's name as a reader types it, without its value placeholder
+/// (`--backend`, `<FILE>`).
+#[inline]
+fn push_arg_name(out: &mut String, arg: &Arg) {
+    if arg.is_positional() {
+        let (open, close) = if arg.is_required_set() {
+            ('<', '>')
+        } else {
+            ('[', ']')
+        };
+        out.push(open);
+        push_value_name(out, arg);
+        out.push(close);
+        return;
+    }
+    if let Some(l) = arg.get_long() {
+        out.push_str("--");
+        out.push_str(l);
+    } else if let Some(s) = arg.get_short() {
+        out.push('-');
+        out.push(s);
+    }
+}
+
+/// Appends the argument's table label: both forms for options with a short alias (`-c, --config`).
+#[inline]
+fn push_arg_label(out: &mut String, arg: &Arg) {
+    if let (false, Some(s), Some(l)) = (arg.is_positional(), arg.get_short(), arg.get_long()) {
+        out.push('-');
+        out.push(s);
+        out.push_str(", --");
+        out.push_str(l);
+    } else {
+        push_arg_name(out, arg);
     }
 }
 
@@ -564,101 +876,116 @@ fn arg_label(arg: &Arg) -> String {
 ///
 /// Only `|` needs escaping there (GFM unescapes `\|` even inside code). MDX keeps code spans
 /// literal, so `<`, `{`, and entities must stay raw or they render as `&lt;` text.
-fn code_cell(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().saturating_add(2));
+#[inline]
+fn push_code_cell(out: &mut String, raw: &str) {
     out.push('`');
-    for ch in raw.chars() {
-        match ch {
-            '|' => out.push_str("\\|"),
-            '\n' | '\r' => out.push(' '),
-            other => out.push(other),
+    if raw.bytes().any(|b| matches!(b, b'|' | b'\n' | b'\r')) {
+        for ch in raw.chars() {
+            match ch {
+                '|' => out.push_str("\\|"),
+                '\n' | '\r' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+    } else {
+        out.push_str(raw);
+    }
+    out.push('`');
+}
+
+#[inline]
+fn push_arg_label_cell(out: &mut String, arg: &Arg, scratch: &mut String) {
+    scratch.clear();
+    push_arg_label(scratch, arg);
+    push_code_cell(out, scratch);
+}
+
+#[inline]
+fn push_default_values_clause(out: &mut String, arg: &Arg) {
+    let defaults = arg.get_default_values();
+    if defaults.is_empty() {
+        return;
+    }
+    out.push_str(" (default ");
+    for (idx, v) in defaults.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        match v.to_str() {
+            Some(s) => push_code_cell(out, s),
+            None => push_code_cell(out, &v.to_string_lossy()),
         }
     }
-    out.push('`');
-    out
+    out.push(')');
 }
 
-/// The default values of `arg` as one code span each, or `None` when it has no default.
-fn default_values(arg: &Arg) -> Option<String> {
-    let defaults = arg.get_default_values();
-    (!defaults.is_empty()).then(|| {
-        defaults
-            .iter()
-            .map(|v| code_cell(&v.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
-}
-
-/// The description for `arg`: its short text, then its accepted values after a colon (one code
-/// span per value, so no literal grows past a phone line), then "repeatable" for options that
-/// may be passed more than once.
-fn description_cell(command: &str, arg: &Arg) -> String {
-    let mut cell = arg_doc(command, arg.get_id().as_str()).map_or_else(
-        || mdx_escape_cell(&arg.get_help().map_or_default(ToString::to_string)),
-        |d| d.short.to_owned(),
-    );
-    let values = accepted_values(command, arg);
-    if !values.is_empty() {
-        let spans: Vec<String> = values.iter().map(|v| code_cell(v)).collect();
-        let _ = write!(cell, ": {}", spans.join(", "));
+/// Appends the description for `arg`: its short text, then its accepted values after a colon (one
+/// code span per value, so no literal grows past a phone line), then "repeatable" for options
+/// that may be passed more than once.
+fn push_description_cell(out: &mut String, arg: &Arg, doc: Option<&ArgDoc>, scratch: &mut String) {
+    let desc_start = out.len();
+    if let Some(d) = doc {
+        out.push_str(d.short);
+    } else if let Some(help) = arg.get_help() {
+        scratch.clear();
+        let _ = write!(scratch, "{help}");
+        push_mdx_escaped(out, scratch);
     }
-    if matches!(arg.get_action(), ArgAction::Append) && !cell.contains("repeatable") {
-        cell.push_str("; repeatable");
-    }
-    cell
-}
-
-/// Accepted values for `arg`: curated ones for free-form strings, else clap's possible values.
-/// Switches (`--json`) take no value, so their implicit `true`/`false` are never listed.
-fn accepted_values(command: &str, arg: &Arg) -> Vec<String> {
-    if let Some(d) = arg_doc(command, arg.get_id().as_str())
+    if let Some(d) = doc
         && !d.values.is_empty()
     {
-        return d.values.iter().map(|v| (*v).to_owned()).collect();
+        out.push_str(": ");
+        for (idx, v) in d.values.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            push_code_cell(out, v);
+        }
+    } else if arg.get_action().takes_values() {
+        let mut possible = arg
+            .get_possible_values()
+            .into_iter()
+            .filter(|v| !v.is_hide_set())
+            .peekable();
+        if possible.peek().is_some() {
+            out.push_str(": ");
+            for (idx, v) in possible.enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                push_code_cell(out, v.get_name());
+            }
+        }
     }
-    if !arg.get_action().takes_values() {
-        return Vec::new();
+    if matches!(arg.get_action(), ArgAction::Append)
+        && out
+            .get(desc_start..)
+            .is_none_or(|s| !s.contains("repeatable"))
+    {
+        out.push_str("; repeatable");
     }
-    arg.get_possible_values()
-        .into_iter()
-        .filter(|v| !v.is_hide_set())
-        .map(|v| v.get_name().to_owned())
-        .collect()
 }
 
-/// The table cell for `arg`: "Required. " for a required argument, then its description, then
-/// "(default …)" when it has defaults. Folding these into the description keeps every argument
-/// table at two columns.
-fn table_description(command: &str, arg: &Arg) -> String {
-    let mut cell = String::new();
+/// Appends the table cell for `arg`: "Required. " for a required argument, then its description,
+/// then "(default …)" when it has defaults. Folding these into the description keeps every
+/// argument table at two columns.
+fn push_table_description(out: &mut String, arg: &Arg, doc: Option<&ArgDoc>, scratch: &mut String) {
     if arg.is_required_set() {
-        cell.push_str("Required. ");
+        out.push_str("Required. ");
     }
-    cell.push_str(&description_cell(command, arg));
-    if let Some(defaults) = default_values(arg) {
-        let _ = write!(cell, " (default {defaults})");
-    }
-    cell
-}
-
-/// The curated note for `arg`, or `""` when it has none.
-fn arg_note(command: &str, arg: &Arg) -> &'static str {
-    arg_doc(command, arg.get_id().as_str()).map_or("", |d| d.note)
-}
-
-/// One single-sentence list item with the note for `arg`, if it has one.
-fn detail_line(command: &str, arg: &Arg) -> Option<String> {
-    let note = arg_note(command, arg);
-    (!note.is_empty()).then(|| format!("- `{}`: {note}", arg_name(arg)))
+    push_description_cell(out, arg, doc, scratch);
+    push_default_values_clause(out, arg);
 }
 
 /// Appends the detail list under a table, followed by a blank line.
-fn push_details(out: &mut String, details: &[String]) {
+fn push_arg_details(out: &mut String, details: &[(&Arg, &'static str)]) {
     if !details.is_empty() {
         out.push('\n');
-        for line in details {
-            out.push_str(line);
+        for &(arg, note) in details {
+            out.push_str("- `");
+            push_arg_name(out, arg);
+            out.push_str("`: ");
+            out.push_str(note);
             out.push('\n');
         }
     }
@@ -668,80 +995,102 @@ fn push_details(out: &mut String, details: &[String]) {
 /// Renders a `## {heading}` table for a subcommand's `args` plus its detail list.
 ///
 /// The table always has two columns: defaults and "Required." live in the description cell.
-fn push_arg_table(out: &mut String, command: &str, args: &[&Arg], heading: &str, key: &str) {
-    let _ = write!(
-        out,
-        "## {heading}\n\n| {key} | Description |\n| :--- | :--- |\n"
-    );
-    for arg in args {
-        let label = code_cell(&arg_label(arg));
-        let _ = writeln!(out, "| {label} | {} |", table_description(command, arg));
+fn push_arg_table(
+    out: &mut String,
+    command: &str,
+    args: &[&Arg],
+    heading: &str,
+    key: &str,
+    scratch: &mut String,
+) {
+    out.push_str("## ");
+    out.push_str(heading);
+    out.push_str("\n\n| ");
+    out.push_str(key);
+    out.push_str(" | Description |\n| :--- | :--- |\n");
+    let mut details: Vec<(&Arg, &'static str)> = Vec::new();
+    for &arg in args {
+        let doc = arg_doc(command, arg.get_id().as_str());
+        out.push_str("| ");
+        push_arg_label_cell(out, arg, scratch);
+        out.push_str(" | ");
+        push_table_description(out, arg, doc, scratch);
+        out.push_str(" |\n");
+        if let Some(d) = doc
+            && !d.note.is_empty()
+        {
+            details.push((arg, d.note));
+        }
     }
-    let details: Vec<String> = args
-        .iter()
-        .filter_map(|a| detail_line(command, a))
-        .collect();
-    push_details(out, &details);
+    push_arg_details(out, &details);
 }
 
 /// Describes a subcommand's only positional argument in one paragraph instead of a table:
 /// "`[DIR]`: Directory to scaffold (default `.`). Receives ...".
-fn push_single_positional(out: &mut String, command: &str, arg: &Arg) {
-    let description = description_cell(command, arg);
-    let _ = write!(
-        out,
-        "{}: {}",
-        code_cell(&arg_label(arg)),
-        description.trim_end_matches('.')
-    );
-    if let Some(defaults) = default_values(arg) {
-        let _ = write!(out, " (default {defaults})");
+fn push_single_positional(out: &mut String, command: &str, arg: &Arg, scratch: &mut String) {
+    let doc = arg_doc(command, arg.get_id().as_str());
+    push_arg_label_cell(out, arg, scratch);
+    out.push_str(": ");
+    let desc_start = out.len();
+    push_description_cell(out, arg, doc, scratch);
+    while out.len() > desc_start && out.ends_with('.') {
+        out.pop();
     }
+    push_default_values_clause(out, arg);
     out.push('.');
-    let note = arg_note(command, arg);
-    if !note.is_empty() {
-        let _ = write!(out, " {note}");
+    if let Some(d) = doc
+        && !d.note.is_empty()
+    {
+        out.push(' ');
+        out.push_str(d.note);
     }
     out.push_str("\n\n");
 }
 
-fn push_global_flags(out: &mut String, root_cmd: &Command) {
+fn push_global_flags(out: &mut String, root_cmd: &Command, scratch: &mut String) {
     out.push_str(
         "## Global flags\n\n\
          Global flags work with every command. Most can also be set through an environment variable.\n\n\
          | Flag | Env var | Description |\n\
          | :--- | :--- | :--- |\n",
     );
-    let global_args = documented_args(root_cmd, ArgScope::Root);
-    for arg in &global_args {
-        let env_str = arg
-            .get_env()
-            .map_or_else(String::new, |e| code_cell(&e.to_string_lossy()));
-        let _ = writeln!(
-            out,
-            "| {} | {env_str} | {} |",
-            code_cell(&arg_label(arg)),
-            table_description(GLOBAL, arg)
-        );
+    let mut details: Vec<(&Arg, &'static str)> = Vec::new();
+    for arg in root_cmd
+        .get_arguments()
+        .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
+    {
+        let doc = arg_doc(GLOBAL, arg.get_id().as_str());
+        out.push_str("| ");
+        push_arg_label_cell(out, arg, scratch);
+        out.push_str(" | ");
+        if let Some(e) = arg.get_env() {
+            match e.to_str() {
+                Some(s) => push_code_cell(out, s),
+                None => push_code_cell(out, &e.to_string_lossy()),
+            }
+        }
+        out.push_str(" | ");
+        push_table_description(out, arg, doc, scratch);
+        out.push_str(" |\n");
+        if let Some(d) = doc
+            && !d.note.is_empty()
+        {
+            details.push((arg, d.note));
+        }
     }
-    let details: Vec<String> = global_args
-        .iter()
-        .filter_map(|a| detail_line(GLOBAL, a))
-        .collect();
-    push_details(out, &details);
+    push_arg_details(out, &details);
 }
 
 fn push_exit_codes_and_glyphs(out: &mut String) {
     out.push_str("## Exit codes\n\n| Code | Name | Meaning |\n| :--- | :--- | :--- |\n");
     for ec in EXIT_CODES {
-        let meaning = EXIT_CODE_DOCS
-            .iter()
-            .find(|d| d.name == ec.name)
-            .map_or_else(
-                || mdx_escape_cell(ec.description.trim_end_matches('.')),
-                |d| d.meaning.to_owned(),
-            );
-        let _ = writeln!(out, "| `{}` | `{}` | {meaning} |", ec.code, ec.name);
+        let _ = write!(out, "| `{}` | `{}` | ", ec.code, ec.name);
+        if let Some(d) = EXIT_CODE_DOCS.iter().find(|d| d.name == ec.name) {
+            out.push_str(d.meaning);
+        } else {
+            push_mdx_escaped(out, ec.description.trim_end_matches('.'));
+        }
+        out.push_str(" |\n");
     }
     let block = EXIT_POLICY_OR_RISK_BLOCK;
     let _ = writeln!(
@@ -770,19 +1119,85 @@ fn push_exit_codes_and_glyphs(out: &mut String) {
         (glyphs::BRIDGE_SOLID, "Bridge checkpoint (filled)"),
         (glyphs::BRIDGE_OPEN, "Bridge checkpoint (pending)"),
     ] {
-        let _ = writeln!(out, "| {} | {meaning} |", text_glyph(glyph));
+        out.push_str("| ");
+        push_text_glyph(out, glyph);
+        out.push_str(" | ");
+        out.push_str(meaning);
+        out.push_str(" |\n");
     }
 }
 
-/// Renders `glyph` as plain body text, forcing text presentation (U+FE0E) for media-control
+/// Appends `glyph` as plain body text, forcing text presentation (U+FE0E) for media-control
 /// symbols such as `⏸` that many platforms otherwise draw as a color emoji.
-fn text_glyph(glyph: &str) -> String {
-    let emoji_default = glyph.chars().any(|c| matches!(c, '\u{23E9}'..='\u{23FA}'));
-    if emoji_default && !glyph.contains('\u{FE0E}') {
-        format!("{glyph}\u{FE0E}")
-    } else {
-        glyph.to_owned()
+fn push_text_glyph(out: &mut String, glyph: &str) {
+    out.push_str(glyph);
+    let emoji_default = glyph
+        .chars()
+        .any(|c| (0x23E9_u32..=0x23FA_u32).contains(&u32::from(c)));
+    if emoji_default
+        && let Some(vs) = char::from_u32(0xFE0E)
+        && !glyph.contains(vs)
+    {
+        out.push(vs);
     }
+}
+
+fn is_plain_toml_str(s: &str) -> bool {
+    !s.bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b == b'"' || b == b'\\')
+}
+
+fn push_default_hpm_toml(out: &mut String, cfg: &HpmProjectConfig) -> Result<(), String> {
+    let HpmProjectConfig {
+        schema_version,
+        erpc_url,
+        chains,
+        base_currency,
+        default_backend,
+        async_strategy,
+        risk:
+            HpmRiskConfig {
+                max_slippage_bps,
+                inefficiency_warn_bps,
+                max_net_loss_block_bps,
+                require_verified_codehash,
+            },
+    } = cfg;
+    let all_plain = is_plain_toml_str(schema_version)
+        && is_plain_toml_str(erpc_url)
+        && is_plain_toml_str(base_currency)
+        && is_plain_toml_str(default_backend)
+        && is_plain_toml_str(async_strategy)
+        && chains.iter().all(|c| is_plain_toml_str(c));
+    if !all_plain {
+        let toml_example = toml::to_string_pretty(cfg)
+            .map_err(|e| format!("failed encoding default hpm.toml: {e}"))?;
+        out.push_str(&toml_example);
+        return Ok(());
+    }
+    let _ = writeln!(out, "schema_version = \"{schema_version}\"");
+    let _ = writeln!(out, "erpc_url = \"{erpc_url}\"");
+    if chains.is_empty() {
+        out.push_str("chains = []\n");
+    } else {
+        out.push_str("chains = [\n");
+        for chain in chains {
+            let _ = writeln!(out, "    \"{chain}\",");
+        }
+        out.push_str("]\n");
+    }
+    let _ = writeln!(out, "base_currency = \"{base_currency}\"");
+    let _ = writeln!(out, "default_backend = \"{default_backend}\"");
+    let _ = writeln!(out, "async_strategy = \"{async_strategy}\"");
+    let _ = writeln!(out, "\n[risk]");
+    let _ = writeln!(out, "max_slippage_bps = {max_slippage_bps}");
+    let _ = writeln!(out, "inefficiency_warn_bps = {inefficiency_warn_bps}");
+    let _ = writeln!(out, "max_net_loss_block_bps = {max_net_loss_block_bps}");
+    let _ = writeln!(
+        out,
+        "require_verified_codehash = {require_verified_codehash}"
+    );
+    Ok(())
 }
 
 fn emit_cli_index_mdx(
@@ -791,10 +1206,8 @@ fn emit_cli_index_mdx(
     default_cfg: &HpmProjectConfig,
     files: &mut GeneratedFiles,
 ) -> Result<(), String> {
-    let toml_example = toml::to_string_pretty(default_cfg)
-        .map_err(|e| format!("failed encoding default hpm.toml: {e}"))?;
-
     let mut out = String::with_capacity(12_288);
+    let mut scratch = String::with_capacity(256);
     out.push_str(&page_frontmatter(
         "CLI Reference",
         Some(
@@ -814,19 +1227,25 @@ fn emit_cli_index_mdx(
 
     for name in subcommands {
         let slug = subcommand_slug(name);
-        let link = format!("[`hpm {name}`](/reference/cli/{slug})");
+        out.push_str("| [`hpm ");
+        out.push_str(name);
+        out.push_str("`](/reference/cli/");
+        out.push_str(slug);
+        out.push_str(") | ");
         if let Some(doc) = command_doc(name) {
-            let _ = writeln!(
-                out,
-                "| {link} | {} | {} | {} |",
-                doc.purpose, doc.api, doc.ui
-            );
+            out.push_str(doc.purpose);
+            out.push_str(" | ");
+            out.push_str(doc.api);
+            out.push_str(" | ");
+            out.push_str(doc.ui);
+            out.push_str(" |\n");
         } else {
-            let about = root_cmd
-                .find_subcommand(name)
-                .and_then(Command::get_about)
-                .map_or_default(ToString::to_string);
-            let _ = writeln!(out, "| {link} | {} | — | — |", mdx_escape_cell(&about));
+            if let Some(about) = root_cmd.find_subcommand(name).and_then(Command::get_about) {
+                scratch.clear();
+                let _ = write!(scratch, "{about}");
+                push_mdx_escaped(&mut out, &scratch);
+            }
+            out.push_str(" | — | — |\n");
         }
     }
 
@@ -834,19 +1253,24 @@ fn emit_cli_index_mdx(
         "\nNo command takes a private key, mnemonic, or passphrase as a flag. \
          [`hpm execute`](/reference/cli/execute) signs with an encrypted keystore or exports unsigned transactions.\n\n",
     );
-    push_global_flags(&mut out, root_cmd);
+    push_global_flags(&mut out, root_cmd, &mut scratch);
     push_exit_codes_and_glyphs(&mut out);
 
     out.push_str("\n## Default configuration\n\nDefault values for `hpm.toml`:\n\n```toml\n");
-    out.push_str(&toml_example);
+    push_default_hpm_toml(&mut out, default_cfg)?;
     out.push_str(
         "```\n\n\
          ## Blocked data vendors\n\n\
          `hpm` reads chain state only over RPC. \
          It rejects any RPC URL that contains one of these host patterns and exits with code 5 before opening a socket.\n\n",
     );
-    let _ = writeln!(out, "{}.", BANNED_NON_RPC_HOSTS.join(", "));
-    out.push_str("\nGenerated from the `hpm` CLI definition.\n");
+    for (idx, host) in BANNED_NON_RPC_HOSTS.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(host);
+    }
+    out.push_str(".\n\nGenerated from the `hpm` CLI definition.\n");
 
     insert_unique(
         files,
@@ -856,82 +1280,115 @@ fn emit_cli_index_mdx(
     Ok(())
 }
 
-fn usage_line(cmd: &Command) -> String {
-    let mut usage = format!("hpm {} [OPTIONS]", cmd.get_name());
-    for arg in documented_args(cmd, ArgScope::Subcommand)
-        .into_iter()
-        .filter(|a| !a.is_positional() && a.is_required_set())
-    {
-        let _ = write!(usage, " {} <{}>", arg_name(arg), value_name(arg));
+fn push_usage_line(out: &mut String, cmd: &Command, local_args: &[&Arg]) {
+    out.push_str("hpm ");
+    out.push_str(cmd.get_name());
+    out.push_str(" [OPTIONS]");
+    for &arg in local_args {
+        if !arg.is_positional() && arg.is_required_set() {
+            out.push(' ');
+            push_arg_name(out, arg);
+            out.push_str(" <");
+            push_value_name(out, arg);
+            out.push('>');
+        }
     }
     for arg in cmd.get_positionals().filter(|a| !a.is_hide_set()) {
-        let _ = write!(usage, " {}", arg_name(arg));
+        out.push(' ');
+        push_arg_name(out, arg);
     }
     if cmd.get_subcommands().any(|s| s.get_name() != "help") {
-        usage.push_str(" <COMMAND>");
+        out.push_str(" <COMMAND>");
     }
-    usage
 }
 
 fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), String> {
     let name = cmd.get_name();
     let slug = subcommand_slug(name);
     let doc = command_doc(name);
-    let summary = doc.map_or_else(
-        || cmd.get_about().map_or_default(ToString::to_string),
-        |d| d.summary.to_owned(),
+    let mut scratch = String::with_capacity(256);
+    let summary: Cow<'_, str> = doc.map_or_else(
+        || {
+            cmd.get_about()
+                .map_or(Cow::Borrowed(""), |about| Cow::Owned(about.to_string()))
+        },
+        |d| Cow::Borrowed(d.summary),
     );
-    let description = summary.replace(['`', '#'], "").replace(':', " -");
 
-    let mut out = page_frontmatter(
+    scratch.clear();
+    for ch in summary.chars() {
+        match ch {
+            '`' | '#' => {}
+            ':' => scratch.push_str(" -"),
+            other => scratch.push(other),
+        }
+    }
+
+    let mut out = String::with_capacity(4096);
+    out.push_str(&page_frontmatter(
         &format!("hpm {name}"),
-        Some(&description),
+        Some(&scratch),
         SearchIndexing::Indexed,
-    );
-    let _ = write!(
-        out,
-        "# hpm {name}\n\n\
-         {}\n\n",
-        mdx_escape_cell(&summary),
-    );
+    ));
+    out.push_str("# hpm ");
+    out.push_str(name);
+    out.push_str("\n\n");
+    push_mdx_escaped(&mut out, &summary);
+    out.push_str("\n\n");
     if let Some(d) = doc
         && !d.extra.is_empty()
     {
-        let _ = write!(out, "{}\n\n", d.extra);
+        out.push_str(d.extra);
+        out.push_str("\n\n");
     }
-    let _ = write!(out, "```bash\n{}\n```\n\n", usage_line(cmd));
 
     let local_args = documented_args(cmd, ArgScope::Subcommand);
-    let (positionals, options): (Vec<&Arg>, Vec<&Arg>) =
-        local_args.into_iter().partition(|a| a.is_positional());
+    out.push_str("```bash\n");
+    push_usage_line(&mut out, cmd, &local_args);
+    out.push_str("\n```\n\n");
+
+    let mut positionals: Vec<&Arg> = Vec::new();
+    let mut options: Vec<&Arg> = Vec::with_capacity(local_args.len());
+    for arg in local_args {
+        if arg.is_positional() {
+            positionals.push(arg);
+        } else {
+            options.push(arg);
+        }
+    }
     match positionals.as_slice() {
         [] => {}
-        [only] => push_single_positional(&mut out, name, only),
-        many => push_arg_table(&mut out, name, many, "Arguments", "Argument"),
+        [only] => push_single_positional(&mut out, name, only, &mut scratch),
+        many => push_arg_table(&mut out, name, many, "Arguments", "Argument", &mut scratch),
     }
     if !options.is_empty() {
-        push_arg_table(&mut out, name, &options, "Options", "Option");
+        push_arg_table(&mut out, name, &options, "Options", "Option", &mut scratch);
     }
     if let Some(d) = doc
         && !d.footer.is_empty()
     {
-        let _ = write!(out, "{}\n\n", d.footer);
+        out.push_str(d.footer);
+        out.push_str("\n\n");
     }
 
-    let nested: Vec<&Command> = cmd
+    let mut nested = cmd
         .get_subcommands()
         .filter(|s| s.get_name() != "help")
-        .collect();
-    if !nested.is_empty() {
+        .peekable();
+    if nested.peek().is_some() {
         out.push_str("## Subcommands\n\n| Subcommand | Description |\n| :--- | :--- |\n");
         for sub in nested {
-            let sub_about = sub.get_about().map_or_default(ToString::to_string);
-            let _ = writeln!(
-                out,
-                "| `hpm {name} {}` | {} |",
-                sub.get_name(),
-                mdx_escape_cell(&sub_about)
-            );
+            out.push_str("| `hpm ");
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(sub.get_name());
+            out.push_str("` | ");
+            if let Some(about) = sub.get_about() {
+                scratch.clear();
+                let _ = write!(scratch, "{about}");
+                push_mdx_escaped(&mut out, &scratch);
+            }
+            out.push_str(" |\n");
         }
         out.push('\n');
     }
@@ -1191,6 +1648,60 @@ position "pendle_wrap" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arg_label(arg: &Arg) -> String {
+        let mut out = String::new();
+        push_arg_label(&mut out, arg);
+        out
+    }
+
+    fn code_cell(raw: &str) -> String {
+        let mut out = String::new();
+        push_code_cell(&mut out, raw);
+        out
+    }
+
+    fn description_cell(command: &str, arg: &Arg) -> String {
+        let mut out = String::new();
+        let mut scratch = String::new();
+        push_description_cell(
+            &mut out,
+            arg,
+            arg_doc(command, arg.get_id().as_str()),
+            &mut scratch,
+        );
+        out
+    }
+
+    fn table_description(command: &str, arg: &Arg) -> String {
+        let mut out = String::new();
+        let mut scratch = String::new();
+        push_table_description(
+            &mut out,
+            arg,
+            arg_doc(command, arg.get_id().as_str()),
+            &mut scratch,
+        );
+        out
+    }
+
+    fn detail_line(command: &str, arg: &Arg) -> Option<String> {
+        let note = arg_doc(command, arg.get_id().as_str()).map_or("", |d| d.note);
+        if note.is_empty() {
+            return None;
+        }
+        let mut out = String::from("- `");
+        push_arg_name(&mut out, arg);
+        out.push_str("`: ");
+        out.push_str(note);
+        Some(out)
+    }
+
+    fn text_glyph(glyph: &str) -> String {
+        let mut out = String::new();
+        push_text_glyph(&mut out, glyph);
+        out
+    }
 
     /// Internal governance id prefixes that must never reach public reference pages.
     const GOVERNANCE_PREFIXES: [&str; 4] = ["INV-", "ADR-", "SPEC-", "FC-"];
@@ -1492,6 +2003,111 @@ mod tests {
             code_cell("Uint256 | Quantity<AssetId>"),
             "`Uint256 \\| Quantity<AssetId>`",
             "pipes escaped for GFM tables, angle brackets kept literal"
+        );
+    }
+
+    #[test]
+    fn direct_commands_json_and_default_toml_match_serde_reference() {
+        use serde_json::{Value, json};
+
+        fn ref_arg(arg: &Arg) -> Value {
+            json!({
+                "id": arg.get_id().as_str(),
+                "positional": arg.is_positional(),
+                "short": arg.get_short().map(|s| format!("-{s}")),
+                "long": arg.get_long().map(|l| format!("--{l}")),
+                "required": arg.is_required_set(),
+                "global": arg.is_global_set(),
+                "env": arg.get_env().map(|e| e.to_string_lossy().into_owned()),
+                "defaults": arg
+                    .get_default_values()
+                    .iter()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                "possible_values": arg
+                    .get_possible_values()
+                    .into_iter()
+                    .filter(|v| !v.is_hide_set())
+                    .map(|v| v.get_name().to_owned())
+                    .collect::<Vec<_>>(),
+                "help": arg.get_help().map_or_default(ToString::to_string),
+            })
+        }
+
+        fn ref_cmd(cmd: &Command) -> Value {
+            json!({
+                "name": cmd.get_name(),
+                "about": cmd.get_about().map_or_default(ToString::to_string),
+                "args": cmd
+                    .get_arguments()
+                    .filter(|a| {
+                        !a.is_hide_set()
+                            && !a.is_global_set()
+                            && a.get_id() != "help"
+                            && a.get_id() != "version"
+                    })
+                    .map(ref_arg)
+                    .collect::<Vec<_>>(),
+                "subcommands": cmd
+                    .get_subcommands()
+                    .filter(|s| s.get_name() != "help")
+                    .map(ref_cmd)
+                    .collect::<Vec<_>>(),
+            })
+        }
+
+        let root = Cli::command();
+        let cfg = HpmProjectConfig::default();
+        let mut files = GeneratedFiles::new();
+        emit_commands_json(&root, &cfg, &mut files).expect("direct commands.json");
+        let direct = files
+            .get("docs/public/data/commands.json")
+            .expect("commands.json emitted");
+
+        let ref_doc = json!({
+            "schema_version": SCHEMA_VERSION,
+            "binary": root.get_name(),
+            "about": root.get_about().map_or_default(ToString::to_string),
+            "global_args": root
+                .get_arguments()
+                .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
+                .map(ref_arg)
+                .collect::<Vec<_>>(),
+            "exit_codes": EXIT_CODES
+                .iter()
+                .map(|ec| json!({"code": ec.code, "name": ec.name, "description": ec.description}))
+                .collect::<Vec<_>>(),
+            "default_hpm_toml": &cfg,
+            "banned_non_rpc_hosts": BANNED_NON_RPC_HOSTS,
+            "subcommands": root
+                .get_subcommands()
+                .filter(|s| s.get_name() != "help")
+                .map(ref_cmd)
+                .collect::<Vec<_>>(),
+        });
+        let mut expected = serde_json::to_string_pretty(&ref_doc).expect("ref json");
+        expected.push('\n');
+        assert_eq!(direct, &expected);
+
+        let mut toml_direct = String::new();
+        push_default_hpm_toml(&mut toml_direct, &cfg).expect("direct toml");
+        assert_eq!(toml_direct, toml::to_string_pretty(&cfg).expect("ref toml"));
+
+        let mut escaped_cfg = cfg;
+        escaped_cfg.erpc_url = String::from("http://host/\"quoted\"\nline");
+        let mut toml_fallback = String::new();
+        push_default_hpm_toml(&mut toml_fallback, &escaped_cfg).expect("fallback toml");
+        assert_eq!(
+            toml_fallback,
+            toml::to_string_pretty(&escaped_cfg).expect("ref fallback toml")
+        );
+
+        let mut json_escaped = String::new();
+        push_json_default_cfg(&mut json_escaped, &escaped_cfg).expect("escaped cfg json");
+        let parsed: Value = serde_json::from_str(&json_escaped).expect("valid escaped cfg json");
+        assert_eq!(
+            parsed,
+            serde_json::to_value(&escaped_cfg).expect("ref value")
         );
     }
 }
