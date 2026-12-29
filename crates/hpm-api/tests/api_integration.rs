@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -1572,8 +1572,8 @@ struct AnalyzeNodeCtl {
     /// Every request gets a JSON-RPC error.
     broken: AtomicBool,
     head: AtomicU64,
-    /// The next block is mined right after a request for a block that does not exist yet.
-    mines_on_miss: AtomicBool,
+    /// What happens to the chain right after this block was read past the cache.
+    on_read: OnceLock<(u64, ChainEvent)>,
     /// First block of another branch, if the chain was reorganised.
     fork_at: AtomicU64,
     /// The same as seen by reads that allow the gateway's cache.
@@ -1586,6 +1586,14 @@ struct AnalyzeNodeCtl {
 }
 
 const ANALYZE_GENESIS: u64 = 1_795_000_000;
+
+type ChainEvent = fn(&AnalyzeNodeCtl);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatewayCache {
+    Allowed,
+    Skipped,
+}
 
 impl AnalyzeNode {
     fn start() -> Self {
@@ -1604,7 +1612,7 @@ impl AnalyzeNode {
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             head: AtomicU64::new(200),
-            mines_on_miss: AtomicBool::new(false),
+            on_read: OnceLock::new(),
             fork_at: AtomicU64::new(u64::MAX),
             cached_fork_at: AtomicU64::new(u64::MAX),
             requests: AtomicUsize::new(0),
@@ -1626,12 +1634,6 @@ impl AnalyzeNode {
 
     fn requests(&self) -> usize {
         self.ctl.requests.load(Ordering::SeqCst)
-    }
-
-    /// Replaces all blocks from `number` on.
-    fn reorg_from(&self, number: u64) {
-        self.ctl.fork_at.store(number, Ordering::SeqCst);
-        self.ctl.cached_fork_at.store(number, Ordering::SeqCst);
     }
 
     /// API state whose own eRPC is this node.
@@ -1665,6 +1667,12 @@ impl Drop for AnalyzeNode {
 }
 
 impl AnalyzeNodeCtl {
+    /// Replaces all blocks from `number` on.
+    fn reorg_from(&self, number: u64) {
+        self.fork_at.store(number, Ordering::SeqCst);
+        self.cached_fork_at.store(number, Ordering::SeqCst);
+    }
+
     fn serve(&self, listener: &TcpListener) {
         while !self.stop.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -1677,23 +1685,15 @@ impl AnalyzeNodeCtl {
             };
             let _ = self.requests.fetch_add(1, Ordering::SeqCst);
             let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let fork_at = if head
-                .to_ascii_lowercase()
-                .contains("x-erpc-skip-cache-read: true")
-            {
-                &self.fork_at
+            let skips = "x-erpc-skip-cache-read: true";
+            let cache = if head.to_ascii_lowercase().contains(skips) {
+                GatewayCache::Skipped
             } else {
-                &self.cached_fork_at
-            }
-            .load(Ordering::SeqCst);
+                GatewayCache::Allowed
+            };
             let answer = req.as_array().map_or_else(
-                || self.answer(&req, fork_at),
-                |calls| {
-                    calls
-                        .iter()
-                        .map(|call| self.answer(call, fork_at))
-                        .collect()
-                },
+                || self.answer(&req, cache),
+                |calls| calls.iter().map(|call| self.answer(call, cache)).collect(),
             );
             if !self.held_until_open(&mut stream) {
                 continue;
@@ -1707,7 +1707,7 @@ impl AnalyzeNodeCtl {
         }
     }
 
-    fn answer(&self, call: &serde_json::Value, fork_at: u64) -> serde_json::Value {
+    fn answer(&self, call: &serde_json::Value, cache: GatewayCache) -> serde_json::Value {
         if self.broken.load(Ordering::SeqCst) {
             return serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1716,7 +1716,7 @@ impl AnalyzeNodeCtl {
             });
         }
         let result = match call["method"].as_str().unwrap_or("") {
-            "eth_getBlockByNumber" => self.block(call["params"][0].as_str().unwrap(), fork_at),
+            "eth_getBlockByNumber" => self.block(call["params"][0].as_str().unwrap(), cache),
             "eth_getLogs" => serde_json::json!([]),
             "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
             "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
@@ -1742,20 +1742,30 @@ impl AnalyzeNodeCtl {
         true
     }
 
-    fn block(&self, tag: &str, fork_at: u64) -> serde_json::Value {
+    fn block(&self, tag: &str, cache: GatewayCache) -> serde_json::Value {
         let head = self.head.load(Ordering::SeqCst);
+        let (is_new_run, fork_at) = match cache {
+            GatewayCache::Allowed => (tag == "latest", &self.cached_fork_at),
+            GatewayCache::Skipped => (false, &self.fork_at),
+        };
+        let fork_at = fork_at.load(Ordering::SeqCst);
+        let _ = self
+            .analyses
+            .fetch_add(usize::from(is_new_run), Ordering::SeqCst);
         let number = if tag == "latest" {
-            let _ = self.analyses.fetch_add(1, Ordering::SeqCst);
             head
         } else if tag == "finalized" {
             0
         } else {
             u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
         };
+        if let Some(&(read, then)) = self.on_read.get()
+            && read == number
+            && cache == GatewayCache::Skipped
+        {
+            then(self);
+        }
         if number > head {
-            if self.mines_on_miss.load(Ordering::SeqCst) {
-                let _ = self.head.fetch_add(1, Ordering::SeqCst);
-            }
             return serde_json::Value::Null;
         }
         let hash = |number| analyze_block_hash(number, u64::from(number >= fork_at));
@@ -1893,12 +1903,12 @@ async fn analyze_retry_after_a_reorg_or_a_lower_head_runs_again() {
     assert!(last_block_is(&first, 0));
 
     // A reorg after the window changes nothing.
-    node.reorg_from(121);
+    node.ctl.reorg_from(121);
     assert_eq!(ask().await, (StatusCode::OK, first));
     assert_eq!(node.analyses(), 1);
 
     // One inside the window does.
-    node.reorg_from(119);
+    node.ctl.reorg_from(119);
     let (status, reorged) = ask().await;
     assert_eq!(status, StatusCode::OK);
     assert!(last_block_is(&reorged, 1) && !last_block_is(&reorged, 0));
@@ -1942,7 +1952,7 @@ async fn analyze_result_from_a_request_rpc_url_is_checked_against_that_node() {
     assert_eq!(first.0, StatusCode::OK);
     assert_eq!(ask().await, first);
     assert_eq!(node.analyses(), 1);
-    node.reorg_from(119);
+    node.ctl.reorg_from(119);
     let reorged = ask().await;
     assert_eq!(reorged.0, StatusCode::OK);
     assert_ne!(reorged.1, first.1);
@@ -1997,7 +2007,7 @@ async fn analyze_result_is_served_again_for_a_window_ending_at_its_block_bound()
     assert_eq!(first.0, StatusCode::OK);
     assert_eq!(ask().await, first);
     assert_eq!(node.analyses(), 1);
-    node.reorg_from(110);
+    node.ctl.reorg_from(110);
     assert_ne!(ask().await, first);
 }
 
@@ -2013,12 +2023,93 @@ async fn analyze_retry_is_refused_like_a_new_run_once_the_head_is_below_its_bloc
     assert_eq!(first.0, StatusCode::OK);
     let again = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
     assert_eq!((again, node.analyses()), (first, 1));
-    // The window ends at block 120, long before the new head.
-    node.ctl.head.store(150, Ordering::SeqCst);
+    // The window ends at block 120: the new head is far behind it, or that block itself.
+    for head in [150, 120] {
+        node.ctl.head.store(200, Ordering::SeqCst);
+        let result = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(result.0, StatusCode::OK);
+        node.ctl.head.store(head, Ordering::SeqCst);
+        let retry = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+        assert_eq!(new_run.0, StatusCode::BAD_REQUEST);
+        assert_eq!(retry.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_is_refused_like_a_new_run_once_the_window_ends_after_the_head() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    // Between blocks 120 and 121, so that the result ends at block 120.
+    window["to_unix_secs"] = serde_json::json!(ANALYZE_GENESIS + 121 * 12);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    node.ctl.head.store(120, Ordering::SeqCst);
+    for session in [TEST_SESSION_TOKEN, TEST_SESSION_TOKEN_B] {
+        let refused = analyze_until_done(&app, session, &window).await;
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_notices_a_reorg_between_the_reads_of_its_check() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
+    window["search_high_block"] = serde_json::json!(200);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let reorg = |ctl: &AnalyzeNodeCtl| ctl.reorg_from(110);
+    node.ctl.on_read.set((200, reorg)).unwrap();
     let retry = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
     let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
-    assert_eq!(new_run.0, StatusCode::BAD_REQUEST);
-    assert_eq!(retry.0, StatusCode::BAD_REQUEST);
+    assert_ne!(first, new_run);
+    assert_eq!(retry, new_run);
+}
+
+#[tokio::test]
+async fn analyze_retry_gets_the_first_runs_result_while_the_window_ends_at_the_head() {
+    for joins_the_run in [false, true] {
+        let node = AnalyzeNode::start_held();
+        node.ctl.head.store(120, Ordering::SeqCst);
+        let (state, _dir) = node.api_state(ApiConfig {
+            request_timeout_secs: 2,
+            ..test_api_config()
+        });
+        let app = build_router(state);
+        let window = analyze_window();
+        let first = authed_post("/v1/analyze", window.clone());
+        let timed_out = app.clone().oneshot(first).await.unwrap();
+        assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let run = async {
+            // Long enough for the retry to be waiting already.
+            let head_start = if joins_the_run { 200 } else { 0 };
+            tokio::time::sleep(Duration::from_millis(head_start)).await;
+            node.ctl.open.store(true, Ordering::SeqCst);
+        };
+        let retry = async {
+            let head_start = if joins_the_run { 0 } else { 1_000 };
+            tokio::time::sleep(Duration::from_millis(head_start)).await;
+            analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await
+        };
+        let ((), retried) = tokio::join!(run, retry);
+        assert_eq!(retried.0, StatusCode::OK);
+        assert_eq!(node.analyses(), 1, "joins the run: {joins_the_run}");
+        let again = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!((&again, node.analyses()), (&retried, 1));
+
+        // Another block in place of the head is not the block the result ends at.
+        node.ctl.reorg_from(120);
+        let reorged = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(reorged.0, StatusCode::OK);
+        assert_ne!(reorged, retried);
+        assert_eq!(node.analyses(), 2);
+    }
 }
 
 #[tokio::test]
@@ -2032,7 +2123,8 @@ async fn analyze_retry_includes_a_block_mined_during_its_check() {
     node.ctl.head.store(119, Ordering::SeqCst);
     let first = ask().await;
     assert_eq!(first.0, StatusCode::OK);
-    node.ctl.mines_on_miss.store(true, Ordering::SeqCst);
+    let mine = |ctl: &AnalyzeNodeCtl| ctl.head.store(120, Ordering::SeqCst);
+    node.ctl.on_read.set((120, mine)).unwrap();
     let retried = ask().await;
     assert_eq!(node.ctl.head.load(Ordering::SeqCst), 120);
     let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;

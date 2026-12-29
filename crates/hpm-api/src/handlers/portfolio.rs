@@ -779,7 +779,9 @@ pub async fn post_analyze(
             problem.trace_id = trace_id;
             Ok(problem_response(status, *problem))
         }
-        None => Err(internal("analysis stopped without a result")),
+        None => Err(internal(
+            "the analysis was stopped before it finished; repeat the request",
+        )),
     }
 }
 
@@ -815,33 +817,43 @@ async fn analysis_still_ends_at(
 }
 
 /// Checks the block after `end`, which has to follow `end` and lie past the window. That vouches
-/// for every block of the window. Also checks that the requested block bound still exists.
-///
-/// While `end` is the chain head there is no such block, and the analysis just runs again.
+/// for every block of the window. If there is none, `end` itself has to be the chain head.
 async fn window_still_ends_at(
     erpc: &ErpcClient,
     chain: hpm_domain::Chain,
     req: &AnalyzeRequest,
     end: EndBlock,
 ) -> Result<bool, RpcError> {
+    // These reads skip the gateway's cache, which can hold a replaced block for some seconds.
+    let read = async |block| match erpc.fetch_snapshot_header_uncached(chain, block).await {
+        Ok(header) => Ok(Some(header)),
+        Err(RpcError::BlockNotFound { .. }) => Ok(None),
+        Err(err) => Err(err),
+    };
+    // A new run is refused while its block bound does not exist. Read the bound first: whichever
+    // branch it is on, the read after it decides about the window.
+    let later_bound = req.search_high_block.filter(|&bound| bound > end.number);
+    if let Some(bound) = later_bound
+        && read(BlockNumberOrTag::Number(bound)).await?.is_none()
+    {
+        return Ok(false);
+    }
     let Some(next_number) = end.number.checked_add(1) else {
         return Ok(false);
     };
-    let bound = req.search_high_block.unwrap_or(end.number).max(next_number);
-    // This read skips the gateway's cache, which can hold a replaced block for some seconds.
-    let headers = match erpc
-        .fetch_headers_by_number_batch(chain, &[next_number, bound])
-        .await
-    {
-        Ok(headers) => headers,
-        Err(RpcError::BlockNotFound { .. }) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    Ok(headers.get(&next_number).is_some_and(|next| {
+    if let Some(next) = read(BlockNumberOrTag::Number(next_number)).await? {
         // Blocks can share a timestamp, so the window can also end at the requested block bound.
-        next.parent_hash == end.hash
-            && (next.timestamp > req.to_unix_secs || req.search_high_block == Some(end.number))
-    }))
+        return Ok(next.parent_hash == end.hash
+            && (next.timestamp > req.to_unix_secs || req.search_high_block == Some(end.number)));
+    }
+    // A block mined since the last read is the head now, so this does not miss it.
+    let head = read(BlockNumberOrTag::Latest).await?;
+    Ok(later_bound.is_none()
+        && head.is_some_and(|head| {
+            head.block_number == end.number
+                && head.block_hash == end.hash
+                && head.timestamp >= req.to_unix_secs
+        }))
 }
 
 async fn run_analyze(

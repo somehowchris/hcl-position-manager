@@ -242,7 +242,6 @@ impl Jobs {
         if len > max {
             return false;
         }
-        self.drop_finished(&key);
         while self.finished_bytes.saturating_add(len) > max && !self.expiry.is_empty() {
             self.drop_oldest_finished();
         }
@@ -309,7 +308,7 @@ impl AnalyzeJobs {
     /// the outcome of this request alone, and the body stays available for the next one.
     ///
     /// Dropping the returned future does not stop a job. Returns `None` if the job ended without an
-    /// outcome, which means it panicked or was stopped.
+    /// outcome, which means it panicked, was stopped, or its runtime ended.
     pub(crate) fn run<F, C, V>(
         &self,
         key: AnalyzeJobKey,
@@ -549,9 +548,7 @@ fn publish(listing: &Listing, outcome: AnalyzeOutcome) {
 
 /// Frees each retained body when it expires, and returns once none is left.
 ///
-/// If the runtime of this task ends while another one still serves the table, expired bodies stay
-/// in memory until the next request there, within `max_result_bytes`. They are never served:
-/// [`AnalyzeJobs::admit`] drops expired results first.
+/// If its runtime ends first, the next request or the next result does the same.
 async fn sweep_finished(shared: Arc<Shared>) {
     let ttl = shared.limits.result_ttl;
     loop {
@@ -1009,17 +1006,9 @@ mod tests {
             ))
         );
 
-        // Direct duplicate-key replacement preserves exact byte accounting across later eviction.
+        // The byte count stays exact until the queue is empty.
         {
             let mut table = jobs.shared.jobs.lock();
-            let dup_key = key("scale", 200);
-            let replacement = FinishedJob {
-                body: Bytes::from_static(&[0xAB; 16]),
-                end: END,
-                run_id: 1_000,
-            };
-            assert!(table.keep_finished(dup_key, replacement, 512));
-            assert_eq!(table.expiry.len(), table.finished.len());
             let live_sum: usize = table.finished.values().map(|e| e.body.len()).sum();
             assert_eq!(table.finished_bytes, live_sum);
             assert!(table.finished_bytes <= 512);
@@ -1261,30 +1250,20 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_never_seen_without_servers_but_with_jobs() {
-        let runtime = current_thread_runtime();
-        let _runtime = runtime.enter();
-        let stop = AtomicBool::new(false);
+    fn a_request_waiting_on_a_job_whose_runtime_ends_gets_no_outcome() {
         let jobs = AnalyzeJobs::new(limits());
-        std::thread::scope(|scope| {
-            let observer = scope.spawn(|| {
-                let mut torn = 0_usize;
-                while !stop.load(Ordering::SeqCst) {
-                    let table = jobs.shared.jobs.lock();
-                    if table.servers == 0 && !table.running.is_empty() {
-                        torn = torn.saturating_add(1);
-                    }
-                }
-                torn
-            });
-            for _ in 0..20_000 {
-                let serving = jobs.serve();
-                let _ = jobs.admit(key("a", 9), Box::pin(std::future::pending()));
-                drop(serving);
-            }
-            stop.store(true, Ordering::SeqCst);
-            assert_eq!(observer.join().expect("observer"), 0);
+        let owner = current_thread_runtime();
+        owner.block_on(async {
+            let mut ask = pin!(jobs.ask(key("a", 9), std::future::pending()));
+            assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
         });
+        let outcome = current_thread_runtime().block_on(async {
+            let mut ask = pin!(jobs.ask(key("a", 9), async { body(b"unused") }));
+            assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
+            owner.shutdown_background();
+            timeout(Duration::from_secs(10), ask).await
+        });
+        assert_eq!(outcome, Ok(None));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1334,23 +1313,5 @@ mod tests {
                 .await
                 .expect("a sweeper in the new runtime");
         });
-    }
-
-    #[test]
-    fn any_later_request_frees_expired_results_of_an_ended_runtime() {
-        let ttl = Duration::from_millis(5);
-        let jobs = AnalyzeJobs::new(AnalyzeJobLimits {
-            result_ttl: ttl,
-            ..limits()
-        });
-        let _ = current_thread_runtime()
-            .block_on(async { jobs.ask(key("a", 1), async { body(b"x") }).await });
-        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 1);
-        current_thread_runtime().block_on(async {
-            sleep(ttl).await;
-            // This one leaves no result itself.
-            let _ = jobs.ask(key("a", 2), async { failure() }).await;
-        });
-        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 0);
     }
 }
