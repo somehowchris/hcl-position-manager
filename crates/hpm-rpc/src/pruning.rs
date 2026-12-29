@@ -11,7 +11,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::hash::RandomState;
 
-use alloy_json_rpc::{Id, Request, ResponsePayload};
+use alloy_json_rpc::{Id, Request, ResponsePacket, ResponsePayload};
 use alloy_primitives::{Address, U256};
 use alloy_transport::TransportError;
 use alloy_transport_http::reqwest;
@@ -461,16 +461,19 @@ async fn ask(
             Ok(request) => ask_once(http, url, request).await,
             Err(error) => (Err(TransportError::ser_err(error)), 0),
         };
-        let error = match reply.as_ref().map(|packet| packet.first_payload()) {
+        let payload = reply.map(|packet| match packet {
+            ResponsePacket::Single(response) => Some(response.payload),
+            ResponsePacket::Batch(_) => None,
+        });
+        let error = match payload {
             Ok(Some(ResponsePayload::Success(balance)))
                 if serde_json::from_str::<U256>(balance.get()).is_ok() =>
             {
                 return Reply::HasState;
             }
-            Ok(Some(ResponsePayload::Failure(error))) => {
-                Some(TransportError::ErrorResp(error.clone()))
-            }
-            _ => reply.err(),
+            Ok(Some(ResponsePayload::Failure(error))) => Some(TransportError::ErrorResp(error)),
+            Ok(_) => None,
+            Err(error) => Some(error),
         };
         if let Some(error) = error {
             let failed = FailedAttempt::new(header.chain, METHOD, &error);
