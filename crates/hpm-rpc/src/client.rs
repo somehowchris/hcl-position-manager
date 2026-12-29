@@ -135,7 +135,7 @@ const RECEIPT_RETRY_PROBES: usize = 2;
 /// Bulk reads leave room for another batch's first probes.
 const RECEIPT_BULK_LIMIT: usize = DEFAULT_CODE_BATCH_CONCURRENCY - RECEIPT_RETRY_PROBES;
 
-/// Minimum headroom for bulk reads while any batch has more than two failed hashes.
+/// Headroom a probe leaves for other batches with more than two failed hashes.
 const RECEIPT_BULK_RESERVE: u8 = 2;
 
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
@@ -5933,33 +5933,30 @@ impl<'a> ReceiptRetryBatch<'a> {
             method: "eth_getBlockByHash",
             detail: format!("receipt header retry semaphore closed: {err}"),
         };
-        // A probe can borrow headroom only after claiming a slot. A batch arriving
-        // concurrently must then account for that slot before it can widen.
         let _phase = if idx >= RECEIPT_RETRY_PROBES {
             self.client
                 .receipt_bulk_semaphore
                 .acquire()
                 .await
                 .map_err(closed)?
-        } else if let Some(permit) = self
-            .client
-            .receipt_probe_semaphore
-            .try_acquire()
-            .ok()
-            .filter(|_| self.client.receipt_wide_batches.load(Ordering::SeqCst) == 0)
-        {
-            permit
         } else {
-            // Require room for one probe plus the reserve, then immediately give
-            // the reserve back. Waiting here never occupies shared capacity.
-            let mut permits = self
-                .client
-                .receipt_probe_semaphore
-                .acquire_many(1 + u32::from(RECEIPT_BULK_RESERVE))
-                .await
-                .map_err(closed)?;
-            drop(permits.split(usize::from(RECEIPT_BULK_RESERVE)));
-            permits
+            let probes = &self.client.receipt_probe_semaphore;
+            let slot = probes.acquire().await.map_err(closed)?;
+            // A competing batch may have arrived or been cancelled while we waited.
+            // Our own bulk reads cannot start until both probes finish.
+            let wide_batches = self.client.receipt_wide_batches.load(Ordering::SeqCst);
+            if wide_batches == usize::from(self.has_bulk) {
+                slot
+            } else {
+                // Wait for the probe and reserve together, holding no shared capacity.
+                drop(slot);
+                let mut permits = probes
+                    .acquire_many(1 + u32::from(RECEIPT_BULK_RESERVE))
+                    .await
+                    .map_err(closed)?;
+                drop(permits.split(usize::from(RECEIPT_BULK_RESERVE)));
+                permits
+            }
         };
         let _permit = self
             .client
@@ -9320,18 +9317,12 @@ mod tests {
             .acquire_many(all)
             .await
             .unwrap();
-        // Cancel a batch waiting for its first probe. It must release its demand
-        // even though it never got to send a request.
+        // Queue a wide batch and then all 12 pairs while no probe slots are free.
         let mut headers = BTreeMap::new();
         let wide = [hash(101), hash(102), hash(103)];
         let mut pending = Box::pin(client.retry_receipt_headers(chain, &wide, &mut headers));
         assert!(futures_util::FutureExt::now_or_never(pending.as_mut()).is_none());
         assert_eq!(client.receipt_wide_batches.load(Ordering::SeqCst), 1);
-        drop(pending);
-        assert_eq!(client.receipt_wide_batches.load(Ordering::SeqCst), 0);
-        drop(busy);
-
-        // No response is released until all 24 distinct probe requests are in flight.
         let pairs = (0..12).map(|i| async move {
             let pair = [hash(2 * i + 1), hash(2 * i + 2)];
             let mut headers = BTreeMap::new();
@@ -9341,12 +9332,17 @@ mod tests {
                 .unwrap();
             assert_eq!(headers.len(), pair.len());
         });
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            futures_util::future::join_all(pairs),
-        )
-        .await
-        .expect("probe-only traffic should fit in one wave");
+        let mut queued = Box::pin(futures_util::future::join_all(pairs));
+        assert!(futures_util::FutureExt::now_or_never(queued.as_mut()).is_none());
+        drop(pending);
+        assert_eq!(client.receipt_wide_batches.load(Ordering::SeqCst), 0);
+        drop(busy);
+
+        // Even probes queued before cancellation must use the last two slots.
+        // The server waits for all 24 requests before sending any response.
+        tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .expect("probe-only traffic should fit in one wave");
         assert_eq!(
             posts.load(Ordering::SeqCst),
             super::DEFAULT_CODE_BATCH_CONCURRENCY
@@ -9416,6 +9412,14 @@ mod tests {
         .await;
 
         let client = unit_client(chain, url);
+        // Simulate earlier probes still holding all but two slots. This batch
+        // must be able to use both remaining slots before it can widen.
+        let busy = super::DEFAULT_CODE_BATCH_CONCURRENCY - super::RECEIPT_RETRY_PROBES;
+        let _stalled = client
+            .receipt_probe_semaphore
+            .acquire_many(u32::try_from(busy).unwrap())
+            .await
+            .unwrap();
         let hashes: Vec<_> = (1..=48).map(unit_hash).collect();
         let err = tokio::time::timeout(
             Duration::from_secs(5),
