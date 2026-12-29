@@ -24,7 +24,7 @@ use futures_util::{SinkExt as _, StreamExt as _, stream};
 use hpm_domain::DiagCode;
 use hpm_hcl::{CompileMode, compile_str};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant as TokioInstant, Interval, MissedTickBehavior};
 use utoipa::{IntoParams, ToSchema};
 
@@ -128,6 +128,7 @@ struct SseStreamState {
     query: EventsQuery,
     pending: VecDeque<Bytes>,
     live_rx: broadcast::Receiver<Arc<StreamEventEnvelope>>,
+    shutdown: Option<watch::Sender<()>>,
     heartbeat: Interval,
     activity: HeartbeatActivity,
     last_sent_seq: u64,
@@ -166,6 +167,10 @@ impl SseStreamState {
         // Synchronous `try_recv` fast path: lets Hyper pull burst-queued `Bytes` chunks into its
         // vectored write buffer without async `select!` or boxed future overhead.
         loop {
+            // Drain the finite replay above, but don't let a busy live feed delay shutdown.
+            if self.shutdown.as_ref().is_some_and(watch::Sender::is_closed) {
+                return None;
+            }
             match self.live_rx.try_recv() {
                 Ok(ev) => {
                     if ev.seq <= self.last_sent_seq
@@ -197,6 +202,12 @@ impl SseStreamState {
         loop {
             tokio::select! {
                 biased;
+                () = async {
+                    match &self.shutdown {
+                        Some(signal) => signal.closed().await,
+                        None => std::future::pending().await,
+                    }
+                } => return None,
                 recv = self.live_rx.recv() => {
                     match recv {
                         Ok(ev) => {
@@ -254,10 +265,20 @@ impl SseStreamState {
     )
 )]
 pub async fn get_events_sse(
-    State(state): State<ApiState>,
+    state: State<ApiState>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     headers: HeaderMap,
+    query: Query<EventsQuery>,
+) -> Response {
+    events_response(state, session_ext, &headers, query, None)
+}
+
+pub(crate) fn events_response(
+    State(state): State<ApiState>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
+    headers: &HeaderMap,
     Query(query): Query<EventsQuery>,
+    shutdown: Option<watch::Sender<()>>,
 ) -> Response {
     let session_key =
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
@@ -335,6 +356,7 @@ pub async fn get_events_sse(
         query,
         pending,
         live_rx,
+        shutdown,
         heartbeat,
         activity: HeartbeatActivity::Idle,
         last_sent_seq,
@@ -736,6 +758,41 @@ async fn send_ws_json(
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_sse_subscription_drains_only_the_buffered_replay() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let publish = || state.publish_event("progress", None, None, serde_json::json!({}));
+    let _ = publish();
+    let _ = publish();
+
+    // Shutdown can win before an accepted request has even created its body.
+    let (signal, stop) = watch::channel(());
+    drop(stop);
+    let response = events_response(
+        State(state.share()),
+        None,
+        &HeaderMap::new(),
+        Query(EventsQuery {
+            last_event_id: Some(0),
+            max_events: Some(3),
+            ..EventsQuery::default()
+        }),
+        Some(signal),
+    );
+    let _ = publish(); // Already in try_recv when the body is first polled.
+    let mut frames = response.into_body().into_data_stream();
+    for id in [1, 2] {
+        let frame = frames.next().await.expect("replay frame").expect("SSE");
+        assert!(frame.starts_with(format!("id: {id}\n").as_bytes()));
+    }
+    assert!(frames.next().await.is_none());
 }
 
 #[cfg(test)]
