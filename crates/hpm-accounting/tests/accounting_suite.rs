@@ -5769,6 +5769,61 @@ fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> Historic
     }
 }
 
+#[test]
+fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
+    // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
+    let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];
+    for day in 1..=18 {
+        let flow = SignedU256::from_i128(if day % 2 == 0 { 1 } else { -1 });
+        series.push(make_mwr_cp(day * 86_400, day, Some(U256::ZERO), flow));
+    }
+    // Day 18 added a negative term. First cancel it with the temporary
+    // terminal NAV, then permanently with a withdrawal at the same timestamp.
+    let ts = 18 * 86_400;
+    series.push(make_mwr_cp(ts, 19, None, SignedU256::ZERO));
+    series.push(make_mwr_cp(ts, 20, Some(U256::ONE), SignedU256::ZERO));
+    series.push(make_mwr_cp(
+        ts,
+        21,
+        Some(U256::ZERO),
+        SignedU256::from_i128(-1),
+    ));
+    // Adding the terminal NAV to +MAX overflows for just this checkpoint.
+    // A subsequent checked merge can still cancel the withdrawal.
+    series.push(make_mwr_cp(
+        ts,
+        22,
+        Some(U256::ONE),
+        SignedU256::negative(U256::MAX),
+    ));
+    series.push(make_mwr_cp(
+        ts,
+        23,
+        Some(U256::ZERO),
+        SignedU256::positive(U256::MAX),
+    ));
+
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let outcomes = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            outcomes.get(17..).expect("boundary and recovery"),
+            [
+                MwrOutcome::Solved(0),
+                MwrOutcome::NumericOverflow,
+                MwrOutcome::InsufficientData,
+                MwrOutcome::Solved(0),
+                MwrOutcome::Solved(0),
+                MwrOutcome::NumericOverflow,
+                MwrOutcome::Solved(0),
+            ]
+        );
+        assert_eq!(
+            outcomes,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+    }
+}
+
 fn build_cp1000_cf_every_50(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput> {
     let mut series = Vec::with_capacity(1_000);
     let mut nav = 100_000_000u64;
