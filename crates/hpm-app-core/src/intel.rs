@@ -259,6 +259,14 @@ struct CachedHclDoc {
 }
 
 impl CachedHclDoc {
+    fn matches_analysis(&self, path: &str, source: &str, analysis: &HclAnalysis) -> bool {
+        source.len() <= MAX_HCL_SOURCE_BYTES
+            && self.parsed.source_len == source.len()
+            && self.logical_path == normalize_logical_path(path)
+            && !analysis.source_blake3_hex.is_empty()
+            && self.cached_analysis.source_blake3_hex == analysis.source_blake3_hex
+    }
+
     fn clamped_cursor(&self, source: &str, cursor_utf16: usize) -> usize {
         let mapper = Utf16Mapper::from_index(source, &self.parsed.line_index);
         cursor_utf16.min(mapper.total_utf16())
@@ -355,6 +363,26 @@ impl HclIntelCache {
         self.slot.as_ref().and_then(|doc| doc.cached_clamped_cursor)
     }
 
+    /// The editor updates its buffer and analysis together. Ad hoc analysis can replace the
+    /// cache slot at the same version, so check the stored source digest before using its index.
+    pub(crate) fn score_line_start_utf16(
+        &self,
+        score: &crate::model::ScoreSlice,
+        line_idx: usize,
+    ) -> usize {
+        if let Some(doc) = &self.slot
+            && doc.matches_analysis(&score.file_path, &score.buffer, &score.analysis)
+        {
+            return doc.parsed.line_index.line_start_utf16(line_idx);
+        }
+        score
+            .buffer
+            .split_inclusive('\n')
+            .take(line_idx)
+            .map(|seg| seg.encode_utf16().count())
+            .sum()
+    }
+
     /// Updates an existing `target` [`HclAnalysis`] in place when `source` is known byte-equal to
     /// the previously analyzed buffer (`!text_changed` in `AppCore::dispatch(EditHclBuffer)`),
     /// skipping BLAKE3 re-hashing, parsing, compilation, diagnostics, outline, flow summary, and
@@ -370,15 +398,8 @@ impl HclIntelCache {
         target_synced_cursor: Option<usize>,
         target: &mut HclAnalysis,
     ) -> Option<usize> {
-        if source.len() > MAX_HCL_SOURCE_BYTES || target.source_blake3_hex.is_empty() {
-            return None;
-        }
-        let logical_path = normalize_logical_path(path);
         let doc = self.slot.as_mut()?;
-        if doc.parsed.source_len != source.len()
-            || doc.logical_path != logical_path
-            || doc.cached_analysis.source_blake3_hex != target.source_blake3_hex
-        {
+        if !doc.matches_analysis(path, source, target) {
             return None;
         }
         let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);

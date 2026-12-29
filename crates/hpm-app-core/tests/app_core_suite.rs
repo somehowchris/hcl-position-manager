@@ -3877,6 +3877,82 @@ fn indexed_saga_tracking_and_incremental_counters_match_full_scan_differentially
     assert_saga_counters_match_reference(&sat_core, "saturated fallback settle");
 }
 
+fn assert_focus_matches_scan(core: &mut AppCore) {
+    let mut expected = core.snapshot().clone();
+    for line in [0, 1, 2, 2, 3, 4, 5, 33, u32::MAX, 1] {
+        let mut offset = 0;
+        let mut current_line = 1;
+        for ch in expected.score.buffer.chars() {
+            if current_line >= line {
+                break;
+            }
+            offset += ch.len_utf16();
+            current_line += u32::from(ch == '\n');
+        }
+        expected.score.cursor_utf16 = offset;
+        expected.revision += 1;
+        expected.slice_revs.score_rev += 1;
+
+        let out = core.dispatch(AppCommand::FocusScoreLine { line });
+        assert_eq!(
+            out.dirty.mask,
+            DirtySlices::SCORE,
+            "only Score changes on focus"
+        );
+        assert!(out.effects.is_empty(), "focus must have no effects");
+        assert_eq!(
+            out.revision, expected.revision,
+            "revision after focusing line {line}"
+        );
+        assert_eq!(core.snapshot(), &expected, "focus line {line}");
+    }
+}
+
+#[test]
+fn focus_score_line_matches_scan_on_startup_and_after_edits() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    assert_focus_matches_scan(&mut core);
+    assert_focus_matches_scan(&mut AppCore::with_fixture_demo(
+        TestHarnessConfig::fixture_default(),
+    ));
+
+    for source in [
+        "abc\nd",
+        "a\nbcd",
+        "# 📈\r\n\n# café\r\n",
+        "locals {\n  x =\n",
+        "",
+    ] {
+        let _ = core.dispatch(AppCommand::EditHclBuffer {
+            buffer: String::from(source),
+            cursor_utf16: 1,
+        });
+        assert_focus_matches_scan(&mut core);
+    }
+}
+
+#[test]
+fn focus_score_line_scans_when_analysis_was_displaced_or_uncacheable() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let _ = core.dispatch(AppCommand::EditHclBuffer {
+        buffer: String::from("# 📈\r\n# x"),
+        cursor_utf16: 0,
+    });
+    // Same path, version and byte length, different UTF-16 line boundaries.
+    let _ = core.analyze_hcl_ad_hoc("# x\r\n# 📈");
+    assert_focus_matches_scan(&mut core);
+
+    let _ = core.dispatch(AppCommand::EditHclBuffer {
+        buffer: format!(
+            "# 📈\r\n{}",
+            "x".repeat(hpm_app_core::intel::MAX_HCL_SOURCE_BYTES)
+        ),
+        cursor_utf16: 0,
+    });
+    let _ = core.dispatch(AppCommand::FocusScoreLine { line: 2 });
+    assert_eq!(core.snapshot().score.cursor_utf16, 6);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
