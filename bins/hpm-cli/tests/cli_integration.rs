@@ -816,21 +816,23 @@ fn cli_tty_passphrase_non_interactive_fails_closed_and_reader_strips_crlf() -> T
     Ok(())
 }
 
-/// What the mock RPC answers for `eth_getCode`, at every address.
+/// Loopback fixture responses for contract code, balances and logs.
 #[derive(Clone, Copy, Debug)]
-enum MockRpcCode {
+enum MockRpcMode {
     /// A non-empty stub (`0x6000`): every address looks deployed, but no code matches a canonical
     /// codehash.
     Stub,
+    /// Only the native balance changes. No token transfers or protocol holdings.
+    NativeOnly,
     /// No code anywhere (`0x`): `simulate`/`execute` fall back to the bundled offline-witness
     /// Multicall3, WETH9 and guard bytecode while keeping the RPC's header.
     Empty,
 }
 
-impl MockRpcCode {
-    const fn hex(self) -> &'static str {
+impl MockRpcMode {
+    const fn code_hex(self) -> &'static str {
         match self {
-            Self::Stub => "0x6000",
+            Self::Stub | Self::NativeOnly => "0x6000",
             Self::Empty => "0x",
         }
     }
@@ -838,7 +840,7 @@ impl MockRpcCode {
 
 /// Loopback JSON-RPC fixture for `simulate`/`execute --rpc-url` that serves ONE `latest` header for
 /// its whole lifetime, stamped with the wall-clock second at [`FixedHeaderRpc::start`] (so the
-/// certificate is fresh for 600 s), and reports no deployed code ([`MockRpcCode::Empty`]). The CLI
+/// certificate is fresh for 600 s), and reports no deployed code ([`MockRpcMode::Empty`]). The CLI
 /// then simulates on the bundled offline witness (`simulation_mode = offline_witness`) but takes the
 /// header, and so the `approval_digest`, from the fixture: every run against one fixture yields the
 /// same digest, whatever the wall clock reads in between.
@@ -869,7 +871,7 @@ impl FixedHeaderRpc {
             base_timestamp,
             Self::HEAD_BLOCK,
             address!("0x1111111111111111111111111111111111111111"),
-            MockRpcCode::Empty,
+            MockRpcMode::Empty,
         ))?;
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),
@@ -895,7 +897,7 @@ async fn spawn_mock_rpc_server(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    code: MockRpcCode,
+    mode: MockRpcMode,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -923,7 +925,7 @@ async fn spawn_mock_rpc_server(
                             base_timestamp,
                             head_block,
                             synthetic_wallet,
-                            code,
+                            mode,
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -980,7 +982,7 @@ fn handle_mock_rpc_payload(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    code: MockRpcCode,
+    mode: MockRpcMode,
 ) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return String::from(
@@ -991,12 +993,12 @@ fn handle_mock_rpc_payload(
         let items: Vec<Value> = arr
             .iter()
             .map(|req| {
-                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
+                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, mode)
             })
             .collect();
         return serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
     }
-    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, code);
+    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, mode);
     serde_json::to_string(&single).unwrap_or_else(|_| String::from("{}"))
 }
 
@@ -1005,7 +1007,7 @@ fn build_mock_rpc_response(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    code: MockRpcCode,
+    mode: MockRpcMode,
 ) -> Value {
     let id = req
         .get("id")
@@ -1059,12 +1061,16 @@ fn build_mock_rpc_response(
                 "uncles": []
             })
         }
+        "eth_getBalance" if matches!(mode, MockRpcMode::NativeOnly) => {
+            Value::String(format!("{:#x}", native_checkpoint_balance(req)))
+        }
         "eth_getBalance" => {
             // 2.5 ETH balance in wei
             Value::String(String::from("0x22b1c8c1227a0000"))
         }
         "eth_getTransactionCount" => Value::String(String::from("0x0")),
-        "eth_getCode" => Value::String(String::from(code.hex())),
+        "eth_getCode" => Value::String(String::from(mode.code_hex())),
+        "eth_getLogs" if matches!(mode, MockRpcMode::NativeOnly) => Value::Array(Vec::new()),
         "eth_getLogs" => {
             // Return one synthetic ERC-20 Transfer into `synthetic_wallet` at `head_block - 10`
             let log_block = head_block.saturating_sub(10);
@@ -1089,23 +1095,7 @@ fn build_mock_rpc_response(
                 }
             ])
         }
-        "eth_call" => {
-            // Return 32-byte zero/value or empty Multicall3 output cleanly:
-            // For Multicall3.aggregate3 (selector 0x82ad56cb), return an ABI-encoded empty or
-            // zero-matched Result3[] array matching the input call count so Multicall3 decodes
-            // cleanly!
-            let call_data_hex = params
-                .and_then(|p| p.first())
-                .and_then(|obj| obj.get("data").or_else(|| obj.get("input")))
-                .and_then(Value::as_str)
-                .unwrap_or("0x");
-            let trimmed = call_data_hex.trim_start_matches("0x");
-            if trimmed.starts_with("82ad56cb") {
-                Value::String(encode_mock_multicall3_return(trimmed))
-            } else {
-                Value::String(format!("0x{:064x}", 1_000_000_000u64))
-            }
-        }
+        "eth_call" => Value::String(mock_eth_call(req, mode)),
         _ => Value::Null,
     };
 
@@ -1116,41 +1106,61 @@ fn build_mock_rpc_response(
     })
 }
 
-/// Decodes the Call3[] count from a `Multicall3.aggregate3` calldata payload and encodes a valid
-/// `Result3[]` returning `succeeded=true, returnData=uint256(100_000_000)` (`$1.00` in 8-dec USD
-/// oracle units / `100 USDC` in 6-dec token units) for every subcall!
-fn encode_mock_multicall3_return(hex_without_prefix: &str) -> String {
-    let raw = hex::decode(hex_without_prefix).unwrap_or_default();
-    // Standard ABI layout: 4-byte selector + 32-byte offset (0x20) + 32-byte array length
-    let count: usize = raw
-        .get(36..68)
-        .map_or(0, |slice| {
-            let val = U256::from_be_slice(slice);
-            usize::try_from(val).unwrap_or(0)
-        })
-        .min(250);
+// The mock hashes are block number + 1. Starting at block 10,000 and stepping
+// one day (43,200 blocks), lose 25% on day one and overflow return bps on day two.
+fn native_checkpoint_balance(req: &Value) -> U256 {
+    match req
+        .pointer("/params/1/blockHash")
+        .and_then(Value::as_str)
+        .and_then(|hash| u64::from_str_radix(hash.trim_start_matches("0x"), 16).ok())
+    {
+        Some(10_001) => U256::from(4_000_000_000_000_000_000u64),
+        Some(53_201) => U256::from(3_000_000_000_000_000_000u64),
+        Some(96_401) => U256::MAX,
+        _ => U256::ZERO,
+    }
+}
 
-    // Encode `Result3[]` = (bool success, bytes returnData)[]:
-    // head: offset to array (0x20)
-    // array: length (count) + count offsets + count tuples
-    // Each tuple: bool(1) [32B] + bytes offset (0x40) [32B] + bytes len (32) [32B] + 32B word = 128 bytes
-    let mut out = Vec::with_capacity(64usize.saturating_add(count.saturating_mul(160)));
-    out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
-    out.extend_from_slice(&U256::from(count).to_be_bytes::<32>());
-    let tuple_size = 128usize;
-    let offsets_bytes = count.saturating_mul(32);
-    for idx in 0..count {
-        let rel_offset = offsets_bytes.saturating_add(idx.saturating_mul(tuple_size));
-        out.extend_from_slice(&U256::from(rel_offset).to_be_bytes::<32>());
-    }
-    let word_val = U256::from(100_000_000u64);
-    for _ in 0..count {
-        out.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>()); // success = true
-        out.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>()); // offset to bytes = 0x40
-        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>()); // bytes.len = 32
-        out.extend_from_slice(&word_val.to_be_bytes::<32>()); // 100_000_000
-    }
-    format!("0x{}", hex::encode(out))
+/// Standard fixtures return one constant word per subcall. For a native-only
+/// wallet, zero-fill multi-word protocol observations as well as token balances.
+fn mock_eth_call(req: &Value, mode: MockRpcMode) -> String {
+    use alloy_sol_types::SolCall as _;
+    use hpm_rpc::multicall::{MULTICALL3_ADDRESS, Result3, aggregate3Call, getEthBalanceCall};
+
+    let input = req
+        .pointer("/params/0/data")
+        .or_else(|| req.pointer("/params/0/input"))
+        .and_then(Value::as_str)
+        .unwrap_or("0x");
+    let raw = hex::decode(input.trim_start_matches("0x")).unwrap_or_default();
+    let Ok(batch) = aggregate3Call::abi_decode(&raw) else {
+        return format!("0x{:064x}", 1_000_000_000u64);
+    };
+    let native = matches!(mode, MockRpcMode::NativeOnly).then(|| native_checkpoint_balance(req));
+    let results = batch
+        .calls
+        .iter()
+        .map(|call| {
+            let data = match native {
+                Some(balance)
+                    if call.target == MULTICALL3_ADDRESS
+                        && call.callData.starts_with(&getEthBalanceCall::SELECTOR) =>
+                {
+                    balance.to_be_bytes::<32>().to_vec()
+                }
+                Some(_) => vec![0; 32 * 12],
+                None => U256::from(100_000_000u64).to_be_bytes::<32>().to_vec(),
+            };
+            Result3 {
+                success: true,
+                returnData: data.into(),
+            }
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "0x{}",
+        hex::encode(aggregate3Call::abi_encode_returns(&results))
+    )
 }
 
 #[tokio::test]
@@ -1170,7 +1180,7 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     let base_ts: u64 = 1_760_000_000;
     let head_block: u64 = 100_000;
     let (port, shutdown) =
-        spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet, MockRpcCode::Stub).await?;
+        spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet, MockRpcMode::Stub).await?;
 
     // Block 10_000 -> ts = base_ts + 20_000; Block 99_900 -> ts = base_ts + 199_800 (~2 days)
     let from_ts = base_ts.saturating_add(20_000).to_string();
@@ -1309,36 +1319,49 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     Ok(())
 }
 
+// Give each process an empty cache so the RPC/cache counts in its report are comparable.
+fn run_mock_analyze(
+    workdir: &Path,
+    wallet: Address,
+    port: u16,
+    cache: &str,
+    format: &str,
+    end: &str,
+    extra: &[&str],
+) -> TestResult<Output> {
+    let address = format!("{wallet:#x}");
+    let url = format!("http://127.0.0.1:{port}");
+    let mut args = vec![
+        "--data-dir",
+        cache,
+        "--format",
+        format,
+        "analyze",
+        "--address",
+        &address,
+        "--chain",
+        "base",
+        "--from",
+        "1760020000",
+        "--to",
+        end,
+        "--rpc-url",
+        &url,
+    ];
+    args.extend_from_slice(extra);
+    run_hpm(&args, workdir)
+}
+
 #[tokio::test]
 async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() -> TestResult {
     let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let wallet = Address::repeat_byte(0x11);
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::Stub).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::Stub).await?;
     let outputs = tokio::task::spawn_blocking(move || {
-        let address = format!("{wallet:#x}");
-        let url = format!("http://127.0.0.1:{port}");
         let run = |name: &str, format: &str, extra: &[&str]| -> TestResult<Output> {
-            // Independent empty caches keep the rendered RPC/cache counts comparable.
-            let mut args = vec![
-                "--data-dir",
-                name,
-                "--format",
-                format,
-                "analyze",
-                "--address",
-                &address,
-                "--chain",
-                "base",
-                "--from",
-                "1760020000",
-                "--to",
-                "1760200000",
-                "--rpc-url",
-                &url,
-            ];
-            args.extend_from_slice(extra);
-            let out = run_hpm(&args, dir.path())?;
+            let out =
+                run_mock_analyze(dir.path(), wallet, port, name, format, "1760200000", extra)?;
             assert_exit(&out, 0, name)?;
             Ok(out)
         };
@@ -1387,6 +1410,92 @@ async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() 
         "machine output lost position detail"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn cli_analyze_priced_summary_and_failures_match_reconciliation() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::NativeOnly).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let run = |name: &str, format: &str, end: &str, target: Option<&str>| {
+            let mut extra = vec!["--base-currency", "ETH"];
+            if let Some(path) = target {
+                extra.extend(["--reconcile-export", path]);
+            }
+            run_mock_analyze(dir.path(), wallet, port, name, format, end, &extra)
+        };
+
+        let human = run("human", "human", "1760106400", None)?;
+        let compact = run("compact", "compact", "1760106400", Some("history.json"))?;
+        assert_exit(&human, 0, "priced summary")?;
+        assert_exit(&compact, 0, "priced reconciliation")?;
+        let expected = format!(
+            "│  Start NAV : {:<28} │ End NAV      : 3.00 ETH\n\
+             │  Net Flow  : {:<28} │ Total PnL    : −1.00 ETH\n\
+             │  Cum. TWR  : {:<28} │ Cum. MWR     : −2500 bps · Max DD: 2500 bps",
+            "4.00 ETH", "0.000000 ETH", "−2500 bps"
+        );
+        for output in [&human, &compact] {
+            let text = stdout_str(output);
+            ensure!(
+                text.contains(&expected),
+                "unexpected priced summary:\n{text}"
+            );
+        }
+        let raw =
+            fs::read(dir.path().join("history.json")).map_err(|e| format!("read export: {e}"))?;
+        let export: hpm_domain::HistoricalAnalyticsExport =
+            serde_json::from_slice(&raw).map_err(|e| format!("parse export: {e}"))?;
+        ensure_eq!(
+            export.summary.total_pnl_base_raw.as_deref(),
+            Some("-1000000000000000000")
+        );
+        ensure_eq!(export.summary.cumulative_twr_bps, Some(-2500));
+        ensure_eq!(export.summary.cumulative_mwr_bps, Some(-2500));
+        ensure_eq!(export.summary.max_drawdown_bps, 2500);
+        ensure_eq!(export.series.len(), 2);
+
+        let short = run("short", "compact", "1760192800", None)?;
+        let full = run("full", "human", "1760192800", Some("failed.json"))?;
+        for output in [&short, &full] {
+            assert_exit(output, 5, "accounting overflow")?;
+            ensure!(
+                output.stdout.is_empty(),
+                "overflow emitted a partial report"
+            );
+            ensure!(
+                stderr_str(output)
+                    .contains("accounting error: kernel math error: arithmetic overflow"),
+                "wrong failure: {}",
+                stderr_str(output)
+            );
+        }
+
+        ensure_eq!(
+            stderr_str(&short).lines().last(),
+            stderr_str(&full).lines().last()
+        );
+        ensure!(
+            !dir.path().join("failed.json").exists(),
+            "overflow wrote an export"
+        );
+
+        fs::create_dir(dir.path().join("blocked.csv"))
+            .map_err(|e| format!("block CSV path: {e}"))?;
+        let blocked = run("blocked", "compact", "1760106400", Some("blocked.csv"))?;
+        assert_exit(&blocked, 7, "CSV write failure")?;
+        ensure!(
+            blocked.stdout.is_empty() && stderr_str(&blocked).contains("write reconcile CSV"),
+            "CSV write failure was hidden or printed a success report"
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))?;
+    let _ = shutdown.send(());
+    result
 }
 
 #[test]
@@ -1937,7 +2046,7 @@ async fn cli_audit_418_explicit_guard_address_mismatch_fails_closed_against_rpc(
 
     let synthetic_wallet = address!("0x1111111111111111111111111111111111111111");
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet, MockRpcCode::Stub).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet, MockRpcMode::Stub).await?;
     let rpc_url = format!("http://127.0.0.1:{port}");
     let workdir = tmp.path().to_path_buf();
 
