@@ -13,6 +13,11 @@ pub mod client;
 )]
 mod fees;
 pub mod guard;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility keeps the shared scan pace private and satisfies unreachable_pub"
+)]
+mod log_pace;
 pub mod logs;
 pub mod multicall;
 pub mod types;

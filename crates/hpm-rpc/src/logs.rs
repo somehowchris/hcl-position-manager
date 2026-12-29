@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use alloy_primitives::{Address, B256};
 use hpm_domain::Chain;
 
+use crate::log_pace::MAX_REFUSALS_PER_WINDOW;
 use crate::types::RpcError;
 
 /// Default `eth_getLogs` chunk size on free public eRPC upstreams (`SPEC-08 §2.2`).
@@ -434,7 +435,9 @@ pub(crate) enum WindowKind {
 pub(crate) struct BlockWindow {
     pub(crate) from: u64,
     pub(crate) to: u64,
+    /// Refused and timed-out tries.
     pub(crate) retries: u8,
+    pub(crate) timeouts: u8,
     pub(crate) kind: WindowKind,
 }
 
@@ -444,6 +447,7 @@ impl BlockWindow {
             from,
             to,
             retries: 0,
+            timeouts: 0,
             kind,
         }
     }
@@ -567,7 +571,7 @@ pub(crate) struct LogScanScheduler {
 }
 
 impl LogScanScheduler {
-    /// Maximum retries per individual window on transient 429 / timeout errors before failing closed.
+    /// Maximum retries per individual window on transient timeouts before failing closed.
     pub(crate) const MAX_WINDOW_RETRIES: u8 = 5;
     const MAX_UPWARD_LADDER_PROBES: usize = 6;
     const MAX_DOWNWARD_DIVISOR_STEPS: u32 = 7;
@@ -1228,12 +1232,13 @@ impl LogScanScheduler {
         }
     }
 
+    /// Requeues refused windows. [`crate::log_pace::LogPace`] decides when they are sent again.
     pub(crate) fn on_rate_limit(
         &mut self,
         chain: Chain,
         windows: Vec<BlockWindow>,
         detail: String,
-    ) -> Result<u64, RpcError> {
+    ) -> Result<(), RpcError> {
         if self.active_batch_size > 1 {
             let effective_batch = if windows.len() >= 2 {
                 self.active_batch_size.min(windows.len())
@@ -1252,21 +1257,18 @@ impl LogScanScheduler {
         self.batch_clean_streak = 0;
         self.active_concurrency = (self.active_concurrency / 2).max(1);
         self.concurrency_clean_streak = 0;
-        let mut max_retries = 0_u8;
         for mut w in windows {
             w.retries = w.retries.saturating_add(1);
-            if w.retries > Self::MAX_WINDOW_RETRIES {
+            if w.retries > MAX_REFUSALS_PER_WINDOW {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: "eth_getLogs",
                     detail,
                 });
             }
-            max_retries = max_retries.max(w.retries);
             self.requeue_intact(w);
         }
-        let shift = u32::from(max_retries.saturating_sub(1)).min(4);
-        Ok(200_u64.saturating_mul(1_u64 << shift).min(2_000))
+        Ok(())
     }
 
     pub(crate) fn on_transient_timeout(
@@ -1286,16 +1288,17 @@ impl LogScanScheduler {
         let mut max_retries = 0_u8;
         for mut w in windows {
             w.retries = w.retries.saturating_add(1);
-            if w.retries > Self::MAX_WINDOW_RETRIES {
+            w.timeouts = w.timeouts.saturating_add(1);
+            if w.timeouts > Self::MAX_WINDOW_RETRIES {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: "eth_getLogs",
                     detail,
                 });
             }
-            max_retries = max_retries.max(w.retries);
+            max_retries = max_retries.max(w.timeouts);
             if !was_batch
-                && w.retries >= 2
+                && w.timeouts >= 2
                 && w.span() > 1
                 && matches!(w.kind, WindowKind::Normal)
                 && matches!(self.phase, ScanPhase::Steady)

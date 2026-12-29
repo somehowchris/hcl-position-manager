@@ -137,6 +137,7 @@ To power the **Historical Analytics Dashboard** (`hpm analyze --address <addr> -
   - ERC-20 & ERC-721 `Transfer` logs (`topic1 == owner` OR `topic2 == owner`).
   - Core protocol lifecycle events (`Aave Supply/Withdraw/Borrow/Repay`, `AaveV4`, `Moonwell Mint/Redeem/Borrow`, `Morpho Blue`, `Aerodrome/Velodrome Gauge Deposit/Withdraw/ClaimRewards`, `Pendle/Spectra Mint/Burn/Swap`, `Across/CCTP/Stargate/CCIP` bridge events).
 - **Adaptive Chunking**: Starts at `1,000` blocks/chunk on public RPCs (`10,000` on local Reth). On upstream `-32005` / `Log response size exceeded` errors, halves chunk size deterministically down to `1` block without dropping a single log, persisting chunk completion watermarks `(chain_id, address, topic_set_hash, last_finalized_block)` in `redb` so scans are resumable and incremental!
+- **Shared pace under rate limits**: All scans of one client on one chain share one queue once the upstream refuses a call for its rate limit. Single test calls find the next free slot, then calls leave at an even rate that adapts to refusals. `Retry-After` is honoured. Scans fail with a rate-limit error when no log call was granted for `20 s`, or when one window was refused more than `16` times. A caller with a shorter deadline ends the wait by dropping the scan.
 
 ### 4.3 Historical Archive Checkpoint Reconstruction
 - For each checkpoint block $B_k \in \{B_0, \dots, B_N\}$:

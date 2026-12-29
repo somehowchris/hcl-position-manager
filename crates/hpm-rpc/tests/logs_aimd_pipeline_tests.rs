@@ -1328,3 +1328,41 @@ async fn cu_limited_upstream_429_on_batches_over_4_halves_batch_size_and_recover
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_scans_wait_for_a_shared_rate_limit() {
+    // The node grants one call per 100 ms. Scans that back off on their own keep colliding, and
+    // most of them run out of tries.
+    let chain = Chain::Base;
+    let last_grant = Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let last_grant = Arc::clone(&last_grant);
+        async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let now = tokio::time::Instant::now();
+            let mut last = last_grant.lock().await;
+            if last.is_some_and(|last| now < last + Duration::from_millis(100)) {
+                return rpc_err(&id, -32005, "rate-limit exceeded");
+            }
+            *last = Some(now);
+            let (from, _) = extract_filter_range(&req);
+            rpc_ok(&id, &json!([synthetic_log(from, 0)]))
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let scans = (0_u64..24).map(|scan| {
+        let client = &client;
+        async move {
+            let from = 1_000 + scan * 100;
+            let request = LogScanRequest::new(chain, from, from + 99);
+            (from, client.get_logs_adaptive(&request).await)
+        }
+    });
+    for (from, result) in futures_util::future::join_all(scans).await {
+        let logs = result.expect("a throttled scan must wait for its turn");
+        assert_exact_log_pairs(&logs, &[(from, 0)]);
+    }
+}
