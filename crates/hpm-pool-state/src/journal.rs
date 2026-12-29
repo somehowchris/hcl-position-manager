@@ -12,7 +12,7 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::ids::{B256Bytes, PoolKindTag, PoolStateError, U256Bytes};
-use crate::snapshot::PoolSnapshot;
+use crate::snapshot::{PoolSnapshot, SnapshotHandle};
 use crate::soa::{ClmmSoA, UniV2SoA};
 
 mod retention;
@@ -230,7 +230,7 @@ impl RedbJournal {
         Ok(Self::from_db(db))
     }
 
-    fn from_db(db: Database) -> Self {
+    const fn from_db(db: Database) -> Self {
         Self {
             db,
             cleanup_directory: None,
@@ -1280,9 +1280,13 @@ impl RedbJournal {
         // Phase 3: durably publish staged snapshot file BEFORE committing journal tip truncation.
         let snapshot_file = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
         let path = snapshot_publish_dir.join(&snapshot_file);
-        let track_file = cfg!(unix) && self.cleanup_directory.is_some();
+        let handle = if cfg!(unix) && self.cleanup_directory.is_some() {
+            SnapshotHandle::KeepUntilSynced
+        } else {
+            SnapshotHandle::CloseBeforeRename
+        };
         if let Some(file) =
-            PoolSnapshot::publish_rkyv_bytes(&staged_snapshot.to_rkyv_bytes()?, &path, track_file)?
+            PoolSnapshot::publish_rkyv_bytes(&staged_snapshot.to_rkyv_bytes()?, &path, handle)?
             && self.can_prune_snapshots_in(snapshot_publish_dir)
         {
             retention::record_snapshot_file(&write_txn, cid, next_gen_num, &file)?;

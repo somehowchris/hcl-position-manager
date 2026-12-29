@@ -30,6 +30,13 @@ use crate::soa::{
     ProactivePmmSoA, ShiftedCpSoA, TickWordCoverage, UniV2SoA, UniV4SoA, WAD_FEE_DENOMINATOR,
 };
 
+/// Only a rollback tracked by the journal needs its writer handle after publication.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SnapshotHandle {
+    CloseBeforeRename,
+    KeepUntilSynced,
+}
+
 /// Compact `rkyv`-archived block header metadata pinning a [`PoolSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct PoolSnapshotHeader {
@@ -1657,7 +1664,7 @@ impl PoolSnapshot {
     ///
     /// Returns [`PoolStateError::Io`] on filesystem write, sync, or rename error.
     pub fn write_preencoded_rkyv_file(bytes: &[u8], path: &Path) -> Result<(), PoolStateError> {
-        Self::publish_rkyv_bytes(bytes, path, false).map(drop)
+        Self::publish_rkyv_bytes(bytes, path, SnapshotHandle::CloseBeforeRename).map(drop)
     }
 
     /// A tracked rollback needs the writer's own handle after rename and directory sync.
@@ -1665,7 +1672,7 @@ impl PoolSnapshot {
     pub(crate) fn publish_rkyv_bytes(
         bytes: &[u8],
         path: &Path,
-        keep_open: bool,
+        handle: SnapshotHandle,
     ) -> Result<Option<fs::File>, PoolStateError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = path
@@ -1686,7 +1693,7 @@ impl PoolSnapshot {
             .create_new(true)
             .open(&tmp_path)?;
         let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-        let published = keep_open.then_some(file);
+        let published = matches!(handle, SnapshotHandle::KeepUntilSynced).then_some(file);
         if let Err(err) = write_result.and_then(|()| fs::rename(&tmp_path, path)) {
             drop(published);
             let _ = fs::remove_file(&tmp_path);

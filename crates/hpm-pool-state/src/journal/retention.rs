@@ -521,9 +521,13 @@ mod tests {
     fn a_replacement_before_registration_never_becomes_owned() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot-chain-8453-gen-1.rkyv");
-        let writer = PoolSnapshot::publish_rkyv_bytes(b"snapshot", &path, true)
-            .unwrap()
-            .unwrap();
+        let writer = PoolSnapshot::publish_rkyv_bytes(
+            b"snapshot",
+            &path,
+            crate::snapshot::SnapshotHandle::KeepUntilSynced,
+        )
+        .unwrap()
+        .unwrap();
         let replacement = dir.path().join("copy");
         std::fs::copy(&path, &replacement).unwrap();
         std::fs::rename(replacement, &path).unwrap();
