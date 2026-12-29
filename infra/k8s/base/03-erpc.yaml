@@ -128,8 +128,9 @@ data:
             # block. Nodes with only recent blocks would waste votes on old ones, so leave them out first.
             evalPerBoundary: true
             # A fresh gateway starts with the nodes that answered first. By default it only looks for the
-            # others after 15 s, and calls fail for lack of votes until then.
-            evalInterval: 1s
+            # others after 15 s, and calls fail for lack of votes until then. eRPC advises at least three
+            # tenths of scoreMetricsWindowSize.
+            evalInterval: 3s
         upstreamDefaults:
           # Explicit read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
           # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer methods.
@@ -193,7 +194,9 @@ data:
                 timeout:
                   duration: 25s
                 retry:
-                  maxAttempts: 4
+                  # eRPC 0.5.0 does not ask a node again once its rate limit has refused the call, so more
+                  # attempts would only keep callers waiting.
+                  maxAttempts: 2
                   delay: 250ms
                   backoffMaxDelay: 4s
                   backoffFactor: 1.5
@@ -222,7 +225,7 @@ data:
                 timeout:
                   duration: 20s
                 retry:
-                  maxAttempts: 4
+                  maxAttempts: 2
                   delay: 200ms
                   backoffMaxDelay: 3s
                   backoffFactor: 1.5
@@ -251,7 +254,7 @@ data:
                 timeout:
                   duration: 20s
                 retry:
-                  maxAttempts: 3
+                  maxAttempts: 2
                   delay: 200ms
                   backoffMaxDelay: 3s
                   backoffFactor: 1.5
@@ -280,7 +283,7 @@ data:
                 timeout:
                   duration: 20s
                 retry:
-                  maxAttempts: 3
+                  maxAttempts: 2
                   delay: 200ms
                   backoffMaxDelay: 3s
                   backoffFactor: 1.5

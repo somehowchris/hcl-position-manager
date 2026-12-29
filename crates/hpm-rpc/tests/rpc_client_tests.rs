@@ -4438,6 +4438,10 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
             "infra/k8s/base/03-erpc.yaml",
             include_str!("../../../infra/k8s/base/03-erpc.yaml"),
         ),
+        (
+            "infra/helm/hpm-stack/templates/erpc.yaml",
+            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
+        ),
     ] {
         assert!(config.contains("maxAvailableRecentBlocks:"), "{path}");
         let policy: Vec<&str> = config
@@ -4453,12 +4457,39 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
                 "networkDefaults:",
                 "selectionPolicy:",
                 "evalPerBoundary: true",
-                "evalInterval: 1s",
+                "evalInterval: 3s",
             ],
             "{path}"
         );
         // A network with its own policy would not get the defaults.
         assert_eq!(config.matches("selectionPolicy:").count(), 1, "{path}");
+    }
+}
+
+/// eRPC 0.5.0 does not ask a node again once its rate limit has refused the call. With only nodes
+/// that have the block left to ask, a third or fourth attempt just delays the refusal.
+#[test]
+fn kubernetes_gateways_stop_asking_after_two_attempts() {
+    for (path, config) in [
+        (
+            "infra/k8s/base/03-erpc.yaml",
+            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
+        ),
+        (
+            "infra/helm/hpm-stack/templates/erpc.yaml",
+            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
+        ),
+    ] {
+        let attempts: Vec<&str> = config
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("maxAttempts:"))
+            .collect();
+        assert!(attempts.len() >= 4, "{path}");
+        assert!(
+            attempts.iter().all(|line| *line == "maxAttempts: 2"),
+            "{path}: {attempts:?}"
+        );
     }
 }
 
