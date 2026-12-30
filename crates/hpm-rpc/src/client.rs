@@ -6147,7 +6147,7 @@ enum BatchCallError {
 }
 
 /// A wide batch reserves bulk capacity after its last probe is admitted.
-/// A failed probe rules out widening even while an earlier probe is pending.
+/// A terminal error ends that demand even while earlier reads are pending.
 /// A batch still waiting for a probe must not block the queue it needs to enter.
 struct ReceiptRetryBatch<'a> {
     client: &'a ErpcClient,
@@ -6221,24 +6221,24 @@ impl<'a> ReceiptRetryBatch<'a> {
             .await
             .map_err(closed)?;
         let result = self.client.fetch_block_by_hash(self.chain, hash).await;
-        // Undo admission when a probe fails. Only the transition from zero
-        // releases the reserve, even if both probes fail before Drop.
-        if idx < RECEIPT_RETRY_PROBES
-            && result.is_err()
-            && let Some(remaining) = &self.probes_remaining
-            && remaining.fetch_add(1, Ordering::Relaxed) == 0
-        {
+        // The scheduler cancels later reads on any error. Earlier reads keep
+        // their permits until they settle which error wins in queue order.
+        if result.is_err() {
             self.release_bulk_reserve();
         }
         result
     }
 
     fn release_bulk_reserve(&self) {
-        if self
-            .client
-            .receipt_wide_batches
-            .fetch_sub(1, Ordering::SeqCst)
-            == 1
+        // Only zero owns a reservation. Reset once so neither another error
+        // nor Drop can release it twice, and a pending probe cannot renew it.
+        if let Some(remaining) = &self.probes_remaining
+            && remaining.swap(RECEIPT_RETRY_PROBES, Ordering::Relaxed) == 0
+            && self
+                .client
+                .receipt_wide_batches
+                .fetch_sub(1, Ordering::SeqCst)
+                == 1
         {
             self.client.receipt_bulk_idle.notify_waiters();
         }
@@ -10099,15 +10099,32 @@ mod tests {
         // for permits. The error at 4 must cancel 5 and all queued work before 3 returns.
         let mut client = unit_client(chain, url);
         client.receipt_retry_semaphore = tokio::sync::Semaphore::new(3);
+        // Leave only the two reserved slots for probes. A healthy pair must
+        // finish before we let read 3 return.
+        let held = u32::try_from(super::DEFAULT_CODE_BATCH_CONCURRENCY - 2).unwrap();
+        let _busy = client
+            .receipt_probe_semaphore
+            .acquire_many(held)
+            .await
+            .unwrap();
         let hashes: Vec<_> = (1..=48).map(hash).collect();
         let control = async {
             started.wait().await;
-            let _freed = client
+            let freed = client
                 .receipt_retry_semaphore
                 .acquire_many(2)
                 .await
                 .unwrap();
             assert_eq!(posts.load(Ordering::SeqCst), 1 + 5);
+            drop(freed);
+            let mut headers = BTreeMap::new();
+            client
+                .retry_receipt_headers(chain, &[hash(101), hash(102)], &mut headers)
+                .await
+                .unwrap();
+            for key in [hash(101), hash(102)] {
+                assert_eq!(headers.get(&key).unwrap().block_hash, key);
+            }
             release.add_permits(2);
         };
         let err = tokio::time::timeout(Duration::from_secs(5), async {
@@ -10123,8 +10140,14 @@ mod tests {
             matches!(&err, RpcError::BlockNotFound { selector, .. } if selector == &hash(4).to_string()),
             "wrong retry error: {err:?}"
         );
-        assert_eq!(posts.load(Ordering::SeqCst), 1 + 5);
+        assert_eq!(posts.load(Ordering::SeqCst), 1 + 5 + 2);
+        assert_eq!(client.receipt_wide_batches.load(Ordering::SeqCst), 0);
+        assert_eq!(client.receipt_probe_semaphore.available_permits(), 2);
         assert_eq!(client.receipt_retry_semaphore.available_permits(), 3);
+        assert_eq!(
+            client.receipt_bulk_semaphore.available_permits(),
+            super::RECEIPT_BULK_LIMIT
+        );
     }
 
     #[expect(
