@@ -137,6 +137,10 @@ async fn check_drain(
     })
     .await
     .expect("worker must finish draining after sender drop");
+    assert_counts(&metrics, successes, failures);
+}
+
+fn assert_counts(metrics: &ApiMetrics, successes: usize, failures: usize) {
     let text = metrics.render_prometheus();
     assert!(
         text.contains(&format!("hpm_otlp_spans_exported_total {successes}\n")),
@@ -155,6 +159,44 @@ fn exporter_stays_disabled_without_a_runtime() {
         Arc::new(ApiMetrics::new()),
     );
     assert!(!exporter.is_enabled(), "no worker without a runtime");
+}
+
+#[test]
+fn runtime_shutdown_counts_only_the_in_flight_post_as_failed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let metrics = Arc::new(ApiMetrics::new());
+    let collect = async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind collector");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("collector address")
+        );
+        let exporter = OtlpSpanExporter::start_optional(Some(&url), Arc::clone(&metrics));
+        exporter.record_span(span(1));
+        let mut first = receive(&listener, &[span(1)]).await;
+        let queued: Vec<_> = (2..=257).map(span).collect();
+        for item in &queued {
+            exporter.record_span(item.clone());
+        }
+        first.write_all(OK).await.expect("acknowledge first POST");
+        let held = receive(&listener, &queued).await;
+        exporter.record_span(span(258)); // Queued, but never attempted.
+        drop(exporter);
+        assert_counts(&metrics, 1, 0);
+        held
+    };
+    let held = runtime
+        .block_on(async { timeout(Duration::from_secs(10), collect).await })
+        .expect("receive both POSTs");
+    // Keep the socket open so only runtime shutdown can interrupt the pending reply.
+    drop(runtime);
+    assert_counts(&metrics, 1, 1);
+    drop(held);
 }
 
 #[tokio::test]
