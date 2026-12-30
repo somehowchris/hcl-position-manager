@@ -510,7 +510,7 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let mut request = forwarded(http, &upstream, &body, directives);
+            let mut request = forwarded(&http, &upstream, &body, directives);
             if !keep_alive {
                 // The client wants the next request to reach another node of a load balancer.
                 request = request.header("connection", "close");
@@ -818,7 +818,7 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
 /// The request that the relay sends on.
 fn forwarded(
     http: &reqwest::Client,
-    upstream: &url::Url,
+    upstream: &Url,
     body: &bytes::Bytes,
     directives: ErpcDirectives,
 ) -> reqwest::RequestBuilder {
