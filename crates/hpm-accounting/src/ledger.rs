@@ -600,11 +600,14 @@ struct LotQueue {
     materialized: OnceLock<SpreadView>,
 }
 
-/// A single weighted-average lookup can stop at the requested lot. Listing all lots
-/// or reading a second distinct lot fills the full view once for this queue state.
+/// At most four independent weighted-average lookups before computing the
+/// complete listing. Each sample needs one quantity scan, but only one clone.
+type SpreadSamples = [OnceLock<Option<Box<TaxLot>>>; 4];
+
+/// Allocate sample slots only for queues queried by sequence before listing.
 #[derive(Clone, Debug, Default)]
 struct SpreadView {
-    first: Option<Box<TaxLot>>,
+    samples: Option<Box<SpreadSamples>>,
     all: OnceLock<Vec<TaxLot>>,
 }
 
@@ -1045,7 +1048,40 @@ impl LotQueue {
     /// The target's share is the difference between the two cumulative floors
     /// on either side of it. Earlier lots contribute quantity only. New lots and
     /// quantities rejoined since this relief do not participate in its spread.
-    fn materialize_one(&self, ps: PendingSpread, target: &TaxLot) -> Option<Box<TaxLot>> {
+    fn materialize_one(
+        &self,
+        ps: PendingSpread,
+        slot: usize,
+        target: &TaxLot,
+    ) -> Option<Box<TaxLot>> {
+        let priced = |before, through, added_cost| {
+            let floor = |quantity| {
+                checked_mul_div_u256_val(ps.pool_cost, quantity, ps.pool_quantity, Rounding::Down)
+                    .unwrap_or(ps.pool_cost)
+            };
+            let mut lot = target.clone();
+            lot.remaining_cost_base = floor(through)
+                .saturating_sub(floor(before))
+                .saturating_add(added_cost);
+            Box::new(lot)
+        };
+        // Without rejoins, participating quantities still sum to the pool
+        // quantity. For a late deque lot subtract the shorter suffix, skipping
+        // purchases made since the spread. Keep the same two cumulative floors.
+        if let LotStorage::Deque { lots, .. } = &self.storage
+            && slot > lots.len() / 2
+            && self.post_spread_rejoins.is_empty()
+        {
+            let through = lots
+                .iter()
+                .skip(slot.saturating_add(1))
+                .filter(|entry| entry.cost_epoch < ps.epoch)
+                .try_fold(ps.pool_quantity, |sum, entry| {
+                    sum.checked_sub(entry.lot.remaining_quantity)
+                })?;
+            let before = through.checked_sub(target.remaining_quantity)?;
+            return Some(priced(before, through, U256::ZERO));
+        }
         let mut before = U256::ZERO;
         for entry in self.iter() {
             if entry.cost_epoch >= ps.epoch {
@@ -1059,20 +1095,7 @@ impl LotQueue {
             let qty = entry.lot.remaining_quantity.saturating_sub(added_qty);
             let through = before.saturating_add(qty);
             if entry.lot.acquisition_seq == target.acquisition_seq {
-                let floor = |quantity| {
-                    checked_mul_div_u256_val(
-                        ps.pool_cost,
-                        quantity,
-                        ps.pool_quantity,
-                        Rounding::Down,
-                    )
-                    .unwrap_or(ps.pool_cost)
-                };
-                let mut lot = target.clone();
-                lot.remaining_cost_base = floor(through)
-                    .saturating_sub(floor(before))
-                    .saturating_add(added_cost);
-                return Some(Box::new(lot));
+                return Some(priced(before, through, added_cost));
             }
             before = through;
         }
@@ -1088,26 +1111,40 @@ impl LotQueue {
         // A caller following the slice it just moved can read the deque tail
         // directly. Leave the sequence index cold for the next transfer and
         // apply the same deferred spread rules as for an indexed lookup.
-        let entry = if let LotStorage::Deque { lots, .. } = &self.storage
+        let (slot, entry) = if let LotStorage::Deque { lots, .. } = &self.storage
             && self.seq_index_lazy.get().is_none()
             && let Some(tail) = lots.back()
             && tail.lot.acquisition_seq == acquisition_seq
         {
-            tail
+            (lots.len().saturating_sub(1), tail)
         } else {
-            self.get_by_seq(acquisition_seq)?.1
+            self.get_by_seq(acquisition_seq)?
         };
         if let Some(ps) = self.pending_spread
             && entry.cost_epoch < ps.epoch
         {
             let view = self.materialized.get_or_init(|| SpreadView {
-                first: self.materialize_one(ps, &entry.lot),
+                samples: Some(Box::default()),
                 ..SpreadView::default()
             });
-            if let Some(first) = view.first.as_deref()
-                && first.acquisition_seq == acquisition_seq
+            if view.all.get().is_none()
+                && let Some(samples) = view.samples.as_deref()
             {
-                return Some(first);
+                // Sample at most a quarter of a small queue (at least one lot).
+                // A concurrent reader may have filled a slot with a different
+                // acquisition, so check its sequence even after initialization.
+                for sample in samples.iter().take((self.len() / 4).max(1)) {
+                    let Some(lot) = sample
+                        .get_or_init(|| self.materialize_one(ps, slot, &entry.lot))
+                        .as_deref()
+                    else {
+                        // Fall back to the full spread if the scan failed.
+                        break;
+                    };
+                    if lot.acquisition_seq == acquisition_seq {
+                        return Some(lot);
+                    }
+                }
             }
             let mat = self.materialize_cached(ps);
             let order = entry.lot.relief_order();
@@ -2987,7 +3024,7 @@ mod tests {
     }
 
     #[test]
-    fn weighted_average_lookup_defers_listing_until_a_second_lot_and_refreshes_after_sale() {
+    fn small_weighted_queue_lists_on_second_lookup_and_refreshes_after_sale() {
         let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
         for (id, time) in [("a", 10), ("c", 32), ("b", 20)] {
             ledger.record_acquisition(buy(id, time)).expect("acquire");
@@ -3031,6 +3068,79 @@ mod tests {
             listed.last().expect("c").remaining_cost_base,
             U256::from(22)
         );
+    }
+
+    #[test]
+    fn weighted_lookups_sample_distinct_lots_before_listing() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for time in 1..=16 {
+            ledger
+                .record_acquisition(AcquisitionRequest {
+                    quantity: U256::from(9 + time),
+                    ..buy(&format!("purchase-{time}"), time)
+                })
+                .expect("acquire");
+        }
+        ledger.record_disposal(&sell("a", 4)).expect("partial sale");
+
+        // Price the full spread independently without warming the original queue.
+        let reference = ledger.clone();
+        let listed = reference.open_lots();
+        let check = |book: &LotLedger, seq| {
+            let id = AcquisitionSeq(seq);
+            let expected = listed
+                .iter()
+                .copied()
+                .find(|lot| lot.acquisition_seq == id)
+                .expect("open");
+            assert_eq!(book.open_lot_of(&position(), ASSET, id), Some(expected));
+        };
+        let has_listing = |book: &LotLedger| {
+            queue(book)
+                .materialized
+                .get()
+                .expect("cached spread")
+                .all
+                .get()
+                .is_some()
+        };
+
+        // Including these 11 new units in the suffix would reduce both
+        // lot 15's and lot 11's rounded basis by one.
+        ledger
+            .record_acquisition(AcquisitionRequest {
+                quantity: U256::from(11),
+                ..buy("later", 17)
+            })
+            .expect("append");
+        // Repeated lookups do not consume slots, even across an append.
+        for seq in [15, 0, 15, 11, 4, 0] {
+            check(&ledger, seq);
+            assert!(!has_listing(&ledger));
+        }
+        ledger.record_acquisition(buy("last", 18)).expect("append");
+        check(&ledger, 4);
+        assert!(!has_listing(&ledger));
+        check(&ledger, 7);
+        assert!(has_listing(&ledger));
+        check(&ledger, 0);
+
+        // A sale retires the first lot and invalidates both caches.
+        ledger.record_disposal(&sell("a", 6)).expect("close first");
+        assert!(queue(&ledger).materialized.get().is_none());
+        assert!(
+            ledger
+                .open_lot_of(&position(), ASSET, AcquisitionSeq::FIRST)
+                .is_none()
+        );
+        let after = ledger.clone();
+        for lot in after.open_lots().into_iter().rev() {
+            assert_eq!(
+                ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                Some(lot)
+            );
+        }
+        assert!(has_listing(&ledger));
     }
 
     #[test]
