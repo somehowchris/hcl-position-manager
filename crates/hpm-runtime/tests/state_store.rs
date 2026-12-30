@@ -2312,6 +2312,50 @@ fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
 }
 
 #[test]
+fn state_store_resplit_streams_sparse_parts_after_the_selection_fills() {
+    let fixture = Fixture::new();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |part| EarmarkKey {
+        part,
+        ..earmark_key_of(source, 0, 1, 0)
+    };
+    // Every other part starts a new interval. One edit alone exceeds
+    // 128 KiB even when all of its intervals share a transaction hash.
+    let last = 22_000;
+    let rows = (0..=last)
+        .step_by(2)
+        .map(|part| earmark(key(part), "compound", at, 1_000 + u128::from(part)))
+        .collect();
+    harvest(&fixture.open(), source, HOLDER, at, rows);
+    let run = run_id(0xa1);
+    let store = fixture.open();
+    store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+    store
+        .reserve_earmarks(run, &[(key(2), 1_002), (key(last), 37)])
+        .expect("reserve");
+    drop(store);
+
+    // A damaged tail makes each child overwrite the last parent before
+    // its turn. The original reservation and remainder must survive.
+    overwrite_earmark(
+        &fixture,
+        &key(u16::MAX),
+        &earmark(key(last - 1), "compound", at, 1),
+    );
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+}
+
+#[test]
 fn state_store_resplit_many_parts_preserves_order_and_rolls_back_a_full_leg() {
     let (fixture, run) = single_log_fixture(128);
     let key = earmark_key_of(run_id(0xb0), 0, 1, 0);

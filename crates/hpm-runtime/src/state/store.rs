@@ -2473,8 +2473,7 @@ fn try_resplit_batch(
     policies: &BTreeMap<String, CompiledPolicy>,
     no_parents: &mut bool,
 ) -> Result<bool, StateError> {
-    const SHORT: usize = 16;
-    const RANGE_BYTES: usize = 96 * 1024;
+    const RANGE_BYTES: usize = 128 * 1024;
     let mut targets = BTreeMap::new();
     let mut splits = Vec::new();
     for op in group {
@@ -2491,14 +2490,17 @@ fn try_resplit_batch(
     }
 
     let mut earmarks = EarmarkTables::open(txn)?;
-    let mut bytes = 0_usize;
+    // The scan reserves one slot for each nonempty target. Charge all
+    // possible first slots before growing any of the lists.
+    let mut spare =
+        RANGE_BYTES.saturating_sub(size_of::<ParentRun>().saturating_mul(targets.len()));
+    let mut transactions = Vec::new();
+    let mut overflow = false;
+    let mut first = None;
+    let mut multiple = false;
     let push = |runs: &mut Vec<ParentRun>, key| {
-        if group.len() <= SHORT || bytes <= RANGE_BYTES {
-            // The scan reserves one slot immediately before the first push.
-            let old = if runs.is_empty() { 0 } else { runs.capacity() };
-            ParentRun::push(runs, key);
-            let added = runs.capacity().saturating_sub(old);
-            bytes = bytes.saturating_add(added.saturating_mul(size_of::<ParentRun>()));
+        if !overflow {
+            overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
         }
     };
     let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
@@ -2509,29 +2511,48 @@ fn try_resplit_batch(
         {
             *no_parents = false;
         }
-        targets
-            .get(&(record.policy.as_str(), &record.policy_id))
-            .copied()
+        let &index = targets.get(&(record.policy.as_str(), &record.policy_id))?;
+        multiple |= *first.get_or_insert(index) != index;
+        Some(index)
     })?
     else {
         return Ok(false);
     };
     drop(targets);
-    // Keep the common case and empty retries to one scan. Replan an
-    // oversized selection before the first write, halving the width
-    // each time. At most four splits take 256 edits down to 16.
-    if group.len() > SHORT && bytes > RANGE_BYTES {
-        drop((ordered, splits, earmarks));
-        resplit_batches(txn, scope, group, policies, group.len().div_ceil(2))?;
+    // Halve the group before any writes if several targets need more
+    // room. If only one matched, scan that edit in order with a cursor.
+    // No child can match its own edit and the full scan already validated
+    // every parent before the first write.
+    if overflow {
+        drop((ordered, transactions));
+        if let Some(&(target, from)) = first.filter(|_| !multiple).and_then(|i| splits.get(i)) {
+            for chain in scope.chains() {
+                let parents = ResplitParents::Streaming {
+                    chain,
+                    from: *from,
+                    after: None,
+                    displaced: BTreeMap::new(),
+                };
+                resplit_rows(&mut earmarks, scope, target, parents)?;
+            }
+        } else {
+            drop((splits, earmarks));
+            resplit_batches(txn, scope, group, policies, group.len().div_ceil(2))?;
+        }
         return Ok(true);
     }
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
         // Children can only reuse keys within their receipt log. Within a log
         // the active index and EarmarkKey both order parents by leg, then part.
-        for log in keys.chunk_by_mut(|a, b| {
-            a.chain == b.chain && a.tx_hash == b.tx_hash && a.log_index == b.log_index
-        }) {
+        for log in keys.chunk_by_mut(|a, b| a.tx == b.tx && a.log_index == b.log_index) {
+            let &transaction = log
+                .first()
+                .and_then(|run| transactions.get(usize::from(run.tx)))
+                .ok_or(StateError::Misfiled {
+                    table: Table::Earmarks,
+                })?;
             let parents = ResplitParents::Indexed {
+                transaction,
                 from: *from,
                 keys: log,
                 displaced: BTreeMap::new(),
@@ -2542,11 +2563,25 @@ fn try_resplit_batch(
     Ok(true)
 }
 
-/// A consecutive interval of selected parts on the same leg. Gaps (including
-/// fully reserved parts) and changes of receipt or leg start another interval.
+/// Reserve space before a push without letting the next doubling exceed
+/// the shared capacity budget. Only used for nonzero-sized elements.
+fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
+    if values.len() == values.capacity() {
+        let add = values.len().max(3).min(*spare / size_of::<T>());
+        if add == 0 {
+            return false;
+        }
+        values.reserve_exact(add);
+        *spare = spare.saturating_sub(add.saturating_mul(size_of::<T>()));
+    }
+    true
+}
+
+/// A consecutive interval of selected parts on the same leg. Active keys
+/// are grouped by chain and transaction, so all targets can share one
+/// copy of the transaction hash without a second lookup map.
 struct ParentRun {
-    chain: Chain,
-    tx_hash: B256,
+    tx: u16,
     log_index: u32,
     leg: u16,
     first: u16,
@@ -2554,38 +2589,86 @@ struct ParentRun {
 }
 
 impl ParentRun {
-    const fn key(&self, part: u16) -> EarmarkKey {
+    const fn key(&self, (chain, tx_hash): (Chain, B256), part: u16) -> EarmarkKey {
         EarmarkKey {
-            chain: self.chain,
-            tx_hash: self.tx_hash,
+            chain,
+            tx_hash,
             log_index: self.log_index,
             leg: self.leg,
             part,
         }
     }
 
-    fn push(runs: &mut Vec<Self>, key: EarmarkKey) {
+    fn push(
+        runs: &mut Vec<Self>,
+        key: EarmarkKey,
+        transactions: &mut Vec<(Chain, B256)>,
+        spare: &mut usize,
+    ) -> bool {
+        let transaction = (key.chain, key.tx_hash);
+        if transactions.last() != Some(&transaction) {
+            if !reserve_parent_slot(transactions, spare) {
+                return false;
+            }
+            transactions.push(transaction);
+        }
+        let Ok(tx) = u16::try_from(transactions.len().saturating_sub(1)) else {
+            return false;
+        };
         if let Some(run) = runs.last_mut()
+            && run.tx == tx
             && run.last.checked_add(1) == Some(key.part)
-            && run.key(key.part) == key
+            && run.key(transaction, key.part) == key
         {
             run.last = key.part;
         } else {
+            if !reserve_parent_slot(runs, spare) {
+                return false;
+            }
             runs.push(Self {
-                chain: key.chain,
-                tx_hash: key.tx_hash,
+                tx,
                 log_index: key.log_index,
                 leg: key.leg,
                 first: key.part,
                 last: key.part,
             });
         }
+        true
     }
 
     /// Compare against the closest part in this interval. Only a key on
     /// this exact receipt and leg can compare equal.
-    fn compare(&self, key: EarmarkKey) -> core::cmp::Ordering {
-        self.key(key.part.clamp(self.first, self.last)).cmp(&key)
+    fn compare(&self, tx: (Chain, B256), key: EarmarkKey) -> core::cmp::Ordering {
+        self.key(tx, key.part.clamp(self.first, self.last))
+            .cmp(&key)
+    }
+}
+
+#[test]
+fn parent_run_capacity_charges_hashes_and_intervals_before_growth() {
+    const BUDGET: usize = 4096;
+    for logs_per_transaction in [1, 8, 512] {
+        let mut transactions = Vec::new();
+        let mut runs = Vec::with_capacity(1);
+        let mut spare = BUDGET - size_of::<ParentRun>();
+        let mut limited = false;
+        for log_index in 0_u32..512 {
+            let key = EarmarkKey {
+                chain: Chain::Base,
+                tx_hash: B256::left_padding_from(&(log_index / logs_per_transaction).to_be_bytes()),
+                log_index,
+                leg: 0,
+                part: 0,
+            };
+            limited = !ParentRun::push(&mut runs, key, &mut transactions, &mut spare);
+            let used = transactions.capacity() * size_of::<(Chain, B256)>()
+                + runs.capacity() * size_of::<ParentRun>();
+            assert_eq!(used + spare, BUDGET, "reserve only charged slots");
+            if limited {
+                break;
+            }
+        }
+        assert!(limited, "sparse intervals must stop growing at the budget");
     }
 }
 
@@ -2593,7 +2676,14 @@ impl ParentRun {
 /// hold the rows. A batch keeps the keys and reads each parent once on demand.
 enum ResplitParents<'a> {
     Selected(std::vec::IntoIter<(EarmarkRow, u128)>),
+    Streaming {
+        chain: Chain,
+        from: PolicyId,
+        after: Option<EarmarkKey>,
+        displaced: BTreeMap<EarmarkKey, EarmarkRow>,
+    },
     Indexed {
+        transaction: (Chain, B256),
         from: PolicyId,
         keys: &'a mut [ParentRun],
         displaced: BTreeMap<EarmarkKey, EarmarkRow>,
@@ -2609,13 +2699,41 @@ impl ResplitParents<'_> {
     ) -> Result<Option<(EarmarkRow, u128)>, StateError> {
         match self {
             Self::Selected(rows) => Ok(rows.next()),
+            Self::Streaming {
+                chain,
+                from,
+                after,
+                displaced,
+            } => {
+                use core::ops::Bound::{Excluded, Included};
+                let (first, last) = holder_earmark_bounds(*chain, holder);
+                let previous = after.map(|key| holder_earmark_key(holder, &key));
+                let start = previous.as_ref().map_or(Included(&first), Excluded);
+                for entry in earmarks.active.range((start, Included(&last)))? {
+                    let (index, _) = entry?;
+                    let Some(row) = earmarks.indexed_row(index.value())? else {
+                        continue;
+                    };
+                    let key = row.record.key;
+                    let row = displaced.remove(&key).unwrap_or(row);
+                    if row.record.policy == policy && row.record.policy_id == *from {
+                        let left = remaining(&row.record)?;
+                        if left > 0 {
+                            *after = Some(key);
+                            return Ok(Some((row, left)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
             Self::Indexed {
+                transaction,
                 from,
                 keys,
                 displaced,
             } => {
                 while let Some(run) = keys.first_mut() {
-                    let key = run.key(run.first);
+                    let key = run.key(*transaction, run.first);
                     if key.part == run.last {
                         let _ = keys.split_off_first_mut();
                     } else {
@@ -2650,10 +2768,30 @@ impl ResplitParents<'_> {
         holder: Address,
         key: EarmarkKey,
     ) -> Result<(), StateError> {
-        if let Self::Indexed {
-            keys, displaced, ..
+        // Children remain active. A damaged tail can replace a row ahead
+        // of the cursor: keep its original value until that key is visited.
+        if let Self::Streaming {
+            after: Some(after),
+            displaced,
+            ..
         } = self
-            && keys.binary_search_by(|run| run.compare(key)).is_ok()
+            && key > *after
+            && let idx = holder_earmark_key(holder, &key)
+            && earmarks.active.get(&idx)?.is_some()
+            && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
+            && let Some(row) = earmarks.indexed_row(&idx)?
+        {
+            slot.insert(row);
+        }
+        if let Self::Indexed {
+            transaction,
+            keys,
+            displaced,
+            ..
+        } = self
+            && keys
+                .binary_search_by(|run| run.compare(*transaction, key))
+                .is_ok()
             && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
         {
             slot.insert(holder_earmark(&earmarks.primary, holder, &key)?);
