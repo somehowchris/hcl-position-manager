@@ -2046,6 +2046,37 @@ impl ErpcClient {
         live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
         retry_hashes: &mut Vec<B256>,
     ) -> Result<(), BatchCallError> {
+        if self
+            .try_header_lookup_chunk(chain, chunk, headers_by_hash, live_by_number, retry_hashes)
+            .await?
+        {
+            return Ok(());
+        }
+        // One smaller pass per rejected array, keeping one POST in flight per
+        // original chunk. Further rejections use the existing single-read fallback.
+        if chunk.len() < 4 {
+            return Err(BatchCallError::BatchUnsupported);
+        }
+        for half in chunk.chunks(chunk.len().div_ceil(2)) {
+            if !self
+                .try_header_lookup_chunk(chain, half, headers_by_hash, live_by_number, retry_hashes)
+                .await?
+            {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+        }
+        Ok(())
+    }
+
+    // Only an HTTP 413 already eligible for single-read fallback returns false.
+    async fn try_header_lookup_chunk(
+        &self,
+        chain: Chain,
+        chunk: &[HeaderLookupKey],
+        headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
+        live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+        retry_hashes: &mut Vec<B256>,
+    ) -> Result<bool, BatchCallError> {
         let client = self
             .uncached_client_for(chain)
             .map_err(BatchCallError::Rpc)?;
@@ -2091,6 +2122,21 @@ impl ErpcClient {
         if let Err(err) = send_res {
             let detail = err.to_string();
             if is_json_rpc_batch_unsupported_error(&detail) {
+                if err
+                    .as_transport_err()
+                    .and_then(|transport| transport.as_http_error())
+                    .is_some_and(|http| http.status == 413)
+                    && !detail.to_ascii_lowercase().contains("revert")
+                {
+                    let error = RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBlockByHash+eth_getBlockByNumber",
+                        detail,
+                    };
+                    if error.is_payload_limit() {
+                        return Ok(false);
+                    }
+                }
                 return Err(BatchCallError::BatchUnsupported);
             }
             return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
@@ -2121,7 +2167,7 @@ impl ErpcClient {
                 retry_hashes,
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Fetches canonical [`SnapshotHeader`]s for every unique block height in `block_numbers`
@@ -7299,6 +7345,7 @@ mod tests {
     enum PostResponse {
         Json(Value),
         DropSocket,
+        BatchTooLarge,
         TooManyRequests,
     }
 
@@ -7347,6 +7394,9 @@ mod tests {
                     let (status, response) = match respond(request).await {
                         PostResponse::Json(value) => ("200 OK", value.to_string()),
                         PostResponse::DropSocket => return,
+                        PostResponse::BatchTooLarge => {
+                            ("413 Payload Too Large", String::from("batch too large"))
+                        }
                         PostResponse::TooManyRequests => ("429 Too Many Requests", String::new()),
                     };
                     let http_response = format!(
@@ -9059,6 +9109,58 @@ mod tests {
             "status": "0x1",
             "type": "0x2"
         })
+    }
+
+    #[tokio::test]
+    async fn canonical_header_lookup_splits_once_and_preserves_live_reorg_detection() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+            let batch = request.as_array().unwrap();
+            if batch.len() > 3 {
+                return PostResponse::BatchTooLarge;
+            }
+            let replies = batch.iter().rev().map(|item| {
+                let id = item.get("id").unwrap();
+                let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                match item.get("method").and_then(Value::as_str) {
+                    Some("eth_getTransactionReceipt") => {
+                        unit_rpc_result(id, &mock_receipt_json(hash(n), hash(1000 + n), 1000 + n))
+                    }
+                    Some("eth_getBlockByNumber") if n == 1004 => {
+                        unit_rpc_result(id, &mock_receipt_block_json(n, hash(9999)))
+                    }
+                    Some("eth_getBlockByHash" | "eth_getBlockByNumber") => {
+                        unit_rpc_result(id, &mock_receipt_block_json(n, hash(n)))
+                    }
+                    _ => unit_rpc_error(id, -32601, "method not found"),
+                }
+            });
+            PostResponse::Json(Value::Array(replies.collect()))
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = client
+            .fetch_headers_by_number_batch(chain, &[3, 1, 4, 1, 5, 2])
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 5);
+        for (n, header) in headers {
+            assert_eq!(header.block_hash, hash(n));
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        let receipts = client
+            .get_receipts_canonical_batch(chain, &[hash(1), hash(2), hash(3)])
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(posts.load(Ordering::SeqCst), 7);
+        let result = client
+            .get_receipts_canonical_batch(chain, &[hash(4), hash(2), hash(3)])
+            .await;
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        assert_eq!(posts.load(Ordering::SeqCst), 11);
+        assert!(client.is_json_rpc_batch_supported(chain));
     }
 
     #[tokio::test]
