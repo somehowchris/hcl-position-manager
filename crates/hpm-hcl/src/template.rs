@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use alloy_primitives::B256;
@@ -23,7 +24,7 @@ use crate::ast::{AstArena, BlockId, BlockKind, ExprId, ExprKind, ObjectKeyKind, 
 use crate::compiler::ModuleResolutionPolicy;
 use crate::eval::{
     ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
-    TypedValue, eval_expr_in_scope,
+    ParamBindings, TypedValue, eval_expr_in_scope,
 };
 use crate::parser::parse_source;
 use crate::schema::{parse_b256_literal, require_single_label};
@@ -42,7 +43,7 @@ pub(crate) struct ScheduledBlock {
     /// (enables module-local `contract`/`asset`/`local` resolution inside exported templates).
     pub module_namespace: Option<Arc<str>>,
     /// Shared parameter bindings active for this expanded block (`param.<name>` / `var.<name>`).
-    pub param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    pub param_bindings: Option<Rc<ParamBindings>>,
 }
 
 /// Output of Pass 3 template & module expansion.
@@ -71,7 +72,7 @@ struct TemplateEntry {
 struct LoadedModule {
     arena_idx: usize,
     sha256: B256,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Rc<ParamBindings>>,
     max_subtree_depth: usize,
 }
 
@@ -89,7 +90,7 @@ struct PendingModuleUse {
     arena_idx: usize,
     block_id: BlockId,
     module_namespace: Arc<str>,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Rc<ParamBindings>>,
 }
 
 /// Intermediate state between Phase A (recursive `module` loading) and Phase B (`use` expansion),
@@ -230,7 +231,7 @@ pub(crate) fn expand_uses_pass(
         let mod_scope = pending
             .param_bindings
             .as_deref()
-            .map_or(root_scope, |b| root_scope.with_map(b));
+            .map_or(root_scope, |b| root_scope.with_map(b.values()));
         state.expand_use_block(
             pending.arena_idx,
             pending.block_id,
@@ -488,14 +489,10 @@ impl LoaderState<'_> {
             .push(String::from(hdr.src_key.as_str()));
 
         let canonical_ns = canonical_module_namespace(&hdr.src_key);
-        let shared_bindings = if hdr.param_bindings.is_empty() {
-            None
-        } else {
-            Some(Arc::new(hdr.param_bindings))
-        };
+        let shared_bindings = ParamBindings::shared(hdr.param_bindings);
         let child_scope = shared_bindings
             .as_deref()
-            .map_or(scope, |bindings| scope.with_map(bindings));
+            .map_or(scope, |bindings| scope.with_map(bindings.values()));
 
         // Commit digest under canonical module source identity (NEVER unqualified local alias)
         // so diamond imports under arbitrary aliases remain 100% order- and alias-independent.
@@ -506,7 +503,7 @@ impl LoaderState<'_> {
             LoadedModule {
                 arena_idx: new_arena_idx,
                 sha256: actual_sha,
-                param_bindings: shared_bindings.as_ref().map(Arc::clone),
+                param_bindings: shared_bindings.as_ref().map(Rc::clone),
                 max_subtree_depth: 0,
             },
         );
@@ -577,7 +574,13 @@ impl LoaderState<'_> {
             emit_sha_mismatch(hdr, cached_sha, diagnostics);
             return Some(cached_subtree_depth);
         }
-        if !param_bindings_equal(existing.param_bindings.as_deref(), &hdr.param_bindings) {
+        if !param_bindings_equal(
+            existing
+                .param_bindings
+                .as_deref()
+                .map(ParamBindings::values),
+            &hdr.param_bindings,
+        ) {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2011,
@@ -623,7 +626,7 @@ impl LoaderState<'_> {
         top_len: usize,
         block_span: SourceSpan,
         canonical_ns: &Arc<str>,
-        shared_bindings: Option<&Arc<BTreeMap<String, TypedValue>>>,
+        shared_bindings: Option<&Rc<ParamBindings>>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         for idx in 0..top_len {
@@ -644,7 +647,7 @@ impl LoaderState<'_> {
                         arena_idx,
                         block_id: bid,
                         module_namespace: Arc::clone(canonical_ns),
-                        param_bindings: shared_bindings.map(Arc::clone),
+                        param_bindings: shared_bindings.map(Rc::clone),
                     });
                 }
                 _ => {
@@ -653,7 +656,7 @@ impl LoaderState<'_> {
                         block_id: bid,
                         instance_prefix: Some(Arc::clone(canonical_ns)),
                         module_namespace: Some(Arc::clone(canonical_ns)),
-                        param_bindings: shared_bindings.map(Arc::clone),
+                        param_bindings: shared_bindings.map(Rc::clone),
                     });
                 }
             }
@@ -879,11 +882,10 @@ impl UseExpanderState {
                     .map(|b| a.child_blocks(b.blocks).len())
             })
             .unwrap_or(0);
-        let shared_bindings =
-            (!inv.param_bindings.is_empty()).then(|| Arc::new(inv.param_bindings));
+        let shared_bindings = ParamBindings::shared(inv.param_bindings);
         let child_scope = shared_bindings
             .as_deref()
-            .map_or(scope, |bindings| scope.with_map(bindings));
+            .map_or(scope, |bindings| scope.with_map(bindings.values()));
 
         call_stack.push(ResolvedTemplateFrame {
             arena_idx: tpl_arena_idx,
@@ -918,7 +920,7 @@ impl UseExpanderState {
                     block_id: child_id,
                     instance_prefix: Some(Arc::clone(&full_prefix)),
                     module_namespace: tpl_module_ns.as_ref().map(Arc::clone),
-                    param_bindings: shared_bindings.as_ref().map(Arc::clone),
+                    param_bindings: shared_bindings.as_ref().map(Rc::clone),
                 });
             }
         }

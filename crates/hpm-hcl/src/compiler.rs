@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use alloy_dyn_abi::DynSolValue;
@@ -35,7 +36,7 @@ use crate::contracts::{
 };
 use crate::eval::{
     ActionOutputIndex, ActionOutputSlot, AssetDef, ConstMapIndexCache, ConstValue, EvalEnv,
-    EvalPayload, EvalScope, ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag,
+    EvalPayload, EvalScope, ParamBindings, ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag,
     dep_kind_for_provenance, eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref,
     is_null_const, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
     parse_raw_u256,
@@ -553,7 +554,7 @@ pub(crate) fn compile_parsed_returning_arena(
 }
 
 type SavedBlockScope = (
-    Option<Arc<BTreeMap<String, TypedValue>>>,
+    Option<Rc<ParamBindings>>,
     Option<Arc<str>>,
     Option<Arc<str>>,
 );
@@ -565,7 +566,7 @@ struct CompilerState<'a> {
     env: EvalEnv,
     action_output_index: ActionOutputIndex,
     map_index_cache: ConstMapIndexCache,
-    active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
+    active_overlay: Option<Rc<ParamBindings>>,
     active_prefix: Option<Arc<str>>,
     active_module_ns: Option<Arc<str>>,
     contracts: BTreeMap<String, CompiledContract>,
@@ -626,7 +627,7 @@ struct DeferredLocal {
     name: String,
     arena_idx: usize,
     expr_id: ExprId,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Rc<ParamBindings>>,
 }
 
 impl<'a> CompilerState<'a> {
@@ -723,17 +724,14 @@ impl<'a> CompilerState<'a> {
         }
     }
 
-    fn swap_overlay(
-        &mut self,
-        next: Option<&Arc<BTreeMap<String, TypedValue>>>,
-    ) -> Option<Arc<BTreeMap<String, TypedValue>>> {
-        core::mem::replace(&mut self.active_overlay, next.map(Arc::clone))
+    fn swap_overlay(&mut self, next: Option<&Rc<ParamBindings>>) -> Option<Rc<ParamBindings>> {
+        core::mem::replace(&mut self.active_overlay, next.map(Rc::clone))
     }
 
     fn swap_block_scope(&mut self, sb: &ScheduledBlock) -> SavedBlockScope {
         let prev_overlay = core::mem::replace(
             &mut self.active_overlay,
-            sb.param_bindings.as_ref().map(Arc::clone),
+            sb.param_bindings.as_ref().map(Rc::clone),
         );
         let prev_prefix = core::mem::replace(
             &mut self.active_prefix,
@@ -1618,7 +1616,7 @@ impl<'a> CompilerState<'a> {
         if let Some(tpl_bound) = sb
             .param_bindings
             .as_deref()
-            .and_then(|bindings| bindings.get(raw_name))
+            .and_then(|bindings| bindings.values().get(raw_name))
         {
             if check_type_compat_val(declared_ty, tpl_bound, label_span, diagnostics) {
                 self.insert_input(name, tpl_bound.clone());
@@ -1770,7 +1768,7 @@ impl<'a> CompilerState<'a> {
                     name: name.to_owned(),
                     arena_idx: item.arena_idx,
                     expr_id: item.expr_id,
-                    param_bindings: item.param_bindings.as_ref().map(Arc::clone),
+                    param_bindings: item.param_bindings.as_ref().map(Rc::clone),
                 });
                 continue;
             }
@@ -5406,7 +5404,7 @@ struct PendingLocal {
     arena_idx: usize,
     expr_id: ExprId,
     key_span: SourceSpan,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Rc<ParamBindings>>,
 }
 
 fn collect_pending_locals(
@@ -5446,7 +5444,7 @@ fn collect_pending_locals(
                     arena_idx: sb.arena_idx,
                     expr_id: attr.value,
                     key_span: attr.key_span,
-                    param_bindings: sb.param_bindings.as_ref().map(Arc::clone),
+                    param_bindings: sb.param_bindings.as_ref().map(Rc::clone),
                 },
             );
         }
@@ -8358,6 +8356,94 @@ mod tests {
 
     use super::*;
     use crate::compile_str;
+
+    #[test]
+    fn template_indexes_follow_the_instance_through_nested_uses_and_overrides() {
+        let padding = "a=0,b=1,c=2,d=3,e=4,f=5,g=6,h=7,i=8,j=9,k=10,l=11,m=12,n=13,";
+        for (left, right) in [(1_u64, 2_u64), (3, 4)] {
+            let source = format!(
+                r#"
+template "child" {{
+  output "value" {{ value = param.row.hit }}
+}}
+template "book" {{
+  output "first" {{ value = param.row.hit }}
+  use "copy" {{
+    template = "child"
+    row = param.row
+  }}
+  output "second" {{ value = var.row["hit"] }}
+}}
+use "left" {{
+  template = "book"
+  row = {{ {padding} hit={left}, ("hit")=99 }}
+}}
+use "right" {{
+  template = "book"
+  row = {{ {padding} hit=98, other=0 }}
+  params {{
+    row = {{ hit={right}, {padding} other=0 }}
+  }}
+}}
+"#
+            );
+            let result = compile_str("instances.hcl", source, None, &CompileOptions::default());
+            assert!(!result.diagnostics.has_errors(), "{:?}", result.diagnostics);
+            let program = result.program.expect("compiled");
+            for (prefix, expected) in [("left", left), ("right", right)] {
+                for output in ["first", "copy_value", "second"] {
+                    let name = format!("{prefix}_{output}");
+                    assert_eq!(
+                        program
+                            .outputs
+                            .get(&name)
+                            .and_then(|o| o.const_value.as_ref()),
+                        Some(&ConstValue::Uint256(U256::from(expected))),
+                        "{name}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_template_misses_keep_their_diagnostics_and_spans() {
+        let source = r#"
+template "book" {
+  output "hit" { value = param.row.p }
+  output "field" { value = param.row.absent }
+  output "key" { value = param.row["雪"] }
+  output "type" { value = param.row[0] }
+}
+use "desk" {
+  template = "book"
+  row = { a=0,b=1,c=2,d=3,e=4,f=5,g=6,h=7,i=8,j=9,k=10,l=11,m=12,n=13,o=14,p=15 }
+}
+"#;
+        let result = compile_str("missing.hcl", source, None, &CompileOptions::default());
+        assert!(result.program.is_none());
+        let diagnostics = result.diagnostics.diagnostics;
+        assert_eq!(diagnostics.len(), 3);
+        for (diag, (code, message, expr)) in diagnostics.iter().zip([
+            (
+                DiagCode::E2002,
+                "unresolved field `absent`",
+                "param.row.absent",
+            ),
+            (DiagCode::E2002, "unresolved key `雪`", r#"param.row["雪"]"#),
+            (
+                DiagCode::E3004,
+                "an object is indexed by a string key",
+                "param.row[0]",
+            ),
+        ]) {
+            assert_eq!((diag.code, diag.message.as_str()), (code, message));
+            let span = diag.primary_span.expect("traversal");
+            let start = usize::try_from(span.start).expect("offset");
+            let end = usize::try_from(span.end).expect("offset");
+            assert_eq!(source.get(start..end), Some(expr));
+        }
+    }
 
     #[test]
     fn bound_quantities_and_shares_use_first_alias_after_expansion() {
