@@ -5908,7 +5908,8 @@ enum BatchCallError {
     Rpc(RpcError),
 }
 
-/// A wide batch reserves bulk capacity from its last probe admission until drop.
+/// A wide batch reserves bulk capacity after its last probe is admitted.
+/// A failed probe rules out widening even while an earlier probe is pending.
 /// A batch still waiting for a probe must not block the queue it needs to enter.
 struct ReceiptRetryBatch<'a> {
     client: &'a ErpcClient,
@@ -5981,7 +5982,28 @@ impl<'a> ReceiptRetryBatch<'a> {
             .acquire()
             .await
             .map_err(closed)?;
-        self.client.fetch_block_by_hash(self.chain, hash).await
+        let result = self.client.fetch_block_by_hash(self.chain, hash).await;
+        // Undo admission when a probe fails. Only the transition from zero
+        // releases the reserve, even if both probes fail before Drop.
+        if idx < RECEIPT_RETRY_PROBES
+            && result.is_err()
+            && let Some(remaining) = &self.probes_remaining
+            && remaining.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            self.release_bulk_reserve();
+        }
+        result
+    }
+
+    fn release_bulk_reserve(&self) {
+        if self
+            .client
+            .receipt_wide_batches
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+        {
+            self.client.receipt_bulk_idle.notify_waiters();
+        }
     }
 }
 
@@ -5989,13 +6011,8 @@ impl Drop for ReceiptRetryBatch<'_> {
     fn drop(&mut self) {
         if let Some(remaining) = &mut self.probes_remaining
             && *remaining.get_mut() == 0
-            && self
-                .client
-                .receipt_wide_batches
-                .fetch_sub(1, Ordering::SeqCst)
-                == 1
         {
-            self.client.receipt_bulk_idle.notify_waiters();
+            self.release_bulk_reserve();
         }
     }
 }
@@ -9466,6 +9483,72 @@ mod tests {
         assert_eq!(
             client.receipt_retry_semaphore.available_permits(),
             super::DEFAULT_CODE_BATCH_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_release_reserve_after_a_failed_probe() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (url, posts) = spawn_unit_erpc(chain, {
+            let release = Arc::clone(&release);
+            move |id, _, params| {
+                let release = Arc::clone(&release);
+                async move {
+                    let n = parse_hex_block(params.first()).unwrap();
+                    match n {
+                        1 => {
+                            release.notified().await;
+                            unit_rpc_result(&id, &mock_receipt_block_json(n, hash(99)))
+                        }
+                        2 => unit_rpc_result(&id, &Value::Null),
+                        _ => {
+                            assert_eq!(n, 4, "failed probes must not widen");
+                            unit_rpc_result(&id, &mock_receipt_block_json(n, hash(n)))
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let client = &unit_client(chain, url);
+        let held = super::DEFAULT_CODE_BATCH_CONCURRENCY - super::RECEIPT_RETRY_PROBES;
+        let _busy = client
+            .receipt_probe_semaphore
+            .acquire_many(u32::try_from(held).unwrap())
+            .await
+            .unwrap();
+        let wide = [hash(1), hash(2), hash(3)];
+        let late = async {
+            let mut headers = BTreeMap::new();
+            client
+                .retry_receipt_headers(chain, &[hash(4)], &mut headers)
+                .await
+                .unwrap();
+            assert_eq!(headers.get(&hash(4)).unwrap().block_number, 4);
+            release.notify_one();
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut headers = BTreeMap::new();
+            let (result, ()) = tokio::join!(
+                biased;
+                client.retry_receipt_headers(chain, &wide, &mut headers),
+                late
+            );
+            result.unwrap_err()
+        })
+        .await
+        .expect("the second probe's failure must free capacity while the first is pending");
+        assert!(
+            matches!(err, RpcError::ReorgDetected { expected, observed, .. }
+            if expected == hash(1) && observed == hash(99))
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        assert_eq!(client.receipt_wide_batches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            client.receipt_probe_semaphore.available_permits(),
+            super::RECEIPT_RETRY_PROBES
         );
     }
 
