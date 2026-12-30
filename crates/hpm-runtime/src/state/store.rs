@@ -2447,8 +2447,21 @@ fn resplit_batches(
     let mut no_parents = group.len() > width;
     for chunk in group.chunks(width) {
         if !try_resplit_batch(txn, scope, chunk, policies, &mut no_parents)? {
-            for op in chunk {
-                apply_op(txn, scope, op, policies)?;
+            // An alias or refusal must run in order, but need not force
+            // every other edit to scan and retain its parents individually.
+            // Run aliases alone and plan each side against its current rows.
+            // An unsplit chunk already failed the row checks. Do not retry it.
+            let independent = |op: &StateOp| independent_resplit(op, policies).is_some();
+            for run in chunk.chunk_by(|a, b| independent(a) && independent(b)) {
+                if run.len() >= 4
+                    && run.len() < chunk.len()
+                    && try_resplit_batch(txn, scope, run, policies, &mut false)?
+                {
+                    continue;
+                }
+                for op in run {
+                    apply_op(txn, scope, op, policies)?;
+                }
             }
         } else if no_parents
             && group

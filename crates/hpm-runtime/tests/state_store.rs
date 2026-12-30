@@ -2448,6 +2448,43 @@ fn state_store_resplit_batch_preserves_scan_errors_and_rolls_back_earlier_logs()
 }
 
 #[test]
+fn state_store_resplit_reselects_alias_children_before_a_later_refusal() {
+    let (fixture, run) = single_log_fixture(3);
+    let mut desired = compound_v2();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    // Both groups are long enough to batch. The first creates version 2,
+    // the alias consumes it, and the second must now select version 3.
+    let mut edits = vec![resplit_op(); 4];
+    edits.push(edit_policy("alias", 2, 3));
+    edits.extend(vec![edit_policy("compound", 3, 2); 4]);
+
+    let before = snapshot(&fixture.open());
+    let mut refused = desired.clone();
+    refused.insert("refused".into(), policy(policy_id(4), &[]));
+    let mut failed = edits.clone();
+    failed.push(edit_policy("refused", 2, 4));
+    failed.push(edit_policy("missing", 1, 2));
+    assert!(matches!(
+        fixture.open().apply_state_ops(run, &failed, &refused),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SharesCannotSplit,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&fixture.open()), before);
+
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &edits, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &edits, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
 fn state_store_resplit_alias_can_select_children_from_an_earlier_edit() {
     let (_fixture, store, run) = state_ops_store();
     let mut desired = compound_v2();
