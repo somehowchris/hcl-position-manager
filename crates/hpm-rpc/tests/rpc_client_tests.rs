@@ -5149,6 +5149,42 @@ async fn spawn_batch_fault_server(
 }
 
 #[tokio::test]
+async fn speculative_header_http_413_retries_only_oversized_chunks_once() {
+    let chain = Chain::EthereumMainnet;
+    // The final short chunk fits already. A 63-item limit rejects all four
+    // smaller arrays too, leaving only the first 256 heights to fetch singly.
+    for (cap, posts) in [(256, 2), (64, 6), (63, 262)] {
+        let state = Arc::new(BatchFaultServerState {
+            missing_block: 100,
+            ..BatchFaultServerState::new()
+        });
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let headers = client
+            .fetch_headers_by_range_batch(chain, 1..=270)
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 269);
+        assert!(!headers.contains_key(&100));
+        for (number, header) in headers {
+            assert_eq!(header.block_number, number);
+            assert_eq!(header.block_hash, hash_for_block(number));
+        }
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 270);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        client
+            .fetch_headers_by_range_batch(chain, 1..=8)
+            .await
+            .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+    }
+}
+
+#[tokio::test]
 async fn eth_call_pinned_shares_definite_failures_only_in_flight() {
     let chain = Chain::EthereumMainnet;
     let state = Arc::new(BatchFaultServerState::new());
