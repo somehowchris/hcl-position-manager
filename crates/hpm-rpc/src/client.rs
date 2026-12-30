@@ -3422,6 +3422,53 @@ impl ErpcClient {
         .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
     }
 
+    /// Attempts one EIP-1898 pinned storage batch for speculative reads. Never retries or
+    /// expands a rejected batch into single requests. Returns only successful words, or an
+    /// empty map if batching is disabled or the request exceeds the prefetch batch limit.
+    /// Callers must fetch any missing required words separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::ReorgDetected`] if *any* response reports a noncanonical pin, or
+    /// an error if the batch could not be constructed or sent.
+    pub async fn try_storage_batch_pinned(
+        &self,
+        header: &SnapshotHeader,
+        storage: &[(Address, U256)],
+    ) -> Result<BTreeMap<(Address, U256), B256>, RpcError> {
+        let chain = header.chain;
+        let client = self.client_for(chain)?;
+        if !self.is_json_rpc_batch_supported(chain)
+            || !(2..=PREFETCH_JSON_RPC_BATCH_MAX_CALLS).contains(&storage.len())
+        {
+            return Ok(BTreeMap::new());
+        }
+        let items: Vec<_> = storage
+            .iter()
+            .map(|&(address, slot)| PrefetchRpcItem::Storage(address, slot))
+            .collect();
+        let mut batch = client.new_batch();
+        let waiters =
+            Self::enqueue_prefetch_waiters(chain, header.eip1898_block_id(), &mut batch, &items)?;
+        self.send_batch_with_permit(chain, "eth_getStorageAt", batch)
+            .await
+            .map_err(|err| err.map_pinned_canonicality(chain, header.block_hash))?;
+
+        // A failure on an optional word must neither trigger retries nor mask a later reorg.
+        let mut results = PrefetchChunkResults::default();
+        for waiter in waiters {
+            if let Some((_, err)) = self
+                .resolve_prefetch_waiter(chain, waiter, &mut results)
+                .await
+                && let reorg @ RpcError::ReorgDetected { .. } =
+                    err.map_pinned_canonicality(chain, header.block_hash)
+            {
+                return Err(reorg);
+            }
+        }
+        Ok(results.storage)
+    }
+
     /// Reads native balance of `address` strictly pinned to `header`'s EIP-1898 `block_hash`.
     ///
     /// # Errors

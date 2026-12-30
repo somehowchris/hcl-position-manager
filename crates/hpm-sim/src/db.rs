@@ -16,7 +16,7 @@ use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
-use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -2086,6 +2086,8 @@ struct ForkStateCache {
     /// Seqlock-style monotonic epoch: even = stable readable epoch, odd = clear/seed in progress.
     epoch: AlignedEpoch,
     clear_lock: Mutex<()>,
+    /// Per-fork ceiling for speculative storage batches. A rejected batch can only lower it.
+    storage_batch_limit: AtomicU8,
     accounts: ShardedMap<Address, Option<SimAccountInfo>>,
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
@@ -2100,6 +2102,7 @@ impl Default for ForkStateCache {
             id: NEXT_FORK_DB_ID.fetch_add(1, AtomicOrdering::Relaxed),
             epoch: AlignedEpoch(AtomicU64::new(0)),
             clear_lock: Mutex::new(()),
+            storage_batch_limit: AtomicU8::new(MAX_STORAGE_BATCH),
             accounts: ShardedMap::new(),
             code_by_hash: ShardedMap::new(),
             storage: ShardedMap::new(),
@@ -2160,6 +2163,8 @@ enum BridgeRequest {
     Storage {
         address: Address,
         slot: U256,
+        width: u8,
+        epoch: u64,
         reply: ReplyTx<U256>,
     },
     BlockHash {
@@ -2413,6 +2418,8 @@ fn dispatch_bridge_request(
         BridgeRequest::Storage {
             address,
             slot,
+            width,
+            epoch,
             reply,
         } => {
             let key = (address, slot);
@@ -2421,12 +2428,26 @@ fn dispatch_bridge_request(
             }) {
                 tokio::spawn(async move {
                     let res = if let Ok(_permit) = semaphore.acquire_owned().await {
-                        fetch_storage_pinned(&client, &header, address, slot).await
+                        // At most one wire request at a time, even when an array is rejected.
+                        let width =
+                            width.min(cache.storage_batch_limit.load(AtomicOrdering::Relaxed));
+                        if width > 1
+                            && !client.is_access_list_supported(header.chain)
+                            && client.is_json_rpc_batch_supported(header.chain)
+                            && cache.load_epoch() == epoch
+                        {
+                            fetch_storage_run(&client, &header, &cache, key, width, epoch).await
+                        } else {
+                            fetch_storage_pinned(&client, &header, address, slot).await
+                        }
                     } else {
                         Err(semaphore_closed_err(&header))
                     };
                     if let Ok(val) = res {
-                        cache.storage.insert(key, val);
+                        let _guard = cache.clear_lock.lock();
+                        if cache.load_epoch() == epoch {
+                            cache.storage.insert(key, val);
+                        }
                     }
                     let waiters = in_flight.storage.lock().remove(&key).unwrap_or_default();
                     notify_waiters(waiters, res, |v| *v);
@@ -2608,6 +2629,84 @@ async fn fetch_basic_pinned(
     }
 }
 
+const MAX_STORAGE_BATCH: u8 = 24;
+
+/// Count adjacent words this worker actually read at the same pin and epoch. An unused
+/// speculative word lives only in the shared cache and cannot widen this window.
+fn storage_scan_width(db_id: u64, epoch: u64, address: Address, slot: U256) -> u8 {
+    let mut width = 1;
+    for offset in 1_u8..=64 {
+        let Some(previous) = slot.checked_sub(U256::from(offset)) else {
+            break;
+        };
+        if l1_get_storage(db_id, epoch, address, previous).is_none() {
+            break;
+        }
+        // Keep short scans small. Reserve the widest window for sustained reads.
+        match offset {
+            4 | 8 | 16 => width = offset,
+            64 => width = MAX_STORAGE_BATCH,
+            _ => {}
+        }
+    }
+    width
+}
+
+/// For gateways without access lists, fetch a small contiguous run using the same
+/// canonical block pin as the exact lookup. Never replace a seeded word.
+async fn fetch_storage_run(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    cache: &ForkStateCache,
+    key: (Address, U256),
+    width: u8,
+    epoch: u64,
+) -> Result<U256, SimError> {
+    let (address, slot) = key;
+    let keys: Vec<_> = (0..width)
+        .map_while(|offset| slot.checked_add(U256::from(offset)))
+        .map(|index| (address, index))
+        .take_while(|candidate| cache.storage.get_copied(candidate).is_none())
+        .collect();
+    if keys.len() > 1 {
+        match client.try_storage_batch_pinned(header, &keys).await {
+            Ok(mut words) => {
+                if words.len() != keys.len() {
+                    // The requested word may have succeeded despite a failed prediction.
+                    cache.storage_batch_limit.store(1, AtomicOrdering::Relaxed);
+                }
+                if let Some(word) = words.remove(&key) {
+                    let _guard = cache.clear_lock.lock();
+                    if cache.load_epoch() == epoch {
+                        for (next, value) in words {
+                            if cache.storage.get_copied(&next).is_none() {
+                                cache.storage.insert(next, U256::from_be_bytes(value.0));
+                            }
+                        }
+                    }
+                    return Ok(U256::from_be_bytes(word.0));
+                }
+            }
+            Err(err @ hpm_rpc::RpcError::ReorgDetected { .. }) => {
+                return Err(map_erpc_error(header, err));
+            }
+            Err(err) => {
+                // On a size rejection allow only the smallest window for future misses.
+                // Fall back to exact reads for all other errors, including a rejected four.
+                let limit = if keys.len() > 4 && err.is_payload_limit() {
+                    4
+                } else {
+                    1
+                };
+                cache
+                    .storage_batch_limit
+                    .fetch_min(limit, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+    fetch_storage_pinned(client, header, address, slot).await
+}
+
 async fn fetch_storage_pinned(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -2617,11 +2716,7 @@ async fn fetch_storage_pinned(
     let word = client
         .get_storage_at_pinned(header, address, slot)
         .await
-        .map_err(|e| SimError::RpcUnavailable {
-            chain: header.chain,
-            block_hash: header.block_hash,
-            reason: e.to_string(),
-        })?;
+        .map_err(|err| map_erpc_error(header, err))?;
     Ok(U256::from_be_bytes(word.0))
 }
 
@@ -3258,6 +3353,8 @@ impl SimStateRead for ErpcForkDb {
             .send(BridgeRequest::Storage {
                 address,
                 slot,
+                width: storage_scan_width(db_id, epoch, address, slot),
+                epoch,
                 reply: reply_tx,
             })
             .map_err(|e| SimError::RpcUnavailable {
