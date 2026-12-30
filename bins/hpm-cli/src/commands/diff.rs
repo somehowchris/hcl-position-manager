@@ -838,6 +838,7 @@ fn contract_call_matched_amount(call: &hpm_hcl::CompiledContractCall) -> U256 {
     }
 }
 
+#[cfg(test)]
 fn sum_contract_calls_for_position_linear(
     calls: &[hpm_hcl::CompiledContractCall],
     pos: &hpm_hcl::CompiledPosition,
