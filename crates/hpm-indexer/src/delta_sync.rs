@@ -621,7 +621,6 @@ impl<'a> DeltaSyncEngine<'a> {
                 let block_logs = logs_by_block
                     .get(&hdr.block_number)
                     .map_or(&[][..], Vec::as_slice);
-                let block_log_count = block_logs.len();
                 let blocks_since_disk = last_disk_checkpoint_block
                     .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
                 let checkpoint_mode = if cadence <= 1
@@ -672,7 +671,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         }
                     };
                 blocks_applied = blocks_applied.saturating_add(1);
-                logs_processed = logs_processed.saturating_add(block_log_count);
+                if let Some(logs) = logs_by_block.remove(&hdr.block_number) {
+                    logs_processed = logs_processed.saturating_add(logs.len());
+                }
                 uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
                 clmm_updates = clmm_updates.saturating_add(counts.clmm);
                 auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
@@ -11840,6 +11841,8 @@ mod pipeline_batch_tests {
 
         let rep = engine.sync_to_block(Chain::Base, 1_005).await.unwrap();
         assert_eq!(rep.blocks_applied, 5);
+        // Five original Sync logs, one creation and two later Sync logs from the new pair.
+        assert_eq!(rep.logs_processed, 8);
         assert_eq!(rep.factory_pool_creations.len(), 1);
         assert_eq!(rep.snapshot.uni_v2.addresses.len(), 2);
         assert_eq!(rep.snapshot.uni_v2.addresses[1].to_address(), new_pair);
