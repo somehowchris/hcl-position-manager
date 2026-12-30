@@ -556,7 +556,15 @@ enum FastHelpMode {
     CachedMietteFooter,
 }
 
+struct RightLabel<'a> {
+    col0: usize,
+    len: usize,
+    message: &'a str,
+    is_primary: bool,
+}
+
 struct FastSnippetPlan<'a> {
+    right: Option<RightLabel<'a>>,
     glyphs: FastThemeGlyphs,
     help_mode: FastHelpMode,
     path: &'a str,
@@ -568,6 +576,58 @@ struct FastSnippetPlan<'a> {
     before_line: Option<&'a str>,
     after_line: Option<&'a str>,
     lbl_msg: &'a str,
+}
+
+fn select_labels<'a>(
+    diag: &'a Diagnostic,
+    source: &SourceFile,
+) -> Option<(SourceSpan, &'a str, Option<&'a hpm_domain::DiagnosticLabel>)> {
+    // miette orders labels by source position, even if the right one is primary.
+    let mut labels = diag
+        .labels
+        .iter()
+        .filter(|lbl| lbl.span.file_id == source.id());
+    Some(match (labels.next(), labels.next()) {
+        (None, None) => (
+            diag.primary_span.filter(|s| s.file_id == source.id())?,
+            "here",
+            None,
+        ),
+        (Some(left), None) => (left.span, left.message.as_str(), None),
+        (Some(a), Some(b)) if labels.next().is_none() && a.is_primary != b.is_primary => {
+            let (left, right) = if a.span.start < b.span.start {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            (left.span, left.message.as_str(), Some(right))
+        }
+        _ => return None,
+    })
+}
+
+fn plan_right_label<'a>(
+    label: &'a hpm_domain::DiagnosticLabel,
+    source: &SourceFile,
+    span_end: usize,
+    line_start: usize,
+    line_len: usize,
+) -> Option<RightLabel<'a>> {
+    let (start, len) = clamp_utf8_span(source, label.span);
+    let col = start.checked_sub(line_start)?;
+    if start <= span_end
+        || len == 0
+        || col.checked_add(len)? > line_len
+        || !fast_label_text(&label.message)
+    {
+        return None;
+    }
+    Some(RightLabel {
+        col0: col,
+        len,
+        message: &label.message,
+        is_primary: label.is_primary,
+    })
 }
 
 fn plan_fast_snippet<'a>(
@@ -602,26 +662,7 @@ fn plan_fast_snippet<'a>(
         FastHelpMode::CachedMietteFooter
     };
 
-    // Match `build_miette_diagnostic` label selection exactly: either exactly 1 in-file label,
-    // or 0 in-file labels with an in-file `primary_span` ("here").
-    let mut in_file_label: Option<(SourceSpan, &'a str)> = None;
-    let mut in_file_count = 0usize;
-    for lbl in &diag.labels {
-        if lbl.span.file_id == source.id() {
-            in_file_count = in_file_count.saturating_add(1);
-            if in_file_count > 1 {
-                return None;
-            }
-            in_file_label = Some((lbl.span, lbl.message.as_str()));
-        }
-    }
-    let (span, lbl_msg) = match in_file_label {
-        Some(pair) => pair,
-        None => match diag.primary_span {
-            Some(primary) if primary.file_id == source.id() => (primary, "here"),
-            _ => return None,
-        },
-    };
+    let (span, lbl_msg, other) = select_labels(diag, source)?;
     if !fast_label_text(lbl_msg) {
         return None;
     }
@@ -681,7 +722,18 @@ fn plan_fast_snippet<'a>(
         return None;
     }
 
+    let right = match other {
+        Some(label) => Some(plan_right_label(
+            label,
+            source,
+            span_end,
+            line_start,
+            cur_line.len(),
+        )?),
+        None => None,
+    };
     Some(FastSnippetPlan {
+        right,
         glyphs,
         help_mode,
         path,
@@ -845,7 +897,12 @@ fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyp
 fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     let glyphs = plan.glyphs;
     let line_no = plan.line_no;
-    let col1 = plan.col0.saturating_add(1);
+    let col1 = plan
+        .right
+        .as_ref()
+        .filter(|r| r.is_primary)
+        .map_or(plan.col0, |r| r.col0)
+        .saturating_add(1);
     let max_shown_line = plan
         .last_line_no
         .saturating_add(usize::from(plan.after_line.is_some()));
@@ -890,17 +947,10 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     out.push('\n');
 }
 
-fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
-    let glyphs = plan.glyphs;
-    let col0 = plan.col0;
-    let len = plan.span_len;
-    // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
+fn write_underline(out: &mut String, glyphs: &FastThemeGlyphs, gap: usize, len: usize) {
     let mid = len / 2;
-    out.push(' ');
-    push_spaces(out, lineno_w);
-    let _ = write!(out, " {} ", glyphs.vbar_break);
     out.push_str(glyphs.hl_prefix);
-    push_spaces(out, col0);
+    push_spaces(out, gap);
     push_repeat(out, glyphs.underline, mid);
     out.push(glyphs.underbar);
     push_repeat(
@@ -909,23 +959,57 @@ fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_
         len.saturating_sub(mid).saturating_sub(1),
     );
     out.push_str(glyphs.hl_suffix);
-    out.push('\n');
+}
 
-    // Label connector line (matches `FancySpan::label_parts` + `write_label_text` styling)
-    out.push(' ');
-    push_spaces(out, lineno_w);
-    let _ = write!(out, " {} ", glyphs.vbar_break);
-    push_spaces(out, col0.saturating_add(mid));
+fn write_connector(out: &mut String, glyphs: &FastThemeGlyphs, message: &str) {
     let _ = writeln!(
         out,
         "{}{} {}{}{}{}",
         glyphs.hl_prefix,
         glyphs.label_bot,
         glyphs.hl_prefix,
-        plan.lbl_msg,
+        message,
         glyphs.hl_suffix,
         glyphs.hl_suffix
     );
+}
+
+fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
+    let glyphs = plan.glyphs;
+    let start_row = |out: &mut String| {
+        push_spaces(out, lineno_w.saturating_add(2));
+        let _ = write!(out, "{} ", glyphs.vbar_break);
+    };
+    let left_mid = plan.col0.saturating_add(plan.span_len / 2);
+    start_row(out);
+    write_underline(out, &glyphs, plan.col0, plan.span_len);
+    if let Some(right) = &plan.right {
+        // Underline both together, then connect them right to left.
+        let mut next = glyphs;
+        if !next.hl_prefix.is_empty() {
+            next.hl_prefix = "\x1b[33;1m";
+        }
+        let gap = right
+            .col0
+            .saturating_sub(plan.col0.saturating_add(plan.span_len));
+        write_underline(out, &next, gap, right.len);
+        out.push('\n');
+        start_row(out);
+        push_spaces(out, left_mid);
+        let _ = write!(
+            out,
+            "{}{}{}",
+            glyphs.hl_prefix, glyphs.vbar, glyphs.hl_suffix
+        );
+        let right_mid = right.col0.saturating_add(right.len / 2);
+        push_spaces(out, right_mid.saturating_sub(left_mid.saturating_add(1)));
+        write_connector(out, &next, right.message);
+    } else {
+        out.push('\n');
+    }
+    start_row(out);
+    push_spaces(out, left_mid);
+    write_connector(out, &glyphs, plan.lbl_msg);
 }
 
 const fn decimal_digits(mut n: usize) -> usize {
@@ -1177,6 +1261,79 @@ mod tests {
         RenderTheme::AsciiNoColor,
         RenderTheme::UnicodeColor,
     ];
+
+    #[test]
+    fn same_line_pairs_match_miette() {
+        for prefix in ["", "header\n", "meta\r\n", "a\nb\nc\nd\ne\nf\ng\nh\n"] {
+            for suffix in ["", "\n", "\r\n", "\nafter", "\nafter\nnext"] {
+                let src = SourceFile::new(
+                    FileId(0),
+                    "asset.hcl",
+                    format!("{prefix}12345678901234567890{suffix}"),
+                )
+                .expect("source");
+                let base = u32::try_from(prefix.len()).expect("offset");
+                let mut env = DiagnosticEnvelope::default();
+                for (a, b, c, d) in [(0, 1, 2, 3), (1, 5, 6, 20), (0, 5, 10, 14), (1, 8, 9, 20)] {
+                    for (left_first, left_primary) in
+                        [(true, true), (false, true), (false, false), (true, false)]
+                    {
+                        let left = DiagnosticLabel {
+                            span: SourceSpan::new(FileId(0), base + a, base + b),
+                            message: "left".to_owned(),
+                            is_primary: left_primary,
+                        };
+                        let right = DiagnosticLabel {
+                            span: SourceSpan::new(FileId(0), base + c, base + d),
+                            message: "right".to_owned(),
+                            is_primary: !left_primary,
+                        };
+                        let (first, second) = if left_first {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        env.push(
+                            Diagnostic::new(DiagCode::E3020, "asset mismatch")
+                                .with_label(first)
+                                .with_label(second)
+                                .with_help("check both amounts"),
+                        );
+                    }
+                }
+                assert_multiline_parity(&src, &env, Layout::Indexed);
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_pairs_keep_the_full_handler() {
+        let src = SourceFile::new(FileId(0), "x.hcl", "abcde\nrest").expect("source");
+        let mut env = DiagnosticEnvelope::default();
+        for (start, end, label) in [
+            (1, 3, "overlap"),
+            (3, 4, "adjacent"),
+            (4, 4, "empty"),
+            (4, 7, "multiline"),
+            (7, 9, "different line"),
+            (4, 5, "bad\tlabel"),
+        ] {
+            env.push(
+                Diagnostic::new(DiagCode::E3020, "asset mismatch")
+                    .with_label(DiagnosticLabel {
+                        span: SourceSpan::new(FileId(0), 0, 3),
+                        message: "first".to_owned(),
+                        is_primary: true,
+                    })
+                    .with_label(DiagnosticLabel {
+                        span: SourceSpan::new(FileId(0), start, end),
+                        message: label.to_owned(),
+                        is_primary: false,
+                    }),
+            );
+        }
+        assert_multiline_parity(&src, &env, Layout::Fallback);
+    }
 
     #[test]
     fn printable_source_and_context_match_miette_past_the_report_width() {
