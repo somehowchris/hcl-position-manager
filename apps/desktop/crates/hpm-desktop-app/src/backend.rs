@@ -315,7 +315,7 @@ pub struct BackendHealthInfo {
 pub struct FetchedLiveSnapshot {
     /// Top-level portfolio owner, independent of address casing and position IDs.
     pub owner: Option<[u8; 20]>,
-    /// Local interval for a complete configured store read, including an empty list.
+    /// Bounds on when the server chose a complete configured list, including an empty one.
     pub saga_read: Option<std::ops::Range<Instant>>,
     /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
     pub payload: LiveSnapshotPayload,
@@ -365,6 +365,8 @@ pub struct SsePollResult {
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
+    /// Successful attempt only, from sending the request to receiving the status line.
+    request_to_status: std::ops::Range<Instant>,
 }
 
 fn current_unix_ms() -> u64 {
@@ -459,6 +461,7 @@ fn send_http_once(
     let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
     let _ = reader.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
 
+    let sent = Instant::now();
     if let Err(err) = reader.get_mut().write_all(req_headers) {
         let be = BackendError::Transport {
             endpoint,
@@ -506,6 +509,7 @@ fn send_http_once(
             detail: "connection closed before HTTP status line".to_owned(),
         }));
     }
+    let request_to_status = sent..Instant::now();
     let status = parse_status_code(&status_line).ok_or_else(|| {
         HttpAttemptError::Fatal(BackendError::Protocol {
             path: full_path.to_owned(),
@@ -572,7 +576,14 @@ fn send_http_once(
         (buf, false)
     };
 
-    Ok((HttpResponse { status, body }, framed && !server_close))
+    Ok((
+        HttpResponse {
+            status,
+            body,
+            request_to_status,
+        },
+        framed && !server_close,
+    ))
 }
 
 fn http_request(
@@ -1177,19 +1188,21 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
         let sagas_handle = scope.spawn(|| {
-            let start = Instant::now();
-            let response =
-                http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT)
-                    .ok()?;
-            Some((response, start..Instant::now()))
+            http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT).ok()
         });
         let pos_res =
             http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
         (pos_res, sagas_handle.join().ok().flatten())
     });
 
-    let pos_resp = pos_res?;
-    ensure_success(&pos_resp, "/v1/positions")?;
+    assemble_live_snapshot(&pos_res?, sagas_res)
+}
+
+fn assemble_live_snapshot(
+    pos_resp: &HttpResponse,
+    sagas_res: Option<HttpResponse>,
+) -> Result<FetchedLiveSnapshot, BackendError> {
+    ensure_success(pos_resp, "/v1/positions")?;
     let snap: PortfolioSnapshotWire =
         serde_json::from_slice(&pos_resp.body).map_err(|err| BackendError::Protocol {
             path: "/v1/positions".to_owned(),
@@ -1200,9 +1213,12 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let mut fleet_rows = Vec::new();
     flatten_positions(snap.positions, &mut fleet_rows);
 
+    // hpm-api's list_sagas buffers the complete JSON before returning the status.
+    // A slow download cannot make that observation newer. Only a fully received,
+    // validated list can advance the store's ordering check.
     let (sagas, saga_read) = sagas_res
-        .and_then(|(sr, read)| {
-            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, read))
+        .and_then(|sr| {
+            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, sr.request_to_status))
         })
         .unzip();
 
@@ -2765,6 +2781,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn transfer_observation_ends_at_its_own_status_even_when_the_body_arrives_late() {
+        let start = Instant::now();
+        let status = start + Duration::from_millis(1);
+        let later = status + Duration::from_secs(1);
+        let positions = HttpResponse {
+            status: 200,
+            body: br#"{"positions":[]}"#.to_vec(),
+            request_to_status: start..later,
+        };
+        let transfers = |status_code| HttpResponse {
+            status: status_code,
+            body: br#"{"store_configured":true,"sagas":[]}"#.to_vec(),
+            request_to_status: start..status,
+        };
+        let snapshot = assemble_live_snapshot(&positions, Some(transfers(200))).expect("snapshot");
+        assert_eq!(snapshot.saga_read, Some(start..status));
+        assert_eq!(snapshot.payload.sagas, []);
+        let failed = assemble_live_snapshot(&positions, Some(transfers(503))).expect("positions");
+        assert!(failed.saga_read.is_none());
+    }
 
     #[test]
     fn paired_fetch_does_not_use_another_wallet_sagas_as_active_or_confirmed_empty() {
