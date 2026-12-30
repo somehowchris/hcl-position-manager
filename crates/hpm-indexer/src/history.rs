@@ -3657,6 +3657,28 @@ impl<'a> ColdCheckpointPlan<'a> {
     }
 }
 
+impl<'a> ColdCheckpointPlan<'a> {
+    /// The tasks from the newest block, as for prices: a block without state settles all older ones.
+    /// In the other order each of them could need its own survey of the nodes.
+    ///
+    /// The ledger is only swept forwards, so this takes one window of tasks at a time and sweeps once
+    /// for each. At most one window waits next to the one in flight.
+    fn into_tasks_from_newest(mut self) -> impl Iterator<Item = ColdCheckpointTask> + 'a {
+        std::iter::from_fn(move || {
+            let start = self.headers.len().checked_sub(1)? / HISTORY_RPC_CONCURRENCY
+                * HISTORY_RPC_CONCURRENCY;
+            let window = Self {
+                sweep: self.sweep.fork(),
+                headers: self.headers.split_off(start),
+                ..self
+            };
+            let tasks: Vec<_> = window.into_tasks().collect();
+            Some(tasks.into_iter().rev())
+        })
+        .flatten()
+    }
+}
+
 /// Keep the task iterator lazy. The dispatcher takes inputs in ledger order
 /// as slots open, even when the probes themselves finish out of order.
 async fn run_cold_checkpoint_tasks<T, F>(
@@ -3679,7 +3701,8 @@ async fn run_cold_checkpoint_probes(
     let Some(plan) = plan else {
         return Ok(Vec::new());
     };
-    run_cold_checkpoint_tasks(plan.into_tasks(), |task| async move {
+    let tasks = plan.into_tasks_from_newest();
+    let mut outcomes = run_cold_checkpoint_tasks(tasks, |task| async move {
         let (nat, pos, _failed) = execute_pinned_discovery_probes(
             client,
             &task.header,
@@ -3691,7 +3714,9 @@ async fn run_cold_checkpoint_probes(
         .await?;
         Ok((task.header, task.cp_fingerprint, nat, pos))
     })
-    .await
+    .await?;
+    outcomes.reverse();
+    Ok(outcomes)
 }
 
 async fn run_optional_shared_discovery_probes(
@@ -5244,6 +5269,49 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap(), (0..64).collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoints_are_probed_from_the_newest_with_bounded_inputs() {
+        use std::sync::Arc;
+
+        let mut fp = WalletLogFootprint::default();
+        for block in 0..80 {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(block + 1),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        let source = &fp;
+        let window = HISTORY_RPC_CONCURRENCY;
+        for end in [2, 2 * window, 2 * window + 2, 80] {
+            let mut snapshots = Vec::new();
+            let plan = mixed_checkpoint_plan(&fp, u64::try_from(end).unwrap());
+            let tasks = plan.into_tasks_from_newest().inspect(|task| {
+                snapshots.push(Arc::downgrade(&task.footprint));
+                let live = snapshots.iter().filter(|s| s.strong_count() != 0).count();
+                assert!(live <= 2 * window, "{live} inputs of {end} checkpoints");
+            });
+            let probed = run_cold_checkpoint_tasks(tasks, |task| async move {
+                tokio::task::yield_now().await;
+                let block = task.header.block_number;
+                let expected = source.at_block(block);
+                assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
+                assert_eq!(
+                    task.cp_fingerprint,
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
+                );
+                Ok(block)
+            });
+            let newest_first: Vec<_> = (0..u64::try_from(end).unwrap())
+                .filter(|block| block % 2 == 1)
+                .rev()
+                .collect();
+            assert_eq!(probed.await.unwrap(), newest_first);
         }
     }
 
