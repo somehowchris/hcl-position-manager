@@ -65,9 +65,38 @@ fn is_rollback_generation(name: &str) -> bool {
     canonical(chain) && canonical(generation)
 }
 
-// Linux publishers and cleanup in other processes contend only on the old
-// generation itself. Never replace a file that appeared after a negative
-// lookup, or one that changed while we were acquiring its lock.
+// For kernels or mounts without RENAME_NOREPLACE, a sibling hard link
+// also creates the public name only when absent. A temporary second link
+// makes that inode ineligible for cleanup until the private name is gone.
+#[cfg(target_os = "linux")]
+fn link_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    use std::io::{Error, ErrorKind};
+
+    match fs::hard_link(temp, path) {
+        Ok(()) => return fs::remove_file(temp),
+        Err(err)
+            if matches!(
+                Errno::from_io_error(&err),
+                Some(Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM)
+            ) => {}
+        Err(err) => return Err(err),
+    }
+    // On filesystems without either primitive, serialize cooperating
+    // creators. A dangling symlink still occupies the destination name.
+    let parent = temp.parent().ok_or(ErrorKind::InvalidInput)?;
+    let directory = fs::File::open(parent)?;
+    directory.try_lock()?;
+    match path.symlink_metadata() {
+        Ok(_) => Err(Error::from(ErrorKind::AlreadyExists)),
+        Err(err) if err.kind() == ErrorKind::NotFound => fs::rename(temp, path),
+        Err(err) => Err(err),
+    }
+}
+
+// Linux publishers and cleanup coordinate on the old generation. Never
+// replace a file that appeared after a negative lookup, or one that changed
+// while we were acquiring its lock.
 #[cfg(target_os = "linux")]
 fn rename_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
     use rustix::fs::{CWD, Mode, OFlags, RenameFlags, openat, renameat_with};
@@ -83,11 +112,14 @@ fn rename_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
         match renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
             Err(Errno::EXIST) => {}
-            // Older filesystems without no-replace retain the process-local
-            // guard and the original exclusive-directory contract.
             Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
-                if !path.try_exists()? {
-                    return fs::rename(temp, path);
+                match link_generation(temp, path) {
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    result => return result,
                 }
             }
             Err(err) => return Err(err.into()),
@@ -5139,6 +5171,34 @@ mod tests {
 
     use super::*;
     use crate::ids::{AddressBytes, CustodyKind, PoolLocator, TokenFlags, U256Bytes};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_link_fallback_preserves_occupied_names() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("stage");
+        let target = root.path().join("snapshot-chain-8453-gen-1.rkyv");
+        fs::write(&private, b"first").unwrap();
+        let original = private.metadata().unwrap().ino();
+        link_generation(&private, &target).unwrap();
+        assert!(!private.exists());
+        assert_eq!(target.metadata().unwrap().ino(), original);
+        assert_eq!(target.metadata().unwrap().nlink(), 1);
+        fs::write(&private, b"second").unwrap();
+        let occupied = || {
+            let err = link_generation(&private, &target).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&private).unwrap(), b"second");
+        };
+        occupied();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        fs::remove_file(&target).unwrap();
+        symlink("absent", &target).unwrap();
+        occupied();
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("absent"));
+    }
 
     fn test_header() -> PoolSnapshotHeader {
         PoolSnapshotHeader::from_block_ref(BlockRef {
