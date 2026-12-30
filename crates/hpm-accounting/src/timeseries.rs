@@ -504,6 +504,47 @@ fn build_layer_row(
     })
 }
 
+fn sort_historical_rows(rows: &mut [HistoricalCheckpointRow]) {
+    const fn key(row: &HistoricalCheckpointRow) -> (Chain, &Option<PositionId>, Option<u8>) {
+        (row.chain, &row.position_id, row.layer_depth)
+    }
+
+    // Checkpoints were validated in timestamp order. Keep equal-time checkpoints
+    // together to preserve the ordering of chains and terminal portfolio rows.
+    let mut order = Vec::new();
+    let half = rows.len() / 2;
+    for group in rows.chunk_by_mut(|a, b| a.timestamp_unix_secs == b.timestamp_unix_secs) {
+        // Retain the direct stable sort for a single dominant timestamp.
+        if group.len() > half {
+            group.sort_by(|a, b| key(a).cmp(&key(b)));
+            continue;
+        }
+        if group.is_sorted_by(|a, b| key(a) <= key(b)) {
+            continue;
+        }
+
+        // Reuse a small index buffer across timestamps. The original index
+        // breaks ties exactly as a stable sort would.
+        order.clear();
+        order.extend(0..group.len());
+        order.sort_unstable_by_key(|&i| (group.get(i).map(key), i));
+
+        // Walk each permutation cycle, marking visited destinations as fixed.
+        // Every source and destination comes from 0..group.len().
+        for start in 0..order.len() {
+            let mut dest = start;
+            while let Some(slot) = order.get_mut(dest) {
+                let source = core::mem::replace(slot, dest);
+                if source == start {
+                    break;
+                }
+                group.swap(dest, source);
+                dest = source;
+            }
+        }
+    }
+}
+
 /// Builds a complete, canonically sorted [`HistoricalAnalyticsExport`] for ANY arbitrary EVM
 /// address from a chronological slice of [`HistoricalCheckpointInput`] observations.
 ///
@@ -547,14 +588,8 @@ pub fn build_historical_analytics_export(
         acc.process_checkpoint(idx, cp)?;
     }
 
-    // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
-    acc.rows.sort_by(|a, b| {
-        a.timestamp_unix_secs
-            .cmp(&b.timestamp_unix_secs)
-            .then_with(|| a.chain.cmp(&b.chain))
-            .then_with(|| a.position_id.cmp(&b.position_id))
-            .then_with(|| a.layer_depth.cmp(&b.layer_depth))
-    });
+    // Deterministic canonical sort (SPEC-04 §4.4).
+    sort_historical_rows(&mut acc.rows);
 
     let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
     let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
