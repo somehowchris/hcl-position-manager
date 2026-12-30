@@ -416,6 +416,81 @@ test("one unit retains the asset precision through review, fees, portfolio, Rail
   }
 });
 
+test("History visible lots and full fallback JSON share the same immutable inputs", () => {
+  const known = {
+    lot_id: 4,
+    acquired_unix_secs: 86_400,
+    asset: "8453:native",
+    original_quantity_raw: "1000000000000000000",
+    remaining_quantity_raw: "1",
+    cost_basis_base_raw: "2500000",
+  };
+  const legacy = {
+    lot_id: "7",
+    asset: "99:native",
+    original_quantity_raw: "9007199254740993",
+    disposed_unix_secs: "172800",
+    protocol: "sample",
+    proceeds_base_raw: "1000000",
+    realized_pnl_base_raw: "0",
+    unrealized_pnl_base_raw: "-500000",
+  };
+  const lots = [known, ...Array.from({ length: 100 }, () => known), legacy];
+  const history = normalizeAnalyzeResponse({
+    export: { base_currency: "USDC", series: [], summary: {} },
+    reconciliation_json: "{}",
+    lots,
+  });
+  assert.ok(history);
+  const { lotSource, payload } = history;
+  known.remaining_quantity_raw = "0";
+  legacy.protocol = "changed";
+  lots.length = 0;
+  assert.equal(lotSource.length, 102);
+  assert.equal(lotSource.at(lotSource.length), undefined);
+  const first = lotSource.at(0);
+  const last = lotSource.at(-1);
+  assert.deepEqual(first, {
+    lotId: "LOT-4", acquiredUtc: "1970-01-02", disposedUtc: null, asset: "ETH",
+    protocol: "", qty: "0.000000000000000001", costBasisBase: 2.5,
+    proceedsBase: null, realizedPnlBase: null, unrealizedPnlBase: null,
+  });
+  assert.deepEqual(last, {
+    lotId: "LOT-7", acquiredUtc: "—", disposedUtc: "1970-01-03", asset: "native",
+    protocol: "sample", qty: "9007199254740993 raw", costBasisBase: 0,
+    proceedsBase: 1, realizedPnlBase: 0, unrealizedPnlBase: -0.5,
+  });
+  const exported = JSON.parse(JSON.stringify(payload));
+  assert.equal(exported.lots.length, 102);
+  assert.deepEqual(exported.lots[0], first);
+  assert.deepEqual(exported.lots[101], last);
+  assert.deepEqual(lotSource.at(101), last);
+  assert.equal(payload.lots, payload.lots);
+});
+
+test("History prepares complete fallback lots on load when export JSON is missing", () => {
+  const lots = Array.from({ length: 100 }, (_, i) => ({
+    lot_id: i + 1, asset: "USDC", remaining_quantity_raw: "2500000", cost_basis_base_raw: "1000000",
+  }));
+  for (const reconciliation_json of [undefined, "", null]) {
+    const history = normalizeAnalyzeResponse({
+      export: { base_currency: "USDC", series: [], summary: {} },
+      lots,
+      reconciliation_json,
+    });
+    assert.ok(history);
+    const { lotSource, payload } = history;
+    assert.equal(payload.reconciliationJson, undefined);
+    const last = lotSource.at(99);
+    assert.equal(last, payload.lots[99]);
+    const fallback = JSON.parse(JSON.stringify(payload, null, 2));
+    assert.equal(fallback.lots.length, 100);
+    assert.deepEqual(fallback.lots[99], last);
+    assert.equal(last?.qty, "2.5000");
+    assert.equal(last?.costBasisBase, 1);
+  }
+});
+
 test("unknown asset IDs cannot masquerade as USDC or use another chain's decimals", () => {
   for (const id of ["not-a-currency", "99:native", "1:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"]) {
     const review = normalizeLatestReviewResponse({ simulation: {
