@@ -1246,12 +1246,7 @@ impl<'a> DeltaSyncEngine<'a> {
         working.header.parent_hash = B256Bytes::from(header.parent_hash);
         working.header.state_root = B256Bytes::from(header.state_root);
         working.header.timestamp = header.timestamp;
-        if aux_delta.clmm_tick_net_deltas.is_empty() && aux_delta.extended_pool_deltas.is_empty() {
-            let touched = collect_touched_pool_ids(working, &delta, &aux_delta);
-            working.validate_incremental_reserve_mutation(&touched)?;
-        } else {
-            working.validate_invariants()?;
-        }
+        validate_block_mutations(working, &delta, &aux_delta)?;
 
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
@@ -2301,6 +2296,49 @@ fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
         || crate::hydration::refresh::has_extended_pools(working)
         || crate::hydration::refresh::has_v4_fee_pools(working)
         || crate::hydration::refresh::has_solidly_fee_pools(working)
+}
+
+/// An applied update between positive gross amounts changes only tick liquidity.
+/// The atomic tick writer checked the old values and bounds. Tick positions, page
+/// ranges and column lengths are unchanged, and every updated gross stays nonzero.
+/// Keep full validation for mixed, structural and large tick batches.
+fn validate_block_mutations(
+    working: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    let ticks = &aux.clmm_tick_net_deltas;
+    if aux.structural_swap.is_some()
+        || !aux.extended_pool_deltas.is_empty()
+        || (!ticks.is_empty()
+            && (ticks.len() > INLINE_ATOMIC_UPDATES_CAP
+                || aux.total_updates() != ticks.len()
+                || ticks
+                    .iter()
+                    .any(|d| d.prev_liquidity_gross == 0 || d.next_liquidity_gross == 0)))
+    {
+        working.validate_invariants()?;
+        return Ok(());
+    }
+
+    let mut touched = collect_touched_pool_ids(working, delta, aux);
+    // An out-of-range change need not have changed the pool's active liquidity.
+    for d in ticks {
+        let table = clmm_table_ref(working, d.protocol)?;
+        let row = usize::try_from(d.pool_row_index)
+            .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+        let pool = table
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick pool row out of bounds",
+            )))?;
+        if touched.last() != Some(pool) {
+            touched.push(*pool);
+        }
+    }
+    working.validate_incremental_reserve_mutation(&touched)?;
+    Ok(())
 }
 
 fn collect_touched_pool_ids(
@@ -11944,7 +11982,7 @@ mod pipeline_batch_tests {
         );
         assert!(corrupt.validate_invariants().is_err());
 
-        // Guard condition check: non-empty tick-net or extended deltas force full validation.
+        // Adding a tick changes the page shape, so this block needs full validation.
         let aux_with_tick = ReversibleAuxiliaryDelta {
             clmm_tick_net_deltas: vec![ClmmTickNetAuxDelta {
                 protocol: PoolKindTag::AeroCl,
@@ -11957,10 +11995,30 @@ mod pipeline_batch_tests {
             }],
             ..aux_pure
         };
+        apply_forward_auxiliary_delta(&mut snap, &aux_with_tick).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        let mut corrupt = snap.clone();
+        corrupt.aero_cl.tick_spacing.clear();
+        assert!(validate_block_mutations(&corrupt, &delta, &aux_with_tick).is_err());
+
+        // A tick-only update outside the active range still checks the pool's
+        // locator. The reserve mutation above only touches the V2 pool.
+        let mut existing = aux_with_tick;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_gross = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_gross = 2_000;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_net = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_net = 2_000;
+        apply_forward_auxiliary_delta(&mut snap, &existing).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        assert!(validate_block_mutations(&snap, &delta, &existing).is_ok());
+        let mut corrupt = snap;
+        corrupt.csr.pool_locator[2].row_index = u32::MAX;
         assert!(
-            !(aux_with_tick.clmm_tick_net_deltas.is_empty()
-                && aux_with_tick.extended_pool_deltas.is_empty())
+            corrupt
+                .validate_incremental_reserve_mutation(&touched)
+                .is_ok()
         );
+        assert!(validate_block_mutations(&corrupt, &delta, &existing).is_err());
     }
 }
 
