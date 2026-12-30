@@ -8,6 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher as _;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
 use bytes::Bytes;
@@ -1023,6 +1024,34 @@ impl ConstMapIndexCache {
     }
 }
 
+/// A template or module parameter may be forwarded under a different name.
+/// Keep the expression span at each call site even when the value is shared.
+#[derive(Debug)]
+pub(crate) struct ParameterValue {
+    pub(crate) value: Arc<TypedValue>,
+    span: SourceSpan,
+}
+
+impl From<TypedValue> for ParameterValue {
+    fn from(value: TypedValue) -> Self {
+        Self {
+            span: value.span,
+            value: Arc::new(value),
+        }
+    }
+}
+
+impl ParameterValue {
+    /// An explicit input declaration needs its own value with the parameter's span.
+    pub(crate) fn to_input(&self) -> TypedValue {
+        let mut input = self.value.as_ref().clone();
+        input.span = self.span;
+        input
+    }
+}
+
+pub(crate) type ParameterValues = BTreeMap<String, ParameterValue>;
+
 /// Lifetime-scoped caching origin for a borrowed binding or constant container.
 #[derive(Clone, Copy)]
 enum BindingOrigin<'a> {
@@ -1064,7 +1093,7 @@ impl<'a> BoundValue<'a> {
 enum ScopeOverlay<'a> {
     None,
     Map {
-        bindings: &'a BTreeMap<String, TypedValue>,
+        bindings: &'a ParameterValues,
         parent: &'a Self,
     },
     Loop {
@@ -1084,7 +1113,7 @@ pub(crate) struct EvalScope<'a> {
     action_output_index: Option<&'a ActionOutputIndex>,
     env_map_cache: Option<&'a ConstMapIndexCache>,
     call_map_cache: Option<&'a ConstMapIndexCache>,
-    base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+    base_overlay: Option<&'a ParameterValues>,
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
     workspace_owner: Option<Address>,
@@ -1116,7 +1145,7 @@ impl<'a> EvalScope<'a> {
     pub(crate) const fn with_context(
         env: &'a EvalEnv,
         action_output_index: &'a ActionOutputIndex,
-        base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
+        base_overlay: Option<&'a ParameterValues>,
         active_prefix: Option<&'a str>,
         active_module_ns: Option<&'a str>,
     ) -> Self {
@@ -1192,7 +1221,7 @@ impl<'a> EvalScope<'a> {
 
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
     #[must_use]
-    pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
+    pub(crate) const fn with_map(&'a self, bindings: &'a ParameterValues) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
@@ -1309,6 +1338,47 @@ impl<'a> EvalScope<'a> {
         map.get_key_value(raw).map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Reuse an immutable parent collection for a whole parameter expression
+    /// such as `limits = param.table`. This one-step traversal gets a fresh
+    /// expression budget in expansion. Leave every other lookup to evaluation.
+    pub(crate) fn forwarded_collection(
+        &self,
+        arena: &AstArena,
+        expr_id: ExprId,
+    ) -> Option<ParameterValue> {
+        let node = arena.get_expr(expr_id)?;
+        let ExprKind::Traversal { root, ops } = node.kind else {
+            return None;
+        };
+        let ExprKind::Var(root) = arena.get_expr(root)?.kind else {
+            return None;
+        };
+        let [op] = arena.traversal_ops(ops) else {
+            return None;
+        };
+        let TraversalOpKind::GetAttr(field) = op.kind else {
+            return None;
+        };
+        if arena.resolve(root)? != "param" || self.budget.is_some() {
+            return None;
+        }
+        let name = arena.resolve(field)?;
+        let mut cur = &self.overlay;
+        while let ScopeOverlay::Map { bindings, parent } = cur {
+            if let Some(binding) = bindings.get(name) {
+                return match binding.value.as_const()? {
+                    ConstValue::List(_) | ConstValue::Map(_) => Some(ParameterValue {
+                        value: Arc::clone(&binding.value),
+                        span: node.span,
+                    }),
+                    _ => None,
+                };
+            }
+            cur = parent;
+        }
+        None
+    }
+
     fn lookup_binding(&self, name: &str) -> Option<(BoundValue<'a>, BindingOrigin<'a>)> {
         let mut cur = &self.overlay;
         loop {
@@ -1316,7 +1386,7 @@ impl<'a> EvalScope<'a> {
                 ScopeOverlay::None => break,
                 ScopeOverlay::Map { bindings, parent } => {
                     if let Some(v) = bindings.get(name) {
-                        return Some((BoundValue::Typed(v), self.call_origin()));
+                        return Some((BoundValue::Typed(&v.value), self.call_origin()));
                     }
                     cur = parent;
                 }
@@ -1343,7 +1413,7 @@ impl<'a> EvalScope<'a> {
         if let Some(active) = self.base_overlay
             && let Some(v) = active.get(name)
         {
-            return Some((BoundValue::Typed(v), self.call_origin()));
+            return Some((BoundValue::Typed(&v.value), self.call_origin()));
         }
         self.env
             .bindings
