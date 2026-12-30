@@ -524,11 +524,7 @@ pub(crate) fn classify_transient_transport_detail(
     detail: &str,
 ) -> Option<TransientRetryKind> {
     let lower = detail.to_ascii_lowercase();
-    if is_canonicality_failure(&lower)
-        || is_block_lookup_failure(&lower)
-        || lower.contains("execution reverted")
-        || lower.contains("revert")
-    {
+    if is_terminal_read_failure(&lower) {
         return None;
     }
 
@@ -602,6 +598,11 @@ fn is_json_rpc_rate_limit_detail(lower: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+/// Canonicality failures, missing blocks and reverts take precedence over retry hints.
+pub(crate) fn is_terminal_read_failure(lower: &str) -> bool {
+    is_block_lookup_failure(lower) || lower.contains("revert")
 }
 
 fn is_block_lookup_failure(lower: &str) -> bool {

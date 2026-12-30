@@ -16,8 +16,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 /// Cap worker threads to bound scheduler overhead on high-core hosts.
@@ -246,6 +248,7 @@ const PAGES_WITHOUT_SOURCE: [&str; 3] = ["404.html", "404.d/", "_root.d/"];
 
 /// One built HTML page: its path relative to `dist/public` and its markup.
 struct BuiltPage {
+    #[cfg(test)]
     rel: String,
     html: String,
 }
@@ -257,14 +260,20 @@ type Element<'a> = (&'a str, Option<usize>);
 /// A built page read as elements, so text that merely quotes markup (a code sample, or the page
 /// text Waku repeats raw in its `<script>` payload) never counts as an element.
 struct ParsedPage<'a> {
+    #[cfg(test)]
     rel: &'a str,
+    #[cfg(test)]
+    html: &'a str,
     tree: Vec<Element<'a>>,
 }
 
 impl<'a> ParsedPage<'a> {
     fn new(page: &'a BuiltPage) -> Self {
         Self {
+            #[cfg(test)]
             rel: &page.rel,
+            #[cfg(test)]
+            html: &page.html,
             tree: elements(&page.html),
         }
     }
@@ -275,6 +284,7 @@ impl<'a> ParsedPage<'a> {
     }
 
     /// The opening tag of every element named `name`.
+    #[cfg(test)]
     fn named(&self, name: &'static str) -> impl Iterator<Item = &'a str> + '_ {
         self.tags().filter(move |open| {
             element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case(name)
@@ -283,6 +293,7 @@ impl<'a> ParsedPage<'a> {
 }
 
 /// What the contract needs from `dist/public/assets` besides the theme asset.
+#[cfg(test)]
 #[derive(Default)]
 struct Bundle {
     /// Every Vocs stylesheet (`assets/*.css` except the `_root` asset), by file name.
@@ -296,6 +307,7 @@ struct Bundle {
 }
 
 /// Vocs' own CSS as the contract reads it.
+#[cfg(test)]
 struct VocsCss {
     /// The Vocs stylesheets that some page links, concatenated: what styles the docs.
     linked: String,
@@ -303,6 +315,7 @@ struct VocsCss {
     all: String,
 }
 
+#[cfg(test)]
 impl VocsCss {
     /// Splits the bundle's stylesheets by whether some page links them (by file name).
     fn new(bundle: &Bundle, linked_names: &BTreeSet<String>) -> Self {
@@ -322,92 +335,117 @@ impl VocsCss {
     }
 }
 
-/// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
-/// package installed at `vocs_package`; returns a summary for the PASS line.
-pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Result<String, String> {
-    let pages = load_pages_parallel(dist_public)?;
-    if pages.is_empty() {
-        return Err(format!(
-            "docs theme contract: no HTML pages under {}",
-            dist_public.display()
-        ));
-    }
-    let bundle = load_bundle(&dist_public.join("assets"))?;
+struct SheetAnalysis {
+    cascade_violations: Vec<String>,
+    important_decls: Vec<String>,
+    toggles_found: [bool; LIGHTNING_TOGGLES.len()],
+    needles_found: [bool; VOCS_CSS_NEEDLES.len()],
+    read_tokens: HashSet<String>,
+}
 
-    let parsed = parse_pages_parallel(&pages);
-    let mut violations = Vec::new();
-    let mut assets: BTreeSet<String> = BTreeSet::new();
-    let mut linked_names: BTreeSet<String> = BTreeSet::new();
-    for page in &parsed {
-        violations.extend(page_violations(page, &mut assets));
-        linked_names.extend(
-            stylesheet_hrefs(page)
-                .into_iter()
-                .filter_map(|href| href.rsplit_once("assets/").map(|(_, name)| name.to_owned())),
-        );
-    }
-    violations.extend(markdown_twin_violations(&parsed));
-    violations.extend(markdown_jsx_violations(dist_public)?);
-    let vocs_css = VocsCss::new(&bundle, &linked_names);
-    violations.extend(
-        bundle
-            .stylesheets
-            .iter()
-            .filter(|(name, _)| linked_names.contains(*name))
-            .flat_map(|(name, css)| sheet_cascade_violations(name, css)),
-    );
-    violations.extend(
-        match fs::read_to_string(vocs_package.join("package.json")) {
-            Ok(package) => vocs_version_violations(&package),
-            Err(e) => vec![format!(
-                "cannot read vocs/package.json: {e} (run `npm --prefix apps/docs ci`)"
-            )],
-        },
-    );
-    violations.extend(spec_prose_violations(&parsed));
-    violations.extend(shiki_replacement_violations(&parsed));
-    violations.extend(bundle_violations(&bundle));
-    violations.extend(slot_wiring_violations(|rel| {
-        let path = vocs_package.join(rel);
-        fs::read_to_string(&path).map_err(|e| {
-            format!(
-                "cannot read {}: {e} (run `npm --prefix apps/docs ci`)",
-                path.display()
-            )
-        })
-    }));
-    match single_asset(&assets) {
-        Ok(Some(asset)) => match fs::read_to_string(dist_public.join(asset)) {
-            Ok(css) => violations.extend(theme_asset_violations(
-                asset, &css, &parsed, &bundle, &vocs_css,
-            )),
-            Err(e) => violations.push(format!(
-                "{asset}: linked from the pages but unreadable: {e}"
-            )),
-        },
-        Ok(None) => {}
-        Err(violation) => violations.push(violation),
-    }
+/// Single-pass streaming analysis of one Vocs stylesheet (no intermediate `Vec<CssStep>` and no
+/// concatenated stylesheet buffer).
+fn analyze_vocs_sheet(name: &str, css: &str) -> SheetAnalysis {
+    let clean = without_css_comments(css);
+    let is_group_icons = name.starts_with(GROUP_ICONS_PREFIX);
+    let (mut cascade_violations, mut important_decls) = (Vec::new(), Vec::new());
+    let mut open: Vec<&str> = Vec::with_capacity(8);
+    let check_unlayered = |text: &str, out: &mut Vec<String>| {
+        if !UNLAYERED_AT_RULES.iter().any(|r| is_at_rule(text, r)) {
+            let head: String = text.chars().take(80).collect();
+            out.push(format!(
+                "assets/{name}: top-level `{head}` is outside any cascade layer, so it competes with _root.css by specificity and order instead of losing to it (the theme's premise; see the _root.css header)"
+            ));
+        }
+    };
 
-    if violations.is_empty() {
-        Ok(format!("{} pages, theme contract held", pages.len()))
-    } else {
-        Err(format!(
-            "docs theme contract failed with {} violation(s):\n  - {}",
-            violations.len(),
-            violations.join("\n  - ")
-        ))
+    walk_css_steps(&clean, |step| match step {
+        CssStep::Open(prelude) => {
+            if is_group_icons {
+                if !prelude.starts_with('@') {
+                    for selector in split_selector_list(prelude) {
+                        let only = match compounds(selector).as_slice() {
+                            [(_, only)] => Some(parse_compound(only)),
+                            _ => None,
+                        };
+                        if !only
+                            .is_some_and(|c| c.attrs.iter().any(|a| GROUP_ICON_HOOKS.contains(a)))
+                        {
+                            cascade_violations.push(format!(
+                                "assets/{name}: `{selector}` reaches past code titles; this sheet is unlayered and linked after _root.css, so it may only style one element qualified by {GROUP_ICON_HOOKS:?}"
+                            ));
+                        }
+                    }
+                }
+            } else if open.is_empty() {
+                check_unlayered(prelude, &mut cascade_violations);
+            }
+            open.push(prelude);
+        }
+        CssStep::Item(item) => {
+            if !is_group_icons && open.is_empty() {
+                check_unlayered(item, &mut cascade_violations);
+            }
+            if let Some((property, _)) = item.split_once(':').filter(|_| item_has_important(item)) {
+                let mut entry = String::new();
+                for &prelude in &open {
+                    if !is_at_rule(prelude, "layer") {
+                        if !entry.is_empty() {
+                            entry.push(' ');
+                        }
+                        entry.push_str(prelude);
+                    }
+                }
+                let _ = write!(entry, "{{{}}}", property.trim());
+                important_decls.push(entry);
+            }
+        }
+        CssStep::Close => {
+            open.pop();
+        }
+    });
+
+    let mut toggles_found = [false; LIGHTNING_TOGGLES.len()];
+    for (slot, &(context, declaration, _)) in toggles_found.iter_mut().zip(&LIGHTNING_TOGGLES) {
+        *slot = clean.match_indices(context).any(|(idx, _)| {
+            let rule = clean.get(idx..).unwrap_or("");
+            let end = find_closing_brace_outside_strings(rule).unwrap_or(rule.len());
+            rule.get(..end)
+                .is_some_and(|body| body.contains(declaration))
+        });
+    }
+    let mut needles_found = [false; VOCS_CSS_NEEDLES.len()];
+    for (slot, &(needle, _)) in needles_found.iter_mut().zip(&VOCS_CSS_NEEDLES) {
+        *slot = css.contains(needle);
+    }
+    let read_tokens = collect_read_vocs_tokens(css)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    SheetAnalysis {
+        cascade_violations,
+        important_decls,
+        toggles_found,
+        needles_found,
+        read_tokens,
     }
 }
 
-/// Collects every `.html` file path under `dir`, except rustdoc's pages and our generated rustdoc
-/// index, using `symlink_metadata` so symlinks fail closed instead of being followed.
-fn collect_page_paths(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf, u64)>,
-) -> Result<(), String> {
+#[derive(Default)]
+struct SiteFiles {
+    pages: Vec<(String, PathBuf, u64)>,
+    assets: Vec<(String, PathBuf, u64)>,
+    markdown: Vec<(PathBuf, u64)>,
+    found_assets_dir: bool,
+}
+
+/// Collects `.html` pages, top-level `assets/` files, `assets/md/**/*.md`, and top-level
+/// `llms*.txt` in one `symlink_metadata`-validated traversal (never descending into `rustdoc/`).
+fn collect_site_files(root: &Path, dir: &Path, out: &mut SiteFiles) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let is_root = dir == root;
+    let is_assets_dir =
+        dir.parent() == Some(root) && dir.file_name().and_then(|n| n.to_str()) == Some("assets");
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
@@ -425,102 +463,570 @@ fn collect_page_paths(
             .to_string_lossy()
             .replace('\\', "/");
         if meta.is_dir() {
-            if rel != "rustdoc" {
-                collect_page_paths(root, &path, out)?;
+            if rel == "assets" {
+                out.found_assets_dir = true;
             }
-        } else if path.extension().is_some_and(|ext| ext == "html") {
-            out.push((rel, path, meta.len()));
+            if rel != "rustdoc" {
+                collect_site_files(root, &path, out)?;
+            }
+            continue;
+        }
+        let size = meta.len();
+        if path.extension().is_some_and(|ext| ext == "html") {
+            out.pages.push((rel, path, size));
+        } else if is_assets_dir && meta.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            out.assets.push((name, path, size));
+        } else if (rel.starts_with("assets/md/") && path.extension().is_some_and(|ext| ext == "md"))
+            || (is_root
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("llms"))
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt")))
+        {
+            out.markdown.push((path, size));
         }
     }
     Ok(())
 }
 
-type WorkerPagesResult = Result<Vec<(usize, BuiltPage)>, (usize, String)>;
+enum SiteWork<'a> {
+    Html(usize, &'a str, &'a Path, u64),
+    Css(usize, &'a str, &'a Path, u64),
+    Js(usize, &'a str, &'a Path, u64),
+    SearchIndex(usize, &'a str, &'a Path, u64),
+    Markdown(usize, &'a Path, u64),
+    VocsPkg,
+}
 
-/// Reads all non-rustdoc HTML pages under `dist_public` in parallel, returning them sorted by
-/// relative path with deterministic error reporting.
-fn load_pages_parallel(dist_public: &Path) -> Result<Vec<BuiltPage>, String> {
-    let mut paths = Vec::new();
-    collect_page_paths(dist_public, dist_public, &mut paths)?;
-    paths.sort_by(|a, b| a.0.cmp(&b.0));
+impl SiteWork<'_> {
+    const fn weight(&self) -> u64 {
+        match *self {
+            Self::Css(_, _, _, s) => s.saturating_mul(4),
+            Self::Html(_, _, _, s) | Self::SearchIndex(_, _, _, s) => s.saturating_mul(2),
+            Self::Js(_, _, _, s) | Self::Markdown(_, _, s) => s,
+            Self::VocsPkg => 16 * 1024,
+        }
+    }
+}
+
+fn or_slice(dst: &mut [bool], src: &[bool]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d |= s;
+    }
+}
+
+fn read_into_buf(buf: &mut String, path: &Path, size_hint: u64) -> Result<(), String> {
+    buf.clear();
+    let need = usize::try_from(size_hint).unwrap_or(0);
+    if buf.capacity() < need {
+        buf.reserve(need);
+    }
+    File::open(path)
+        .and_then(|mut f| f.read_to_string(buf))
+        .map(|_| ())
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))
+}
+
+struct HtmlPageResult {
+    idx: usize,
+    page_vios: Vec<String>,
+    twin_vio: Option<String>,
+    spec_moved: [usize; SPEC_PROSE_HOOKS.len()],
+}
+
+#[derive(Default)]
+struct WorkerAcc {
+    open_stack: Vec<(usize, usize, u16, u128)>,
+    html_results: Vec<HtmlPageResult>,
+    root_assets: HashSet<String>,
+    linked_names: HashSet<String>,
+    shiki_found: [bool; SHIKI_REPLACEMENTS.len()],
+    spec_seen: [bool; SPEC_PROSE_HOOKS.len()],
+    hooks_seen: Vec<bool>,
+    hooks_rem: usize,
+    matched_elems: Vec<bool>,
+    elems_rem: usize,
+    matched_pairs: Vec<bool>,
+    pairs_rem: usize,
+    sheets: Vec<(usize, String, SheetAnalysis)>,
+    client_hooks_mask: u8,
+    slots_chunks: Vec<(usize, String)>,
+    search_indices: Vec<(usize, Vec<String>)>,
+    jsx_leaks: Vec<(usize, String)>,
+    vocs_pkg: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl WorkerAcc {
+    fn new(plan: Option<&ThemePagePlan<'_>>) -> Self {
+        let (hl, hr, el, pl) = plan.map_or((0, 0, 0, 0), |p| {
+            (
+                p.all_hooks.len(),
+                p.hook_ids.len(),
+                p.elements_list.len(),
+                p.pairs_list.len(),
+            )
+        });
+        Self {
+            open_stack: Vec::with_capacity(32),
+            hooks_seen: vec![false; hl],
+            hooks_rem: hr,
+            matched_elems: vec![false; el],
+            elems_rem: el,
+            matched_pairs: vec![false; pl],
+            pairs_rem: pl,
+            ..Self::default()
+        }
+    }
+}
+
+fn build_site_work(files: &SiteFiles) -> Vec<SiteWork<'_>> {
+    let mut work = Vec::with_capacity(
+        files
+            .pages
+            .len()
+            .saturating_add(files.assets.len())
+            .saturating_add(files.markdown.len())
+            .saturating_add(1),
+    );
+    work.push(SiteWork::VocsPkg);
+    for (i, (rel, path, size)) in files.pages.iter().enumerate() {
+        work.push(SiteWork::Html(i, rel, path, *size));
+    }
+    for (i, (name, path, size)) in files.assets.iter().enumerate() {
+        match asset_kind(name) {
+            AssetKind::VocsStylesheet => work.push(SiteWork::Css(i, name, path, *size)),
+            AssetKind::Script => work.push(SiteWork::Js(i, name, path, *size)),
+            AssetKind::SearchIndex => work.push(SiteWork::SearchIndex(i, name, path, *size)),
+            AssetKind::Other => {}
+        }
+    }
+    for (i, (path, size)) in files.markdown.iter().enumerate() {
+        work.push(SiteWork::Markdown(i, path, *size));
+    }
+    work
+}
+
+fn execute_site_work(
+    work: &[SiteWork<'_>],
+    dist_public: &Path,
+    vocs_package: &Path,
+    plan_ref: Option<&ThemePagePlan<'_>>,
+) -> Result<WorkerAcc, String> {
+    let mut order: Vec<usize> = (0..work.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        work.get(b)
+            .map_or(0, SiteWork::weight)
+            .cmp(&work.get(a).map_or(0, SiteWork::weight))
+            .then_with(|| a.cmp(&b))
+    });
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
         .min(MAX_WORKERS)
-        .min(paths.len().max(1));
+        .min(work.len().max(1));
+    let next_job = AtomicUsize::new(0);
+    let order_ref = order.as_slice();
 
-    if workers <= 1 {
-        let mut pages = Vec::with_capacity(paths.len());
-        for (rel, path, _) in paths {
-            let html = fs::read_to_string(&path)
-                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-            pages.push(BuiltPage { rel, html });
+    let run_worker = || -> Result<WorkerAcc, (u8, usize, String)> {
+        let mut acc = WorkerAcc::new(plan_ref);
+        let mut buf = String::with_capacity(64 * 1024);
+        while let Some(item) = order_ref
+            .get(next_job.fetch_add(1, Ordering::Relaxed))
+            .and_then(|&w| work.get(w))
+        {
+            run_site_work_item(
+                item,
+                dist_public,
+                vocs_package,
+                plan_ref,
+                &mut buf,
+                &mut acc,
+            )?;
         }
-        return Ok(pages);
-    }
+        Ok(acc)
+    };
 
-    let mut indexed: Vec<(usize, String, PathBuf, u64)> = paths
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (rel, path, size))| (idx, rel, path, size))
-        .collect();
-    indexed.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-
-    let mut buckets: Vec<Vec<(usize, String, PathBuf)>> =
-        (0..workers).map(|_| Vec::new()).collect();
-    let mut loads = vec![0u64; workers];
-    for (idx, rel, path, size) in indexed {
-        let target = loads
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &load)| load)
-            .map_or(0, |(i, _)| i);
-        if let Some(load) = loads.get_mut(target) {
-            *load = load.saturating_add(size.max(1));
-        }
-        if let Some(bucket) = buckets.get_mut(target) {
-            bucket.push((idx, rel, path));
-        }
-    }
-
-    let results: Vec<WorkerPagesResult> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(bucket.len());
-                for (idx, rel, path) in bucket {
-                    let html = fs::read_to_string(&path)
-                        .map_err(|e| (idx, format!("failed reading {}: {e}", path.display())))?;
-                    local.push((idx, BuiltPage { rel, html }));
+    let results = if workers <= 1 {
+        vec![run_worker()]
+    } else {
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 0..workers.saturating_sub(1) {
+                if let Ok(h) = thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(h);
                 }
-                Ok(local)
-            }));
-        }
-        let mut out = Vec::with_capacity(handles.len());
-        for handle in handles {
-            out.push(handle.join().unwrap_or_else(|_| {
-                Err((usize::MAX, String::from("contract page loader panicked")))
-            }));
-        }
-        out
-    });
+            }
+            let mut out = Vec::with_capacity(handles.len().saturating_add(1));
+            out.push(run_worker());
+            for h in handles {
+                out.push(h.join().unwrap_or_else(|_| {
+                    Err((
+                        u8::MAX,
+                        usize::MAX,
+                        String::from("contract worker panicked"),
+                    ))
+                }));
+            }
+            out
+        })
+    };
+    merge_worker_results(results, plan_ref)
+}
 
-    let mut first_error: Option<(usize, String)> = None;
-    let mut ordered = Vec::new();
-    for res in results {
-        match res {
-            Ok(local) => ordered.extend(local),
-            Err(err) => {
-                if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
-                    first_error = Some(err);
+fn run_site_work_item(
+    item: &SiteWork<'_>,
+    dist_public: &Path,
+    vocs_package: &Path,
+    plan_ref: Option<&ThemePagePlan<'_>>,
+    buf: &mut String,
+    acc: &mut WorkerAcc,
+) -> Result<(), (u8, usize, String)> {
+    match *item {
+        SiteWork::Html(idx, rel, path, size) => {
+            read_into_buf(buf, path, size).map_err(|e| (0u8, idx, e))?;
+            let res = scan_one_html_streaming(idx, rel, buf, plan_ref, acc);
+            acc.html_results.push(res);
+        }
+        SiteWork::Css(idx, name, path, size) => {
+            read_into_buf(buf, path, size).map_err(|e| (1u8, idx, e))?;
+            acc.sheets
+                .push((idx, name.to_owned(), analyze_vocs_sheet(name, buf)));
+        }
+        SiteWork::Js(idx, name, path, size) => {
+            read_into_buf(buf, path, size).map_err(|e| (1u8, idx, e))?;
+            for (bit, &(_, quoted)) in QUOTED_CLIENT_ONLY_HOOKS.iter().enumerate() {
+                let flag = 1u8 << u32::try_from(bit).unwrap_or(0);
+                if (acc.client_hooks_mask & flag) == 0 && buf.contains(quoted) {
+                    acc.client_hooks_mask |= flag;
+                }
+            }
+            if name.starts_with("_slots-") {
+                acc.slots_chunks.push((idx, buf.clone()));
+            }
+        }
+        SiteWork::SearchIndex(idx, name, path, size) => {
+            read_into_buf(buf, path, size).map_err(|e| (1u8, idx, e))?;
+            acc.search_indices
+                .push((idx, search_index_violations(name, buf)));
+        }
+        SiteWork::Markdown(idx, path, size) => {
+            read_into_buf(buf, path, size).map_err(|e| (2u8, idx, e))?;
+            if buf.contains(JSX_IN_MARKDOWN) {
+                let rel = path
+                    .strip_prefix(dist_public)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Some(v) = jsx_leak(&rel, buf) {
+                    acc.jsx_leaks.push((idx, v));
                 }
             }
         }
+        SiteWork::VocsPkg => {
+            let ver = match fs::read_to_string(vocs_package.join("package.json")) {
+                Ok(pkg) => vocs_version_violations(&pkg),
+                Err(e) => vec![format!(
+                    "cannot read vocs/package.json: {e} (run `npm --prefix apps/docs ci`)"
+                )],
+            };
+            let slots = slot_wiring_violations(|rel| {
+                let p = vocs_package.join(rel);
+                fs::read_to_string(&p).map_err(|e| {
+                    format!(
+                        "cannot read {}: {e} (run `npm --prefix apps/docs ci`)",
+                        p.display()
+                    )
+                })
+            });
+            acc.vocs_pkg = Some((ver, slots));
+        }
     }
-    if let Some((_, err)) = first_error {
-        return Err(err);
+    Ok(())
+}
+
+fn merge_worker_results(
+    results: Vec<Result<WorkerAcc, (u8, usize, String)>>,
+    plan_ref: Option<&ThemePagePlan<'_>>,
+) -> Result<WorkerAcc, String> {
+    let mut first_err: Option<(u8, usize, String)> = None;
+    let mut merged = WorkerAcc::new(plan_ref);
+    for res in results {
+        match res {
+            Ok(acc) => {
+                merged.html_results.extend(acc.html_results);
+                merged.root_assets.extend(acc.root_assets);
+                merged.linked_names.extend(acc.linked_names);
+                or_slice(&mut merged.shiki_found, &acc.shiki_found);
+                or_slice(&mut merged.spec_seen, &acc.spec_seen);
+                or_slice(&mut merged.hooks_seen, &acc.hooks_seen);
+                or_slice(&mut merged.matched_elems, &acc.matched_elems);
+                or_slice(&mut merged.matched_pairs, &acc.matched_pairs);
+                merged.sheets.extend(acc.sheets);
+                merged.client_hooks_mask |= acc.client_hooks_mask;
+                merged.slots_chunks.extend(acc.slots_chunks);
+                merged.search_indices.extend(acc.search_indices);
+                merged.jsx_leaks.extend(acc.jsx_leaks);
+                if acc.vocs_pkg.is_some() {
+                    merged.vocs_pkg = acc.vocs_pkg;
+                }
+            }
+            Err(err)
+                if first_err
+                    .as_ref()
+                    .is_none_or(|cur| (err.0, err.1) < (cur.0, cur.1)) =>
+            {
+                first_err = Some(err);
+            }
+            Err(_) => {}
+        }
     }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    Ok(ordered.into_iter().map(|(_, page)| page).collect())
+    if let Some((_, _, msg)) = first_err {
+        return Err(msg);
+    }
+    merged.html_results.sort_unstable_by_key(|r| r.idx);
+    merged.sheets.sort_unstable_by_key(|(idx, _, _)| *idx);
+    merged.slots_chunks.sort_unstable_by_key(|(idx, _)| *idx);
+    merged.search_indices.sort_unstable_by_key(|(idx, _)| *idx);
+    merged.jsx_leaks.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(merged)
+}
+
+#[derive(Default)]
+struct MergedCss {
+    all_important: Vec<String>,
+    toggles_found: [bool; LIGHTNING_TOGGLES.len()],
+    needles_found: [bool; VOCS_CSS_NEEDLES.len()],
+    read_linked: HashSet<String>,
+    read_unlinked: HashSet<String>,
+}
+
+fn push_theme_tail_violations(
+    asset: &str,
+    css: &str,
+    needles_found: [bool; VOCS_CSS_NEEDLES.len()],
+    violations: &mut Vec<String>,
+) {
+    if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
+        violations.push(format!(
+            "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
+        ));
+    }
+    for (found, &(needle, why)) in needles_found.into_iter().zip(&VOCS_CSS_NEEDLES) {
+        if !found {
+            violations.push(format!(
+                "Vocs' stylesheets lack `{needle}`, which the docs rely on: {why}"
+            ));
+        }
+    }
+}
+
+fn collect_theme_violations(
+    dist_public: &Path,
+    files: &SiteFiles,
+    preloaded_root: Option<&(String, String)>,
+    plan_ref: Option<&ThemePagePlan<'_>>,
+    merged: &WorkerAcc,
+    css_data: MergedCss,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let client_hooks: BTreeSet<&'static str> = QUOTED_CLIENT_ONLY_HOOKS
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| {
+            (merged.client_hooks_mask & (1u8 << u32::try_from(bit).unwrap_or(0))) != 0
+        })
+        .map(|(_, &(hook, _))| hook)
+        .collect();
+    let root_assets_sorted: BTreeSet<String> = merged.root_assets.iter().cloned().collect();
+    let asset = match single_asset(&root_assets_sorted) {
+        Ok(Some(asset)) => asset,
+        Ok(None) => return Ok(()),
+        Err(violation) => {
+            violations.push(violation);
+            return Ok(());
+        }
+    };
+    let css = if let Some((pre_rel, pre_css)) = preloaded_root
+        && pre_rel == asset
+    {
+        std::borrow::Cow::Borrowed(pre_css.as_str())
+    } else {
+        match fs::read_to_string(dist_public.join(asset)) {
+            Ok(text) => std::borrow::Cow::Owned(text),
+            Err(e) => {
+                violations.push(format!(
+                    "{asset}: linked from the pages but unreadable: {e}"
+                ));
+                return Ok(());
+            }
+        }
+    };
+    let css_str = css.as_ref();
+    violations.extend(
+        root_css_violations(css_str)
+            .into_iter()
+            .map(|v| format!("{asset}: {v}")),
+    );
+    let used_plan = preloaded_root.is_some_and(|(r, _)| r == asset);
+    if let Some(p) = plan_ref.filter(|_| used_plan) {
+        violations.extend(p.missing_hooks_from_scan(&merged.hooks_seen, &client_hooks));
+        if p.structure.is_some() {
+            violations
+                .extend(p.missing_elements_from_scan(&merged.matched_elems, &merged.matched_pairs));
+        } else {
+            let pages = read_pages_fallback(&files.pages)?;
+            violations.extend(missing_elements(css_str, &parse_pages_parallel(&pages)));
+        }
+    } else {
+        let pages = read_pages_fallback(&files.pages)?;
+        let parsed = parse_pages_parallel(&pages);
+        violations.extend(missing_hooks(css_str, &parsed, &client_hooks));
+        violations.extend(missing_elements(css_str, &parsed));
+    }
+    violations.extend(unconsumed_vocs_tokens_from_sets(
+        css_str,
+        &css_data.read_linked,
+        &css_data.read_unlinked,
+    ));
+    if without_css_comments(css_str).contains(LIGHTNING_VAR) {
+        violations.extend(toggle_violations_from_flags(css_data.toggles_found));
+    }
+    violations.extend(important_violations_from_decls(css_data.all_important));
+    push_theme_tail_violations(asset, css_str, css_data.needles_found, violations);
+    Ok(())
+}
+
+fn preload_unique_root_css(files: &SiteFiles) -> Option<(String, String)> {
+    let mut roots = files.assets.iter().filter(|(n, _, _)| {
+        n.starts_with("_root-")
+            && Path::new(n)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+    });
+    let (name, path, _) = roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .map(|css| (format!("assets/{name}"), css))
+}
+
+/// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
+/// package installed at `vocs_package`; returns a summary for the PASS line.
+pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Result<String, String> {
+    let mut files = SiteFiles::default();
+    collect_site_files(dist_public, dist_public, &mut files)?;
+    if files.pages.is_empty() {
+        return Err(format!(
+            "docs theme contract: no HTML pages under {}",
+            dist_public.display()
+        ));
+    }
+    if !files.found_assets_dir {
+        let assets_dir = dist_public.join("assets");
+        let _ = fs::read_dir(&assets_dir)
+            .map_err(|e| format!("read_dir {}: {e}", assets_dir.display()))?;
+    }
+    files.pages.sort_by(|a, b| a.0.cmp(&b.0));
+    files.assets.sort_by(|a, b| a.0.cmp(&b.0));
+    files.markdown.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let preloaded_root = preload_unique_root_css(&files);
+    let plan = preloaded_root
+        .as_ref()
+        .map(|(_, css)| ThemePagePlan::new(css));
+    let work = build_site_work(&files);
+    let mut merged = execute_site_work(&work, dist_public, vocs_package, plan.as_ref())?;
+
+    let (mut violations, mut twin_vios, mut spec_vios) = (Vec::new(), Vec::new(), Vec::new());
+    for r in std::mem::take(&mut merged.html_results) {
+        violations.extend(r.page_vios);
+        twin_vios.extend(r.twin_vio);
+        let rel = files.pages.get(r.idx).map_or("", |(p, _, _)| p.as_str());
+        push_spec_moved_violations(rel, r.spec_moved, &mut spec_vios);
+    }
+    violations.extend(twin_vios);
+    violations.extend(
+        std::mem::take(&mut merged.jsx_leaks)
+            .into_iter()
+            .map(|(_, v)| v),
+    );
+
+    let mut css_data = MergedCss::default();
+    for (_, name, analysis) in std::mem::take(&mut merged.sheets) {
+        if merged.linked_names.contains(&name) {
+            violations.extend(analysis.cascade_violations);
+            css_data.all_important.extend(analysis.important_decls);
+            or_slice(&mut css_data.toggles_found, &analysis.toggles_found);
+            or_slice(&mut css_data.needles_found, &analysis.needles_found);
+            css_data.read_linked.extend(analysis.read_tokens);
+        } else {
+            css_data.read_unlinked.extend(analysis.read_tokens);
+        }
+    }
+
+    let (vocs_ver_vios, slot_vios) = merged.vocs_pkg.take().unwrap_or_default();
+    violations.extend(vocs_ver_vios);
+    push_spec_missing_violations(merged.spec_seen, &mut spec_vios);
+    violations.extend(spec_vios);
+    violations.extend(shiki_missing_violations(merged.shiki_found));
+
+    let mut slots_js = String::new();
+    for (_, chunk) in std::mem::take(&mut merged.slots_chunks) {
+        slots_js.push_str(&chunk);
+        slots_js.push('\n');
+    }
+    let search_indices = std::mem::take(&mut merged.search_indices);
+    violations.extend(bundle_slots_and_count_violations(
+        &slots_js,
+        search_indices.len(),
+    ));
+    for (_, vios) in search_indices {
+        violations.extend(vios);
+    }
+    violations.extend(slot_vios);
+
+    collect_theme_violations(
+        dist_public,
+        &files,
+        preloaded_root.as_ref(),
+        plan.as_ref(),
+        &merged,
+        css_data,
+        &mut violations,
+    )?;
+
+    if violations.is_empty() {
+        Ok(format!("{} pages, theme contract held", files.pages.len()))
+    } else {
+        Err(format!(
+            "docs theme contract failed with {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ))
+    }
+}
+
+fn read_pages_fallback(paths: &[(String, PathBuf, u64)]) -> Result<Vec<BuiltPage>, String> {
+    let mut pages = Vec::with_capacity(paths.len());
+    for (rel, path, _) in paths {
+        #[cfg(not(test))]
+        let _ = rel;
+        let html = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        pages.push(BuiltPage {
+            #[cfg(test)]
+            rel: rel.clone(),
+            html,
+        });
+    }
+    Ok(pages)
 }
 
 /// Parses `pages` into element trees in parallel using LPT scheduling, returning results in the
@@ -533,7 +1039,6 @@ fn parse_pages_parallel<'a>(pages: &'a [BuiltPage]) -> Vec<ParsedPage<'a>> {
     if workers <= 1 {
         return pages.iter().map(ParsedPage::new).collect();
     }
-
     let mut indexed: Vec<(usize, &'a BuiltPage)> = pages.iter().enumerate().collect();
     indexed.sort_by(|a, b| {
         b.1.html
@@ -541,43 +1046,33 @@ fn parse_pages_parallel<'a>(pages: &'a [BuiltPage]) -> Vec<ParsedPage<'a>> {
             .cmp(&a.1.html.len())
             .then_with(|| a.0.cmp(&b.0))
     });
-
-    let mut buckets: Vec<Vec<(usize, &'a BuiltPage)>> = (0..workers).map(|_| Vec::new()).collect();
-    let mut loads = vec![0usize; workers];
-    for (idx, page) in indexed {
-        let target = loads
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &load)| load)
-            .map_or(0, |(i, _)| i);
-        if let Some(load) = loads.get_mut(target) {
-            *load = load.saturating_add(page.html.len().max(1));
+    let next_job = AtomicUsize::new(0);
+    let indexed_ref = indexed.as_slice();
+    let run = || {
+        let mut local = Vec::new();
+        while let Some(&(idx, page)) = indexed_ref.get(next_job.fetch_add(1, Ordering::Relaxed)) {
+            local.push((idx, ParsedPage::new(page)));
         }
-        if let Some(bucket) = buckets.get_mut(target) {
-            bucket.push((idx, page));
-        }
-    }
-
-    let mut ordered: Vec<(usize, ParsedPage<'a>)> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
-            handles.push(scope.spawn(move || {
-                bucket
-                    .into_iter()
-                    .map(|(idx, page)| (idx, ParsedPage::new(page)))
-                    .collect::<Vec<_>>()
-            }));
+        local
+    };
+    let mut ordered = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 0..workers.saturating_sub(1) {
+            if let Ok(h) = thread::Builder::new().spawn_scoped(scope, run) {
+                handles.push(h);
+            }
         }
         let mut merged = Vec::with_capacity(pages.len());
-        for handle in handles {
-            if let Ok(local) = handle.join() {
+        merged.extend(run());
+        for h in handles {
+            if let Ok(local) = h.join() {
                 merged.extend(local);
             }
         }
         merged
     });
     ordered.sort_by_key(|(idx, _)| *idx);
-    ordered.into_iter().map(|(_, parsed)| parsed).collect()
+    ordered.into_iter().map(|(_, p)| p).collect()
 }
 
 /// How the contract reads one top-level file of `assets/`.
@@ -602,51 +1097,6 @@ fn asset_kind(name: &str) -> AssetKind {
     }
 }
 
-/// Reads the top-level files of `assets/` the contract needs.
-fn load_bundle(assets_dir: &Path) -> Result<Bundle, String> {
-    let mut bundle = Bundle::default();
-    let entries =
-        fs::read_dir(assets_dir).map_err(|e| format!("read_dir {}: {e}", assets_dir.display()))?;
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-        let path = entry.path();
-        if path.is_file() {
-            files.push((entry.file_name().to_string_lossy().into_owned(), path));
-        }
-    }
-    files.sort();
-    for (name, path) in files {
-        let kind = asset_kind(&name);
-        if kind == AssetKind::Other {
-            continue;
-        }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-        match kind {
-            AssetKind::VocsStylesheet => {
-                bundle.stylesheets.insert(name, text);
-            }
-            AssetKind::Script => {
-                if bundle.client_hooks.len() < QUOTED_CLIENT_ONLY_HOOKS.len() {
-                    for &(hook, quoted) in &QUOTED_CLIENT_ONLY_HOOKS {
-                        if !bundle.client_hooks.contains(hook) && text.contains(quoted) {
-                            bundle.client_hooks.insert(hook);
-                        }
-                    }
-                }
-                if name.starts_with("_slots-") {
-                    bundle.slots_js.push_str(&text);
-                    bundle.slots_js.push('\n');
-                }
-            }
-            AssetKind::SearchIndex => bundle.search_indexes.push((name, text)),
-            AssetKind::Other => {}
-        }
-    }
-    Ok(bundle)
-}
-
 /// The one theme asset every page links, `None` when no page links one (each page already reports
 /// that), or a violation when pages link different assets.
 fn single_asset(assets: &BTreeSet<String>) -> Result<Option<&str>, String> {
@@ -661,258 +1111,154 @@ fn single_asset(assets: &BTreeSet<String>) -> Result<Option<&str>, String> {
     }
 }
 
-/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
-fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
-    let Some((&first_lower, rest_lower)) = needle_lower.split_first() else {
-        return true;
-    };
-    let h = haystack.as_bytes();
-    if h.len() < needle_lower.len() {
-        return false;
+/// Single-pass `--shiki-` scanner updating both `unreplaced` (`from_decl`) and `found` (`to_decl`)
+/// flags in one scan of a `style` attribute value.
+fn check_shiki_style(
+    style: &str,
+    unreplaced: &mut [bool; SHIKI_REPLACEMENTS.len()],
+    found: &mut [bool; SHIKI_REPLACEMENTS.len()],
+) {
+    if unreplaced.iter().all(|&b| b) && found.iter().all(|&b| b) {
+        return;
     }
-    let first_upper = first_lower.to_ascii_uppercase();
-    let last_start = h.len().saturating_sub(needle_lower.len());
-    let mut offset = 0usize;
-    while offset <= last_start {
-        let Some(tail) = h.get(offset..=last_start) else {
-            break;
-        };
-        let Some(rel) = tail
-            .iter()
-            .position(|&b| b == first_lower || b == first_upper)
-        else {
-            return false;
-        };
-        let candidate = offset.saturating_add(rel);
-        let after = candidate.saturating_add(1);
-        if h.get(after..after.saturating_add(rest_lower.len()))
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(rest_lower))
+    let bytes = style.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = bytes
+        .get(pos..)
+        .and_then(|t| t.iter().position(|&b| b == b'-'))
+    {
+        let at = pos.saturating_add(rel);
+        if bytes.get(at.saturating_add(1)) == Some(&b'-')
+            && bytes
+                .get(at..at.saturating_add(8))
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"--shiki-"))
         {
-            return true;
+            let rest = bytes.get(at..).unwrap_or(&[]);
+            for ((u, f), rep) in unreplaced
+                .iter_mut()
+                .zip(found.iter_mut())
+                .zip(&SHIKI_REPLACEMENTS)
+            {
+                if !*u
+                    && rest
+                        .get(..rep.from_decl.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(rep.from_decl.as_bytes()))
+                {
+                    *u = true;
+                }
+                if !*f
+                    && rest
+                        .get(..rep.to_decl.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(rep.to_decl.as_bytes()))
+                {
+                    *f = true;
+                }
+            }
         }
-        offset = after;
+        pos = at.saturating_add(1);
     }
-    false
 }
 
-/// A page's own violations; records the theme asset it links in `assets`.
-fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<String> {
-    let mut violations = Vec::new();
-    let mut linked: BTreeSet<&str> = BTreeSet::new();
-    let mut has_style_tag = false;
-    let mut has_ask_ai = false;
-    let mut has_copy_for_ai = false;
-    let mut shiki_unreplaced = [false; SHIKI_REPLACEMENTS.len()];
-
-    for open in page.tags() {
-        let name = element_name(open.get(1..).unwrap_or(""));
-        let is_link = name.eq_ignore_ascii_case("link");
-        if name.eq_ignore_ascii_case("style") {
-            has_style_tag = true;
-        }
-        let mut saw_rel = false;
-        let mut link_is_stylesheet = false;
-        let mut link_href: Option<&str> = None;
-        let mut saw_style = false;
-        for (attr_name, attr_val) in TagAttributes::new(open) {
-            if is_link {
-                if !saw_rel && attr_name.eq_ignore_ascii_case("rel") {
-                    saw_rel = true;
-                    link_is_stylesheet = attr_val.is_some_and(|rel| {
-                        rel.split_whitespace()
-                            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-                    });
-                } else if link_href.is_none() && attr_name.eq_ignore_ascii_case("href") {
-                    link_href = attr_val;
-                }
-            }
-            if !has_ask_ai
-                && attr_name
-                    .get(.."data-v-ask-ai".len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case("data-v-ask-ai"))
-            {
-                has_ask_ai = true;
-            }
-            if !has_copy_for_ai
-                && attr_name
-                    .get(.."data-v-copy-for-ai".len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case("data-v-copy-for-ai"))
-            {
-                has_copy_for_ai = true;
-            }
-            if !saw_style && attr_name.eq_ignore_ascii_case("style") {
-                saw_style = true;
-                if let Some(style) = attr_val {
-                    for (slot, replacement) in shiki_unreplaced.iter_mut().zip(&SHIKI_REPLACEMENTS)
-                    {
-                        if !*slot && contains_ascii_icase(style, replacement.from_decl.as_bytes()) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
-        }
-        if link_is_stylesheet
-            && let Some(href) = link_href
-            && let Some(idx) = href.find(ROOT_CSS_PREFIX)
-            && let Some(asset) = href.get(idx..)
-        {
-            linked.insert(asset);
-        }
-    }
-
-    match linked.len() {
-        0 => violations.push(format!(
-            "{}: no `{ROOT_CSS_PREFIX}*.css` stylesheet (is docs/pages/_root.css missing?)",
-            page.rel
-        )),
-        1 => assets.extend(linked.iter().map(|asset| (*asset).to_owned())),
-        _ => violations.push(format!(
-            "{}: links several `_root` stylesheets: {linked:?}",
-            page.rel
-        )),
-    }
-    if has_style_tag {
-        violations.push(format!(
-            "{}: has a `<style>` element; the theme ships only as the `_root` asset",
-            page.rel
-        ));
-    }
-    if has_ask_ai {
-        violations.push(format!(
-            "{}: renders Ask AI (`data-v-ask-ai`); every page must set `showAskAi: false`",
-            page.rel
-        ));
-    }
-    if has_copy_for_ai {
-        violations.push(format!(
-            "{}: renders Copy page for AI (`data-v-copy-for-ai`); every page must set `showAskAi: false`",
-            page.rel
-        ));
-    }
-    for (hit, replacement) in shiki_unreplaced.into_iter().zip(&SHIKI_REPLACEMENTS) {
-        if hit {
-            violations.push(format!(
-                "{}: has `{}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
-                page.rel, replacement.from_decl
-            ));
-        }
-    }
-    violations
-}
-
-/// Every [`SHIKI_REPLACEMENTS`] entry that no page shows: Shiki no longer emits the colour it
-/// replaces, so the theme's colour reaches the pages unreplaced under some other value.
-fn shiki_replacement_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
-    let mut found = [false; SHIKI_REPLACEMENTS.len()];
-    let mut remaining = SHIKI_REPLACEMENTS.len();
-    'pages: for page in pages {
-        for open in page.tags() {
-            let Some(style) = attribute(open, "style") else {
-                continue;
-            };
-            for (slot, replacement) in found.iter_mut().zip(&SHIKI_REPLACEMENTS) {
-                if !*slot && contains_ascii_icase(style, replacement.to_decl.as_bytes()) {
-                    *slot = true;
-                    remaining = remaining.saturating_sub(1);
-                    if remaining == 0 {
-                        break 'pages;
-                    }
-                }
-            }
-        }
-    }
+fn shiki_missing_violations(found: [bool; SHIKI_REPLACEMENTS.len()]) -> Vec<String> {
     found
         .into_iter()
         .zip(&SHIKI_REPLACEMENTS)
         .filter(|&(seen, _)| !seen)
-        .map(|(_, replacement)| {
+        .map(|(_, rep)| {
             format!(
                 "no page has `{}`: `{}` no longer emits `{}`, so its replacement in vocs.config.ts stopped applying and the new colour ships unchecked (Shiki theme updated?)",
-                replacement.to_decl, replacement.theme, replacement.from
+                rep.to_decl, rep.theme, rep.from
             )
         })
         .collect()
 }
 
-/// Spec prose must stay in `div[data-v-content]` (rule I1n), and the containers must still exist.
-fn spec_prose_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
-    let mut violations = Vec::new();
-    let mut seen = [false; SPEC_PROSE_HOOKS.len()];
-    for page in pages {
-        let mut moved = [0usize; SPEC_PROSE_HOOKS.len()];
-        for open in page.tags() {
-            let mut matched_hooks = [false; SPEC_PROSE_HOOKS.len()];
-            let mut any_hook = false;
-            let mut has_content = false;
-            for (attr_name, _) in TagAttributes::new(open) {
-                if attr_name.eq_ignore_ascii_case("data-v-content") {
-                    has_content = true;
-                }
-                for (slot, hook) in matched_hooks.iter_mut().zip(SPEC_PROSE_HOOKS) {
-                    if attr_name.eq_ignore_ascii_case(hook) {
-                        *slot = true;
-                        any_hook = true;
-                    }
-                }
-            }
-            if !any_hook {
-                continue;
-            }
-            let is_valid = has_content
-                && element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case("div");
-            for (idx, &hit) in matched_hooks.iter().enumerate() {
-                if hit {
-                    if let Some(s) = seen.get_mut(idx) {
-                        *s = true;
-                    }
-                    if !is_valid && let Some(m) = moved.get_mut(idx) {
-                        *m = m.saturating_add(1);
-                    }
-                }
-            }
-        }
-        for (hook, count) in SPEC_PROSE_HOOKS.into_iter().zip(moved) {
-            if count > 0 {
-                violations.push(format!(
-                    "{}: {count} `{hook}` element(s) are no longer a `div[data-v-content]`, so rule I1n in _root.css would turn their spec literals nowrap and clip them",
-                    page.rel
-                ));
-            }
+fn push_spec_moved_violations(
+    rel: &str,
+    moved: [usize; SPEC_PROSE_HOOKS.len()],
+    out: &mut Vec<String>,
+) {
+    for (hook, count) in SPEC_PROSE_HOOKS.into_iter().zip(moved) {
+        if count > 0 {
+            out.push(format!(
+                "{rel}: {count} `{hook}` element(s) are no longer a `div[data-v-content]`, so rule I1n in _root.css would turn their spec literals nowrap and clip them"
+            ));
         }
     }
+}
+
+fn push_spec_missing_violations(seen: [bool; SPEC_PROSE_HOOKS.len()], out: &mut Vec<String>) {
     for req in REQUIRED_SPEC_PROSE_HOOKS {
-        let was_seen = SPEC_PROSE_HOOKS
+        if !SPEC_PROSE_HOOKS
             .iter()
             .zip(seen)
-            .any(|(&hook, hit)| hook == req && hit);
-        if !was_seen {
-            violations.push(format!(
+            .any(|(&h, hit)| h == req && hit)
+        {
+            out.push(format!(
                 "no page renders `{req}`; rule I1n in _root.css relies on Vocs' spec prose containers (renamed by Vocs?)"
             ));
         }
     }
-    violations
 }
 
-/// The Vocs bundle's own checks: the D2-b slot component and the search index.
-fn bundle_violations(bundle: &Bundle) -> Vec<String> {
+fn bundle_slots_and_count_violations(slots_js: &str, search_index_count: usize) -> Vec<String> {
     let mut violations = Vec::new();
     for (needle, what) in [
         (OUTLINE_FOOTER_TEXT, "its text"),
         (OUTLINE_LINK_CLASS, "the class `_root.css` styles"),
     ] {
-        if !bundle.slots_js.contains(needle) {
+        if !slots_js.contains(needle) {
             violations.push(format!(
                 "no `assets/_slots-*.js` chunk contains \"{needle}\" ({what}): the `OutlineFooter` link in docs/pages/_slots.tsx is gone or changed"
             ));
         }
     }
-    if bundle.search_indexes.is_empty() {
+    if search_index_count == 0 {
         violations.push(String::from(
             "no `assets/search-index-*.json`: Vocs built no search index",
         ));
     }
+    violations
+}
+
+/// A page's own violations; records the theme asset it links in `assets`.
+#[cfg(test)]
+fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<String> {
+    let mut acc = WorkerAcc::new(None);
+    let out = scan_one_html_streaming(0, page.rel, page.html, None, &mut acc);
+    assets.extend(acc.root_assets);
+    out.page_vios
+}
+
+/// Every [`SHIKI_REPLACEMENTS`] entry that no page shows: Shiki no longer emits the colour it
+/// replaces, so the theme's colour reaches the pages unreplaced under some other value.
+#[cfg(test)]
+fn shiki_replacement_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let mut acc = WorkerAcc::new(None);
+    for (i, page) in pages.iter().enumerate() {
+        let _ = scan_one_html_streaming(i, page.rel, page.html, None, &mut acc);
+    }
+    shiki_missing_violations(acc.shiki_found)
+}
+
+/// Spec prose must stay in `div[data-v-content]` (rule I1n), and the containers must still exist.
+#[cfg(test)]
+fn spec_prose_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let mut acc = WorkerAcc::new(None);
+    let mut violations = Vec::new();
+    for (i, page) in pages.iter().enumerate() {
+        let out = scan_one_html_streaming(i, page.rel, page.html, None, &mut acc);
+        push_spec_moved_violations(page.rel, out.spec_moved, &mut violations);
+    }
+    push_spec_missing_violations(acc.spec_seen, &mut violations);
+    violations
+}
+
+/// The Vocs bundle's own checks: the D2-b slot component and the search index.
+#[cfg(test)]
+fn bundle_violations(bundle: &Bundle) -> Vec<String> {
+    let mut violations =
+        bundle_slots_and_count_violations(&bundle.slots_js, bundle.search_indexes.len());
     for (name, index) in &bundle.search_indexes {
         violations.extend(search_index_violations(name, index));
     }
@@ -1217,167 +1563,17 @@ fn jsx_leak(rel: &str, text: &str) -> Option<String> {
     })
 }
 
-type IndexedJsxCheck = (usize, Result<Option<String>, String>);
-
-fn scan_markdown_jsx_parallel(
-    dist_public: &Path,
-    files: &[PathBuf],
-) -> Result<Vec<String>, String> {
-    let workers = thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(16)
-        .min(files.len());
-    if workers <= 1 || files.len() <= 4 {
-        let mut violations = Vec::new();
-        for path in files {
-            let text = fs::read_to_string(path)
-                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-            let rel = path
-                .strip_prefix(dist_public)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            violations.extend(jsx_leak(&rel, &text));
-        }
-        return Ok(violations);
-    }
-
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let per_worker: Vec<Vec<IndexedJsxCheck>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(path) = files.get(idx) else {
-                        break;
-                    };
-                    let res = fs::read_to_string(path)
-                        .map_err(|e| format!("failed reading {}: {e}", path.display()))
-                        .map(|text| {
-                            let rel = path
-                                .strip_prefix(dist_public)
-                                .unwrap_or(path)
-                                .to_string_lossy()
-                                .replace('\\', "/");
-                            jsx_leak(&rel, &text)
-                        });
-                    local.push((idx, res));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    vec![(0, Err(String::from("markdown JSX check worker panicked")))]
-                })
-            })
-            .collect()
-    });
-
-    let mut ordered: Vec<Option<Result<Option<String>, String>>> =
-        (0..files.len()).map(|_| None).collect();
-    for batch in per_worker {
-        for (idx, res) in batch {
-            if let Some(slot) = ordered.get_mut(idx) {
-                *slot = Some(res);
-            }
-        }
-    }
-    let mut violations = Vec::new();
-    for item in ordered.into_iter().flatten() {
-        violations.extend(item?);
-    }
-    Ok(violations)
-}
-
-/// Every Markdown twin under `assets/md` and every top-level `llms*.txt` that carries JSX.
-fn markdown_jsx_violations(dist_public: &Path) -> Result<Vec<String>, String> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let md_root = dist_public.join("assets").join("md");
-    let mut dirs = match fs::symlink_metadata(&md_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!(
-                "symlink forbidden in built docs output: {}",
-                md_root.display()
-            ));
-        }
-        Ok(meta) if meta.is_dir() => vec![md_root],
-        Ok(_) => Vec::new(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("metadata {}: {e}", md_root.display())),
-    };
-    while let Some(dir) = dirs.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        for entry in entries {
-            let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| format!("metadata {}: {e}", path.display()))?;
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "symlink forbidden in built docs output: {}",
-                    path.display()
-                ));
-            }
-            if meta.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "md") {
-                files.push(path);
-            }
-        }
-    }
-    let entries = fs::read_dir(dist_public)
-        .map_err(|e| format!("read_dir {}: {e}", dist_public.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
-        let llms = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("llms"));
-        if llms
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-        {
-            files.push(path);
-        }
-    }
-    files.sort();
-    scan_markdown_jsx_parallel(dist_public, &files)
-}
-
 /// Every page with a source page must link its Markdown twin as `{route}.md` (`/index.md` for
 /// `/`): the "View as Markdown" link in `docs/pages/_slots.tsx` builds its href that way, and it
 /// renders only on the client, where nothing else checks it.
+#[cfg(test)]
 fn markdown_twin_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let mut acc = WorkerAcc::new(None);
     pages
         .iter()
-        .filter(|page| !PAGES_WITHOUT_SOURCE.iter().any(|skip| page.rel.starts_with(skip)))
-        .filter_map(|page| {
-            let route = page.rel.strip_suffix("index.html")?.trim_end_matches('/');
-            let twin = if route.is_empty() {
-                String::from("/index.md")
-            } else {
-                format!("/{route}.md")
-            };
-            let hrefs: Vec<&str> = page
-                .named("link")
-                .filter(|open| {
-                    attribute(open, "rel").is_some_and(|rel| rel.eq_ignore_ascii_case("alternate"))
-                        && attribute(open, "type")
-                            .is_some_and(|kind| kind.eq_ignore_ascii_case("text/markdown"))
-                })
-                .filter_map(|open| attribute(open, "href"))
-                .collect();
-            (!hrefs.iter().any(|href| href.ends_with(&twin))).then(|| {
-                format!(
-                    "{}: links its Markdown twin as {hrefs:?}, not `…{twin}`; the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx (markdownHref) builds `…{twin}` and would 404",
-                    page.rel
-                )
-            })
+        .enumerate()
+        .filter_map(|(i, page)| {
+            scan_one_html_streaming(i, page.rel, page.html, None, &mut acc).twin_vio
         })
         .collect()
 }
@@ -1397,35 +1593,27 @@ fn slot_wiring_violations(read: impl Fn(&str) -> Result<String, String>) -> Vec<
         .collect()
 }
 
-/// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
-/// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
-#[cfg(test)]
-fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
-    let vocs_clean = without_css_comments(vocs_css);
-    lightning_toggle_violations_clean(css, &vocs_clean)
-}
-
-fn lightning_toggle_violations_clean(css: &str, vocs_clean: &str) -> Vec<String> {
-    let css_clean = without_css_comments(css);
-    if !css_clean.contains(LIGHTNING_VAR) {
-        return Vec::new();
-    }
-    LIGHTNING_TOGGLES
-        .iter()
-        .filter(|(context, declaration, _)| {
-            !vocs_clean.match_indices(context).any(|(idx, _)| {
-                let rule = vocs_clean.get(idx..).unwrap_or("");
-                let end = find_closing_brace_outside_strings(rule).unwrap_or(rule.len());
-                rule.get(..end)
-                    .is_some_and(|body| body.contains(declaration))
-            })
-        })
-        .map(|(context, declaration, what)| {
+fn toggle_violations_from_flags(found: [bool; LIGHTNING_TOGGLES.len()]) -> Vec<String> {
+    found
+        .into_iter()
+        .zip(&LIGHTNING_TOGGLES)
+        .filter(|&(ok, _)| !ok)
+        .map(|(_, (context, declaration, what))| {
             format!(
                 "Vocs' stylesheets no longer set `{declaration}` in a `{context}…}}` rule ({what}): every Glacier Ledger token compiles to `{LIGHTNING_VAR}light|dark, …)` and would resolve to nothing (renamed by Vocs or Lightning CSS?)"
             )
         })
         .collect()
+}
+
+/// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
+/// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
+#[cfg(test)]
+fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
+    if !without_css_comments(css).contains(LIGHTNING_VAR) {
+        return Vec::new();
+    }
+    toggle_violations_from_flags(analyze_vocs_sheet("", vocs_css).toggles_found)
 }
 
 fn find_closing_brace_outside_strings(css: &str) -> Option<usize> {
@@ -1516,11 +1704,11 @@ enum CssStep<'a> {
     Close,
 }
 
-/// The steps of comment-free `css`. Braces and semicolons inside strings, parentheses (an
-/// unquoted `url(…)`) or after a backslash do not count.
-fn css_steps(css: &str) -> Vec<CssStep<'_>> {
+/// Streams the steps of comment-free `css` without allocating an intermediate `Vec<CssStep>`.
+/// Braces and semicolons inside strings, parentheses (an unquoted `url(…)`) or after a backslash
+/// do not count.
+fn walk_css_steps<'a>(css: &'a str, mut on_step: impl FnMut(CssStep<'a>)) {
     let bytes = css.as_bytes();
-    let mut steps = Vec::new();
     let mut quote: Option<u8> = None;
     let mut parens = 0_usize;
     let mut start = 0_usize;
@@ -1557,16 +1745,16 @@ fn css_steps(css: &str) -> Vec<CssStep<'_>> {
             b')' => parens = parens.saturating_sub(1),
             b'{' if parens == 0 => {
                 let text = css.get(start..idx).unwrap_or("").trim();
-                steps.push(CssStep::Open(text));
+                on_step(CssStep::Open(text));
                 start = idx.saturating_add(1);
             }
             b';' | b'}' if parens == 0 => {
                 let text = css.get(start..idx).unwrap_or("").trim();
                 if !text.is_empty() {
-                    steps.push(CssStep::Item(text));
+                    on_step(CssStep::Item(text));
                 }
                 if b == b'}' {
-                    steps.push(CssStep::Close);
+                    on_step(CssStep::Close);
                 }
                 start = idx.saturating_add(1);
             }
@@ -1574,6 +1762,12 @@ fn css_steps(css: &str) -> Vec<CssStep<'_>> {
         }
         idx = idx.saturating_add(1);
     }
+}
+
+#[cfg(test)]
+fn css_steps(css: &str) -> Vec<CssStep<'_>> {
+    let mut steps = Vec::new();
+    walk_css_steps(css, |step| steps.push(step));
     steps
 }
 
@@ -1620,42 +1814,7 @@ fn item_has_important(item: &str) -> bool {
 /// (cascade layers left out), joined by spaces, then `{property}`.
 #[cfg(test)]
 fn important_declarations(css: &str) -> Vec<String> {
-    let clean = without_css_comments(css);
-    important_declarations_clean(&clean)
-}
-
-fn important_declarations_clean(clean: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut open: Vec<&str> = Vec::new();
-    for step in css_steps(clean) {
-        match step {
-            CssStep::Open(prelude) => open.push(prelude),
-            CssStep::Close => {
-                open.pop();
-            }
-            CssStep::Item(item) => {
-                if let Some((property, _)) =
-                    item.split_once(':').filter(|_| item_has_important(item))
-                {
-                    let mut entry = String::new();
-                    let mut first = true;
-                    for &prelude in &open {
-                        if !is_at_rule(prelude, "layer") {
-                            if !first {
-                                entry.push(' ');
-                            }
-                            entry.push_str(prelude);
-                            first = false;
-                        }
-                    }
-                    entry.push('{');
-                    entry.push_str(property.trim());
-                    entry.push('}');
-                    found.push(entry);
-                }
-            }
-        }
-    }
+    let mut found = analyze_vocs_sheet("", css).important_decls;
     found.sort();
     found
 }
@@ -1683,16 +1842,8 @@ fn fingerprint_diff<'a>(found: &'a [String], audited: &[&'a str]) -> (Vec<&'a st
     (added, removed)
 }
 
-/// A change in the important declarations of the Vocs stylesheets the pages link: an added one
-/// may cancel a theme rule (a swap keeps the count, so the declarations themselves are compared).
-#[cfg(test)]
-fn vocs_important_violations(linked: &str) -> Vec<String> {
-    let clean = without_css_comments(linked);
-    vocs_important_violations_clean(&clean)
-}
-
-fn vocs_important_violations_clean(linked_clean: &str) -> Vec<String> {
-    let found = important_declarations_clean(linked_clean);
+fn important_violations_from_decls(mut found: Vec<String>) -> Vec<String> {
+    found.sort();
     let mut audited = AUDITED_VOCS_IMPORTANT.to_vec();
     audited.sort_unstable();
     let (added, removed) = fingerprint_diff(&found, &audited);
@@ -1704,63 +1855,19 @@ fn vocs_important_violations_clean(linked_clean: &str) -> Vec<String> {
     )]
 }
 
+/// A change in the important declarations of the Vocs stylesheets the pages link: an added one
+/// may cancel a theme rule (a swap keeps the count, so the declarations themselves are compared).
+#[cfg(test)]
+fn vocs_important_violations(linked: &str) -> Vec<String> {
+    important_violations_from_decls(analyze_vocs_sheet("", linked).important_decls)
+}
+
 /// The cascade premise for one stylesheet the pages link: every style rule of Vocs' own sheets
 /// sits in a cascade layer (see [`UNLAYERED_AT_RULES`]), so the theme's plain rules beat them; the
 /// unlayered code-group icons sheet may only style code titles.
+#[cfg(test)]
 fn sheet_cascade_violations(name: &str, css: &str) -> Vec<String> {
-    let css = without_css_comments(css);
-    let steps = css_steps(&css);
-    if name.starts_with(GROUP_ICONS_PREFIX) {
-        return steps
-            .iter()
-            .filter_map(|step| match step {
-                CssStep::Open(prelude) if !prelude.starts_with('@') => Some(*prelude),
-                _ => None,
-            })
-            .flat_map(split_selector_list)
-            .filter(|selector| {
-                let parts = compounds(selector);
-                let only = match parts.as_slice() {
-                    [(_, only)] => Some(parse_compound(only)),
-                    _ => None,
-                };
-                !only.is_some_and(|compound| {
-                    compound
-                        .attrs
-                        .iter()
-                        .any(|attr| GROUP_ICON_HOOKS.contains(attr))
-                })
-            })
-            .map(|selector| {
-                format!(
-                    "assets/{name}: `{selector}` reaches past code titles; this sheet is unlayered and linked after _root.css, so it may only style one element qualified by {GROUP_ICON_HOOKS:?}"
-                )
-            })
-            .collect();
-    }
-    let mut depth = 0_usize;
-    let mut violations = Vec::new();
-    for step in &steps {
-        let top_level = depth == 0;
-        let text = match step {
-            CssStep::Open(prelude) => {
-                depth = depth.saturating_add(1);
-                prelude
-            }
-            CssStep::Item(item) => item,
-            CssStep::Close => {
-                depth = depth.saturating_sub(1);
-                continue;
-            }
-        };
-        if top_level && !UNLAYERED_AT_RULES.iter().any(|name| is_at_rule(text, name)) {
-            let head: String = text.chars().take(80).collect();
-            violations.push(format!(
-                "assets/{name}: top-level `{head}` is outside any cascade layer, so it competes with _root.css by specificity and order instead of losing to it (the theme's premise; see the _root.css header)"
-            ));
-        }
-    }
-    violations
+    analyze_vocs_sheet(name, css).cascade_violations
 }
 
 /// Streaming extraction of top-level `"version"` string from `vocs/package.json`, skipping all
@@ -2001,6 +2108,7 @@ mod streaming_parity_tests {
 }
 
 /// The built theme asset checked against itself, the pages and Vocs' own stylesheets.
+#[cfg(test)]
 fn theme_asset_violations(
     asset: &str,
     css: &str,
@@ -2015,21 +2123,13 @@ fn theme_asset_violations(
     violations.extend(missing_hooks(css, pages, &bundle.client_hooks));
     violations.extend(missing_elements(css, pages));
     violations.extend(unconsumed_vocs_tokens(css, vocs_css));
-    let vocs_linked_clean = without_css_comments(&vocs_css.linked);
-    violations.extend(lightning_toggle_violations_clean(css, &vocs_linked_clean));
-    violations.extend(vocs_important_violations_clean(&vocs_linked_clean));
-    if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
-        violations.push(format!(
-            "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
-        ));
+    violations.extend(lightning_toggle_violations(css, &vocs_css.linked));
+    violations.extend(vocs_important_violations(&vocs_css.linked));
+    let mut needles = [false; VOCS_CSS_NEEDLES.len()];
+    for (slot, &(needle, _)) in needles.iter_mut().zip(&VOCS_CSS_NEEDLES) {
+        *slot = vocs_css.linked.contains(needle);
     }
-    for (needle, why) in VOCS_CSS_NEEDLES {
-        if !vocs_css.linked.contains(needle) {
-            violations.push(format!(
-                "Vocs' stylesheets lack `{needle}`, which the docs rely on: {why}"
-            ));
-        }
-    }
+    push_theme_tail_violations(asset, css, needles, &mut violations);
     violations
 }
 
@@ -2094,6 +2194,7 @@ impl<'a> Iterator for TagAttributes<'a> {
 }
 
 /// The value of attribute `name` in one opening tag.
+#[cfg(test)]
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     TagAttributes::new(tag)
         .find(|(found, _)| found.eq_ignore_ascii_case(name))
@@ -2101,6 +2202,7 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The `href` of every `<link rel="stylesheet">`.
+#[cfg(test)]
 fn stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
     page.named("link")
         .filter(|open| {
@@ -2427,14 +2529,27 @@ fn required_structure(
 /// Index of the `>` that ends the tag starting at `tag` (`<…`), outside single- or double-quoted
 /// attribute values (`#582` #11).
 fn tag_end(tag: &str) -> usize {
-    let mut quote: Option<u8> = None;
-    for (idx, &byte) in tag.as_bytes().iter().enumerate() {
-        match quote {
-            Some(open) if byte == open => quote = None,
-            None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
-            None if byte == b'>' => return idx,
-            Some(_) | None => {}
+    let bytes = tag.as_bytes();
+    let mut pos = 0usize;
+    while let Some(tail) = bytes.get(pos..) {
+        let Some(rel) = tail.iter().position(|&b| matches!(b, b'>' | b'"' | b'\'')) else {
+            return tag.len();
+        };
+        let idx = pos.saturating_add(rel);
+        let Some(&b) = bytes.get(idx) else {
+            return tag.len();
+        };
+        if b == b'>' {
+            return idx;
         }
+        let after = idx.saturating_add(1);
+        let Some(close_rel) = bytes
+            .get(after..)
+            .and_then(|s| s.iter().position(|&c| c == b))
+        else {
+            return tag.len();
+        };
+        pos = after.saturating_add(close_rel).saturating_add(1);
     }
     tag.len()
 }
@@ -2622,6 +2737,8 @@ fn compile_compound(
 struct CompiledStructureIndex {
     tag_ids: HashMap<String, u16>,
     attr_ids: HashMap<String, u16>,
+    tag_first_bytes: u128,
+    attr_first_bytes: u128,
     elem_by_tag: Vec<Vec<(usize, u128)>>,
     elem_other: Vec<(usize, CompiledCompound)>,
     pair_by_child_tag: Vec<Vec<(usize, CompiledCompound, u128)>>,
@@ -2630,6 +2747,28 @@ struct CompiledStructureIndex {
     any_wildcard_parent: bool,
     elems_remaining: usize,
     pairs_remaining: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ByteCase {
+    Exact,
+    AsciiLower,
+}
+
+fn ascii_first_byte_mask<'a>(keys: impl Iterator<Item = &'a str>, case: ByteCase) -> u128 {
+    let mut mask = 0u128;
+    for k in keys {
+        if let Some(&b) = k.as_bytes().first() {
+            let idx = match case {
+                ByteCase::Exact => b,
+                ByteCase::AsciiLower => b.to_ascii_lowercase(),
+            };
+            if idx < 128 {
+                mask |= 1u128 << u32::from(idx);
+            }
+        }
+    }
+    mask
 }
 
 impl CompiledStructureIndex {
@@ -2701,9 +2840,15 @@ impl CompiledStructureIndex {
             }
         }
 
+        let tag_first_bytes =
+            ascii_first_byte_mask(tag_ids.keys().map(String::as_str), ByteCase::AsciiLower);
+        let attr_first_bytes =
+            ascii_first_byte_mask(attr_ids.keys().map(String::as_str), ByteCase::AsciiLower);
         Some(Self {
             tag_ids,
             attr_ids,
+            tag_first_bytes,
+            attr_first_bytes,
             elem_by_tag,
             elem_other,
             pair_by_child_tag,
@@ -2851,6 +2996,509 @@ impl CompiledStructureIndex {
             i = i.saturating_add(1);
         }
     }
+
+    fn plan_tag(&self, name: &str, acc: &WorkerAcc) -> (u16, bool, bool, usize) {
+        if acc.elems_rem == 0 && acc.pairs_rem == 0 {
+            return (NO_TAG_ID, false, false, 0);
+        }
+        let tb = name
+            .as_bytes()
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        let tid = if tb < 128 && (self.tag_first_bytes & (1u128 << u32::from(tb))) != 0 {
+            lookup_ascii_lower(&self.tag_ids, name).unwrap_or(NO_TAG_ID)
+        } else {
+            NO_TAG_ID
+        };
+        let tu = usize::from(tid);
+        let ce = acc.elems_rem > 0
+            && ((tid != NO_TAG_ID && self.elem_by_tag.get(tu).is_some_and(|b| !b.is_empty()))
+                || !self.elem_other.is_empty());
+        let cp = acc.pairs_rem > 0
+            && !acc.open_stack.is_empty()
+            && ((tid != NO_TAG_ID
+                && self
+                    .pair_by_child_tag
+                    .get(tu)
+                    .is_some_and(|b| !b.is_empty()))
+                || !self.pair_other.is_empty());
+        let np = acc.pairs_rem > 0
+            && (self.any_wildcard_parent
+                || (tid != NO_TAG_ID && (self.parent_tag_mask & (1u128 << u32::from(tid))) != 0));
+        (
+            tid,
+            ce,
+            cp,
+            usize::from((ce || cp || np) && !self.attr_ids.is_empty()),
+        )
+    }
+
+    fn match_tag_ro(
+        &self,
+        tid: u16,
+        attr_mask: u128,
+        parent: Option<(u16, u128)>,
+        acc: &mut WorkerAcc,
+    ) {
+        let mark = |slots: &mut [bool], rem: &mut usize, idx: usize| {
+            if let Some(slot) = slots.get_mut(idx)
+                && !*slot
+            {
+                *slot = true;
+                *rem = rem.saturating_sub(1);
+            }
+        };
+        if acc.elems_rem > 0 {
+            if tid != NO_TAG_ID
+                && let Some(bucket) = self.elem_by_tag.get(usize::from(tid))
+            {
+                for &(idx, req) in bucket {
+                    if (attr_mask & req) == req {
+                        mark(&mut acc.matched_elems, &mut acc.elems_rem, idx);
+                    }
+                }
+            }
+            for &(idx, c) in &self.elem_other {
+                if c.matches(tid, attr_mask) {
+                    mark(&mut acc.matched_elems, &mut acc.elems_rem, idx);
+                }
+            }
+        }
+        if acc.pairs_rem > 0
+            && let Some((p_tid, p_attrs)) = parent
+        {
+            if tid != NO_TAG_ID
+                && let Some(bucket) = self.pair_by_child_tag.get(usize::from(tid))
+            {
+                for &(idx, pc, req) in bucket {
+                    if (attr_mask & req) == req && pc.matches(p_tid, p_attrs) {
+                        mark(&mut acc.matched_pairs, &mut acc.pairs_rem, idx);
+                    }
+                }
+            }
+            for &(idx, pc, cc) in &self.pair_other {
+                if cc.matches(tid, attr_mask) && pc.matches(p_tid, p_attrs) {
+                    mark(&mut acc.matched_pairs, &mut acc.pairs_rem, idx);
+                }
+            }
+        }
+    }
+}
+
+/// Pre-compiled immutable theme-asset hooks & DOM structure index shared across parallel HTML
+/// streaming workers.
+struct ThemePagePlan<'a> {
+    all_hooks: Vec<&'a str>,
+    hook_ids: HashMap<&'a str, usize>,
+    hook_first_bytes: u128,
+    elements_list: Vec<Compound<'a>>,
+    pairs_list: Vec<(Compound<'a>, Compound<'a>)>,
+    structure: Option<CompiledStructureIndex>,
+}
+
+impl<'a> ThemePagePlan<'a> {
+    fn new(css: &'a str) -> Self {
+        let all_hooks: Vec<&'a str> = attribute_names(css).into_iter().collect();
+        let mut hook_ids = HashMap::with_capacity(all_hooks.len());
+        for (idx, &name) in all_hooks.iter().enumerate() {
+            if !CLIENT_ONLY_HOOKS.contains(&name) {
+                hook_ids.insert(name, idx);
+            }
+        }
+        let hook_first_bytes = ascii_first_byte_mask(hook_ids.keys().copied(), ByteCase::Exact);
+        let (elements_set, pairs_set) = required_structure(css);
+        let elements_list: Vec<Compound<'a>> = elements_set.into_iter().collect();
+        let pairs_list: Vec<(Compound<'a>, Compound<'a>)> = pairs_set.into_iter().collect();
+        let structure = CompiledStructureIndex::build(&elements_list, &pairs_list);
+        Self {
+            all_hooks,
+            hook_ids,
+            hook_first_bytes,
+            elements_list,
+            pairs_list,
+            structure,
+        }
+    }
+
+    fn missing_hooks_from_scan(
+        &self,
+        hooks_seen: &[bool],
+        client_hooks: &BTreeSet<&'static str>,
+    ) -> Vec<String> {
+        self.all_hooks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &name)| {
+                if CLIENT_ONLY_HOOKS.contains(&name) {
+                    return (!client_hooks.contains(name)).then(|| {
+                        format!("`[{name}]` in the theme is client-only, but no `assets/*.js` chunk renders it (renamed by Vocs?)")
+                    });
+                }
+                (!hooks_seen.get(idx).copied().unwrap_or(false)).then(|| {
+                    format!("`[{name}]` in the theme matches no element on any page (renamed by Vocs?)")
+                })
+            })
+            .collect()
+    }
+
+    fn missing_elements_from_scan(
+        &self,
+        matched_elems: &[bool],
+        matched_pairs: &[bool],
+    ) -> Vec<String> {
+        format_missing_structure(
+            &self.elements_list,
+            matched_elems,
+            &self.pairs_list,
+            matched_pairs,
+        )
+    }
+}
+
+fn format_missing_structure(
+    elements_list: &[Compound<'_>],
+    matched_elems: &[bool],
+    pairs_list: &[(Compound<'_>, Compound<'_>)],
+    matched_pairs: &[bool],
+) -> Vec<String> {
+    elements_list
+        .iter()
+        .zip(matched_elems)
+        .filter(|&(_, &matched)| !matched)
+        .map(|(c, _)| {
+            format!("`{}` in the theme matches no element on any page (did Vocs move an attribute to another element?)", c.render())
+        })
+        .chain(
+            pairs_list
+                .iter()
+                .zip(matched_pairs)
+                .filter(|&(_, &matched)| !matched)
+                .map(|((p, c), _)| {
+                    format!("`{} > {}` in the theme matches no element on any page (did Vocs wrap the child in another element?)", p.render(), c.render())
+                }),
+        )
+        .collect()
+}
+
+fn href_matches_twin(href: &str, route: &str) -> bool {
+    if route.is_empty() {
+        href.ends_with("/index.md")
+    } else {
+        href.strip_suffix(".md")
+            .and_then(|s| s.strip_suffix(route))
+            .is_some_and(|s| s.ends_with('/'))
+    }
+}
+
+const PAGE_FLAG_STYLE: u8 = 1;
+const PAGE_FLAG_ASK_AI: u8 = 2;
+const PAGE_FLAG_COPY_AI: u8 = 4;
+const PAGE_FLAG_TWIN_OK: u8 = 8;
+
+struct PageScanState<'a> {
+    page_roots: Vec<&'a str>,
+    flags: u8,
+    shiki_unreplaced: [bool; SHIKI_REPLACEMENTS.len()],
+    spec_moved: [usize; SPEC_PROSE_HOOKS.len()],
+    twin_route: Option<&'a str>,
+    twin_hrefs: Vec<&'a str>,
+}
+
+fn record_link_attrs<'a>(
+    rel_val: &str,
+    first_href: Option<&'a str>,
+    first_type: Option<&'a str>,
+    ps: &mut PageScanState<'a>,
+    acc: &mut WorkerAcc,
+) {
+    let Some(href) = first_href else {
+        return;
+    };
+    if rel_val
+        .split_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    {
+        if let Some(r_idx) = href.find(ROOT_CSS_PREFIX)
+            && let Some(asset) = href.get(r_idx..)
+            && !ps.page_roots.contains(&asset)
+        {
+            ps.page_roots.push(asset);
+        }
+        if let Some((_, sheet)) = href.rsplit_once("assets/")
+            && !acc.linked_names.contains(sheet)
+        {
+            acc.linked_names.insert(sheet.to_owned());
+        }
+    }
+    if let Some(route) = ps.twin_route
+        && rel_val.eq_ignore_ascii_case("alternate")
+        && first_type.is_some_and(|t| t.eq_ignore_ascii_case("text/markdown"))
+    {
+        if href_matches_twin(href, route) {
+            ps.flags |= PAGE_FLAG_TWIN_OK;
+        }
+        ps.twin_hrefs.push(href);
+    }
+}
+
+fn scan_opening_tag_attrs<'a>(
+    tag: &'a str,
+    name: &str,
+    plan: Option<&ThemePagePlan<'_>>,
+    structure: Option<&CompiledStructureIndex>,
+    need_struct_attrs: usize,
+    ps: &mut PageScanState<'a>,
+    acc: &mut WorkerAcc,
+) -> u128 {
+    let is_link = name.eq_ignore_ascii_case("link");
+    let mut attr_mask = 0u128;
+    let (mut first_rel, mut first_href, mut first_type) = (None, None, None);
+    let (mut saw_style, mut any_spec, mut has_content) = (false, false, false);
+    let mut spec_matched = [false; SPEC_PROSE_HOOKS.len()];
+
+    for (attr_name, attr_val) in TagAttributes::new(tag) {
+        let fb = attr_name.as_bytes().first().copied().unwrap_or(0);
+        if is_link {
+            if first_rel.is_none()
+                && matches!(fb, b'r' | b'R')
+                && attr_name.eq_ignore_ascii_case("rel")
+            {
+                first_rel = Some(attr_val.unwrap_or(""));
+            } else if first_href.is_none()
+                && matches!(fb, b'h' | b'H')
+                && attr_name.eq_ignore_ascii_case("href")
+            {
+                first_href = attr_val;
+            } else if ps.twin_route.is_some()
+                && first_type.is_none()
+                && matches!(fb, b't' | b'T')
+                && attr_name.eq_ignore_ascii_case("type")
+            {
+                first_type = attr_val;
+            }
+        }
+        if matches!(fb, b'd' | b'D') {
+            if (ps.flags & PAGE_FLAG_ASK_AI) == 0
+                && attr_name
+                    .get(..13)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("data-v-ask-ai"))
+            {
+                ps.flags |= PAGE_FLAG_ASK_AI;
+            }
+            if (ps.flags & PAGE_FLAG_COPY_AI) == 0
+                && attr_name
+                    .get(..18)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("data-v-copy-for-ai"))
+            {
+                ps.flags |= PAGE_FLAG_COPY_AI;
+            }
+            if attr_name.eq_ignore_ascii_case("data-v-content") {
+                has_content = true;
+            }
+            for (slot, hook) in spec_matched.iter_mut().zip(SPEC_PROSE_HOOKS) {
+                if attr_name.eq_ignore_ascii_case(hook) {
+                    *slot = true;
+                    any_spec = true;
+                }
+            }
+        } else if !saw_style && matches!(fb, b's' | b'S') && attr_name.eq_ignore_ascii_case("style")
+        {
+            saw_style = true;
+            if let Some(style) = attr_val {
+                check_shiki_style(style, &mut ps.shiki_unreplaced, &mut acc.shiki_found);
+            }
+        }
+        if acc.hooks_rem > 0
+            && fb < 128
+            && let Some(p) = plan
+            && (p.hook_first_bytes & (1u128 << u32::from(fb))) != 0
+            && let Some(&h_idx) = p.hook_ids.get(attr_name)
+            && let Some(slot) = acc.hooks_seen.get_mut(h_idx)
+            && !*slot
+        {
+            *slot = true;
+            acc.hooks_rem = acc.hooks_rem.saturating_sub(1);
+        }
+        if need_struct_attrs != 0
+            && let Some(s) = structure
+        {
+            let lfb = fb.to_ascii_lowercase();
+            if lfb < 128
+                && (s.attr_first_bytes & (1u128 << u32::from(lfb))) != 0
+                && let Some(bit) = lookup_ascii_lower(&s.attr_ids, attr_name)
+            {
+                attr_mask |= 1u128 << u32::from(bit);
+            }
+        }
+    }
+
+    if is_link && let Some(rel_val) = first_rel {
+        record_link_attrs(rel_val, first_href, first_type, ps, acc);
+    }
+    if any_spec {
+        let is_valid = has_content && name.eq_ignore_ascii_case("div");
+        for (i, &hit) in spec_matched.iter().enumerate() {
+            if hit {
+                if let Some(s) = acc.spec_seen.get_mut(i) {
+                    *s = true;
+                }
+                if !is_valid && let Some(m) = ps.spec_moved.get_mut(i) {
+                    *m = m.saturating_add(1);
+                }
+            }
+        }
+    }
+    attr_mask
+}
+
+fn finish_page_scan(
+    idx: usize,
+    rel: &str,
+    ps: &PageScanState<'_>,
+    acc: &mut WorkerAcc,
+) -> HtmlPageResult {
+    let mut page_vios = Vec::new();
+    match ps.page_roots.as_slice() {
+        [] => page_vios.push(format!(
+            "{rel}: no `{ROOT_CSS_PREFIX}*.css` stylesheet (is docs/pages/_root.css missing?)"
+        )),
+        [asset] => {
+            if !acc.root_assets.contains(*asset) {
+                acc.root_assets.insert((*asset).to_owned());
+            }
+        }
+        several => {
+            let sorted: BTreeSet<&str> = several.iter().copied().collect();
+            page_vios.push(format!(
+                "{rel}: links several `_root` stylesheets: {sorted:?}"
+            ));
+        }
+    }
+    if (ps.flags & PAGE_FLAG_STYLE) != 0 {
+        page_vios.push(format!(
+            "{rel}: has a `<style>` element; the theme ships only as the `_root` asset"
+        ));
+    }
+    if (ps.flags & PAGE_FLAG_ASK_AI) != 0 {
+        page_vios.push(format!(
+            "{rel}: renders Ask AI (`data-v-ask-ai`); every page must set `showAskAi: false`"
+        ));
+    }
+    if (ps.flags & PAGE_FLAG_COPY_AI) != 0 {
+        page_vios.push(format!("{rel}: renders Copy page for AI (`data-v-copy-for-ai`); every page must set `showAskAi: false`"));
+    }
+    for (hit, rep) in ps.shiki_unreplaced.into_iter().zip(&SHIKI_REPLACEMENTS) {
+        if hit {
+            page_vios.push(format!(
+                "{rel}: has `{}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
+                rep.from_decl
+            ));
+        }
+    }
+    let twin_vio = ps.twin_route.and_then(|route| {
+        ((ps.flags & PAGE_FLAG_TWIN_OK) == 0).then(|| {
+            let twin = if route.is_empty() {
+                String::from("/index.md")
+            } else {
+                format!("/{route}.md")
+            };
+            format!(
+                "{rel}: links its Markdown twin as {:?}, not `…{twin}`; the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx (markdownHref) builds `…{twin}` and would 404",
+                ps.twin_hrefs
+            )
+        })
+    });
+    HtmlPageResult {
+        idx,
+        page_vios,
+        twin_vio,
+        spec_moved: ps.spec_moved,
+    }
+}
+
+/// Streams `html` in one zero-`Vec<Element>` pass, checking page rules, linked sheets,
+/// Markdown twin href, spec prose, Shiki replacements, theme hooks, and DOM structure together.
+fn scan_one_html_streaming(
+    idx: usize,
+    rel: &str,
+    html: &str,
+    plan: Option<&ThemePagePlan<'_>>,
+    acc: &mut WorkerAcc,
+) -> HtmlPageResult {
+    acc.open_stack.clear();
+    let twin_route = (!PAGES_WITHOUT_SOURCE
+        .iter()
+        .any(|skip| rel.starts_with(skip)))
+    .then(|| {
+        rel.strip_suffix("index.html")
+            .map(|r| r.trim_end_matches('/'))
+    })
+    .flatten();
+    let mut ps = PageScanState {
+        page_roots: Vec::with_capacity(2),
+        flags: 0,
+        shiki_unreplaced: [false; SHIKI_REPLACEMENTS.len()],
+        spec_moved: [0usize; SPEC_PROSE_HOOKS.len()],
+        twin_route,
+        twin_hrefs: Vec::new(),
+    };
+    let structure = plan.and_then(|p| p.structure.as_ref());
+    let mut pos = 0_usize;
+
+    while let Some(offset) = html.get(pos..).and_then(|rest| rest.find('<')) {
+        let at = pos.saturating_add(offset);
+        let rest = html.get(at..).unwrap_or("");
+        if rest.starts_with("<!--") {
+            pos = rest
+                .find("-->")
+                .map_or(html.len(), |end| at.saturating_add(end).saturating_add(3));
+        } else if let Some(closing) = rest.strip_prefix("</") {
+            let name = element_name(closing);
+            if let Some(depth) = acc.open_stack.iter().rposition(|&(ns, ne, _, _)| {
+                html.get(ns..ne)
+                    .is_some_and(|open| open.eq_ignore_ascii_case(name))
+            }) {
+                acc.open_stack.truncate(depth);
+            }
+            pos = at.saturating_add(tag_end(rest)).saturating_add(1);
+        } else if rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
+            let end = tag_end(rest);
+            let tag = rest.get(..end).unwrap_or(rest);
+            let name_start = at.saturating_add(1);
+            let name = element_name(rest.get(1..).unwrap_or(""));
+            let name_end = name_start.saturating_add(name.len());
+            if name.eq_ignore_ascii_case("style") {
+                ps.flags |= PAGE_FLAG_STYLE;
+            }
+            let (tid, check_elem, check_pair, need_attrs) =
+                structure.map_or((NO_TAG_ID, false, false, 0), |s| s.plan_tag(name, acc));
+            let attr_mask = if tag.len() > name.len().saturating_add(1) {
+                scan_opening_tag_attrs(tag, name, plan, structure, need_attrs, &mut ps, acc)
+            } else {
+                0u128
+            };
+            if (check_elem || check_pair)
+                && let Some(s) = structure
+            {
+                let parent = acc.open_stack.last().map(|&(_, _, pt, pa)| (pt, pa));
+                s.match_tag_ro(tid, attr_mask, parent, acc);
+            }
+            pos = at.saturating_add(end).saturating_add(1);
+            if is_raw_text_element(name) {
+                pos = html
+                    .get(pos..)
+                    .and_then(|body| find_raw_text_end_tag(body, name))
+                    .map_or(html.len(), |found| pos.saturating_add(found));
+            } else if !(tag.ends_with('/') || is_void_element(name)) {
+                acc.open_stack.push((name_start, name_end, tid, attr_mask));
+            }
+        } else {
+            pos = at.saturating_add(1);
+        }
+    }
+    finish_page_scan(idx, rel, &ps, acc)
 }
 
 fn missing_elements_direct(
@@ -2920,30 +3568,7 @@ fn missing_elements(css: &str, pages: &[ParsedPage<'_>]) -> Vec<String> {
         );
     }
 
-    elements_list
-        .into_iter()
-        .zip(matched_elems)
-        .filter(|&(_, matched)| !matched)
-        .map(|(compound, _)| {
-            format!(
-                "`{}` in the theme matches no element on any page (did Vocs move an attribute to another element?)",
-                compound.render()
-            )
-        })
-        .chain(
-            pairs_list
-                .into_iter()
-                .zip(matched_pairs)
-                .filter(|&(_, matched)| !matched)
-                .map(|((parent, child), _)| {
-                    format!(
-                        "`{} > {}` in the theme matches no element on any page (did Vocs wrap the child in another element?)",
-                        parent.render(),
-                        child.render()
-                    )
-                }),
-        )
-        .collect()
+    format_missing_structure(&elements_list, &matched_elems, &pairs_list, &matched_pairs)
 }
 
 /// Collects every `--vocs-*` token name read as `var(--vocs-...)` or `var(--vocs-...,` in one
@@ -2962,10 +3587,11 @@ fn collect_read_vocs_tokens(readers: &str) -> HashSet<&str> {
     read
 }
 
-/// Every `--vocs-*` token the theme sets that the Vocs stylesheets the pages link never read (for
-/// a [`LAZY_CSS_TOKENS`] entry: that no Vocs stylesheet reads): the mapping would silently stop
-/// applying after a Vocs rename. The theme asset itself never counts as a reader.
-fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
+fn unconsumed_vocs_tokens_from_sets(
+    css: &str,
+    read_linked: &HashSet<String>,
+    read_unlinked: &HashSet<String>,
+) -> Vec<String> {
     let declared: BTreeSet<&str> = css
         .match_indices("--vocs-")
         .filter_map(|(idx, _)| {
@@ -2977,18 +3603,13 @@ fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
     if declared.is_empty() {
         return Vec::new();
     }
-    let mut read_linked: Option<HashSet<&str>> = None;
-    let mut read_all: Option<HashSet<&str>> = None;
     declared
         .into_iter()
         .filter_map(|name| {
             let lazy = LAZY_CSS_TOKENS.iter().find(|(token, _)| *token == name);
-            let readers = if lazy.is_some() {
-                read_all.get_or_insert_with(|| collect_read_vocs_tokens(&vocs_css.all))
-            } else {
-                read_linked.get_or_insert_with(|| collect_read_vocs_tokens(&vocs_css.linked))
-            };
-            (!readers.contains(name)).then(|| match lazy {
+            let found = read_linked.contains(name)
+                || (lazy.is_some() && read_unlinked.contains(name));
+            (!found).then(|| match lazy {
                 Some((_, where_)) => format!(
                     "`{name}` is set by the theme for {where_}, but no Vocs stylesheet reads it any more (renamed by Vocs?)"
                 ),
@@ -2998,6 +3619,22 @@ fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// Every `--vocs-*` token the theme sets that the Vocs stylesheets the pages link never read (for
+/// a [`LAZY_CSS_TOKENS`] entry: that no Vocs stylesheet reads): the mapping would silently stop
+/// applying after a Vocs rename. The theme asset itself never counts as a reader.
+#[cfg(test)]
+fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
+    let read_linked: HashSet<String> = collect_read_vocs_tokens(&vocs_css.linked)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let read_all: HashSet<String> = collect_read_vocs_tokens(&vocs_css.all)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    unconsumed_vocs_tokens_from_sets(css, &read_linked, &read_all)
 }
 
 /// The built theme asset's own checks.
@@ -4078,5 +4715,188 @@ mod tests {
             })
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    fn build_audited_index_css() -> String {
+        let mut index_css = format!("@layer base{{\n{VOCS_TOGGLES}\n{}\n", audited_importants());
+        for &(needle, _) in &super::VOCS_CSS_NEEDLES {
+            if needle.starts_with('[') {
+                let _ = writeln!(index_css, "{needle}{{color:var(--vocs-color_link)}}");
+            } else {
+                let _ = writeln!(index_css, "@media {needle}{{body{{margin:0}}}}");
+            }
+        }
+        index_css.push_str("}\n");
+        index_css
+    }
+
+    fn write_clean_contract_fixture(dist: &std::path::Path, vocs_pkg: &std::path::Path) -> String {
+        use std::fs;
+        let assets = dist.join("assets");
+        let md_dir = assets.join("md");
+        for dir in [
+            md_dir.clone(),
+            dist.join("guides/intro"),
+            dist.join("rustdoc"),
+            vocs_pkg.join("dist/internal"),
+            vocs_pkg.join("dist/react/internal"),
+        ] {
+            fs::create_dir_all(dir).expect("create fixture dir");
+        }
+        fs::write(
+            vocs_pkg.join("package.json"),
+            format!(
+                r#"{{"name":"vocs","version":"{}"}}"#,
+                super::AUDITED_VOCS_VERSION
+            ),
+        )
+        .expect("write package.json");
+        for &(rel, needle, _) in &super::SLOT_WIRING {
+            fs::write(vocs_pkg.join(rel), format!("// {needle}\n")).expect("write slot file");
+        }
+        let lazy_tok = super::LAZY_CSS_TOKENS[0].0;
+        let root_css = format!(
+            ":root{{--gl-glacier:var(--lightningcss-light,#111)var(--lightningcss-dark,#eee);\
+            --gl-cta-bg:#222;--vocs-color_link:#333;{lazy_tok}:#444}}\
+            article[data-v-content]{{color:var(--gl-glacier)}}\
+            ul[data-v-list]>li[data-v-item]{{margin:0}}\
+            [data-v-openapi-placeholder]{{opacity:.5}}\
+            .hpm-outline-link{{color:var(--gl-glacier)}}"
+        );
+        let index_css = build_audited_index_css();
+        fs::write(assets.join("_root-1111.css"), &root_css).expect("write root css");
+        fs::write(assets.join("index-aaaa.css"), &index_css).expect("write index css");
+        fs::write(
+            assets.join("vocs-group-icons-bbbb.css"),
+            "[data-v-code-title]{color: inherit}",
+        )
+        .expect("write group icons css");
+        fs::write(
+            assets.join("playground-modal-cccc.css"),
+            format!(".pg{{background: var({lazy_tok})}}"),
+        )
+        .expect("write lazy css");
+        fs::write(
+            assets.join("_slots-dddd.js"),
+            format!(
+                "export const s=\"{} {}\";",
+                super::OUTLINE_FOOTER_TEXT,
+                super::OUTLINE_LINK_CLASS
+            ),
+        )
+        .expect("write slots js");
+        fs::write(
+            assets.join("chunk-eeee.js"),
+            r#"const k="data-v-openapi-placeholder";"#,
+        )
+        .expect("write chunk js");
+        fs::write(
+            assets.join("search-index-ffff.json"),
+            r#"{"documentIds":{"0":"/guides/intro"}}"#,
+        )
+        .expect("write search index");
+
+        let mut shiki_spans = String::new();
+        for r in &super::SHIKI_REPLACEMENTS {
+            let _ = write!(shiki_spans, r#"<span style="{}">x</span>"#, r.to_decl);
+        }
+        let head = concat!(
+            "<head>",
+            r#"<link rel="stylesheet" href="/assets/index-aaaa.css"/>"#,
+            r#"<link rel="stylesheet" href="/assets/vocs-group-icons-bbbb.css"/>"#,
+            r#"<link rel="stylesheet" href="/assets/_root-1111.css"/>"#,
+            r#"<link rel="alternate" type="text/markdown" href="/index.md"/>"#,
+            "</head>",
+        );
+        let page0 = format!(
+            "<!doctype html><html>{head}<body>\
+             <article data-v-content><ul data-v-list><li data-v-item>ok</li></ul>\
+             <div data-v-content data-v-openapi-prose>p</div>\
+             <div data-v-content data-v-openapi-property-description>d</div>\
+             {shiki_spans}</article></body></html>"
+        );
+        let page1 = "<!doctype html><html><head>\
+             <link rel=\"stylesheet\" href=\"/assets/index-aaaa.css\"/>\
+             <link rel=\"stylesheet\" href=\"/assets/_root-1111.css\"/>\
+             <link rel=\"alternate\" type=\"text/markdown\" href=\"/guides/intro.md\"/>\
+             </head><body><article data-v-content><p>hi</p></article></body></html>";
+        fs::write(dist.join("index.html"), &page0).expect("write index.html");
+        fs::write(dist.join("guides/intro/index.html"), page1).expect("write guide html");
+        fs::write(dist.join("rustdoc/index.html"), "<style>ignored</style>")
+            .expect("write rustdoc html");
+        fs::write(md_dir.join("intro.md"), "# Intro\n\nClean.\n").expect("write md");
+        fs::write(dist.join("llms.txt"), "# Docs\n").expect("write llms.txt");
+        index_css
+    }
+
+    #[test]
+    fn assert_built_site_streaming_unified_pool_clean_violations_and_fallbacks() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!(
+            "hpm-contract-streaming-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dist = base.join("public");
+        let vocs_pkg = base.join("vocs_pkg");
+        let assets = dist.join("assets");
+        let md_dir = assets.join("md");
+        let index_css = write_clean_contract_fixture(&dist, &vocs_pkg);
+
+        // 1. Clean site passes.
+        assert_eq!(
+            super::assert_built_site(&dist, &vocs_pkg).expect("clean site passes"),
+            "2 pages, theme contract held"
+        );
+
+        // 2. Non-unique `_root-*.css` in assets/ triggers non-precompiled fallback & still passes!
+        fs::write(assets.join("_root-stale.css"), "body{}").expect("write stale root");
+        assert_eq!(
+            super::assert_built_site(&dist, &vocs_pkg).expect("fallback path passes"),
+            "2 pages, theme contract held"
+        );
+        fs::remove_file(assets.join("_root-stale.css")).expect("remove stale root");
+
+        // 3. Multi-violation site catches page, twin, JSX, cascade, search-index, hook, structure.
+        fs::write(
+            dist.join("guides/intro/index.html"),
+            format!(
+                "<!doctype html><html><head>\
+                 <link rel=\"stylesheet\" href=\"/assets/index-aaaa.css\"/>\
+                 <link rel=\"stylesheet\" href=\"/assets/_root-1111.css\"/>\
+                 <link rel=\"alternate\" type=\"text/markdown\" href=\"/wrong.md\"/>\
+                 <style>.x{{}}</style></head><body>\
+                 <span data-v-ask-ai style=\"{}\"></span>\
+                 <section data-v-openapi-prose>moved</section></body></html>",
+                super::SHIKI_REPLACEMENTS[0].from_decl
+            ),
+        )
+        .expect("write broken guide");
+        fs::write(md_dir.join("intro.md"), "<div className=\"leak\"/>").expect("write leaky md");
+        fs::write(
+            assets.join("search-index-ffff.json"),
+            r#"{"documentIds":{"0":"api/overview.mdx#top"}}"#,
+        )
+        .expect("write broken search index");
+        fs::write(
+            assets.join("index-aaaa.css"),
+            format!("{index_css}\n.unlayered{{color:red}}"),
+        )
+        .expect("write unlayered css");
+        let err = super::assert_built_site(&dist, &vocs_pkg).expect_err("broken site must fail");
+        for needle in [
+            "has a `<style>` element",
+            "renders Ask AI",
+            "codeHighlight.colorReplacements",
+            "links its Markdown twin",
+            "carries JSX",
+            "outside any cascade layer",
+            "no longer a `div[data-v-content]`",
+            "indexes an OpenAPI override page",
+        ] {
+            assert!(err.contains(needle), "missing `{needle}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

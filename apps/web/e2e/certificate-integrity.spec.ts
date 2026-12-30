@@ -121,6 +121,40 @@ test("a cached download is withdrawn when the server clock advances ahead of the
   expect(downloads).toHaveLength(1);
 });
 
+test("copy feedback follows the last selected transaction and field", async ({ page }) => {
+  await page.clock.install({ time: new Date((FROZEN_UNIX_SECS - 60) * 1000) });
+  await page.clock.pauseAt(new Date(FROZEN_ISO));
+  await installFixtureRoutes(page);
+  await page.context().grantPermissions(["clipboard-write", "clipboard-read"]);
+  const response = buildUnsignedExecuteFixture();
+  const txs = response.unsigned_tx as Wire[];
+  txs.push({ ...txs[0], tx_index: 1, nonce: Number(txs[0]?.nonce) + 1 });
+  await page.route("**/api/hpm/v1/execute", route => route.fulfill({ json: response }));
+  await page.goto("/");
+  await Promise.all([page.waitForEvent("download"), page.getByTestId("download-unsigned-btn").click()]);
+
+  const rows = page.getByTestId("sealed-tx-summary");
+  const hashes = rows.getByTestId("sealed-eip1559-hash");
+  const copied = rows.getByRole("button", { name: "Copied" });
+  await expect(hashes).toHaveText([/^0x[0-9a-f]{64}$/, /^0x[0-9a-f]{64}$/]);
+  expect(await hashes.first().textContent()).not.toBe(await hashes.last().textContent());
+  const second = rows.last();
+  for (const field of [hashes.first(), hashes.last(), second.getByTestId("sealed-tx-to"), second.getByTestId("sealed-tx-from")]) {
+    const text = await field.textContent();
+    await expect(field).toHaveAttribute("aria-label", new RegExp(`${text}$`));
+    const button = field.locator("..").getByRole("button");
+    await button.click();
+    await expect(button).toHaveAccessibleName("Copied");
+    await expect(copied).toHaveCount(1);
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+  }
+
+  await page.clock.fastForward(2_000);
+  await expect(copied).toHaveCount(0);
+  await page.clock.fastForward(120_000);
+  await expect(rows).toHaveCount(0);
+});
+
 const NEWER_EXECUTION = "0x" + "ab".repeat(32);
 /** A second simulation, just as signable as the first. */
 const newerReview = () => {

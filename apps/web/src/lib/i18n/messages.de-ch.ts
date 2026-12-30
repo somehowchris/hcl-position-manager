@@ -3,8 +3,8 @@
  *
  * 100% authentic Swiss-German financial terminology (zero leftover English labels,
  * matching verdict & CTA verbs, U+2011 non-breaking EIP‑1559 hyphens).
- * Dynamically imported ONLY when `locale === "de-CH"` so the default `/layout` bundle
- * carries zero `de-CH` payload.
+ * Dynamically imported for de-CH or when opening the locale picker.
+ * The default layout bundle carries no de-CH payload.
  */
 
 import { FLEET_HISTORY_DE } from "@/lib/i18n/catalog/fleet-history.de-ch";

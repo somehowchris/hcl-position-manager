@@ -2,6 +2,31 @@ package dev.hpm.glacier.ui
 
 import dev.hpm.glacier.bridge.FleetPositionRow
 
+private const val SEARCH_LIMIT = 5
+
+/**
+ * Search one immutable Fleet snapshot. Fewer than five hits means the search exhausted the list.
+ * Keep that prefix while typing or correcting its suffix. A longer ASCII query can only drop hits.
+ * Unicode queries use the full search because lowercasing can depend on adjacent characters.
+ */
+internal class PositionSearch(private val positions: List<FleetPositionRow>) {
+    private var complete: Pair<String, List<FleetPositionRow>>? = null
+
+    fun find(queryTrimmed: String): List<FleetPositionRow> {
+        val cached = complete
+        if (cached != null && queryTrimmed.startsWith(cached.first) && isAllAscii(queryTrimmed)) {
+            return findTopMatchingPositions(cached.second, queryTrimmed)
+        }
+        val hits = findTopMatchingPositions(positions, queryTrimmed)
+        complete = if (hits.size < SEARCH_LIMIT && queryTrimmed.isNotEmpty() && isAllAscii(queryTrimmed)) {
+            queryTrimmed to hits
+        } else {
+            null
+        }
+        return hits
+    }
+}
+
 /**
  * Early-exit `O(limit)` position search for `SearchAndSettingsSheet`:
  * avoids full-fleet `.filter { ... }.take(limit)` list materialization and eliminates
@@ -11,7 +36,7 @@ import dev.hpm.glacier.bridge.FleetPositionRow
 internal fun findTopMatchingPositions(
     positions: List<FleetPositionRow>,
     queryTrimmed: String,
-    limit: Int = 5,
+    limit: Int = SEARCH_LIMIT,
 ): List<FleetPositionRow> {
     if (queryTrimmed.isEmpty() || positions.isEmpty() || limit <= 0) {
         return emptyList()

@@ -15,6 +15,181 @@ use crate::image_io::{PixelRect, Rgba, RgbaImage, unit_f64_to_u8};
 /// Maximum theoretical YIQ squared perceptual distance (Kotsarenko & Ramos, 2010).
 const MAX_YIQ_DELTA: f64 = 35_215.0;
 
+/// Certified `f32` quadratic YIQ coefficients (`A..F`) with proven worst-case error
+/// `< 0.025` against `f64` [`yiq_delta_squared_raw`] across all `256^6` opaque RGB pairs.
+const YIQ_F32_A: f32 = 0.160_096_07;
+const YIQ_F32_B: f32 = 0.249_814_7;
+const YIQ_F32_C: f32 = 0.056_532_124;
+const YIQ_F32_D: f32 = 0.036_225_63;
+const YIQ_F32_E: f32 = -0.054_354_165;
+const YIQ_F32_F: f32 = 0.056_985_66;
+/// Conservative safety margin (`0.5` YIQ^2 >> `0.0625 + 0.025` quantization + rounding bound).
+const YIQ_F32_MARGIN: f32 = 0.5;
+const ALPHA_MASK_128: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time LUT construction with loop index strictly bounded by 256"
+)]
+const fn make_luma_lut(coeff: f64) -> [f64; 256] {
+    let mut table = [0.0_f64; 256];
+    let (mut i, mut f) = (0_usize, 0.0_f64);
+    while i < 256 {
+        table[i] = coeff * f;
+        f += 1.0;
+        i += 1;
+    }
+    table
+}
+
+const LUMA_R: [f64; 256] = make_luma_lut(0.298_895_31);
+const LUMA_G: [f64; 256] = make_luma_lut(0.586_622_47);
+const LUMA_B: [f64; 256] = make_luma_lut(0.114_482_23);
+
+enum ScopedTask<'scope, T> {
+    Spawned(thread::ScopedJoinHandle<'scope, T>),
+    Inline(T),
+}
+
+impl<T> ScopedTask<'_, T> {
+    fn join_ok(self) -> Option<T> {
+        match self {
+            Self::Spawned(handle) => handle.join().ok(),
+            Self::Inline(value) => Some(value),
+        }
+    }
+}
+
+fn spawn_scoped_copy<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    job: F,
+) -> ScopedTask<'scope, T>
+where
+    F: FnOnce() -> T + Copy + Send + 'scope,
+    T: Send + 'scope,
+{
+    thread::Builder::new()
+        .spawn_scoped(scope, job)
+        .map_or_else(|_| ScopedTask::Inline(job()), ScopedTask::Spawned)
+}
+
+/// Converts a non-negative `f64` in `[0.0, MAX_YIQ_DELTA]` into an exact `f32` within `1/16`
+/// without `as` casts.
+fn yiq_f64_to_f32_approx(v: f64) -> Option<f32> {
+    if !v.is_finite() || !(0.0..=MAX_YIQ_DELTA).contains(&v) {
+        return None;
+    }
+    let bits = (v * 16.0).floor().to_bits();
+    if bits == 0 {
+        return Some(0.0);
+    }
+    let exp = i32::try_from((bits >> 52) & 0x7ff)
+        .ok()?
+        .checked_sub(1023)?;
+    if exp < 0 {
+        return Some(0.0);
+    }
+    let shift = u32::try_from(52_i32.checked_sub(exp)?).ok()?;
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    let q = u32::try_from(mantissa >> shift).ok()?;
+    let hi = f32::from(u16::try_from(q >> 16).ok()?);
+    let lo = f32::from(u16::try_from(q & 0xffff).ok()?);
+    Some((hi * 65_536.0_f32 + lo) * 0.0625_f32)
+}
+
+/// Certified `f32` interval `[lo, hi]` around `yiq_sq_limit`:
+/// `q < lo` guarantees `<= yiq_sq_limit`; `q > hi` guarantees `> yiq_sq_limit`;
+/// interior `[lo..=hi]` delegates to exact `f64` [`yiq_delta_squared_raw`].
+#[derive(Clone, Copy)]
+struct YiqFastBounds {
+    lo: f32,
+    hi: f32,
+}
+
+impl YiqFastBounds {
+    fn from_sq_limit(yiq_sq_limit: f64) -> Option<Self> {
+        let approx = yiq_f64_to_f32_approx(yiq_sq_limit)?;
+        Some(Self {
+            lo: approx - YIQ_F32_MARGIN,
+            hi: approx + YIQ_F32_MARGIN,
+        })
+    }
+}
+
+#[inline]
+fn yiq_opaque_f32(left: [u8; 4], right: [u8; 4]) -> f32 {
+    let dr = f32::from(i16::from(left[0]) - i16::from(right[0]));
+    let dg = f32::from(i16::from(left[1]) - i16::from(right[1]));
+    let db = f32::from(i16::from(left[2]) - i16::from(right[2]));
+    (YIQ_F32_A * dr * dr + YIQ_F32_B * dg * dg + YIQ_F32_C * db * db)
+        + (YIQ_F32_D * dr * dg + YIQ_F32_E * dr * db + YIQ_F32_F * dg * db)
+}
+
+/// 4-wide `SoA` opaque YIQ quadratic form designed to auto-vectorize cleanly to SSE2 `mulps`/`addps`.
+#[inline]
+fn yiq_opaque_4x_f32(lb: &[u8; 16], rb: &[u8; 16]) -> [f32; 4] {
+    let &[
+        lr0,
+        lg0,
+        lb0,
+        _,
+        lr1,
+        lg1,
+        lb1,
+        _,
+        lr2,
+        lg2,
+        lb2,
+        _,
+        lr3,
+        lg3,
+        lb3,
+        _,
+    ] = lb;
+    let &[
+        rr0,
+        rg0,
+        rb0,
+        _,
+        rr1,
+        rg1,
+        rb1,
+        _,
+        rr2,
+        rg2,
+        rb2,
+        _,
+        rr3,
+        rg3,
+        rb3,
+        _,
+    ] = rb;
+    let dr = [
+        f32::from(i16::from(lr0) - i16::from(rr0)),
+        f32::from(i16::from(lr1) - i16::from(rr1)),
+        f32::from(i16::from(lr2) - i16::from(rr2)),
+        f32::from(i16::from(lr3) - i16::from(rr3)),
+    ];
+    let dg = [
+        f32::from(i16::from(lg0) - i16::from(rg0)),
+        f32::from(i16::from(lg1) - i16::from(rg1)),
+        f32::from(i16::from(lg2) - i16::from(rg2)),
+        f32::from(i16::from(lg3) - i16::from(rg3)),
+    ];
+    let db = [
+        f32::from(i16::from(lb0) - i16::from(rb0)),
+        f32::from(i16::from(lb1) - i16::from(rb1)),
+        f32::from(i16::from(lb2) - i16::from(rb2)),
+        f32::from(i16::from(lb3) - i16::from(rb3)),
+    ];
+    let mut out = [0.0_f32; 4];
+    for (((&r, &g), &b), dst) in dr.iter().zip(dg.iter()).zip(db.iter()).zip(out.iter_mut()) {
+        *dst = (YIQ_F32_A * r * r + YIQ_F32_B * g * g + YIQ_F32_C * b * b)
+            + (YIQ_F32_D * r * g + YIQ_F32_E * r * b + YIQ_F32_F * g * b);
+    }
+    out
+}
+
 /// Padding fill color used when baseline and actual dimensions differ.
 const PAD_BG: Rgba = Rgba::rgb(24, 18, 28);
 
@@ -266,77 +441,309 @@ fn join_png_thread<T>(
 /// or side-by-side composites.
 #[must_use]
 pub fn compute_diff_ratio_fast(left: &RgbaImage, right: &RgbaImage, yiq_threshold: f64) -> f64 {
-    let lw = left.width();
-    let lh = left.height();
-    let rw = right.width();
-    let rh = right.height();
-    let width = lw.max(rw);
-    let height = lh.max(rh);
+    let (lw, lh, rw, rh) = (left.width(), left.height(), right.width(), right.height());
+    let (width, height) = (lw.max(rw), lh.max(rh));
     let compared_pixels = width.saturating_mul(height);
     if compared_pixels == 0 {
         return 0.0;
     }
 
     let yiq_sq_limit = MAX_YIQ_DELTA * yiq_threshold * yiq_threshold;
+    let fast_bounds = YiqFastBounds::from_sq_limit(yiq_sq_limit);
 
     if lw == rw && lh == rh {
-        if left.as_bytes() == right.as_bytes() {
+        let (l_bytes, r_bytes) = (left.as_bytes(), right.as_bytes());
+        if l_bytes == r_bytes {
             return 0.0;
         }
         let Some(row_bytes) = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)) else {
             return 0.0;
         };
-        let mut diff_pixels: u32 = 0;
-        for (l_row, r_row) in left
-            .as_bytes()
-            .chunks_exact(row_bytes)
-            .zip(right.as_bytes().chunks_exact(row_bytes))
-        {
-            if l_row == r_row {
-                continue;
-            }
-            for (&lp, &rp) in l_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(r_row.as_chunks::<4>().0.iter())
-            {
-                if lp == rp {
-                    continue;
+        let total_rows = usize::try_from(height).unwrap_or(0);
+        let workers = diff_worker_count(width, height, total_rows);
+        let strip_bytes = total_rows
+            .div_ceil(workers.max(1))
+            .saturating_mul(row_bytes);
+        let diff_pixels = if workers <= 1 || strip_bytes == 0 {
+            count_diff_bytes_strip(l_bytes, r_bytes, row_bytes, yiq_sq_limit, fast_bounds)
+        } else {
+            thread::scope(|scope| {
+                let mut tasks = Vec::with_capacity(workers);
+                let mut pending: Option<(&[u8], &[u8])> = None;
+                for pair in l_bytes.chunks(strip_bytes).zip(r_bytes.chunks(strip_bytes)) {
+                    if let Some((ls, rs)) = pending.replace(pair) {
+                        tasks.push(spawn_scoped_copy(scope, move || {
+                            count_diff_bytes_strip(ls, rs, row_bytes, yiq_sq_limit, fast_bounds)
+                        }));
+                    }
                 }
-                let [lr, lg, lb, la] = lp;
-                let [rr, rg, rb, ra] = rp;
-                if yiq_delta_squared(Rgba::new(lr, lg, lb, la), Rgba::new(rr, rg, rb, ra))
-                    > yiq_sq_limit
-                {
-                    diff_pixels = diff_pixels.saturating_add(1);
+                let mut total = pending.map_or(0_u32, |(ls, rs)| {
+                    count_diff_bytes_strip(ls, rs, row_bytes, yiq_sq_limit, fast_bounds)
+                });
+                for task in tasks {
+                    total = total.saturating_add(task.join_ok().unwrap_or(0));
                 }
-            }
-        }
+                total
+            })
+        };
         return f64::from(diff_pixels) / f64::from(compared_pixels);
     }
 
-    compute_diff_ratio_mismatched(left, right, yiq_sq_limit, compared_pixels)
+    compute_diff_ratio_mismatched(left, right, yiq_sq_limit, fast_bounds, compared_pixels)
+}
+
+#[inline]
+fn fast_is_diff(
+    lp: [u8; 4],
+    rp: [u8; 4],
+    yiq_sq_limit: f64,
+    bounds: Option<YiqFastBounds>,
+) -> bool {
+    if lp == rp {
+        return false;
+    }
+    if let Some(b) = bounds
+        && lp[3] == 255
+        && rp[3] == 255
+    {
+        let q = yiq_opaque_f32(lp, rp);
+        if q > b.hi {
+            return true;
+        }
+        if q < b.lo {
+            return false;
+        }
+    }
+    yiq_delta_squared_raw(lp, rp) > yiq_sq_limit
+}
+
+#[inline]
+fn count_diff_row_fast(
+    l_row: &[u8],
+    r_row: &[u8],
+    yiq_sq_limit: f64,
+    fast_bounds: Option<YiqFastBounds>,
+) -> u32 {
+    if l_row == r_row {
+        return 0;
+    }
+    let mut diff_pixels: u32 = 0;
+    let (l_blocks, l_tail) = l_row.as_chunks::<16>();
+    let (r_blocks, r_tail) = r_row.as_chunks::<16>();
+
+    for (lb, rb) in l_blocks.iter().zip(r_blocks.iter()) {
+        let (lv, rv) = (u128::from_ne_bytes(*lb), u128::from_ne_bytes(*rb));
+        if lv == rv {
+            continue;
+        }
+        if let Some(bounds) = fast_bounds
+            && (lv & rv & ALPHA_MASK_128) == ALPHA_MASK_128
+        {
+            let qs = yiq_opaque_4x_f32(lb, rb);
+            let mut hits: u32 = 0;
+            let mut boundary = false;
+            for &q in &qs {
+                hits = hits.wrapping_add(u32::from(q > bounds.hi));
+                boundary |= q >= bounds.lo && q <= bounds.hi;
+            }
+            if !boundary {
+                diff_pixels = diff_pixels.wrapping_add(hits);
+                continue;
+            }
+            for ((&lp, &rp), &q) in lb
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rb.as_chunks::<4>().0.iter())
+                .zip(qs.iter())
+            {
+                if q > bounds.hi
+                    || (q >= bounds.lo && lp != rp && yiq_delta_squared_raw(lp, rp) > yiq_sq_limit)
+                {
+                    diff_pixels = diff_pixels.wrapping_add(1);
+                }
+            }
+            continue;
+        }
+        for (&lp, &rp) in lb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rb.as_chunks::<4>().0.iter())
+        {
+            diff_pixels = diff_pixels.wrapping_add(u32::from(fast_is_diff(
+                lp,
+                rp,
+                yiq_sq_limit,
+                fast_bounds,
+            )));
+        }
+    }
+    for (&lp, &rp) in l_tail
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(r_tail.as_chunks::<4>().0.iter())
+    {
+        diff_pixels =
+            diff_pixels.wrapping_add(u32::from(fast_is_diff(lp, rp, yiq_sq_limit, fast_bounds)));
+    }
+    diff_pixels
+}
+
+fn count_diff_bytes_strip(
+    l_strip: &[u8],
+    r_strip: &[u8],
+    row_bytes: usize,
+    yiq_sq_limit: f64,
+    fast_bounds: Option<YiqFastBounds>,
+) -> u32 {
+    if l_strip == r_strip {
+        return 0;
+    }
+    let mut diff_pixels: u32 = 0;
+    for (l_row, r_row) in l_strip
+        .chunks_exact(row_bytes)
+        .zip(r_strip.chunks_exact(row_bytes))
+    {
+        diff_pixels = diff_pixels.saturating_add(count_diff_row_fast(
+            l_row,
+            r_row,
+            yiq_sq_limit,
+            fast_bounds,
+        ));
+    }
+    diff_pixels
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_diff_mismatched_rows(
+    l_bytes: &[u8],
+    r_bytes: &[u8],
+    l_stride: usize,
+    r_stride: usize,
+    lh: u32,
+    rh: u32,
+    min_w_bytes: usize,
+    y_start: u32,
+    y_end: u32,
+    yiq_sq_limit: f64,
+    fast_bounds: Option<YiqFastBounds>,
+) -> u32 {
+    let pad_px = [PAD_BG.r, PAD_BG.g, PAD_BG.b, PAD_BG.a];
+    let count_pad = |row: &[u8]| -> u32 {
+        let mut hits: u32 = 0;
+        for &px in row.as_chunks::<4>().0 {
+            hits = hits.wrapping_add(u32::from(fast_is_diff(
+                px,
+                pad_px,
+                yiq_sq_limit,
+                fast_bounds,
+            )));
+        }
+        hits
+    };
+    let mut diff_pixels: u32 = 0;
+    for y in y_start..y_end {
+        let Ok(y_us) = usize::try_from(y) else {
+            break;
+        };
+        let l_row = (y < lh)
+            .then(|| {
+                y_us.checked_mul(l_stride)
+                    .and_then(|o| o.checked_add(l_stride).and_then(|e| l_bytes.get(o..e)))
+            })
+            .flatten();
+        let r_row = (y < rh)
+            .then(|| {
+                y_us.checked_mul(r_stride)
+                    .and_then(|o| o.checked_add(r_stride).and_then(|e| r_bytes.get(o..e)))
+            })
+            .flatten();
+        match (l_row, r_row) {
+            (Some(lr), Some(rr)) => {
+                if let (Some(lo), Some(ro)) = (lr.get(..min_w_bytes), rr.get(..min_w_bytes)) {
+                    diff_pixels = diff_pixels.saturating_add(count_diff_row_fast(
+                        lo,
+                        ro,
+                        yiq_sq_limit,
+                        fast_bounds,
+                    ));
+                }
+                if let Some(tail) = lr.get(min_w_bytes..) {
+                    diff_pixels = diff_pixels.saturating_add(count_pad(tail));
+                }
+                if let Some(tail) = rr.get(min_w_bytes..) {
+                    diff_pixels = diff_pixels.saturating_add(count_pad(tail));
+                }
+            }
+            (Some(row), None) | (None, Some(row)) => {
+                diff_pixels = diff_pixels.saturating_add(count_pad(row));
+            }
+            (None, None) => {}
+        }
+    }
+    diff_pixels
 }
 
 fn compute_diff_ratio_mismatched(
     left: &RgbaImage,
     right: &RgbaImage,
     yiq_sq_limit: f64,
+    fast_bounds: Option<YiqFastBounds>,
     compared_pixels: u32,
 ) -> f64 {
-    let width = left.width().max(right.width());
-    let height = left.height().max(right.height());
-    let mut diff_pixels: u32 = 0;
-    for y in 0..height {
-        for x in 0..width {
-            let lp = left.get_pixel(x, y).unwrap_or(PAD_BG);
-            let rp = right.get_pixel(x, y).unwrap_or(PAD_BG);
-            if lp != rp && yiq_delta_squared(lp, rp) > yiq_sq_limit {
-                diff_pixels = diff_pixels.saturating_add(1);
+    let (lw, lh, rw, rh) = (left.width(), left.height(), right.width(), right.height());
+    let (width, height) = (lw.max(rw), lh.max(rh));
+    let (Some(l_stride), Some(r_stride), Some(min_w_bytes)) = (
+        usize::try_from(lw).ok().and_then(|w| w.checked_mul(4)),
+        usize::try_from(rw).ok().and_then(|w| w.checked_mul(4)),
+        usize::try_from(lw.min(rw))
+            .ok()
+            .and_then(|w| w.checked_mul(4)),
+    ) else {
+        return 0.0;
+    };
+    let (l_bytes, r_bytes) = (left.as_bytes(), right.as_bytes());
+    let workers = diff_worker_count(width, height, usize::try_from(height).unwrap_or(0));
+    let run_range = |y0: u32, y1: u32| {
+        count_diff_mismatched_rows(
+            l_bytes,
+            r_bytes,
+            l_stride,
+            r_stride,
+            lh,
+            rh,
+            min_w_bytes,
+            y0,
+            y1,
+            yiq_sq_limit,
+            fast_bounds,
+        )
+    };
+    let diff_pixels = if workers <= 1 {
+        run_range(0, height)
+    } else {
+        let rows_per_worker = height.div_ceil(u32::try_from(workers).unwrap_or(1)).max(1);
+        thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(workers);
+            let mut y = 0_u32;
+            while y < height {
+                let y_end = y.saturating_add(rows_per_worker).min(height);
+                if y_end == height {
+                    tasks.push(ScopedTask::Inline(run_range(y, y_end)));
+                    break;
+                }
+                tasks.push(spawn_scoped_copy(scope, move || run_range(y, y_end)));
+                y = y_end;
             }
-        }
-    }
+            let mut total: u32 = 0;
+            for task in tasks {
+                total = total.saturating_add(task.join_ok().unwrap_or(0));
+            }
+            total
+        })
+    };
     f64::from(diff_pixels) / f64::from(compared_pixels)
 }
 
@@ -1754,8 +2161,7 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
         return 1.0;
     };
 
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
+    let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
     let total_bands = height.div_ceil(WIN);
     let workers = diff_worker_count(width, height, usize::try_from(total_bands).unwrap_or(0));
 
@@ -1793,36 +2199,42 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
         let bands_per_worker = total_bands
             .div_ceil(u32::try_from(workers).unwrap_or(1))
             .max(1);
+        let run_range = |band_start: u32, band_end: u32| -> Vec<BandSsim> {
+            let mut out = Vec::with_capacity(
+                usize::try_from(band_end.saturating_sub(band_start)).unwrap_or(0),
+            );
+            for band_idx in band_start..band_end {
+                out.push(compute_ssim_band(
+                    a_bytes,
+                    b_bytes,
+                    a_stride,
+                    b_stride,
+                    cmp_row_bytes,
+                    width,
+                    height,
+                    band_idx.saturating_mul(WIN),
+                    ignore_rects,
+                ));
+            }
+            out
+        };
         let worker_batches: Vec<Vec<BandSsim>> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
+            let mut tasks = Vec::with_capacity(workers);
             let mut band_start: u32 = 0;
             while band_start < total_bands {
                 let band_end = band_start.saturating_add(bands_per_worker).min(total_bands);
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(
-                        usize::try_from(band_end.saturating_sub(band_start)).unwrap_or(0),
-                    );
-                    for band_idx in band_start..band_end {
-                        let wy = band_idx.saturating_mul(WIN);
-                        out.push(compute_ssim_band(
-                            a_bytes,
-                            b_bytes,
-                            a_stride,
-                            b_stride,
-                            cmp_row_bytes,
-                            width,
-                            height,
-                            wy,
-                            ignore_rects,
-                        ));
-                    }
-                    out
+                if band_end == total_bands {
+                    tasks.push(ScopedTask::Inline(run_range(band_start, band_end)));
+                    break;
+                }
+                tasks.push(spawn_scoped_copy(scope, move || {
+                    run_range(band_start, band_end)
                 }));
                 band_start = band_end;
             }
-            let mut collected = Vec::with_capacity(handles.len());
-            for handle in handles {
-                if let Ok(batch) = handle.join() {
+            let mut collected = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                if let Some(batch) = task.join_ok() {
                     collected.push(batch);
                 }
             }
@@ -2132,8 +2544,14 @@ fn finalize_window_ssim(
 
 #[inline]
 fn luma_255(c: Rgba) -> f64 {
-    let (r, g, b) = blend_white_raw([c.r, c.g, c.b, c.a]);
-    0.298_895_31 * r + 0.586_622_47 * g + 0.114_482_23 * b
+    if c.a == 255 {
+        (LUMA_R.get(usize::from(c.r)).copied().unwrap_or(0.0)
+            + LUMA_G.get(usize::from(c.g)).copied().unwrap_or(0.0))
+            + LUMA_B.get(usize::from(c.b)).copied().unwrap_or(0.0)
+    } else {
+        let (r, g, b) = blend_white_raw([c.r, c.g, c.b, c.a]);
+        0.298_895_31 * r + 0.586_622_47 * g + 0.114_482_23 * b
+    }
 }
 
 /// Extract spatially clustered change bounding boxes via 8-connected BFS over coarse 8x8 cells.
@@ -2496,6 +2914,172 @@ mod tests {
             );
             assert_eq!(parallel.baseline_img.as_bytes(), base.as_bytes(), "{w}x{h}");
             assert_eq!(parallel.actual_img.as_bytes(), act.as_bytes(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn luma_lut_and_certified_f32_yiq_match_scalar_reference_at_boundaries() {
+        // 1) 0-ULP exact luma LUT across every channel byte 0..=255.
+        for v in 0_u8..=255 {
+            assert_eq!(
+                super::LUMA_R
+                    .get(usize::from(v))
+                    .copied()
+                    .expect("r")
+                    .to_bits(),
+                (0.298_895_31 * f64::from(v)).to_bits()
+            );
+            assert_eq!(
+                super::LUMA_G
+                    .get(usize::from(v))
+                    .copied()
+                    .expect("g")
+                    .to_bits(),
+                (0.586_622_47 * f64::from(v)).to_bits()
+            );
+            assert_eq!(
+                super::LUMA_B
+                    .get(usize::from(v))
+                    .copied()
+                    .expect("b")
+                    .to_bits(),
+                (0.114_482_23 * f64::from(v)).to_bits()
+            );
+        }
+
+        // 2) Verify YiqFastBounds margin holds across corners and randomized boundary pairs.
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u8::try_from((seed >> 32) & 0xff).expect("byte")
+        };
+        for threshold in [0.0_f64, 0.001, 0.01, 0.08, 0.25, 0.5, 1.0, 1.5, f64::NAN] {
+            let sq_limit = super::MAX_YIQ_DELTA * threshold * threshold;
+            let bounds = super::YiqFastBounds::from_sq_limit(sq_limit);
+            for _ in 0..2_000 {
+                let lp = [next_u8(), next_u8(), next_u8(), 255];
+                let rp = [next_u8(), next_u8(), next_u8(), 255];
+                let exact = super::yiq_delta_squared_raw(lp, rp) > sq_limit;
+                let fast = super::fast_is_diff(lp, rp, sq_limit, bounds);
+                assert_eq!(fast, exact, "threshold={threshold} lp={lp:?} rp={rp:?}");
+            }
+        }
+
+        // 3) Differential parity for compute_diff_ratio_fast across parallel/serial, odd widths,
+        //    alpha pixels, boundary diffs, and mismatched dimensions.
+        let ref_diff_ratio = |left: &RgbaImage, right: &RgbaImage, threshold: f64| -> f64 {
+            let w = left.width().max(right.width());
+            let h = left.height().max(right.height());
+            let compared = w.saturating_mul(h);
+            if compared == 0 {
+                return 0.0;
+            }
+            let limit = super::MAX_YIQ_DELTA * threshold * threshold;
+            let mut diffs: u32 = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let lp = left.get_pixel(x, y).unwrap_or(super::PAD_BG);
+                    let rp = right.get_pixel(x, y).unwrap_or(super::PAD_BG);
+                    if lp != rp && super::yiq_delta_squared(lp, rp) > limit {
+                        diffs = diffs.saturating_add(1);
+                    }
+                }
+            }
+            f64::from(diffs) / f64::from(compared)
+        };
+
+        for &(lw, lh, rw, rh) in &[
+            (1_u32, 1_u32, 1_u32, 1_u32),
+            (17, 9, 17, 9),
+            (515, 277, 515, 277),
+            (515, 277, 501, 265),
+            (400, 350, 412, 340),
+        ] {
+            let left = RgbaImage::new_filled(lw, lh, Rgba::rgb(90, 120, 150)).expect("alloc");
+            let mut right = RgbaImage::new_filled(rw, rh, Rgba::rgb(90, 120, 150)).expect("alloc");
+            for y in 0..lh.min(rh) {
+                for x in 0..lw.min(rw) {
+                    if (x.wrapping_mul(7) ^ y.wrapping_mul(13)) % 5 == 0 {
+                        let dr = u8::try_from((x.wrapping_add(y)) & 0x3f).expect("byte");
+                        let alpha = if (x ^ y).is_multiple_of(19) { 180 } else { 255 };
+                        right.set_pixel(
+                            x,
+                            y,
+                            Rgba::new(
+                                90_u8.wrapping_add(dr),
+                                120_u8.wrapping_add(dr / 2),
+                                150_u8.wrapping_sub(dr / 3),
+                                alpha,
+                            ),
+                        );
+                    }
+                }
+            }
+            for threshold in [0.0_f64, 0.04, 0.08, 0.25, 1.0, f64::NAN] {
+                let got = super::compute_diff_ratio_fast(&left, &right, threshold);
+                let exp = ref_diff_ratio(&left, &right, threshold);
+                assert_eq!(
+                    got.to_bits(),
+                    exp.to_bits(),
+                    "diff_ratio parity mismatch on {lw}x{lh} vs {rw}x{rh} threshold={threshold}"
+                );
+            }
+            // Also verify 0-ULP SSIM parity against direct per-window reference.
+            let got_ssim = super::compute_windowed_ssim(&left, &right, &[]);
+            let w = lw.min(rw);
+            let h = lh.min(rh);
+            let a_stride = usize::try_from(lw).expect("w") * 4;
+            let b_stride = usize::try_from(rw).expect("w") * 4;
+            let mut sum = 0.0_f64;
+            let mut wins: u32 = 0;
+            let mut wy = 0_u32;
+            while wy < h {
+                let y_end = wy.saturating_add(8).min(h);
+                let cmp_row = usize::try_from(w).expect("w") * 4;
+                if super::band_rows_equal(
+                    left.as_bytes(),
+                    right.as_bytes(),
+                    a_stride,
+                    b_stride,
+                    wy,
+                    y_end,
+                    cmp_row,
+                ) {
+                    let row_w = w.div_ceil(8);
+                    sum += f64::from(row_w);
+                    wins = wins.saturating_add(row_w);
+                } else {
+                    let mut wx = 0_u32;
+                    while wx < w {
+                        let x_end = wx.saturating_add(8).min(w);
+                        sum += super::window_ssim_unignored(
+                            left.as_bytes(),
+                            right.as_bytes(),
+                            a_stride,
+                            b_stride,
+                            wx,
+                            x_end,
+                            wy,
+                            y_end,
+                        );
+                        wins = wins.saturating_add(1);
+                        wx = wx.saturating_add(8);
+                    }
+                }
+                wy = wy.saturating_add(8);
+            }
+            let exp_ssim = if wins == 0 {
+                1.0
+            } else {
+                (sum / f64::from(wins)).clamp(0.0, 1.0)
+            };
+            assert_eq!(
+                got_ssim.to_bits(),
+                exp_ssim.to_bits(),
+                "0-ULP SSIM parity mismatch on {lw}x{lh} vs {rw}x{rh}"
+            );
         }
     }
 }

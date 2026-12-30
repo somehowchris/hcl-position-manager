@@ -153,16 +153,188 @@ function digestGroups(digest: string): { readonly prefix: string; readonly group
   return { prefix, groups };
 }
 
+const ReviewTxSummary = React.memo(function ReviewTxSummary({
+  tx,
+  txIdx,
+  showHeading,
+  copiedHashKey,
+  handleCopyText,
+}: {
+  readonly tx: VerifiedUnsignedExecution["txSummaries"][number];
+  readonly txIdx: number;
+  readonly showHeading: boolean;
+  readonly copiedHashKey: string | null;
+  readonly handleCopyText: (key: string, text: string) => Promise<void>;
+}) {
+  const { locale, t } = usePreferences();
+  const { prefix: hashPrefix, groups: hashGroups } = digestGroups(tx.signingHash);
+  const tailStart = hashGroups.join("").length - 6;
+  let cursor = 0;
+  const chainLabel = formatChainLabelFromId(tx.chainId);
+  const maxTotalFeeWei = computeMaxTotalFeeWei(tx.gasLimit, tx.maxFeePerGasWei);
+  const renderGroupedAddress = (addr: string, testId?: string) => {
+    const body = addr.startsWith("0x") ? addr.slice(2) : addr;
+    const chunks = body.match(/.{1,4}/g) ?? [body];
+    return (
+      <dd
+        className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
+        aria-label={addr}
+        data-testid={testId}
+      >
+        {chunks.map((chunk, cIdx) => {
+          const isEdge = cIdx === 0 || cIdx === chunks.length - 1;
+          return (
+            <span
+              key={`${cIdx}-${chunk}`}
+              className={`whitespace-nowrap ${isEdge ? "font-medium text-ink" : ""}`}
+            >
+              {cIdx === 0 && addr.startsWith("0x") ? "0x" : ""}
+              {chunk}
+            </span>
+          );
+        })}
+      </dd>
+    );
+  };
+  return (
+    <div
+      data-testid="sealed-tx-summary"
+      className="space-y-2 border-t border-rule pt-3"
+    >
+      {showHeading && (
+        <div className="type-caption font-medium text-ink-2" data-ui-number="true">
+          {t("review.sealed.txHeading")} #{txIdx + 1}
+        </div>
+      )}
+      <dl className="divide-y divide-rule type-caption">
+        <div className="flex items-baseline justify-between gap-3 py-1.5">
+          <dt className="text-ink-2 shrink-0">{t("review.sealed.txChain")}</dt>
+          <dd className="text-ink font-medium text-end" data-ui-number="true">
+            {chainLabel}
+          </dd>
+        </div>
+        {tx.from && (
+          <div className="space-y-1 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <dt className="text-ink-2">{t("review.sealed.txFrom")}</dt>
+              <button
+                type="button"
+                onClick={() => handleCopyText(`from-${txIdx}`, tx.from ?? "")}
+                className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
+              >
+                {copiedHashKey === `from-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+              </button>
+            </div>
+            {renderGroupedAddress(tx.from, "sealed-tx-from")}
+          </div>
+        )}
+        <div className="space-y-1 py-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-ink-2">{t("review.sealed.txTo")}</dt>
+            <button
+              type="button"
+              onClick={() => handleCopyText(`to-${txIdx}`, tx.to)}
+              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
+            >
+              {copiedHashKey === `to-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+            </button>
+          </div>
+          {renderGroupedAddress(tx.to, "sealed-tx-to")}
+        </div>
+        <div className="flex items-baseline justify-between gap-3 py-1.5">
+          <dt className="text-ink-2 shrink-0">{t("review.sealed.txNonce")}</dt>
+          <dd className="type-hash text-ink" data-ui-number="true">
+            {Number.isSafeInteger(Number(tx.nonce))
+              ? formatInteger(Number(tx.nonce), locale)
+              : tx.nonce}
+          </dd>
+        </div>
+        <div className="flex items-baseline justify-between gap-3 py-1.5">
+          <dt className="text-ink-2 shrink-0">{t("review.sealed.txValue")}</dt>
+          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-value">
+            {formatWeiToEth(tx.valueWei)}
+          </dd>
+        </div>
+        <div className="space-y-0.5 py-1.5">
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="text-ink-2 shrink-0">{t("review.sealed.txMaxTotalFee")}</dt>
+            <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-max-total-fee">
+              {formatWeiToEth(maxTotalFeeWei)}
+            </dd>
+          </div>
+          <div className="type-caption text-ink-3 text-end" data-ui-number="true">
+            ({formatWeiToGwei(tx.maxFeePerGasWei)} ×{" "}
+            {Number.isSafeInteger(Number(tx.gasLimit))
+              ? formatInteger(Number(tx.gasLimit), locale)
+              : tx.gasLimit}{" "}
+            gas)
+          </div>
+        </div>
+        <div className="flex items-baseline justify-between gap-3 py-1.5">
+          <dt className="text-ink-2 shrink-0">{t("review.sealed.txPriorityFee")}</dt>
+          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-priority-fee">
+            {formatWeiToGwei(tx.maxPriorityFeePerGasWei)}
+          </dd>
+        </div>
+        <div className="flex items-baseline justify-between gap-3 py-1.5">
+          <dt className="text-ink-2 shrink-0">{t("review.sealed.txCalldata")}</dt>
+          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-calldata">
+            {formatCalldataSummary(tx.dataHex)}
+          </dd>
+        </div>
+        <div className="space-y-1.5 py-2" data-testid="sealed-eip1559-hash-row">
+          <div className="flex items-center justify-between gap-2">
+            <dt className="font-medium text-ink">{t("review.sealed.txSigningHash")}</dt>
+            <button
+              type="button"
+              onClick={() => handleCopyText(`hash-${txIdx}`, tx.signingHash)}
+              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
+            >
+              {copiedHashKey === `hash-${txIdx}` ? t("fin.copied") : t("fin.copy")}
+            </button>
+          </div>
+          <dd
+            data-testid="sealed-eip1559-hash"
+            aria-label={`${t("review.sealed.txSigningHash")}: ${tx.signingHash}`}
+            className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
+          >
+            {hashGroups.map((group, gIdx) => {
+              const groupStart = cursor;
+              cursor += group.length;
+              return (
+                <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
+                  {gIdx === 0 && hashPrefix}
+                  {cursor <= tailStart ? group : Array.from(group).map((ch, cIdx) =>
+                    groupStart + cIdx >= tailStart ? (
+                      <span key={cIdx} className="font-medium text-ink">
+                        {ch}
+                      </span>
+                    ) : (
+                      <React.Fragment key={cIdx}>{ch}</React.Fragment>
+                    ),
+                  )}
+                </span>
+              );
+            })}
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+});
+
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
-  const [initialMountState] = useState<{
+  // Keep one replaceable result. A separate mount snapshot would retain
+  // the first cached Rail graph for the full lifetime of this view.
+  const [{ result, ...initialMountState }, setReviewState] = useState<{
     readonly result: ApiResult<LatestReviewPayload> | null;
     readonly anchor: ReviewClockAnchor | null;
     readonly synced: boolean;
     readonly initialNowSecs: number;
   }>(() => {
-    const reconciled = reconcileInitialLatestReview(initialResult);
+    const reconciled = reconcileInitialLatestReview(initialResult, "desk-preview");
     const matchesExpected =
       !expectedReview || selectReview(reconciled.result, expectedReview) !== null;
 
@@ -192,7 +364,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     return { result: null, anchor: null, synced: false, initialNowSecs: 0 };
   });
 
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(initialMountState.result);
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
   const [digestMatched, setDigestMatched] = useState(false);
@@ -226,6 +397,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const rescheduleClockRef = useRef<(() => void) | null>(null);
   const generation = useRef(0);
   const refreshId = useRef(0);
+  const refreshController = useRef<AbortController | null>(null);
 
   const readClock = useCallback(() => {
     const anchor = clock.current;
@@ -266,9 +438,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     const id = ++refreshId.current;
     generation.current++;
     setSynced(false);
-    const start = clockSample();
-    const { result: fresh, version } = await fetchLatestReviewFresh(fetchLatestReview);
+    // Superseded desk reads cannot publish. Stop transferring their plans,
+    // leaving independent export verification and its clock checks alone.
+    refreshController.current?.abort();
+    // One SSE flush may invalidate several topics synchronously.
+    await Promise.resolve();
     if (id !== refreshId.current) return;
+    const controller = new AbortController();
+    refreshController.current = controller;
+    const start = clockSample();
+    const { result: fresh, version } = await fetchLatestReviewFresh(
+      () => fetchLatestReview(controller.signal),
+    );
+    if (id !== refreshId.current) return;
+    refreshController.current = null;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
     const nextExpiry = next?.certificateExpiresAtUnixSecs ?? null;
@@ -277,7 +460,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
       hydrateLatestReviewCache(fresh, clock.current, version);
     }
-    setResult(fresh);
+    setReviewState((previous) => ({ ...previous, result: fresh }));
     setSynced(true);
   }, [expectedReview, observeClock]);
 
@@ -295,6 +478,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     const unsubscribe = subscribeReviewInvalidation(invalidate);
     return () => {
       refreshId.current++;
+      refreshController.current?.abort();
+      refreshController.current = null;
       unsubscribe();
     };
   }, [refreshReview, initialMountState.synced]);
@@ -529,7 +714,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportState({ kind: "idle" });
       setExportNotice(null);
       setChangedKey(latestKey);
-      setResult(fresh);
+      setReviewState((previous) => ({ ...previous, result: fresh }));
       return false;
     }
     return gateStillOpenFor(key, attempt);
@@ -1285,6 +1470,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   )}
                   <Link
                     href={scoreStepHref}
+                    prefetch={true}
                     data-testid="rail-open-step-link"
                     className="review-desktop-export firn-ghost-btn border border-line-control w-full px-5 py-2.5 type-body-sm font-medium text-ink min-h-11"
                   >
@@ -1414,163 +1600,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 {/* Spacious 2-column ledger sheet: decoded verification fields left, unsigned EIP-1559 JSON right */}
                 <div className="review-sealed-grid">
                   <div className="min-w-0 space-y-4">
-                {verifiedPayloadPanel.data.txSummaries.map((tx, txIdx) => {
-                  const { prefix: hashPrefix, groups: hashGroups } = digestGroups(tx.signingHash);
-                  const tailStart = hashGroups.join("").length - 6;
-                  let cursor = 0;
-                  const chainLabel = formatChainLabelFromId(tx.chainId);
-                  const maxTotalFeeWei = computeMaxTotalFeeWei(tx.gasLimit, tx.maxFeePerGasWei);
-                  const renderGroupedAddress = (addr: string, testId?: string) => {
-                    const body = addr.startsWith("0x") ? addr.slice(2) : addr;
-                    const chunks = body.match(/.{1,4}/g) ?? [body];
-                    return (
-                      <dd
-                        className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
-                        aria-label={addr}
-                        data-testid={testId}
-                      >
-                        {chunks.map((chunk, cIdx) => {
-                          const isEdge = cIdx === 0 || cIdx === chunks.length - 1;
-                          return (
-                            <span
-                              key={`${cIdx}-${chunk}`}
-                              className={`whitespace-nowrap ${isEdge ? "font-medium text-ink" : ""}`}
-                            >
-                              {cIdx === 0 && addr.startsWith("0x") ? "0x" : ""}
-                              {chunk}
-                            </span>
-                          );
-                        })}
-                      </dd>
-                    );
-                  };
-                  return (
-                    <div
-                      key={`${tx.txIndex}-${tx.signingHash}`}
-                      data-testid="sealed-tx-summary"
-                      className="space-y-2 border-t border-rule pt-3"
-                    >
-                      {verifiedPayloadPanel.data.txSummaries.length > 1 && (
-                        <div className="type-caption font-medium text-ink-2" data-ui-number="true">
-                          {t("review.sealed.txHeading")} #{txIdx + 1}
-                        </div>
-                      )}
-                      <dl className="divide-y divide-rule type-caption">
-                        <div className="flex items-baseline justify-between gap-3 py-1.5">
-                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txChain")}</dt>
-                          <dd className="text-ink font-medium text-end" data-ui-number="true">
-                            {chainLabel}
-                          </dd>
-                        </div>
-                        {tx.from && (
-                          <div className="space-y-1 py-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <dt className="text-ink-2">{t("review.sealed.txFrom")}</dt>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyText(`from-${txIdx}`, tx.from ?? "")}
-                                className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
-                              >
-                                {copiedHashKey === `from-${txIdx}` ? t("fin.copied") : t("fin.copy")}
-                              </button>
-                            </div>
-                            {renderGroupedAddress(tx.from, "sealed-tx-from")}
-                          </div>
-                        )}
-                        <div className="space-y-1 py-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="text-ink-2">{t("review.sealed.txTo")}</dt>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyText(`to-${txIdx}`, tx.to)}
-                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
-                            >
-                              {copiedHashKey === `to-${txIdx}` ? t("fin.copied") : t("fin.copy")}
-                            </button>
-                          </div>
-                          {renderGroupedAddress(tx.to, "sealed-tx-to")}
-                        </div>
-                        <div className="flex items-baseline justify-between gap-3 py-1.5">
-                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txNonce")}</dt>
-                          <dd className="type-hash text-ink" data-ui-number="true">
-                            {Number.isSafeInteger(Number(tx.nonce))
-                              ? formatInteger(Number(tx.nonce), locale)
-                              : tx.nonce}
-                          </dd>
-                        </div>
-                        <div className="flex items-baseline justify-between gap-3 py-1.5">
-                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txValue")}</dt>
-                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-value">
-                            {formatWeiToEth(tx.valueWei)}
-                          </dd>
-                        </div>
-                        <div className="space-y-0.5 py-1.5">
-                          <div className="flex items-baseline justify-between gap-3">
-                            <dt className="text-ink-2 shrink-0">{t("review.sealed.txMaxTotalFee")}</dt>
-                            <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-max-total-fee">
-                              {formatWeiToEth(maxTotalFeeWei)}
-                            </dd>
-                          </div>
-                          <div className="type-caption text-ink-3 text-end" data-ui-number="true">
-                            ({formatWeiToGwei(tx.maxFeePerGasWei)} ×{" "}
-                            {Number.isSafeInteger(Number(tx.gasLimit))
-                              ? formatInteger(Number(tx.gasLimit), locale)
-                              : tx.gasLimit}{" "}
-                            gas)
-                          </div>
-                        </div>
-                        <div className="flex items-baseline justify-between gap-3 py-1.5">
-                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txPriorityFee")}</dt>
-                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-priority-fee">
-                            {formatWeiToGwei(tx.maxPriorityFeePerGasWei)}
-                          </dd>
-                        </div>
-                        <div className="flex items-baseline justify-between gap-3 py-1.5">
-                          <dt className="text-ink-2 shrink-0">{t("review.sealed.txCalldata")}</dt>
-                          <dd className="type-hash text-ink text-end" data-ui-number="true" data-testid="sealed-tx-calldata">
-                            {formatCalldataSummary(tx.dataHex)}
-                          </dd>
-                        </div>
-                        <div className="space-y-1.5 py-2" data-testid="sealed-eip1559-hash-row">
-                          <div className="flex items-center justify-between gap-2">
-                            <dt className="font-medium text-ink">{t("review.sealed.txSigningHash")}</dt>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyText(`hash-${txIdx}`, tx.signingHash)}
-                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
-                            >
-                              {copiedHashKey === `hash-${txIdx}` ? t("fin.copied") : t("fin.copy")}
-                            </button>
-                          </div>
-                          <dd
-                            data-testid="sealed-eip1559-hash"
-                            aria-label={`${t("review.sealed.txSigningHash")}: ${tx.signingHash}`}
-                            className="flex flex-wrap gap-x-1.5 gap-y-0.5 type-hash text-ink-2"
-                          >
-                            {hashGroups.map((group, gIdx) => {
-                              const groupStart = cursor;
-                              cursor += group.length;
-                              return (
-                                <span key={`${gIdx}-${group}`} className="whitespace-nowrap">
-                                  {gIdx === 0 && hashPrefix}
-                                  {Array.from(group).map((ch, cIdx) =>
-                                    groupStart + cIdx >= tailStart ? (
-                                      <span key={cIdx} className="font-medium text-ink">
-                                        {ch}
-                                      </span>
-                                    ) : (
-                                      <React.Fragment key={cIdx}>{ch}</React.Fragment>
-                                    ),
-                                  )}
-                                </span>
-                              );
-                            })}
-                          </dd>
-                        </div>
-                      </dl>
-                    </div>
-                  );
-                })}
+                {verifiedPayloadPanel.data.txSummaries.map((tx, txIdx) => (
+                  <ReviewTxSummary
+                    key={`${tx.txIndex}-${tx.signingHash}`}
+                    tx={tx}
+                    txIdx={txIdx}
+                    showHeading={verifiedPayloadPanel.data.txSummaries.length > 1}
+                    copiedHashKey={copiedHashKey?.endsWith(`-${txIdx}`) ? copiedHashKey : null}
+                    handleCopyText={handleCopyText}
+                  />
+                ))}
 
                 {/* BLAKE3 Certificate binding digest — shown ONCE in sealed rail, explicitly for hpm CLI */}
                 {(() => {
@@ -1884,7 +1923,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               </div>
             </div>
             {verdict.isHazardSlab ? (
-              <Link href={scoreStepHref} className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
+              <Link href={scoreStepHref} prefetch={true} className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
                 {t("review.hazard.openStep")}
               </Link>
             ) : isExpired ? (

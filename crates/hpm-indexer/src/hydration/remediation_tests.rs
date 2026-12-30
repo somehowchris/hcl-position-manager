@@ -815,8 +815,9 @@ fn vault_spread_rejects_variable_fee_or_missing_preview() {
 #[cfg(test)]
 mod parallel_hydration_regression_tests {
     use std::collections::{BTreeMap, HashMap};
+    use std::pin::pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use alloy_primitives::{
@@ -841,6 +842,7 @@ mod parallel_hydration_regression_tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
 
     use crate::abi_ext::{
         balancer_ext, curve_legacy, curve_ng_ext, discrete_bin_ext, shifted_cp_ext, slipstream_ext,
@@ -906,7 +908,8 @@ mod parallel_hydration_regression_tests {
         header: RwLock<SnapshotHeader>,
         reorg_hash: B256,
         reorg_active: AtomicBool,
-        delay_ms: AtomicU64,
+        overlap_gate_target: AtomicUsize,
+        overlap_gate_notify: Notify,
         header_reads: AtomicUsize,
         multicall_chunks: AtomicUsize,
         multicall_subcalls: AtomicUsize,
@@ -924,7 +927,8 @@ mod parallel_hydration_regression_tests {
                 header: RwLock::new(header),
                 reorg_hash: keccak256(b"reorged-canonical-head"),
                 reorg_active: AtomicBool::new(false),
-                delay_ms: AtomicU64::new(0),
+                overlap_gate_target: AtomicUsize::new(0),
+                overlap_gate_notify: Notify::new(),
                 header_reads: AtomicUsize::new(0),
                 multicall_chunks: AtomicUsize::new(0),
                 multicall_subcalls: AtomicUsize::new(0),
@@ -1070,6 +1074,32 @@ mod parallel_hydration_regression_tests {
         }
     }
 
+    fn respond_jsonrpc(rpc: &ConcurrencyMockRpc, body: &[u8]) -> Value {
+        let respond_one = |call: &Value| -> Value {
+            let method = call.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = call
+                .get("params")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+            rpc.respond(method, params).map_or_else(
+                || {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "not mocked" }
+                    })
+                },
+                |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            )
+        };
+        let parsed: Value = serde_json::from_slice(body).unwrap();
+        match &parsed {
+            Value::Array(items) => Value::Array(items.iter().map(respond_one).collect()),
+            single => respond_one(single),
+        }
+    }
+
     async fn serve_mock(rpc: Arc<ConcurrencyMockRpc>) -> ErpcClient {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1107,29 +1137,22 @@ mod parallel_hydration_regression_tests {
                             }
                         };
                         let cur = rpc.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        rpc.max_in_flight.fetch_max(cur, Ordering::SeqCst);
-                        let delay = rpc.delay_ms.load(Ordering::SeqCst);
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        let prev_max = rpc.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        let target = rpc.overlap_gate_target.load(Ordering::SeqCst);
+                        if target > 0 {
+                            if prev_max.max(cur) >= target {
+                                rpc.overlap_gate_notify.notify_waiters();
+                            } else {
+                                let mut notified = pin!(rpc.overlap_gate_notify.notified());
+                                notified.as_mut().enable();
+                                if rpc.max_in_flight.load(Ordering::SeqCst) < target {
+                                    let _ =
+                                        tokio::time::timeout(Duration::from_millis(200), notified)
+                                            .await;
+                                }
+                            }
                         }
-                        let call: Value = serde_json::from_slice(&body).unwrap();
-                        let method = call.get("method").and_then(Value::as_str).unwrap();
-                        let params = call
-                            .get("params")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
-                        let resp_body = rpc.respond(method, &params).map_or_else(
-                            || {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": { "code": -32000, "message": "not mocked" }
-                                })
-                            },
-                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        );
+                        let resp_body = respond_jsonrpc(&rpc, &body);
                         rpc.in_flight.fetch_sub(1, Ordering::SeqCst);
                         let payload = serde_json::to_vec(&resp_body).unwrap();
                         let header = format!(
@@ -1503,8 +1526,8 @@ mod parallel_hydration_regression_tests {
         let base_snap = Arc::unwrap_or_clone(tier1.snapshot);
         let cands = [PoolId(0), PoolId(1), PoolId(2), PoolId(3)];
 
-        // 1. Cold miss: verify parallel 6 -> 2 RTT execution across Ekubo || CLMM || DiscreteBin || canonicality.
-        rpc.delay_ms.store(40, Ordering::SeqCst);
+        // 1. Cold miss: verify parallel execution across Ekubo || CLMM || DiscreteBin || canonicality.
+        rpc.overlap_gate_target.store(3, Ordering::SeqCst);
         rpc.reset_counts();
         let cache = LazyPageCache::new();
         let mut parallel_snap = base_snap.clone();
@@ -1531,7 +1554,7 @@ mod parallel_hydration_regression_tests {
         );
 
         // Bit-exact parity against hydrating each candidate pool one-by-one sequentially.
-        rpc.delay_ms.store(0, Ordering::SeqCst);
+        rpc.overlap_gate_target.store(0, Ordering::SeqCst);
         let seq_cache = LazyPageCache::new();
         let mut seq_snap = base_snap.clone();
         for &pid in &cands {
