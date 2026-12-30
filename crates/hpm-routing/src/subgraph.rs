@@ -477,6 +477,44 @@ pub fn filter_eligible_pools(
     )
 }
 
+fn filter_eligible_by_iter(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    exclude_protocol_ids: ProtocolIdMask,
+) -> RoaringBitmap {
+    RoaringBitmap::from_sorted_iter(eligible.iter().filter(|&pid_u32| {
+        let pid = PoolId(pid_u32);
+        let protocol_id = snapshot.venue_meta(pid).map_or_else(
+            || {
+                snapshot
+                    .csr
+                    .locator(pid)
+                    .map_or(ProtocolId::UniswapV2, |loc| {
+                        default_protocol_id(loc.protocol_tag)
+                    })
+            },
+            |meta| meta.protocol_id,
+        );
+        !exclude_protocol_ids.contains(protocol_id)
+    }))
+    .unwrap_or_default()
+}
+
+fn oob_excluded_iter(
+    eligible: &RoaringBitmap,
+    total_indexed: usize,
+    exclude_protocol_ids: ProtocolIdMask,
+) -> impl Iterator<Item = u32> + '_ {
+    let start_opt = exclude_protocol_ids
+        .contains(ProtocolId::UniswapV2)
+        .then(|| u32::try_from(total_indexed).ok())
+        .flatten()
+        .filter(|&start_u32| eligible.max().is_some_and(|m| m >= start_u32));
+    start_opt
+        .into_iter()
+        .flat_map(move |start_u32| eligible.range(start_u32..))
+}
+
 /// Intersects `PoolSnapshot` Roaring bitmaps and additionally filters out any pool whose
 /// [`ProtocolId`] (from `snapshot.venue_meta(pid)` or [`default_protocol_id`] fallback) is set in
 /// `exclude_protocol_ids`.
@@ -494,23 +532,83 @@ pub fn filter_eligible_pools_for_request(
     if let Some(allowed) = allowed_pools {
         eligible &= allowed;
     }
-    if !exclude_protocol_ids.is_empty() {
-        eligible = RoaringBitmap::from_sorted_iter(eligible.iter().filter(|&pid_u32| {
-            let pid = PoolId(pid_u32);
-            let protocol_id = snapshot.venue_meta(pid).map_or_else(
-                || {
-                    snapshot
-                        .csr
-                        .locator(pid)
-                        .map_or(ProtocolId::UniswapV2, |loc| {
-                            default_protocol_id(loc.protocol_tag)
-                        })
-                },
-                |meta| meta.protocol_id,
-            );
-            !exclude_protocol_ids.contains(protocol_id)
-        }))
+    if exclude_protocol_ids.is_empty() || eligible.is_empty() {
+        return eligible;
+    }
+
+    let exclude_oob_default = exclude_protocol_ids.contains(ProtocolId::UniswapV2);
+    let mut excluded_tag_mask = 0u16;
+    for tag in PoolKindTag::ALL {
+        if exclude_protocol_ids.contains(default_protocol_id(tag)) {
+            excluded_tag_mask |= tag.mask_bit();
+        }
+    }
+
+    if snapshot.venue_meta.is_empty() {
+        if excluded_tag_mask == 0 && !exclude_oob_default {
+            return eligible;
+        }
+        let elig_len = usize::try_from(eligible.len()).unwrap_or(usize::MAX);
+        let loc_len = snapshot.csr.pool_locator.len();
+        if elig_len.saturating_mul(2) < loc_len {
+            return filter_eligible_by_iter(snapshot, &eligible, exclude_protocol_ids);
+        }
+        let excluded_bm = RoaringBitmap::from_sorted_iter(
+            snapshot
+                .csr
+                .pool_locator
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, loc)| {
+                    ((excluded_tag_mask & loc.protocol_tag.mask_bit()) != 0)
+                        .then(|| u32::try_from(idx).ok())
+                        .flatten()
+                })
+                .chain(oob_excluded_iter(&eligible, loc_len, exclude_protocol_ids)),
+        )
         .unwrap_or_default();
+        if !excluded_bm.is_empty() {
+            core::ops::SubAssign::sub_assign(&mut eligible, &excluded_bm);
+        }
+        return eligible;
+    }
+
+    let elig_len = usize::try_from(eligible.len()).unwrap_or(usize::MAX);
+    let meta_len = snapshot.venue_meta.len();
+    let loc_len = snapshot.csr.pool_locator.len();
+    let total_indexed = meta_len.max(loc_len);
+    if elig_len.saturating_mul(2) < total_indexed {
+        return filter_eligible_by_iter(snapshot, &eligible, exclude_protocol_ids);
+    }
+
+    let meta_iter = snapshot
+        .venue_meta
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, meta)| {
+            exclude_protocol_ids
+                .contains(meta.protocol_id)
+                .then(|| u32::try_from(idx).ok())
+                .flatten()
+        });
+    let tail_iter = snapshot
+        .csr
+        .pool_locator
+        .get(meta_len..loc_len)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(move |(offset, loc)| {
+            (excluded_tag_mask != 0 && (excluded_tag_mask & loc.protocol_tag.mask_bit()) != 0)
+                .then(|| u32::try_from(meta_len.saturating_add(offset)).ok())
+                .flatten()
+        });
+    let excluded_bm = RoaringBitmap::from_sorted_iter(meta_iter.chain(tail_iter).chain(
+        oob_excluded_iter(&eligible, total_indexed, exclude_protocol_ids),
+    ))
+    .unwrap_or_default();
+    if !excluded_bm.is_empty() {
+        core::ops::SubAssign::sub_assign(&mut eligible, &excluded_bm);
     }
     eligible
 }
@@ -654,6 +752,9 @@ impl DepthIndexFingerprint {
         h = fnv_mix_slice_meta(h, &snapshot.proactive_pmm.reserve1);
         h = fnv_mix_slice_meta(h, &snapshot.shifted_cp.real_r0);
         h = fnv_mix_slice_meta(h, &snapshot.shifted_cp.real_r1);
+        for bm in &snapshot.bitmaps.by_protocol {
+            h = fnv_mix(h, bm.len());
+        }
 
         Self {
             venue_fp,
@@ -839,6 +940,10 @@ pub(crate) struct GraphRoutingIndex {
     fp: DepthIndexFingerprint,
     base_scores: Vec<u64>,
     is_hub_token: Vec<u8>,
+    /// Per-token bitmask of [`PoolKindTag::mask_bit`] values present in `snapshot.bitmaps.by_protocol`
+    /// for pools touching that token, letting [`PathFamilies::Single`] skip non-touching pool kinds
+    /// in `O(1)` without Roaring intersections or hub-adjacency rescans.
+    token_by_protocol_mask: Vec<u16>,
     sorted_offsets: Vec<u32>,
     /// Per-token split offset inside `sorted_edges`: for high-degree hub tokens,
     /// `sorted_offsets[t]..hub_split[t]` holds hub-to-hub edges and
@@ -1025,6 +1130,23 @@ impl GraphRoutingIndex {
             sorted_offsets.push(end);
         }
 
+        // 3b. Flatten `by_protocol` memberships into a dense per-pool bitmask so Step 5
+        // accumulates `token_by_protocol_mask` in the same CSR pass with zero extra `tokens_for_pool` lookups.
+        let mut pool_by_protocol_mask = vec![0u16; num_pools];
+        for kind in PoolKindTag::ALL {
+            let bit = kind.mask_bit();
+            if let Some(bm) = snapshot.bitmaps.by_protocol.get(kind.index()) {
+                for pid_u32 in bm {
+                    if let Ok(p_idx) = usize::try_from(pid_u32)
+                        && let Some(slot) = pool_by_protocol_mask.get_mut(p_idx)
+                    {
+                        *slot |= bit;
+                    }
+                }
+            }
+        }
+        let mut token_by_protocol_mask = vec![0u16; num_tokens];
+
         // 5. Build canonical (token_a, token_b) -> depth-sorted pool list index in two linear passes.
         let mut pair_slot_map: HashMap<u64, u32> = HashMap::with_capacity(num_pools.min(16_384));
         let mut pair_counts: Vec<u32> = Vec::with_capacity(num_pools.min(16_384));
@@ -1039,6 +1161,16 @@ impl GraphRoutingIndex {
             let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
                 continue;
             };
+            let kind_bits = pool_by_protocol_mask.get(p_idx).copied().unwrap_or(0);
+            if kind_bits != 0 {
+                for &tok in tokens {
+                    if let Ok(t_idx) = usize::try_from(tok.0)
+                        && let Some(slot) = token_by_protocol_mask.get_mut(t_idx)
+                    {
+                        *slot |= kind_bits;
+                    }
+                }
+            }
             let base_score = base_scores.get(p_idx).copied().unwrap_or(0);
             let entry = PairPoolEntry {
                 base_score,
@@ -1144,6 +1276,7 @@ impl GraphRoutingIndex {
             fp,
             base_scores,
             is_hub_token,
+            token_by_protocol_mask,
             sorted_offsets,
             hub_split,
             sorted_edges,
@@ -1216,6 +1349,14 @@ impl GraphRoutingIndex {
             })
             .ok()?;
         edges.get(pos).filter(|edge| edge.other_token == token)
+    }
+
+    #[inline]
+    fn token_by_protocol_mask(&self, tok: TokenId) -> u16 {
+        usize::try_from(tok.0)
+            .ok()
+            .and_then(|idx| self.token_by_protocol_mask.get(idx).copied())
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -2577,7 +2718,15 @@ fn extract_candidate_subgraph_with_graph<'s>(
         PathFamilies::Single => {
             // One enumeration per pool kind over that kind's eligible pools: every path found is
             // single-kind by construction, and each kind keeps its own best pools per hop token.
+            // A single-kind path from `src` to `dst` requires both endpoints to touch at least one
+            // pool in `by_protocol[kind]`; skip all non-shared kinds in O(1) when indexed.
+            let shared_kind_mask = use_index.map_or(u16::MAX, |index| {
+                index.token_by_protocol_mask(src) & index.token_by_protocol_mask(dst)
+            });
             for kind in PoolKindTag::ALL {
+                if (shared_kind_mask & kind.mask_bit()) == 0 {
+                    continue;
+                }
                 let Some(kind_pools) = snapshot.bitmaps.by_protocol.get(kind.index()) else {
                     continue;
                 };
@@ -9980,6 +10129,246 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn build_sparse_multi_kind_test_snapshot() -> PoolSnapshot {
+        let num_tokens = 8u32;
+        let tokens: Vec<TokenMeta> = (0..num_tokens)
+            .map(|t| TokenMeta {
+                address: AddressBytes::from(test_synth_addr(t.saturating_add(1))),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000u128,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let pairs: Vec<[TokenId; 2]> = vec![
+            [TokenId(0), TokenId(1)],
+            [TokenId(0), TokenId(2)],
+            [TokenId(2), TokenId(1)],
+            [TokenId(0), TokenId(3)],
+            [TokenId(3), TokenId(1)],
+            [TokenId(4), TokenId(5)],
+            [TokenId(5), TokenId(6)],
+            [TokenId(6), TokenId(7)],
+        ];
+        let locators: Vec<PoolLocator> = (0..pairs.len())
+            .map(|i| {
+                let row = u32::try_from(i).expect("u32");
+                let tag = match i {
+                    0..=2 => PoolKindTag::UniV2,
+                    3..=4 => PoolKindTag::AeroV2,
+                    5 => PoolKindTag::UniV3,
+                    6 => PoolKindTag::Balancer,
+                    _ => PoolKindTag::Pendle,
+                };
+                PoolLocator {
+                    protocol_tag: tag,
+                    flags,
+                    row_index: if tag == PoolKindTag::AeroV2 {
+                        row.saturating_sub(3)
+                    } else if tag == PoolKindTag::UniV2 {
+                        row
+                    } else {
+                        0
+                    },
+                }
+            })
+            .collect();
+        let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let csr = PoolGraphCsr::build(num_tokens, &slices, locators).expect("csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps
+            .liquid_tier_pools
+            .insert_range(0..u32::try_from(pairs.len()).expect("u32"));
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::Base.chain_id().0,
+                block_number: 1_000,
+                block_hash: B256::repeat_byte(0x42).into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+        for i in 0..3u32 {
+            snap.uni_v2.pool_ids.push(PoolId(i));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(
+                    100u32.saturating_add(i),
+                )));
+            snap.uni_v2.reserve0.push(10_000_000_000_000_000_000u128);
+            snap.uni_v2.reserve1.push(10_000_000_000_000_000_000u128);
+            snap.uni_v2.fee_bps.push(30);
+        }
+        let r10 = hpm_pool_state::U256Bytes::from(U256::from(10_000_000_000_000_000_000u128));
+        let scale18 = hpm_pool_state::U256Bytes::from(U256::from(1_000_000_000_000_000_000u128));
+        for i in 3..5u32 {
+            snap.aero_v2.pool_ids.push(PoolId(i));
+            snap.aero_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(
+                    100u32.saturating_add(i),
+                )));
+            snap.aero_v2
+                .curve_kind
+                .push(hpm_pool_state::SolidlyCurveKind::Volatile);
+            snap.aero_v2.reserve0.push(r10);
+            snap.aero_v2.reserve1.push(r10);
+            snap.aero_v2.fee_ppm.push(3_000);
+            snap.aero_v2.dec0_scale.push(scale18);
+            snap.aero_v2.dec1_scale.push(scale18);
+        }
+        snap
+    }
+
+    #[test]
+    fn filter_eligible_pools_for_request_matches_iter_across_venue_meta_shapes_and_oob() {
+        let mut snap = build_sparse_multi_kind_test_snapshot();
+        let all_masks = [
+            ProtocolIdMask::NONE,
+            ProtocolIdMask::NONE.with(ProtocolId::SushiSwapV2),
+            ProtocolIdMask::NONE.with(ProtocolId::UniswapV2),
+            ProtocolIdMask::NONE
+                .with(ProtocolId::UniswapV2)
+                .with(ProtocolId::AerodromeV2),
+            ProtocolIdMask::NONE
+                .with(ProtocolId::UniswapV3)
+                .with(ProtocolId::BalancerV2),
+        ];
+        let small_allow: RoaringBitmap = [0u32, 1u32].into_iter().collect();
+        let oob_pid = u32::try_from(snap.csr.pool_locator.len().saturating_add(5)).expect("u32");
+        let check_all = |s: &PoolSnapshot, label: &str| {
+            for &excl_ids in &all_masks {
+                for allow in [None, Some(&small_allow)] {
+                    let base_elig = {
+                        let mut e = s.bitmaps.eligible_pools(
+                            ProtocolMask::NONE.allowed_complement(),
+                            SubgraphFilterFlags::DEFAULT_ROUTING,
+                        );
+                        if let Some(a) = allow {
+                            e &= a;
+                        }
+                        e
+                    };
+                    let expected = if excl_ids.is_empty() {
+                        base_elig
+                    } else {
+                        filter_eligible_by_iter(s, &base_elig, excl_ids)
+                    };
+                    let actual = filter_eligible_pools_for_request(
+                        s,
+                        ProtocolMask::NONE,
+                        excl_ids,
+                        SubgraphFilterFlags::DEFAULT_ROUTING,
+                        allow,
+                    );
+                    assert_eq!(actual, expected, "{label}: excl={excl_ids:?}");
+                }
+            }
+        };
+
+        snap.venue_meta.clear();
+        check_all(&snap, "empty_meta");
+
+        let n = snap.csr.pool_locator.len();
+        let mut base_meta = test_first_univ2_venue();
+        for i in 0..(n / 2) {
+            base_meta.protocol_id = if i % 2 == 0 {
+                ProtocolId::SushiSwapV2
+            } else {
+                ProtocolId::UniswapV2
+            };
+            snap.venue_meta.push(base_meta);
+        }
+        check_all(&snap, "partial_meta");
+
+        while snap.venue_meta.len() < n {
+            base_meta.protocol_id = ProtocolId::AerodromeV2;
+            snap.venue_meta.push(base_meta);
+        }
+        snap.bitmaps.active_pools.insert(oob_pid);
+        snap.bitmaps.hook_safe_pools.insert(oob_pid);
+        snap.bitmaps.liquid_tier_pools.insert(oob_pid);
+        if let Some(bm) = snap.bitmaps.by_protocol.get_mut(PoolKindTag::UniV2.index()) {
+            bm.insert(oob_pid);
+        }
+        check_all(&snap, "full_meta_with_oob");
+    }
+
+    #[test]
+    fn single_family_indexed_matches_unindexed_across_sparse_14_kind_snapshot() {
+        let mut snap = build_sparse_multi_kind_test_snapshot();
+        let extra_pid = u32::try_from(snap.csr.pool_locator.len()).expect("u32");
+        snap.bitmaps.active_pools.insert(extra_pid);
+        snap.bitmaps.hook_safe_pools.insert(extra_pid);
+        snap.bitmaps.liquid_tier_pools.insert(extra_pid);
+        if let Some(bm) = snap
+            .bitmaps
+            .by_protocol
+            .get_mut(PoolKindTag::Pendle.index())
+        {
+            bm.insert(extra_pid);
+        }
+
+        let elig = filter_eligible_pools(
+            &snap,
+            ProtocolMask::NONE,
+            SubgraphFilterFlags::DEFAULT_ROUTING,
+            None,
+        );
+        let mut scratch_indexed = RoutingScratchpad::new();
+        let mut scratch_plain = RoutingScratchpad::new();
+
+        for (src, dst) in [
+            (TokenId(0), TokenId(1)),
+            (TokenId(1), TokenId(0)),
+            (TokenId(0), TokenId(2)),
+        ] {
+            let indexed = extract_candidate_subgraph(
+                &snap,
+                &elig,
+                src,
+                dst,
+                3,
+                PathFamilies::Single,
+                &mut scratch_indexed,
+            )
+            .expect("indexed single");
+            let unindexed = extract_candidate_subgraph_with_graph(
+                SnapshotView::base(&snap),
+                None,
+                &[],
+                &elig,
+                PathFamilies::Single,
+                PathQuery {
+                    src,
+                    dst,
+                    max_hops: 3,
+                    screen: None,
+                    depth: DepthMode::Hydrated,
+                },
+                &mut scratch_plain,
+                None,
+                None,
+                None,
+            )
+            .expect("unindexed single");
+            assert_eq!(
+                indexed.pools, unindexed.pools,
+                "pools mismatch {src:?}->{dst:?}"
+            );
+            assert_eq!(
+                indexed.paths, unindexed.paths,
+                "paths mismatch {src:?}->{dst:?}"
+            );
         }
     }
 }
