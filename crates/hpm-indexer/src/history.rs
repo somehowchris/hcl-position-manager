@@ -2893,6 +2893,12 @@ fn transfer_counterparty(
 /// (`R2-M6` / `R3-M6` / `M13`)!
 fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
     let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
+    let mut kept = Vec::new();
+    let evidence = footprint
+        .protocol_legs
+        .len()
+        .saturating_add(footprint.dex_swaps.len());
+    let sparse = evidence <= footprint.interactions.len() / 4;
 
     for (idx, inter) in footprint.interactions.iter().enumerate() {
         if inter.event_name != "ERC20.Transfer"
@@ -2901,21 +2907,32 @@ fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize
         {
             continue;
         }
+        // No matching step can suppress a transfer with neither lifecycle nor swap
+        // evidence in its transaction. Avoid extra probes if the first logs are dense.
+        let tx = interaction_tx_key(inter);
+        if evidence == 0
+            || (sparse
+                && (idx < 16 || !kept.is_empty())
+                && !footprint.protocol_legs.contains_key(&tx)
+                && !footprint.dex_swaps.contains_key(&tx))
+        {
+            kept.push(idx);
+            continue;
+        }
         let counterparty = transfer_counterparty(footprint, inter);
-        by_tx
-            .entry(interaction_tx_key(inter))
-            .or_default()
-            .push(Erc20LegCandidate {
-                interaction_idx: idx,
-                direction: inter.direction,
-                token: inter.asset,
-                counterparty,
-                amount: inter.amount,
-                suppressed: false,
-            });
+        by_tx.entry(tx).or_default().push(Erc20LegCandidate {
+            interaction_idx: idx,
+            direction: inter.direction,
+            token: inter.asset,
+            counterparty,
+            amount: inter.amount,
+            suppressed: false,
+        });
     }
 
-    let mut kept = Vec::new();
+    if by_tx.is_empty() {
+        return kept;
+    }
     for (tx_key, mut candidates) in by_tx {
         // 1. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
         if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
@@ -4983,6 +5000,52 @@ mod tests {
                 amount_out: amt,
             },
         ]
+    }
+
+    #[test]
+    fn cashflow_matching_sparse_evidence_preserves_external_transfer_order() {
+        use InteractionDirection::{Inflow, Neutral, Outflow};
+
+        let (a, b, c) = (test_addr(1), test_addr(2), test_addr(3));
+        let (pool, router, vault) = (test_addr(10), test_addr(11), test_addr(12));
+        let amt = U256::from(500u64);
+        let mut fp = WalletLogFootprint::default();
+        let transfers = [
+            (0, Outflow, a, pool, amt),
+            (0, Outflow, a, pool, amt),
+            (0, Inflow, b, pool, amt),
+            (1, Outflow, a, pool, amt),
+            (1, Inflow, b, pool, amt),
+            (2, Outflow, c, vault, amt),
+            (2, Inflow, b, vault, amt),
+            (3, Outflow, c, vault, amt),
+            (3, Outflow, c, vault, U256::ZERO),
+            (3, Neutral, c, vault, amt),
+        ];
+        for (idx, (tx, dir, token, cp, amount)) in transfers.into_iter().enumerate() {
+            let loc = (30_000, tx, u64::try_from(idx).unwrap());
+            push_test_erc20_transfer(&mut fp, loc, dir, token, Some(cp), amount);
+        }
+        assert_eq!(
+            select_external_cashflow_indices(&fp),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+
+        // Only the first matching pair in tx 0 and the vault outflow in tx 2
+        // are internal. Identical legs in tx 1 and tx 3 have no evidence.
+        let swap_key = interaction_tx_key(fp.interactions.first().unwrap());
+        let vault_key = interaction_tx_key(fp.interactions.get(5).unwrap());
+        fp.dex_swaps
+            .insert(swap_key, build_edge_case_swaps(a, b, pool, router, amt));
+        fp.protocol_legs
+            .insert(vault_key, build_edge_case_protocol_legs(c, vault, amt));
+
+        let actual = select_external_cashflow_indices(&fp);
+        assert_eq!(
+            actual,
+            reference_naive_select_external_cashflow_indices(&fp)
+        );
+        assert_eq!(actual, [1, 3, 4, 6, 7]);
     }
 
     #[test]
