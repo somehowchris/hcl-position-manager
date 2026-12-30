@@ -546,8 +546,18 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
         }
       } else {
         const tau = Math.PI * 2;
+        // Each band is filled and stroked as a single path. Coincident circles
+        // trace the same contour, but submitting thousands of copies can stall
+        // the rasterizer. Thin strokes and tiny paths can blend differently.
+        // Preserve those paths and keep all rows for selection and hit testing.
+        const seen = len >= 2048 && ctx.getTransform().a >= 2 ? new Set<string>() : null;
         for (let i = 0; i < len; i += 1) {
           const { cx, cy } = bucket[i]!;
+          if (seen) {
+            const key = `${cx}:${cy}`;
+            if (i >= 32 && seen.has(key)) continue;
+            if (seen.size < 32_768) seen.add(key);
+          }
           ctx.moveTo(cx + 3, cy);
           ctx.arc(cx, cy, 3, 0, tau);
         }
