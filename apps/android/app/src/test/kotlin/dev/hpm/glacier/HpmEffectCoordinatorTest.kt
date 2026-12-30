@@ -83,6 +83,45 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun missedPairAfterBurstDoesNotDelayTheNextSignal() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 240L, startMs = 258L)
+        pacer.started(firstSignalMs = 260L, lastSignalMs = 500L, startMs = 508L)
+        assertEquals(28L, pacer.delayMs(signalMs = 900L, nowMs = 900L))
+        // The second signal of the next pair arrived during a slow read.
+        pacer.started(firstSignalMs = 900L, lastSignalMs = 900L, startMs = 928L)
+        pacer.started(firstSignalMs = 1_050L, lastSignalMs = 1_050L, startMs = 1_256L)
+        assertEquals(8L, pacer.delayMs(signalMs = 1_800L, nowMs = 1_800L))
+        // Another pair restores batching, even when each pair needed two reads.
+        pacer.started(firstSignalMs = 1_800L, lastSignalMs = 1_800L, startMs = 1_808L)
+        pacer.started(firstSignalMs = 1_950L, lastSignalMs = 1_950L, startMs = 2_136L)
+        assertEquals(158L, pacer.delayMs(signalMs = 3_000L, nowMs = 3_000L))
+    }
+
+    @Test
+    fun matchedPairAfterBurstKeepsBatching() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 240L, startMs = 258L)
+        assertEquals(28L, pacer.delayMs(signalMs = 600L, nowMs = 600L))
+        pacer.started(firstSignalMs = 600L, lastSignalMs = 620L, startMs = 628L)
+        assertEquals(28L, pacer.delayMs(signalMs = 950L, nowMs = 950L))
+    }
+
+    @Test
+    fun idleGapClearsSustainedTrafficHistory() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 250L, startMs = 258L)
+        assertEquals(8L, pacer.delayMs(signalMs = 2_000L, nowMs = 2_000L))
+        pacer.started(firstSignalMs = 2_000L, lastSignalMs = 2_000L, startMs = 2_008L)
+        assertEquals(170L, pacer.delayMs(signalMs = 2_088L, nowMs = 2_088L))
+        pacer.started(firstSignalMs = 2_088L, lastSignalMs = 2_088L, startMs = 2_258L)
+        assertEquals(96L, pacer.delayMs(signalMs = 2_600L, nowMs = 2_600L))
+    }
+
+    @Test
     fun idleStreamRefreshesPromptlyAndRetainsTheNextSignal() {
         val firstSent = CountDownLatch(1)
         val firstRead = CountDownLatch(1)

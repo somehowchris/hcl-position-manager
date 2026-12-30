@@ -155,13 +155,15 @@ class HpmEffectCoordinator(
         private var previousStartMs: Long? = null
         private var previousSignalMs: Long? = null
         private var groupSpanMs = 0L
+        private var isBurst = false
+        private var missedBurstHint = false
 
         fun delayMs(signalMs: Long, nowMs: Long): Long {
             if (intervalMs <= 0L) return 0L
             val elapsedMs = previousStartMs?.let { nowMs - it } ?: intervalMs
             // Give a repeated pair time to arrive together. Discard the hint after a quiet
             // stream and count time already spent queued behind an in-flight read.
-            val extraMs = if (gapMs(signalMs) in intervalMs..SSE_GROUP_EXPIRY_MS) {
+            val extraMs = if (!missedBurstHint && gapMs(signalMs) in intervalMs..SSE_GROUP_EXPIRY_MS) {
                 (groupSpanMs - (nowMs - signalMs)).coerceAtLeast(0L)
             } else {
                 0L
@@ -171,9 +173,19 @@ class HpmEffectCoordinator(
         }
 
         fun started(firstSignalMs: Long, lastSignalMs: Long, startMs: Long) {
-            // The previous pair may have required two reads or fit in a single batch.
             val gap = gapMs(firstSignalMs)
-            groupSpanMs = if (gap in 0L until intervalMs) gap else (lastSignalMs - firstSignalMs).coerceAtLeast(0L)
+            if (gap in 0L until intervalMs) {
+                // A pair split across reads has one signal on each side.
+                isBurst = isBurst || groupSpanMs > 0L || lastSignalMs > firstSignalMs
+                if (isBurst) missedBurstHint = false
+                groupSpanMs = gap
+            } else {
+                // Keep batching at the old cadence. If a burst's window closed before
+                // a second signal arrived, don't predict another pair from that miss.
+                missedBurstHint = isBurst && gap in intervalMs..SSE_GROUP_EXPIRY_MS && firstSignalMs == lastSignalMs
+                isBurst = false
+                groupSpanMs = (lastSignalMs - firstSignalMs).coerceAtLeast(0L)
+            }
             previousSignalMs = lastSignalMs
             previousStartMs = startMs
         }
