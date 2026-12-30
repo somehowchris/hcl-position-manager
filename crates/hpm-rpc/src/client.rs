@@ -8349,6 +8349,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rejection_during_backoff_preserves_room_for_an_overlapping_peer() {
+        use futures_util::FutureExt as _;
+
+        let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let rejected = super::PinnedBatchWindow::default();
+        let retrying = super::PinnedBatchWindow::default();
+        let slow = super::PinnedBatchWindow::default();
+        let peer = super::PinnedBatchWindow::default();
+        for window in [&rejected, &retrying, &slow, &peer] {
+            drop(window.acquire(&reports, &slots, 0).await.unwrap());
+        }
+        for window in [&rejected, &retrying] {
+            window.reduce(Duration::from_millis(80));
+            window.reduce(Duration::from_millis(80));
+        }
+
+        let (stopped, ()) = tokio::join!(
+            biased;
+            rejected.acquire(&reports, &slots, 0),
+            async { rejected.close() },
+        );
+        assert!(stopped.is_none());
+        drop(retrying.acquire(&reports, &slots, 1).await.unwrap());
+
+        // Fill a slow history's window. The next peer must not be sent as
+        // a seventeenth array while the first sixteen are still in flight.
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            let Some(read) = slow.acquire(&reports, &slots, 0).now_or_never() else {
+                break;
+            };
+            active.push(read.unwrap());
+        }
+        assert!(!active.is_empty());
+        if let Some(read) = peer.acquire(&reports, &slots, 0).now_or_never() {
+            assert!(read.is_some());
+            assert!(active.len() < 16, "peer would exceed the recovery wave");
+        }
+        drop(active);
+        assert!(
+            peer.acquire(&reports, &slots, 0)
+                .now_or_never()
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rejected_pinned_history_releases_queued_retries_before_healthy_reads_finish() {
         let reports = super::AtomicU64::new(0);
         let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
