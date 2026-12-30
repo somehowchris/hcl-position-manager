@@ -143,6 +143,17 @@ impl Drop for SseStreamState {
     }
 }
 
+fn pop_pending_frame(pending: &mut VecDeque<Bytes>) -> Option<Bytes> {
+    // Keep a small queue for heartbeats paired with keepalive comments, but
+    // release larger replay buffers as soon as the last frame leaves the queue.
+    const MAX_RETAINED_FRAMES: usize = 4;
+    let frame = pending.pop_front()?;
+    if pending.is_empty() && pending.capacity() > MAX_RETAINED_FRAMES {
+        *pending = VecDeque::new();
+    }
+    Some(frame)
+}
+
 impl SseStreamState {
     fn record_event_sent(&mut self) {
         self.sent_count = self.sent_count.saturating_add(1);
@@ -159,7 +170,7 @@ impl SseStreamState {
         if self.done {
             return None;
         }
-        if let Some(frame) = self.pending.pop_front() {
+        if let Some(frame) = pop_pending_frame(&mut self.pending) {
             self.record_event_sent();
             self.activity = HeartbeatActivity::Active;
             return Some(Ok(frame));
@@ -904,6 +915,81 @@ async fn workbench_resets_a_cursor_beyond_the_head_and_follows_the_new_sequence(
         .expect("SSE");
     assert!(second.starts_with(b"id: 2\nevent: progress\n"));
     assert!(stream.next().now_or_never().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn drained_replay_releases_storage_and_reuses_the_small_heartbeat_queue() {
+    let mut pending = VecDeque::with_capacity(1_025);
+    let resync = Bytes::from_static(b"resync");
+    let last = Bytes::from_static(b"last event");
+    pending.extend([resync.clone(), last.clone()]);
+    assert_eq!(pop_pending_frame(&mut pending), Some(resync));
+    assert_eq!(pop_pending_frame(&mut pending), Some(last));
+    assert_eq!(pending.capacity(), 0);
+
+    let heartbeat = Bytes::from_static(b"heartbeat");
+    pending.push_back(heartbeat.clone());
+    let capacity = pending.capacity();
+    assert_eq!(pop_pending_frame(&mut pending), Some(heartbeat));
+    assert_eq!(pending.capacity(), capacity);
+    assert!(pop_pending_frame(&mut pending).is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sse_replay_preserves_session_gaps_and_live_order_across_disconnects() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let config = crate::ApiConfig {
+        sse_buffer_capacity: 16,
+        ..crate::ApiConfig::default()
+    };
+    let state = ApiState::from_workspace(&root, config, runtime).expect("load workspace");
+    let publish_pair = || {
+        let _ =
+            state.publish_session_event("other", "progress", None, None, serde_json::Value::Null);
+        let _ = state.publish_event("progress", None, None, serde_json::Value::Null);
+    };
+    for _ in 0..10 {
+        publish_pair();
+    }
+    let subscribe = |cursor| {
+        events_response(
+            State(state.share()),
+            None,
+            &HeaderMap::new(),
+            Query(EventsQuery {
+                last_event_id: Some(cursor),
+                ..EventsQuery::default()
+            }),
+            None,
+        )
+        .into_body()
+        .into_data_stream()
+    };
+
+    // The ring starts at 5. Disconnect after the first visible replay event.
+    let mut stream = subscribe(1);
+    let resync = stream.next().await.expect("resync").expect("SSE");
+    assert!(resync.starts_with(b"id: 4\nevent: stream.resync_required\n"));
+    let first = stream.next().await.expect("first event").expect("SSE");
+    assert!(first.starts_with(b"id: 6\nevent: progress\n"));
+    drop(stream);
+
+    let mut resumed = subscribe(6);
+    publish_pair(); // Queue live event 22 while replay is still pending.
+    for id in (8..=22).step_by(2) {
+        let frame = resumed
+            .next()
+            .now_or_never()
+            .expect("ready")
+            .expect("event")
+            .expect("SSE");
+        assert!(frame.starts_with(format!("id: {id}\nevent: progress\n").as_bytes()));
+    }
+    assert!(resumed.next().now_or_never().is_none());
 }
 
 #[cfg(test)]
