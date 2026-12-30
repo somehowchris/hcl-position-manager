@@ -415,7 +415,7 @@ fun ScoreScreen(
             }
         }
     }
-    val lines = remember(slice.sourceHcl) { slice.sourceHcl.lines() }
+    val lines = remember(slice.sourceHcl) { slice.openSourceLines() }
     val verifiedSha256Prefixes = remember(slice.moduleCatalog) {
         slice.moduleCatalog
             .filter { it.verified && it.sha256Short.startsWith("sha256:", ignoreCase = true) }
@@ -549,16 +549,16 @@ fun ScoreScreen(
             )
         }
 
-        // Virtualized HCL source lines — remember(rawLine, ...) avoids re-running TOKEN_REGEX on recomposition!
-        itemsIndexed(
-            items = lines,
-            key = { idx, _ -> "hcl_line_${idx + 1}" },
-            contentType = { _, _ -> "code_line" },
-        ) { idx, rawLine ->
+        // Keys and content types only need the index. Materialize text in composed rows alone.
+        items(
+            count = lines.size,
+            key = { idx -> "hcl_line_${idx + 1}" },
+            contentType = { "code_line" },
+        ) { idx ->
             val lineNo = idx + 1
             ScoreCodeLineRow(
                 lineNo = lineNo,
-                rawLine = rawLine,
+                rawLine = lines[idx],
                 isFocused = slice.focusLine == lineNo,
                 severity = diagByLine[lineNo],
                 verifiedSha256Prefixes = verifiedSha256Prefixes,

@@ -995,7 +995,13 @@ data class ScoreSlice(
     val diagnostics: List<HclDiagnostic>,
     val moduleCatalog: List<ProtocolModulePin>,
     val diffSummary: List<String>,
-)
+) {
+    // Keep only offsets between visits. Delegated properties are outside the serialized model.
+    private val sourceIndex by lazy { ScoreSourceIndex(sourceHcl) }
+
+    /** Remember this view for one visit to Score. Its line strings can go away with the screen. */
+    fun openSourceLines(): List<String> = sourceIndex.openLines()
+}
 
 // --- Slice 7: SentinelSlice (3:14 AM Triage, OvernightSummary & PipelineHeartbeat) ---
 
