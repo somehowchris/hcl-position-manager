@@ -5489,7 +5489,8 @@ impl ErpcClient {
         // Probe array support with the first chunk alongside the post-scan
         // tip check. Preserve tip error precedence and cache invalidation
         // even if the historical read fails before the tip arrives.
-        let mut heights = observed_blocks.keys().copied();
+        let ordered: Vec<_> = observed_blocks.keys().copied().collect();
+        let mut heights = log_header_heights(&ordered);
         let first = heights
             .by_ref()
             .take(DEFAULT_CODE_BATCH_CONCURRENCY)
@@ -7268,6 +7269,23 @@ mod nonce_batch_concurrent_tests {
         assert_eq!(got_fallback.len(), 12);
         assert_eq!(fallback_state.single_http_reqs.load(Ordering::Relaxed), 12);
     }
+}
+
+// Once the scan exceeds four full arrays, interleave six heights from
+// each quarter. This spreads a dense stretch across the probe and later
+// replies without sampling just one phase of a repeating pattern.
+fn log_header_heights(ordered: &[u64]) -> impl Iterator<Item = u64> + '_ {
+    const GROUP: usize = DEFAULT_CODE_BATCH_CONCURRENCY / 4;
+    let span = if ordered.len() > 4 * DEFAULT_CODE_BATCH_CONCURRENCY {
+        ordered.len().div_ceil(4)
+    } else {
+        ordered.len().max(1)
+    };
+    (0..span).step_by(GROUP).flat_map(move |offset| {
+        ordered
+            .chunks(span)
+            .flat_map(move |part| part.iter().skip(offset).take(GROUP).copied())
+    })
 }
 
 fn snapshot_header(chain: Chain, header: &Header) -> SnapshotHeader {

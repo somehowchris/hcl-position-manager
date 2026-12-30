@@ -4486,6 +4486,7 @@ enum CheckedLogScript {
     DropFirstArray(AtomicBool),
     MixedReorg,
     Dense(DenseReply),
+    DensityShift { dense_first: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -4499,8 +4500,12 @@ enum DenseReply {
     WrongHeight,
 }
 
-fn checked_log_rows() -> Value {
-    let mut rows: Vec<_> = (100..=150)
+fn checked_log_rows(state: &BatchFaultServerState) -> Value {
+    let last = match state.checked_logs {
+        Some(CheckedLogScript::DensityShift { .. }) => 221,
+        _ => 150,
+    };
+    let mut rows: Vec<_> = (100..=last)
         .map(|height| mock_log(height, hash_for_block(height)))
         .collect();
     rows.push(mock_log(120, hash_for_block(120)));
@@ -4534,6 +4539,15 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
             set_block_field(&mut orphan, "hash", json!(B256::repeat_byte(0xee)));
             return orphan;
         }
+    }
+    if let Some(CheckedLogScript::DensityShift { dense_first }) = state.checked_logs {
+        let mut response = reply_batch_fault_item(state, item);
+        let height = parse_hex_u64(item.pointer("/params/0").unwrap().as_str().unwrap()).unwrap();
+        if (height < 124) == dense_first {
+            let hashes = vec![json!(B256::repeat_byte(0x78)); 3_000];
+            set_block_field(&mut response, "transactions", Value::Array(hashes));
+        }
+        return response;
     }
     if let Some(CheckedLogScript::Dense(reply)) = state.checked_logs {
         let mut response = reply_batch_fault_item(state, item);
@@ -4778,7 +4792,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
                 json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
             )
         }
-        "eth_getLogs" if state.checked_logs.is_some() => rpc_result(&id, checked_log_rows()),
+        "eth_getLogs" if state.checked_logs.is_some() => rpc_result(&id, checked_log_rows(state)),
         "eth_getLogs" => rpc_result(&id, json!([])),
         "eth_sendRawTransaction" => rpc_result(&id, json!(B256::repeat_byte(0xaa))),
         _ => rpc_error(&id, -32601, method),
@@ -5491,6 +5505,36 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
         // After the probe, 25 heights fit in [24, 1] or [12, 12, 1] for large blocks.
         let extra = usize::from(matches!(reply, DenseReply::Large));
         assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + extra + retries);
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_size_replies_across_a_density_shift() {
+    let chain = Chain::Base;
+    // Of 120 older heights, the probe samples six of the first 24.
+    // Six dense blocks keep width 24. Eighteen narrow it to 16.
+    for (dense_first, posts) in [(true, 7), (false, 9)] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::DensityShift { dense_first }),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(221))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 123);
+        assert_eq!(logs.last().and_then(|log| log.block_number), Some(120));
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 121);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
     }
 }
 
