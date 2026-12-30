@@ -1345,6 +1345,8 @@ export function analyzeFallback(
   const declaredPositions = new Set<string>();
   const declaredModules = new Set<string>();
   const catalogByPath = new Map<string, ProtocolModuleEntry>();
+  let checkedTo = 0;
+  let inLineComment = false;
   for (const mod of catalogModules) {
     catalogByPath.set(mod.path, mod);
   }
@@ -1496,10 +1498,15 @@ export function analyzeFallback(
       const ns = m[1] ?? "";
       const refName = m[2] ?? "";
       const refStart = b.bodyStart + m.index;
-      // Ignore comments on the same line before refStart
-      const lineStartIdx = source.lastIndexOf("\n", refStart) + 1;
-      const beforeOnLine = source.slice(lineStartIdx, refStart);
-      if (!beforeOnLine.includes("#") && !beforeOnLine.includes("//")) {
+      // References arrive in source order. Check only the new part of the line
+      // since the previous reference, which always starts with "a" or "p" and
+      // therefore cannot split a "//" marker. Keep the raw-text comment rules.
+      const prefix = source.slice(checkedTo, refStart);
+      checkedTo = refStart;
+      const lineStart = prefix.lastIndexOf("\n") + 1;
+      if (lineStart > 0) inLineComment = false;
+      inLineComment ||= prefix.includes("#", lineStart) || prefix.includes("//", lineStart);
+      if (!inLineComment) {
         const table = ns === "asset" ? declaredAssets : declaredPositions;
         if (table.size > 0 && !table.has(refName)) {
           const nameStart = refStart + ns.length + 1;
