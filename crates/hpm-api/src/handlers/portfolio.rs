@@ -814,9 +814,10 @@ pub async fn post_analyze(
     };
     match outcome {
         Some(AnalyzeOutcome::Body(body, _)) => Ok(json_bytes_response(body)),
-        Some(AnalyzeOutcome::Problem(status, mut problem)) => {
+        Some(AnalyzeOutcome::Problem(status, problem)) => {
+            let mut problem = Arc::unwrap_or_clone(problem);
             problem.trace_id = trace_id;
-            Ok(problem_response(status, *problem))
+            Ok(problem_response(status, problem))
         }
         None => Err(internal(
             "the analysis was stopped before it finished; repeat the request",

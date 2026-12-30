@@ -7878,19 +7878,22 @@ output "o9" { value = input.chunk }
         };
         let seq_state = state.share();
         let seq_out = tokio::task::spawn_blocking(move || {
-            seq_state.runtime().lower_and_simulate_with_gas_quote(
-                LowerAndSimulateRequest {
-                    lowering_request: &lowering_req,
-                    lowering_policy: Some(&lowering_policy),
-                    backend: SimBackendDb::ErpcFork(unseeded_fork),
-                    sim_context,
-                    accounting: None,
-                    plan_output: Some(&mut prep.planned.plan),
-                    expected_approval_digest: None,
-                    now_unix_secs: now_secs,
-                },
-                Some(seq_gas_quote),
-            )
+            seq_state
+                .runtime()
+                .lower_and_simulate_with_gas_quote(
+                    LowerAndSimulateRequest {
+                        lowering_request: &lowering_req,
+                        lowering_policy: Some(&lowering_policy),
+                        backend: SimBackendDb::ErpcFork(unseeded_fork),
+                        sim_context,
+                        accounting: None,
+                        plan_output: Some(&mut prep.planned.plan),
+                        expected_approval_digest: None,
+                        now_unix_secs: now_secs,
+                    },
+                    Some(seq_gas_quote),
+                )
+                .map_err(Box::new)
         })
         .await
         .expect("join")

@@ -6,11 +6,6 @@ async function keepPlanStationary(page: Page) {
   await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
 }
 
-async function keepPlanStationary(page: Page) {
-  // Keep the plan stationary. Reconnecting the finite fixture stream can refit it mid-gesture.
-  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
-}
-
 async function openRails(page: Page) {
   await installFixtureRoutes(page, { reviewKind: "clean" });
   await page.goto("/rails", { waitUntil: "domcontentloaded" });

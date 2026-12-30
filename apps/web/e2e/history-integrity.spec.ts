@@ -13,7 +13,9 @@ async function openHistory(page: Page) {
   await page.goto("/analytics/history", { waitUntil: "domcontentloaded" });
   await page.locator('[data-app-ready="true"]').waitFor();
   await waitForStableRender(page);
-  await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+  const address = page.getByTestId("history-address-input");
+  await expect(address).toHaveAttribute("data-hydrated", "true");
+  await address.fill(HISTORY_FIXTURE_ADDRESS);
   await fillHistoryFixtureDates(page);
 }
 

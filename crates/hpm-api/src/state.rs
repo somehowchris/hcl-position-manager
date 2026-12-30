@@ -993,7 +993,7 @@ pub(crate) struct CachedCompileArtifact {
     /// Typed diff inputs for successful compiles.
     pub(crate) diff_response: Option<Arc<CompileDiff>>,
     /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
-    pub(crate) check_result: Option<axum::extract::ws::Utf8Bytes>,
+    check_result: Option<axum::extract::ws::Utf8Bytes>,
     /// HTTP body sharing the frame allocation, or the existing `{}` fallback on error.
     pub(crate) response_no_miette_json: Bytes,
     /// Preserve the original DTO and program charge for admission and lazy miette, even
@@ -1005,6 +1005,11 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
+    /// Share the pre-validated UTF-8 buffer with the outgoing WebSocket message.
+    pub(crate) fn check_frame(&self) -> Option<axum::extract::ws::Utf8Bytes> {
+        self.check_result.clone()
+    }
+
     /// Write the unrendered response once. The HTTP body is a slice of the WebSocket
     /// frame, so both transports can send shared bytes without re-encoding on hits.
     fn wire_bytes(response: &CompileResponse) -> (Bytes, Option<axum::extract::ws::Utf8Bytes>) {
@@ -3760,7 +3765,7 @@ read "price" {
             MietteRenderMode::Disabled,
         ));
         assert!(artifact.program.is_none() && artifact.diff_response.is_none());
-        let frame = artifact.check_result.as_ref().expect("check result");
+        let frame = artifact.check_frame().expect("check result");
         let body = &artifact.response_no_miette_json;
         assert!(frame.as_bytes().as_ptr_range().contains(&body.as_ptr()));
         assert_eq!(body.as_ref(), serde_json::to_vec(&response).expect("body"));

@@ -104,13 +104,23 @@ pub(crate) enum AnalyzeOutcome {
     /// Encoded `AnalyzeResponse` body.
     Body(Bytes, EndBlock),
     /// RFC 9457 failure. Its `trace_id` belongs to the request that started the job.
-    Problem(StatusCode, Box<ProblemDetailsDto>),
+    Problem(StatusCode, Arc<ProblemDetailsDto>),
+}
+
+impl AnalyzeOutcome {
+    /// Only bump reference counts while holding the watch channel's read guard.
+    fn share(&self) -> Self {
+        match self {
+            Self::Body(body, end) => Self::Body(Bytes::clone(body), *end),
+            Self::Problem(status, problem) => Self::Problem(*status, Arc::clone(problem)),
+        }
+    }
 }
 
 impl From<ApiError> for AnalyzeOutcome {
     fn from(err: ApiError) -> Self {
         let (status, problem) = err.into_status_and_problem();
-        Self::Problem(status, Box::new(problem))
+        Self::Problem(status, Arc::new(problem))
     }
 }
 
@@ -427,7 +437,7 @@ impl AnalyzeJobs {
 
 async fn delivered(mut outcome: watch::Receiver<Option<AnalyzeOutcome>>) -> Option<AnalyzeOutcome> {
     let done = outcome.wait_for(Option::is_some).await.ok()?;
-    done.as_ref().cloned()
+    done.as_ref().map(AnalyzeOutcome::share)
 }
 
 /// See [`AnalyzeJobs::serve`].
@@ -801,6 +811,11 @@ mod tests {
             jobs.ask(key("a", 9), Arc::clone(&work).run(failure())),
         );
         assert_eq!(results, (Some(failure()), Some(failure())));
+        assert!(matches!(
+            &results,
+            (Some(AnalyzeOutcome::Problem(_, first)), Some(AnalyzeOutcome::Problem(_, second)))
+                if Arc::ptr_eq(first, second)
+        ));
         assert_eq!(work.counts(), (1, 1, 0));
         let retry = jobs
             .ask(key("a", 9), Arc::clone(&work).run(body(b"x")))
