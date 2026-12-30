@@ -103,6 +103,7 @@ function openTab(
     /** The machine sleeps: only the wall clock moves on. */
     sleep: (ms: number) => { asleep += ms; },
     restore: (persisted: boolean) => windowEvents.dispatchEvent(Object.assign(new Event("pageshow"), { persisted })),
+    goOnline: () => windowEvents.dispatchEvent(new Event("online")),
     paint: () => { for (const cb of frames.splice(0)) cb(); },
     /** Open the stream and keep it for as long as the grace for hidden tabs requires. */
     settle: () => {
@@ -309,6 +310,23 @@ test("a tab hidden during an outage stops retrying, and tries at once when shown
   assert.equal(tab.streams.length, 1);
   tab.setHidden(false);
   assert.equal(tab.streams.length, 2);
+});
+
+test("coming back online reconnects a tab on screen, but not one that gave its stream up", (t) => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  t.after(() => { delete (navigator as { onLine?: boolean }).onLine; });
+  const tab = openTab(t);
+  tab.settle();
+  tab.stream().onerror?.();
+  tab.goOnline();
+  assert.equal(tab.streams.length, 2);
+  tab.stream().onerror?.();
+  tab.setHidden(true);
+  tab.goOnline();
+  tab.wait(60_000);
+  assert.equal(tab.streams.length, 2);
+  tab.setHidden(false);
+  assert.equal(tab.streams.length, 3);
 });
 
 test("a stream lost during the grace is retried only until the grace ends", (t) => {
