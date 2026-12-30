@@ -5320,12 +5320,16 @@ impl ErpcClient {
 
     /// Scans the filter's emitters and topics through the pinned header and rechecks its hash.
     ///
-    /// The explicit range replaces any block selection in the filter.
+    /// The explicit range replaces any block selection in the filter. Older log hashes
+    /// are checked against live headers. Large scans can batch these reads. Batch width
+    /// adapts to transaction counts, but response bytes have no fixed limit.
     ///
     /// # Errors
     ///
-    /// Returns [`RpcError::InvalidRange`] if the range is reversed, a read error when querying
-    /// logs fails, or [`RpcError::ReorgDetected`] if the pinned header has changed.
+    /// Returns [`RpcError::InvalidRange`] for a reversed range, [`RpcError::BlockContextMismatch`]
+    /// for invalid log identities or header heights, [`RpcError::ReorgDetected`] for conflicting
+    /// hashes or a changed tip, or a read error if a query fails. Among live header checks, the
+    /// tip takes priority. Which older error surfaces can depend on response timing.
     pub async fn get_logs_range_checked(
         &self,
         header: &SnapshotHeader,

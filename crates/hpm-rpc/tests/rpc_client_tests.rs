@@ -1141,7 +1141,7 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
     let orphan_hash = B256::repeat_byte(0xee);
     let mode = Arc::new(AtomicUsize::new(0));
     let saw_block_hash_filter = Arc::new(AtomicBool::new(false));
-    let (url, _) = spawn_scripted_erpc(chain, {
+    let (url, requests) = spawn_scripted_erpc(chain, {
         let mode = Arc::clone(&mode);
         let saw_block_hash_filter = Arc::clone(&saw_block_hash_filter);
         move |id, method, params| {
@@ -1158,13 +1158,16 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
                     }
                     // Mode 1: parent block (99) log with mismatched blockHash != parent_hash.
                     1 => return rpc_result(id, json!([mock_log(99, orphan_hash)])),
-                    // Mode 2: two logs at block 98 with conflicting blockHashes.
+                    // Mode 2: a matching duplicate, then a conflict before a malformed log.
                     2 => {
                         return rpc_result(
                             id,
                             json!([
-                                mock_log(98, B256::repeat_byte(0x33)),
-                                mock_log(98, orphan_hash)
+                                mock_log(98, B256::repeat_byte(0x42)),
+                                mock_log(97, B256::repeat_byte(0x33)),
+                                mock_log(98, B256::repeat_byte(0x42)),
+                                mock_log(98, orphan_hash),
+                                mock_log(96, B256::ZERO)
                             ]),
                         );
                     }
@@ -1218,12 +1221,16 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
 
     // 3. Conflicting block hashes for the same block_number fail closed with ReorgDetected.
     mode.store(2, Ordering::SeqCst);
+    let before = requests.load(Ordering::SeqCst);
     assert!(matches!(
         client
             .get_logs_range_checked(&header, Filter::new(), 95)
             .await,
-        Err(RpcError::ReorgDetected { .. })
+        Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == B256::repeat_byte(0x42) && observed == orphan_hash
     ));
+    // The local conflict needs only the log query, with no header lookups.
+    assert_eq!(requests.load(Ordering::SeqCst), before + 1);
 
     // 4. Orphaned earlier log (< header.block_number - 1) fails canonicality verification.
     mode.store(3, Ordering::SeqCst);
