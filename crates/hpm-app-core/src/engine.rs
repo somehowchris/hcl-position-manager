@@ -3004,48 +3004,43 @@ impl AppCore {
         let transit = self.saga_counters.transit_totals();
         // Live partitions match a fresh projection (including tied keys) until a
         // filter edit. In redacted mode no amount needs a row-to-source lookup.
-        let projection = if self.live_fleet_projected && privacy == PrivacyMode::Redacted {
-            let mask = crate::format::format_amount_display_i128(
-                0,
-                crate::format::AmountFormatSpec::usdc(
-                    locale,
-                    crate::format::SignDisplay::Standard,
-                    privacy,
-                ),
+        if self.live_fleet_projected && privacy == PrivacyMode::Redacted {
+            let projection = FleetProjection::Reuse(
+                std::mem::take(&mut self.snapshot.fleet.rows),
+                std::mem::take(&mut self.hidden_fleet_rows),
             );
-            let mut rows = std::mem::take(&mut self.snapshot.fleet.rows);
-            let mut hidden = std::mem::take(&mut self.hidden_fleet_rows);
-            let redact = |s: &mut String| {
-                s.clear();
-                s.reserve_exact(mask.len());
-                s.push_str(&mask);
+            self.reproject_fleet(transit, projection);
+            // Each total uses the same format spec as its column, including the
+            // explicit sign on deltas. Redacted displays are independent of value.
+            let fleet = &mut self.snapshot.fleet;
+            let redact = |display: &mut String, mask: &str| {
+                display.clear();
+                display.reserve_exact(mask.len());
+                display.push_str(mask);
             };
-            for row in rows.iter_mut().chain(&mut hidden) {
-                // Only grouped factors have locale separators.
+            for row in fleet.rows.iter_mut().chain(&mut self.hidden_fleet_rows) {
                 if row.firn_mark.locale != locale
                     && let Some(hf) = row.health_factor_bps
-                    && hf >= 10_000_000
                 {
                     row.health_factor_display = crate::format::format_health_factor_bps(hf, locale);
                 }
-                if row.firn_mark.privacy != privacy {
-                    redact(&mut row.firn_mark.display);
-                    redact(&mut row.ice_realizable.display);
-                    redact(&mut row.delta_24h_display);
-                }
+                redact(&mut row.firn_mark.display, &fleet.total_firn_mark.display);
+                redact(
+                    &mut row.ice_realizable.display,
+                    &fleet.total_ice_realizable.display,
+                );
+                redact(&mut row.delta_24h_display, &fleet.delta_24h_display);
                 row.firn_mark.locale = locale;
                 row.ice_realizable.locale = locale;
                 row.firn_mark.privacy = privacy;
                 row.ice_realizable.privacy = privacy;
             }
-            FleetProjection::Reuse(rows, hidden)
         } else {
             // Release the old views before allocating the replacement partitions.
             self.snapshot.fleet.rows = Vec::new();
             self.hidden_fleet_rows = Vec::new();
-            FleetProjection::Rebuild(Vec::new())
-        };
-        self.reproject_fleet(transit, projection);
+            self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
+        }
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
