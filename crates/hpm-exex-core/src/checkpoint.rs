@@ -409,7 +409,7 @@ impl From<RiskSeverity> for AlertSeverity {
 
 /// High-priority structural/admin risk alert emitted on dedicated IPC `lane_id = 0` from
 /// `ExEx` #2 (`SPEC-15`) -> `ExEx` #1 (`SPEC-14`). Locked 1:1 across both specs.
-#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ProtocolRiskSignal {
     /// Numeric EVM chain ID.
     pub chain_id: u64,
@@ -429,7 +429,7 @@ pub struct ProtocolRiskSignal {
 
 /// Structured protocol/admin/proxy/bridge/oracle risk taxonomy carried inside
 /// [`ProtocolRiskSignal`] (`SPEC-14 §5.2`, `SPEC-15 §5.2`).
-#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum ProtocolRiskKind {
     /// EIP-1967, Compound Unitroller, or Safe proxy implementation slot changed (`E3032`).
     ProxyImplementationChanged {
