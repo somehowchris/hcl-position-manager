@@ -12,11 +12,9 @@
 //!   `"Exit unavailable"` and NEVER substitutes the accounting mark!
 
 use std::cell::Cell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 use hpm_app_core::format::log_exit_gap_position_bps;
-use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
+use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol, ThemeConfig};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, LineDash, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
@@ -323,15 +321,49 @@ pub fn firn_ice_bar_with_staleness<'a, Message: 'a>(
     .into()
 }
 
+#[inline]
+const fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogRulerStaticKey {
+    config: ThemeConfig,
+    mandate_cap_bps: u32,
+    compact: bool,
+    dimmed: bool,
+    line_control: [u32; 4],
+    ink_3: [u32; 4],
+    saffron_ink: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogRulerDynamicKey {
+    config: ThemeConfig,
+    gap_bps: u32,
+    mandate_cap_bps: u32,
+    compact: bool,
+    dimmed: bool,
+    ink_3: [u32; 4],
+    saffron_ink: [u32; 4],
+    saffron_mark: [u32; 4],
+    garnet_mark: [u32; 4],
+    garnet_ink: [u32; 4],
+    lagoon_mark: [u32; 4],
+    lagoon_ink: [u32; 4],
+}
+
 #[derive(Default)]
-struct CachedFirnCanvasState {
-    cache: canvas::Cache,
-    last_key: Cell<Option<u64>>,
+struct LogGapRulerState {
+    static_cache: canvas::Cache,
+    last_static_key: Cell<Option<LogRulerStaticKey>>,
+    dynamic_cache: canvas::Cache,
+    last_dynamic_key: Cell<Option<LogRulerDynamicKey>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LogGapRulerColors {
-    palette_key: u64,
+    config: ThemeConfig,
     line_control: Color,
     ink_3: Color,
     saffron_ink: Color,
@@ -343,22 +375,9 @@ struct LogGapRulerColors {
 }
 
 impl LogGapRulerColors {
-    fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.line_control.argb_u32,
-            p.ink_3.argb_u32,
-            p.saffron_ink.argb_u32,
-            p.saffron_mark.argb_u32,
-            p.garnet_mark.argb_u32,
-            p.garnet_ink.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.lagoon_ink.argb_u32,
-        ]
-        .hash(&mut h);
+    const fn from_palette(p: &GlacierPalette) -> Self {
         Self {
-            palette_key: h.finish(),
+            config: p.config,
             line_control: to_iced(p.line_control),
             ink_3: to_iced(p.ink_3),
             saffron_ink: to_iced(p.saffron_ink),
@@ -381,19 +400,45 @@ struct LogGapRulerProgram {
 }
 
 impl LogGapRulerProgram {
-    fn cache_key(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.gap_bps.hash(&mut h);
-        self.mandate_cap_bps.hash(&mut h);
-        self.compact.hash(&mut h);
-        self.dimmed.hash(&mut h);
-        self.colors.palette_key.hash(&mut h);
-        h.finish()
+    const fn static_key(&self) -> LogRulerStaticKey {
+        let c = self.colors;
+        LogRulerStaticKey {
+            config: c.config,
+            mandate_cap_bps: self.mandate_cap_bps,
+            compact: self.compact,
+            dimmed: self.dimmed,
+            line_control: color_bits(c.line_control),
+            ink_3: color_bits(c.ink_3),
+            saffron_ink: color_bits(c.saffron_ink),
+        }
+    }
+
+    const fn dynamic_key(&self) -> LogRulerDynamicKey {
+        let c = self.colors;
+        LogRulerDynamicKey {
+            config: c.config,
+            gap_bps: self.gap_bps,
+            mandate_cap_bps: self.mandate_cap_bps,
+            compact: self.compact,
+            dimmed: self.dimmed,
+            ink_3: color_bits(c.ink_3),
+            saffron_ink: color_bits(c.saffron_ink),
+            saffron_mark: color_bits(c.saffron_mark),
+            garnet_mark: color_bits(c.garnet_mark),
+            garnet_ink: color_bits(c.garnet_ink),
+            lagoon_mark: color_bits(c.lagoon_mark),
+            lagoon_ink: color_bits(c.lagoon_ink),
+        }
+    }
+
+    #[cfg(test)]
+    const fn cache_key(&self) -> (LogRulerStaticKey, LogRulerDynamicKey) {
+        (self.static_key(), self.dynamic_key())
     }
 }
 
 impl<Message> canvas::Program<Message> for LogGapRulerProgram {
-    type State = CachedFirnCanvasState;
+    type State = LogGapRulerState;
 
     fn draw(
         &self,
@@ -403,19 +448,25 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = self.cache_key();
-        if state.last_key.get() != Some(key) {
-            state.cache.clear();
-            state.last_key.set(Some(key));
+        let s_key = self.static_key();
+        if state.last_static_key.get() != Some(s_key) {
+            state.static_cache.clear();
+            state.last_static_key.set(Some(s_key));
+        }
+        let d_key = self.dynamic_key();
+        if state.last_dynamic_key.get() != Some(d_key) {
+            state.dynamic_cache.clear();
+            state.last_dynamic_key.set(Some(d_key));
         }
 
-        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+        let w = bounds.width.max(48.0);
+        let h = bounds.height.max(14.0);
+        let pad_x = if self.compact { 6.0 } else { 14.0 };
+        let span = (w - pad_x * 2.0).max(20.0);
+        let axis_y = if self.compact { h * 0.5 } else { 28.0 };
+
+        let static_geometry = state.static_cache.draw(renderer, bounds.size(), |frame| {
             let c = self.colors;
-            let w = bounds.width.max(48.0);
-            let h = bounds.height.max(14.0);
-            let pad_x = if self.compact { 6.0 } else { 14.0 };
-            let span = (w - pad_x * 2.0).max(20.0);
-            let axis_y = if self.compact { h * 0.5 } else { 28.0 };
 
             // Subtle base horizontal track
             frame.stroke(
@@ -500,7 +551,10 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
                     ..Text::default()
                 });
             }
+        });
 
+        let dynamic_geometry = state.dynamic_cache.draw(renderer, bounds.size(), |frame| {
+            let c = self.colors;
             // Filled active bar from 1 bps origin to gap dot
             let gap_x = pad_x + span * log_ruler_unit_x(self.gap_bps.max(1));
             let (dot_fill, dot_stroke) = if self.dimmed {
@@ -534,21 +588,53 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
                 frame.fill(&d, dot_fill);
                 frame.stroke(&d, Stroke::default().with_color(dot_stroke).with_width(1.3));
             } else {
-                frame.fill(&Path::circle(Point::new(gap_x, axis_y), r), dot_fill);
+                let dot = Path::circle(Point::new(gap_x, axis_y), r);
+                frame.fill(&dot, dot_fill);
                 frame.stroke(
-                    &Path::circle(Point::new(gap_x, axis_y), r),
+                    &dot,
                     Stroke::default().with_color(dot_stroke).with_width(1.3),
                 );
             }
         });
 
-        vec![geometry]
+        vec![static_geometry, dynamic_geometry]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FirnLayerKey {
+    config: ThemeConfig,
+    is_dark: bool,
+    canvas: [u32; 4],
+    ink_2: [u32; 4],
+    ink_3: [u32; 4],
+    line_control: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IceLayerKey {
+    config: ThemeConfig,
+    gap_bps: u32,
+    exit_available: bool,
+    dimmed: bool,
+    well: [u32; 4],
+    ink_3: [u32; 4],
+    line_control: [u32; 4],
+    lagoon_mark: [u32; 4],
+    lagoon_ink: [u32; 4],
+}
+
+#[derive(Default)]
+struct FirnIceCanvasState {
+    firn_cache: canvas::Cache,
+    last_firn_key: Cell<Option<FirnLayerKey>>,
+    ice_cache: canvas::Cache,
+    last_ice_key: Cell<Option<IceLayerKey>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct FirnIceColors {
-    palette_key: u64,
+    config: ThemeConfig,
     canvas: Color,
     well: Color,
     ink_2: Color,
@@ -559,21 +645,9 @@ struct FirnIceColors {
 }
 
 impl FirnIceColors {
-    fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.canvas.argb_u32,
-            p.well.argb_u32,
-            p.ink_2.argb_u32,
-            p.ink_3.argb_u32,
-            p.line_control.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.lagoon_ink.argb_u32,
-        ]
-        .hash(&mut h);
+    const fn from_palette(p: &GlacierPalette) -> Self {
         Self {
-            palette_key: h.finish(),
+            config: p.config,
             canvas: to_iced(p.canvas),
             well: to_iced(p.well),
             ink_2: to_iced(p.ink_2),
@@ -595,19 +669,41 @@ struct FirnIceCanvasProgram {
 }
 
 impl FirnIceCanvasProgram {
-    fn cache_key(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.is_dark.hash(&mut h);
-        self.gap_bps.hash(&mut h);
-        self.exit_available.hash(&mut h);
-        self.dimmed.hash(&mut h);
-        self.colors.palette_key.hash(&mut h);
-        h.finish()
+    const fn firn_key(&self) -> FirnLayerKey {
+        let c = self.colors;
+        FirnLayerKey {
+            config: c.config,
+            is_dark: self.is_dark,
+            canvas: color_bits(c.canvas),
+            ink_2: color_bits(c.ink_2),
+            ink_3: color_bits(c.ink_3),
+            line_control: color_bits(c.line_control),
+        }
+    }
+
+    const fn ice_key(&self) -> IceLayerKey {
+        let c = self.colors;
+        IceLayerKey {
+            config: c.config,
+            gap_bps: self.gap_bps,
+            exit_available: self.exit_available,
+            dimmed: self.dimmed,
+            well: color_bits(c.well),
+            ink_3: color_bits(c.ink_3),
+            line_control: color_bits(c.line_control),
+            lagoon_mark: color_bits(c.lagoon_mark),
+            lagoon_ink: color_bits(c.lagoon_ink),
+        }
+    }
+
+    #[cfg(test)]
+    const fn cache_key(&self) -> (FirnLayerKey, IceLayerKey) {
+        (self.firn_key(), self.ice_key())
     }
 }
 
 impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
-    type State = CachedFirnCanvasState;
+    type State = FirnIceCanvasState;
 
     fn draw(
         &self,
@@ -617,18 +713,23 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = self.cache_key();
-        if state.last_key.get() != Some(key) {
-            state.cache.clear();
-            state.last_key.set(Some(key));
+        let f_key = self.firn_key();
+        if state.last_firn_key.get() != Some(f_key) {
+            state.firn_cache.clear();
+            state.last_firn_key.set(Some(f_key));
+        }
+        let i_key = self.ice_key();
+        if state.last_ice_key.get() != Some(i_key) {
+            state.ice_cache.clear();
+            state.last_ice_key.set(Some(i_key));
         }
 
-        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            let c = self.colors;
-            let w = bounds.width.max(1.0);
+        let w = bounds.width.max(1.0);
+        let firn_y = 2.0;
+        let bar_h = 20.0;
 
-            let firn_y = 2.0;
-            let bar_h = 20.0;
+        let firn_geometry = state.firn_cache.draw(renderer, bounds.size(), |frame| {
+            let c = self.colors;
             frame.fill_rectangle(Point::new(0.0, firn_y), Size::new(w, bar_h), c.canvas);
             let dot_alpha_1 = if self.is_dark { 0.82 } else { 0.48 };
             let dot_alpha_2 = if self.is_dark { 0.72 } else { 0.38 };
@@ -636,7 +737,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
             let dot_c2 = c.ink_3.scale_alpha(dot_alpha_2);
 
             // Render crisp 1–2px Firn stipple grain with fast non-AA pixel rects (zero Bézier
-            // flattening / scanline AA overhead; cached cleanly inside `canvas::Cache`!)
+            // flattening / scanline AA overhead; cached independently of live `gap_bps` ticks).
             let mut x = 2.0_f32;
             while x < w - 1.0 {
                 let mut y = firn_y + 2.0;
@@ -664,7 +765,10 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                 ),
                 Stroke::default().with_color(c.line_control).with_width(1.0),
             );
+        });
 
+        let ice_geometry = state.ice_cache.draw(renderer, bounds.size(), |frame| {
+            let c = self.colors;
             let ice_y = firn_y + bar_h + 7.0;
             if self.exit_available {
                 let gap_frac =
@@ -736,7 +840,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
             }
         });
 
-        vec![geometry]
+        vec![firn_geometry, ice_geometry]
     }
 }
 
@@ -835,5 +939,64 @@ mod tests {
             assert_ne!(ruler_base, ruler_cvd);
             assert_ne!(ruler_base, ruler_hc);
         }
+    }
+
+    #[test]
+    fn dual_layer_keys_isolate_static_firn_and_ruler_layers_from_live_gap_ticks() {
+        let light = GlacierPalette::resolve(ThemeConfig::LIGHT);
+        let dark = GlacierPalette::resolve(ThemeConfig::DARK);
+
+        let bar_a = FirnIceCanvasProgram {
+            colors: FirnIceColors::from_palette(&light),
+            is_dark: false,
+            gap_bps: 41,
+            exit_available: true,
+            dimmed: false,
+        };
+        let bar_b = FirnIceCanvasProgram {
+            gap_bps: 420,
+            exit_available: false,
+            dimmed: true,
+            ..bar_a
+        };
+        let bar_dark = FirnIceCanvasProgram {
+            colors: FirnIceColors::from_palette(&dark),
+            is_dark: true,
+            ..bar_a
+        };
+        // Static Firn stipple layer must NEVER invalidate on live gap_bps, exit_available, or dimmed changes.
+        assert_eq!(bar_a.firn_key(), bar_b.firn_key());
+        assert_ne!(bar_a.ice_key(), bar_b.ice_key());
+        // Theme/appearance toggle MUST invalidate both layers.
+        assert_ne!(bar_a.firn_key(), bar_dark.firn_key());
+        assert_ne!(bar_a.ice_key(), bar_dark.ice_key());
+
+        let ruler_a = LogGapRulerProgram {
+            colors: LogGapRulerColors::from_palette(&light),
+            gap_bps: 41,
+            mandate_cap_bps: 250,
+            compact: false,
+            dimmed: false,
+        };
+        let ruler_tick = LogGapRulerProgram {
+            gap_bps: 420,
+            ..ruler_a
+        };
+        let ruler_dimmed = LogGapRulerProgram {
+            dimmed: true,
+            ..ruler_a
+        };
+        let ruler_cap = LogGapRulerProgram {
+            mandate_cap_bps: 500,
+            ..ruler_a
+        };
+        // Static ruler track/ticks/labels/cap must NEVER invalidate on live gap_bps ticks.
+        assert_eq!(ruler_a.static_key(), ruler_tick.static_key());
+        assert_ne!(ruler_a.dynamic_key(), ruler_tick.dynamic_key());
+        // `dimmed` and `mandate_cap_bps` MUST invalidate BOTH static and dynamic layers.
+        assert_ne!(ruler_a.static_key(), ruler_dimmed.static_key());
+        assert_ne!(ruler_a.dynamic_key(), ruler_dimmed.dynamic_key());
+        assert_ne!(ruler_a.static_key(), ruler_cap.static_key());
+        assert_ne!(ruler_a.dynamic_key(), ruler_cap.dynamic_key());
     }
 }
