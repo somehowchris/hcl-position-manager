@@ -2090,6 +2090,8 @@ struct ForkStateCache {
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
     block_hashes: ShardedMap<u64, B256>,
+    /// Read-ahead hint only. Concurrent misses can affect batch width, never verification.
+    ancestor_window: AtomicU64,
     prefetched_probes: ShardedMap<B256, ()>,
     gas_quote: Mutex<(u64, Option<PinnedGasQuote>)>,
 }
@@ -2104,6 +2106,7 @@ impl Default for ForkStateCache {
             code_by_hash: ShardedMap::new(),
             storage: ShardedMap::new(),
             block_hashes: ShardedMap::new(),
+            ancestor_window: AtomicU64::new(1),
             prefetched_probes: ShardedMap::new(),
             gas_quote: Mutex::new((0, None)),
         }
@@ -2116,6 +2119,23 @@ impl ForkStateCache {
         self.epoch.0.load(AtomicOrdering::Acquire)
     }
 
+    /// Reset on a jump or an incomplete batch. Only a successful adjacent
+    /// extension can grow the window for the next miss.
+    fn take_ancestor_window(
+        &self,
+        client: &ErpcClient,
+        header: &SnapshotHeader,
+        current: u64,
+        target: u64,
+    ) -> u64 {
+        let window = self.ancestor_window.swap(1, AtomicOrdering::Relaxed);
+        if current.saturating_sub(target) == 1 && client.is_json_rpc_batch_supported(header.chain) {
+            window
+        } else {
+            0
+        }
+    }
+
     fn clear(&self) {
         let _guard = self.clear_lock.lock();
         self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
@@ -2125,6 +2145,7 @@ impl ForkStateCache {
         // `basic_account` -> `code_by_hash` sequence never observes missing code after a clear.
         self.storage.clear();
         self.block_hashes.clear();
+        self.ancestor_window.store(1, AtomicOrdering::Relaxed);
         self.prefetched_probes.clear();
         let mut quote = self.gas_quote.lock();
         quote.0 = quote.0.wrapping_add(1);
@@ -2668,21 +2689,30 @@ async fn fetch_ancestor_block_hashes(
         return Ok(chain_links);
     }
 
-    // Speculatively batch-fetch `target_number..=cur_number` in 1 JSON-RPC array batch
+    // Loops over successively older `BLOCKHASH` values would otherwise need
+    // a two-header batch per step. Reset on a jump or any unverified link.
+    let mut window = cache.take_ancestor_window(client, header, cur_number, target_number);
+    let floor = target_number
+        .saturating_sub(window.saturating_sub(1))
+        .max(header.block_number.saturating_sub(256));
+    // Speculatively batch-fetch `floor..=cur_number` in 1 JSON-RPC array batch
     // (at most 256 headers) so every `parent_hash` link including the terminal link to
     // `target_number` is cross-checked locally against the next header in the batch.
     let speculative = client
-        .fetch_headers_by_range_batch(header.chain, target_number..=cur_number)
+        .fetch_headers_by_range_batch(header.chain, floor..=cur_number)
         .await
         .unwrap_or_default();
 
-    while cur_number > target_number {
+    while cur_number > floor {
         let prev_num = cur_number.saturating_sub(1);
         let speculative_claimed_parent = if let Some(blk) = speculative.get(&cur_number)
             && blk.block_number == cur_number
             && blk.block_hash == cur_hash
         {
             if blk.parent_hash == cur_hash || (prev_num > 0 && blk.parent_hash.is_zero()) {
+                if cur_number <= target_number {
+                    break;
+                }
                 return Err(SimError::ReorgDetected {
                     expected: cur_hash,
                     observed: blk.parent_hash,
@@ -2705,6 +2735,12 @@ async fn fetch_ancestor_block_hashes(
             None
         };
 
+        // Cache extra ancestors only along the same corroborated chain. Never
+        // walk by hash or fail the requested lookup for an optional older link.
+        if cur_number <= target_number {
+            break;
+        }
+        window = 0;
         let blk = client
             .fetch_block_by_hash(header.chain, cur_hash)
             .await
@@ -2732,6 +2768,12 @@ async fn fetch_ancestor_block_hashes(
         chain_links.push((cur_number, cur_hash));
     }
 
+    if window > 0 && cur_number == floor {
+        // Double only after verifying the entire contiguous batch.
+        cache
+            .ancestor_window
+            .store(window.saturating_mul(2).min(32), AtomicOrdering::Relaxed);
+    }
     Ok(chain_links)
 }
 
