@@ -1517,10 +1517,13 @@ impl HpmDesktopApp {
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
-        let score_navigation = matches!(
-            cmd,
-            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. }
-        );
+        let navigation_slice = match cmd {
+            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. } => {
+                DirtySlices::SCORE
+            }
+            AppCommand::SelectSaga { .. } => DirtySlices::SAGA,
+            _ => 0,
+        };
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
@@ -1548,7 +1551,12 @@ impl HpmDesktopApp {
                 };
             }
             if !out.dirty.is_empty() {
-                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), &out, score_navigation);
+                sync_dirty_slices(
+                    &mut self.snapshot,
+                    guard.snapshot(),
+                    &out,
+                    out.dirty.mask == navigation_slice,
+                );
             }
             (out, false)
         };
@@ -5769,7 +5777,7 @@ fn sync_dirty_slices(
     dst: &mut ViewModelSnapshot,
     src: &ViewModelSnapshot,
     output: &hpm_app_core::DispatchOutput,
-    score_navigation: bool,
+    navigation: bool,
 ) {
     let dirty = output.dirty;
     if dirty.contains(DirtySlices::REVIEW) {
@@ -5787,13 +5795,14 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
     }
-    // Navigation changes only the caret and (on a move) possibly completions.
     // A skipped dispatch or a saturated revision makes the previous state ambiguous.
-    if score_navigation
-        && dirty.mask == DirtySlices::SCORE
+    let consecutive_navigation = navigation
         && output.effects.is_empty()
         && src.revision != u64::MAX
-        && dst.revision.checked_add(1) == Some(src.revision)
+        && dst.revision.checked_add(1) == Some(src.revision);
+    // Score navigation changes only the caret and possibly completions.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SCORE
         && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
         && dst.score.document_version == src.score.document_version
         && dst.score.file_path == src.score.file_path
@@ -5812,7 +5821,19 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::SENTINEL) {
         dst.sentinel.clone_from(&src.sentinel);
     }
-    if dirty.contains(DirtySlices::SAGA) {
+    // SelectSaga changes only the focused ID. Keep the records and their totals
+    // together. Every other command, including hydration, copies the full slice.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SAGA
+        && src.slice_revs.saga_rev != u64::MAX
+        && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
+        && dst.saga.sagas.len() == src.saga.sagas.len()
+    {
+        sync_opt_string(
+            &mut dst.saga.selected_saga_id,
+            src.saga.selected_saga_id.as_deref(),
+        );
+    } else if dirty.contains(DirtySlices::SAGA) {
         dst.saga.clone_from(&src.saga);
     }
     if dirty.contains(DirtySlices::SIGNING_HANDOFF) {
@@ -6281,7 +6302,7 @@ fn sanitize_id_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod score_sync_tests {
+mod navigation_sync_tests {
     use hpm_app_core::{DispatchOutput, ViewModelSnapshot};
 
     use super::{
@@ -6348,6 +6369,48 @@ mod score_sync_tests {
         assert_eq!(app.snapshot.score.analysis.diagnostics, []);
         dispatch_and_compare(&mut app, AppCommand::FocusScoreLine { line: 3 });
         dispatch_and_compare(&mut app, AppCommand::ExitDemoMode);
+    }
+
+    #[test]
+    fn selecting_a_saga_preserves_records_and_matches_full_snapshots() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let records = app.snapshot.saga.sagas.as_ptr();
+        let first = app.snapshot.saga.sagas.first().map(|s| s.saga_id.clone());
+        assert!(first.is_some());
+        for saga_id in [None, first.clone(), first, Some("missing".to_owned()), None] {
+            dispatch_and_compare(&mut app, AppCommand::SelectSaga { saga_id });
+            assert_eq!(app.snapshot.saga.sagas.as_ptr(), records);
+            assert_eq!(app.snapshot.saga, app.core.lock().snapshot().saga);
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unexpected_selection_restores_the_full_saga_slice() {
+        let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+        let mut before = core.snapshot().clone();
+        let out = core.dispatch(AppCommand::SelectSaga {
+            saga_id: Some("missing".to_owned()),
+        });
+        let src = core.snapshot();
+        assert_eq!(out.dirty.mask, DirtySlices::SAGA);
+        before.saga.in_transit_usdc_display.push_str(" stale");
+        let check = |invalidate: fn(&mut ViewModelSnapshot, &mut DispatchOutput)| {
+            let mut dst = before.clone();
+            let mut output = out.clone();
+            invalidate(&mut dst, &mut output);
+            sync_dirty_slices(&mut dst, src, &output, true);
+            assert_eq!(&dst, src);
+        };
+        check(|dst, _| dst.revision = u64::MAX);
+        check(|dst, _| dst.slice_revs.saga_rev = u64::MAX);
+        check(|dst, _| dst.saga.sagas.clear());
+        check(|_, out| {
+            out.effects
+                .push(AppEffect::CancelRequest { request_seq: 1 });
+        });
+        check(|_, out| out.dirty.mark(DirtySlices::SHELL));
+        sync_dirty_slices(&mut before, src, &out, false);
+        assert_eq!(&before, src);
     }
 
     #[test]
