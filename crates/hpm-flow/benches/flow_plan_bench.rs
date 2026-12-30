@@ -1,6 +1,6 @@
 //! Reproducible 2-vCPU Criterion benchmark for `hpm-flow`:
 //! 250-position multi-chain DAG planning + all 5 optimization passes + dual-strategy async
-//! boundary splitting (`FLOW-001` SLO target: `< 50 ms`).
+//! boundary splitting (`FLOW-001` SLO target: `< 50 ms`), plus a single-borrow scaling case.
 
 use std::hint::black_box;
 
@@ -367,5 +367,76 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_flow_plan_250_positions);
+/// Ordered deposits and a separate borrow share a risk account. Pass 4 must preserve
+/// every deposit-to-borrow edge in source order, even when later edges imply earlier ones.
+fn bench_single_borrow(c: &mut Criterion) {
+    let asset = AssetId::erc20(Chain::Base, BASE_USDC_ADDR);
+    let planner = FlowPlanner::new(FlowPlannerConfig::new(asset));
+    let mut group = c.benchmark_group("hpm_flow/single_borrow");
+    group.sample_size(10);
+    for n in [4, 250, 8_000, 16_000] {
+        let mut template = FlowDagArena::new();
+        for i in 0..=n {
+            let kind = if i == n {
+                FlowNodeKind::Borrow
+            } else {
+                FlowNodeKind::Deposit
+            };
+            let mut vertex = make_bench_vertex(
+                format!("lend_{i}"),
+                kind,
+                Chain::Base,
+                PositionId::new(format!("pos_{i}")).ok(),
+                OWNER,
+                PreAsyncSafetyFlags::default(),
+                FlowNodePayload::LendingAction {
+                    protocol: ProtocolId::AaveV3,
+                    market: B256::ZERO,
+                    asset,
+                    amount: 100,
+                },
+            );
+            vertex.resources.push(ResourceAccess {
+                key: ResourceKey::ProtocolRiskAccount {
+                    chain: Chain::Base,
+                    owner: OWNER,
+                    protocol: ProtocolId::AaveV3,
+                    market: B256::ZERO,
+                },
+                mode: AccessMode::Write,
+            });
+            assert_eq!(template.push_vertex(vertex), Ok(GraphIdx(i)), "vertex {i}");
+        }
+        for i in 1..n {
+            let edge = FlowGraphEdge {
+                from: GraphIdx(i - 1),
+                to: GraphIdx(i),
+                kind: DependencyKind::TokenFlow,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            };
+            assert!(template.push_edge(edge).is_ok(), "deposit edge {i}");
+        }
+        let expected_edges = template.edge_count() + template.node_count() - 1;
+        assert!(
+            planner
+                .plan(template.clone(), Vec::new())
+                .is_ok_and(|plan| {
+                    plan.ready_for_simulation && plan.arena.edge_count() == expected_edges
+                }),
+            "expected one edge from each of {n} deposits to the borrow"
+        );
+        group.bench_function(n.to_string(), |b| {
+            b.iter_batched(
+                || template.clone(),
+                |arena| black_box(planner.plan(black_box(arena), Vec::new())),
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_flow_plan_250_positions, bench_single_borrow);
 criterion_main!(benches);

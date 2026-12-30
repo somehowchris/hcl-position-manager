@@ -34,6 +34,9 @@ pub const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-trace-id");
 /// Canonical session authentication header (`SPEC-09`, `Major 1`).
 pub const SESSION_HEADER: HeaderName = HeaderName::from_static("x-hpm-session");
 
+/// Header in which a caller says how long it waits (`Prefer: wait=N`).
+const PREFER_HEADER: HeaderName = HeaderName::from_static("prefer");
+
 /// Session key shared by all callers under `SessionAuthMode::ExplicitLoopbackOptOut`.
 const LOOPBACK_OPT_OUT_KEY: &str = "loopback-opt-out";
 
@@ -343,6 +346,10 @@ impl OtlpSpanExporter {
     /// Other failures reset the limit to 16, doubling with each success. A failed POST can lose
     /// the whole batch. Only explicit HTTP 413 rejections of batches larger than 16 trigger a
     /// split and a permanent 16-span ceiling for this exporter.
+    ///
+    /// Dropping the sender lets the worker drain the queue while the runtime is alive.
+    /// Cancelling an in-flight POST counts as one failed attempt. Acceptance is unknown,
+    /// and spans still waiting to be sent do not count as attempts.
     #[must_use]
     pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
         let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -382,6 +389,21 @@ impl OtlpSpanExporter {
     }
 }
 
+// Settle each attempt once, even if Tokio drops the worker during send().await.
+struct OtlpExportAttempt<'a> {
+    metrics: &'a ApiMetrics,
+    acknowledged_spans: Option<u64>,
+}
+
+impl Drop for OtlpExportAttempt<'_> {
+    fn drop(&mut self) {
+        match self.acknowledged_spans {
+            Some(count) => self.metrics.record_otlp_exported(count),
+            None => self.metrics.record_otlp_failure(),
+        }
+    }
+}
+
 async fn export_otlp_queue(
     mut rx: mpsc::Receiver<CompletedHttpSpan>,
     client: reqwest::Client,
@@ -395,10 +417,10 @@ async fn export_otlp_queue(
     let mut first_post = true;
     // recv_many waits for the first span only, including when draining a closed queue.
     while rx.recv_many(&mut batch, limit).await != 0 {
-        let mut pending = batch.as_slice();
-        let mut size = pending.len();
-        while !pending.is_empty() {
-            let (chunk, rest) = pending.split_at(size);
+        let mut size = batch.len();
+        let mut pending = batch.drain(..size);
+        while size > 0 {
+            let (chunk, _) = pending.as_slice().split_at(size);
             let body = encode_otlp_json_bytes(chunk);
             if body.is_none() && size > 1 {
                 // Fit a shorter prefix before sending or counting an export attempt.
@@ -408,6 +430,10 @@ async fn export_otlp_queue(
             let oversized = body
                 .as_ref()
                 .is_some_and(|b| b.len() > OTLP_MAX_BATCH_BYTES);
+            let mut attempt = OtlpExportAttempt {
+                metrics: &metrics,
+                acknowledged_spans: None,
+            };
             let status = match body {
                 Some(body) => client
                     .post(&traces_url)
@@ -421,15 +447,13 @@ async fn export_otlp_queue(
             };
             let size_rejected = status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE);
             if status.is_some_and(|s| s.is_success()) {
-                let count = u64::try_from(size).unwrap_or(1);
-                metrics.record_otlp_exported(count);
+                attempt.acknowledged_spans = Some(u64::try_from(size).unwrap_or(1));
                 limit = if first_post {
                     ceiling
                 } else {
                     limit.saturating_mul(2).min(ceiling)
                 };
             } else {
-                metrics.record_otlp_failure();
                 // Rejection of a standalone span above the byte cap says nothing about
                 // ordinary batches. Transport failures still reduce the next request.
                 if !(oversized && size_rejected) {
@@ -444,10 +468,11 @@ async fn export_otlp_queue(
                 }
             }
             first_post = false;
-            pending = rest;
+            // Keep spans through a possible 413 split, then drop their strings before
+            // waiting for the next reply. The vector keeps its backing allocation.
+            pending.by_ref().take(size).for_each(drop);
             size = limit.min(pending.len());
         }
-        batch.clear();
     }
 }
 
@@ -928,15 +953,35 @@ pub async fn trace_and_metrics_middleware(
     response
 }
 
+/// Seconds the caller waits for a response, from `Prefer: wait=N` (RFC 7240 section 4.3).
+fn preferred_wait_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get_all(PREFER_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|preference| preference.split(';').next()?.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("wait"))
+        .and_then(|(_, secs)| secs.trim().trim_matches('"').parse().ok())
+}
+
 /// Axum middleware enforcing the configured unary HTTP request timeout and returning an RFC 9457
 /// `504 Gateway Timeout` envelope (zero `dyn` / zero `BoxError`).
+///
+/// A caller that gives up earlier says so with `Prefer: wait=N` and then gets a `503` envelope
+/// after N seconds instead of having to abort. The header cannot extend the configured timeout.
 pub async fn unary_timeout_middleware(
     State(state): State<ApiState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     let timeout_secs = state.config().request_timeout_secs;
-    let timeout_dur = state.config().request_timeout();
+    let caller_wait =
+        preferred_wait_secs(req.headers()).filter(|&secs| secs > 0 && secs < timeout_secs);
+    let timeout_dur = caller_wait.map_or_else(
+        || state.config().request_timeout(),
+        std::time::Duration::from_secs,
+    );
     let route = RouteLabel::from_matched_path(req.extensions().get::<MatchedPath>());
     let trace_id_arc = req
         .extensions()
@@ -949,10 +994,22 @@ pub async fn unary_timeout_middleware(
             let trace_id = trace_id_arc
                 .as_deref()
                 .map_or_else(|| String::from(FALLBACK_TRACE_ID), String::from);
-            ApiError::RequestTimeout {
-                timeout_secs,
-                instance: String::from(route.as_str()),
-                trace_id,
+            let instance = String::from(route.as_str());
+            match caller_wait {
+                Some(secs) => ApiError::ServiceUnavailable {
+                    diag_code: DiagCode::E6002,
+                    title: "No Result In Time",
+                    detail: format!(
+                        "no result within the {secs}s that the caller waits, for example because the RPC node did not answer. Repeat the request. An analysis continues in the meantime, unless too many were already running"
+                    ),
+                    instance,
+                    trace_id,
+                },
+                None => ApiError::RequestTimeout {
+                    timeout_secs,
+                    instance,
+                    trace_id,
+                },
             }
             .into_response()
         })
@@ -1121,9 +1178,28 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CompletedHttpSpan, TraceContext, encode_otlp_json_batch, encode_otlp_json_bytes,
-        parse_w3c_traceparent,
+        CompletedHttpSpan, HeaderMap, HeaderValue, PREFER_HEADER, TraceContext,
+        encode_otlp_json_batch, encode_otlp_json_bytes, parse_w3c_traceparent, preferred_wait_secs,
     };
+
+    #[test]
+    fn the_callers_wait_is_read_from_any_prefer_header() {
+        for (values, expected) in [
+            (&["wait=9"][..], Some(9)),
+            (&["respond-async, Wait = \"9\"; strict"], Some(9)),
+            (&["respond-async", "wait=9"], Some(9)),
+            (&["wait=soon"], None),
+            (&["wait"], None),
+            (&["waiting=9"], None),
+            (&[], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                let _ = headers.append(PREFER_HEADER, HeaderValue::from_static(value));
+            }
+            assert_eq!(preferred_wait_secs(&headers), expected, "{values:?}");
+        }
+    }
 
     #[test]
     fn trace_context_stack_header_matches_to_traceparent() {

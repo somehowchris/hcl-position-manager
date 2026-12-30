@@ -7,7 +7,8 @@
 //! - Hierarchical semantic symbol outline (`workspace`, `asset`, `position`, `risk_mandate`, `action`, `module`, ...)
 //! - Context-aware cursor completions & top-level block keyword catalog (`BLOCK_SCHEMAS`)
 //! - Flow graph summary (mode, nodes, edges, positions, actions, waves, chains)
-//! - Single-slot BLAKE3 document cache skipping redundant re-parses when buffer text is unchanged.
+//! - Single-slot cached document skipping redundant re-parses and full-buffer hashing when
+//!   buffer text is unchanged.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -16,9 +17,9 @@ use hpm_domain::{FileId, SourceFile};
 use hpm_hcl::intel::{
     CompletionItemDto, DiagnosticSeverityDto, DocumentSymbols, HclCompletionsResponse,
     HclHoverResponse, IntelDiagnosticDto, Utf16LineIndex, Utf16Mapper, build_diagnostics,
-    complete_at_cursor, complete_at_cursor_with_arena, complete_local_at_cursor_with_limit,
-    cursor_recovery_patch_key, extract_ast_fallback_summary_from_arena, hover_at_cursor,
-    hover_at_cursor_with_arena, recover_parsed_arena,
+    complete_at_cursor, complete_local_at_cursor_with_limit, cursor_recovery_patch_key,
+    extract_ast_fallback_summary_from_arena, hover_at_cursor, hover_at_cursor_with_arena,
+    recover_parsed_arena,
 };
 use hpm_hcl::{
     AstArena, BLOCK_SCHEMAS, BlockId, BlockKind, CompileMode, CompileOptions, CompiledFile,
@@ -180,8 +181,7 @@ struct CachedRecoveredDoc {
 
 #[derive(Debug)]
 struct ParsedCursorCache {
-    source_hash: [u8; 32],
-    source_len: usize,
+    source: Box<str>,
     has_syntax_errors: bool,
     arena: AstArena,
     line_index: Utf16LineIndex,
@@ -190,14 +190,13 @@ struct ParsedCursorCache {
 }
 
 impl ParsedCursorCache {
-    fn parse(source: &str, source_hash: [u8; 32]) -> Option<Self> {
+    fn parse(source: &str) -> Option<Self> {
         let source_file = SourceFile::new(FileId(0), "strategy.hcl", source).ok()?;
         let parsed = parse_source(&source_file);
         let has_syntax_errors = parsed.diagnostics.has_errors();
         let line_index = Utf16LineIndex::new(source);
         Some(Self {
-            source_hash,
-            source_len: source.len(),
+            source: Box::from(source),
             has_syntax_errors,
             arena: parsed.arena,
             line_index,
@@ -206,8 +205,9 @@ impl ParsedCursorCache {
         })
     }
 
-    fn matches(&self, source_hash: [u8; 32], source_len: usize) -> bool {
-        self.source_len == source_len && self.source_hash == source_hash
+    #[inline]
+    fn matches_source(&self, source: &str) -> bool {
+        self.source.len() == source.len() && self.source.as_ref() == source
     }
 
     fn ensure_cursor_view(
@@ -261,7 +261,7 @@ struct CachedHclDoc {
 impl CachedHclDoc {
     fn matches_analysis(&self, path: &str, source: &str, analysis: &HclAnalysis) -> bool {
         source.len() <= MAX_HCL_SOURCE_BYTES
-            && self.parsed.source_len == source.len()
+            && self.parsed.source.len() == source.len()
             && self.logical_path == normalize_logical_path(path)
             && !analysis.source_blake3_hex.is_empty()
             && self.cached_analysis.source_blake3_hex == analysis.source_blake3_hex
@@ -282,8 +282,13 @@ impl CachedHclDoc {
         };
         let (arena, syms, line_index) = self.parsed.ensure_cursor_view(source, cursor_byte);
         let mapper = Utf16Mapper::from_index(source, line_index);
-        let cursor_completions =
-            complete_at_cursor_with_arena(source, clamped_cursor, &mapper, arena, syms, None, None);
+        let cursor_completions = complete_local_at_cursor_with_limit(
+            clamped_cursor,
+            &mapper,
+            arena,
+            syms,
+            SCORE_COMPLETION_LIMIT,
+        );
         self.cached_analysis.completions = project_completions_or_keywords(cursor_completions);
         self.cached_clamped_cursor = Some(clamped_cursor);
     }
@@ -300,9 +305,9 @@ impl HclIntelCache {
         }
     }
 
-    /// Analyzes `source` synchronously (`< 5 ms` target), reusing the internal single-slot BLAKE3
-    /// document cache when `(path, source_len, source_hash)` match (recomputing only cursor
-    /// completions on cursor-only motions).
+    /// Analyzes `source` synchronously (`< 5 ms` target), reusing the internal single-slot
+    /// document cache when `(path, source)` match (recomputing only cursor completions on
+    /// cursor-only motions).
     pub fn analyze(
         &mut self,
         path: &str,
@@ -325,14 +330,10 @@ impl HclIntelCache {
         cursor_utf16: usize,
     ) -> &HclAnalysis {
         let logical_path = normalize_logical_path(path);
-        let is_hit = if source.len() <= MAX_HCL_SOURCE_BYTES {
-            let source_hash = blake3_hash_bytes(source.as_bytes());
-            self.slot.as_ref().is_some_and(|doc| {
-                doc.parsed.matches(source_hash, source.len()) && doc.logical_path == logical_path
-            })
-        } else {
-            false
-        };
+        let is_hit = source.len() <= MAX_HCL_SOURCE_BYTES
+            && self.slot.as_ref().is_some_and(|doc| {
+                doc.logical_path == logical_path && doc.parsed.matches_source(source)
+            });
         if is_hit {
             if let Some(doc) = self.slot.as_mut() {
                 let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);
@@ -412,24 +413,20 @@ impl HclIntelCache {
         Some(clamped_cursor)
     }
 
-    fn ensure_parsed_for_cursor(
-        &mut self,
-        source: &str,
-        source_hash: [u8; 32],
-    ) -> Option<&mut ParsedCursorCache> {
+    fn ensure_parsed_for_cursor(&mut self, source: &str) -> Option<&mut ParsedCursorCache> {
         if self
             .slot
             .as_ref()
-            .is_some_and(|doc| doc.parsed.matches(source_hash, source.len()))
+            .is_some_and(|doc| doc.parsed.matches_source(source))
         {
             return self.slot.as_mut().map(|doc| &mut doc.parsed);
         }
         let cursor_hit = self
             .cursor_slot
             .as_ref()
-            .is_some_and(|doc| doc.matches(source_hash, source.len()));
+            .is_some_and(|doc| doc.matches_source(source));
         if !cursor_hit {
-            let parsed = ParsedCursorCache::parse(source, source_hash)?;
+            let parsed = ParsedCursorCache::parse(source)?;
             self.cursor_slot = Some(parsed);
         }
         self.cursor_slot.as_mut()
@@ -466,8 +463,7 @@ impl HclIntelCache {
                 replace_from_utf16: 0,
             };
         }
-        let hash = blake3_hash_bytes(source.as_bytes());
-        if let Some(parsed) = self.ensure_parsed_for_cursor(source, hash) {
+        if let Some(parsed) = self.ensure_parsed_for_cursor(source) {
             let cursor_byte = {
                 let mapper = Utf16Mapper::from_index(source, &parsed.line_index);
                 mapper.utf16_to_byte(cursor_utf16)
@@ -487,8 +483,7 @@ impl HclIntelCache {
         if source.len() > MAX_HCL_SOURCE_BYTES {
             return HclHoverResponse { hover: None };
         }
-        let hash = blake3_hash_bytes(source.as_bytes());
-        if let Some(parsed) = self.ensure_parsed_for_cursor(source, hash) {
+        if let Some(parsed) = self.ensure_parsed_for_cursor(source) {
             let cursor_byte = {
                 let mapper = Utf16Mapper::from_index(source, &parsed.line_index);
                 mapper.utf16_to_byte(cursor_utf16)
@@ -841,14 +836,12 @@ fn analyze_internal(
         };
         let comp_arena = comp_arena_opt.as_ref().unwrap_or(&root_arena);
         let syms = DocumentSymbols::from_arena(comp_arena);
-        let resp = complete_at_cursor_with_arena(
-            source,
+        let resp = complete_local_at_cursor_with_limit(
             clamped_cursor,
             &mapper,
             comp_arena,
             &syms,
-            None,
-            None,
+            SCORE_COMPLETION_LIMIT,
         );
         (
             None,
@@ -861,14 +854,12 @@ fn analyze_internal(
         )
     } else {
         let syms = DocumentSymbols::from_arena(&root_arena);
-        let resp = complete_at_cursor_with_arena(
-            source,
+        let resp = complete_local_at_cursor_with_limit(
             clamped_cursor,
             &mapper,
             &root_arena,
             &syms,
-            None,
-            None,
+            SCORE_COMPLETION_LIMIT,
         );
         (Some(syms), None, resp)
     };
@@ -889,8 +880,7 @@ fn analyze_internal(
     let cached = CachedHclDoc {
         logical_path: String::from(logical_path),
         parsed: ParsedCursorCache {
-            source_hash,
-            source_len: source.len(),
+            source: Box::from(source),
             has_syntax_errors,
             arena: root_arena,
             line_index,
@@ -1103,6 +1093,51 @@ mod cursor_cache_parity_tests {
         assert_eq!(
             cache.hover(valid, 40),
             hover_at_cursor(valid, 40, None, None)
+        );
+    }
+
+    #[test]
+    fn memcmp_cache_detects_same_length_mutations_and_analyze_caps_completions_to_32() {
+        let mut src_a = String::from("workspace \"desk\" {\n  schema_version = \"1.0.0\"\n}\n");
+        for i in 0..80u32 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut src_a,
+                format_args!("asset \"tok_{i:03}\" {{\n  chain = \"base\"\n  decimals = 6\n}}\n"),
+            );
+        }
+        let cursor_line =
+            "position \"p1\" {\n  chain = \"base\"\n  collateral = asset.tok_000\n}\n";
+        let member_offset =
+            src_a.len() + "position \"p1\" {\n  chain = \"base\"\n  collateral = asset.".len();
+        src_a.push_str(cursor_line);
+        // Same exact byte length as `src_a`, differing only in one symbol name (`tok_000` -> `tok_999`).
+        let src_b = src_a.replacen("asset \"tok_000\"", "asset \"tok_999\"", 1);
+        assert_eq!(src_a.len(), src_b.len());
+
+        let mut cache = HclIntelCache::new();
+        let a1 = cache.analyze("strategy.hcl", &src_a, 1, 0);
+        let a2 = cache.analyze("strategy.hcl", &src_a, 2, member_offset);
+        assert_eq!(a2.completions.len(), SCORE_COMPLETION_LIMIT);
+        assert_eq!(a2.source_blake3_hex, a1.source_blake3_hex);
+
+        // Same-length mutation MUST invalidate the memcmp cache and produce updated digest & completions.
+        let b1 = cache.analyze("strategy.hcl", &src_b, 3, member_offset);
+        assert_ne!(b1.source_blake3_hex, a1.source_blake3_hex);
+        assert_eq!(b1.completions.len(), SCORE_COMPLETION_LIMIT);
+        assert!(
+            !b1.completions.iter().any(|c| c.label == "tok_000"),
+            "mutated same-length buffer must not return stale cached symbol tok_000"
+        );
+        // Public `complete` must remain unlimited and reflect `src_b`.
+        let full_b = cache.complete(&src_b, member_offset);
+        assert_eq!(full_b.items.len(), 80);
+        assert_eq!(
+            full_b,
+            complete_at_cursor(&src_b, member_offset, None, None)
+        );
+        assert_eq!(
+            cache.hover(&src_b, member_offset + 2),
+            hover_at_cursor(&src_b, member_offset + 2, None, None)
         );
     }
 }

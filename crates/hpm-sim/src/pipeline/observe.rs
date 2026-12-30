@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
+use hashbrown::{HashMap, HashSet};
 use hpm_execution_ir::LoweredBundle;
 use hpm_kernel::BPS_DENOMINATOR;
 
@@ -425,12 +426,43 @@ pub(super) fn observe_state_snapshot(
     })
 }
 
+fn read_aave_health(
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    pool: Address,
+    account: Address,
+) -> Result<(u128, u128, u32), String> {
+    let calldata = encode_single_address_calldata(getUserAccountDataCall::SELECTOR, account);
+    #[cfg(test)]
+    TEST_STATIC_VIEW_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    let raw = post_session
+        .static_view_bytes(pool, &calldata)
+        .map_err(|err| err.to_string())?;
+    let ret = getUserAccountDataCall::abi_decode_returns(&raw).map_err(|e| {
+        SimError::EvmExecutionError(format!("failed decoding Aave v3 getUserAccountData: {e}"))
+            .to_string()
+    })?;
+    let collat = u128::try_from(ret.totalCollateralBase).ok();
+    let debt = u128::try_from(ret.totalDebtBase).ok();
+    let lt_bps = u32::try_from(ret.currentLiquidationThreshold).ok();
+    match (collat, debt, lt_bps) {
+        (Some(c), Some(d), Some(lt)) if lt <= BPS_DENOMINATOR => Ok((c, d, lt)),
+        _ => Err(format!(
+            "Aave v3 getUserAccountData returned out-of-range values (collat={}, debt={}, lt={})",
+            ret.totalCollateralBase, ret.totalDebtBase, ret.currentLiquidationThreshold
+        )),
+    }
+}
+
 pub(super) fn run_protocol_health_probes(
     post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     probes: &[ProtocolHealthProbe],
     readings: &mut Vec<HealthReading>,
     failures: &mut Vec<(String, String)>,
 ) {
+    // Every view runs against this one post-state and discards its changes. Share only
+    // successful results, keeping the request labels, order and multiplicity intact.
+    let mut aave = HashMap::new();
+    let mut compound = HashSet::new();
     for probe in probes {
         match probe {
             ProtocolHealthProbe::AaveV3 {
@@ -438,56 +470,44 @@ pub(super) fn run_protocol_health_probes(
                 pool,
                 account,
             } => {
-                let calldata =
-                    encode_single_address_calldata(getUserAccountDataCall::SELECTOR, *account);
-                match post_session
-                    .static_view_bytes(*pool, &calldata)
-                    .and_then(|raw| {
-                        getUserAccountDataCall::abi_decode_returns(&raw).map_err(|e| {
-                            SimError::EvmExecutionError(format!(
-                                "failed decoding Aave v3 getUserAccountData: {e}"
-                            ))
-                        })
-                    }) {
-                    Ok(ret) => {
-                        let collat = u128::try_from(ret.totalCollateralBase).ok();
-                        let debt = u128::try_from(ret.totalDebtBase).ok();
-                        let lt_bps = u32::try_from(ret.currentLiquidationThreshold).ok();
-                        match (collat, debt, lt_bps) {
-                            (Some(c), Some(d), Some(lt)) if lt <= BPS_DENOMINATOR => {
-                                readings.push(HealthReading {
-                                    protocol: protocol.clone(),
-                                    collateral_base: c,
-                                    debt_base: d,
-                                    liquidation_threshold_bps: lt,
-                                    stage: HealthCheckStage::Final,
-                                });
+                let key = (*pool, *account);
+                let (collateral_base, debt_base, liquidation_threshold_bps) =
+                    if let Some(&values) = aave.get(&key) {
+                        values
+                    } else {
+                        match read_aave_health(post_session, *pool, *account) {
+                            Ok(values) => {
+                                if probes.len() > 1 {
+                                    aave.insert(key, values);
+                                }
+                                values
                             }
-                            _ => {
-                                failures.push((
-                                    protocol.clone(),
-                                    format!(
-                                        "Aave v3 getUserAccountData returned out-of-range values (collat={}, debt={}, lt={})",
-                                        ret.totalCollateralBase,
-                                        ret.totalDebtBase,
-                                        ret.currentLiquidationThreshold
-                                    ),
-                                ));
+                            Err(detail) => {
+                                failures.push((protocol.clone(), detail));
+                                continue;
                             }
                         }
-                    }
-                    Err(err) => {
-                        failures.push((protocol.clone(), err.to_string()));
-                    }
-                }
+                    };
+                readings.push(HealthReading {
+                    protocol: protocol.clone(),
+                    collateral_base,
+                    debt_base,
+                    liquidation_threshold_bps,
+                    stage: HealthCheckStage::Final,
+                });
             }
             ProtocolHealthProbe::CompoundV2 {
                 protocol,
                 comptroller,
                 account,
             } => {
+                if compound.contains(&(*comptroller, *account)) {
+                    continue;
+                }
                 let calldata =
                     encode_single_address_calldata(getAccountLiquidityCall::SELECTOR, *account);
+                #[cfg(test)]
+                TEST_STATIC_VIEW_CALLS.with(|c| c.set(c.get().saturating_add(1)));
                 let failure_msg = match post_session
                     .static_view_bytes(*comptroller, &calldata)
                     .and_then(|raw| {
@@ -505,7 +525,12 @@ pub(super) fn run_protocol_health_probes(
                         "Comptroller.getAccountLiquidity({account}) reported underwater shortfall={}",
                         ret.shortfall
                     )),
-                    Ok(_) => None,
+                    Ok(_) => {
+                        if probes.len() > 1 {
+                            compound.insert((*comptroller, *account));
+                        }
+                        None
+                    }
                     Err(err) => Some(err.to_string()),
                 };
                 if let Some(msg) = failure_msg {
@@ -1025,5 +1050,93 @@ mod tests {
                 .expect("cached warm allowances");
         assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 0);
         assert_eq!(allow_cached_warm, allow_uncached);
+    }
+
+    #[test]
+    fn lending_views_share_only_successes_per_post_state_and_keep_probe_labels() {
+        use crate::chain_rules::{BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, SimulationBlockMode};
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+        use hpm_domain::Chain;
+        use hpm_rpc::SnapshotHeader;
+
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 25_800_000,
+            block_hash: B256::repeat_byte(0xaa),
+            parent_hash: B256::repeat_byte(0xab),
+            state_root: B256::repeat_byte(0xac),
+            timestamp: MAINNET_BPO2_TIMESTAMP,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0xad)),
+        };
+        let pool = Address::repeat_byte(0x41);
+        let second_pool = Address::repeat_byte(0x42);
+        let account = Address::from_word(B256::from(U256::from(17)));
+        let other = Address::from_word(B256::from(U256::from(23)));
+        // Echo the account in the first ABI word. It is Aave collateral or a Compound
+        // error code, so the same account on the same contract needs distinct calls.
+        let echo = [0x60, 4, 0x35, 0x5f, 0x52, 0x60, 0xc0, 0x5f, 0xf3];
+        let mut snap = OfflineWitnessSnapshot::pinned_to(header);
+        snap.insert_contract(pool, &echo, U256::ZERO, 1);
+        snap.insert_contract(second_pool, &echo, U256::ZERO, 1);
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let chain = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("mainnet");
+        let mut session = Evm2ReplaySession::new(chain, &backend);
+        let aave = |name: &str, pool, account| ProtocolHealthProbe::AaveV3 {
+            protocol: name.to_owned(),
+            pool,
+            account,
+        };
+        let compound = |name: &str, account| ProtocolHealthProbe::CompoundV2 {
+            protocol: name.to_owned(),
+            comptroller: pool,
+            account,
+        };
+        let probes = [
+            aave("first", pool, account),
+            compound("ok", Address::ZERO),
+            aave("other", pool, other),
+            compound("bad1", account),
+            aave("again", pool, account),
+            compound("also ok", Address::ZERO),
+            aave("pool2", second_pool, account),
+            compound("bad2", account),
+        ];
+        for _ in 0..2 {
+            let mut readings = Vec::new();
+            let mut failures = Vec::new();
+            TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+            run_protocol_health_probes(&mut session, &probes, &mut readings, &mut failures);
+            assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 6);
+            assert_eq!(
+                readings
+                    .iter()
+                    .map(|r| (r.protocol.as_str(), r.collateral_base))
+                    .collect::<Vec<_>>(),
+                [("first", 17), ("other", 23), ("again", 17), ("pool2", 17)]
+            );
+            assert_eq!(
+                failures
+                    .iter()
+                    .map(|(label, _)| label.as_str())
+                    .collect::<Vec<_>>(),
+                ["bad1", "bad2"]
+            );
+            assert!(
+                failures
+                    .iter()
+                    .all(|(_, reason)| reason.contains("error code 17"))
+            );
+        }
     }
 }

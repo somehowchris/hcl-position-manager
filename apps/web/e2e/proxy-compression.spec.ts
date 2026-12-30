@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import zlib from "node:zlib";
 import { expect, test } from "@playwright/test";
+import { mintSignedSessionCookie } from "../src/lib/api/session";
 
 /**
  * Next strips and adds encoding headers after the route handler has returned, so only the wire of a
@@ -16,6 +17,7 @@ const PAYLOAD = Buffer.from(
 );
 /** A loopback client only gets gzip when a local reverse proxy announces a remote one. */
 const REMOTE = { "Accept-Encoding": "gzip, deflate, br", "X-Forwarded-For": "203.0.113.7" };
+const TEST_TOKEN = "local-cookie-test";
 const SESSION = { "X-HPM-Session": "caller-test-session" };
 
 let upstream: http.Server;
@@ -139,7 +141,7 @@ test.beforeAll(async () => {
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   const live = { HPM_API_INTERNAL_URL: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}` };
   await Promise.all([
-    startWeb("live", { ...live, HPM_WEB_GZIP: "1" }),
+    startWeb("live", { ...live, HPM_WEB_GZIP: "1", HPM_SESSION_TOKEN: TEST_TOKEN }),
     startWeb("off", live),
     startWeb("demo", { HPM_DEMO: "1", HPM_WEB_GZIP: "1", HPM_API_INTERNAL_URL: "http://127.0.0.1:1" }),
   ]);
@@ -170,6 +172,43 @@ test("JSON is gzipped once, and decodes to the exact upstream bytes", async () =
   }
   expect(upstreamRequests).toHaveLength(2);
   expect(JSON.stringify(upstreamRequests)).not.toContain("ticket");
+});
+
+test("only the same workbench session can revalidate a complete live positions body", async () => {
+  const cookie = async () => `hpm_sid=${(await mintSignedSessionCookie(TEST_TOKEN)).cookieValue}`;
+  const headers = { ...REMOTE, Cookie: await cookie(), "X-HPM-Positions-Validator": "1" };
+  const first = await wire("/v1/positions", { headers });
+  expect(first.status).toBe(200);
+  expect(zlib.gunzipSync(first.body).equals(PAYLOAD)).toBe(true);
+  const tag = first.headers.etag!;
+  expect(tag).toMatch(/^W\/"hpm-positions-[A-Za-z0-9_-]{43}"$/);
+  const conditional = { ...headers, "If-None-Match": tag };
+  const same = await wire("/v1/positions", { headers: conditional });
+  expect(same.status).toBe(304);
+  expect(same.body.length).toBe(0);
+  expect(same.headers.etag).toBe(tag);
+  expect(same.headers["x-hpm-source"]).toBe("live");
+  expect(same.headers["cache-control"]).toBe("no-store");
+  expect(same.headers["content-encoding"]).toBeUndefined();
+  expect(upstreamRequests).toHaveLength(2);
+  expect(upstreamRequests[1]?.["if-none-match"]).toBeUndefined();
+  expect(upstreamRequests[1]?.["x-hpm-positions-validator"]).toBeUndefined();
+
+  for (const request of [
+    { ...conditional, Cookie: await cookie() },
+    { ...conditional, Cookie: "" },
+    { ...conditional, ...SESSION },
+    { ...conditional, "If-None-Match": '"wrong"' },
+  ]) {
+    const full = await wire("/v1/positions", { headers: request });
+    expect(full.status).toBe(200);
+    expect(zlib.gunzipSync(full.body).equals(PAYLOAD)).toBe(true);
+  }
+  for (const route of ["/v1/positions?chain=base", "/v1/protocols", "/v1/review/latest"]) {
+    const other = await wire(route, { headers: conditional });
+    expect(other.status).toBe(200);
+    expect(other.headers.etag).toBeUndefined();
+  }
 });
 
 test("problem+json keeps its status, type and headers when gzipped", async () => {
@@ -245,6 +284,13 @@ test("a truncated upstream body becomes a 503 problem, not a short success", asy
   expect(res.headers["content-type"]).toContain("application/problem+json");
   expect(res.headers["content-encoding"]).toBeUndefined();
   expect(JSON.parse(res.body.toString("utf8"))).toMatchObject({ code: "HPM-API-OFFLINE", signable: false });
+});
+
+test("the API is told to answer before the proxy gives up, except on the event stream", async () => {
+  const headers = { ...REMOTE, ...SESSION };
+  await wire("/v1/simulate", { headers, method: "POST" });
+  await wire("/v1/events", { headers });
+  expect(upstreamRequests.map((request) => request.prefer)).toEqual(["wait=9", undefined]);
 });
 
 test("SSE is never compressed or buffered, and each event arrives as it is sent", async () => {

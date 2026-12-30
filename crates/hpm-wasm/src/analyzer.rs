@@ -21,9 +21,9 @@ use hpm_hcl::intel::{
     LiveGraphBundleDto, LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto, LiveGraphSummaryDto,
     ProtocolCatalogIndex, SpanDto, Utf16LineIndex, Utf16Mapper, build_diagnostics,
     complete_at_cursor, complete_at_cursor_with_arena, complete_at_cursor_with_mapper,
-    definition_at_cursor, definition_at_cursor_with_mapper, definition_at_cursor_with_symbols,
-    extract_ast_fallback_graph_from_arena, format_scaled_u256, hover_at_cursor,
-    hover_at_cursor_with_arena, hover_at_cursor_with_mapper, parse_best_effort,
+    cursor_recovery_patch_key, definition_at_cursor, definition_at_cursor_with_mapper,
+    definition_at_cursor_with_symbols, extract_ast_fallback_graph_from_arena, format_scaled_u256,
+    hover_at_cursor, hover_at_cursor_with_arena, hover_at_cursor_with_mapper, parse_best_effort,
 };
 use hpm_hcl::{
     AstArena, BlockKind, CompileMode, CompileOptions, CompiledFile, CompiledProgram,
@@ -302,6 +302,22 @@ pub(crate) struct CachedDoc {
 }
 
 impl CachedDoc {
+    /// Recovery used for graph display is identical to cursor-aware recovery
+    /// unless the cursor line must be blanked. Restrict reuse to assignment
+    /// values so top-level completions keep their existing parser-free path.
+    fn can_use_arena(&self, mapper: &Utf16Mapper<'_>, cursor_utf16: usize) -> bool {
+        if !self.has_syntax_errors {
+            return true;
+        }
+        let cursor = mapper.utf16_to_byte(cursor_utf16);
+        let source = mapper.text();
+        source
+            .get(..cursor)
+            .and_then(|prefix| prefix.rsplit('\n').next())
+            .is_some_and(|line| line.contains('='))
+            && cursor_recovery_patch_key(source, cursor).is_none()
+    }
+
     pub(crate) const fn doc_version(&self) -> u32 {
         self.doc_version
     }
@@ -435,7 +451,7 @@ pub(crate) fn analyze_hcl_internal(
 
     let registry = catalog.map(|c| &c.registry);
     let cat_index = catalog.map(|c| &c.index);
-    let (outcome, root_arena) = compile_any_parsed(parsed, registry, &options);
+    let (outcome, mut root_arena) = compile_any_parsed(parsed, registry, &options);
     let diagnostics = build_diagnostics(
         req.source.as_str(),
         &mapper,
@@ -458,17 +474,17 @@ pub(crate) fn analyze_hcl_internal(
             build_solved_v2_graph(&strategy, &root_arena, &mapper, &diagnostics),
         ),
         None => {
-            let fallback_graph = if has_syntax_errors {
+            if has_syntax_errors {
                 // On syntax errors (e.g. unclosed braces while typing `position "pending" {`),
                 // keep strict compilation diagnostics intact while running best-effort brace
                 // recovery for the live display graph.
-                let recovered = parse_best_effort(req.source.as_str(), None);
-                schema_generation = detect_schema_generation(&recovered);
-                extract_ast_fallback_graph_from_arena(&recovered, &mapper, &diagnostics)
-            } else {
-                extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics)
-            };
-            (None, fallback_graph)
+                root_arena = parse_best_effort(req.source.as_str(), None);
+                schema_generation = detect_schema_generation(&root_arena);
+            }
+            (
+                None,
+                extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics),
+            )
         }
     };
 
@@ -544,7 +560,7 @@ pub(crate) fn complete_hcl_with_cache(
         && doc.matches_source(req.source.as_str())
     {
         let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
+        if doc.can_use_arena(&mapper, req.cursor_utf16) {
             let syms = doc
                 .syms
                 .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
@@ -598,7 +614,7 @@ pub(crate) fn hover_hcl_with_cache(
         && doc.matches_source(req.source.as_str())
     {
         let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
+        if doc.can_use_arena(&mapper, req.cursor_utf16) {
             let syms = doc
                 .syms
                 .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
@@ -653,7 +669,7 @@ pub(crate) fn definition_hcl_with_cache(
         && doc.matches_source(req.source.as_str())
     {
         let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-        if !doc.has_syntax_errors {
+        if doc.can_use_arena(&mapper, req.cursor_utf16) {
             let syms = doc
                 .syms
                 .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
@@ -2407,6 +2423,46 @@ swap "swap_on_base" {
             cached_def, direct_def,
             "cached definition must match direct definition identically"
         );
+    }
+
+    #[test]
+    fn recovered_assignment_queries_respect_cursor_specific_repairs() {
+        for (rhs, reusable) in [("asset.usd", true), ("asset.", false), ("units(", false)] {
+            let source = format!(
+                "# 🦀\r\nasset \"usd\" {{\r\n decimals = 6\r\n}}\r\nposition \"pending\" {{\r\n receipt_asset = {rhs}\r\n"
+            );
+            let cursor_utf16 = source.trim_end().encode_utf16().count();
+            let req = HclAnalyzeRequest {
+                version: 1,
+                source: source.clone(),
+                path: None,
+                cursor_utf16: Some(cursor_utf16),
+                input_bindings: BTreeMap::new(),
+            };
+            let (response, cache) = analyze_hcl_internal(None, &req, RetainCache::Populate);
+            assert!(!response.ok);
+            let mut doc = cache.expect("small document");
+            doc.store_response_with_key(1, req.source, req.path, req.input_bindings, response);
+            let cursor = HclCursorRequest {
+                source,
+                cursor_utf16,
+                path: None,
+            };
+            assert_eq!(
+                definition_hcl_with_cache(None, &cursor, Some(&mut doc)),
+                definition_hcl(None, &cursor),
+            );
+            assert_eq!(doc.syms.is_some(), reusable);
+            assert_eq!(
+                hover_hcl_with_cache(None, &cursor, Some(&mut doc)),
+                hover_hcl(None, &cursor),
+            );
+            assert_eq!(
+                complete_hcl_with_cache(None, &cursor, Some(&mut doc)),
+                complete_hcl(None, &cursor),
+            );
+            assert_eq!(doc.syms.is_some(), reusable);
+        }
     }
 
     #[test]

@@ -1569,6 +1569,8 @@ struct AnalyzeNodeCtl {
     open: AtomicBool,
     /// Every request gets a JSON-RPC error.
     broken: AtomicBool,
+    /// How many of the next state reads reach a node without that state.
+    pruned: AtomicUsize,
     head: AtomicU64,
     /// What happens to the chain right after this block was read past the cache.
     on_read: OnceLock<(u64, ChainEvent)>,
@@ -1609,6 +1611,7 @@ impl AnalyzeNode {
             stop: AtomicBool::new(false),
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            pruned: AtomicUsize::new(0),
             head: AtomicU64::new(200),
             on_read: OnceLock::new(),
             fork_at: AtomicU64::new(u64::MAX),
@@ -1711,6 +1714,20 @@ impl AnalyzeNodeCtl {
                 "jsonrpc": "2.0",
                 "id": call["id"],
                 "error": {"code": -32_000, "message": "node is broken"}
+            });
+        }
+        let reads_state = matches!(call["method"].as_str(), Some("eth_getBalance" | "eth_call"));
+        let one_less = |left: usize| left.checked_sub(1);
+        if reads_state
+            && self
+                .pruned
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .is_ok()
+        {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32_000, "message": "missing trie node 0b1e (path ) state 0xab is not available"}
             });
         }
         let result = match call["method"].as_str().unwrap_or("") {
@@ -1882,6 +1899,90 @@ async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_o
         assert_eq!(other, body);
         assert_eq!(node.analyses(), 2);
     }
+}
+
+#[tokio::test]
+async fn an_analysis_without_pruned_state_says_so_first_or_fails_if_the_state_exists() {
+    for with_rpc_url in [false, true] {
+        // A verdict takes 21 of these replies.
+        for (pruned, status) in [
+            (0, StatusCode::OK),
+            (usize::MAX, StatusCode::OK),
+            (40, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let node = AnalyzeNode::start();
+            node.ctl.pruned.store(pruned, Ordering::SeqCst);
+            let (state, _dir) = node.api_state(ApiConfig {
+                rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+                ..test_api_config()
+            });
+            let mut window = analyze_window();
+            if with_rpc_url {
+                window["rpc_url"] = serde_json::json!(node.url());
+            }
+            let app = build_router(state);
+            let (answered, body) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(answered, status, "{pruned}: {text}");
+            if status != StatusCode::OK {
+                assert!(text.contains("got no answer"), "{text}");
+                continue;
+            }
+            let analysis: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+            let warning = "the RPC node reports the state of block 120 and older blocks as pruned";
+            let warnings = &analysis.lot_accounting_warnings;
+            let is_first = warnings
+                .first()
+                .is_some_and(|first| first.starts_with(warning));
+            assert_eq!(is_first, pruned > 0, "{warnings:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_that_waits_less_gets_a_503_in_time_and_the_analysis_goes_on() {
+    let node = AnalyzeNode::start_held();
+    let (state, _dir) = node.api_state(ApiConfig {
+        request_timeout_secs: 2,
+        ..test_api_config()
+    });
+    let app = build_router(state);
+    let window = analyze_window();
+    // The header cannot extend the configured timeout.
+    for (prefer, status, detail) in [
+        (
+            "wait=1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no result within the 1s",
+        ),
+        (
+            "respond-async, wait=9",
+            StatusCode::GATEWAY_TIMEOUT,
+            "request exceeded configured timeout of 2s",
+        ),
+    ] {
+        let mut request = authed_post("/v1/analyze", window.clone());
+        let _ = request
+            .headers_mut()
+            .insert("prefer", HeaderValue::from_static(prefer));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{prefer}");
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+        assert!(problem.detail.starts_with(detail), "{}", problem.detail);
+        assert_eq!(problem.diag_code, "E6002");
+        // More than two analyses of a session at once end with their request.
+        let promises = problem.detail.contains("continues in the meantime");
+        let limits = problem
+            .detail
+            .ends_with("unless too many were already running");
+        assert_eq!(promises, limits, "{}", problem.detail);
+    }
+
+    node.ctl.open.store(true, Ordering::SeqCst);
+    let (status, _) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(node.analyses(), 1, "one run served all three");
 }
 
 #[tokio::test]
@@ -5679,6 +5780,47 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
     );
 }
 
+#[tokio::test]
+async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let read = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap()
+        }
+    };
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    snapshot
+        .positions
+        .push(make_test_position("first", "base", "weth", "100", "90"));
+    state.set_portfolio(snapshot.clone());
+    let first = read("/v1/positions").await;
+    assert_eq!(first.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    let other = read("/v1/positions").await;
+    assert_eq!(first.as_ptr(), other.as_ptr());
+    let filtered = read("/v1/positions?protocol=other").await;
+    let subset: PortfolioSnapshotDto = serde_json::from_slice(&filtered).unwrap();
+    assert_eq!(subset.positions.len(), 0);
+    snapshot.positions[0].label = String::from("next");
+    state.set_portfolio_with_claim_graph(
+        snapshot.clone(),
+        hpm_accounting::ClaimGraph::new(default_base_usdc()),
+    );
+    let next = read("/v1/positions").await;
+    assert_eq!(next.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    assert_ne!(next, first);
+    assert_eq!(first, other);
+}
+
 fn make_test_position(
     id: &str,
     chain: &str,
@@ -5731,6 +5873,77 @@ fn make_test_position(
         risk_flags: Vec::new(),
         children: Vec::new(),
     }
+}
+
+// Preserve the original Bytes owner so subsequent requests overlap a live response.
+async fn positions_body(app: &axum::Router, query: &str, trace: &str) -> bytes::Bytes {
+    let id = trace.repeat(32);
+    let req = Request::builder()
+        .uri(format!("/v1/positions{query}"))
+        .header(TRACEPARENT_HEADER, format!("00-{id}-00f067aa0ba902b7-01"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "GET /v1/positions{query}");
+    assert_eq!(
+        resp.headers()["x-trace-id"],
+        id,
+        "each request keeps its trace"
+    );
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "application/json",
+        "expected JSON for {query}"
+    );
+    axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn filtered_positions_share_only_matching_live_bodies() {
+    let state = build_test_state(test_api_config());
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 100);
+    snapshot.positions = vec![
+        make_test_position("base-aave", "base", "aave_v3", "500", "490"),
+        make_test_position("base-weth", "base", "weth", "700", "690"),
+        make_test_position("eth-aave", "mainnet", "aave_v3", "1000", "990"),
+    ];
+    state.set_portfolio(snapshot.clone());
+    let app = build_router(state.share());
+    let decode = |body: &[u8]| serde_json::from_slice::<PortfolioSnapshotDto>(body).unwrap();
+    let original = positions_body(&app, "?chain=base&protocol=aave_v3", "1").await;
+    let same = positions_body(&app, "?protocol=aave_v3&chain=8453", "2").await;
+    assert_eq!(original.as_ptr(), same.as_ptr());
+    assert_eq!(decode(&original).positions, snapshot.positions[..1]);
+    assert_eq!(
+        positions_body(&app, "", "3").await,
+        serde_json::to_vec(&snapshot).unwrap()
+    );
+
+    // Change one input at a time with the preceding body still live.
+    let mainnet = positions_body(&app, "?chain=mainnet&protocol=aave_v3", "4").await;
+    assert_eq!(decode(&mainnet).positions, snapshot.positions[2..]);
+    let missing = positions_body(&app, "?chain=mainnet&protocol=weth", "5").await;
+    assert_eq!(decode(&missing).positions, []);
+    let weth = positions_body(&app, "?protocol=weth", "6").await;
+    assert_eq!(decode(&weth).positions, snapshot.positions[1..2]);
+
+    let invalid = Request::builder()
+        .uri("/v1/positions?chain=bogus&protocol=weth")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(invalid).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An equal observation timestamp does not imply the same snapshot.
+    snapshot.positions.clear();
+    state.set_portfolio(snapshot);
+    let next = positions_body(&app, "?protocol=weth", "7").await;
+    assert_eq!(decode(&next).positions, []);
+    assert_eq!(decode(&weth).positions.len(), 1);
 }
 
 #[tokio::test]
@@ -5813,20 +6026,9 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
     });
     state.set_portfolio(multi_dto.clone());
 
-    let resp_b = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_b.status(), StatusCode::OK);
-    let snap_b: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_b).await).unwrap();
+    // Keep the serialized body live across a graph-only replacement of the same DTO.
+    let body_b = positions_body(&app, "?chain=base", "b").await;
+    let snap_b: PortfolioSnapshotDto = serde_json::from_slice(&body_b).unwrap();
     assert_eq!(snap_b.positions.len(), 2);
     assert!(
         snap_b.claim_graph.is_none(),
@@ -5931,7 +6133,7 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
         ),
         debt_repayment_mode: hpm_accounting::DebtRepaymentMode::DeductFromGrossNav,
     });
-    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    state.set_portfolio_with_claim_graph(multi_dto.clone(), graph.clone());
 
     let resp_c = app
         .clone()
@@ -5972,25 +6174,32 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
 
     // (d) Protocol + chain filter (`?chain=base&protocol=aerodrome_v2`): deducts 0 Base Aero debt
     // while excluding Base Aave debt (400) and Mainnet Aave debt (300).
-    let resp_d = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base&protocol=aerodrome_v2")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_d.status(), StatusCode::OK);
-    let snap_d: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_d).await).unwrap();
+    let aero = "?chain=base&protocol=aerodrome_v2";
+    let body_d = positions_body(&app, aero, "d").await;
+    let snap_d: PortfolioSnapshotDto = serde_json::from_slice(&body_d).unwrap();
     assert_eq!(snap_d.positions.len(), 1);
     let cg_d = snap_d.claim_graph.as_ref().unwrap();
     assert_eq!(cg_d.gross_mark_base, "500");
     assert_eq!(cg_d.total_liabilities_base, "0");
     assert_eq!(cg_d.net_mark_base, "500");
     assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+
+    // The same DTO with an invalid graph must fail closed while the valid reply is live.
+    graph
+        .add_attribution(hpm_accounting::ClaimAttribution {
+            root: graph.claims()[1].root,
+            position_id: hpm_domain::PositionId::new("base-aero").unwrap(),
+            branch_tag: String::from("primary"),
+            quantity: U256::from(501u64),
+            branch_mode: hpm_kernel::CustodyNodeMode::Held,
+        })
+        .unwrap();
+    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    let invalid = positions_body(&app, aero, "e").await;
+    let scoped: PortfolioSnapshotDto = serde_json::from_slice(&invalid).unwrap();
+    assert!(scoped.claim_graph.is_none());
+    assert!(scoped.total_dual_valuation.onchain_mark_base.is_none());
+    assert_eq!(scoped.total_dual_valuation.status, "incomplete");
 }
 
 #[tokio::test]
@@ -6733,6 +6942,72 @@ async fn post_diff_pre_indexed_portfolio_matches_explicit_observed_positions_byt
     let refreshed: DiffResponse =
         serde_json::from_slice(&read_body_bytes(refreshed_resp).await).unwrap();
     assert_eq!(refreshed.to_destroy, 0);
+}
+
+#[tokio::test]
+async fn multi_frame_diff_keeps_its_snapshot_after_portfolio_replacement() {
+    use futures_util::TryStreamExt as _;
+
+    let state = build_test_state(test_api_config());
+    let strategy = valid_4layer_strategy_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let post = |body| app.clone().oneshot(authed_post("/v1/diff", body));
+    let empty = || empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_789_800_000);
+
+    // Exercise both a leading destroy row and two ranges split by a desired position.
+    let (no_positions, _) = strategy.split_once("position \"eth_root\"").unwrap();
+    for source in [no_positions, strategy.as_str()] {
+        let mut snapshot = empty();
+        let position = |id: &str| make_test_position(id, "base", "é\n\"pool", "123", "120");
+        snapshot.positions.push(position("eth_root"));
+        for i in 0..192 {
+            snapshot.positions.push(position(&format!("a{i}")));
+            snapshot.positions.push(position(&format!("z{i}")));
+        }
+        let observed: Vec<_> = snapshot
+            .positions
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "position_id": p.position_id, "chain": p.chain, "protocol": p.protocol,
+                    "receipt_asset": p.receipt_asset, "receipt_amount_raw": p.receipt_quantity_raw,
+                })
+            })
+            .collect();
+        state.set_portfolio(snapshot);
+        let held = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(held.headers()[header::CONTENT_TYPE], "application/json");
+
+        // The next request must see the replacement before we poll the first body.
+        state.set_portfolio(empty());
+        let fresh = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        let refreshed: DiffResponse =
+            serde_json::from_slice(&read_body_bytes(fresh).await).unwrap();
+        assert_eq!(refreshed.to_destroy, 0);
+
+        let explicit = post(serde_json::json!({"source": source, "observed_positions": observed}))
+            .await
+            .unwrap();
+        assert_eq!(explicit.status(), StatusCode::OK);
+        let expected = read_body_bytes(explicit).await;
+        assert_eq!(
+            held.headers()[header::CONTENT_LENGTH],
+            HeaderValue::from(expected.len())
+        );
+        let frames: Vec<_> = held
+            .into_body()
+            .into_data_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(frames.len() > 1, "large diff should share the indexed rows");
+        assert!(
+            frames.concat() == expected,
+            "held diff changed after replacement"
+        );
+    }
 }
 
 #[tokio::test]

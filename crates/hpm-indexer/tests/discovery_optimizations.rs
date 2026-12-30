@@ -1264,6 +1264,68 @@ fn push_noise_balancer_swaps(
 }
 
 #[tokio::test]
+async fn sparse_swaps_filter_by_transaction_before_keeping_the_first_duplicate() {
+    let mut mock = DiscoveryOptMockRpc::new();
+    let (from, to) = (100, 700);
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    let cp = make_counterparty(1);
+    for block in [110, 610] {
+        add_balancer_swap_tx(
+            &mut mock,
+            block,
+            7,
+            block,
+            cp,
+            U256::from(500),
+            U256::from(495),
+        );
+        let valid = mock.logs.pop().unwrap();
+        // An unrelated transaction must not claim the same (block, tx index, log index).
+        mock.logs.push(MockLog {
+            tx_hash: B256::repeat_byte(0xab),
+            ..valid.clone()
+        });
+        let mut conflict = valid.clone();
+        conflict.data.fill(0);
+        if block == 110 {
+            mock.logs.extend([valid, conflict]);
+            push_noise_balancer_swaps(&mut mock, 300, cp, 16, 0);
+        } else {
+            mock.logs.extend([conflict, valid]);
+        }
+    }
+
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let rep = reconstruct_wallet_history(&client, &load_registry(), &store, &req)
+        .await
+        .unwrap();
+
+    assert_eq!(rpc.recorded_cp_ranges.read().as_slice(), &[(110, 610, 1)]);
+    // Only block 610 keeps the zero-amount swap, leaving both transfers external.
+    let flows: Vec<_> = rep
+        .all_cashflows
+        .iter()
+        .map(|c| (c.block_number, c.asset))
+        .collect();
+    assert_eq!(flows, [(610, BASE_USDC), (610, BASE_DAI)]);
+}
+
+#[tokio::test]
 async fn coalesced_counterparty_swaps_falls_back_on_single_block_and_intervening_block_exhaustion()
 {
     let registry = load_registry();

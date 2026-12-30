@@ -714,248 +714,884 @@ const SEEN_CHECKSUM: u8 = 1 << 3;
 const SEEN_REPLACE: u8 = 1 << 4;
 const SEEN_DEPS: u8 = 1 << 5;
 
-/// Lookup table of bytes that terminate or reject a plain single-line TOML basic string:
-/// closing `"`, escape `\`, forbidden control bytes (`< 0x20` except `\t`), and `0x7F`.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "256-entry const LUT populated strictly within 0..256"
-)]
-const fn build_plain_str_stop() -> [bool; 256] {
-    let mut table = [false; 256];
-    let mut b = 0usize;
-    while b < 32 {
-        if b != 9 {
-            table[b] = true;
+/// 8-byte SWAR bitmask with MSB set in each byte lane that is `< 0x20`, `b'"'`, `b'\\'`, or
+/// `0x7F` (DEL).
+#[inline]
+const fn swar_plain_toml_str_stop_mask(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let has_ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+    let xq = w ^ 0x2222_2222_2222_2222;
+    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    let xd = w ^ 0x7F7F_7F7F_7F7F_7F7F;
+    has_ctrl
+        | (xq.wrapping_sub(LO) & !xq & HI)
+        | (xb.wrapping_sub(LO) & !xb & HI)
+        | (xd.wrapping_sub(LO) & !xd & HI)
+}
+
+#[inline]
+fn first_marked_lane(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    let bits = mask.trailing_zeros();
+    #[cfg(target_endian = "big")]
+    let bits = mask.leading_zeros();
+    usize::try_from(bits >> 3).unwrap_or(0)
+}
+
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const CRATES_IO_SOURCE_LINE_LF: &[u8] =
+    b"source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+/// O(1) first-byte + length pre-filter over `names: &BTreeSet<String>`.
+struct NameFilter {
+    first_bytes: [u64; 4],
+    min_len: usize,
+    max_len: usize,
+}
+
+impl NameFilter {
+    fn new(names: &BTreeSet<String>) -> Self {
+        let mut first_bytes = [0u64; 4];
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        for name in names {
+            min_len = min_len.min(name.len());
+            max_len = max_len.max(name.len());
+            if let Some(&b) = name.as_bytes().first()
+                && let Some(word) = first_bytes.get_mut(usize::from(b >> 6))
+            {
+                *word |= 1u64 << (b & 63);
+            }
         }
-        b += 1;
+        Self {
+            first_bytes,
+            min_len,
+            max_len,
+        }
     }
-    table[34] = true; // `"`
-    table[92] = true; // `\`
-    table[127] = true; // DEL
-    table
-}
 
-const PLAIN_STR_STOP: [bool; 256] = build_plain_str_stop();
-
-/// True when `bytes` contain no TOML-forbidden ASCII control byte (`0x00..=0x08`, `0x0B..=0x1F`,
-/// or `0x7F`; horizontal tab `0x09` is permitted).
-fn has_only_valid_toml_line_bytes(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
-}
-
-fn trim_toml_ws(s: &str) -> &str {
-    s.trim_matches([' ', '\t'])
-}
-
-/// True when `rest` is empty or starts with `#` (with valid TOML comment bytes) after optional
-/// spaces/tabs.
-fn is_toml_trailing_ws_or_comment(rest: &str) -> bool {
-    let trimmed = trim_toml_ws(rest);
-    trimmed.is_empty()
-        || (trimmed.starts_with('#') && has_only_valid_toml_line_bytes(trimmed.as_bytes()))
-}
-
-/// Parses a plain single-line TOML basic string `"..."` containing no backslash escapes, returning
-/// `(inner_str, rest_after_closing_quote)`. Returns `None` on multiline `"""`, escapes, unclosed
-/// quotes, or forbidden control bytes so callers fall back to `toml::from_str`.
-fn parse_plain_basic_string(raw: &str) -> Option<(&str, &str)> {
-    let body = raw.strip_prefix('"')?;
-    if body.starts_with("\"\"") {
-        return None;
+    #[inline]
+    fn might_contain(&self, name: &str) -> bool {
+        let len = name.len();
+        len >= self.min_len
+            && len <= self.max_len
+            && name.as_bytes().first().is_some_and(|&b| {
+                self.first_bytes
+                    .get(usize::from(b >> 6))
+                    .is_some_and(|&word| (word & (1u64 << (b & 63))) != 0)
+            })
     }
-    let bytes = body.as_bytes();
-    let idx = bytes
-        .iter()
-        .position(|&b| PLAIN_STR_STOP.get(usize::from(b)).copied().unwrap_or(true))?;
-    if *bytes.get(idx)? != b'"' {
-        return None;
-    }
-    let inner = body.get(..idx)?;
-    let rest = body.get(idx.saturating_add(1)..)?;
-    Some((inner, rest))
 }
 
-/// Advances the `dependencies = [ ... ]` line state machine by one trimmed non-empty line.
-/// Returns `Some(())` on valid canonical syntax, or `None` to trigger `toml::from_str` fallback.
-fn scan_deps_line(trimmed: &str, in_deps: &mut bool, expect_dep_close: &mut bool) -> Option<()> {
-    if let Some(after_close) = trimmed.strip_prefix(']') {
-        if !is_toml_trailing_ws_or_comment(after_close) {
+#[inline]
+fn skip_toml_ws_bytes(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(|&b| b == b' ' || b == b'\t') {
+        *pos = pos.saturating_add(1);
+    }
+}
+
+/// Consumes optional spaces/tabs, optional `# ...` comment (SWAR-validated), and EOL (`\n`,
+/// `\r\n`, or EOF). Rejects standalone `\r` (mid-line or at EOF without `\n`) and forbidden
+/// control bytes so `toml::from_str` handles malformed input.
+fn consume_toml_eol_or_comment(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    skip_toml_ws_bytes(bytes, pos);
+    let mut i = *pos;
+    if bytes.get(i) == Some(&b'#') {
+        i = i.saturating_add(1);
+        while i < bytes.len() {
+            while let Some(Ok(arr)) = bytes.get(i..i.saturating_add(8)).map(<[u8; 8]>::try_from) {
+                let mask = swar_plain_toml_str_stop_mask(u64::from_ne_bytes(arr));
+                if mask != 0 {
+                    i = i.saturating_add(first_marked_lane(mask));
+                    break;
+                }
+                i = i.saturating_add(8);
+            }
+            let Some(&b) = bytes.get(i) else {
+                break;
+            };
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if b != b'\t' && (b < 0x20 || b == 0x7F) {
+                return None;
+            }
+            i = i.saturating_add(1);
+        }
+    }
+    match bytes.get(i) {
+        None => *pos = i,
+        Some(&b'\n') => *pos = i.saturating_add(1),
+        Some(&b'\r') if bytes.get(i.saturating_add(1)) == Some(&b'\n') => {
+            *pos = i.saturating_add(2);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+#[inline]
+fn find_plain_basic_str_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        while let Some(Ok(arr)) = bytes.get(i..i.saturating_add(8)).map(<[u8; 8]>::try_from) {
+            let mask = swar_plain_toml_str_stop_mask(u64::from_ne_bytes(arr));
+            if mask != 0 {
+                i = i.saturating_add(first_marked_lane(mask));
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let &b = bytes.get(i)?;
+        if b == b'"' {
+            return (!(i == start && bytes.get(start.saturating_add(1)) == Some(&b'"')))
+                .then_some(i);
+        }
+        if b != b'\t' && (b < 0x20 || b == b'\\' || b == 0x7F) {
             return None;
         }
-        *in_deps = false;
-        *expect_dep_close = false;
-        return Some(());
+        i = i.saturating_add(1);
     }
-    if *expect_dep_close {
+    None
+}
+
+#[inline]
+fn scan_plain_basic_str_at<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    if *bytes.get(*pos)? != b'"' {
         return None;
     }
-    let (_, after_str) = parse_plain_basic_string(trimmed)?;
-    let after_ws = trim_toml_ws(after_str);
-    if let Some(after_comma) = after_ws.strip_prefix(',') {
-        is_toml_trailing_ws_or_comment(after_comma).then_some(())
-    } else if let Some(after_close) = after_ws.strip_prefix(']') {
-        if !is_toml_trailing_ws_or_comment(after_close) {
-            return None;
-        }
-        *in_deps = false;
-        *expect_dep_close = false;
-        Some(())
-    } else if is_toml_trailing_ws_or_comment(after_ws) {
-        *expect_dep_close = true;
-        Some(())
-    } else {
-        None
-    }
+    let start = pos.saturating_add(1);
+    let end = find_plain_basic_str_close(bytes, start)?;
+    *pos = end.saturating_add(1);
+    text.get(start..end)
 }
 
-/// Validates a canonical `version = <uint>` top-level Cargo.lock line.
-fn is_valid_lockfile_version(val: &str) -> bool {
-    let num_end = val
-        .as_bytes()
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(val.len());
-    let Some(digits) = val.get(..num_end) else {
-        return false;
-    };
-    let Some(rest) = val.get(num_end..) else {
-        return false;
-    };
-    !digits.is_empty()
-        && (digits.len() == 1 || !digits.starts_with('0'))
-        && digits.parse::<i64>().is_ok()
-        && is_toml_trailing_ws_or_comment(rest)
-}
-
-/// Strips a trailing LF or CRLF from one `split_inclusive('\n')` segment when the file contains
-/// `\r`, rejecting any standalone `\r` (mid-line or at EOF without a following `\n`) so
-/// `toml::from_str` handles the malformed input.
-fn strip_toml_eol_cr(raw_line: &str) -> Option<&str> {
-    let stripped = raw_line.strip_suffix('\n').map_or(raw_line, |without_lf| {
-        without_lf.strip_suffix('\r').unwrap_or(without_lf)
-    });
-    (!stripped.as_bytes().contains(&b'\r')).then_some(stripped)
-}
-
-/// Strict single-pass zero-copy scanner for canonical Cargo-emitted `Cargo.lock` files.
-///
-/// Accepts ONLY a provably valid canonical subset of TOML (`version = <uint>`, `[[package]]`
-/// entries with plain double-quoted `name`/`version`/`source`/`checksum`/`replace` strings and
-/// `dependencies = [ "..." ]` arrays, plus `#` comments). Any duplicate key, escape sequence,
-/// literal/multiline string, inline table, `[metadata]`/`[patch]` section, BOM, control byte, or
-/// syntax error returns `None`, transparently falling back to full `toml::from_str::<Table>`.
-fn try_scan_canonical_lockfile(text: &str) -> Option<Vec<LockPackageRef<'_>>> {
-    if text.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return None;
-    }
-    let mut packages: Vec<LockPackageRef<'_>> = Vec::with_capacity(text.len() / 220);
-    let mut in_package = false;
-    let mut in_deps = false;
+fn scan_lockfile_deps_body(text: &str, pos: &mut usize) -> Option<()> {
+    let bytes = text.as_bytes();
     let mut expect_dep_close = false;
+    while *pos < bytes.len() {
+        if !expect_dep_close && bytes.get(*pos..pos.saturating_add(2)) == Some(b" \"".as_slice()) {
+            let close = find_plain_basic_str_close(bytes, pos.saturating_add(2))?;
+            let after = close.saturating_add(1);
+            if bytes.get(after..after.saturating_add(2)) == Some(b",\n".as_slice()) {
+                *pos = after.saturating_add(2);
+                continue;
+            }
+            if bytes.get(after..after.saturating_add(3)) == Some(b"\n]\n".as_slice()) {
+                *pos = after.saturating_add(3);
+                return Some(());
+            }
+            *pos = after;
+        } else {
+            skip_toml_ws_bytes(bytes, pos);
+            match bytes.get(*pos) {
+                None => return None,
+                Some(&b'\n' | &b'\r' | &b'#') => {
+                    consume_toml_eol_or_comment(bytes, pos)?;
+                    continue;
+                }
+                Some(&b']') => {
+                    *pos = pos.saturating_add(1);
+                    return consume_toml_eol_or_comment(bytes, pos);
+                }
+                _ => {}
+            }
+            if expect_dep_close {
+                return None;
+            }
+            let _ = scan_plain_basic_str_at(text, pos)?;
+        }
+        skip_toml_ws_bytes(bytes, pos);
+        match bytes.get(*pos) {
+            Some(&b',') => {
+                *pos = pos.saturating_add(1);
+                consume_toml_eol_or_comment(bytes, pos)?;
+            }
+            Some(&b']') => {
+                *pos = pos.saturating_add(1);
+                return consume_toml_eol_or_comment(bytes, pos);
+            }
+            _ => {
+                consume_toml_eol_or_comment(bytes, pos)?;
+                expect_dep_close = true;
+            }
+        }
+    }
+    None
+}
+
+fn scan_lockfile_version_at(text: &str, pos: &mut usize) -> Option<()> {
+    let bytes = text.as_bytes();
+    let start = *pos;
+    let mut i = start;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i = i.saturating_add(1);
+    }
+    let digits = text.get(start..i)?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || digits.parse::<i64>().is_err()
+    {
+        return None;
+    }
+    *pos = i;
+    consume_toml_eol_or_comment(bytes, pos)
+}
+
+#[inline]
+const fn is_toml_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn scan_bare_key_at<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let start = *pos;
+    let mut i = start;
+    while bytes.get(i).is_some_and(|&b| is_toml_bare_key_byte(b)) {
+        i = i.saturating_add(1);
+    }
+    (i > start).then(|| {
+        *pos = i;
+        text.get(start..i)
+    })?
+}
+
+#[inline]
+fn is_clean_64b_plain_str(slice: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < 64 {
+        let Some(Ok(arr)) = slice
+            .get(offset..offset.saturating_add(8))
+            .map(<[u8; 8]>::try_from)
+        else {
+            return false;
+        };
+        if swar_plain_toml_str_stop_mask(u64::from_ne_bytes(arr)) != 0 {
+            return false;
+        }
+        offset = offset.saturating_add(8);
+    }
+    true
+}
+
+fn scan_lockfile_pkg_field<'a>(
+    text: &'a str,
+    pos: &mut usize,
+    key: &str,
+    seen_mask: &mut u8,
+    current: &mut LockPackageRef<'a>,
+) -> Option<()> {
+    let bytes = text.as_bytes();
+    match key {
+        "name" | "version" | "source" | "checksum" | "replace" => {
+            let bit = match key {
+                "name" => SEEN_NAME,
+                "version" => SEEN_VERSION,
+                "source" => SEEN_SOURCE,
+                "checksum" => SEEN_CHECKSUM,
+                _ => SEEN_REPLACE,
+            };
+            if (*seen_mask & bit) != 0 {
+                return None;
+            }
+            *seen_mask |= bit;
+            let s = scan_plain_basic_str_at(text, pos)?;
+            if bytes.get(*pos) == Some(&b'\n') {
+                *pos = pos.saturating_add(1);
+            } else {
+                consume_toml_eol_or_comment(bytes, pos)?;
+            }
+            match key {
+                "name" => current.name = Some(s),
+                "version" => current.version = Some(s),
+                "source" => current.source = Some(s),
+                "replace" => current.replace = Some(s),
+                _ => {}
+            }
+            Some(())
+        }
+        "dependencies" => {
+            if (*seen_mask & SEEN_DEPS) != 0 || *bytes.get(*pos)? != b'[' {
+                return None;
+            }
+            *seen_mask |= SEEN_DEPS;
+            *pos = pos.saturating_add(1);
+            skip_toml_ws_bytes(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos = pos.saturating_add(1);
+                consume_toml_eol_or_comment(bytes, pos)
+            } else {
+                consume_toml_eol_or_comment(bytes, pos)?;
+                scan_lockfile_deps_body(text, pos)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Fast-path matcher for canonical LF-terminated Cargo.lock lines inside `[[package]]`.
+#[inline]
+fn try_fast_lockfile_pkg_line<'a>(
+    text: &'a str,
+    pos: &mut usize,
+    seen_mask: &mut u8,
+    current: &mut LockPackageRef<'a>,
+    on_pkg: &mut impl FnMut(LockPackageRef<'a>),
+) -> Option<bool> {
+    let bytes = text.as_bytes();
+    if bytes.get(*pos) == Some(&b'\n') {
+        *pos = pos.saturating_add(1);
+        return Some(true);
+    }
+    if bytes.get(*pos..pos.saturating_add(12)) == Some(b"[[package]]\n".as_slice()) {
+        on_pkg(*current);
+        *current = LockPackageRef::default();
+        *seen_mask = 0;
+        *pos = pos.saturating_add(12);
+        return Some(true);
+    }
+    if (*seen_mask & SEEN_SOURCE) == 0
+        && bytes.get(*pos..pos.saturating_add(CRATES_IO_SOURCE_LINE_LF.len()))
+            == Some(CRATES_IO_SOURCE_LINE_LF)
+    {
+        *seen_mask |= SEEN_SOURCE;
+        current.source = Some(CRATES_IO_SOURCE);
+        *pos = pos.saturating_add(CRATES_IO_SOURCE_LINE_LF.len());
+        return Some(true);
+    }
+    if (*seen_mask & SEEN_CHECKSUM) == 0
+        && bytes.get(*pos..pos.saturating_add(12)) == Some(b"checksum = \"".as_slice())
+        && bytes.get(pos.saturating_add(76)..pos.saturating_add(78)) == Some(b"\"\n".as_slice())
+        && bytes
+            .get(pos.saturating_add(12)..pos.saturating_add(76))
+            .is_some_and(is_clean_64b_plain_str)
+    {
+        *seen_mask |= SEEN_CHECKSUM;
+        *pos = pos.saturating_add(78);
+        return Some(true);
+    }
+    if (*seen_mask & SEEN_DEPS) == 0
+        && bytes.get(*pos..pos.saturating_add(17)) == Some(b"dependencies = [\n".as_slice())
+    {
+        *seen_mask |= SEEN_DEPS;
+        *pos = pos.saturating_add(17);
+        scan_lockfile_deps_body(text, pos)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// Strict single-pass zero-allocation SWAR streaming scanner for canonical Cargo-emitted
+/// `Cargo.lock` files. Invokes `on_pkg` per `[[package]]` without allocating a `Vec`. Any
+/// non-canonical construct, duplicate key, escape, standalone `\r`, BOM, control byte, or syntax
+/// error returns `None`, transparently falling back to `toml::from_str::<Table>`.
+fn try_scan_canonical_lockfile_with<'a>(
+    text: &'a str,
+    mut on_pkg: impl FnMut(LockPackageRef<'a>),
+) -> Option<()> {
+    let bytes = text.as_bytes();
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut in_package = false;
     let mut seen_top_version = false;
     let mut seen_mask: u8 = 0;
+    let mut current = LockPackageRef::default();
 
-    let has_cr = text.as_bytes().contains(&b'\r');
-    for raw_line in text.split_inclusive('\n') {
-        let line = if has_cr {
-            strip_toml_eol_cr(raw_line)?
-        } else {
-            raw_line.strip_suffix('\n').unwrap_or(raw_line)
-        };
-        let trimmed = trim_toml_ws(line);
-        if trimmed.is_empty() {
+    while pos < bytes.len() {
+        if in_package
+            && try_fast_lockfile_pkg_line(
+                text,
+                &mut pos,
+                &mut seen_mask,
+                &mut current,
+                &mut on_pkg,
+            )?
+        {
             continue;
         }
-        if trimmed.starts_with('#') {
-            if !has_only_valid_toml_line_bytes(trimmed.as_bytes()) {
-                return None;
+        skip_toml_ws_bytes(bytes, &mut pos);
+        match bytes.get(pos) {
+            None => break,
+            Some(&b'\n' | &b'\r' | &b'#') => {
+                consume_toml_eol_or_comment(bytes, &mut pos)?;
+                continue;
             }
-            continue;
+            _ => {}
         }
-        if in_deps {
-            scan_deps_line(trimmed, &mut in_deps, &mut expect_dep_close)?;
-            continue;
-        }
-        if let Some(after_hdr) = trimmed.strip_prefix("[[package]]") {
-            if !is_toml_trailing_ws_or_comment(after_hdr) {
-                return None;
+        if bytes.get(pos..pos.saturating_add(11)) == Some(b"[[package]]".as_slice()) {
+            pos = pos.saturating_add(11);
+            consume_toml_eol_or_comment(bytes, &mut pos)?;
+            if in_package {
+                on_pkg(current);
+                current = LockPackageRef::default();
             }
-            packages.push(LockPackageRef::default());
             in_package = true;
             seen_mask = 0;
             continue;
         }
-
-        let (raw_key, raw_val) = trimmed.split_once('=')?;
-        let key = trim_toml_ws(raw_key);
-        let val = trim_toml_ws(raw_val);
-
-        if !in_package {
-            if key != "version" || seen_top_version || !is_valid_lockfile_version(val) {
+        let key = scan_bare_key_at(text, &mut pos)?;
+        skip_toml_ws_bytes(bytes, &mut pos);
+        if *bytes.get(pos)? != b'=' {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+        skip_toml_ws_bytes(bytes, &mut pos);
+        if in_package {
+            scan_lockfile_pkg_field(text, &mut pos, key, &mut seen_mask, &mut current)?;
+        } else {
+            if key != "version" || seen_top_version {
                 return None;
             }
+            scan_lockfile_version_at(text, &mut pos)?;
             seen_top_version = true;
+        }
+    }
+    if in_package {
+        on_pkg(current);
+    }
+    Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TomlNodeKind {
+    Leaf,
+    ExplicitTable,
+    ImplicitTable,
+}
+
+#[derive(Clone, Copy)]
+struct TomlNode(u64, u16, u8, TomlNodeKind, u32, u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayLayout {
+    SingleLine,
+    MultiLine,
+}
+
+#[derive(Clone, Copy)]
+struct ManifestCtx<'a> {
+    commit_hex: &'a str,
+    names: &'a BTreeSet<String>,
+    filter: &'a NameFilter,
+    in_dep_table: bool,
+}
+
+const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+
+#[inline]
+fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    (hash ^ 0xFF).wrapping_mul(0x0000_0100_0000_01B3)
+}
+
+fn is_dep_table_name(key: &str) -> bool {
+    matches!(
+        key,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+fn is_exact_base_repo_url(url: &str) -> bool {
+    url == "https://github.com/base/base" || url == "https://github.com/base/base.git"
+}
+
+fn scan_toml_int_at(text: &str, pos: &mut usize) -> Option<()> {
+    let bytes = text.as_bytes();
+    let start = *pos;
+    let mut i = start + usize::from(matches!(bytes.get(start), Some(&b'+' | &b'-')));
+    match *bytes.get(i)? {
+        b'0' => i = i.saturating_add(1),
+        b'1'..=b'9' => {
+            i = i.saturating_add(1);
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i = i.saturating_add(1);
+            }
+        }
+        _ => return None,
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    text.get(start..i)?.parse::<i64>().ok()?;
+    *pos = i;
+    Some(())
+}
+
+#[derive(Clone, Copy)]
+enum ScalarVal<'a> {
+    Str(&'a str),
+    Bool(bool),
+    Int,
+}
+
+fn scan_toml_scalar_at<'a>(text: &'a str, pos: &mut usize) -> Option<ScalarVal<'a>> {
+    let bytes = text.as_bytes();
+    match *bytes.get(*pos)? {
+        b'"' => Some(ScalarVal::Str(scan_plain_basic_str_at(text, pos)?)),
+        b't' if bytes.get(*pos..pos.saturating_add(4)) == Some(b"true".as_slice()) => {
+            *pos = pos.saturating_add(4);
+            Some(ScalarVal::Bool(true))
+        }
+        b'f' if bytes.get(*pos..pos.saturating_add(5)) == Some(b"false".as_slice()) => {
+            *pos = pos.saturating_add(5);
+            Some(ScalarVal::Bool(false))
+        }
+        b'+' | b'-' | b'0'..=b'9' => {
+            scan_toml_int_at(text, pos)?;
+            Some(ScalarVal::Int)
+        }
+        _ => None,
+    }
+}
+
+fn scan_toml_scalar_array_at(text: &str, pos: &mut usize, layout: ArrayLayout) -> Option<()> {
+    let bytes = text.as_bytes();
+    if *bytes.get(*pos)? != b'[' {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    let mut need_sep = false;
+    loop {
+        skip_toml_ws_bytes(bytes, pos);
+        if layout == ArrayLayout::MultiLine
+            && matches!(bytes.get(*pos), Some(&b'\n' | &b'\r' | &b'#'))
+        {
+            consume_toml_eol_or_comment(bytes, pos)?;
             continue;
         }
+        let &b = bytes.get(*pos)?;
+        if b == b']' {
+            *pos = pos.saturating_add(1);
+            return Some(());
+        }
+        if need_sep {
+            if b != b',' {
+                return None;
+            }
+            *pos = pos.saturating_add(1);
+            need_sep = false;
+        } else {
+            let _ = scan_toml_scalar_at(text, pos)?;
+            need_sep = true;
+        }
+    }
+}
 
-        let pkg = packages.last_mut()?;
-        match key {
-            "name" | "version" | "source" | "checksum" | "replace" => {
-                let bit = match key {
-                    "name" => SEEN_NAME,
-                    "version" => SEEN_VERSION,
-                    "source" => SEEN_SOURCE,
-                    "checksum" => SEEN_CHECKSUM,
-                    _ => SEEN_REPLACE,
-                };
-                if (seen_mask & bit) != 0 {
+#[derive(Default)]
+struct InlineDepFields<'a> {
+    git_url: Option<&'a str>,
+    rev_val: Option<&'a str>,
+    pkg_val: Option<&'a str>,
+    has_branch_or_tag: bool,
+    workspace_true: bool,
+}
+
+fn validate_inline_dep_fields(
+    dep_key: &str,
+    fields: &InlineDepFields<'_>,
+    ctx: ManifestCtx<'_>,
+) -> Option<()> {
+    if let Some(url) = fields.git_url {
+        if is_exact_base_repo_url(url) {
+            if fields.rev_val != Some(ctx.commit_hex) || fields.has_branch_or_tag {
+                return None;
+            }
+        } else if url
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"base"))
+            || url.contains('%')
+        {
+            return None;
+        }
+    }
+    if ctx.in_dep_table {
+        let pkg = fields.pkg_val.unwrap_or(dep_key);
+        let dep_in = ctx.filter.might_contain(dep_key) && ctx.names.contains(dep_key);
+        let pkg_in = if pkg == dep_key {
+            dep_in
+        } else {
+            ctx.filter.might_contain(pkg) && ctx.names.contains(pkg)
+        };
+        if (dep_in || pkg_in)
+            && !(fields.workspace_true
+                || (fields.git_url.is_some_and(is_exact_base_repo_url) && pkg_in))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn scan_toml_inline_table_at(
+    text: &str,
+    pos: &mut usize,
+    dep_key: &str,
+    manifest_ctx: Option<ManifestCtx<'_>>,
+) -> Option<()> {
+    let bytes = text.as_bytes();
+    if *bytes.get(*pos)? != b'{' {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    let mut keys = [""; 12];
+    let mut key_count = 0usize;
+    let mut fields = InlineDepFields::default();
+    skip_toml_ws_bytes(bytes, pos);
+    if bytes.get(*pos) == Some(&b'}') {
+        *pos = pos.saturating_add(1);
+    } else {
+        loop {
+            let k = scan_bare_key_at(text, pos)?;
+            if is_dep_table_name(k) || keys.get(..key_count)?.contains(&k) {
+                return None;
+            }
+            *keys.get_mut(key_count)? = k;
+            key_count = key_count.saturating_add(1);
+            skip_toml_ws_bytes(bytes, pos);
+            if *bytes.get(*pos)? != b'=' {
+                return None;
+            }
+            *pos = pos.saturating_add(1);
+            skip_toml_ws_bytes(bytes, pos);
+            if bytes.get(*pos) == Some(&b'[') {
+                scan_toml_scalar_array_at(text, pos, ArrayLayout::SingleLine)?;
+                if matches!(
+                    k,
+                    "git" | "rev" | "branch" | "tag" | "package" | "workspace"
+                ) {
                     return None;
                 }
-                seen_mask |= bit;
-                let (s, rest) = parse_plain_basic_string(val)?;
-                if !is_toml_trailing_ws_or_comment(rest) {
-                    return None;
-                }
-                match key {
-                    "name" => pkg.name = Some(s),
-                    "version" => pkg.version = Some(s),
-                    "source" => pkg.source = Some(s),
-                    "replace" => pkg.replace = Some(s),
+            } else {
+                match (k, scan_toml_scalar_at(text, pos)?) {
+                    ("git", ScalarVal::Str(s)) => fields.git_url = Some(s),
+                    ("rev", ScalarVal::Str(s)) => fields.rev_val = Some(s),
+                    ("package", ScalarVal::Str(s)) => fields.pkg_val = Some(s),
+                    ("git" | "rev" | "package", _) => return None,
+                    ("branch" | "tag", _) => fields.has_branch_or_tag = true,
+                    ("workspace", ScalarVal::Bool(true)) => fields.workspace_true = true,
                     _ => {}
                 }
             }
-            "dependencies" => {
-                if (seen_mask & SEEN_DEPS) != 0 {
-                    return None;
-                }
-                seen_mask |= SEEN_DEPS;
-                let after_open = trim_toml_ws(val.strip_prefix('[')?);
-                if let Some(after_close) = after_open.strip_prefix(']') {
-                    if !is_toml_trailing_ws_or_comment(after_close) {
+            skip_toml_ws_bytes(bytes, pos);
+            match *bytes.get(*pos)? {
+                b',' => {
+                    *pos = pos.saturating_add(1);
+                    skip_toml_ws_bytes(bytes, pos);
+                    if bytes.get(*pos) == Some(&b'}') {
                         return None;
                     }
-                } else if is_toml_trailing_ws_or_comment(after_open) {
-                    in_deps = true;
-                    expect_dep_close = false;
-                } else {
-                    return None;
                 }
+                b'}' => {
+                    *pos = pos.saturating_add(1);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    manifest_ctx.map_or(Some(()), |ctx| {
+        validate_inline_dep_fields(dep_key, &fields, ctx)
+    })
+}
+
+fn scan_toml_table_header_at<'a>(text: &'a str, pos: &mut usize) -> Option<([&'a str; 4], u8)> {
+    let bytes = text.as_bytes();
+    if *bytes.get(*pos)? != b'[' || bytes.get(pos.saturating_add(1)) == Some(&b'[') {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    let mut segs = [""; 4];
+    let mut count = 0usize;
+    loop {
+        skip_toml_ws_bytes(bytes, pos);
+        let seg = if bytes.get(*pos) == Some(&b'"') {
+            scan_plain_basic_str_at(text, pos)?
+        } else {
+            scan_bare_key_at(text, pos)?
+        };
+        *segs.get_mut(count)? = seg;
+        count = count.saturating_add(1);
+        skip_toml_ws_bytes(bytes, pos);
+        match *bytes.get(*pos)? {
+            b'.' => *pos = pos.saturating_add(1),
+            b']' => {
+                *pos = pos.saturating_add(1);
+                consume_toml_eol_or_comment(bytes, pos)?;
+                return Some((segs, u8::try_from(count).ok()?));
             }
             _ => return None,
         }
     }
+}
 
-    (!in_deps).then_some(packages)
+fn verify_unique_toml_nodes(
+    text: &str,
+    sections: &[[&str; 4]],
+    nodes: &mut [TomlNode],
+) -> Option<()> {
+    nodes.sort_unstable_by_key(|n| (n.0, n.2, n.3));
+    let seg_of = |n: TomlNode, depth: usize, idx: usize| -> Option<&str> {
+        if n.3 == TomlNodeKind::Leaf && idx.saturating_add(1) == depth {
+            let start = usize::try_from(n.4).ok()?;
+            return text.get(start..start.saturating_add(usize::try_from(n.5).ok()?));
+        }
+        sections.get(usize::from(n.1))?.get(idx).copied()
+    };
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let first = *nodes.get(i)?;
+        let mut j = i.saturating_add(1);
+        while nodes
+            .get(j)
+            .is_some_and(|o| o.0 == first.0 && o.2 == first.2)
+        {
+            j = j.saturating_add(1);
+        }
+        let depth = usize::from(first.2);
+        for a_idx in i..j {
+            let a = *nodes.get(a_idx)?;
+            for b_idx in a_idx.saturating_add(1)..j {
+                let b = *nodes.get(b_idx)?;
+                if (a.3 == TomlNodeKind::Leaf
+                    || (a.3 == TomlNodeKind::ExplicitTable && b.3 == TomlNodeKind::ExplicitTable))
+                    && (0..depth).all(|idx| seg_of(a, depth, idx) == seg_of(b, depth, idx))
+                {
+                    return None;
+                }
+            }
+        }
+        i = j;
+    }
+    Some(())
+}
+
+/// Zero-DOM single-pass SWAR verifier proving a canonical `Cargo.toml` (`manifest_ctx = Some`) or
+/// `.cargo/config.toml` (`manifest_ctx = None`) is syntactically valid TOML with ZERO overrides,
+/// ZERO substitutes of `names`, and ALL `base/base` git dependencies pinned to `rev = <commit>`.
+fn try_verify_clean_toml(text: &str, mut manifest_ctx: Option<ManifestCtx<'_>>) -> Option<()> {
+    let bytes = text.as_bytes();
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return None;
+    }
+    let is_forbidden = |k: &str| matches!(k, "patch" | "replace" | "source" | "paths" | "include");
+    let mut pos = 0usize;
+    let mut sections: Vec<[&str; 4]> = vec![[""; 4]];
+    sections.reserve(23);
+    let mut cur = (0u16, 0u8, FNV_OFFSET);
+    let mut nodes: Vec<TomlNode> = Vec::with_capacity(text.len().saturating_div(48).max(16));
+
+    while pos < bytes.len() {
+        skip_toml_ws_bytes(bytes, &mut pos);
+        match bytes.get(pos) {
+            None => break,
+            Some(&b'\n' | &b'\r' | &b'#') => {
+                consume_toml_eol_or_comment(bytes, &mut pos)?;
+                continue;
+            }
+            Some(&b'[') => {
+                let (segs, depth) = scan_toml_table_header_at(text, &mut pos)?;
+                let depth_usize = usize::from(depth);
+                if is_forbidden(segs.first()?) {
+                    return None;
+                }
+                if let Some(ctx) = manifest_ctx.as_mut() {
+                    if segs
+                        .get(..depth_usize.saturating_sub(1))?
+                        .iter()
+                        .any(|s| is_dep_table_name(s))
+                    {
+                        return None;
+                    }
+                    ctx.in_dep_table = is_dep_table_name(segs.get(depth_usize.saturating_sub(1))?);
+                }
+                let sec_idx = u16::try_from(sections.len()).ok()?;
+                sections.push(segs);
+                let mut h = FNV_OFFSET;
+                for p in 1..depth_usize {
+                    h = fnv1a_extend(h, segs.get(p.saturating_sub(1))?.as_bytes());
+                    let pd = u8::try_from(p).ok()?;
+                    nodes.push(TomlNode(h, sec_idx, pd, TomlNodeKind::ImplicitTable, 0, 0));
+                }
+                h = fnv1a_extend(h, segs.get(depth_usize.saturating_sub(1))?.as_bytes());
+                nodes.push(TomlNode(
+                    h,
+                    sec_idx,
+                    depth,
+                    TomlNodeKind::ExplicitTable,
+                    0,
+                    0,
+                ));
+                cur = (sec_idx, depth, h);
+                continue;
+            }
+            _ => {}
+        }
+        let key_start = pos;
+        let key = scan_bare_key_at(text, &mut pos)?;
+        skip_toml_ws_bytes(bytes, &mut pos);
+        if *bytes.get(pos)? != b'=' || cur.1 >= 5 {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+        skip_toml_ws_bytes(bytes, &mut pos);
+        if (cur.1 == 0 && is_forbidden(key))
+            || (manifest_ctx.is_some() && (key == "git" || is_dep_table_name(key)))
+        {
+            return None;
+        }
+        let (ks, kl) = (
+            u32::try_from(key_start).ok()?,
+            u32::try_from(key.len()).ok()?,
+        );
+        let kh = fnv1a_extend(cur.2, key.as_bytes());
+        nodes.push(TomlNode(
+            kh,
+            cur.0,
+            cur.1.saturating_add(1),
+            TomlNodeKind::Leaf,
+            ks,
+            kl,
+        ));
+        if *bytes.get(pos)? == b'{' {
+            scan_toml_inline_table_at(text, &mut pos, key, manifest_ctx)?;
+        } else {
+            if manifest_ctx.is_some_and(|c| {
+                c.in_dep_table && c.filter.might_contain(key) && c.names.contains(key)
+            }) {
+                return None;
+            }
+            if *bytes.get(pos)? == b'[' {
+                scan_toml_scalar_array_at(text, &mut pos, ArrayLayout::MultiLine)?;
+            } else {
+                let _ = scan_toml_scalar_at(text, &mut pos)?;
+            }
+        }
+        consume_toml_eol_or_comment(bytes, &mut pos)?;
+    }
+    verify_unique_toml_nodes(text, &sections, &mut nodes)
+}
+
+struct LockCheckCtx<'a> {
+    commit: CommitId<'a>,
+    pinned_canonical: &'a str,
+    pinned_dot_git: &'a str,
+    names: &'a BTreeSet<String>,
+    name_filter: &'a NameFilter,
 }
 
 fn inspect_lock_package(
     pkg: LockPackageRef<'_>,
-    commit: CommitId<'_>,
-    pinned_canonical: &str,
-    pinned_dot_git: &str,
-    names: &BTreeSet<String>,
+    ctx: &LockCheckCtx<'_>,
     tree: &mut BTreeSet<String>,
     found: &mut Vec<String>,
 ) {
@@ -963,8 +1599,8 @@ fn inspect_lock_package(
         return;
     };
     let source = pkg.source;
-    let in_tree = names.contains(name);
-    let exact_pinned = source.is_some_and(|s| s == pinned_canonical || s == pinned_dot_git);
+    let in_tree = ctx.name_filter.might_contain(name) && ctx.names.contains(name);
+    let exact_pinned = source.is_some_and(|s| s == ctx.pinned_canonical || s == ctx.pinned_dot_git);
     if !exact_pinned {
         let base = source.and_then(BaseSource::parse);
         if base.is_none() && !in_tree {
@@ -972,11 +1608,12 @@ fn inspect_lock_package(
         }
         let version = pkg.version.unwrap_or("?");
         match base {
-            Some(base) if base.pins(commit) => {}
+            Some(base) if base.pins(ctx.commit) => {}
             Some(base) => found.push(format!(
-                "{name} {version}: locked from `{}` (resolved {}), not `rev = {commit}`",
+                "{name} {version}: locked from `{}` (resolved {}), not `rev = {}`",
                 source.unwrap_or_default(),
-                base.resolved().unwrap_or("to no commit")
+                base.resolved().unwrap_or("to no commit"),
+                ctx.commit,
             )),
             None => found.push(format!(
                 "{name} {version}: a package of the pinned tree locked from `{}`, not from base/base",
@@ -1004,20 +1641,25 @@ fn anvil_provenance(
 ) -> Result<String, WatchError> {
     let mut found = Vec::new();
     let mut tree = BTreeSet::new();
+    let name_filter = NameFilter::new(names);
     let pinned_canonical = format!("git+https://github.com/base/base?rev={commit}#{commit}");
     let pinned_dot_git = format!("git+https://github.com/base/base.git?rev={commit}#{commit}");
-    if let Some(packages) = try_scan_canonical_lockfile(&build.lock) {
-        for pkg in packages {
-            inspect_lock_package(
-                pkg,
-                commit,
-                &pinned_canonical,
-                &pinned_dot_git,
-                names,
-                &mut tree,
-                &mut found,
-            );
-        }
+    let lock_ctx = LockCheckCtx {
+        commit,
+        pinned_canonical: &pinned_canonical,
+        pinned_dot_git: &pinned_dot_git,
+        names,
+        name_filter: &name_filter,
+    };
+    let mut local_tree = BTreeSet::new();
+    let mut local_found = Vec::new();
+    if try_scan_canonical_lockfile_with(&build.lock, |pkg| {
+        inspect_lock_package(pkg, &lock_ctx, &mut local_tree, &mut local_found);
+    })
+    .is_some()
+    {
+        tree = local_tree;
+        found = local_found;
     } else {
         let lock = parse_toml("base-anvil's Cargo.lock", &build.lock)?;
         let packages = lock.get("package").and_then(Value::as_array).into_iter();
@@ -1030,10 +1672,7 @@ fn anvil_provenance(
                     source: field("source"),
                     replace: field("replace"),
                 },
-                commit,
-                &pinned_canonical,
-                &pinned_dot_git,
-                names,
+                &lock_ctx,
                 &mut tree,
                 &mut found,
             );
@@ -1044,27 +1683,35 @@ fn anvil_provenance(
     }
     if !tree.contains(PRECOMPILES_PACKAGE) {
         found.push(format!(
-            "{PRECOMPILES_PACKAGE}: not in the lock, so the build shows no precompiles from \
-             base/base"
+            "{PRECOMPILES_PACKAGE}: not in the lock, so the build shows no precompiles from base/base"
         ));
     }
     let (manifest_file, manifest) = &build.manifest;
-    let parsed_manifest = parse_toml(manifest_file, manifest)?;
-    found.extend(overrides_in(manifest_file, &parsed_manifest, names));
-    found.extend(crate::base_rev::manifest_substitutes_and_pins(
-        manifest_file,
-        &parsed_manifest,
-        commit,
+    let commit_hex = pinned_canonical.rsplit_once('#').map_or("", |(_, hex)| hex);
+    let manifest_ctx = ManifestCtx {
+        commit_hex,
         names,
-    ));
+        filter: &name_filter,
+        in_dep_table: false,
+    };
+    if try_verify_clean_toml(manifest, Some(manifest_ctx)).is_none() {
+        let parsed_manifest = parse_toml(manifest_file, manifest)?;
+        found.extend(overrides_in(manifest_file, &parsed_manifest, names));
+        found.extend(crate::base_rev::manifest_substitutes_and_pins(
+            manifest_file,
+            &parsed_manifest,
+            commit,
+            names,
+        ));
+    }
     for (file, text) in &build.configs {
-        found.extend(overrides_in(file, &parse_toml(file, text)?, names));
+        if try_verify_clean_toml(text, None).is_none() {
+            found.extend(overrides_in(file, &parse_toml(file, text)?, names));
+        }
     }
     if found.is_empty() {
         Ok(format!(
-            "base/base-anvil's Cargo.lock takes {} packages of the pinned base/base tree \
-             ({PRECOMPILES_PACKAGE} among them) from base/base at {commit}, and its Cargo.toml \
-             and {} Cargo config file(s) replace none of them",
+            "base/base-anvil's Cargo.lock takes {} packages of the pinned base/base tree ({PRECOMPILES_PACKAGE} among them) from base/base at {commit}, and its Cargo.toml and {} Cargo config file(s) replace none of them",
             tree.len(),
             build.configs.len()
         ))
@@ -1082,6 +1729,12 @@ mod tests {
 
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    fn try_scan_canonical_lockfile(text: &str) -> Option<Vec<super::LockPackageRef<'_>>> {
+        let mut packages = Vec::with_capacity(text.len() / 220);
+        super::try_scan_canonical_lockfile_with(text, |pkg| packages.push(pkg))?;
+        Some(packages)
+    }
 
     use super::{
         Activation, AnvilBuild, Entry, WatchError, anvil_provenance, compare, dispatch,
@@ -1730,7 +2383,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let workspace_lock =
             std::fs::read_to_string(root.join("../Cargo.lock")).expect("read workspace Cargo.lock");
-        let fast = super::try_scan_canonical_lockfile(&workspace_lock)
+        let fast = try_scan_canonical_lockfile(&workspace_lock)
             .expect("workspace Cargo.lock must hit canonical fast scanner");
         let table = super::parse_toml("Cargo.lock", &workspace_lock).expect("toml Table parse");
         let ref_pkgs: Vec<super::LockPackageRef<'_>> = table
@@ -1750,7 +2403,7 @@ mod tests {
 
         // CRLF canonical lockfile with comments, empty dependencies, and last dep without comma
         let crlf = "# comment\r\nversion = 4 # inline\r\n\r\n[[package]] # pkg\r\nname = \"a\"\r\nversion = \"1.0.0\"\r\ndependencies = []\r\n\r\n[[package]]\r\nname = \"b\"\r\nversion = \"2.0.0\"\r\ndependencies = [\r\n \"a\" # last without comma\r\n]\r\n";
-        let crlf_fast = super::try_scan_canonical_lockfile(crlf).expect("CRLF canonical hits fast");
+        let crlf_fast = try_scan_canonical_lockfile(crlf).expect("CRLF canonical hits fast");
         assert_eq!(crlf_fast.len(), 2);
         assert_eq!(crlf_fast.first().and_then(|p| p.name), Some("a"));
         assert_eq!(crlf_fast.get(1).and_then(|p| p.name), Some("b"));
@@ -1795,7 +2448,7 @@ mod tests {
         ];
         for (idx, case) in fallback_cases.iter().enumerate() {
             assert!(
-                super::try_scan_canonical_lockfile(case).is_none(),
+                try_scan_canonical_lockfile(case).is_none(),
                 "case #{idx} must fall back to toml::from_str: {case:?}"
             );
             // Verify anvil_provenance returns WatchError::Toml whenever toml::from_str rejects it.
@@ -1819,7 +2472,7 @@ mod tests {
         // Valid CRLF pinned lockfile must still hit the fast scanner and succeed.
         let valid_crlf = valid.replace('\n', "\r\n");
         assert!(
-            super::try_scan_canonical_lockfile(&valid_crlf).is_some(),
+            try_scan_canonical_lockfile(&valid_crlf).is_some(),
             "CRLF pinned lockfile must hit canonical fast scanner"
         );
         assert!(
@@ -1847,7 +2500,7 @@ mod tests {
                 "{label}: toml::from_str must reject standalone CR"
             );
             assert!(
-                super::try_scan_canonical_lockfile(&malformed).is_none(),
+                try_scan_canonical_lockfile(&malformed).is_none(),
                 "{label}: fast scanner must reject standalone CR and fall back"
             );
             let err = provenance(&build(&malformed, ANVIL_MANIFEST, &[]))
@@ -1917,5 +2570,137 @@ mod tests {
             matches!(err, WatchError::Parse { ref file, .. } if file.ends_with("bad.rs")),
             "expected pinned config Parse error first, got {err:?}"
         );
+    }
+
+    #[test]
+    fn clean_toml_verifier_accepts_workspace_manifest_and_config() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let workspace_manifest =
+            std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+        let real_names: BTreeSet<String> = [
+            "base-common-chains",
+            "base-common-consensus",
+            "base-common-eip8130",
+            "base-common-evm",
+            "base-common-flz",
+            "base-common-genesis",
+            "base-common-l1-fees",
+            "base-common-precompiles",
+            "base-precompile-storage",
+        ]
+        .map(String::from)
+        .into();
+        let real_filter = super::NameFilter::new(&real_names);
+        let real_ctx = super::ManifestCtx {
+            commit_hex: "990694fce8f1358b71cf0854e871f74e2a3e2cb9",
+            names: &real_names,
+            filter: &real_filter,
+            in_dep_table: false,
+        };
+        assert!(
+            super::try_verify_clean_toml(&workspace_manifest, Some(real_ctx)).is_some(),
+            "workspace root Cargo.toml must hit clean zero-DOM fast verifier"
+        );
+        assert!(
+            super::try_verify_clean_toml(
+                "[alias]\npolicy = \"run --locked -p xtask --\"\n[build]\nrustflags = []\n",
+                None
+            )
+            .is_some(),
+            "clean Cargo config must hit fast verifier"
+        );
+
+        let names = tree();
+        let filter = super::NameFilter::new(&names);
+        let ctx = super::ManifestCtx {
+            commit_hex: PINNED,
+            names: &names,
+            filter: &filter,
+            in_dep_table: false,
+        };
+        let clean_manifest = format!(
+            "[package]\nname = \"anvil\"\nversion = \"0.1.0\"\n[dependencies]\nbase-common-evm = {{ workspace = true }}\nbase-common-precompiles = {{ git = \"https://github.com/base/base.git\", rev = \"{PINNED}\" }}\nserde = \"1.0\"\n"
+        );
+        assert!(
+            super::try_verify_clean_toml(&clean_manifest, Some(ctx)).is_some(),
+            "clean manifest with workspace=true and exact pinned base dep must hit fast verifier"
+        );
+    }
+
+    #[test]
+    fn clean_toml_verifier_defers_all_findings_and_invalid_toml() {
+        let names = tree();
+        let filter = super::NameFilter::new(&names);
+        let commit = CommitId::parse(PINNED).expect("pinned commit");
+        let ctx = super::ManifestCtx {
+            commit_hex: PINNED,
+            names: &names,
+            filter: &filter,
+            in_dep_table: false,
+        };
+        let lock = pinned_lock();
+        let adversarial_manifests = [
+            format!(
+                "[dependencies]\nbase-common-evm = {{ git = \"https://github.com/base/base\", rev = \"{OTHER}\" }}\n"
+            ),
+            String::from(
+                "[dependencies]\nbase-common-evm = { git = \"https://github.com/base/base\" }\n",
+            ),
+            format!(
+                "[dependencies]\nbase-common-evm = {{ git = \"https://github.com/base/base\", rev = \"{PINNED}\", branch = \"main\" }}\n"
+            ),
+            String::from(
+                "[dependencies]\nbase-common-precompiles = { git = \"https://github.com/evil/fork\", rev = \"1111111111111111111111111111111111111111\" }\n",
+            ),
+            String::from("[dependencies]\nbase-common-precompiles = \"0.1.0\"\n"),
+            format!(
+                "[dependencies]\nbase-common-precompiles = {{ package = \"other-pkg\", git = \"https://github.com/base/base\", rev = \"{PINNED}\" }}\n"
+            ),
+            String::from(
+                "[dependencies]\nmy-alias = { package = \"base-common-precompiles\", path = \"../p\" }\n",
+            ),
+            String::from("[workspace]\ndependencies = { base-common-precompiles = \"0.1.0\" }\n"),
+            String::from("[dependencies.base-common-precompiles]\npath = \"../p\"\n"),
+            String::from("[workspace]\nresolver = \"3\"\nresolver = \"3\"\n"),
+            String::from("[workspace]\nresolver = \"3\"\n[workspace]\n"),
+            String::from("[workspace]\npackage = \"x\"\n[workspace.package]\nversion = \"1\"\n"),
+            String::from("[workspace]\nresolver = \"3\"\n\r"),
+            String::from("[dependencies]\nserde = { version = \"1.0\", }\n"),
+        ];
+        for (idx, bad) in adversarial_manifests.iter().enumerate() {
+            assert!(
+                super::try_verify_clean_toml(bad, Some(ctx)).is_none(),
+                "adversarial manifest #{idx} must fall back: {bad:?}"
+            );
+            let got = provenance(&build(&lock, bad, &[]));
+            let expected_toml_err = super::parse_toml("Cargo.toml", bad).is_err();
+            assert_eq!(
+                matches!(got, Err(WatchError::Toml { .. })),
+                expected_toml_err,
+                "manifest #{idx} Toml error parity mismatch: {got:?}"
+            );
+            if !expected_toml_err {
+                let tbl = super::parse_toml("Cargo.toml", bad).expect("valid toml");
+                let mut ref_found = super::overrides_in("Cargo.toml", &tbl, &names);
+                ref_found.extend(crate::base_rev::manifest_substitutes_and_pins(
+                    "Cargo.toml",
+                    &tbl,
+                    commit,
+                    &names,
+                ));
+                if ref_found.is_empty() {
+                    assert!(got.is_ok(), "manifest #{idx} should pass: {got:?}");
+                } else {
+                    assert_eq!(
+                        refused(&build(&lock, bad, &[])),
+                        ref_found,
+                        "manifest #{idx}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { installCatalogFixture, installFixtureRoutes } from "./fixtures/scenarios";
+import { buildReviewLatestFixture, installCatalogFixture, installFixtureRoutes } from "./fixtures/scenarios";
 
 const PLAN_ID = `0x${"a".repeat(64)}`;
 const EXECUTION_ID = `0x${"b".repeat(64)}`;
@@ -21,6 +21,51 @@ async function replaceSource(page: Page, value: string) {
   await editor.press("ControlOrMeta+A");
   await page.keyboard.insertText(value);
 }
+
+test("Score can reopen after leaving while the editor is loading", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await installCatalogFixture(page);
+  await page.goto("/analytics/history");
+  await expect(page.locator("#history-from")).toBeVisible();
+
+  // Client navigation retrieves the catalog before loading the editor.
+  // Gate only scripts requested after the Score page itself is available.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let waiting = false;
+  let holdEditor = false;
+  await page.route("**/api/hpm/v1/protocols", (route) => {
+    holdEditor = true;
+    return route.fallback();
+  });
+  await page.route("**/_next/static/chunks/**", async (route) => {
+    if (holdEditor && route.request().resourceType() === "script") {
+      waiting = true;
+      await gate;
+    }
+    await route.continue();
+  });
+  const score = page.getByRole("link", { name: "Score", exact: true });
+  try {
+    await score.click();
+    await expect(page.getByTestId("score-codemirror-loading")).toBeVisible();
+    await expect.poll(() => waiting).toBe(true);
+    holdEditor = false;
+    await page.getByRole("link", { name: "History", exact: true }).click();
+    await expect(page.locator("#history-from")).toBeVisible();
+  } finally {
+    release();
+  }
+
+  await score.click();
+  await expect(sourceEditor(page)).toBeEditable();
+  await expect(sourceEditor(page)).toContainText("glacier_base_strategy");
+  await replaceSource(page, DRAFT);
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await expect(page.locator("#history-from")).toBeVisible();
+  await score.click();
+  await expect(sourceEditor(page)).toContainText("restored_step");
+});
 
 test("the source comes first at phone width and restores before resolving an exact step", async ({ page, context }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -60,6 +105,17 @@ test("the source comes first at phone width and restores before resolving an exa
   await openScore(otherTab);
   await expect(sourceEditor(otherTab)).not.toContainText("# operator note");
   await otherTab.close();
+});
+
+test("a simulation that the API ends in time shows its reason, not an offline backend", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await installCatalogFixture(page);
+  const problem = { code: "HPM-E6002", title: "No Result In Time", detail: "the RPC node did not answer" };
+  await page.route("**/api/hpm/v1/simulate", (route) => route.fulfill({ status: 503, json: problem }));
+  await openScore(page);
+  await page.getByTestId("score-simulate-btn").click();
+  await expect(page.getByTestId("score-status-banner")).toContainText(`${problem.title}: ${problem.detail}`);
+  await expect(page.getByTestId("backend-offline-state")).toHaveCount(0);
 });
 
 test("a blocked simulation identifies its exact review and a superseded request cannot restore the link", async ({ page }) => {
@@ -126,6 +182,79 @@ test("a blocked simulation identifies its exact review and a superseded request 
   await expect(page.getByTestId("revm-trace-waterfall")).toHaveCount(0);
 });
 
+async function simulateAndWaitForReviewRoute(page: Page, kind: "hazard" | "clean") {
+  // Keep the fixture stream from reconnecting and invalidating the catalog or review.
+  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
+  await installCatalogFixture(page);
+  const latest = buildReviewLatestFixture(kind);
+  const simulation = latest.simulation as {
+    plan_id: string;
+    execution_id: string;
+    report: { risk_alerts: { step_id: string }[] };
+  };
+  if (kind === "hazard") simulation.report.risk_alerts[0]!.step_id = "restored_step";
+  await page.route("**/api/hpm/v1/simulate", route =>
+    route.fulfill({ json: { ...simulation, passed: latest.passed } }),
+  );
+  await page.route("**/api/hpm/v1/review/latest", route => route.fulfill({ json: latest }));
+  await openScore(page);
+  await replaceSource(page, DRAFT);
+
+  const calls: string[] = [];
+  const routes: string[] = [];
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/api/hpm/")) calls.push(`${request.method()} ${pathname}`);
+  });
+  page.on("requestfinished", request => {
+    // A partial App Router prefetch still needs a round trip on click.
+    const headers = request.headers();
+    if (headers.rsc !== "1" || headers["next-router-prefetch"]) return;
+    const url = new URL(request.url());
+    url.searchParams.delete("_rsc");
+    if (url.search && (url.pathname === "/" || url.pathname === "/score")) {
+      routes.push(url.pathname + url.search);
+    }
+  });
+
+  await page.getByTestId("score-simulate-btn").click();
+  const review = page.getByTestId("score-open-review-link");
+  const target = `/?plan=${simulation.plan_id}&execution=${simulation.execution_id}`;
+  await expect(review).toHaveAttribute("href", target);
+  await expect.poll(() => routes).toEqual([target]);
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate"]);
+  return { review, target, latest, routes, calls };
+}
+
+test("a blocked simulation prefetches the exact review and correction routes without extra API calls", async ({ page }) => {
+  const { review, target, routes, calls } = await simulateAndWaitForReviewRoute(page, "hazard");
+  await review.click();
+  await expect(page).toHaveURL(target);
+  const correction = page.getByTestId("hazard-open-step-link");
+  const step = "/score?step=restored_step";
+  await expect(correction).toHaveAttribute("href", step);
+  await expect(page.getByTestId("rail-open-step-link")).toHaveAttribute("href", step);
+  await expect(page.getByTestId("mobile-sign-bar").locator("a")).toHaveAttribute("href", step);
+  await correction.scrollIntoViewIfNeeded();
+  await expect.poll(() => routes).toEqual([target, step]);
+  await correction.click();
+  await expect(page).toHaveURL(step);
+  await expect(sourceEditor(page).locator(".cm-focus-target")).toHaveText('action "restored_step" {');
+  expect(routes).toEqual([target, step]);
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate", "GET /api/hpm/v1/review/latest"]);
+});
+
+test("a prefetched review honors certificate expiry between simulation and navigation", async ({ page }) => {
+  const { review, latest, calls } = await simulateAndWaitForReviewRoute(page, "clean");
+  const { certificate } = latest.simulation as { certificate: { expires_at_unix_secs: number } };
+  latest.server_unix_secs = certificate.expires_at_unix_secs;
+  await review.click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate", "GET /api/hpm/v1/review/latest"]);
+});
+
 test("result tabs support arrow navigation with one tab stop", async ({ page }) => {
   await installCatalogFixture(page);
   await openScore(page);
@@ -141,6 +270,38 @@ test("result tabs support arrow navigation with one tab stop", async ({ page }) 
   await stages.press("Home");
   await expect(diagnostics).toBeFocused();
   await expect(page.getByRole("tabpanel", { name: "Diagnostics" })).toBeVisible();
+});
+
+test("Compile merges server diagnostics into Score before the typing debounce", async ({ page }) => {
+  await page.clock.install();
+  await installCatalogFixture(page);
+  const message = "Diagnostic from Compile";
+  await page.route("**/api/hpm/v1/compile", (route) => route.fulfill({
+    json: {
+      success: false,
+      diagnostics: [{ code: "HPM-E0103", severity: "error", line: 1, col: 1, message }],
+    },
+  }));
+  await openScore(page);
+  const graph = page.getByTestId("score-live-graph-section");
+  await expect(graph).toHaveAttribute("data-engine-mode", "wasm");
+  await expect(graph).toHaveAttribute("data-graph-mode", "solved");
+  await sourceEditor(page).focus();
+  await expect(page.locator(".cm-lintRange-error")).toHaveCount(0);
+
+  // Keep worker messages and the compile request live while the lint timer stays frozen.
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await expect(page.getByTestId("score-diagnostics-panel")).toContainText(message);
+  await expect(page.locator(".cm-lintRange-error").first()).toBeVisible();
+  await expect(page.locator(".cm-lint-marker-error").first()).toBeVisible();
+  await page.clock.resume();
+
+  await page.keyboard.press("ControlOrMeta+Home");
+  await page.keyboard.press("End");
+  await page.keyboard.insertText(" # revision");
+  await expect(page.getByTestId("score-status-banner")).toContainText(/modified/i);
+  await expect(page.locator(".cm-lintRange-error")).toHaveCount(0);
 });
 
 test("the workspace keeps its results in view and advances the primary check", async ({ page }, testInfo) => {
@@ -269,4 +430,70 @@ test("replanning invalidates prior simulation handoff, simulates the active plan
   await expect(page.getByTestId("insert-module-provider_aave_v3")).toBeDisabled();
   await expect(page.getByTestId("module-v2-badge-provider_erc4626")).toBeVisible();
   await expect(page.getByTestId("insert-module-provider_erc4626")).toBeDisabled();
+});
+
+test("Score worker requests a fresh legacy graph after a versioned analysis and reuses it on deltas", async ({ page }) => {
+  // Isolate one worker from the editor and observe the real WASM calls at its module boundary.
+  await page.route("**/score", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+  await page.goto("/score");
+  await page.route("**/wasm/hpm_wasm.js", (route) => route.fulfill({
+    contentType: "application/javascript",
+    body: `
+      export { default, init_catalog_bytes } from "./hpm_wasm.js?original";
+      import { analyze_incremental as analyze } from "./hpm_wasm.js?original";
+      export function analyze_incremental(source, cursor, clientVersion, ...rest) {
+        self.postMessage({ clientVersion });
+        return analyze(source, cursor, clientVersion, ...rest);
+      }
+    `,
+  }));
+
+  const runWorker = () => page.evaluate(async (source) => {
+    const worker = new Worker("/wasm/hcl-worker.js", { type: "module" });
+    type Analysis = { doc_version?: number; graph?: unknown; version: number };
+    const versions: number[] = [];
+    function analyze(version: number, client_doc_version?: number) {
+      return new Promise<Analysis>((resolve, reject) => {
+        worker.onerror = (event) => reject(new Error(event.message));
+        worker.onmessage = ({ data }) => {
+          if ("clientVersion" in data) versions.push(data.clientVersion);
+          else if (data.ok) resolve(data.data);
+          else reject(new Error(data.error));
+        };
+        const payload = client_doc_version === undefined
+          ? { source, version }
+          : { source, version, client_doc_version };
+        worker.postMessage({ id: version, type: "analyze", payload });
+      });
+    }
+    try {
+      const full = await analyze(1, 0);
+      const second = await analyze(2, full.doc_version ?? 0);
+      const legacy = await analyze(3);
+      const repeated = await analyze(4);
+      return { versions, full, second, legacy, repeated };
+    } finally {
+      worker.terminate();
+    }
+  }, DRAFT);
+
+  const { versions, full, second, legacy, repeated } = await runWorker();
+  expect(full.doc_version).toBeGreaterThan(0);
+  expect(full.graph).toBeDefined();
+  expect(versions).toEqual([0, full.doc_version, 0, full.doc_version]);
+  expect(second).toMatchObject({ version: 2, unchanged: true });
+  expect(second).not.toHaveProperty("graph");
+  expect(legacy).toMatchObject({ graph: full.graph, version: 3 });
+  expect(repeated).toMatchObject({ graph: full.graph, version: 4 });
+
+  // Older binaries expose only analyze(req_json), which always supplies the full body.
+  await page.route("**/wasm/hpm_wasm.js", (route) => route.fulfill({
+    contentType: "application/javascript",
+    body: `export { default, init_catalog_bytes, analyze } from "./hpm_wasm.js?original";`,
+  }));
+  const older = await runWorker();
+  expect(older.full.graph).toEqual(full.graph);
+  expect(older.full).not.toHaveProperty("doc_version");
+  expect(older.second).toMatchObject({ graph: full.graph, version: 2 });
+  expect(older.repeated).toMatchObject({ graph: full.graph, version: 4 });
 });

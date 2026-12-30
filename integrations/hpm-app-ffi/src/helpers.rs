@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use hpm_app_core::{
     AmountFormatSpec, FormattedAmount, HeartbeatSilenceStage, HeartbeatStatus, LinkSharedKey,
-    LiveActivityHorizon, Locale, OvernightHandledEvent, OvernightSummary, PrivacyMode, SignDisplay,
-    SigningHandoffPayload, TruncateMode, WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1,
-    analyze_hcl_offline, classify_live_activity_horizon, derive_visual_sas,
-    evaluate_pipeline_heartbeat, format_amount_i128, is_valid_evm_address,
+    LiveActivityHorizon, Locale, NotificationTier, OvernightHandledEvent, OvernightSummary,
+    PrivacyMode, PushTopicKind, SignDisplay, SigningHandoffPayload, TruncateMode,
+    WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1, ZeroPiiPushEnvelope, analyze_hcl_offline,
+    classify_live_activity_horizon, derive_visual_sas, evaluate_pipeline_heartbeat,
+    format_amount_i128, is_valid_evm_address,
     log_exit_gap_position_bps as core_log_exit_gap_position_bps, seal_envelope,
     validate_zero_pii_json, verify_envelope_and_digest,
 };
@@ -57,6 +58,21 @@ pub fn analyze_hcl_standalone_json(source: String) -> Result<String, HpmFfiError
 /// [`HpmFfiError::WatchSnapshotTooLarge`] if the encoded bytes exceed `16,384`.
 #[uniffi::export]
 pub fn encode_watch_snapshot_v1_strict(snapshot_json: String) -> Result<Vec<u8>, HpmFfiError> {
+    if let Some((start, end)) = try_validate_compact_watch_snapshot_v1(&snapshot_json) {
+        let len = end.saturating_sub(start);
+        if len > WATCH_SNAPSHOT_MAX_BYTES {
+            return Err(HpmFfiError::WatchSnapshotTooLarge {
+                actual_bytes: usize_to_u64(len),
+                max_bytes: usize_to_u64(WATCH_SNAPSHOT_MAX_BYTES),
+            });
+        }
+        if start == 0 && end == snapshot_json.len() {
+            return Ok(snapshot_json.into_bytes());
+        }
+        if let Some(slice) = snapshot_json.as_bytes().get(start..end) {
+            return Ok(slice.to_vec());
+        }
+    }
     let snapshot: WatchSnapshotV1 =
         serde_json::from_str(&snapshot_json).map_err(|err| HpmFfiError::from_serde(&err))?;
     let bytes = snapshot.encode_json_strict()?;
@@ -185,7 +201,7 @@ pub fn derive_hpm_link_sas(
 #[uniffi::export]
 pub fn validate_zero_pii_push_json(payload_json: String) -> Result<String, HpmFfiError> {
     let envelope = validate_zero_pii_json(&payload_json)?;
-    serde_json::to_string(&envelope).map_err(|err| HpmFfiError::from_serde(&err))
+    encode_zero_pii_push_envelope_json(payload_json, &envelope)
 }
 
 /// Maps an exit-friction gap in basis points onto the shared 4-decade logarithmic Exit-Gap Ruler
@@ -357,27 +373,24 @@ fn parse_heartbeat_stage_json(trimmed: &str) -> Result<HeartbeatSilenceStage, Hp
 /// Returns the byte offset of the first JSON string control byte (`< 0x20`), `"` (`0x22`), or
 /// `\` (`0x5C`) using safe 8-byte SWAR bit-parallel scanning (zero `unsafe`).
 fn find_json_str_special(bytes: &[u8]) -> Option<usize> {
-    const LO_01: u64 = u64::from_ne_bytes([0x01; 8]);
-    const LO_20: u64 = u64::from_ne_bytes([0x20; 8]);
-    const HI_80: u64 = u64::from_ne_bytes([0x80; 8]);
-    const QUOTE_MASK: u64 = u64::from_ne_bytes([b'"'; 8]);
-    const SLASH_MASK: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    const LO_01: u64 = u64::from_le_bytes([0x01; 8]);
+    const LO_20: u64 = u64::from_le_bytes([0x20; 8]);
+    const HI_80: u64 = u64::from_le_bytes([0x80; 8]);
+    const QUOTE_MASK: u64 = u64::from_le_bytes([b'"'; 8]);
+    const SLASH_MASK: u64 = u64::from_le_bytes([b'\\'; 8]);
 
     let (chunks, tail) = bytes.as_chunks::<8>();
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let word = u64::from_ne_bytes(*chunk);
+        let word = u64::from_le_bytes(*chunk);
         let lt_20 = word.wrapping_sub(LO_20) & !word & HI_80;
         let q = word ^ QUOTE_MASK;
         let has_quote = q.wrapping_sub(LO_01) & !q & HI_80;
         let s = word ^ SLASH_MASK;
         let has_slash = s.wrapping_sub(LO_01) & !s & HI_80;
-        if (lt_20 | has_quote | has_slash) != 0 {
-            let base = chunk_idx.saturating_mul(8);
-            for (lane, &b) in chunk.iter().enumerate() {
-                if b < 0x20 || b == b'"' || b == b'\\' {
-                    return Some(base.saturating_add(lane));
-                }
-            }
+        let mask = lt_20 | has_quote | has_slash;
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(chunk_idx.saturating_mul(8).saturating_add(lane));
         }
     }
     let base = chunks.len().saturating_mul(8);
@@ -592,6 +605,288 @@ impl<'a> JsonByteCursor<'a> {
         }
         Some(acc)
     }
+
+    fn scan_u8(&mut self) -> Option<u8> {
+        u8::try_from(self.scan_u64()?).ok()
+    }
+
+    fn scan_u16(&mut self) -> Option<u16> {
+        u16::try_from(self.scan_u64()?).ok()
+    }
+
+    fn scan_u32(&mut self) -> Option<u32> {
+        u32::try_from(self.scan_u64()?).ok()
+    }
+
+    fn scan_bool(&mut self) -> Option<bool> {
+        match self.peek() {
+            Some(b't') => self.consume_bytes(b"true").map(|()| true),
+            Some(b'f') => self.consume_bytes(b"false").map(|()| false),
+            _ => None,
+        }
+    }
+
+    fn scan_opt_u32(&mut self) -> Option<()> {
+        if self.peek() == Some(b'n') {
+            self.consume_bytes(b"null")
+        } else {
+            let _ = self.scan_u32()?;
+            Some(())
+        }
+    }
+
+    fn scan_opt_u64(&mut self) -> Option<()> {
+        if self.peek() == Some(b'n') {
+            self.consume_bytes(b"null")
+        } else {
+            let _ = self.scan_u64()?;
+            Some(())
+        }
+    }
+
+    fn scan_opt_plain_str(&mut self) -> Option<()> {
+        match self.peek() {
+            Some(b'n') => self.consume_bytes(b"null"),
+            Some(b'"') => {
+                self.pos = self.pos.saturating_add(1);
+                self.skip_plain_str_body()?;
+                self.expect_byte(b'"')
+            }
+            _ => None,
+        }
+    }
+}
+
+fn scan_compact_watch_alert(cur: &mut JsonByteCursor<'_>) -> Option<()> {
+    cur.consume_bytes(br#"{"event_id":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","chain_label":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","trigger_kind":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","severity":"#)?;
+    let _ = cur.scan_u8()?;
+    cur.consume_bytes(br#","avoided_loss_bps":"#)?;
+    cur.scan_opt_u32()?;
+    cur.consume_bytes(br#","acknowledged":"#)?;
+    let _ = cur.scan_bool()?;
+    cur.expect_byte(b'}')
+}
+
+fn scan_compact_watch_saga(cur: &mut JsonByteCursor<'_>) -> Option<()> {
+    cur.consume_bytes(br#"{"saga_id_short":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","route_label":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","phase_index":"#)?;
+    let _ = cur.scan_u8()?;
+    cur.consume_bytes(br#","phase_label":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","eta_secs":"#)?;
+    let _ = cur.scan_u64()?;
+    cur.consume_bytes(br#","confirmations_text":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#""}"#)
+}
+
+/// Zero-allocation validator for compact canonical unescaped `WatchSnapshotV1` JSON payloads.
+///
+/// Validates every field name, order, JSON string control/escape absence, integer bounds
+/// (`u8`/`u16`/`u32`/`u64`), booleans, optional `null`s, nested alert/saga arrays, and strict
+/// RFC 8259 outer whitespace through EOF before returning `(obj_start, obj_end)`. Any escaped,
+/// pretty-printed, reordered, extra-field, or malformed payload returns `None` so callers fall
+/// back transparently to `serde_json::from_str` + `WatchSnapshotV1::encode_json_strict`.
+fn try_validate_compact_watch_snapshot_v1(snapshot_json: &str) -> Option<(usize, usize)> {
+    let mut cur = JsonByteCursor::new(snapshot_json);
+    cur.skip_ws();
+    let obj_start = cur.pos;
+
+    cur.consume_bytes(br#"{"schema_version":"#)?;
+    let _ = cur.scan_u16()?;
+    cur.consume_bytes(br#","generated_at_unix_ms":"#)?;
+    let _ = cur.scan_u64()?;
+    cur.consume_bytes(br#","stale_after_unix_ms":"#)?;
+    let _ = cur.scan_u64()?;
+    cur.consume_bytes(br#","privacy_redacted":"#)?;
+    let _ = cur.scan_bool()?;
+    cur.consume_bytes(br#","base_currency":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","net_realizable_display":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","delta_24h_display":""#)?;
+    cur.skip_plain_str_body()?;
+    cur.consume_bytes(br#"","exit_gap_bps":"#)?;
+    let _ = cur.scan_u32()?;
+    cur.consume_bytes(br#","min_health_factor_bps":"#)?;
+    cur.scan_opt_u32()?;
+    cur.consume_bytes(br#","sentinel_severity":"#)?;
+    let _ = cur.scan_u8()?;
+    cur.consume_bytes(br#","sentinel_summary":""#)?;
+    cur.skip_plain_str_body()?;
+
+    cur.consume_bytes(br#"","active_alerts":["#)?;
+    if cur.peek() == Some(b']') {
+        cur.pos = cur.pos.saturating_add(1);
+    } else {
+        loop {
+            scan_compact_watch_alert(&mut cur)?;
+            match cur.peek() {
+                Some(b',') => cur.pos = cur.pos.saturating_add(1),
+                Some(b']') => {
+                    cur.pos = cur.pos.saturating_add(1);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    cur.consume_bytes(br#","active_sagas":["#)?;
+    if cur.peek() == Some(b']') {
+        cur.pos = cur.pos.saturating_add(1);
+    } else {
+        loop {
+            scan_compact_watch_saga(&mut cur)?;
+            match cur.peek() {
+                Some(b',') => cur.pos = cur.pos.saturating_add(1),
+                Some(b']') => {
+                    cur.pos = cur.pos.saturating_add(1);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    cur.consume_bytes(br#","active_signing_digest_tail":"#)?;
+    cur.scan_opt_plain_str()?;
+    cur.consume_bytes(br#","pause_capability_nonce":"#)?;
+    cur.scan_opt_u64()?;
+    cur.expect_byte(b'}')?;
+    let obj_end = cur.pos;
+
+    cur.skip_ws();
+    cur.is_eof().then_some((obj_start, obj_end))
+}
+
+const fn push_topic_kind_json_token(kind: PushTopicKind) -> &'static str {
+    match kind {
+        PushTopicKind::SilentSync => "silent_sync",
+        PushTopicKind::Saga => "saga",
+        PushTopicKind::Signing => "signing",
+        PushTopicKind::Sentinel => "sentinel",
+    }
+}
+
+const fn notification_tier_json_token(tier: NotificationTier) -> &'static str {
+    match tier {
+        NotificationTier::Silent => "silent",
+        NotificationTier::Passive => "passive",
+        NotificationTier::Active => "active",
+        NotificationTier::TimeSensitive => "time_sensitive",
+        NotificationTier::CriticalShield => "critical_shield",
+    }
+}
+
+const ZERO_PII_PFX_ID: &str = r#"{"notification_id":""#;
+const ZERO_PII_PFX_TOPIC: &str = r#"","topic_kind":""#;
+const ZERO_PII_PFX_TIER: &str = r#"","tier":""#;
+const ZERO_PII_PFX_COLLAPSE: &str = r#"","collapse_id":""#;
+const ZERO_PII_PFX_CIPHERTEXT: &str = r#"","ciphertext_b64":""#;
+const ZERO_PII_PFX_TITLE: &str = r#"","title_generic":""#;
+const ZERO_PII_SFX: &str = r#""}"#;
+
+fn matches_canonical_zero_pii_json(
+    raw: &str,
+    envelope: &ZeroPiiPushEnvelope,
+    topic_str: &str,
+    tier_str: &str,
+) -> bool {
+    let Some(rest) = raw
+        .strip_prefix(ZERO_PII_PFX_ID)
+        .and_then(|s| s.strip_prefix(envelope.notification_id.as_str()))
+        .and_then(|s| s.strip_prefix(ZERO_PII_PFX_TOPIC))
+        .and_then(|s| s.strip_prefix(topic_str))
+        .and_then(|s| s.strip_prefix(ZERO_PII_PFX_TIER))
+        .and_then(|s| s.strip_prefix(tier_str))
+        .and_then(|s| s.strip_prefix(ZERO_PII_PFX_COLLAPSE))
+        .and_then(|s| s.strip_prefix(envelope.collapse_id.as_str()))
+        .and_then(|s| s.strip_prefix(ZERO_PII_PFX_CIPHERTEXT))
+        .and_then(|s| s.strip_prefix(envelope.ciphertext_b64.as_str()))
+    else {
+        return false;
+    };
+    let tail = match envelope.title_generic.as_deref() {
+        Some(title) => {
+            let Some(after_title) = rest
+                .strip_prefix(ZERO_PII_PFX_TITLE)
+                .and_then(|s| s.strip_prefix(title))
+            else {
+                return false;
+            };
+            after_title
+        }
+        None => rest,
+    };
+    tail == ZERO_PII_SFX
+}
+
+fn encode_zero_pii_push_envelope_json(
+    payload_json: String,
+    envelope: &ZeroPiiPushEnvelope,
+) -> Result<String, HpmFfiError> {
+    if needs_json_escape(&envelope.notification_id)
+        || needs_json_escape(&envelope.collapse_id)
+        || needs_json_escape(&envelope.ciphertext_b64)
+        || envelope
+            .title_generic
+            .as_deref()
+            .is_some_and(needs_json_escape)
+    {
+        return serde_json::to_string(envelope).map_err(|err| HpmFfiError::from_serde(&err));
+    }
+
+    let topic_str = push_topic_kind_json_token(envelope.topic_kind);
+    let tier_str = notification_tier_json_token(envelope.tier);
+    let exact_len = ZERO_PII_PFX_ID
+        .len()
+        .saturating_add(envelope.notification_id.len())
+        .saturating_add(ZERO_PII_PFX_TOPIC.len())
+        .saturating_add(topic_str.len())
+        .saturating_add(ZERO_PII_PFX_TIER.len())
+        .saturating_add(tier_str.len())
+        .saturating_add(ZERO_PII_PFX_COLLAPSE.len())
+        .saturating_add(envelope.collapse_id.len())
+        .saturating_add(ZERO_PII_PFX_CIPHERTEXT.len())
+        .saturating_add(envelope.ciphertext_b64.len())
+        .saturating_add(envelope.title_generic.as_deref().map_or(0, |title| {
+            ZERO_PII_PFX_TITLE.len().saturating_add(title.len())
+        }))
+        .saturating_add(ZERO_PII_SFX.len());
+
+    if payload_json.len() == exact_len
+        && matches_canonical_zero_pii_json(&payload_json, envelope, topic_str, tier_str)
+    {
+        return Ok(payload_json);
+    }
+
+    let mut out = String::with_capacity(exact_len);
+    out.push_str(ZERO_PII_PFX_ID);
+    out.push_str(&envelope.notification_id);
+    out.push_str(ZERO_PII_PFX_TOPIC);
+    out.push_str(topic_str);
+    out.push_str(ZERO_PII_PFX_TIER);
+    out.push_str(tier_str);
+    out.push_str(ZERO_PII_PFX_COLLAPSE);
+    out.push_str(&envelope.collapse_id);
+    out.push_str(ZERO_PII_PFX_CIPHERTEXT);
+    out.push_str(&envelope.ciphertext_b64);
+    if let Some(title) = envelope.title_generic.as_deref() {
+        out.push_str(ZERO_PII_PFX_TITLE);
+        out.push_str(title);
+    }
+    out.push_str(ZERO_PII_SFX);
+    Ok(out)
 }
 
 fn write_overnight_summary_header(out: &mut String, count: u32, generated_at_unix_ms: u64) {
@@ -1082,5 +1377,231 @@ mod tests {
         // Plain printable ASCII + high UTF-8 bytes must return None.
         let clean = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ !#$%&'()*+,-./:;<=>?@[]^_`{|}~€🚀";
         assert_eq!(find_json_str_special(clean.as_bytes()), None);
+    }
+
+    fn reference_watch_snapshot_encode(raw: &str) -> Result<Vec<u8>, HpmFfiError> {
+        let snapshot: WatchSnapshotV1 =
+            serde_json::from_str(raw).map_err(|err| HpmFfiError::from_serde(&err))?;
+        let bytes = snapshot.encode_json_strict()?;
+        if bytes.len() > WATCH_SNAPSHOT_MAX_BYTES {
+            return Err(HpmFfiError::WatchSnapshotTooLarge {
+                actual_bytes: usize_to_u64(bytes.len()),
+                max_bytes: usize_to_u64(WATCH_SNAPSHOT_MAX_BYTES),
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn sample_watch_snapshot(alert_count: usize, saga_count: usize) -> WatchSnapshotV1 {
+        let del = char::from(0x7F);
+        let alerts = (0..alert_count)
+            .map(|idx| hpm_app_core::WatchAlertSummary {
+                event_id: format!("evt-{idx}"),
+                chain_label: String::from(if idx % 2 == 0 { "Base" } else { "Ethereum" }),
+                trigger_kind: format!("HF drop #{idx} ({del})"),
+                severity: u8::try_from(idx % 4).unwrap_or(0),
+                avoided_loss_bps: (idx % 2 == 0).then_some(420),
+                acknowledged: idx % 2 == 1,
+            })
+            .collect();
+        let sagas = (0..saga_count)
+            .map(|idx| hpm_app_core::WatchSagaSummary {
+                saga_id_short: format!("ab12c{idx}"),
+                route_label: String::from("ETH → Base · USDC"),
+                phase_index: u8::try_from(idx % 5).unwrap_or(0),
+                phase_label: String::from("Bridge Transit"),
+                eta_secs: 180u64.saturating_add(u64::try_from(idx).unwrap_or(0)),
+                confirmations_text: String::from("4/6"),
+            })
+            .collect();
+        WatchSnapshotV1 {
+            schema_version: if alert_count == 0 { u16::MAX } else { 1 },
+            generated_at_unix_ms: 1_700_000_000_000,
+            stale_after_unix_ms: if saga_count == 0 {
+                u64::MAX
+            } else {
+                1_700_000_300_000
+            },
+            privacy_redacted: alert_count == 0,
+            base_currency: String::from("USDC"),
+            net_realizable_display: String::from("124,810.42"),
+            delta_24h_display: String::from("+1,420.10"),
+            exit_gap_bps: if alert_count == 0 { u32::MAX } else { 42 },
+            min_health_factor_bps: (alert_count > 0).then_some(21_400),
+            sentinel_severity: if alert_count == 0 { u8::MAX } else { 2 },
+            sentinel_summary: String::from("All positions nominal — €0 risk"),
+            active_alerts: alerts,
+            active_sagas: sagas,
+            active_signing_digest_tail: (saga_count > 0).then(|| String::from("9f0a1b")),
+            pause_capability_nonce: (alert_count > 0).then_some(u64::MAX),
+        }
+    }
+
+    #[test]
+    fn watch_snapshot_fast_path_and_fallbacks_match_serde_json_byte_for_byte() {
+        // 1. Compact canonical fast-path cases (empty arrays, populated alerts/sagas, max ints,
+        //    outer RFC 8259 whitespace, None/Some optionals, UTF-8 + DEL).
+        let snap_empty = sample_watch_snapshot(0, 0);
+        let snap_full = sample_watch_snapshot(4, 3);
+        let empty_json = String::from_utf8(snap_empty.encode_json_strict().unwrap_or_default())
+            .unwrap_or_default();
+        let full_json = String::from_utf8(snap_full.encode_json_strict().unwrap_or_default())
+            .unwrap_or_default();
+        let padded_full = format!(" \n\t {full_json}\r\n ");
+        for raw in [
+            empty_json.as_str(),
+            full_json.as_str(),
+            padded_full.as_str(),
+        ] {
+            assert!(
+                try_validate_compact_watch_snapshot_v1(raw).is_some(),
+                "expected compact fast path for watch snapshot"
+            );
+            assert_eq!(
+                encode_watch_snapshot_v1_strict(String::from(raw)),
+                reference_watch_snapshot_encode(raw)
+            );
+        }
+
+        // 2. Oversized (> 16 KiB) VALID compact canonical payload hits fast path and returns
+        //    identical WatchSnapshotTooLarge; > 16 KiB MALFORMED payload falls back to Serialization.
+        let mut oversized = sample_watch_snapshot(1, 1);
+        oversized.sentinel_summary = "x".repeat(WATCH_SNAPSHOT_MAX_BYTES);
+        let oversized_json = serde_json::to_string(&oversized).unwrap_or_default();
+        assert!(try_validate_compact_watch_snapshot_v1(&oversized_json).is_some());
+        let over_fast = encode_watch_snapshot_v1_strict(oversized_json.clone());
+        let over_ref = reference_watch_snapshot_encode(&oversized_json);
+        assert!(matches!(
+            over_fast,
+            Err(HpmFfiError::WatchSnapshotTooLarge { .. })
+        ));
+        assert_eq!(over_fast, over_ref);
+
+        let oversized_malformed = format!("{oversized_json} trailing");
+        assert!(try_validate_compact_watch_snapshot_v1(&oversized_malformed).is_none());
+        let bad_over_fast = encode_watch_snapshot_v1_strict(oversized_malformed.clone());
+        let bad_over_ref = reference_watch_snapshot_encode(&oversized_malformed);
+        assert!(matches!(
+            bad_over_fast,
+            Err(HpmFfiError::Serialization { .. })
+        ));
+        assert_eq!(bad_over_fast, bad_over_ref);
+
+        // 3. Valid non-canonical payloads (escaped strings, pretty-printed, reordered keys) MUST
+        //    bypass fast path and return byte-identical JSON via serde_json fallback.
+        let mut escaped = sample_watch_snapshot(1, 1);
+        escaped.sentinel_summary = String::from("quoted \"warn\" \\ line\nbreak");
+        let escaped_json = serde_json::to_string(&escaped).unwrap_or_default();
+        let pretty_json = serde_json::to_string_pretty(&snap_full).unwrap_or_default();
+        for raw in [escaped_json.as_str(), pretty_json.as_str()] {
+            assert!(try_validate_compact_watch_snapshot_v1(raw).is_none());
+            assert_eq!(
+                encode_watch_snapshot_v1_strict(String::from(raw)),
+                reference_watch_snapshot_encode(raw)
+            );
+        }
+
+        // 4. Non-JSON whitespace (NBSP) and integer/syntax errors match serde_json identically.
+        let mut invalid_cases = vec![
+            String::new(),
+            String::from("{}"),
+            full_json.replace(r#""schema_version":1"#, r#""schema_version":65536"#),
+            full_json.replace(r#""sentinel_severity":2"#, r#""sentinel_severity":256"#),
+            full_json.replace(r#""exit_gap_bps":42"#, r#""exit_gap_bps":4294967296"#),
+            full_json.replace(r#""exit_gap_bps":42"#, r#""exit_gap_bps":042"#),
+            full_json.replace(r#""exit_gap_bps":42"#, r#""exit_gap_bps":42.0"#),
+            full_json.replace(r#""privacy_redacted":false"#, r#""privacy_redacted":1"#),
+            format!("{full_json} extra"),
+        ];
+        if let Some(nbsp) = char::from_u32(0x00A0) {
+            invalid_cases.push(format!("{nbsp}{full_json}"));
+        }
+        for raw in &invalid_cases {
+            assert!(
+                try_validate_compact_watch_snapshot_v1(raw).is_none(),
+                "fast path MUST reject invalid watch snapshot {raw:?}"
+            );
+            let fast = encode_watch_snapshot_v1_strict(raw.clone());
+            let reference = reference_watch_snapshot_encode(raw);
+            assert!(fast.is_err());
+            assert_eq!(fast, reference, "error parity mismatch for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn validate_zero_pii_push_json_fast_path_and_fallbacks_match_serde_json_byte_for_byte() {
+        let reference_push = |raw: &str| -> Result<String, HpmFfiError> {
+            let envelope = validate_zero_pii_json(raw)?;
+            serde_json::to_string(&envelope).map_err(|err| HpmFfiError::from_serde(&err))
+        };
+
+        let topics = [
+            PushTopicKind::SilentSync,
+            PushTopicKind::Saga,
+            PushTopicKind::Signing,
+            PushTopicKind::Sentinel,
+        ];
+        let tiers = [
+            NotificationTier::Silent,
+            NotificationTier::Passive,
+            NotificationTier::Active,
+            NotificationTier::TimeSensitive,
+            NotificationTier::CriticalShield,
+        ];
+
+        // 1. Canonical compact pass-through across all 4 topics x 5 tiers x optional title.
+        for topic_kind in topics {
+            for tier in tiers {
+                for title_generic in [None, Some(String::from("Sentinel shield engaged"))] {
+                    let env = ZeroPiiPushEnvelope {
+                        notification_id: String::from("01937a9c-0001-7000-8000-000000000001"),
+                        topic_kind,
+                        tier,
+                        collapse_id: String::from("hpm-saga-42"),
+                        ciphertext_b64: String::from("SGVsbG8gR2xhY2llcg=="),
+                        title_generic,
+                    };
+                    let canonical = serde_json::to_string(&env).unwrap_or_default();
+                    let fast = validate_zero_pii_push_json(canonical.clone());
+                    let reference = reference_push(&canonical);
+                    assert_eq!(fast, Ok(canonical));
+                    assert_eq!(fast, reference);
+                }
+            }
+        }
+
+        // 2. Non-canonical inputs (pretty-printed, reordered keys, explicit `"title_generic":null`,
+        //    escaped characters in title_generic) produce byte-identical canonical JSON.
+        let non_canonical_cases = [
+            r#"{ "tier": "active", "topic_kind": "saga", "notification_id": "n-1", "collapse_id": "c-1", "ciphertext_b64": "SGVsbG8=", "title_generic": null }"#,
+            r#"{"notification_id":"n-2","topic_kind":"sentinel","tier":"critical_shield","collapse_id":"c-2","ciphertext_b64":"SGVsbG8=","title_generic":"Alert \"quoted\" \\ line\nbreak"}"#,
+            r#"{
+                "notification_id": "n-3",
+                "topic_kind": "signing",
+                "tier": "time_sensitive",
+                "collapse_id": "c-3",
+                "ciphertext_b64": "SGVsbG8=",
+                "title_generic": "Signature requested"
+            }"#,
+        ];
+        for raw in non_canonical_cases {
+            let fast = validate_zero_pii_push_json(String::from(raw));
+            let reference = reference_push(raw);
+            assert!(fast.is_ok(), "expected ok for {raw:?}");
+            assert_eq!(fast, reference, "parity mismatch for {raw:?}");
+        }
+
+        // 3. Zero-PII violations and malformed JSON fail identically.
+        let pii_and_bad = [
+            r#"{"notification_id":"n-4","topic_kind":"sentinel","tier":"active","collapse_id":"c-4","ciphertext_b64":"SGVsbG8=","title_generic":"Transferred 500 USDC"}"#,
+            r#"{"notification_id":"n-5","topic_kind":"sentinel","tier":"active","collapse_id":"c-5","ciphertext_b64":"not!!!base64"}"#,
+            "{bad",
+        ];
+        for raw in pii_and_bad {
+            let fast = validate_zero_pii_push_json(String::from(raw));
+            let reference = reference_push(raw);
+            assert!(fast.is_err());
+            assert_eq!(fast, reference);
+        }
     }
 }

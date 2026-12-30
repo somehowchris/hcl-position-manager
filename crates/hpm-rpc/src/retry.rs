@@ -31,7 +31,8 @@ use crate::types::{
 /// Default time during which an unanswered read is repeated, counted from its first failure.
 ///
 /// Gateway budgets refill every second, so this spans many windows, while one dead gateway still
-/// fails a run in well under a minute.
+/// fails a run within half a minute. The first attempt may take the request timeout before that, so a
+/// node that never replies is given up on after about 50 seconds.
 pub const DEFAULT_READ_RETRY_WINDOW: Duration = Duration::from_secs(20);
 
 /// Upper bound of the wait before the second attempt. It doubles up to [`MAX_WAIT`].
@@ -53,10 +54,9 @@ const CODES_BAD_REQUEST: [i64; 3] = [-32600, -32601, -32602];
 pub(crate) enum Failure {
     /// The node answered: the call reverts there.
     Reverted,
-    /// The node answered: it does not hold the state of that block, and no other node was silent.
+    /// The node answered: it does not hold the state of that block. No other node is known to be
+    /// silent, see [`ErpcClient::is_state_pruned`].
     MissingState,
-    /// As [`Self::MissingState`], but the reply does not say what the other nodes answered.
-    MissingStateSomewhere,
     /// The node answered: there is no contract at the called address.
     NoContract,
     /// Nothing is known about the value. This includes every error not recognised here.
@@ -104,9 +104,8 @@ fn classify(error: &TransportError) -> Failure {
     }
     if code == CODE_PRUNED_HISTORY || names_missing_state(&lower) {
         return match Tally::of(error) {
-            Some(Tally { silent: 0, .. }) => Failure::MissingState,
-            Some(_) => Failure::NoAnswer,
-            None => Failure::MissingStateSomewhere,
+            Some(Tally { silent: 1.., .. }) => Failure::NoAnswer,
+            _ => Failure::MissingState,
         };
     }
     if is_canonicality_failure(&lower) || is_absent_block(&lower) {
@@ -133,7 +132,8 @@ fn classify_refusal(refusal: &HttpError) -> Failure {
     }
 }
 
-/// How many of the upstreams that eRPC asked lack the state, and how many gave no answer.
+/// How many of the upstreams that eRPC asked lack the state, how many gave no answer, and how many it
+/// left out for good reason.
 ///
 /// eRPC relays one error for all of them, the most frequent one, and may add a tally such as
 /// `(2 upstream missing data, 1 upstream timeout)`. A silent upstream may hold the state that the
@@ -142,6 +142,7 @@ fn classify_refusal(refusal: &HttpError) -> Failure {
 pub(crate) struct Tally {
     pub(crate) lacking: u32,
     pub(crate) silent: u32,
+    pub(crate) settled: u32,
 }
 
 impl Tally {
@@ -169,6 +170,7 @@ impl Tally {
         let mut tally = Self {
             lacking: 0,
             silent: 0,
+            settled: 0,
         };
         for entry in entries.split(", ") {
             let count = entry
@@ -177,7 +179,9 @@ impl Tally {
             let count: u32 = count.unwrap_or(1);
             if entry.ends_with("upstream missing data") {
                 tally.lacking = tally.lacking.saturating_add(count);
-            } else if !SETTLED.iter().any(|reason| entry.ends_with(reason)) {
+            } else if SETTLED.iter().any(|reason| entry.ends_with(reason)) {
+                tally.settled = tally.settled.saturating_add(count);
+            } else {
                 tally.silent = tally.silent.saturating_add(count);
             }
         }
@@ -197,13 +201,7 @@ pub(crate) struct FailedAttempt {
 impl FailedAttempt {
     pub(crate) fn new(chain: Chain, method: &'static str, error: &TransportError) -> Self {
         Self {
-            // This method is asked about the other nodes, so its own reply has to do.
-            failure: match classify(error) {
-                Failure::MissingStateSomewhere if method == "eth_getBalance" => {
-                    Failure::MissingState
-                }
-                failure => failure,
-            },
+            failure: classify(error),
             tally: Tally::of(error),
             retry_after: error
                 .as_transport_err()
@@ -360,26 +358,33 @@ impl ErpcClient {
         };
         loop {
             let FailedAttempt {
-                error,
+                mut error,
                 failure,
                 retry_after,
                 ..
             } = match outcome {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.evidence().pruning.note_state(header).await;
+                    return Ok(value);
+                }
                 Err(failed) => failed,
             };
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
-                Failure::MissingState => Some(UnavailableReason::ArchiveUnavailable),
                 Failure::NoContract => return Err(Unread::Final(error)),
                 Failure::TooLarge if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
                 }
                 Failure::Rejected => return Err(Unread::Final(error.into_unanswered(attempts))),
-                Failure::MissingStateSomewhere => {
+                Failure::MissingState => {
                     let check = self.is_state_pruned(header);
                     let is_pruned = tokio::time::timeout_at(budget.give_up_at(), check).await;
-                    (is_pruned == Ok(true)).then_some(UnavailableReason::ArchiveUnavailable)
+                    if is_pruned == Ok(true) {
+                        Some(UnavailableReason::ArchiveUnavailable)
+                    } else {
+                        error.note(self.doubt_about(header).await);
+                        None
+                    }
                 }
                 Failure::NoAnswer | Failure::BlockInDoubt | Failure::TooLarge => None,
             };

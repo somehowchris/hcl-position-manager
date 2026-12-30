@@ -1600,8 +1600,9 @@ impl<'e, 's> Evaluator<'e, 's> {
     }
 
     fn builtin_len_u256(&mut self, coll: &'e TypedExpr) -> Result<U256, RecipeError> {
-        // Zero-alloc `len(concat(a, b))` and `len(flatten(lists))` preserving exact evaluation
-        // order, type checks, and work-budget accounting.
+        // Zero-alloc `len(concat(a, b))`, `len(flatten(lists))`, `len(keys(c))`, and
+        // `len(values(c))` preserving exact evaluation order, type checks, and work-budget
+        // accounting.
         if let Node::Builtin { id, args } = &coll.node {
             match (id, args.as_slice()) {
                 (builtins::BuiltinId::Concat, [lhs, rhs]) => {
@@ -1609,6 +1610,9 @@ impl<'e, 's> Evaluator<'e, 's> {
                 }
                 (builtins::BuiltinId::Flatten, [lists]) => {
                     return self.builtin_len_flatten(lists);
+                }
+                (builtins::BuiltinId::Keys | builtins::BuiltinId::Values, [inner]) => {
+                    return self.builtin_len_u256(inner);
                 }
                 _ => {}
             }
@@ -1697,53 +1701,109 @@ impl<'e, 's> Evaluator<'e, 's> {
             self.eval_sum_comprehension(comp, &mut acc)?;
             return acc.finish();
         }
-        if let Node::Builtin {
-            id: builtins::BuiltinId::Flatten,
-            args,
-        } = &list.node
-            && let [inner_expr] = args.as_slice()
-        {
-            if let Node::For(outer) = &inner_expr.node
-                && outer.key.is_none()
-                && let Node::For(inner) = &outer.value.node
-                && inner.key.is_none()
-            {
-                let mut acc = SumAcc::default();
-                self.for_each_comprehension_step(outer, |ev| {
-                    ev.eval_sum_comprehension(inner, &mut acc)
-                })?;
-                self.spend(acc.count)?;
-                return acc.finish();
-            }
-            if is_ref_candidate(inner_expr) {
-                if let Some(borrowed) = self.resolve_scope_ref(inner_expr)? {
-                    let mut acc = SumAcc::default();
-                    ref_flatten_sum(borrowed, &mut acc)?;
-                    self.spend(acc.count)?;
-                    return acc.finish();
+        if let Node::Builtin { id, args } = &list.node {
+            match (id, args.as_slice()) {
+                (builtins::BuiltinId::Range, [end_expr]) => {
+                    let len = usize::try_from(self.uint(end_expr)?).unwrap_or(usize::MAX);
+                    self.check_and_spend_collection(len)?;
+                    return Ok(sum_0_to_n(len));
                 }
-                if let Some(res) = self.resolve_local_ref(inner_expr) {
-                    let mut acc = SumAcc::default();
-                    ref_flatten_sum(res?, &mut acc)?;
-                    self.spend(acc.count)?;
-                    return acc.finish();
+                (builtins::BuiltinId::Values, [inner]) => return self.builtin_sum_values(inner),
+                (builtins::BuiltinId::Keys, [inner]) => return self.builtin_sum_keys(inner),
+                (builtins::BuiltinId::Concat, [lhs, rhs]) => {
+                    return self.builtin_sum_concat(lhs, rhs);
                 }
+                (builtins::BuiltinId::Flatten, [inner_expr]) => {
+                    if let Node::For(outer) = &inner_expr.node
+                        && outer.key.is_none()
+                        && let Node::For(inner) = &outer.value.node
+                        && inner.key.is_none()
+                    {
+                        let mut acc = SumAcc::default();
+                        self.for_each_comprehension_step(outer, |ev| {
+                            ev.eval_sum_comprehension(inner, &mut acc)
+                        })?;
+                        self.spend(acc.count)?;
+                        return acc.finish();
+                    }
+                    if is_ref_candidate(inner_expr) {
+                        if let Some(borrowed) = self.resolve_scope_ref(inner_expr)? {
+                            let mut acc = SumAcc::default();
+                            ref_flatten_sum(borrowed, &mut acc)?;
+                            self.spend(acc.count)?;
+                            return acc.finish();
+                        }
+                        if let Some(res) = self.resolve_local_ref(inner_expr) {
+                            let mut acc = SumAcc::default();
+                            ref_flatten_sum(res?, &mut acc)?;
+                            self.spend(acc.count)?;
+                            return acc.finish();
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        let total = if is_ref_candidate(list) {
+        if is_ref_candidate(list) {
             if let Some(borrowed) = self.resolve_scope_ref(list)? {
-                ref_sum(borrowed)?
-            } else if let Some(res) = self.resolve_local_ref(list) {
-                ref_sum(res?)?
-            } else {
-                let val = self.value(list)?;
-                ref_sum(RefVal::Recipe(&val))?
+                return ref_sum(borrowed);
             }
-        } else {
-            let val = self.value(list)?;
-            ref_sum(RefVal::Recipe(&val))?
-        };
-        Ok(total)
+            if let Some(res) = self.resolve_local_ref(list) {
+                return ref_sum(res?);
+            }
+        }
+        let val = self.value(list)?;
+        ref_sum(RefVal::Recipe(&val))
+    }
+
+    fn builtin_sum_values(&mut self, inner: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(inner)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let mut acc = SumAcc::default();
+            for observed in entries.values() {
+                acc.push_ref(RefVal::Abi(known(observed, root, name)?));
+            }
+            return acc.finish();
+        }
+        self.with_ref(inner, ref_values_sum)
+    }
+
+    fn builtin_sum_keys(&mut self, inner: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(inner)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            return if entries.is_empty() {
+                Ok(U256::ZERO)
+            } else {
+                Err(RecipeError::Kind { expected: "a uint" })
+            };
+        }
+        self.with_ref(inner, ref_keys_sum)
+    }
+
+    fn builtin_sum_concat(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<U256, RecipeError> {
+        let left = self.eval_maybe_ref(lhs)?;
+        let right = self.eval_maybe_ref(rhs)?;
+        let r_len = ref_list_len(right.as_ref())?;
+        let l_len = ref_list_len(left.as_ref())?;
+        self.spend(l_len.saturating_add(r_len))?;
+        let mut acc = SumAcc::default();
+        ref_sum_into(left.as_ref(), &mut acc)?;
+        ref_sum_into(right.as_ref(), &mut acc)?;
+        acc.finish()
     }
 
     fn eval_sum_comprehension(
@@ -1812,6 +1872,37 @@ impl<'e, 's> Evaluator<'e, 's> {
         Ok(())
     }
 
+    #[inline]
+    fn check_and_spend_collection(&mut self, len: usize) -> Result<(), RecipeError> {
+        if len > MAX_COLLECTION {
+            return Err(RecipeError::TooLarge {
+                len,
+                max: MAX_COLLECTION,
+            });
+        }
+        self.spend(len)
+    }
+
+    fn with_ref<R>(
+        &mut self,
+        expr: &'e TypedExpr,
+        f: impl FnOnce(RefVal<'_>) -> Result<R, RecipeError>,
+    ) -> Result<R, RecipeError> {
+        match &expr.node {
+            Node::Literal(Literal::Uint(number)) => return f(RefVal::Uint(*number)),
+            Node::Literal(Literal::Text(text)) => return f(RefVal::Text(text.as_str())),
+            _ => {}
+        }
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return f(borrowed);
+        }
+        if let Some(res) = self.resolve_local_ref(expr) {
+            return f(res?);
+        }
+        let owned = self.value(expr)?;
+        f(RefVal::Recipe(&owned))
+    }
+
     fn for_each_comprehension_step<F>(
         &mut self,
         c: &'e TypedFor,
@@ -1820,34 +1911,50 @@ impl<'e, 's> Evaluator<'e, 's> {
     where
         F: FnMut(&mut Self) -> Result<(), RecipeError>,
     {
+        let mut unit = ();
+        self.for_each_comprehension_step_with_len(c, &mut unit, |(), _| {}, |ev, ()| on_kept(ev))
+    }
+
+    fn for_each_comprehension_step_with_len<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
         let depth = self.locals.len();
-        if let Node::Builtin {
-            id: builtins::BuiltinId::Range,
-            args,
-        } = &c.collection.node
-            && let [end_expr] = args.as_slice()
-        {
-            let end = self.uint(end_expr)?;
-            let len = usize::try_from(end).unwrap_or(usize::MAX);
-            if len > MAX_COLLECTION {
-                return Err(RecipeError::TooLarge {
-                    len,
-                    max: MAX_COLLECTION,
-                });
-            }
-            self.spend(len)?;
-            self.spend(len)?;
-            for index in 0..len {
-                let idx = U256::from(index);
-                if let Some(key_var) = &c.key_var {
-                    self.locals.push((key_var, LocalVal::UintKey(idx)));
+        if let Node::Builtin { id, args } = &c.collection.node {
+            match (id, args.as_slice()) {
+                (builtins::BuiltinId::Range, [end_expr]) => {
+                    let len = usize::try_from(self.uint(end_expr)?).unwrap_or(usize::MAX);
+                    self.check_and_spend_collection(len)?;
+                    self.spend(len)?;
+                    on_len(state, len);
+                    let mut step = |ev: &mut Self| on_kept(ev, state);
+                    for index in 0..len {
+                        let idx = U256::from(index);
+                        self.bind_indexed_step(c, depth, index, LocalVal::UintKey(idx), &mut step)?;
+                    }
+                    return Ok(());
                 }
-                self.locals.push((&c.value_var, LocalVal::UintKey(idx)));
-                let res = self.run_filtered_step(c, &mut on_kept);
-                self.locals.truncate(depth);
-                res?;
+                (builtins::BuiltinId::Keys, [inner]) => {
+                    return self.for_each_streamed_keys(c, inner, depth, state, on_len, on_kept);
+                }
+                (builtins::BuiltinId::Values, [inner]) => {
+                    return self.for_each_streamed_values(c, inner, depth, state, on_len, on_kept);
+                }
+                (builtins::BuiltinId::Concat, [lhs, rhs]) => {
+                    return self
+                        .for_each_streamed_concat(c, lhs, rhs, depth, state, on_len, on_kept);
+                }
+                (builtins::BuiltinId::Flatten, [lists]) => {
+                    return self.for_each_streamed_flatten(c, lists, depth, state, on_len, on_kept);
+                }
+                _ => {}
             }
-            return Ok(());
         }
         if let Some(KeyedReadRef {
             root,
@@ -1857,13 +1964,9 @@ impl<'e, 's> Evaluator<'e, 's> {
         {
             self.ensure_keyed_all_known(root, name, entries)?;
             let len = entries.len();
-            if len > MAX_COLLECTION {
-                return Err(RecipeError::TooLarge {
-                    len,
-                    max: MAX_COLLECTION,
-                });
-            }
-            self.spend(len)?;
+            self.check_and_spend_collection(len)?;
+            on_len(state, len);
+            let mut step = |ev: &mut Self| on_kept(ev, state);
             for (key, observed) in entries {
                 let abi = known(observed, root, name)?;
                 if let Some(key_var) = &c.key_var {
@@ -1871,16 +1974,16 @@ impl<'e, 's> Evaluator<'e, 's> {
                         .push((key_var, LocalVal::BorrowedTextKey(key.as_str())));
                 }
                 self.locals.push((&c.value_var, LocalVal::BorrowedAbi(abi)));
-                let res = self.run_filtered_step(c, &mut on_kept);
+                let res = self.run_filtered_step(c, &mut step);
                 self.locals.truncate(depth);
                 res?;
             }
             return Ok(());
         }
         if let Some(coll) = self.resolve_scope_ref(&c.collection)? {
-            return self.for_each_borrowed_step(c, coll, depth, on_kept);
+            return self.for_each_borrowed_step(c, coll, depth, state, on_len, on_kept);
         }
-        self.for_each_owned_step(c, depth, on_kept)
+        self.for_each_owned_step(c, depth, state, on_len, on_kept)
     }
 
     #[inline]
@@ -1894,6 +1997,28 @@ impl<'e, 's> Evaluator<'e, 's> {
             return Ok(());
         }
         on_kept(self)
+    }
+
+    #[inline]
+    fn bind_indexed_step<F>(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        index: usize,
+        val: LocalVal<'s>,
+        on_kept: &mut F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        if let Some(key_var) = &c.key_var {
+            self.locals
+                .push((key_var, LocalVal::UintKey(U256::from(index))));
+        }
+        self.locals.push((&c.value_var, val));
+        let res = self.run_filtered_step(c, on_kept);
+        self.locals.truncate(depth);
+        res
     }
 
     #[inline]
@@ -1933,94 +2058,343 @@ impl<'e, 's> Evaluator<'e, 's> {
         res
     }
 
-    fn for_each_borrowed_step<F>(
+    fn for_each_indexed_iter<F>(
         &mut self,
         c: &'e TypedFor,
-        coll: RefVal<'s>,
         depth: usize,
-        mut on_kept: F,
+        iter: impl Iterator<Item = Result<LocalVal<'s>, RecipeError>>,
+        on_kept: &mut F,
     ) -> Result<(), RecipeError>
     where
         F: FnMut(&mut Self) -> Result<(), RecipeError>,
     {
+        if c.key_var.is_none() {
+            self.locals
+                .push((&c.value_var, LocalVal::UintKey(U256::ZERO)));
+            let res = iter.into_iter().try_for_each(|val| {
+                let bound = val?;
+                if let Some((_, slot)) = self.locals.get_mut(depth) {
+                    *slot = bound;
+                }
+                self.run_filtered_step(c, on_kept)
+            });
+            self.locals.truncate(depth);
+            return res;
+        }
+        for (index, val) in iter.enumerate() {
+            self.bind_indexed_step(c, depth, index, val?, on_kept)?;
+        }
+        Ok(())
+    }
+
+    fn for_each_list_part<F>(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        part: MaybeRef<'s>,
+        index: &mut usize,
+        on_kept: &mut F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        match part {
+            MaybeRef::Ref(RefVal::Recipe(RecipeValue::List(items))) => {
+                if c.key_var.is_none() {
+                    self.for_each_inplace_local(c, depth, items, LocalVal::Borrowed, |ev| {
+                        on_kept(ev)
+                    })?;
+                    *index = index.saturating_add(items.len());
+                    return Ok(());
+                }
+                for item in items {
+                    let cur = *index;
+                    *index = index.saturating_add(1);
+                    self.bind_indexed_step(c, depth, cur, LocalVal::Borrowed(item), on_kept)?;
+                }
+            }
+            MaybeRef::Ref(RefVal::Abi(AbiValue::Array(items))) => {
+                if c.key_var.is_none() {
+                    self.for_each_inplace_local(c, depth, items, LocalVal::BorrowedAbi, |ev| {
+                        on_kept(ev)
+                    })?;
+                    *index = index.saturating_add(items.len());
+                    return Ok(());
+                }
+                for item in items {
+                    let cur = *index;
+                    *index = index.saturating_add(1);
+                    self.bind_indexed_step(c, depth, cur, LocalVal::BorrowedAbi(item), on_kept)?;
+                }
+            }
+            MaybeRef::Owned(RecipeValue::List(items)) => {
+                for item in items {
+                    let cur = *index;
+                    *index = index.saturating_add(1);
+                    self.bind_indexed_step(c, depth, cur, LocalVal::Owned(item), on_kept)?;
+                }
+            }
+            _ => return Err(RecipeError::Kind { expected: "a list" }),
+        }
+        Ok(())
+    }
+
+    fn for_each_streamed_values<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        inner: &'e TypedExpr,
+        depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(inner)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let len = entries.len();
+            self.check_and_spend_collection(len)?;
+            on_len(state, len);
+            let mut step = |ev: &mut Self| on_kept(ev, state);
+            return self.for_each_indexed_iter(
+                c,
+                depth,
+                entries
+                    .values()
+                    .map(|obs| known(obs, root, name).map(LocalVal::BorrowedAbi)),
+                &mut step,
+            );
+        }
+        let val = self.eval_maybe_ref(inner)?;
+        let len = ref_len(val.as_ref())?;
+        self.check_and_spend_collection(len)?;
+        on_len(state, len);
+        let mut step = |ev: &mut Self| on_kept(ev, state);
+        match val {
+            MaybeRef::Ref(RefVal::Recipe(RecipeValue::Map(entries))) => self.for_each_indexed_iter(
+                c,
+                depth,
+                entries.values().map(|v| Ok(LocalVal::Borrowed(v))),
+                &mut step,
+            ),
+            MaybeRef::Owned(RecipeValue::Map(entries)) => self.for_each_indexed_iter(
+                c,
+                depth,
+                entries.into_values().map(|v| Ok(LocalVal::Owned(v))),
+                &mut step,
+            ),
+            list_part => {
+                let mut index = 0_usize;
+                self.for_each_list_part(c, depth, list_part, &mut index, &mut step)
+            }
+        }
+    }
+
+    fn for_each_streamed_keys<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        inner: &'e TypedExpr,
+        depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(inner)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let len = entries.len();
+            self.check_and_spend_collection(len)?;
+            on_len(state, len);
+            let mut step = |ev: &mut Self| on_kept(ev, state);
+            return self.for_each_indexed_iter(
+                c,
+                depth,
+                entries
+                    .keys()
+                    .map(|k| Ok(LocalVal::BorrowedTextKey(k.as_str()))),
+                &mut step,
+            );
+        }
+        let val = self.eval_maybe_ref(inner)?;
+        let len = ref_len(val.as_ref())?;
+        self.check_and_spend_collection(len)?;
+        on_len(state, len);
+        let mut step = |ev: &mut Self| on_kept(ev, state);
+        match val {
+            MaybeRef::Ref(RefVal::Recipe(RecipeValue::Map(entries))) => self.for_each_indexed_iter(
+                c,
+                depth,
+                entries.keys().map(|k| Ok(LocalVal::BorrowedKey(k))),
+                &mut step,
+            ),
+            MaybeRef::Owned(RecipeValue::Map(entries)) => self.for_each_indexed_iter(
+                c,
+                depth,
+                entries
+                    .into_keys()
+                    .map(|k| Ok(LocalVal::Owned(k.into_value()))),
+                &mut step,
+            ),
+            MaybeRef::Ref(
+                RefVal::Recipe(RecipeValue::List(_)) | RefVal::Abi(AbiValue::Array(_)),
+            )
+            | MaybeRef::Owned(RecipeValue::List(_)) => self.for_each_indexed_iter(
+                c,
+                depth,
+                (0..len).map(|i| Ok(LocalVal::UintKey(U256::from(i)))),
+                &mut step,
+            ),
+            _ => Err(RecipeError::Kind {
+                expected: "a list or a map",
+            }),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streamed concat forwards comprehension context and state callback"
+    )]
+    fn for_each_streamed_concat<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+        depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
+        let left = self.eval_maybe_ref(lhs)?;
+        let right = self.eval_maybe_ref(rhs)?;
+        let r_len = ref_list_len(right.as_ref())?;
+        let l_len = ref_list_len(left.as_ref())?;
+        let total = l_len.saturating_add(r_len);
+        self.spend(total)?;
+        self.check_and_spend_collection(total)?;
+        on_len(state, total);
+        let mut step = |ev: &mut Self| on_kept(ev, state);
+        let mut index = 0_usize;
+        self.for_each_list_part(c, depth, left, &mut index, &mut step)?;
+        self.for_each_list_part(c, depth, right, &mut index, &mut step)
+    }
+
+    fn for_each_streamed_flatten<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        lists: &'e TypedExpr,
+        depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
+        let outer = self.eval_maybe_ref(lists)?;
+        let total = ref_flatten_total_len(outer.as_ref())?;
+        self.spend(total)?;
+        self.check_and_spend_collection(total)?;
+        on_len(state, total);
+        let mut step = |ev: &mut Self| on_kept(ev, state);
+        let mut index = 0_usize;
+        match outer {
+            MaybeRef::Ref(RefVal::Recipe(RecipeValue::List(inners))) => {
+                for inner in inners {
+                    self.for_each_list_part(
+                        c,
+                        depth,
+                        MaybeRef::Ref(RefVal::Recipe(inner)),
+                        &mut index,
+                        &mut step,
+                    )?;
+                }
+            }
+            MaybeRef::Ref(RefVal::Abi(AbiValue::Array(inners))) => {
+                for inner in inners {
+                    self.for_each_list_part(
+                        c,
+                        depth,
+                        MaybeRef::Ref(RefVal::Abi(inner)),
+                        &mut index,
+                        &mut step,
+                    )?;
+                }
+            }
+            MaybeRef::Owned(RecipeValue::List(inners)) => {
+                for inner in inners {
+                    self.for_each_list_part(
+                        c,
+                        depth,
+                        MaybeRef::Owned(inner),
+                        &mut index,
+                        &mut step,
+                    )?;
+                }
+            }
+            _ => return Err(RecipeError::Kind { expected: "a list" }),
+        }
+        Ok(())
+    }
+
+    fn for_each_borrowed_step<S, F>(
+        &mut self,
+        c: &'e TypedFor,
+        coll: RefVal<'s>,
+        depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
+    {
         match coll {
             RefVal::Recipe(RecipeValue::List(items)) => {
                 let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if c.key_var.is_none() {
-                    return self.for_each_inplace_local(
-                        c,
-                        depth,
-                        items,
-                        LocalVal::Borrowed,
-                        on_kept,
-                    );
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Borrowed(item)));
-                    let res = self.run_filtered_step(c, &mut on_kept);
-                    self.locals.truncate(depth);
-                    res?;
-                }
+                self.check_and_spend_collection(len)?;
+                on_len(state, len);
+                let mut step = |ev: &mut Self| on_kept(ev, state);
+                let mut index = 0_usize;
+                self.for_each_list_part(c, depth, MaybeRef::Ref(coll), &mut index, &mut step)?;
             }
             RefVal::Recipe(RecipeValue::Map(entries)) => {
                 let len = entries.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
+                self.check_and_spend_collection(len)?;
+                on_len(state, len);
+                let mut step = |ev: &mut Self| on_kept(ev, state);
                 for (key, value) in entries {
                     if let Some(key_var) = &c.key_var {
                         self.locals.push((key_var, LocalVal::BorrowedKey(key)));
                     }
                     self.locals.push((&c.value_var, LocalVal::Borrowed(value)));
-                    let res = self.run_filtered_step(c, &mut on_kept);
+                    let res = self.run_filtered_step(c, &mut step);
                     self.locals.truncate(depth);
                     res?;
                 }
             }
             RefVal::Abi(AbiValue::Array(items)) => {
                 let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if c.key_var.is_none() {
-                    return self.for_each_inplace_local(
-                        c,
-                        depth,
-                        items,
-                        LocalVal::BorrowedAbi,
-                        on_kept,
-                    );
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals
-                        .push((&c.value_var, LocalVal::BorrowedAbi(item)));
-                    let res = self.run_filtered_step(c, &mut on_kept);
-                    self.locals.truncate(depth);
-                    res?;
-                }
+                self.check_and_spend_collection(len)?;
+                on_len(state, len);
+                let mut step = |ev: &mut Self| on_kept(ev, state);
+                let mut index = 0_usize;
+                self.for_each_list_part(c, depth, MaybeRef::Ref(coll), &mut index, &mut step)?;
             }
             _ => {
                 return Err(RecipeError::Kind {
@@ -2031,52 +2405,44 @@ impl<'e, 's> Evaluator<'e, 's> {
         Ok(())
     }
 
-    fn for_each_owned_step<F>(
+    fn for_each_owned_step<S, F>(
         &mut self,
         c: &'e TypedFor,
         depth: usize,
+        state: &mut S,
+        on_len: impl FnOnce(&mut S, usize),
         mut on_kept: F,
     ) -> Result<(), RecipeError>
     where
-        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+        F: FnMut(&mut Self, &mut S) -> Result<(), RecipeError>,
     {
         match self.value(&c.collection)? {
             RecipeValue::List(items) => {
                 let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                for (index, item) in items.into_iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Owned(item)));
-                    let res = self.run_filtered_step(c, &mut on_kept);
-                    self.locals.truncate(depth);
-                    res?;
-                }
+                self.check_and_spend_collection(len)?;
+                on_len(state, len);
+                let mut step = |ev: &mut Self| on_kept(ev, state);
+                let mut index = 0_usize;
+                self.for_each_list_part(
+                    c,
+                    depth,
+                    MaybeRef::Owned(RecipeValue::List(items)),
+                    &mut index,
+                    &mut step,
+                )?;
             }
             RecipeValue::Map(entries) => {
                 let len = entries.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
+                self.check_and_spend_collection(len)?;
+                on_len(state, len);
+                let mut step = |ev: &mut Self| on_kept(ev, state);
                 for (key, value) in entries {
                     if let Some(key_var) = &c.key_var {
                         self.locals
                             .push((key_var, LocalVal::Owned(key.into_value())));
                     }
                     self.locals.push((&c.value_var, LocalVal::Owned(value)));
-                    let res = self.run_filtered_step(c, &mut on_kept);
+                    let res = self.run_filtered_step(c, &mut step);
                     self.locals.truncate(depth);
                     res?;
                 }
@@ -2393,11 +2759,114 @@ impl<'e, 's> Evaluator<'e, 's> {
         }
     }
 
+    fn eval_coll_contains_with(
+        &mut self,
+        inner: &'e TypedExpr,
+        needle: &'e TypedExpr,
+        check: fn(RefVal<'_>, RefVal<'_>) -> Result<bool, RecipeError>,
+    ) -> Result<RecipeValue, RecipeError> {
+        if let Some(coll_ref) = self.resolve_scope_ref(inner)? {
+            let _ = ref_len(coll_ref)?;
+            return self
+                .with_ref(needle, |nr| check(coll_ref, nr))
+                .map(RecipeValue::Bool);
+        }
+        if let Some(coll_res) = self.resolve_local_ref(inner) {
+            let _ = ref_len(coll_res?)?;
+            let needle_val = self.eval_maybe_ref(needle)?;
+            let coll_ref = match self.resolve_local_ref(inner) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            return check(coll_ref, needle_val.as_ref()).map(RecipeValue::Bool);
+        }
+        let coll_val = self.value(inner)?;
+        let _ = ref_len(RefVal::Recipe(&coll_val))?;
+        self.with_ref(needle, |nr| check(RefVal::Recipe(&coll_val), nr))
+            .map(RecipeValue::Bool)
+    }
+
+    fn builtin_contains_streamed(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+        needle: &'e TypedExpr,
+    ) -> Result<Option<RecipeValue>, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::Keys, [inner]) => {
+                if let Some(KeyedReadRef {
+                    root,
+                    name,
+                    entries,
+                }) = self.keyed_read_of(inner)
+                {
+                    self.ensure_keyed_all_known(root, name, entries)?;
+                    if let Some(bytes) = self.eval_coerced_address_key(needle)? {
+                        let key_str = std::str::from_utf8(&bytes).unwrap_or("");
+                        return Ok(Some(RecipeValue::Bool(entries.contains_key(key_str))));
+                    }
+                    return self
+                        .with_ref(needle, |nr| Ok(keyed_keys_contains_ref(entries, nr)))
+                        .map(|hit| Some(RecipeValue::Bool(hit)));
+                }
+                self.eval_coll_contains_with(inner, needle, ref_keys_contains)
+                    .map(Some)
+            }
+            (builtins::BuiltinId::Values, [inner]) => {
+                if let Some(KeyedReadRef {
+                    root,
+                    name,
+                    entries,
+                }) = self.keyed_read_of(inner)
+                {
+                    self.ensure_keyed_all_known(root, name, entries)?;
+                    return self
+                        .with_ref(needle, |nr| {
+                            for observed in entries.values() {
+                                if ref_eq(RefVal::Abi(known(observed, root, name)?), nr) {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })
+                        .map(|hit| Some(RecipeValue::Bool(hit)));
+                }
+                self.eval_coll_contains_with(inner, needle, ref_values_contains)
+                    .map(Some)
+            }
+            (builtins::BuiltinId::Concat, [lhs, rhs]) => {
+                let left = self.eval_maybe_ref(lhs)?;
+                let right = self.eval_maybe_ref(rhs)?;
+                let r_len = ref_list_len(right.as_ref())?;
+                let l_len = ref_list_len(left.as_ref())?;
+                self.spend(l_len.saturating_add(r_len))?;
+                self.with_ref(needle, |nr| {
+                    Ok(ref_list_contains(left.as_ref(), nr)?
+                        || ref_list_contains(right.as_ref(), nr)?)
+                })
+                .map(|hit| Some(RecipeValue::Bool(hit)))
+            }
+            (builtins::BuiltinId::Flatten, [lists]) => {
+                let outer = self.eval_maybe_ref(lists)?;
+                let total = ref_flatten_total_len(outer.as_ref())?;
+                self.spend(total)?;
+                self.with_ref(needle, |nr| ref_flatten_contains(outer.as_ref(), nr))
+                    .map(|hit| Some(RecipeValue::Bool(hit)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn builtin_contains(
         &mut self,
         coll: &'e TypedExpr,
         needle: &'e TypedExpr,
     ) -> Result<RecipeValue, RecipeError> {
+        if let Node::Builtin { id, args } = &coll.node
+            && let Some(val) = self.builtin_contains_streamed(*id, args, needle)?
+        {
+            return Ok(val);
+        }
         if let Some(KeyedReadRef {
             root,
             name,
@@ -2546,303 +3015,37 @@ impl<'e, 's> Evaluator<'e, 's> {
     }
 
     fn comprehension(&mut self, c: &'e TypedFor) -> Result<RecipeValue, RecipeError> {
-        let mut list = Vec::new();
-        let mut map = BTreeMap::new();
+        let mut acc = (Vec::new(), BTreeMap::new());
         let prealloc_list = c.key.is_none() && c.filter.is_none();
-
-        // Source 1: direct `range(n)` streaming (exact dual work-budget accounting, 0 range Vec).
-        if let Node::Builtin {
-            id: builtins::BuiltinId::Range,
-            args,
-        } = &c.collection.node
-            && let [end_expr] = args.as_slice()
-        {
-            let end = self.uint(end_expr)?;
-            let len = usize::try_from(end).unwrap_or(usize::MAX);
-            if len > MAX_COLLECTION {
-                return Err(RecipeError::TooLarge {
-                    len,
-                    max: MAX_COLLECTION,
-                });
-            }
-            self.spend(len)?;
-            self.spend(len)?;
-            if prealloc_list {
-                list.reserve_exact(len);
-            }
-            let depth = self.locals.len();
-            for index in 0..len {
-                let idx = U256::from(index);
-                if let Some(key_var) = &c.key_var {
-                    self.locals.push((key_var, LocalVal::UintKey(idx)));
-                }
-                self.locals.push((&c.value_var, LocalVal::UintKey(idx)));
-                self.comprehension_step(c, depth, &mut list, &mut map)?;
-            }
-            return Ok(finish_comprehension(c, list, map));
-        }
-
-        // Source 2: direct `ReadEntry::Keyed` streaming with cached `E6001` check.
-        if let Some(KeyedReadRef {
-            root,
-            name,
-            entries,
-        }) = self.keyed_read_of(&c.collection)
-        {
-            self.ensure_keyed_all_known(root, name, entries)?;
-            let len = entries.len();
-            if len > MAX_COLLECTION {
-                return Err(RecipeError::TooLarge {
-                    len,
-                    max: MAX_COLLECTION,
-                });
-            }
-            self.spend(len)?;
-            if prealloc_list {
-                list.reserve_exact(len);
-            }
-            let depth = self.locals.len();
-            for (key, observed) in entries {
-                let abi = known(observed, root, name)?;
-                if let Some(key_var) = &c.key_var {
-                    self.locals
-                        .push((key_var, LocalVal::BorrowedTextKey(key.as_str())));
-                }
-                self.locals.push((&c.value_var, LocalVal::BorrowedAbi(abi)));
-                self.comprehension_step(c, depth, &mut list, &mut map)?;
-            }
-            return Ok(finish_comprehension(c, list, map));
-        }
-
-        // Source 3: borrowed `'s`-lifetime scope collection (zero collection & element clones).
-        if let Some(coll) = self.resolve_scope_ref(&c.collection)? {
-            self.comprehension_borrowed(c, coll, &mut list, &mut map)?;
-            return Ok(finish_comprehension(c, list, map));
-        }
-
-        // Source 4: owned collection streamed directly without an intermediate pair `Vec`.
-        self.comprehension_owned(c, &mut list, &mut map)?;
-        Ok(finish_comprehension(c, list, map))
-    }
-
-    fn comprehension_borrowed(
-        &mut self,
-        c: &'e TypedFor,
-        coll: RefVal<'s>,
-        list: &mut Vec<RecipeValue>,
-        map: &mut BTreeMap<MapKey, RecipeValue>,
-    ) -> Result<(), RecipeError> {
-        let prealloc_list = c.key.is_none() && c.filter.is_none();
-        let depth = self.locals.len();
-        match coll {
-            RefVal::Recipe(RecipeValue::List(items)) => {
-                let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
+        self.for_each_comprehension_step_with_len(
+            c,
+            &mut acc,
+            |(list, _), len| {
                 if prealloc_list {
                     list.reserve_exact(len);
-                }
-                if c.key.is_none() && c.key_var.is_none() {
-                    return self.for_each_inplace_local(
-                        c,
-                        depth,
-                        items,
-                        LocalVal::Borrowed,
-                        |ev| {
-                            list.push(ev.value(&c.value)?);
-                            Ok(())
-                        },
-                    );
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Borrowed(item)));
-                    self.comprehension_step(c, depth, list, map)?;
-                }
-            }
-            RefVal::Recipe(RecipeValue::Map(entries)) => {
-                let len = entries.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if prealloc_list {
-                    list.reserve_exact(len);
-                }
-                for (key, value) in entries {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals.push((key_var, LocalVal::BorrowedKey(key)));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Borrowed(value)));
-                    self.comprehension_step(c, depth, list, map)?;
-                }
-            }
-            RefVal::Abi(AbiValue::Array(items)) => {
-                let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if prealloc_list {
-                    list.reserve_exact(len);
-                }
-                if c.key.is_none() && c.key_var.is_none() {
-                    return self.for_each_inplace_local(
-                        c,
-                        depth,
-                        items,
-                        LocalVal::BorrowedAbi,
-                        |ev| {
-                            list.push(ev.value(&c.value)?);
-                            Ok(())
-                        },
-                    );
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals
-                        .push((&c.value_var, LocalVal::BorrowedAbi(item)));
-                    self.comprehension_step(c, depth, list, map)?;
-                }
-            }
-            _ => {
-                return Err(RecipeError::Kind {
-                    expected: "a list or a map",
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn comprehension_owned(
-        &mut self,
-        c: &'e TypedFor,
-        list: &mut Vec<RecipeValue>,
-        map: &mut BTreeMap<MapKey, RecipeValue>,
-    ) -> Result<(), RecipeError> {
-        let prealloc_list = c.key.is_none() && c.filter.is_none();
-        let depth = self.locals.len();
-        match self.value(&c.collection)? {
-            RecipeValue::List(items) => {
-                let len = items.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if prealloc_list {
-                    list.reserve_exact(len);
-                }
-                for (index, item) in items.into_iter().enumerate() {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::UintKey(U256::from(index))));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Owned(item)));
-                    self.comprehension_step(c, depth, list, map)?;
-                }
-            }
-            RecipeValue::Map(entries) => {
-                let len = entries.len();
-                if len > MAX_COLLECTION {
-                    return Err(RecipeError::TooLarge {
-                        len,
-                        max: MAX_COLLECTION,
-                    });
-                }
-                self.spend(len)?;
-                if prealloc_list {
-                    list.reserve_exact(len);
-                }
-                for (key, value) in entries {
-                    if let Some(key_var) = &c.key_var {
-                        self.locals
-                            .push((key_var, LocalVal::Owned(key.into_value())));
-                    }
-                    self.locals.push((&c.value_var, LocalVal::Owned(value)));
-                    self.comprehension_step(c, depth, list, map)?;
-                }
-            }
-            _ => {
-                return Err(RecipeError::Kind {
-                    expected: "a list or a map",
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn comprehension_step(
-        &mut self,
-        c: &'e TypedFor,
-        depth: usize,
-        list: &mut Vec<RecipeValue>,
-        map: &mut BTreeMap<MapKey, RecipeValue>,
-    ) -> Result<(), RecipeError> {
-        if c.key.is_none() {
-            let res = self.run_filtered_step(c, &mut |ev| {
-                list.push(ev.value(&c.value)?);
-                Ok(())
-            });
-            self.locals.truncate(depth);
-            return res;
-        }
-        let kept = self.comprehension_entry(c);
-        self.locals.truncate(depth);
-        match kept? {
-            Some((Some(key), item)) => match map.entry(key) {
-                Entry::Vacant(slot) => {
-                    slot.insert(item);
-                }
-                Entry::Occupied(slot) => {
-                    return Err(RecipeError::DuplicateKey {
-                        key: slot.key().to_string(),
-                    });
                 }
             },
-            Some((None, item)) => list.push(item),
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// One iteration with its variables bound: the key (of a map comprehension) and the
-    /// element, or `None` where the filter drops it.
-    fn comprehension_entry(
-        &mut self,
-        c: &'e TypedFor,
-    ) -> Result<Option<(Option<MapKey>, RecipeValue)>, RecipeError> {
-        if let Some(filter) = &c.filter
-            && !self.bool(filter)?
-        {
-            return Ok(None);
-        }
-        let item = self.value(&c.value)?;
-        let key = c
-            .key
-            .as_ref()
-            .map(|key| self.eval_map_key(key))
-            .transpose()?;
-        Ok(Some((key, item)))
+            |ev, (list, map)| {
+                let item = ev.value(&c.value)?;
+                if let Some(key_expr) = &c.key {
+                    let key = ev.eval_map_key(key_expr)?;
+                    match map.entry(key) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(item);
+                        }
+                        Entry::Occupied(slot) => {
+                            return Err(RecipeError::DuplicateKey {
+                                key: slot.key().to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    list.push(item);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(finish_comprehension(c, acc.0, acc.1))
     }
 }
 
@@ -3893,6 +4096,159 @@ fn push_ref_list(out: &mut Vec<RecipeValue>, val: RefVal<'_>) -> Result<(), Reci
                 out.push(RecipeValue::from_abi(item));
             }
             Ok(())
+        }
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn sum_0_to_n(len: usize) -> U256 {
+    if len <= 1 {
+        return U256::ZERO;
+    }
+    let n = U256::from(len);
+    let n_minus_1 = U256::from(len.saturating_sub(1));
+    n.saturating_mul(n_minus_1).wrapping_shr(1)
+}
+
+fn ref_sum_into(value: RefVal<'_>, acc: &mut SumAcc) -> Result<(), RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            for item in items {
+                acc.push_ref(RefVal::Recipe(item));
+            }
+            Ok(())
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            for item in items {
+                acc.push_ref(RefVal::Abi(item));
+            }
+            Ok(())
+        }
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn ref_values_sum(value: RefVal<'_>) -> Result<U256, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            let mut acc = SumAcc::default();
+            for item in entries.values() {
+                acc.push_ref(RefVal::Recipe(item));
+            }
+            acc.finish()
+        }
+        RefVal::Recipe(RecipeValue::List(_)) | RefVal::Abi(AbiValue::Array(_)) => ref_sum(value),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_keys_sum(value: RefVal<'_>) -> Result<U256, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            let mut acc = SumAcc::default();
+            for key in entries.keys() {
+                acc.push_ref(RefVal::MapKey(key));
+            }
+            acc.finish()
+        }
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(sum_0_to_n(items.len())),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(sum_0_to_n(items.len())),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn keyed_keys_contains_ref(
+    entries: &BTreeMap<String, Observed<AbiValue>>,
+    needle: RefVal<'_>,
+) -> bool {
+    match needle {
+        RefVal::Text(text) => entries.contains_key(text),
+        RefVal::MapKey(MapKey::Text(text))
+        | RefVal::Recipe(RecipeValue::Text(text))
+        | RefVal::Abi(AbiValue::Text(text)) => entries.contains_key(text.as_str()),
+        _ => false,
+    }
+}
+
+fn list_index_contains(len: usize, needle: RefVal<'_>) -> bool {
+    let idx = match needle {
+        RefVal::Uint(number) => number,
+        RefVal::MapKey(MapKey::Uint(number))
+        | RefVal::Recipe(RecipeValue::Uint(number))
+        | RefVal::Abi(AbiValue::Uint(number, _)) => *number,
+        _ => return false,
+    };
+    usize::try_from(idx).is_ok_and(|pos| pos < len)
+}
+
+fn ref_keys_contains(coll: RefVal<'_>, needle: RefVal<'_>) -> Result<bool, RecipeError> {
+    match coll {
+        RefVal::Recipe(RecipeValue::Map(entries)) => Ok(match needle {
+            RefVal::MapKey(mk) => entries.contains_key(mk),
+            RefVal::Uint(number) => entries.contains_key(&MapKey::Uint(number)),
+            RefVal::Recipe(RecipeValue::Uint(number)) | RefVal::Abi(AbiValue::Uint(number, _)) => {
+                entries.contains_key(&MapKey::Uint(*number))
+            }
+            RefVal::Recipe(RecipeValue::Address(address))
+            | RefVal::Abi(AbiValue::Address(address)) => {
+                entries.contains_key(&MapKey::Address(*address))
+            }
+            RefVal::Text(text) => entries.contains_key(&MapKey::Text(String::from(text))),
+            RefVal::Recipe(RecipeValue::Text(text)) | RefVal::Abi(AbiValue::Text(text)) => {
+                entries.contains_key(&MapKey::Text(String::from(text.as_str())))
+            }
+            _ => false,
+        }),
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(list_index_contains(items.len(), needle)),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(list_index_contains(items.len(), needle)),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_values_contains(coll: RefVal<'_>, needle: RefVal<'_>) -> Result<bool, RecipeError> {
+    match coll {
+        RefVal::Recipe(RecipeValue::Map(entries)) => Ok(entries
+            .values()
+            .any(|value| ref_eq(RefVal::Recipe(value), needle))),
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(list_contains_ref(items, needle)),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(abi_list_contains_ref(items, needle)),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_list_contains(coll: RefVal<'_>, needle: RefVal<'_>) -> Result<bool, RecipeError> {
+    match coll {
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(list_contains_ref(items, needle)),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(abi_list_contains_ref(items, needle)),
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn ref_flatten_contains(outer: RefVal<'_>, needle: RefVal<'_>) -> Result<bool, RecipeError> {
+    match outer {
+        RefVal::Recipe(RecipeValue::List(inners)) => {
+            for inner in inners {
+                if ref_list_contains(RefVal::Recipe(inner), needle)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        RefVal::Abi(AbiValue::Array(inners)) => {
+            for inner in inners {
+                if ref_list_contains(RefVal::Abi(inner), needle)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         _ => Err(RecipeError::Kind { expected: "a list" }),
     }
@@ -6353,5 +6709,302 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    fn build_streaming_test_env() -> crate::recipe::Env {
+        let row_ty = RecipeType::Tuple(vec![
+            (Some(String::from("liq")), RecipeType::Uint),
+            (Some(String::from("active")), RecipeType::Bool),
+        ]);
+        let mut env = create();
+        env.reads.insert(
+            String::from("cand_pos"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(row_ty)),
+        );
+        env.reads.insert(
+            String::from("balances"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.reads.insert(
+            String::from("partial"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.reads.insert(
+            String::from("abi_a"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+        env.reads.insert(
+            String::from("abi_nested"),
+            RecipeType::List(Box::new(RecipeType::List(Box::new(RecipeType::Uint)))),
+        );
+        env.vars.insert(
+            String::from("map_u"),
+            RecipeType::Map(Box::new(RecipeType::Uint), Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("list_a"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("list_b"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("nested"),
+            RecipeType::List(Box::new(RecipeType::List(Box::new(RecipeType::Uint)))),
+        );
+        env
+    }
+
+    fn build_streaming_test_fixture() -> (
+        BlockRef,
+        crate::recipe::Env,
+        ReadValues,
+        BTreeMap<String, RecipeValue>,
+    ) {
+        let block = Fixture::new().block;
+        let env = build_streaming_test_env();
+
+        let mut cand_pos = BTreeMap::new();
+        let mut balances = BTreeMap::new();
+        for i in 0u64..8 {
+            let key = format!("k{i}");
+            cand_pos.insert(
+                key.clone(),
+                Observed::Known(AbiValue::Tuple(vec![
+                    (
+                        Some(String::from("liq")),
+                        AbiValue::Uint(U256::from(i.saturating_mul(100)), 128),
+                    ),
+                    (
+                        Some(String::from("active")),
+                        AbiValue::Bool(i.is_multiple_of(2)),
+                    ),
+                ])),
+            );
+            balances.insert(
+                key,
+                Observed::Known(AbiValue::Uint(U256::from(i.saturating_add(1)), 256)),
+            );
+        }
+        let partial = BTreeMap::from([
+            (
+                String::from("ok"),
+                Observed::Known(AbiValue::Uint(U256::from(5), 256)),
+            ),
+            (
+                String::from("missing"),
+                Observed::Unavailable(hpm_domain::UnavailableReason::CodePin),
+            ),
+        ]);
+        let abi_a = AbiValue::Array(vec![
+            AbiValue::Uint(U256::from(10), 256),
+            AbiValue::Uint(U256::from(20), 256),
+        ]);
+        let abi_nested = AbiValue::Array(vec![
+            AbiValue::Array(vec![AbiValue::Uint(U256::from(3), 256)]),
+            AbiValue::Array(vec![
+                AbiValue::Uint(U256::from(4), 256),
+                AbiValue::Uint(U256::from(5), 256),
+            ]),
+        ]);
+        let reads = ReadValues::from(BTreeMap::from([
+            (String::from("cand_pos"), ReadEntry::Keyed(cand_pos)),
+            (String::from("balances"), ReadEntry::Keyed(balances)),
+            (String::from("partial"), ReadEntry::Keyed(partial)),
+            (
+                String::from("abi_a"),
+                ReadEntry::Single(Observed::Known(abi_a)),
+            ),
+            (
+                String::from("abi_nested"),
+                ReadEntry::Single(Observed::Known(abi_nested)),
+            ),
+        ]));
+        let vars = BTreeMap::from([
+            (
+                String::from("map_u"),
+                RecipeValue::Map(BTreeMap::from([
+                    (MapKey::Uint(U256::from(10)), uint(100)),
+                    (MapKey::Uint(U256::from(20)), uint(200)),
+                    (MapKey::Uint(U256::from(30)), uint(300)),
+                ])),
+            ),
+            (
+                String::from("list_a"),
+                RecipeValue::List(vec![uint(1), uint(2)]),
+            ),
+            (
+                String::from("list_b"),
+                RecipeValue::List(vec![uint(3), uint(4), uint(5)]),
+            ),
+            (
+                String::from("nested"),
+                RecipeValue::List(vec![
+                    RecipeValue::List(vec![uint(7), uint(8)]),
+                    RecipeValue::List(vec![uint(9)]),
+                ]),
+            ),
+        ]);
+        (block, env, reads, vars)
+    }
+
+    #[test]
+    fn streaming_scalar_builtins_over_keys_values_concat_flatten_match_semantics() {
+        let (block, env, reads, vars) = build_streaming_test_fixture();
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        assert_eq!(run("len(values(read.cand_pos))"), Ok(uint(8)));
+        assert_eq!(run("len(keys(read.cand_pos))"), Ok(uint(8)));
+        assert_eq!(run("len(values(vars.map_u))"), Ok(uint(3)));
+        assert_eq!(run("len(keys(vars.list_b))"), Ok(uint(3)));
+
+        assert_eq!(run("sum(values(read.balances))"), Ok(uint(36)));
+        assert_eq!(run("sum(values(vars.map_u))"), Ok(uint(600)));
+        assert_eq!(run("sum(keys(vars.map_u))"), Ok(uint(60)));
+        assert_eq!(run("sum(keys(vars.list_b))"), Ok(uint(3)));
+        assert_eq!(run("sum(concat(vars.list_a, vars.list_b))"), Ok(uint(15)));
+        assert_eq!(run("sum(concat(read.abi_a, vars.list_a))"), Ok(uint(33)));
+        assert_eq!(run("sum(range(10))"), Ok(uint(45)));
+
+        assert_eq!(
+            run("contains(keys(read.cand_pos), \"k5\")"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(keys(read.cand_pos), \"k99\")"),
+            Ok(RecipeValue::Bool(false))
+        );
+        assert_eq!(
+            run("contains(keys(vars.map_u), 20)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(keys(vars.map_u), 25)"),
+            Ok(RecipeValue::Bool(false))
+        );
+        assert_eq!(
+            run("contains(keys(vars.list_b), 2)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(keys(vars.list_b), 3)"),
+            Ok(RecipeValue::Bool(false))
+        );
+        assert_eq!(
+            run("contains(values(read.balances), 7)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(values(read.balances), 99)"),
+            Ok(RecipeValue::Bool(false))
+        );
+        assert_eq!(
+            run("contains(values(vars.map_u), 200)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(concat(vars.list_a, vars.list_b), 4)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(concat(vars.list_a, vars.list_b), 99)"),
+            Ok(RecipeValue::Bool(false))
+        );
+        assert_eq!(
+            run("contains(flatten(vars.nested), 8)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(flatten(read.abi_nested), 5)"),
+            Ok(RecipeValue::Bool(true))
+        );
+        assert_eq!(
+            run("contains(flatten(read.abi_nested), 99)"),
+            Ok(RecipeValue::Bool(false))
+        );
+    }
+
+    #[test]
+    fn streaming_comprehensions_and_error_precedence_match_semantics() {
+        let (block, env, reads, vars) = build_streaming_test_fixture();
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        assert_eq!(
+            run("sum([for v in values(read.cand_pos) : v.liq if v.active])"),
+            Ok(uint(200 + 400 + 600))
+        );
+        assert_eq!(
+            run("[for i, v in values(vars.map_u) : i + v]"),
+            Ok(RecipeValue::List(vec![uint(100), uint(201), uint(302)]))
+        );
+        assert_eq!(
+            run("[for i, k in keys(vars.map_u) : i * 100 + k]"),
+            Ok(RecipeValue::List(vec![uint(10), uint(120), uint(230)]))
+        );
+        assert_eq!(
+            run("[for k in keys(read.cand_pos) : k if k == \"k3\" || k == \"k7\"]"),
+            Ok(RecipeValue::List(vec![
+                RecipeValue::Text(String::from("k3")),
+                RecipeValue::Text(String::from("k7")),
+            ]))
+        );
+        assert_eq!(
+            run("sum([for i, x in concat(vars.list_a, vars.list_b) : i + x])"),
+            Ok(uint(25))
+        );
+        assert_eq!(
+            run("sum([for i, x in flatten(vars.nested) : i + x])"),
+            Ok(uint(27))
+        );
+        assert_eq!(
+            run("sum([for x in flatten(read.abi_nested) : x])"),
+            Ok(uint(12))
+        );
+        assert_eq!(
+            run("{for i, v in values(vars.map_u) : i => v}"),
+            Ok(RecipeValue::Map(BTreeMap::from([
+                (MapKey::Uint(U256::from(0)), uint(100)),
+                (MapKey::Uint(U256::from(1)), uint(200)),
+                (MapKey::Uint(U256::from(2)), uint(300)),
+            ])))
+        );
+
+        for partial_expr in [
+            "len(values(read.partial))",
+            "len(keys(read.partial))",
+            "sum(values(read.partial))",
+            "contains(keys(read.partial), \"ok\")",
+            "contains(values(read.partial), 5)",
+            "[for v in values(read.partial) : v]",
+            "[for k in keys(read.partial) : k]",
+        ] {
+            assert!(
+                matches!(run(partial_expr), Err(RecipeError::Unavailable { .. })),
+                "expected E6001 Unavailable for {partial_expr}"
+            );
+        }
+
+        assert_eq!(
+            run("[for x in concat(range(200), range(57)) : x]"),
+            Err(RecipeError::TooLarge {
+                len: 257,
+                max: MAX_COLLECTION
+            })
+        );
+        assert_eq!(
+            run("contains(concat(vars.list_a, [1 / 0]), 1)"),
+            Err(RecipeError::DivisionByZero)
+        );
+        assert_eq!(
+            run("contains(concat(vars.list_a, vars.list_b), 1 / 0)"),
+            Err(RecipeError::DivisionByZero)
+        );
     }
 }

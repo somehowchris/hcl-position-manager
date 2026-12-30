@@ -44,7 +44,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import dev.hpm.glacier.bridge.FleetPositionRow
 import dev.hpm.glacier.bridge.FleetSlice
 import dev.hpm.glacier.bridge.FleetSortKey
 import dev.hpm.glacier.design.GlacierAmountFormatter
@@ -104,26 +103,11 @@ fun FleetScreen(
     val listState = rememberLazyListState()
 
     val liveSortedRows = remember(slice.rows, slice.searchQuery, slice.selectedChainFilter, slice.sortKey) {
-        val q = slice.searchQuery.trim().lowercase()
-        val matched = slice.rows.filter { row ->
-            val chainOk = slice.selectedChainFilter == "All" ||
-                row.chainLabel.equals(slice.selectedChainFilter, ignoreCase = true)
-            val textOk = q.isEmpty() ||
-                row.label.lowercase().contains(q) ||
-                row.protocol.lowercase().contains(q) ||
-                row.chainLabel.lowercase().contains(q)
-            chainOk && textOk
-        }
-        when (slice.sortKey) {
-            FleetSortKey.VALUE_DESC -> matched.sortedWith(
-                compareByDescending<FleetPositionRow> { it.pinned }.thenByDescending { it.realizableMinor },
-            )
-            FleetSortKey.GAP_DESC -> matched.sortedByDescending { it.exitGapBps }
-            FleetSortKey.HF_ASC -> matched.sortedBy { it.healthFactorBps ?: Int.MAX_VALUE }
-        }
+        visibleFleetRows(slice)
     }
 
-    val liveIds = remember(liveSortedRows) { liveSortedRows.map { it.positionId } }
+    val order = remember(liveSortedRows) { FleetOrder(liveSortedRows) }
+    val liveIds = order.ids
     val latestLiveIds by rememberUpdatedState(liveIds)
     val stillWater = rememberStillWaterListState(latestRowIds = liveIds)
 
@@ -137,16 +121,17 @@ fun FleetScreen(
     }
 
     // Pure side-effect-free Still Water derivation keyed on inputs; sync count in SideEffect.
-    val resolvedDisplay = remember(liveSortedRows, stillWater.isFrozen, stillWater.frozenOrderIds) {
-        stillWater.computeDisplayedRows(liveSortedRows) { it.positionId }
+    val resolvedDisplay = remember(order, stillWater.isFrozen, stillWater.frozenOrderIds) {
+        order.display(stillWater)
     }
     val displayedRows = resolvedDisplay.rows
     SideEffect {
         stillWater.syncPendingMoveCount(resolvedDisplay.pendingMoveCount)
     }
 
-    val needsYou = remember(slice.rows) { slice.rows.filter { it.needsAttentionReason != null } }
-    val distinctChainCount = remember(slice.rows) { slice.rows.map { it.chainLabel }.distinct().size }
+    val summary = remember(slice.rows) { FleetSummary(slice.rows) }
+    val needsYou = summary.needsYou
+    val distinctChainCount = summary.distinctChainCount
     val scatterPoints = remember(slice.rows, logExitGapPositionBps) {
         var maxMinor = 1_000_000L
         for (row in slice.rows) {

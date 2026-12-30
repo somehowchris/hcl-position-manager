@@ -13,7 +13,9 @@ async function openHistory(page: Page) {
   await page.goto("/analytics/history", { waitUntil: "domcontentloaded" });
   await page.locator('[data-app-ready="true"]').waitFor();
   await waitForStableRender(page);
-  await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+  const address = page.getByTestId("history-address-input");
+  await expect(address).toHaveAttribute("data-hydrated", "true");
+  await address.fill(HISTORY_FIXTURE_ADDRESS);
   await fillHistoryFixtureDates(page);
 }
 
@@ -117,6 +119,26 @@ test("History keeps the last result during a failure and reconnects with the sam
   expect(attempts[1]).toEqual(attempts[0]);
 });
 
+test("History shows the API's own 503, and calls only a missing API offline", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  const detail = "no result within the 9s that the caller waits";
+  const answers = [
+    { code: "HPM-E6002", title: "No Result In Time", detail },
+    { code: "HPM-API-OFFLINE", title: "Backend offline", detail: "proxy text" },
+  ];
+  await page.route(ANALYZE, (route) => route.fulfill({ status: 503, json: answers.shift() }));
+  await page.getByTestId("history-edit-query-btn").click();
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByText(detail)).toBeVisible();
+  await expect(page.getByText("History service unavailable")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Retry query" }).click();
+  await expect(page.getByText("History service unavailable")).toBeVisible();
+  await expect(page.getByText(detail)).toHaveCount(0);
+});
+
 test("History validates real calendar dates and sends inclusive UTC endpoints", async ({ page }) => {
   await installFixtureRoutes(page);
   const requests: unknown[] = [];
@@ -197,6 +219,66 @@ test("History applies tolerance edits to static and virtual rows and refreshes o
   await expect(scroll.locator('[data-index="99"]')).toContainText("within band");
 });
 
+test("History releases obsolete tax lots while the virtual table stays mounted", async ({ page }) => {
+  await installFixtureRoutes(page);
+  let version = 0;
+  await page.route(ANALYZE, async (route) => {
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    version++;
+    body.lots = Array.from({ length: 200 }, (_, i) => ({
+      lot_id: version * 1000 + i, asset: "base:native", acquired_unix_secs: 1795000000,
+      original_quantity_raw: "500000000", remaining_quantity_raw: "500000000", cost_basis_base_raw: "1000000",
+    }));
+    await route.fulfill({ json: body });
+  });
+
+  await page.addInitScript(() => {
+    let oldLot: WeakRef<object> | undefined;
+    Object.defineProperty(window, "oldLotAlive", { value: () => Boolean(oldLot?.deref()) });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] !== "/api/hpm/v1/analyze" || oldLot) return response;
+      const json = response.json.bind(response);
+      response.json = async () => {
+        const body = await json();
+        // Track an offscreen row produced by the adapter. Only this response's
+        // lot array is instrumented, and the probe keeps no strong reference.
+        const lots: unknown[] = body.lots;
+        const map = lots.map.bind(lots);
+        Object.defineProperty(lots, "map", {
+          value: (project: (input: unknown) => object) => {
+            const normalized = map(project);
+            oldLot = new WeakRef(normalized[100]!);
+            return normalized;
+          },
+        });
+        return body;
+      };
+      return response;
+    };
+  });
+
+  await openHistory(page);
+  await runAnalysis(page);
+  const table = page.getByTestId("history-lots-virtual-scroll");
+  await expect(table).toContainText("LOT-1000");
+  const oldLotAlive = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { oldLotAlive: () => boolean }).oldLotAlive());
+  };
+  expect(await oldLotAlive()).toBe(true);
+  for (const next of [2, 3]) {
+    await page.getByTestId("history-edit-query-btn").click();
+    await runAnalysis(page);
+    await expect(table).toContainText(`LOT-${next}000`);
+  }
+  await expect.poll(oldLotAlive).toBe(false);
+  await table.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(table).toContainText("LOT-3199");
+  await expect(page.getByTestId("history-export-json")).toBeEnabled();
+});
+
 test("Populated History keeps responsive plot axes and working checkpoint details", async ({ page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright base URL is required");
   const url = new URL(baseURL);
@@ -254,4 +336,48 @@ test("Populated History keeps responsive plot axes and working checkpoint detail
   await expect(compare.getByRole("cell", { name: "2026-11-28" })).toBeVisible();
   await expect.poll(async () => await page.evaluate(() => document.documentElement.scrollWidth))
     .toBe(320);
+});
+
+test("Leaving History cancels only the pending analysis and allows a new one on return", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = (...args) => {
+      if (args[0] === "/api/hpm/v1/analyze") {
+        args[1]?.signal?.addEventListener("abort", () => performance.mark("history-abort"), { once: true });
+      }
+      return original(...args);
+    };
+  });
+  await openHistory(page);
+  await runAnalysis(page);
+
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(ANALYZE, async (route) => {
+    await held;
+    await route.fulfill({ json: buildHistoricalAnalyzeFixture(route.request().postDataJSON()) });
+  }, { times: 1 });
+
+  try {
+    await page.getByTestId("history-edit-query-btn").click();
+    const started = page.waitForRequest(ANALYZE);
+    await page.getByTestId("history-run-btn").click();
+    await started;
+    await expect(page.getByTestId("history-export-json")).toBeDisabled();
+    const aborts = () => page.evaluate(() => performance.getEntriesByName("history-abort").length);
+    expect(await aborts()).toBe(0);
+    const nav = page.locator('nav[aria-label="Primary workstation views"]');
+    await nav.locator('a[href="/positions"]').first().click();
+    await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+    await expect.poll(aborts).toBe(1);
+    await nav.locator('a[href="/analytics/history"]').first().click();
+    await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+    await fillHistoryFixtureDates(page);
+    await runAnalysis(page);
+    await expect(page.getByTestId("history-export-json")).toBeEnabled();
+    expect(await aborts()).toBe(1);
+  } finally {
+    release();
+  }
 });

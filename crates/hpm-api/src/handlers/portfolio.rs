@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::B256;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -25,6 +26,7 @@ use bytes::Bytes;
 use hpm_accounting::{
     build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
+use hpm_bridge::{BridgeError, CrossChainSagaStore, SagaRecord};
 use hpm_domain::{AssetId, AssetKind, CostBasisMethod, DiagCode, SCHEMA_VERSION};
 use hpm_indexer::history::{
     MIN_CADENCE_SECS, bracket_archive_block_range, canonical_oracle_token_specs,
@@ -38,7 +40,7 @@ use hpm_indexer::{
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
 };
-use hpm_runtime::runtime::populate_wallet_lot_ledger;
+use hpm_runtime::runtime::{populate_wallet_lot_ledger, warn_of_pruned_state};
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -48,8 +50,8 @@ use crate::analyze_jobs::{AnalyzeJobKey, AnalyzeOutcome, EndBlock};
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
     AnalyzeRequest, AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, DualValuationDto,
-    HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
-    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
+    PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse, SagaListResponse,
+    SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
 use crate::error::{
     ApiError, ProblemDetailsDto, describe_indexer_error, describe_rpc_error, map_runtime_error,
@@ -130,24 +132,28 @@ pub async fn get_positions(
         None
     };
 
-    // Zero-copy fast path for unfiltered snapshots: serialize `Arc<PortfolioSnapshotDto>` directly
-    // without copying a single nested `PositionNodeDto` or `String`!
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(Json(state.portfolio()).into_response());
+        return Ok(unfiltered_positions(&state));
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
-    let src = current.as_ref();
     let protocol_filter = query.protocol.as_deref();
+    if let Some(body) = state.active_filtered_portfolio(&current, chain_filter, protocol_filter) {
+        return Ok(json_bytes_response(body));
+    }
+
+    let src = current.as_ref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
 
     let positions: Vec<&PositionNodeDto> = src
         .positions
         .iter()
         .filter(|pos| {
-            let chain_ok = chain_slug.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c));
-            let proto_ok = protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p));
-            chain_ok && proto_ok
+            // With both filters, reject length mismatches before chasing either string.
+            // ASCII case folding preserves byte length.
+            chain_slug.is_none_or(|c| pos.chain.len() == c.len())
+                && protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p))
+                && chain_slug.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c))
         })
         .collect();
 
@@ -211,12 +217,26 @@ pub async fn get_positions(
         instance: String::from("/v1/positions"),
         trace_id: extract_trace_id(ext.as_ref()),
     })?;
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Ok(resp)
+    Ok(json_bytes_response(state.share_filtered_portfolio(
+        &current,
+        chain_filter,
+        query.protocol,
+        body,
+    )))
+}
+
+fn unfiltered_positions(state: &ApiState) -> Response {
+    let (snapshot, active) = state.portfolio_for_response();
+    if let Some(body) = active {
+        return json_bytes_response(body);
+    }
+    if !snapshot.positions.is_empty()
+        && let Ok(json) = serde_json::to_vec(snapshot.as_ref())
+    {
+        return json_bytes_response(state.share_portfolio_json(&snapshot, json));
+    }
+    // Preserve Axum's handling of empty portfolios and serialization errors.
+    Json(snapshot).into_response()
 }
 
 fn sum_filtered_signed(
@@ -606,11 +626,11 @@ pub async fn list_sagas(
 
 async fn list_active_sagas_single_flight<F>(
     state: &ApiState,
-    store: &hpm_bridge::CrossChainSagaStore,
+    store: &CrossChainSagaStore,
     list_fn: F,
 ) -> Result<Bytes, String>
 where
-    F: FnOnce(&hpm_bridge::CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
+    F: FnOnce(&CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
 {
     let epoch = store.write_epoch();
     if let Some(cached) = state.cached_sagas_list(epoch) {
@@ -672,7 +692,7 @@ pub async fn get_saga_by_id(
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = format!("/v1/sagas/{raw_saga_id}");
     let saga_id = parse_b256_hex(raw_saga_id.as_str(), "saga_id", &instance, &trace_id)?;
-    if state.runtime().saga_store().is_none() {
+    let Some(store) = state.runtime().saga_store() else {
         return Err(ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "CrossChainSagaStore Not Configured",
@@ -682,36 +702,59 @@ pub async fn get_saga_by_id(
             instance,
             trace_id,
         });
-    }
-    let worker_state = state.share();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let Some(store) = worker_state.runtime().saga_store() else {
-            return Ok(None);
-        };
-        store
-            .load_saga(saga_id)
-            .map(|opt| opt.map(|record| SagaRecordDto::from_bridge(&record)))
-            .map_err(|err| format!("failed loading saga: {err}"))
-    })
-    .await
-    .map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail: format!("saga load worker failed: {err}"),
-        instance: String::from(instance.as_str()),
-        trace_id: String::from(trace_id.as_str()),
-    })?
-    .map_err(|detail| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail,
-        instance: String::from(instance.as_str()),
-        trace_id: String::from(trace_id.as_str()),
-    })?;
+    };
+    let loaded = load_saga_detail(&state, store, saga_id, CrossChainSagaStore::load_saga)
+        .await
+        .map_err(|detail| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail,
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
     let dto = loaded.ok_or_else(|| ApiError::NotFound {
         detail: format!("cross-chain saga {saga_id:#x} not found"),
         instance,
         trace_id,
     })?;
     Ok(Json(dto))
+}
+
+async fn load_saga_detail<F>(
+    state: &ApiState,
+    store: &CrossChainSagaStore,
+    saga_id: B256,
+    load: F,
+) -> Result<Option<SagaRecordDto>, String>
+where
+    F: FnOnce(&CrossChainSagaStore, B256) -> Result<Option<SagaRecord>, BridgeError>
+        + Send
+        + 'static,
+{
+    let epoch = store.write_epoch();
+    if let Some(dto) = state.cached_saga_detail(epoch, saga_id)
+        && store.write_epoch() == epoch
+    {
+        return Ok(Some(dto));
+    }
+
+    let worker_state = state.share();
+    tokio::task::spawn_blocking(move || {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            return Ok(None);
+        };
+        let Some(record) =
+            load(store, saga_id).map_err(|err| format!("failed loading saga: {err}"))?
+        else {
+            return Ok(None);
+        };
+        let dto = SagaRecordDto::from_bridge(&record);
+        if record.saga_id == saga_id {
+            worker_state.remember_saga_detail(epoch, record);
+        }
+        Ok(Some(dto))
+    })
+    .await
+    .map_err(|err| format!("saga load worker failed: {err}"))?
 }
 
 /// 100% general RPC-only historical wallet reconstruction & CSV/JSON reconciliation export
@@ -734,7 +777,7 @@ pub async fn get_saga_by_id(
         (status = 200, description = "Historical wallet analytics + CSV/JSON reconciliation export", body = AnalyzeResponse),
         (status = 400, description = "Invalid wallet address, chain, or time window", body = ProblemDetailsDto),
         (status = 422, description = "Historical reconstruction produced no checkpoints", body = ProblemDetailsDto),
-        (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto),
+        (status = 503, description = "eRPC or IndexerStore unavailable, or no result within the N seconds of the header `Prefer: wait=N`. The analysis can then keep running as after a 504.", body = ProblemDetailsDto),
         (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
     )
 )]
@@ -778,9 +821,10 @@ pub async fn post_analyze(
     };
     match outcome {
         Some(AnalyzeOutcome::Body(body, _)) => Ok(json_bytes_response(body)),
-        Some(AnalyzeOutcome::Problem(status, mut problem)) => {
+        Some(AnalyzeOutcome::Problem(status, problem)) => {
+            let mut problem = Arc::unwrap_or_clone(problem);
             problem.trace_id = trace_id;
-            Ok(problem_response(status, *problem))
+            Ok(problem_response(status, problem))
         }
         None => Err(internal(
             "the analysis was stopped before it finished; repeat the request",
@@ -813,7 +857,7 @@ async fn analysis_still_ends_at(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Failed Confirming Finished Analysis Against Chain",
-            detail: format!("{err}"),
+            detail: describe_rpc_error(&err, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })
@@ -859,6 +903,50 @@ async fn window_still_ends_at(
         }))
 }
 
+// The domain series already has the public row representation. Move the rows into the
+// response to avoid copying each field into a second allocation. The export
+// still needs its own header because the API uses an EIP-55 address.
+#[derive(Serialize)]
+struct AnalyzeExportWire {
+    schema_version: String,
+    address: String,
+    base_currency: String,
+    cost_basis_method: CostBasisMethod,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    summary: hpm_domain::HistoricalPerformanceSummary,
+    series: Vec<hpm_domain::HistoricalCheckpointRow>,
+}
+
+impl From<hpm_domain::HistoricalAnalyticsExport> for AnalyzeExportWire {
+    fn from(export: hpm_domain::HistoricalAnalyticsExport) -> Self {
+        Self {
+            schema_version: export.schema_version,
+            address: export.address.to_checksum(None),
+            base_currency: export.base_currency.to_string(),
+            cost_basis_method: export.cost_basis_method,
+            from_unix_secs: export.from_unix_secs,
+            to_unix_secs: export.to_unix_secs,
+            summary: export.summary,
+            series: export.series,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AnalyzeResponseWire {
+    schema_version: &'static str,
+    address: String,
+    chain: &'static str,
+    discovered_positions_count: usize,
+    discovered_interactions_count: usize,
+    export: AnalyzeExportWire,
+    lots: Vec<TaxLotDto>,
+    lot_accounting_warnings: Vec<String>,
+    reconciliation_csv: String,
+    reconciliation_json: String,
+}
+
 async fn run_analyze(
     state: ApiState,
     trace_id: String,
@@ -895,7 +983,7 @@ async fn build_analyze_response(
     trace_id: String,
     session_key: String,
     req: &AnalyzeRequest,
-) -> Result<(AnalyzeResponse, EndBlock), ApiError> {
+) -> Result<(AnalyzeResponseWire, EndBlock), ApiError> {
     let started = Instant::now();
     let instance = String::from("/v1/analyze");
 
@@ -1085,7 +1173,7 @@ async fn build_analyze_response(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_history_analyze(elapsed_us);
 
-    let export_dto = HistoricalAnalyticsExportDto::from_domain(&bundle.export);
+    let export_dto = AnalyzeExportWire::from(bundle.export);
     // One row per open lot. The ledger keeps each acquisition as its own lot under every
     // cost-basis method, so a weighted-average position lists one row per acquisition, each with
     // its own acquisition date and original quantity; the rows sum to the position's pooled
@@ -1126,10 +1214,10 @@ async fn build_analyze_response(
         }),
     );
 
-    let response = AnalyzeResponse {
-        schema_version: String::from(SCHEMA_VERSION),
+    let response = AnalyzeResponseWire {
+        schema_version: SCHEMA_VERSION,
         address: owner.to_checksum(None),
-        chain: String::from(chain.slug()),
+        chain: chain.slug(),
         discovered_positions_count: bundle.discovery.positions.len(),
         discovered_interactions_count: bundle.discovery.interactions.len(),
         export: export_dto,
@@ -1624,11 +1712,13 @@ async fn run_analyze_with_loopback_rpc(
     state.metrics().record_erpc_request();
     let registry = state.runtime().registry();
     let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> = async {
+        let mark = erpc.pruning_mark(chain).await;
         let discovery =
             discover_wallet_positions(&erpc, registry, Some(&store), &runtime_req.discovery)
                 .await?;
         let history =
             reconstruct_wallet_history(&erpc, registry, &store, &runtime_req.history).await?;
+        let pruned = warn_of_pruned_state(&erpc, &runtime_req, mark).await?;
         let max_stale = runtime_req
             .max_stale_blocks
             .unwrap_or_else(|| state.runtime().config().max_stale_blocks);
@@ -1639,8 +1729,9 @@ async fn run_analyze_with_loopback_rpc(
         let method = runtime_req
             .cost_basis_method
             .unwrap_or_else(|| state.runtime().config().cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, method, max_stale)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             runtime_req.history.owner,
             runtime_req.history.base_currency,
@@ -1769,6 +1860,107 @@ mod view_tests {
         );
     }
 
+    #[test]
+    fn analyze_response_wire_matches_public_dto() {
+        use hpm_domain::{
+            Chain, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
+            HistoricalPerformanceSummary, PositionId, ValuationCompleteness,
+        };
+
+        use super::{AnalyzeExportWire, AnalyzeResponseWire};
+        use crate::dto::{AnalyzeResponse, HistoricalAnalyticsExportDto};
+
+        let owner = Address::repeat_byte(0xab);
+        for chain in Chain::ALL {
+            for method in [
+                CostBasisMethod::Fifo,
+                CostBasisMethod::WeightedAverage,
+                CostBasisMethod::SpecificId,
+            ] {
+                let mut export = HistoricalAnalyticsExport {
+                    schema_version: hpm_domain::SCHEMA_VERSION.to_owned(),
+                    address: owner,
+                    base_currency: hpm_domain::AssetId::native(chain),
+                    cost_basis_method: method,
+                    from_unix_secs: 1,
+                    to_unix_secs: 2,
+                    summary: HistoricalPerformanceSummary {
+                        start_nav_base_raw: None,
+                        end_nav_base_raw: Some("15".to_owned()),
+                        net_external_cashflow_base_raw: "-2".to_owned(),
+                        total_pnl_base_raw: None,
+                        cumulative_twr_bps: Some(-9),
+                        cumulative_mwr_bps: None,
+                        max_drawdown_bps: 8,
+                    },
+                    series: Vec::new(),
+                };
+                for completeness in [
+                    ValuationCompleteness::Complete,
+                    ValuationCompleteness::Partial,
+                    ValuationCompleteness::Unavailable,
+                ] {
+                    let layer = completeness != ValuationCompleteness::Complete;
+                    export.series.push(HistoricalCheckpointRow {
+                        timestamp_unix_secs: 2,
+                        chain,
+                        block_number: 7,
+                        block_hash: alloy_primitives::B256::repeat_byte(0xaf),
+                        position_id: layer
+                            .then(|| PositionId::new("test_layer").expect("valid ID")),
+                        protocol: layer.then(|| "demo \"layer\"".to_owned()),
+                        layer_depth: layer.then_some(1),
+                        onchain_mark_base_raw: (!layer).then(|| "15".to_owned()),
+                        swap_realizable_base_raw: None,
+                        inefficiency_gap_bps: None,
+                        external_cashflow_base_raw: "-2".to_owned(),
+                        principal_base_raw: "11".to_owned(),
+                        native_yield_base_raw: "1".to_owned(),
+                        swap_fees_base_raw: "0".to_owned(),
+                        incentives_base_raw: "0".to_owned(),
+                        protocol_fees_base_raw: "0".to_owned(),
+                        gas_fees_base_raw: "0".to_owned(),
+                        realized_pnl_base_raw: "3".to_owned(),
+                        unrealized_pnl_base_raw: "-7".to_owned(),
+                        cumulative_twr_bps: None,
+                        cumulative_mwr_bps: Some(18),
+                        completeness,
+                    });
+                }
+                let dto = AnalyzeResponse {
+                    schema_version: hpm_domain::SCHEMA_VERSION.to_owned(),
+                    address: owner.to_checksum(None),
+                    chain: chain.slug().to_owned(),
+                    discovered_positions_count: 2,
+                    discovered_interactions_count: 3,
+                    export: HistoricalAnalyticsExportDto::from_domain(&export),
+                    lots: Vec::new(),
+                    lot_accounting_warnings: vec!["warning\n".to_owned()],
+                    reconciliation_csv: "x,y\r\n".to_owned(),
+                    reconciliation_json: "{\"x\":7}".to_owned(),
+                };
+                let expected = serde_json::to_vec(&dto).expect("serialize DTO");
+                let wire = AnalyzeResponseWire {
+                    schema_version: hpm_domain::SCHEMA_VERSION,
+                    address: dto.address,
+                    chain: chain.slug(),
+                    discovered_positions_count: dto.discovered_positions_count,
+                    discovered_interactions_count: dto.discovered_interactions_count,
+                    export: AnalyzeExportWire::from(export),
+                    lots: dto.lots,
+                    lot_accounting_warnings: dto.lot_accounting_warnings,
+                    reconciliation_csv: dto.reconciliation_csv,
+                    reconciliation_json: dto.reconciliation_json,
+                };
+                assert_eq!(
+                    serde_json::to_vec(&wire).expect("serialize wire"),
+                    expected,
+                    "API response bytes for {chain:?} and {method:?}"
+                );
+            }
+        }
+    }
+
     fn test_state_with_saga_store() -> (tempfile::TempDir, crate::state::ApiState) {
         use std::path::PathBuf;
         use std::sync::Arc;
@@ -1799,6 +1991,145 @@ mod view_tests {
             tmp,
             crate::state::ApiState::new(crate::config::ApiConfig::default(), runtime, protocols),
         )
+    }
+
+    fn saga_request(i: u8) -> hpm_bridge::CreateSagaRequest {
+        use alloy_primitives::{B256, U256};
+        use hpm_bridge::{BridgeProtocol, CreateSagaRequest};
+        use hpm_domain::{AsyncExecutionStrategy, BoundaryId, Chain};
+
+        CreateSagaRequest {
+            saga_id: B256::repeat_byte(i),
+            boundary_id: BoundaryId(u32::from(i)),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: Address::repeat_byte(1),
+            recipient: Address::repeat_byte(2),
+            expected_src_emitter: Address::repeat_byte(3),
+            expected_dst_asset: default_base_usdc(),
+            expected_dst_emitter: Address::repeat_byte(4),
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000),
+            min_amount_out: U256::from(9_900),
+            fill_deadline_unix_secs: 1_800_000_000,
+            sla_timeout_unix_secs: 1_800_003_600,
+            now_unix_secs: 1_795_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn saga_details_only_cache_successes_and_evict_the_oldest() {
+        use alloy_primitives::B256;
+        use axum::extract::{Path, State};
+        use hpm_bridge::BridgeError;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let store = state.runtime().saga_store().expect("saga store");
+        let inspect =
+            |id: B256| super::get_saga_by_id(State(state.share()), None, Path(format!("{id:#x}")));
+        for i in 1..=9 {
+            store.create_saga(saga_request(i)).expect("create transfer");
+        }
+        let epoch = store.write_epoch();
+        let fail = |_: &hpm_bridge::CrossChainSagaStore, _| {
+            Err(BridgeError::Storage(String::from("test read failure")))
+        };
+        let err = super::load_saga_detail(&state, store, B256::repeat_byte(1), fail)
+            .await
+            .expect_err("read failed");
+        assert!(err.contains("test read failure"));
+        for i in 1..=9 {
+            let id = B256::repeat_byte(i);
+            let row = inspect(id).await.expect("first read").0;
+            assert_eq!(row.boundary_id, u32::from(i));
+            assert_eq!(
+                super::load_saga_detail(&state, store, id, fail)
+                    .await
+                    .expect("cache hit"),
+                Some(row)
+            );
+        }
+        assert!(
+            state
+                .cached_saga_detail(epoch, B256::repeat_byte(1))
+                .is_none()
+        );
+        for i in 10..=20 {
+            assert!(matches!(
+                inspect(B256::repeat_byte(i)).await,
+                Err(crate::ApiError::NotFound { .. })
+            ));
+        }
+        for i in 2..=9 {
+            assert!(
+                state
+                    .cached_saga_detail(epoch, B256::repeat_byte(i))
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn saga_detail_late_read_cannot_replace_a_newer_status() {
+        use alloy_primitives::B256;
+        use axum::extract::{Path, State};
+        use hpm_bridge::SourceBroadcastRecord;
+        use hpm_domain::ExecutionId;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let store = state.runtime().saga_store().expect("saga store");
+        let created = store.create_saga(saga_request(1)).expect("create transfer");
+        let id = created.saga_id;
+        let inspect =
+            || super::get_saga_by_id(State(state.share()), None, Path(format!("{id:#x}")));
+        let original = super::SagaRecordDto::from_bridge(&created);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let slow = super::load_saga_detail(&state, store, id, move |store, id| {
+            let snapshot = store.load_saga(id)?;
+            started.send(()).expect("signal read");
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("release read");
+            Ok(snapshot)
+        });
+        let update = async {
+            ready.await.expect("old snapshot taken");
+            let broadcast = store
+                .record_source_broadcasted(
+                    id,
+                    SourceBroadcastRecord {
+                        source_exec_id: ExecutionId(B256::repeat_byte(10)),
+                        approval_expires_at_unix_secs: 1_800_000_000,
+                        source_nonce_lease_digest: B256::repeat_byte(11),
+                        source_tx_hash: B256::repeat_byte(12),
+                        now_unix_secs: 1_795_000_001,
+                    },
+                )
+                .expect("broadcast");
+            let expected = super::SagaRecordDto::from_bridge(&broadcast);
+            for _ in 0..2 {
+                assert_eq!(inspect().await.expect("reloaded").0, expected);
+            }
+            release.send(()).expect("release old read");
+            expected
+        };
+        let (old, newer) = tokio::join!(slow, update);
+        assert_eq!(old.expect("old read"), Some(original));
+        assert_eq!(
+            state.cached_saga_detail(store.write_epoch(), id),
+            Some(newer)
+        );
+
+        let failed = store
+            .record_source_failed(id, "reverted", 1_795_000_002)
+            .expect("terminal");
+        let expected = super::SagaRecordDto::from_bridge(&failed);
+        assert!(expected.is_terminal_or_custody_safe);
+        for _ in 0..3 {
+            assert_eq!(inspect().await.expect("terminal read").0, expected);
+        }
     }
 
     #[tokio::test]
@@ -2494,5 +2825,55 @@ mod view_tests {
             "non-monotonic start_block > end_block must fail closed with 422 E6002"
         );
         mock.server.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiConfig;
+
+    /// A repeated request for a finished analysis asks the node whether the window still ends there.
+    #[tokio::test]
+    async fn a_failed_confirmation_does_not_repeat_what_the_node_said() {
+        let node = axum::Router::new().fallback(|| {
+            std::future::ready(
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"node-7.internal"}}"#,
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move { axum::serve(listener, node).await });
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry =
+            hpm_registry::ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let modules = hpm_protocols::ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+        let base = crate::default_base_usdc();
+        let config = hpm_runtime::RuntimeConfig::strict_defaults(base).unwrap();
+        let runtime = hpm_runtime::HpmRuntime::new(config, Arc::new(registry));
+        let api = ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            ..ApiConfig::default()
+        };
+        let state = ApiState::new(api, runtime, modules);
+        let request = serde_json::from_value(serde_json::json!({
+            "address": "0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38",
+            "chain": "base",
+            "from_unix_secs": 1_795_001_200_u64,
+            "to_unix_secs": 1_795_001_440_u64,
+            "rpc_url": format!("http://127.0.0.1:{port}"),
+        }))
+        .unwrap();
+        let end = EndBlock {
+            number: 7,
+            hash: alloy_primitives::B256::ZERO,
+        };
+        let error = analysis_still_ends_at(&state, &request, end, "trace")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("eth_getBlockByNumber"), "{error}");
+        assert!(!error.contains("node-7"), "{error}");
     }
 }

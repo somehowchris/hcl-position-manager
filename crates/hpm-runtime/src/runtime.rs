@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use alloy_primitives::{Address, B256, U256};
 #[cfg(feature = "execution")]
@@ -80,7 +80,7 @@ use hpm_routing::{
     RouteCandidate, RouteRequest, RoutingError, RoutingResult, SwapLeg,
     compute_external_calldata_hash,
 };
-use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PruningMark, SnapshotHeader};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
@@ -531,6 +531,27 @@ pub struct AnalyzeWalletHistoryRequest {
     pub max_stale_blocks: Option<u64>,
 }
 
+impl AnalyzeWalletHistoryRequest {
+    fn validate(&self) -> Result<(), RuntimeError> {
+        if self.discovery.owner.is_zero() || self.history.owner.is_zero() {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "wallet owner address must be non-zero",
+            )));
+        }
+        if self.discovery.owner != self.history.owner {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.owner and history.owner must match",
+            )));
+        }
+        if self.discovery.chain != self.history.chain {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.chain and history.chain must match",
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete generalized arbitrary-wallet historical analytics bundle emitted by
 /// [`HpmRuntime::analyze_wallet_history`].
 #[derive(Clone, Debug)]
@@ -580,7 +601,8 @@ pub struct HpmRuntime {
     saga_store: Option<Arc<CrossChainSagaStore>>,
     #[cfg(feature = "execution")]
     broadcaster: Option<Arc<Broadcaster>>,
-    router: Mutex<ConvexRouter>,
+    // Allocate the reusable scratchpad only on first candidate screening or routing.
+    router: LazyLock<Mutex<ConvexRouter>>,
     lazy_route_pages: LazyPageCache,
 }
 
@@ -615,7 +637,7 @@ impl HpmRuntime {
             saga_store: None,
             #[cfg(feature = "execution")]
             broadcaster: None,
-            router: Mutex::new(ConvexRouter::new()),
+            router: LazyLock::new(|| Mutex::new(ConvexRouter::new())),
             lazy_route_pages: LazyPageCache::new(),
         }
     }
@@ -1775,21 +1797,27 @@ impl HpmRuntime {
         &self,
         req: &AnalyzeWalletHistoryRequest,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
-        if req.discovery.owner.is_zero() || req.history.owner.is_zero() {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "wallet owner address must be non-zero",
-            )));
-        }
-        if req.discovery.owner != req.history.owner {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.owner and history.owner must match",
-            )));
-        }
-        if req.discovery.chain != req.history.chain {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.chain and history.chain must match",
-            )));
-        }
+        req.validate()?;
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+        let mark = erpc.pruning_mark(req.history.chain).await;
+        self.analyze_wallet_history_since(req, mark).await
+    }
+
+    /// As [`Self::analyze_wallet_history`], for a caller that itself read state after `mark`. The
+    /// warning about pruned state then covers those reads too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::analyze_wallet_history`].
+    pub async fn analyze_wallet_history_since(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+        mark: PruningMark,
+    ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        req.validate()?;
 
         let erpc = self
             .erpc
@@ -1804,6 +1832,7 @@ impl HpmRuntime {
             .history
             .reconstruct_with_discovery(erpc, self.registry.as_ref(), store, &req.discovery)
             .await?;
+        let pruned = warn_of_pruned_state(erpc, req, mark).await?;
 
         let max_stale_blocks = req.max_stale_blocks.unwrap_or(self.config.max_stale_blocks);
         let accounting_checkpoints = history.to_accounting_checkpoints(max_stale_blocks);
@@ -1814,8 +1843,9 @@ impl HpmRuntime {
         let cost_basis_method = req
             .cost_basis_method
             .unwrap_or(self.config.cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, cost_basis_method, max_stale_blocks)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             req.history.owner,
             req.history.base_currency,
@@ -2164,6 +2194,30 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
         } if *older_than_blocks <= max_stale_blocks => Some(*value),
         _ => None,
     }
+}
+
+/// The first warning of an analysis if the node reported states as pruned that it needed.
+///
+/// Prices, balances and positions are missing in that case, and some of them leave no other trace.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Rpc`] if a node has or may have such a state after all, since the values
+/// are then missing by mistake.
+pub async fn warn_of_pruned_state(
+    client: &ErpcClient,
+    req: &AnalyzeWalletHistoryRequest,
+    mark: PruningMark,
+) -> Result<Option<String>, RuntimeError> {
+    let from_block = req.history.search_low_block.min(req.discovery.from_block);
+    let newest = client
+        .newest_pruned_since(req.history.chain, mark, from_block)
+        .await?;
+    Ok(newest.map(|block| {
+        format!(
+            "the RPC node reports the state of block {block} and older blocks as pruned: prices, balances and positions there are missing, and results that need them are incomplete; use an archive node"
+        )
+    }))
 }
 
 /// Populates a deterministic [`LotLedger`] from a reconstructed [`WalletHistoryReport`] (`Major 7`).
@@ -5175,6 +5229,46 @@ mod venue_resolution_tests {
                 wire_kind: ShiftedWireKind::CowAmm,
             }
         );
+    }
+
+    #[test]
+    fn planning_without_a_swap_or_snapshot_leaves_the_router_uninitialized() {
+        use std::sync::{Arc, LazyLock};
+
+        use hpm_routing::TokenDemand;
+
+        use super::{
+            FlowDagArena, HpmRuntime, PlanAndRouteRequest, PlanInput, RouteRequest, RuntimeConfig,
+            RuntimeError,
+        };
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let runtime = HpmRuntime::new(config, Arc::new(load_contracts()));
+        assert_eq!(runtime.config().base_currency, base);
+        assert!(format!("{runtime:?}").contains("HpmRuntime"));
+        let plan = |route_request| PlanAndRouteRequest {
+            input: PlanInput::Arena(FlowDagArena::new()),
+            planner_config: None,
+            initial_diagnostics: Vec::new(),
+            route_request,
+            pool_snapshot: None,
+        };
+        let planned = runtime.plan_and_route(plan(None)).expect("plan only");
+        assert!(planned.route.is_none());
+
+        let token = AssetId::erc20(Chain::Base, Address::repeat_byte(1));
+        let route = RouteRequest::single_swap(
+            mk_fork_header(1, B256::repeat_byte(1), B256::ZERO).to_block_ref(),
+            TokenDemand::simple(base, token, U256::ONE, U256::ZERO),
+            base,
+            0,
+        );
+        assert!(matches!(
+            runtime.plan_and_route(plan(Some(&route))),
+            Err(RuntimeError::MissingComponent("indexer_store"))
+        ));
+        assert!(LazyLock::get(&runtime.router).is_none());
     }
 
     #[test]

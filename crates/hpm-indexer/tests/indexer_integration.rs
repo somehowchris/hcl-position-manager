@@ -2885,11 +2885,11 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     let h300 = *block_hashes.get(&300).unwrap();
     let h400 = *block_hashes.get(&400).unwrap();
 
-    // Wallet receives 1,000 USDC at block 100, +500 USDC deposit at block 200, +100 unpriced_tok at block 400!
+    // Wallet receives 1,000 USDC at block 200, +500 USDC deposit at block 300, +100 unpriced_tok at block 400!
     let owner_topic = B256::left_padding_from(wallet.as_slice());
     mock.logs.push(MockLogEntry {
-        block_number: 100,
-        block_hash: h100,
+        block_number: 200,
+        block_hash: h200,
         tx_hash: B256::repeat_byte(0xC1),
         tx_index: 0,
         log_index: 0,
@@ -2898,8 +2898,8 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
         data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
     });
     mock.logs.push(MockLogEntry {
-        block_number: 200,
-        block_hash: h200,
+        block_number: 300,
+        block_hash: h300,
         tx_hash: B256::repeat_byte(0xC2),
         tx_index: 0,
         log_index: 0,
@@ -2922,49 +2922,49 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     let unpriced_bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
     let weth_base = address!("4200000000000000000000000000000000000006");
 
-    // Block 100: 1,000 USDC, 0 WETH, 0 unpriced_tok, 0 ETH
+    // Block 200: 1,000 USDC, 0 WETH, 0 unpriced_tok, 0 ETH
     mock.set_call_ok(
-        h100,
+        h200,
         weth_base,
         usdc_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
     );
     mock.set_call_ok(
-        h100,
+        h200,
         usdc,
         usdc_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(1_000_000_000u64)),
     );
     mock.set_call_ok(
-        h100,
+        h200,
         unpriced_tok,
         unpriced_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
     );
 
-    // Block 200: 1,650 USDC (500 deposit + 150 yield!), 0 WETH, 0 unpriced_tok
+    // Block 300: 1,650 USDC (500 deposit + 150 yield!), 0 WETH, 0 unpriced_tok
     mock.set_call_ok(
-        h200,
+        h300,
         weth_base,
         usdc_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
     );
     mock.set_call_ok(
-        h200,
+        h300,
         usdc,
         usdc_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(1_650_000_000u64)),
     );
     mock.set_call_ok(
-        h200,
+        h300,
         unpriced_tok,
         unpriced_bal_call.clone(),
         erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
     );
 
-    // Block 300: PRUNED ARCHIVE STATE (`missing trie node`) -> MUST emit Known::Unavailable, NEVER 0!
+    // Block 100: PRUNED ARCHIVE STATE (`missing trie node`) -> MUST emit Known::Unavailable, NEVER 0!
     mock.pruned_block_hashes.insert(
-        h300,
+        h100,
         "missing trie node for historical archive state".to_owned(),
     );
 
@@ -2996,15 +2996,15 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     let store = IndexerStore::open(tmp.path()).unwrap();
 
     // Pricing table: USDC = 1_000_000 base units per 10^6 raw units (* 1e18 scale);
-    // STALE at block 200 (age = 5); unpriced_tok intentionally absent -> Known::Unknown!
+    // STALE at block 300 (age = 5); unpriced_tok intentionally absent -> Known::Unknown!
     let mut pricing = HistoricalPricingTable::default();
     let usdc_fresh = AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64))
         .expect("exact USDC 1:1 base price");
     pricing
         .by_block_and_token
-        .insert((100, usdc), Known::Known(usdc_fresh));
+        .insert((200, usdc), Known::Known(usdc_fresh));
     pricing.by_block_and_token.insert(
-        (200, usdc),
+        (300, usdc),
         Known::Stale {
             value: usdc_fresh,
             observed_at: UnixMs(1_720_005_000_000),
@@ -3042,23 +3042,23 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
         vec![100, 200, 300, 400]
     );
 
-    // Checkpoint 0 (block 100): fresh Known::Known(1_000_000_000), Complete!
-    let cp0 = report.checkpoints.first().unwrap();
+    // Checkpoint 1 (block 200): fresh Known::Known(1_000_000_000), Complete!
+    let cp1 = report.checkpoints.get(1).unwrap();
     assert_eq!(
-        cp0.total_mark_base,
+        cp1.total_mark_base,
         Known::Known(U256::from(1_000_000_000u64))
     );
-    assert_eq!(cp0.completeness, ValuationCompleteness::Complete);
-    assert_eq!(cp0.external_cashflows.len(), 1);
+    assert_eq!(cp1.completeness, ValuationCompleteness::Complete);
+    assert_eq!(cp1.external_cashflows.len(), 1);
     assert_eq!(
-        cp0.external_cashflows.first().unwrap().direction,
+        cp1.external_cashflows.first().unwrap().direction,
         CashflowDirection::Inflow
     );
 
-    // Checkpoint 1 (block 200): monotonically preserves Known::Stale(older_than_blocks = 5)!
-    let cp1 = report.checkpoints.get(1).unwrap();
+    // Checkpoint 2 (block 300): monotonically preserves Known::Stale(older_than_blocks = 5)!
+    let cp2 = report.checkpoints.get(2).unwrap();
     assert!(matches!(
-        cp1.total_mark_base,
+        cp2.total_mark_base,
         Known::Stale {
             value,
             older_than_blocks: 5,
@@ -3066,17 +3066,17 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
         } if value == U256::from(1_650_000_000u64)
     ));
 
-    // Checkpoint 2 (block 300): HONEST Known::Unavailable(ArchiveUnavailable), NEVER fabricated 0!
-    let cp2 = report.checkpoints.get(2).unwrap();
+    // Checkpoint 0 (block 100): HONEST Known::Unavailable(ArchiveUnavailable), NEVER fabricated 0!
+    let cp0 = report.checkpoints.first().unwrap();
     assert_eq!(
-        cp2.native_balance,
+        cp0.native_balance,
         Known::Unavailable(UnavailableReason::ArchiveUnavailable)
     );
     assert_eq!(
-        cp2.total_mark_base,
+        cp0.total_mark_base,
         Known::Unavailable(UnavailableReason::ArchiveUnavailable)
     );
-    assert_eq!(cp2.completeness, ValuationCompleteness::Unavailable);
+    assert_eq!(cp0.completeness, ValuationCompleteness::Unavailable);
 
     // Checkpoint 3 (block 400): HONEST Known::Unknown(MissingOraclePrice) + Partial completeness!
     let cp3 = report.checkpoints.get(3).unwrap();
@@ -3087,7 +3087,7 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     assert_eq!(cp3.completeness, ValuationCompleteness::Partial);
 
     // Verify repeat call hits BOTH ts_to_block cache AND redb historical_checkpoints cache (0 Multicall3 RPCs),
-    // except for block 300, whose state this node lacks: another node or a later run may have it.
+    // except for block 100, whose state this node lacks: another node or a later run may have it.
     let mc_before = state.read().multicall_calls.load(Ordering::SeqCst);
     let report_cached = reconstruct_wallet_history(&client, &registry, &store, &req)
         .await
@@ -3103,9 +3103,9 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
             .map(|c| c.origin)
             .collect::<Vec<_>>(),
         vec![
-            CacheOrigin::RedbCache,
-            CacheOrigin::RedbCache,
             CacheOrigin::RpcArchive,
+            CacheOrigin::RedbCache,
+            CacheOrigin::RedbCache,
             CacheOrigin::RedbCache,
         ]
     );
@@ -3123,23 +3123,23 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     );
 
     // Bridge directly into hpm-accounting!
-    // 1. Strict max_stale_blocks = 0 rejects stale cp1 -> onchain_mark_base = None!
+    // 1. Strict max_stale_blocks = 0 rejects stale cp2 -> onchain_mark_base = None!
     let strict_inputs: Vec<HistoricalCheckpointInput> = report.to_accounting_checkpoints(0);
     assert_eq!(
-        strict_inputs.first().unwrap().onchain_mark_base,
+        strict_inputs.get(1).unwrap().onchain_mark_base,
         Some(U256::from(1_000_000_000u64))
     );
-    assert_eq!(strict_inputs.get(1).unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(2).unwrap().onchain_mark_base, None);
+    assert_eq!(strict_inputs.first().unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(3).unwrap().onchain_mark_base, None);
 
-    // 2. Policy max_stale_blocks = 10 accepts cp1 (age 5), while STILL refusing unavailable cp2 & unpriced cp3!
+    // 2. Policy max_stale_blocks = 10 accepts cp2 (age 5), while STILL refusing unavailable cp0 & unpriced cp3!
     let relaxed_inputs = report.to_accounting_checkpoints(10);
     assert_eq!(
-        relaxed_inputs.get(1).unwrap().onchain_mark_base,
+        relaxed_inputs.get(2).unwrap().onchain_mark_base,
         Some(U256::from(1_650_000_000u64))
     );
-    assert_eq!(relaxed_inputs.get(2).unwrap().onchain_mark_base, None);
+    assert_eq!(relaxed_inputs.first().unwrap().onchain_mark_base, None);
     assert_eq!(relaxed_inputs.get(3).unwrap().onchain_mark_base, None);
 
     // Pipe directly into hpm-accounting export (TWR/MWR/CSV/JSON) and verify deterministic output!
@@ -10968,6 +10968,21 @@ async fn w3_history_checkpoint_fingerprint_includes_scan_from_for_wider_lookback
             .any(|b| b.contract == early_token && b.quantity == Known::Known(U256::from(7_777u64))),
         "wider lookback must NOT serve incomplete narrow-scan checkpoint cache!"
     );
+
+    // The deferred probe must persist the newly computed fingerprint, never
+    // the rejected narrow one. The next wide request should hit both rows.
+    let warm = reconstruct_wallet_history(&client, &registry, &store, &wide_req)
+        .await
+        .unwrap();
+    assert!(
+        warm.checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+    assert_eq!(
+        warm.checkpoints.last().unwrap().balances,
+        wide_cp2000.balances
+    );
 }
 
 #[test]
@@ -12376,6 +12391,40 @@ async fn history_cold_vs_warm_exact_report_equality_and_multicall_eth_balance_fo
         cold_norm, warm_norm,
         "cold and warm WalletHistoryReport must be 100% identical"
     );
+
+    // Seed every mixed subset of the four checkpoints using real cache rows.
+    // The first touch at 1050 and the later touch at 1250 must advance the sweep
+    // even when a warm hit separates two cold probes.
+    for mask in 1u8..15 {
+        let partial = IndexerStore::open_in_memory().unwrap();
+        for (idx, checkpoint) in cold_norm.checkpoints.iter().enumerate() {
+            if mask & (1 << idx) != 0 {
+                let block = checkpoint.block_ref.number;
+                let row = store
+                    .get_raw_historical_checkpoint(req.chain, wallet, block)
+                    .unwrap()
+                    .unwrap();
+                partial
+                    .put_raw_historical_checkpoint(req.chain, wallet, block, &row)
+                    .unwrap();
+            }
+        }
+        let mut mixed = reconstruct_wallet_history(&client, &registry, &partial, &req)
+            .await
+            .unwrap();
+        for (idx, cp) in mixed.checkpoints.iter_mut().enumerate() {
+            let expected_origin = if mask & (1 << idx) == 0 {
+                CacheOrigin::RpcArchive
+            } else {
+                CacheOrigin::RedbCache
+            };
+            assert_eq!(cp.origin, expected_origin, "mask {mask:04b}, index {idx}");
+            cp.origin = CacheOrigin::RpcArchive;
+        }
+        mixed.rpc_timestamp_resolutions = 0;
+        mixed.cached_timestamp_resolutions = 0;
+        assert_eq!(mixed, cold_norm, "mixed checkpoint mask {mask:04b}");
+    }
 }
 
 #[tokio::test]
@@ -12816,7 +12865,9 @@ async fn history_mid_history_cold_wave_reorg_discards_uncommitted_cache_and_rest
         tx_hash: B256::repeat_byte(0xAA),
         tx_index: 0,
         log_index: 0,
-        address: usdc,
+        // Fork B touches USDC instead. A leaked Fork A footprint would still
+        // contain this address, even if the replacement balances were correct.
+        address: weth_base,
         topics: vec![
             erc20_abi::Transfer::SIGNATURE_HASH,
             B256::left_padding_from(eoa.as_slice()),
@@ -12951,6 +13002,23 @@ async fn history_mid_history_cold_wave_reorg_discards_uncommitted_cache_and_rest
         U256::from(7_777_000_000u64),
         "cashflows must reflect Fork B atomically with zero Fork A bleed"
     );
+
+    // Include the persisted fingerprint in the comparison. A warm retry alone
+    // could mask a stale row by recomputing and replacing it.
+    let fresh = IndexerStore::open_in_memory().unwrap();
+    let canonical = reconstruct_wallet_history(&client, &registry, &fresh, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep.checkpoints, canonical.checkpoints);
+    for checkpoint in &rep.checkpoints {
+        let block = checkpoint.block_ref.number;
+        let read_row = |db: &IndexerStore| {
+            db.get_raw_historical_checkpoint(req.chain, wallet, block)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read_row(&store), read_row(&fresh), "block {block}");
+    }
 
     // Repeat warm query on the SAME store -> must serve Fork B from cache with 0 reorgs!
     let rep_warm = reconstruct_wallet_history(&client, &registry, &store, &req)

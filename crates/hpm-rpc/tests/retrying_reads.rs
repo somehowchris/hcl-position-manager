@@ -63,6 +63,12 @@ struct Node {
     code: Reply,
     /// Reply to every `eth_getBalance`, unless the script is for that method.
     balance: Option<Reply>,
+    /// Header line of every reply to a balance read.
+    asked: &'static str,
+    /// Status and body for the health checks whose name contains the text. The others succeed.
+    health: (&'static str, u16, &'static str),
+    /// How often this happens before that health check succeeds as well.
+    failures: AtomicUsize,
     reads: AtomicUsize,
     /// Whether calls get an answer only with, or only without, the header that leaves out nodes
     /// without old state.
@@ -71,7 +77,9 @@ struct Node {
     skipping: Mutex<Vec<bool>>,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
-    /// Calls in each aggregate, in order of arrival.
+    /// Aggregates whose client closes the connection afterwards.
+    closing: AtomicUsize,
+    /// Calls in each aggregate, or blocks in each log query, in order of arrival.
     batches: Mutex<Vec<usize>>,
 }
 
@@ -117,6 +125,10 @@ const fn header() -> SnapshotHeader {
 
 const NO_CODE: Reply = Reply::Output("0x");
 const CODE: Reply = Reply::Output("0x6001");
+/// How many balances are read before a state counts as pruned.
+const SURVEY: usize = 20;
+/// As above, once nodes differed or a question got no reply.
+const SURVEY_IF_MIXED: usize = 60;
 const PRUNED: &str = "missing trie node 0b1e (path ) state 0xab is not available";
 
 impl Default for Node {
@@ -128,8 +140,12 @@ impl Default for Node {
             balance: None,
             answers_if_skipping: None,
             skipping: Mutex::new(Vec::new()),
+            asked: "",
+            health: ("all:", 404, "not found"),
+            failures: AtomicUsize::new(usize::MAX),
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
+            closing: AtomicUsize::new(0),
             batches: Mutex::new(Vec::new()),
         }
     }
@@ -163,6 +179,13 @@ impl Node {
             return good(header);
         }
         let output = if request["method"] == "eth_getLogs" {
+            let filter = &request["params"][0];
+            let block = |key: &str| {
+                let hex = filter[key].as_str().unwrap().trim_start_matches("0x");
+                usize::from_str_radix(hex, 16).unwrap()
+            };
+            let blocks = block("toBlock") - block("fromBlock") + 1;
+            self.batches.lock().await.push(blocks);
             json!([])
         } else if request["method"] == "eth_call" {
             let input = request["params"][0]["input"].as_str().unwrap();
@@ -213,6 +236,8 @@ impl Node {
         loop {
             let mut length = 0_usize;
             let mut is_skipping = false;
+            let mut asked = String::new();
+            let mut closes = false;
             loop {
                 let mut line = String::new();
                 if stream.read_line(&mut line).await? == 0 {
@@ -226,10 +251,40 @@ impl Node {
                 if let Some(value) = line.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
+                closes |= line == "connection: close";
+                if line.starts_with("get ") {
+                    asked = line.replace("%3a", ":");
+                }
+            }
+            if !asked.is_empty() {
+                assert!(
+                    asked.starts_with("get /main/evm/8453/healthcheck?eval=all:"),
+                    "{asked}"
+                );
+                let (check, status, body) = self.health;
+                let once_less = |left: usize| left.checked_sub(1);
+                let fails = asked.contains(check)
+                    && self
+                        .failures
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, once_less)
+                        .is_ok();
+                let (status, body) = if fails {
+                    (status, body)
+                } else {
+                    (200, r#"{"main":[{"id":"evm:8453","state":"OK"}]}"#)
+                };
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}", body.len());
+                stream
+                    .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
+                    .await?;
+                continue;
             }
             let mut body = vec![0_u8; length];
             let _ = stream.read_exact(&mut body).await?;
             let request: Value = serde_json::from_slice(&body)?;
+            if closes && request["method"] == "eth_call" {
+                let _ = self.closing.fetch_add(1, Ordering::SeqCst);
+            }
             let read = self.reads.load(Ordering::SeqCst);
             if let Reply::Raw(status, header, body) =
                 self.script.0.get(read).copied().unwrap_or(self.script.1)
@@ -257,7 +312,12 @@ impl Node {
                 )
             };
             let body = body.to_string();
-            let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n");
+            let asked = if request["method"] == "eth_getBalance" {
+                self.asked
+            } else {
+                ""
+            };
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{asked}");
             let response = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
             stream.write_all(response.as_bytes()).await?;
         }
@@ -677,7 +737,8 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
         Reply::MissingState("2 upstream missing data, 1 upstream transport errors");
     const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
     let hanging = Reply::Slow(Duration::from_secs(8));
-    for balance in [Reply::Good, SILENT, hanging] {
+    let limited = Reply::Rpc(-32005, "rate limited");
+    for balance in [Reply::Good, SILENT, limited, hanging] {
         for script in [Script(&[], MISSING), Script(&[MISSING; 2], Reply::Good)] {
             let recovers = !script.0.is_empty() && balance != hanging;
             let mixed = Node {
@@ -685,13 +746,20 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
                 balance: Some(balance),
                 ..Node::default()
             };
-            let (client, _) = client_of(mixed, SHORT).await;
+            // An unanswered survey takes some seconds, a later read may still work.
+            let window = if recovers { SHORT * 15 } else { SHORT };
+            let (client, _) = client_of(mixed, window).await;
             let read = client
                 .multicall3_pinned_retrying(&header(), &calls(1))
                 .await;
             assert_eq!(read.is_ok(), recovers, "{balance:?}: {read:?}");
             if let Err(error) = read {
                 assert!(!error.is_chain_answer(), "{balance:?}: {error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a node that may have this state")
+                );
             }
         }
     }
@@ -716,16 +784,17 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
             assert!(error.is_chain_answer(), "{balance:?}: {error}");
         }
         assert_eq!(node.reads.load(Ordering::SeqCst), 3);
-        assert_eq!(node.checks.load(Ordering::SeqCst), 1);
+        assert_eq!(node.checks.load(Ordering::SeqCst), SURVEY);
     }
 }
 
 /// eRPC stops asking a failing node after some seconds and then no longer counts it.
 #[tokio::test]
 async fn a_silent_node_is_missed_until_it_is_back() {
-    const SILENT: &[Reply] = &[Reply::MissingState(
-        "2 upstream missing data, 1 upstream rate limited",
-    )];
+    const SILENT: &[Reply] = &[
+        Reply::Rpc(-32014, PRUNED),
+        Reply::MissingState("2 upstream missing data, 1 upstream rate limited"),
+    ];
     for (later, is_pruned) in [
         ("2 upstream missing data", false),
         ("2 upstream missing data, 1 upstream skipped", false),
@@ -740,7 +809,48 @@ async fn a_silent_node_is_missed_until_it_is_back() {
             assert_eq!(error.is_chain_answer(), is_pruned, "{later}: {error}");
         }
         let reads = node.reads.load(Ordering::SeqCst);
-        assert_eq!(reads == 3, is_pruned, "{later}: {reads}");
+        // A node that is held back once answers the other questions of the same survey.
+        assert_eq!(reads == SURVEY + 2, is_pruned, "{later}: {reads}");
+    }
+}
+
+/// eRPC may have stopped asking a node before this client existed. Its health check then tells.
+#[tokio::test]
+async fn missing_state_is_no_answer_while_the_gateway_finds_a_node_that_does_not_answer() {
+    const FAILED: &str = r#"{"main":[{"id":"evm:8453","state":"ERROR"}]}"#;
+    for (health, failures, is_pruned) in [
+        (("activeupstreams", 502, FAILED), usize::MAX, false),
+        (("eth_chainid", 502, FAILED), usize::MAX, false),
+        // One lost reply of a node fails the check too.
+        (("eth_chainid", 502, FAILED), 1, true),
+        // eRPC asks a node again only some seconds after its health check finds it.
+        (("eth_chainid", 502, FAILED), 3, false),
+        (("all:", 502, FAILED), 0, true),
+        // The gateway or a proxy in front of it cannot tell now.
+        (("all:", 503, ""), usize::MAX, false),
+        // Not eRPC.
+        (("all:", 404, "not found"), usize::MAX, true),
+    ] {
+        let gateway = Node {
+            script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+            balance: Some(Reply::MissingState("3 upstream missing data")),
+            health,
+            failures: AtomicUsize::new(failures),
+            ..Node::default()
+        };
+        // Long enough for a repeat after the last failed check.
+        let window = if failures == 3 { SHORT * 4 } else { SHORT };
+        let (client, _) = client_of(gateway, window).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        let case = format!("{health:?}, {failures} times: {error}");
+        assert_eq!(error.is_chain_answer(), is_pruned, "{case}");
+        let is_noted = error
+            .to_string()
+            .contains("a node that may have this state");
+        assert_eq!(is_noted, !is_pruned, "{case}");
     }
 }
 
@@ -930,4 +1040,259 @@ async fn state_of_the_newest_blocks_is_asked_from_all_nodes() {
     let results = client.multicall3_pinned_retrying(&newest, &calls(1)).await;
     assert_eq!(results.unwrap().len(), 1);
     assert_eq!(*node.skipping.lock().await, [false]);
+}
+
+/// A load balancer passes each request to another node.
+#[tokio::test]
+async fn a_state_that_one_of_several_nodes_has_is_never_pruned() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    // The last question of the survey reaches the node that has the state.
+    const LAST: &[Reply] = &[MISSING; SURVEY];
+    let (client, node) = node(SHORT, Script(LAST, Reply::Good)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    assert!(read.is_ok(), "{read:?}");
+    assert!(node.reads.load(Ordering::SeqCst) > SURVEY);
+    let pruned = client.newest_pruned_since(CHAIN, mark, 0).await;
+    assert_eq!(pruned.unwrap(), None);
+}
+
+/// A gateway stops counting a node that fails, but still passes a few requests on to it.
+#[tokio::test]
+async fn a_node_that_only_the_header_names_may_have_the_state() {
+    for (asked, tally, is_pruned) in [
+        (
+            "X-ERPC-Upstreams: full-0=primary:missing_data:2ms;full-1=primary:missing_data:2ms;archive-0=mirror:rate_limited:2ms\r\n",
+            "2 upstream missing data",
+            false,
+        ),
+        (
+            "X-ERPC-Upstreams: full-0=primary:missing_data:2ms;full-0=retry:missing_data:2ms;full-1=hedge:missing_data:2ms\r\n",
+            "2 upstream missing data",
+            true,
+        ),
+        (
+            "X-ERPC-Upstreams: full-0=primary:missing_data:2ms;full-1=primary:not_synced:2ms\r\n",
+            "1 upstream missing data, 1 upstream not synced",
+            true,
+        ),
+    ] {
+        let gateway = Node {
+            script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+            balance: Some(Reply::MissingState(tally)),
+            asked,
+            ..Node::default()
+        };
+        let (client, _) = client_of(gateway, SHORT).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.is_chain_answer(), is_pruned, "{asked}: {error}");
+    }
+}
+
+/// The values that were left out by then cannot be read again one by one.
+#[tokio::test]
+async fn a_state_that_turns_up_later_fails_what_was_built_without_it() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const FIRST: &[Reply] = &[MISSING; SURVEY + 1];
+    for (later, pruned) in [(MISSING, Some(7)), (Reply::Good, None)] {
+        let (client, node) = node(SHORT, Script(FIRST, later)).await;
+        let before = client.pruning_mark(CHAIN).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert!(error.is_chain_answer(), "{error}");
+        assert_eq!(node.reads.load(Ordering::SeqCst), FIRST.len());
+
+        let after = client.pruning_mark(CHAIN).await;
+        for (mark, from) in [(after, 0), (before, 8)] {
+            let unaffected = client.newest_pruned_since(CHAIN, mark, from).await;
+            assert_eq!(unaffected.unwrap(), None);
+        }
+        assert_eq!(node.reads.load(Ordering::SeqCst), FIRST.len());
+
+        let newest = client.newest_pruned_since(CHAIN, before, 0).await;
+        match pruned {
+            Some(_) => {
+                assert_eq!(newest.unwrap(), pruned);
+                // An older block, about which another analysis need not have asked.
+                let read = client
+                    .multicall3_pinned_retrying(&older(1), &calls(1))
+                    .await;
+                assert!(read.is_err());
+                let newest = client.newest_pruned_since(CHAIN, after, 0).await;
+                assert_eq!(newest.unwrap(), Some(older(1).block_number));
+            }
+            None => assert!(!newest.unwrap_err().is_chain_answer()),
+        }
+    }
+}
+
+/// The nodes need not be asked again to know that.
+#[tokio::test]
+async fn a_later_read_of_a_state_withdraws_that_it_is_pruned() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const FIRST: &[Reply] = &{
+        let mut replies = [MISSING; SURVEY + 2];
+        replies[SURVEY + 1] = Reply::Good;
+        replies
+    };
+    let (client, node) = node(SHORT, Script(FIRST, MISSING)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    for is_read in [false, true] {
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert_eq!(read.is_ok(), is_read, "{read:?}");
+    }
+    let error = client
+        .newest_pruned_since(CHAIN, mark, 0)
+        .await
+        .unwrap_err();
+    assert!(!error.is_chain_answer(), "{error}");
+    assert_eq!(node.reads.load(Ordering::SeqCst), FIRST.len());
+    let shown = error.public_message();
+    assert!(shown.contains("left out by mistake; repeat"), "{shown}");
+    // The node that had the state is gone. Users of the API have to know that waiting helps.
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    let shown = read.unwrap_err().public_message();
+    assert!(shown.contains("after at most 10 minutes"), "{shown}");
+    assert!(!shown.contains(PRUNED), "{shown}");
+}
+
+/// eRPC sends 429 if one of its nodes was rate limited, with the text of the others.
+#[tokio::test]
+async fn a_refused_range_is_narrowed_at_once_even_with_the_status_of_a_rate_limit() {
+    const RESULTS: &[Reply] = &[Reply::HttpRpc(
+        429,
+        -32005,
+        "query returned more than 10000 results",
+    )];
+    const RANGE: &[Reply] = &[Reply::HttpRpc(
+        429,
+        -32600,
+        "eth_getLogs is limited to a block range of 1000",
+    )];
+    const THROTTLED: &[Reply] = &[Reply::HttpRpc(429, -32005, "limit exceeded")];
+    for (refusal, narrows) in [(RESULTS, true), (RANGE, true), (THROTTLED, false)] {
+        let (client, node) = node(SHORT, Script(refusal, Reply::Good)).await;
+        let mut scan = LogScanRequest::new(CHAIN, 0, 1_999);
+        scan.initial_chunk_size = 2_000;
+        let logs = client.get_logs_adaptive(&scan).await;
+        assert!(logs.is_ok(), "{refusal:?}: {logs:?}");
+        let widths = node.batches.lock().await.clone();
+        assert_eq!(widths[0], 2_000, "{refusal:?}: {widths:?}");
+        assert_eq!(widths[1] < 2_000, narrows, "{refusal:?}: {widths:?}");
+        // Together the later queries cover the range.
+        assert!(
+            widths[1..].iter().sum::<usize>() >= 2_000,
+            "{refusal:?}: {widths:?}"
+        );
+    }
+}
+
+/// The reads that need the survey wait, so one question must not use up their time. A few more
+/// questions then replace it. If many got no reply, a slow node may have the state.
+#[tokio::test]
+async fn only_few_questions_of_a_survey_may_get_no_reply() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const LATE: Reply = Reply::Slow(Duration::from_secs(100));
+    const ONE: &[Reply] = &[MISSING, LATE];
+    const TWO: &[Reply] = &[MISSING, LATE, LATE];
+    const THREE: &[Reply] = &[MISSING, LATE, LATE, LATE];
+    // The node that has the state answers one of the additional questions, and then the read.
+    const FOUND: &[Reply] = &{
+        let mut replies = [MISSING; 2 * SURVEY];
+        replies[1] = LATE;
+        replies[2 * SURVEY - 1] = Reply::Good;
+        replies
+    };
+    let ask = async |first: &'static [Reply], later| {
+        let (client, node) = node(Duration::from_secs(12), Script(first, later)).await;
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        let is_pruned = read.map_err(|error| assert!(error.is_chain_answer(), "{error}"));
+        (is_pruned.is_err(), node.reads.load(Ordering::SeqCst))
+    };
+    let (one, two, three, found) = tokio::join!(
+        ask(ONE, MISSING),
+        ask(TWO, MISSING),
+        ask(THREE, MISSING),
+        ask(FOUND, Reply::Good)
+    );
+    assert_eq!(one, (true, 1 + SURVEY_IF_MIXED));
+    assert_eq!(two, (true, 1 + SURVEY_IF_MIXED));
+    // The read and all questions are repeated.
+    assert_eq!(three, (true, 1 + SURVEY + 1 + SURVEY_IF_MIXED));
+    assert!(!found.0, "{found:?}");
+}
+
+/// Each repeat of a read would need a survey otherwise. A load balancer may choose the node per
+/// connection, so the repeats must not keep theirs.
+#[tokio::test]
+async fn reads_share_that_a_survey_found_a_node_with_the_state() {
+    const AT_ONCE: usize = 4;
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        balance: Some(Reply::Good),
+        ..Node::default()
+    };
+    let (client, node) = client_of(node, Duration::from_secs(2)).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await
+        .unwrap_err();
+    assert!(!error.is_chain_answer(), "{error}");
+    let reads = node.reads.load(Ordering::SeqCst);
+    assert!(reads > 2, "{reads}");
+    assert_eq!(node.closing.load(Ordering::SeqCst), reads - 1);
+    assert!(node.checks.load(Ordering::SeqCst) <= AT_ONCE);
+}
+
+#[tokio::test]
+async fn analyses_that_end_together_share_the_last_check() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    let (client, node) = node(SHORT, Script(&[], MISSING)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    assert!(read.is_err());
+    let before = node.reads.load(Ordering::SeqCst);
+    let ends = (0..8).map(|_| client.newest_pruned_since(CHAIN, mark, 0));
+    for newest in futures_util::future::join_all(ends).await {
+        assert_eq!(newest.unwrap(), Some(7));
+    }
+    // The first check began before the others were asked for, so these share a second one.
+    assert_eq!(node.reads.load(Ordering::SeqCst), before + 2 * SURVEY);
+    // One that ends later needs a new check.
+    let newest = client.newest_pruned_since(CHAIN, mark, 0).await;
+    assert_eq!(newest.unwrap(), Some(7));
+    assert_eq!(node.reads.load(Ordering::SeqCst), before + 3 * SURVEY);
+}
+
+#[tokio::test]
+async fn a_withdrawn_verdict_only_concerns_analyses_of_such_blocks() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const FIRST: &[Reply] = &[MISSING; SURVEY + 1];
+    let (client, _) = node(SHORT, Script(FIRST, Reply::Good)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    for is_read in [false, true] {
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert_eq!(read.is_ok(), is_read, "{read:?}");
+    }
+    let concerned = client.newest_pruned_since(CHAIN, mark, 7).await;
+    assert!(concerned.is_err());
+    let other = client.newest_pruned_since(CHAIN, mark, 8).await;
+    assert_eq!(other.unwrap(), None);
 }

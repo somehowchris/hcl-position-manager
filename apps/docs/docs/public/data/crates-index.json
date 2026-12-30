@@ -596,8 +596,8 @@
         "consts": 64,
         "enums": 12,
         "functions": 54,
-        "structs": 67,
-        "traits": 0,
+        "structs": 79,
+        "traits": 2,
         "type_aliases": 1
       },
       "rustdoc_path": "/rustdoc/hpm_exex_indexer/index.html",
@@ -909,9 +909,9 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 13,
+        "consts": 14,
         "enums": 22,
-        "functions": 32,
+        "functions": 34,
         "structs": 54,
         "traits": 0,
         "type_aliases": 0
@@ -1123,25 +1123,25 @@
       ],
       "key_structs": [
         "AddressBytes",
+        "AddressBytesPodRkyv",
         "AeroV2SoA",
         "B256Bytes",
         "BalancerSoA",
         "BinPageStore",
         "BlockHeaderRecord",
-        "CarbonOrder",
-        "ClmmDelta",
-        "ClmmSoA",
-        "CurveCryptoSoA",
-        "CurveNgSoA",
-        "DiscreteBinSoA"
+        "Bytes16",
+        "Bytes2",
+        "Bytes4",
+        "Bytes8",
+        "CarbonOrder"
       ],
       "name": "hpm-pool-state",
       "public_api_counts": {
         "consts": 4,
         "enums": 19,
         "functions": 5,
-        "structs": 51,
-        "traits": 0,
+        "structs": 61,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_pool_state/index.html",
@@ -1343,12 +1343,12 @@
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
         "excerpt",
+        "hide_credentials",
         "is_log_limit_error",
         "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
-        "shortest_reply",
-        "validate_erpc_url"
+        "shortest_reply"
       ],
       "key_structs": [
         "AdaptiveRangeCursor",
@@ -1356,20 +1356,20 @@
         "ErpcClient",
         "ErpcConfig",
         "ErpcTelemetry",
+        "HeaderProbes",
         "KnownReplies",
         "LogScanRequest",
         "MulticallRequest",
         "MulticallResult",
         "PinnedGasQuote",
-        "PrefetchedStateBatch",
-        "SnapshotHeader"
+        "PrefetchedStateBatch"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 20,
         "enums": 6,
-        "functions": 12,
-        "structs": 12,
+        "functions": 13,
+        "structs": 14,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1402,8 +1402,8 @@
         "derive_holds",
         "earmark_chain_bounds",
         "earmark_key",
-        "final_key",
-        "is_open"
+        "fetch_simulation_prices",
+        "final_key"
       ],
       "key_structs": [
         "AccountingEvaluationInput",
@@ -1423,8 +1423,8 @@
       "public_api_counts": {
         "consts": 11,
         "enums": 8,
-        "functions": 21,
-        "structs": 25,
+        "functions": 23,
+        "structs": 26,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1561,6 +1561,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 6,
+  "first_party_pub_traits": 9,
   "schema_version": "1.0.0"
 }

@@ -19,7 +19,9 @@ use alloy_primitives::{Address, B256, U256, address, hex, keccak256};
 use alloy_sol_types::{SolCall, SolEvent};
 use hpm_domain::{AssetId, Chain, Known, UnavailableReason, UnknownReason};
 use hpm_indexer::abi_ext::univ2_ext;
-use hpm_indexer::history::fetch_canonical_block_pricing;
+use hpm_indexer::history::{
+    SIMULATION_PRICING_TIMEOUT, fetch_canonical_block_pricing, fetch_optional_block_pricing,
+};
 use hpm_indexer::{
     CacheOrigin, CheckpointCadence, HistoricalPricingTable, IndexerError, IndexerStore,
     UnansweredBalances, WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
@@ -125,7 +127,9 @@ impl Fault {
         if self.read.is_some_and(|wanted| read != Some(wanted))
             || self.block.is_some_and(|wanted| wanted != block)
         {
-            return None;
+            // A node that lacks a state lacks all older ones, and for every read.
+            let is_older = self.block.is_none_or(|newest| block <= newest);
+            return (self.is_pruned() && is_older).then_some(self.reply);
         }
         let _ = self.seen.fetch_add(1, Ordering::SeqCst);
         self.times
@@ -413,11 +417,17 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
     match request["method"].as_str().unwrap_or_default() {
         "eth_getBlockByNumber" => Ok(block_json(quantity(params.get(0)))),
         "eth_getLogs" => Ok(get_logs(&params[0])),
-        // Only the client's own question about the nodes asks for this account.
-        "eth_getBalance" if params[0] == json!(Address::ZERO) => match fault {
-            Some(fault) if fault.is_pruned() => Err(fault.reply),
-            _ => Ok(json!("0x0")),
-        },
+        // Only the client's own questions about the nodes ask for such accounts.
+        "eth_getBalance"
+            if params[0]
+                .as_str()
+                .is_some_and(|account| account.starts_with("0x000000000000000000000000")) =>
+        {
+            match fault {
+                Some(fault) if fault.is_pruned() => Err(fault.reply),
+                _ => Ok(json!("0x0")),
+            }
+        }
         "eth_getCode" if fault.is_none_or(|fault| fault.is_deployed) => Ok(json!("0x6001")),
         "eth_getCode" => Ok(json!("0x")),
         "eth_getBalance" => {
@@ -553,8 +563,6 @@ async fn serve(stream: TcpStream, fault: Option<Arc<Fault>>) -> std::io::Result<
 
 /// Starts a node with `fault` and returns a client that gives up soon only if that is the point.
 async fn node(fault: Option<Arc<Fault>>) -> ErpcClient {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let forever = fault
         .as_ref()
         .is_some_and(|f| f.times.load(Ordering::SeqCst) == usize::MAX);
@@ -563,6 +571,12 @@ async fn node(fault: Option<Arc<Fault>>) -> ErpcClient {
         .as_ref()
         .is_some_and(|f| matches!(f.reply, Reply::Hang));
     let timeout = Duration::from_secs(if hangs { 3 } else { 30 });
+    node_with(fault, window, timeout).await
+}
+
+async fn node_with(fault: Option<Arc<Fault>>, window: Duration, timeout: Duration) -> ErpcClient {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     let config = ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[CHAIN])
         .unwrap()
         .with_timeouts(timeout, timeout)
@@ -731,6 +745,11 @@ async fn a_history_on_a_pruned_node_still_finishes() {
             Known::Unknown(UnknownReason::MissingOraclePrice),
             "{name}"
         );
+
+        // One aggregate for each checkpoint, and no request for the native balance alone.
+        let fault = Fault::new(Some(Read::Balances), None, *reply, usize::MAX);
+        let _ = history(&registry, Some(Arc::clone(&fault))).await.unwrap();
+        assert_eq!(fault.seen.load(Ordering::SeqCst), 3, "{name}");
     }
 }
 
@@ -766,6 +785,44 @@ async fn boundary_prices_fail_without_an_answer_and_are_empty_without_state() {
         assert_eq!(
             report.ok().map(|report| report.total_quotes_resolved),
             answered.then_some(0)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_simulation_waits_a_bounded_time_for_its_prices() {
+    let registry = registry();
+    let base = AssetId::erc20(CHAIN, USDC);
+    let (_, low_participants) = NO_ANSWER[2];
+    for (reply, unanswered) in [
+        (None, false),
+        // The node answers that it has no price.
+        (Some(ANSWERS[0].1), false),
+        (Some(low_participants), true),
+        (Some(Reply::Hang), true),
+    ] {
+        let fault = reply.map(|reply| Fault::new(Some(Read::Prices), None, reply, usize::MAX));
+        // Longer than the limit, as in production.
+        let window = Duration::from_secs(20);
+        let client = node_with(fault, window, Duration::from_secs(30)).await;
+        let header = client
+            .fetch_snapshot_header(CHAIN, LAST.into())
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let prices = fetch_optional_block_pricing(&client, &registry, header, base, 6).await;
+        let waited = started.elapsed();
+        assert_eq!(prices.is_none(), unanswered, "{reply:?}");
+        let quotes = prices.map_or(0, |report| report.total_quotes_resolved);
+        assert_eq!(quotes == 0, reply.is_some(), "{reply:?}");
+        assert_eq!(
+            waited >= SIMULATION_PRICING_TIMEOUT,
+            unanswered,
+            "{reply:?}"
+        );
+        assert!(
+            waited < SIMULATION_PRICING_TIMEOUT + Duration::from_secs(1),
+            "{reply:?}: {waited:?}"
         );
     }
 }

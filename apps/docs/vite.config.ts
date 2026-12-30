@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
 import { vocs } from 'vocs/vite'
@@ -301,6 +302,11 @@ function getHighlighter() {
 `
 
 function docsAssetDietPlugin(): Plugin {
+  const manifest = new URL('../package.json', import.meta.resolve('vocs'))
+  const { version } = JSON.parse(readFileSync(manifest, 'utf8'))
+  if (version !== '2.14.1')
+    throw new Error(`hpm-docs-asset-diet: review the CodeToHtml transform for Vocs ${version}`)
+
   return {
     name: 'hpm-docs-asset-diet',
     enforce: 'pre',
@@ -343,11 +349,24 @@ function docsAssetDietPlugin(): Plugin {
         `
       }
       if (/\/vocs\/(?:dist|src)\/react\/internal\/CodeToHtml\.client\.(?:js|tsx)$/.test(cleanId)) {
+        const skeleton = 'return _jsx(Skeleton, { code: code });'
         const start = code.indexOf('let highlighterPromise;')
         const end = code.indexOf('const cache = new Map();')
-        if (start === -1 || end === -1 || end <= start)
+        const component = code.slice(0, start)
+        if (start === -1 || end <= start || !component.includes(skeleton))
           throw new Error(`hpm-docs-asset-diet: unexpected CodeToHtml.client structure in ${cleanId}`)
-        return `${code.slice(0, start)}${SLIM_CODE_TO_HTML_HIGHLIGHTER}\n${code.slice(end)}`
+
+        // Only OpenAPI requests supply both anchor arrays (even when empty).
+        // Keep Vocs's skeleton for responses, empty snippets and Twoslash hovers.
+        const pending = `
+          if (!shrinkIndent && lineAnchors && anchorRanges && code.trim())
+            return _jsx(PlainApiRequest, { code, lineAnchors, anchorRanges });
+          ${skeleton}
+        `
+        return `${component.replace(skeleton, pending)}
+          import { PlainApiRequest } from '/src/components/PlainApiRequest.tsx'
+          ${SLIM_CODE_TO_HTML_HIGHLIGHTER}
+          ${code.slice(end)}`
       }
     },
   }
