@@ -427,6 +427,27 @@ async fn limits_and_throttling_on_the_repeat_are_handled_as_usual() -> Check {
 }
 
 #[tokio::test]
+async fn recent_nodes_that_lack_the_block_do_not_hide_the_first_error() -> Check {
+    // From the third request on, an archive is down.
+    let gateway = gateway(|call| match (call.post, call.skips_recent) {
+        (_, false) => Err(two_pruned_voters()),
+        (2.., true) => Err(node_failure("ErrEndpointTransportFailure")),
+        _ => Ok(()),
+    })
+    .await?;
+    let (from, to) = (HEAD - 50_000, HEAD - 49_000);
+    let logs = gateway
+        .scan(from, to, 2_000)
+        .await
+        .map_err(|e| e.to_string())?;
+    expect("logs", &logs, &vec![from])?;
+    match gateway.scan(from, to, 2_000).await {
+        Err(error) if error.to_string().contains("ErrEndpointTransportFailure") => Ok(()),
+        other => Err(format!("the archive's failure is lost: {other:?}")),
+    }
+}
+
+#[tokio::test]
 async fn a_read_that_fails_without_recent_nodes_still_gets_the_usual_try() -> Check {
     // From the third request on, too few archives are left.
     let gateway = gateway(|call| match (call.post, call.skips_recent) {
@@ -512,10 +533,9 @@ async fn errors_that_no_other_node_can_cure_get_no_second_request() -> Check {
 /// The header leaves out nodes by name, so the shipped names have to say which nodes are pruned.
 #[test]
 fn shipped_gateways_call_exactly_their_pruned_nodes_recent() -> Check {
-    for config in [
-        include_str!("../../../infra/erpc/erpc.yaml"),
-        include_str!("../../../infra/k8s/base/03-erpc.yaml"),
-    ] {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in ["infra/erpc/erpc.yaml", "infra/k8s/base/03-erpc.yaml"] {
+        let config = std::fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
         let mut kept_blocks: BTreeMap<&str, Option<u64>> = BTreeMap::new();
         let mut node = "";
         for line in config.lines().map(str::trim) {

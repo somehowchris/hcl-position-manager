@@ -5984,10 +5984,19 @@ impl ErpcClient {
             let unit = LogWorkUnit {
                 windows: group.iter().map(|(window, _)| *window).collect(),
             };
-            match self
+            let mut repeat = self
                 .send_log_work_unit(chain, template, unit, route.other())
-                .await
+                .await;
+            // The scan sends an array again after a lost or incomplete reply. It never sees this
+            // one, so that happens here, once.
+            if let LogUnitOutcome::BatchDisconnected { windows }
+            | LogUnitOutcome::BatchIncomplete { windows } = repeat
             {
+                repeat = self
+                    .send_log_work_unit(chain, template, LogWorkUnit { windows }, route.other())
+                    .await;
+            }
+            match repeat {
                 LogUnitOutcome::Items { results, .. } => {
                     settled.extend(group.into_iter().zip(results).map(
                         |((window, first), (_, repeat))| {
@@ -6003,6 +6012,8 @@ impl ErpcClient {
                     }));
                 }
                 LogUnitOutcome::BatchUnsupported { .. }
+                | LogUnitOutcome::BatchDisconnected { .. }
+                | LogUnitOutcome::BatchIncomplete { .. }
                 | LogUnitOutcome::BatchPayloadLimit { .. }
                 | LogUnitOutcome::Fatal(_) => {
                     settled.extend(

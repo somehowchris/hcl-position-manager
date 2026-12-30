@@ -6933,7 +6933,7 @@ mod desired_state {
         // - Without `recovery_bundle`, fails closed without sending.
         // - With `Some(&bundle)`, atomically binds `repl_tx1` onto `fx_crashed.store`, sends, and settles!
         {
-            let (broadcaster, fx_crashed, tx0_hash) = setup_crashed_stage("resume").await;
+            let (broadcaster, fx_crashed, tx0_hash) = Box::pin(setup_crashed_stage("resume")).await;
             let sends_before = state.send_calls.load(Ordering::SeqCst);
             let err_no_bundle = broadcaster
                 .resume_pending_broadcast(exec_id, 1, Some(&fx_crashed.store), None, now + 4)
@@ -7005,7 +7005,8 @@ mod desired_state {
 
         // Case 2: Crash recovery via idempotent retry of `replace_unconfirmed_entry` with same `repl_tx1`!
         {
-            let (broadcaster, fx_crashed, _tx0_hash) = setup_crashed_stage("retry_same").await;
+            let (broadcaster, fx_crashed, _tx0_hash) =
+                Box::pin(setup_crashed_stage("retry_same")).await;
             state.receipts_by_tx.lock().await.clear();
             let retried = broadcaster
                 .replace_unconfirmed_entry(
@@ -7035,7 +7036,8 @@ mod desired_state {
 
         // Case 3: Crash recovery via escalated retry of `replace_unconfirmed_entry` with higher `repl_tx2`!
         {
-            let (broadcaster, fx_crashed, tx0_hash) = setup_crashed_stage("retry_higher").await;
+            let (broadcaster, fx_crashed, tx0_hash) =
+                Box::pin(setup_crashed_stage("retry_higher")).await;
             state.receipts_by_tx.lock().await.clear();
             let escalated = broadcaster
                 .replace_unconfirmed_entry(
