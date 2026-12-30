@@ -2415,6 +2415,30 @@ fn state_store_release_batch_reports_errors_in_op_order() {
 }
 
 #[test]
+fn state_store_release_batch_stops_at_the_first_policy_refusal() {
+    let (fixture, run) = release_fixture(6, 1);
+    // A later target would fail conservation if the scan planned past the refusal.
+    let mut later = earmark_of(&fixture.open(), &earmark_key_of(run_id(1), 0, 5, 0));
+    later.spent.push(spend(run, 0, PLAN_BLOCK + 2, 1_001));
+    overwrite_earmark(&fixture, &later.key, &later);
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let mut policy = policy(policy_id(1), &[10_000]);
+    policy.sources = vec![vault(4)];
+    let desired = BTreeMap::from([("compound".to_owned(), policy)]);
+    let ops = [0, 1, 2, 3, 4, 5].map(detach);
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SourceStillAttached,
+            ..
+        })
+    ));
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), before);
+}
+
+#[test]
 fn state_store_release_batch_ignores_stale_active_index_entries() {
     let (fixture, run) = release_fixture(4, 1);
     let store = fixture.open();
