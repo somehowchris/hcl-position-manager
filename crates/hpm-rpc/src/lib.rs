@@ -39,5 +39,5 @@ pub use multicall::{
 };
 pub use types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
-    RpcError, SnapshotHeader,
+    RpcError, SnapshotHeader, is_idempotent_read_method,
 };

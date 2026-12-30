@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use hpm_domain::Chain;
@@ -52,12 +53,61 @@ const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default linear retry backoff base per upstream attempt (`400ms * attempt`, 5 retries = 6s total).
 const DEFAULT_RELAY_RETRY_BASE: Duration = Duration::from_millis(400);
+/// Most repeats after cut-off replies that the reads of one relay can have in hand.
+const MAX_CUT_OFF_REPEATS: u32 = 10;
 /// Upper bound on retained per-connection read/write buffer capacity after large RPC bursts.
 const MAX_PERSISTENT_BUF_CAPACITY: usize = 64 * 1024;
 
 #[inline]
 const fn relay_retry_backoff(base: Duration, attempt: u32) -> Duration {
     base.saturating_mul(attempt)
+}
+
+/// Wait after the `attempt`th reply was cut off. A lost connection is not a busy node, so the first
+/// repeat follows at once, and each further one waits 25 ms longer.
+fn cut_off_backoff(base: Duration, attempt: u32) -> Duration {
+    relay_retry_backoff(
+        base.checked_div(16).unwrap_or_default(),
+        attempt.saturating_sub(1),
+    )
+}
+
+/// How often the relay sends a read before it passes on the failure.
+const MAX_READ_ATTEMPTS: u32 = 6;
+
+/// Repeats that the reads of one relay may still make after cut-off replies.
+///
+/// `hpm-rpc` turns one lost reply into hundreds of small reads, or into a missing value, so a
+/// repeat is worth it. On a node that stays bad every read would repeat in vain. All reads
+/// therefore draw on one allowance that only successful replies refill: without them, a relay makes
+/// at most [`MAX_CUT_OFF_REPEATS`] more requests than if it never repeated a cut-off one.
+struct CutOffRepeats(AtomicU32);
+
+impl CutOffRepeats {
+    /// One repeat, so that the first reply may get lost but a node that is bad from the start
+    /// fails about as soon as without repeats.
+    const fn new() -> Self {
+        Self(AtomicU32::new(1))
+    }
+
+    /// Takes one repeat, if any is left.
+    fn take(&self) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Two repeats per successful reply keep up with a node that loses every other reply.
+    fn refill(&self) {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                (left < MAX_CUT_OFF_REPEATS)
+                    .then(|| left.saturating_add(2).min(MAX_CUT_OFF_REPEATS))
+            });
+    }
 }
 
 /// Managed strictly RPC-only [`ErpcClient`] paired with an optional embedded loopback relay task
@@ -406,6 +456,7 @@ async fn spawn_loopback_rpc_relay(
     );
 
     let upstream_arc = Arc::new(upstream);
+    let repeats = Arc::new(CutOffRepeats::new());
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -420,8 +471,11 @@ async fn spawn_loopback_rpc_relay(
                     };
                     let http_conn = Arc::clone(&http);
                     let upstream_conn = Arc::clone(&upstream_arc);
+                    let repeats_conn = Arc::clone(&repeats);
                     tokio::spawn(async move {
-                        let _ = handle_relay_connection(stream, http_conn, upstream_conn).await;
+                        let _ =
+                            handle_relay_connection(stream, http_conn, upstream_conn, repeats_conn)
+                                .await;
                     });
                 }
             }
@@ -435,20 +489,23 @@ async fn handle_relay_connection(
     stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
     upstream: Arc<Url>,
+    repeats: Arc<CutOffRepeats>,
 ) -> Result<(), std::io::Error> {
-    handle_relay_connection_with_timeout(stream, http, upstream, RELAY_IDLE_TIMEOUT).await
+    handle_relay_connection_with_timeout(stream, http, upstream, repeats, RELAY_IDLE_TIMEOUT).await
 }
 
 async fn handle_relay_connection_with_timeout(
     stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
     upstream: Arc<Url>,
+    repeats: Arc<CutOffRepeats>,
     idle_timeout: Duration,
 ) -> Result<(), std::io::Error> {
     handle_relay_connection_with_config(
         stream,
         http,
         upstream,
+        repeats,
         idle_timeout,
         DEFAULT_RELAY_RETRY_BASE,
     )
@@ -459,6 +516,7 @@ async fn handle_relay_connection_with_config(
     mut stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
     upstream: Arc<Url>,
+    repeats: Arc<CutOffRepeats>,
     idle_timeout: Duration,
     retry_backoff_base: Duration,
 ) -> Result<(), std::io::Error> {
@@ -493,12 +551,9 @@ async fn handle_relay_connection_with_config(
                 RelayReadOutcome::Closed => break,
             };
 
-        // JSON can escape the letters of a method name. No read of ours has an escape, so any
-        // backslash counts as a broadcast rather than being decoded.
-        let is_broadcast =
-            body_looks_like_send_raw_tx(body.as_ref()) || body.as_ref().contains(&b'\\');
-        let max_attempts: u32 = if is_broadcast { 1 } else { 6 };
         let mut attempt: u32 = 0;
+        // Whether an earlier attempt of this request ended in a cut-off reply.
+        let mut was_cut_off = false;
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
@@ -509,52 +564,51 @@ async fn handle_relay_connection_with_config(
                 .send()
                 .await;
 
-            match send_res {
+            let (reply, wait) = match send_res {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
-                    let bytes = resp.bytes().await.unwrap_or_default();
-                    let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
-                    let retryable_body =
-                        !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
-                    if (retryable_status || retryable_body) && attempt < max_attempts {
-                        let backoff = relay_retry_backoff(retry_backoff_base, attempt);
-                        if !backoff.is_zero() {
-                            tokio::time::sleep(backoff).await;
+                    let (bytes, outcome) = read_reply(resp).await;
+                    let wait = match outcome {
+                        ReplyOutcome::Success => {
+                            repeats.refill();
+                            None
                         }
-                        continue;
-                    }
-                    break (code, bytes);
+                        ReplyOutcome::Final => None,
+                        ReplyOutcome::Throttled => {
+                            Some(relay_retry_backoff(retry_backoff_base, attempt))
+                        }
+                        ReplyOutcome::CutOff => {
+                            was_cut_off = true;
+                            Some(cut_off_backoff(retry_backoff_base, attempt))
+                        }
+                    };
+                    ((code, bytes), wait)
                 }
                 Err(err) => {
-                    if attempt < max_attempts {
-                        let backoff = relay_retry_backoff(retry_backoff_base, attempt);
-                        if !backoff.is_zero() {
-                            tokio::time::sleep(backoff).await;
-                        }
-                        continue;
-                    }
                     let sanitized = format!("{}", err.without_url());
                     let err_json = build_relay_error_json(upstream.as_ref(), &sanitized);
-                    break (502u16, bytes::Bytes::from(err_json));
+                    let wait = relay_retry_backoff(retry_backoff_base, attempt);
+                    ((502u16, bytes::Bytes::from(err_json)), Some(wait))
                 }
+            };
+            let Some(wait) = wait.filter(|_| {
+                attempt < MAX_READ_ATTEMPTS
+                    && is_read_only(body.as_ref())
+                    && (!was_cut_off || repeats.take())
+            }) else {
+                break reply;
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
             }
         };
 
-        let reason = match status_code {
-            200 => "OK",
-            400 => "Bad Request",
-            413 => "Payload Too Large",
-            429 => "Too Many Requests",
-            502 => "Bad Gateway",
-            503 => "Service Unavailable",
-            _ => "Error",
-        };
         let conn_header = if keep_alive { "keep-alive" } else { "close" };
         write_combined_http_response(
             &mut stream,
             &mut write_buf,
             status_code,
-            reason,
+            reason_phrase(status_code),
             conn_header,
             resp_bytes.as_ref(),
         )
@@ -568,6 +622,106 @@ async fn handle_relay_connection_with_config(
     }
 
     Ok(())
+}
+
+const fn reason_phrase(status_code: u16) -> &'static str {
+    match status_code {
+        200 => "OK",
+        400 => "Bad Request",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// Whether repeating the request in `body` does no harm: each of its methods is on the read-only
+/// list of `hpm-rpc`. JSON can escape the letters of a name, and no read of ours has an escape, so
+/// a request with a backslash is sent once, like one that cannot be read.
+fn is_read_only(body: &[u8]) -> bool {
+    use hpm_rpc::is_idempotent_read_method;
+
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        method: &'a str,
+    }
+    if body.contains(&b'\\') {
+        return false;
+    }
+    if body.trim_ascii_start().first() == Some(&b'[') {
+        serde_json::from_slice::<Vec<Call<'_>>>(body).is_ok_and(|calls| {
+            calls
+                .iter()
+                .all(|call| is_idempotent_read_method(call.method))
+        })
+    } else {
+        serde_json::from_slice::<Call<'_>>(body)
+            .is_ok_and(|call| is_idempotent_read_method(call.method))
+    }
+}
+
+/// What a reply means for the next attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyOutcome {
+    /// 2xx, complete and not throttled.
+    Success,
+    /// The upstream was busy and may answer later.
+    Throttled,
+    /// The connection was lost before the end of a 2xx reply.
+    CutOff,
+    /// Passed on as it is. This includes a reply that ran into the time limit, which it would do
+    /// again after the caller has given up.
+    Final,
+}
+
+/// Reads the body of `resp`. If the connection fails before an announced end, the caller gets an
+/// empty body; what has arrived only tells whether the upstream was busy.
+async fn read_reply(mut resp: reqwest::Response) -> (bytes::Bytes, ReplyOutcome) {
+    let status = resp.status();
+    let busy = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+    // Only the end of the connection ends such a body, so losing it looks like a regular end.
+    let unsized_body = resp.version() <= reqwest::Version::HTTP_11
+        && !matches!(status.as_u16(), 204 | 205)
+        && !resp.headers().contains_key("content-length")
+        && !resp.headers().contains_key("transfer-encoding");
+    // The relay asks for no compression, so it cannot tell where such a body should end.
+    let encoded = resp.headers().contains_key("content-encoding");
+    let (body, failure) = read_body(&mut resp).await;
+    let outcome = match &failure {
+        _ if busy => ReplyOutcome::Throttled,
+        Some(err) if encoded || err.is_timeout() => ReplyOutcome::Final,
+        _ if body_looks_like_rate_limit(&body) => ReplyOutcome::Throttled,
+        _ if !status.is_success() => ReplyOutcome::Final,
+        Some(_) => ReplyOutcome::CutOff,
+        None if unsized_body && !encoded && is_cut_off_json(&body) => ReplyOutcome::CutOff,
+        None => ReplyOutcome::Success,
+    };
+    if failure.is_some() {
+        return (bytes::Bytes::new(), outcome);
+    }
+    (body, outcome)
+}
+
+/// The body of `resp` as far as it arrived, and the error that ended it early.
+async fn read_body(resp: &mut reqwest::Response) -> (bytes::Bytes, Option<reqwest::Error>) {
+    let mut chunks = Vec::new();
+    let failure = loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => chunks.push(chunk),
+            Ok(None) => break None,
+            Err(err) => break Some(err),
+        }
+    };
+    let body = match chunks.as_slice() {
+        [_, _, ..] => bytes::Bytes::from(chunks.concat()),
+        _ => chunks.pop().unwrap_or_default(),
+    };
+    (body, failure)
+}
+
+fn is_cut_off_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err_and(|err| err.is_eof())
 }
 
 async fn write_combined_http_response(
@@ -596,35 +750,6 @@ async fn write_combined_http_response(
         stream.write_all(write_buf).await?;
     }
     stream.flush().await
-}
-
-/// Fast branchless check for whether a JSON-RPC request body contains a state-mutating broadcast
-/// method (`eth_sendRawTransaction` or `eth_sendTransaction`) that must never be auto-retried.
-///
-/// Auto-vectorizes to an adjacent-byte `_s` reduction across the body with zero heap allocations
-/// and zero UTF-8 validation passes, falling back to exact byte-window matching only on `_s` hits.
-fn body_looks_like_send_raw_tx(body: &[u8]) -> bool {
-    let Some((_, init)) = body.split_last() else {
-        return false;
-    };
-    let Some((_, shifted)) = body.split_first() else {
-        return false;
-    };
-    let mut acc = 0u8;
-    for (&c, &n) in init.iter().zip(shifted.iter()) {
-        acc |= u8::from(c == b'_') & u8::from(n == b's');
-    }
-    if acc == 0 {
-        return false;
-    }
-    body_looks_like_send_raw_tx_slow(body)
-}
-
-#[cold]
-#[inline(never)]
-fn body_looks_like_send_raw_tx_slow(body: &[u8]) -> bool {
-    body.windows(22).any(|w| w == b"eth_sendRawTransaction")
-        || body.windows(19).any(|w| w == b"eth_sendTransaction")
 }
 
 /// Whether a reply has a `result`. Its content is skipped, never searched or copied.
@@ -1354,6 +1479,7 @@ mod tests {
                 .map_err(|e| format!("build client: {e}"))?,
         );
         let upstream_arc = std::sync::Arc::new(upstream);
+        let repeats = std::sync::Arc::new(super::CutOffRepeats::new());
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
         tokio::spawn(async move {
@@ -1365,11 +1491,13 @@ mod tests {
                         let _ = relay_accepts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let http_c = std::sync::Arc::clone(&http);
                         let up_c = std::sync::Arc::clone(&upstream_arc);
+                        let repeats_c = std::sync::Arc::clone(&repeats);
                         tokio::spawn(async move {
                             let _ = super::handle_relay_connection_with_config(
                                 stream,
                                 http_c,
                                 up_c,
+                                repeats_c,
                                 idle_timeout,
                                 retry_backoff_base,
                             )
@@ -1388,6 +1516,55 @@ mod tests {
         request: &'static str,
         wire: String,
     ) -> Result<(String, usize), String> {
+        let (mut replies, hits) = relay_to_scripted_upstream(vec![request], vec![wire]).await?;
+        Ok((replies.pop().unwrap_or_default(), hits))
+    }
+
+    /// As [`relay_to_fixed_upstream`], but relays `requests` one after another, and the upstream
+    /// writes one of `wires` per request it gets, repeating the last.
+    async fn relay_to_scripted_upstream(
+        requests: Vec<&'static str>,
+        wires: Vec<String>,
+    ) -> Result<(Vec<String>, usize), String> {
+        let (upstream, hits) = spawn_scripted_upstream(wires).await?;
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle = std::time::Duration::from_secs(60);
+        let (port, stop) = spawn_instrumented_relay_with_retry_base(
+            upstream,
+            idle,
+            std::time::Duration::ZERO,
+            accepts,
+        )
+        .await?;
+        let client = reqwest::Client::new();
+        let mut replies = Vec::new();
+        for request in requests {
+            replies.push(post(&client, &format!("http://127.0.0.1:{port}"), request).await?);
+        }
+        let _ = stop.send(());
+        Ok((replies, hits.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    async fn post(
+        client: &reqwest::Client,
+        relay: &str,
+        request: &'static str,
+    ) -> Result<String, String> {
+        client
+            .post(format!("{relay}/main/evm/1"))
+            .body(request)
+            .send()
+            .await
+            .map_err(|e| format!("send: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("read: {e}"))
+    }
+
+    /// Writes one of `wires` per request, repeating the last, and counts the requests.
+    async fn spawn_scripted_upstream(
+        wires: Vec<String>,
+    ) -> Result<(url::Url, std::sync::Arc<std::sync::atomic::AtomicUsize>), String> {
         use tokio::io::AsyncWriteExt as _;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1406,33 +1583,267 @@ mod tests {
                 )
                 .await;
                 if matches!(got, Ok(super::RelayReadOutcome::Request { .. })) {
-                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = stream.write_all(wire.as_bytes()).await;
+                    let nth = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let wire = wires.get(nth).or_else(|| wires.last());
+                    let _ = stream
+                        .write_all(wire.map_or(&[][..], |w| w.as_bytes()))
+                        .await;
                     let _ = stream.shutdown().await;
                 }
             }
         });
         let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
-        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let idle = std::time::Duration::from_secs(60);
-        let (port, stop) = spawn_instrumented_relay_with_retry_base(
-            upstream,
-            idle,
-            std::time::Duration::ZERO,
-            accepts,
+        Ok((upstream, hits))
+    }
+
+    const READ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+    const ANSWER: &str = r#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#;
+
+    /// Requests that must never be repeated.
+    const NOT_READS: [&str; 10] = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02"]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendTransaction","params":[{}]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{}]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{}]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"custom_unknown","params":["eth_call"]}"#,
+        // An escape could hide the name of a method that sends.
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":["\n"]}"#,
+        r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"eth_sendRawTransaction","params":["0x02"]}]"#,
+        r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"custom_unknown"}]"#,
+        r#"{"jsonrpc":"2.0","id":1,"params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":["#,
+    ];
+
+    fn complete(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         )
-        .await?;
-        let reply = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{port}/main/evm/1"))
-            .body(request)
+    }
+
+    /// Announces [`ANSWER`], but the connection ends after half of it.
+    fn cut_off() -> String {
+        complete(ANSWER).replace(r#""result":"0x10"}"#, "")
+    }
+
+    #[tokio::test]
+    async fn a_read_is_repeated_when_its_reply_is_cut_off() -> Result<(), String> {
+        let unsized_reply = |body: &str| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+        for cut in [
+            cut_off(),
+            unsized_reply(""),
+            unsized_reply(r#"[{"jsonrpc":"2.0","id":1,"result":"0x10"}"#),
+            String::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"jso\r\n"),
+        ] {
+            let wires = vec![cut.clone(), complete(ANSWER)];
+            let got = relay_to_scripted_upstream(vec![READ], wires).await?;
+            if got != (vec![String::from(ANSWER)], 2) {
+                return Err(format!("{cut:?}: {got:?}"));
+            }
+        }
+        // Complete replies are passed on, whatever they contain.
+        for body in [ANSWER, "<html>no JSON</html>", r#"{"jsonrpc":"2.0",}"#] {
+            for wire in [complete(body), unsized_reply(body)] {
+                let got = relay_to_fixed_upstream(READ, wire.clone()).await?;
+                if got != (String::from(body), 1) {
+                    return Err(format!("{wire:?}: {got:?}"));
+                }
+            }
+        }
+        // So are complete replies without a body, and compressed ones, which nobody asked for.
+        let gzip = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n";
+        for wire in [
+            complete(""),
+            String::from("HTTP/1.1 204 No Content\r\n\r\n"),
+            format!("{gzip}\r\n"),
+            format!("{gzip}Content-Length: 9\r\n\r\n"),
+        ] {
+            let got = relay_to_fixed_upstream(READ, wire.clone()).await?;
+            if got != (String::new(), 1) {
+                return Err(format!("{wire:?}: {got:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_reads_are_repeated_whatever_went_wrong() -> Result<(), String> {
+        let busy = reply_with_error(-32005, "rate limit");
+        for request in NOT_READS {
+            for lost in [
+                String::new(),
+                String::from("HTTP/1.1 200 OK\r\nConte"),
+                cut_off(),
+                String::from("HTTP/1.1 200 OK\r\n\r\n{"),
+                complete(&busy),
+                String::from("HTTP/1.1 503 Busy\r\nContent-Length: 9\r\n\r\nbusy"),
+            ] {
+                // The reads before it leave a full allowance.
+                let mut requests = vec![READ; 10];
+                requests.push(request);
+                let mut wires = vec![complete(ANSWER); 10];
+                wires.push(lost.clone());
+                let (_, hits) = relay_to_scripted_upstream(requests, wires).await?;
+                if hits != 11 {
+                    return Err(format!("{request} sent {} times after {lost:?}", hits - 10));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_share_an_allowance_that_only_successful_replies_refill() -> Result<(), String> {
+        // Bad from the start, after one reply, and after enough replies for a full allowance.
+        for (good, repeats) in [(0, 1), (1, 3), (30, 10)] {
+            let mut wires = vec![complete(ANSWER); good];
+            wires.push(cut_off());
+            let (replies, hits) = relay_to_scripted_upstream(vec![READ; good + 40], wires).await?;
+            if hits != good + 40 + repeats {
+                return Err(format!("{hits} requests after {good} good replies"));
+            }
+            // Without a repeat left, the caller gets the empty reply that it always got.
+            if replies.iter().skip(good).any(|reply| !reply.is_empty()) {
+                return Err(format!("{replies:?}"));
+            }
+        }
+        // An error reply that is cut off, or a request to slow down, refills nothing.
+        let busy = reply_with_error(-32005, "rate limit");
+        for (useless, attempts) in [
+            (cut_off().replace("200 OK", "500 Internal Server Error"), 1),
+            (
+                complete(ANSWER).replace("200 OK", "500 Internal Server Error"),
+                1,
+            ),
+            (complete(&busy), 6),
+        ] {
+            let mut wires = vec![useless; 12];
+            wires.push(cut_off());
+            let (_, hits) = relay_to_scripted_upstream(vec![READ; 32], wires).await?;
+            if hits != 12 + (32 - 12 / attempts) + 1 {
+                return Err(format!("{hits} requests, {attempts} per useless reply"));
+            }
+        }
+        // Every other reply is lost, and still every read is answered.
+        let wires = vec![[cut_off(), complete(ANSWER)]; 50].concat();
+        let (replies, hits) = relay_to_scripted_upstream(vec![READ; 50], wires).await?;
+        if hits != 100 || replies.iter().any(|reply| reply != ANSWER) {
+            return Err(format!("{hits} requests: {replies:?}"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_throttle_message_counts_as_throttling() -> Result<(), String> {
+        let busy = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit"#;
+        for cut in [
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{busy}"),
+            format!("HTTP/1.1 200 OK\r\n\r\n{busy}"),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{busy}\r\n",
+                busy.len()
+            ),
+        ] {
+            // Five repeats, though the allowance for cut-off replies has only one.
+            let mut wires = vec![cut.clone(); 5];
+            wires.push(complete(ANSWER));
+            let got = relay_to_scripted_upstream(vec![READ], wires).await?;
+            if got != (vec![String::from(ANSWER)], 6) {
+                return Err(format!("{cut:?}: {got:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn after_a_cut_off_reply_every_repeat_draws_on_the_allowance() -> Result<(), String> {
+        let busy = complete(&reply_with_error(-32005, "rate limit"));
+        let unavailable = String::from("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+        for failure in [String::new(), busy, unavailable] {
+            // One repeat is left at the start; ten good replies leave enough for all attempts.
+            for (good, attempts) in [(0, 2), (10, 6)] {
+                let mut wires = vec![complete(ANSWER); good];
+                wires.extend([cut_off(), failure.clone()]);
+                let (_, hits) = relay_to_scripted_upstream(vec![READ; good + 1], wires).await?;
+                if hits != good + attempts {
+                    return Err(format!("{hits} requests, {good} good, then {failure:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_connections_share_one_allowance() -> Result<(), String> {
+        let mut wires = vec![complete(ANSWER); 10];
+        wires.push(cut_off());
+        let (upstream, hits) = spawn_scripted_upstream(wires).await?;
+        let (relay, _stop) = super::spawn_loopback_rpc_relay(upstream)
+            .await
+            .map_err(|e| format!("relay: {e}"))?;
+        for _ in 0..10 {
+            post(&reqwest::Client::new(), &relay, READ).await?;
+        }
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            // Its own client, and so its own connection.
+            let relay = relay.clone();
+            reads.spawn(async move { post(&reqwest::Client::new(), &relay, READ).await });
+        }
+        while let Some(reply) = reads.join_next().await {
+            let reply = reply.map_err(|e| format!("join: {e}"))??;
+            if !reply.is_empty() {
+                return Err(reply);
+            }
+        }
+        let hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+        if hits != 10 + 20 + 10 {
+            return Err(format!("{hits} requests"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_read_gets_six_attempts() -> Result<(), String> {
+        // Its replies are always lost, while those of the reads around it are not.
+        let mut wires = vec![complete(ANSWER); 10];
+        wires.extend(vec![cut_off(); 6]);
+        wires.push(complete(ANSWER));
+        let (replies, hits) = relay_to_scripted_upstream(vec![READ; 12], wires).await?;
+        let lost: Vec<_> = (0..12)
+            .filter(|&nth| replies.get(nth).is_none_or(String::is_empty))
+            .collect();
+        if hits != 17 || lost != [10] {
+            return Err(format!("{hits} requests: {replies:?}"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_runs_into_the_time_limit_is_not_cut_off() -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let (_open, hung) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(cut_off().as_bytes()).await;
+                let _ = hung.await;
+            }
+        });
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}"))
+            .timeout(std::time::Duration::from_millis(500))
             .send()
             .await
-            .map_err(|e| format!("send: {e}"))?
-            .text()
-            .await
-            .map_err(|e| format!("read: {e}"))?;
-        let _ = stop.send(());
-        Ok((reply, hits.load(std::sync::atomic::Ordering::SeqCst)))
+            .map_err(|e| format!("send: {e}"))?;
+        match super::read_reply(resp).await {
+            (body, super::ReplyOutcome::Final) if body.is_empty() => Ok(()),
+            got => Err(format!("{got:?}")),
+        }
     }
 
     #[test]
@@ -1443,6 +1854,12 @@ mod tests {
             })
             .collect();
         assert_eq!(schedule, vec![400, 800, 1200, 1600, 2000]);
+        let after_cut_offs: Vec<u128> = (1u32..=5)
+            .map(|attempt| {
+                super::cut_off_backoff(super::DEFAULT_RELAY_RETRY_BASE, attempt).as_millis()
+            })
+            .collect();
+        assert_eq!(after_cut_offs, vec![0, 25, 50, 75, 100]);
         assert_eq!(
             super::relay_retry_backoff(std::time::Duration::ZERO, 5),
             std::time::Duration::ZERO
@@ -1860,50 +2277,42 @@ mod tests {
     }
 
     #[test]
-    fn swar_send_raw_tx_matches_reference_across_chunk_boundaries() -> Result<(), String> {
-        let bad_utf8_send: Vec<u8> = [
-            [0xFFu8, 0xFE].as_slice(),
-            b"eth_sendRawTransaction",
-            [0x80u8].as_slice(),
-        ]
-        .concat();
-        let bad_utf8_logs: Vec<u8> = [
-            [0xFFu8, 0xFE].as_slice(),
-            b"eth_getLogs",
-            [0x80u8].as_slice(),
-        ]
-        .concat();
-        let cases: &[(&[u8], bool)] = &[
-            (b"", false),
-            (b"_", false),
-            (b"eth_call", false),
-            (b"eth_sendRawTransaction", true),
-            (b"eth_sendTransaction", true),
-            (
-                b"{\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x02\"]}",
-                true,
-            ),
-            (
-                b"{\"method\":\"eth_sendTransaction\",\"params\":[{}]}",
-                true,
-            ),
-            (b"{\"method\":\"eth_sendRawTransactio\"}", false),
-            (bad_utf8_send.as_slice(), true),
-            (bad_utf8_logs.as_slice(), false),
-        ];
-
-        for &(sample, want) in cases {
-            for pad in 0..=40usize {
-                let mut padded = vec![b'a'; pad];
-                padded.extend_from_slice(sample);
-                let got = super::body_looks_like_send_raw_tx(&padded);
-                if got != want {
-                    return Err(format!(
-                        "send_raw_tx mismatch at pad={pad}: got={got} want={want}"
-                    ));
-                }
-            }
+    fn only_known_reads_may_be_repeated() {
+        // Every method that hpm reads with through the relay. The exception, `eth_createAccessList`,
+        // is not on the list of hpm-rpc: simulations use it as a hint and do without.
+        for method in [
+            "eth_blockNumber",
+            "eth_call",
+            "eth_chainId",
+            "eth_feeHistory",
+            "eth_getBalance",
+            "eth_getBlockByHash",
+            "eth_getBlockByNumber",
+            "eth_getCode",
+            "eth_getLogs",
+            "eth_getStorageAt",
+            "eth_getTransactionCount",
+            "eth_getTransactionReceipt",
+            "eth_maxPriorityFeePerGas",
+        ] {
+            let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+            assert!(super::is_read_only(call.as_bytes()), "{method}");
+            let batch = format!(" [{call},{READ}]");
+            assert!(super::is_read_only(batch.as_bytes()), "{method} in a batch");
         }
-        Ok(())
+        for request in NOT_READS.map(str::as_bytes).into_iter().chain([
+            &b""[..],
+            b"[",
+            b"\xFF",
+            br#"{"id":1}"#,
+            br#"{"id":1,"method":7}"#,
+            br#"{"id":1,"method":"eth_call","method":"eth_sendRawTransaction"}"#,
+        ]) {
+            assert!(
+                !super::is_read_only(request),
+                "{}",
+                String::from_utf8_lossy(request)
+            );
+        }
     }
 }

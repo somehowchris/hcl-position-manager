@@ -439,11 +439,12 @@ pub(crate) enum TransientRetryKind {
     BackedOff,
 }
 
-/// Closed allowlist of strictly idempotent read-only JSON-RPC methods eligible for bounded
-/// transport-fault retry. State-mutating methods (such as `eth_sendRawTransaction` and
-/// `eth_sendTransaction`) and unknown methods always return `false`.
+/// Closed allowlist of strictly idempotent read-only JSON-RPC methods.
+///
+/// Only these are eligible for bounded transport-fault retry. State-mutating methods (such as
+/// `eth_sendRawTransaction` and `eth_sendTransaction`) and unknown methods always return `false`.
 #[must_use]
-pub(crate) fn is_idempotent_read_method(method: &str) -> bool {
+pub fn is_idempotent_read_method(method: &str) -> bool {
     matches!(
         method,
         "eth_blockNumber"
