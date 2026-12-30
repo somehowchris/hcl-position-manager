@@ -272,19 +272,18 @@ pub async fn post_compile(
                 )
             },
         );
-    if let Some(ref key) = cache_key
-        && let Some(cached) = state.get_cached_compile(key)
-    {
-        let maybe_bytes = if req.render_miette {
+    let cached_body = || {
+        let cached = state.get_cached_compile(cache_key.as_ref()?)?;
+        if req.render_miette {
             cached.miette_json_bytes()
         } else {
             Some(Bytes::clone(&cached.response_no_miette_json))
-        };
-        if let Some(bytes) = maybe_bytes {
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            state.metrics().record_hcl_compile(elapsed_us);
-            return Ok(json_bytes_ok_response(bytes));
         }
+    };
+    if let Some(bytes) = cached_body() {
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        state.metrics().record_hcl_compile(elapsed_us);
+        return Ok(json_bytes_ok_response(bytes));
     }
 
     let permit = state
@@ -296,18 +295,23 @@ pub async fn post_compile(
             instance: String::from(instance.as_str()),
             trace_id: String::from(trace_id.as_str()),
         })?;
-    let worker_state = state.share();
-    let body_bytes = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        compile_and_cache_json(&worker_state, cache_key, req, mode)
-    })
-    .await
-    .map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail: format!("HCL compilation worker failed: {err}"),
-        instance,
-        trace_id,
-    })?;
+    // A worker may have populated this entry while we waited for a CPU slot.
+    let body_bytes = if let Some(bytes) = cached_body() {
+        bytes
+    } else {
+        let worker_state = state.share();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            compile_and_cache_json(&worker_state, cache_key, req, mode)
+        })
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: format!("HCL compilation worker failed: {err}"),
+            instance,
+            trace_id,
+        })?
+    };
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
@@ -6334,6 +6338,56 @@ withdraw "w{i}" {{
                     first = Some(body);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_compile_reuses_the_requested_response_after_admission() {
+        use futures_util::FutureExt as _;
+
+        for render_miette in [false, true] {
+            let state = build_compile_cache_test_state(
+                "unit-cache-queue-token-0123456789abcdef0123456789abcdef",
+            );
+            let mut permits = Vec::new();
+            while let Some(Some(permit)) = state.acquire_cpu_permit().now_or_never() {
+                permits.push(permit);
+            }
+            let request = || CompileRequest {
+                path: None,
+                source: String::from(TEST_WARNING_UNBOUND_INPUT_HCL),
+                mode: None,
+                input_bindings: BTreeMap::new(),
+                render_miette,
+            };
+            let mut queued = std::pin::pin!(post_compile(
+                State(state.share()),
+                None,
+                None,
+                Json(request())
+            ));
+            assert!(futures_util::poll!(queued.as_mut()).is_pending());
+
+            // Model a worker publishing its result before releasing its permit.
+            let key = state.compile_cache_key(
+                "unscoped",
+                "strategy.hcl",
+                TEST_WARNING_UNBOUND_INPUT_HCL,
+                &BTreeMap::new(),
+                CompileMode::Check,
+            );
+            let expected = compile_and_cache_json(&state, Some(key), request(), CompileMode::Check);
+            drop(permits);
+            let response = queued
+                .now_or_never()
+                .expect("cache hit should finish without spawning another worker")
+                .expect("compile");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), expected.len())
+                    .await
+                    .expect("read cached body"),
+                expected,
+            );
         }
     }
 
