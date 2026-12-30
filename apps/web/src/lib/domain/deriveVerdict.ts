@@ -63,13 +63,38 @@ export interface DerivedVerdict {
     | "sign_execute";
 }
 
+function isOfflineWitnessMode(simulationMode: string | undefined): boolean {
+  if (!simulationMode || simulationMode.length < 7) return false;
+  if (
+    simulationMode === "live_fork" ||
+    simulationMode === "revm_fork" ||
+    simulationMode === "fork"
+  ) {
+    return false;
+  }
+  if (
+    simulationMode === "offline_witness" ||
+    simulationMode === "offline_sandbox" ||
+    simulationMode === "offline"
+  ) {
+    return true;
+  }
+  const lower = simulationMode.toLowerCase();
+  return lower.includes("offline") && !lower.includes("fork");
+}
+
 export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): DerivedVerdict {
-  const blockingAlerts = input.riskAlerts.filter((a) => a.blocks_approval);
-  const warningAlerts = input.riskAlerts.filter(
-    (a) => !a.blocks_approval && a.severity === "warning",
-  );
-  const blockingCount = blockingAlerts.length;
-  const warningCount = warningAlerts.length;
+  const alerts = input.riskAlerts;
+  let blockingCount = 0;
+  let warningCount = 0;
+  for (let i = 0; i < alerts.length; i += 1) {
+    const alert = alerts[i]!;
+    if (alert.blocks_approval) {
+      blockingCount += 1;
+    } else if (alert.severity === "warning") {
+      warningCount += 1;
+    }
+  }
 
   // Priority 1: Any risk_alerts[].blocks_approval === true or backend blocked_hazard
   if (blockingCount > 0 || input.confirmationTier === "blocked_hazard") {
@@ -81,7 +106,7 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
       isArmedGlow: false,
       requiresDigestSuffix: false,
       warningCount,
-      blockingCount: Math.max(blockingCount, 1),
+      blockingCount: blockingCount > 0 ? blockingCount : 1,
       primaryActionId: "remove_step",
     };
   }
@@ -136,10 +161,7 @@ export function deriveVerdict(input: VerdictInput, nowUnixSecs: number): Derived
   }
 
   // Priority 5: Preview-only (demo mode or offline_witness / offline sandbox)
-  const simModeLower = (input.simulationMode ?? "").toLowerCase();
-  const isOfflineWitness =
-    simModeLower.includes("offline") && !simModeLower.includes("fork");
-  if (input.isPreviewOnly || isOfflineWitness) {
+  if (input.isPreviewOnly || isOfflineWitnessMode(input.simulationMode)) {
     return {
       code: "preview_only",
       signTier: "disabled",
