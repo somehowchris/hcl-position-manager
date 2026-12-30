@@ -6,6 +6,8 @@
 //! new earmarks and the spends of one receipt together. Every write repeats safely: writing the
 //! same record or state again changes nothing, which makes recovery idempotent (§8.1).
 
+mod transactions;
+
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,12 +20,10 @@ use hpm_execution_ir::model::{
     EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
     PendingState, ReleaseReason, RunState, SpendDestination, StateOp, StateSnapshot,
 };
-use redb::{
-    Database, DatabaseError, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable,
-    TableHandle as _, WriteTransaction,
-};
+use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
+use self::transactions::Database;
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -34,6 +34,7 @@ use super::codec::{
     holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key, pending_key,
     reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
+use super::recover::FinalityChecks;
 use super::tables::{
     ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARK_BLOCK_KEY_LEN, EARMARKS,
     IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
@@ -81,6 +82,7 @@ pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 pub struct StateStore {
     db: Database,
     earmark_types_checked: AtomicBool,
+    pub(super) finality_checks: FinalityChecks,
 }
 
 impl StateStore {
@@ -97,15 +99,20 @@ impl StateStore {
     /// holds tables but no version (reported as version 0: another program's redb file), and
     /// [`StateError::Storage`] or [`StateError::Corrupt`] when it cannot be read.
     pub fn open(path: &Path) -> Result<Self, StateError> {
-        let db = Database::create(path).map_err(|error| match error {
+        let db = redb::Database::create(path).map_err(|error| match error {
             DatabaseError::DatabaseAlreadyOpen => StateError::Locked {
                 path: path.to_path_buf(),
             },
             other => other.into(),
         })?;
+        Self::open_database(db)
+    }
+
+    fn initialize(db: Database) -> Result<Self, StateError> {
         let store = Self {
             db,
             earmark_types_checked: AtomicBool::new(false),
+            finality_checks: FinalityChecks::default(),
         };
         let fast_open_ready = store.read(|txn| {
             let existing_tables: BTreeSet<String> = txn
@@ -689,28 +696,6 @@ impl StateStore {
             }
             Ok(())
         })
-    }
-
-    /// Runs `f` in one write transaction committed with `Durability::Immediate`; on error the
-    /// transaction is dropped, so nothing it wrote is kept.
-    pub(super) fn write<T>(
-        &self,
-        f: impl FnOnce(&WriteTransaction) -> Result<T, StateError>,
-    ) -> Result<T, StateError> {
-        let mut txn = self.db.begin_write()?;
-        txn.set_durability(Durability::Immediate)?;
-        let value = f(&txn)?;
-        txn.commit()?;
-        Ok(value)
-    }
-
-    /// Runs `f` in one read transaction.
-    pub(super) fn read<T>(
-        &self,
-        f: impl FnOnce(&ReadTransaction) -> Result<T, StateError>,
-    ) -> Result<T, StateError> {
-        let txn = self.db.begin_read()?;
-        f(&txn)
     }
 }
 

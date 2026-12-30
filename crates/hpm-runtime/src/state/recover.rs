@@ -7,12 +7,14 @@
 //! [`StateStore::mark_final`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, EarmarkKey, PolicyId, RunId};
 use hpm_execution_ir::model::{
     ApplyRun, BindingRecord, Finality, PendingState, RunState, SpendDestination,
 };
+use parking_lot::Mutex;
 use redb::{ReadableTable, Table as RedbTable};
 
 use super::codec::{
@@ -35,6 +37,50 @@ use super::tables::{
     IDX_UNSETTLED_BINDINGS, META, PENDING, RUNS,
 };
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
+
+/// Highest safe head scanned without work for each chain, tagged by commit.
+/// Readers never hold the map lock during storage I/O. Writers do not take it.
+#[derive(Debug, Default)]
+pub(super) struct FinalityChecks {
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    through: Mutex<BTreeMap<Chain, (usize, u64)>>,
+}
+
+impl FinalityChecks {
+    /// Commits start in redb writer order. Saturation disables reuse permanently.
+    pub(super) fn begin_commit(&self) -> usize {
+        self.started
+            .update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(1))
+            .saturating_add(1)
+    }
+
+    /// A newer writer can already have committed before its predecessor returns.
+    pub(super) fn finish_commit(&self, generation: usize) {
+        self.finished.fetch_max(generation, Ordering::Release);
+    }
+
+    fn current(&self, generation: usize) -> bool {
+        generation != usize::MAX && self.started.load(Ordering::Acquire) == generation
+    }
+
+    fn covers(&self, generation: usize, chain: Chain, head: u64) -> bool {
+        self.current(generation)
+            && self.through.try_lock().is_some_and(|through| {
+                through
+                    .get(&chain)
+                    .is_some_and(|&(seen, block)| seen == generation && head <= block)
+            })
+    }
+
+    fn remember(&self, generation: usize, chain: Chain, head: u64) {
+        if let Some(mut through) = self.through.try_lock()
+            && self.current(generation)
+        {
+            through.insert(chain, (generation, head));
+        }
+    }
+}
 
 impl StateStore {
     /// `(chain, block hash, block number)` of every record whose block may still be
@@ -315,6 +361,10 @@ impl StateStore {
     /// `redb` write transaction (and synchronous `fsync`) when `final:<chain>` is already at or
     /// above `safe_block` and zero unsettled bindings on `chain` settle at or below `safe_block`.
     fn mark_final_has_work(&self, chain: Chain, safe_block: u64) -> Result<bool, StateError> {
+        // Bracket the redb snapshot. A commit in progress or a changed generation
+        // forces the original scan, as does contention for the reader cache.
+        let checks = &self.finality_checks;
+        let generation = checks.finished.load(Ordering::Acquire);
         self.read(|txn| {
             let meta = txn.open_table(META)?;
             let Some(existing) = final_entry(&meta, chain)? else {
@@ -324,6 +374,9 @@ impl StateStore {
                 return Ok(true);
             }
             let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            if checks.covers(generation, chain, safe_block) {
+                return Ok(false);
+            }
             let prefix = chain_prefix(chain);
             for entry in unsettled_bindings.range(prefix.as_slice()..)? {
                 let (idx_key, block) = entry?;
@@ -336,6 +389,7 @@ impl StateStore {
                     return Ok(true);
                 }
             }
+            checks.remember(generation, chain, safe_block);
             Ok(false)
         })
     }
@@ -907,6 +961,204 @@ mod mark_final_tests {
                 Ok(hasher.finalize())
             })
             .expect("digest read")
+    }
+
+    #[derive(Debug)]
+    struct FailSync {
+        inner: redb::backends::FileBackend,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl redb::StorageBackend for FailSync {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.inner.set_len(len)
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.inner.write(offset, data)
+        }
+
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.inner.sync_data()?;
+            // A commit can reach storage even if its caller receives an I/O error.
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected sync failure").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finality_scan_invalidates_before_failed_commit_and_reopens_cleanly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let file = std::fs::File::create_new(&path).expect("new fixture");
+        let armed = Arc::new(AtomicBool::new(false));
+        let db = redb::Database::builder()
+            .create_with_backend(FailSync {
+                inner: redb::backends::FileBackend::new(file),
+                armed: Arc::clone(&armed),
+            })
+            .expect("fault backend");
+        let store = StateStore::open_database(db).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        assert!(!store.mark_final_has_work(chain, 100).expect("warm"));
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        assert!(checks.covers(before, chain, 100));
+
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        armed.store(true, Ordering::SeqCst);
+        let failure = store.import_binding(&late).expect_err("commit failed");
+        assert!(
+            matches!(failure, StateError::Storage(redb::Error::Io(ref e))
+            if e.to_string() == "injected sync failure"),
+            "{failure}"
+        );
+        assert!(!armed.load(Ordering::SeqCst));
+        assert_eq!(checks.finished.load(Ordering::Acquire), before);
+        checks.remember(before, chain, 100);
+        assert!(!checks.covers(before, chain, 100));
+        // redb still serves its old in-memory snapshot after this error.
+        // Scanning that snapshot must not make the old result reusable.
+        assert!(!store.mark_final_has_work(chain, 100).expect("old snapshot"));
+        assert!(!checks.covers(before, chain, 100));
+        drop(store);
+
+        let store = StateStore::open(&path).expect("recover");
+        assert!(
+            store
+                .mark_final_has_work(chain, 100)
+                .expect("recovered import")
+        );
+        store.mark_final(chain, 100).expect("finalize");
+        assert_eq!(
+            store
+                .snapshot(chain, late.holder)
+                .expect("snapshot")
+                .bindings
+                .get(&late.address)
+                .map(|row| row.finality),
+            Some(Finality::Final)
+        );
+        store.verify_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn finality_scan_rejects_stale_results_and_saturated_generations() {
+        use super::{FinalityChecks, Ordering};
+
+        let checks = FinalityChecks::default();
+        let chain = Chain::Base;
+        checks.remember(0, chain, 100);
+        assert!(checks.covers(0, chain, 99));
+        assert!(!checks.covers(0, chain, 101));
+        assert!(!checks.covers(0, Chain::ArbitrumOne, 99));
+
+        let first = checks.begin_commit();
+        assert!(!checks.covers(0, chain, 100));
+        let second = checks.begin_commit();
+        checks.finish_commit(second);
+        checks.remember(second, chain, 80);
+        // The first writer returns late, followed by a reader of its old snapshot.
+        checks.finish_commit(first);
+        checks.remember(0, chain, 100);
+        assert_eq!(checks.finished.load(Ordering::Acquire), second);
+        assert!(checks.covers(second, chain, 80));
+        assert!(!checks.covers(second, chain, 81));
+
+        checks.started.store(usize::MAX - 1, Ordering::Release);
+        for _ in 0..2 {
+            let last = checks.begin_commit();
+            assert_eq!(last, usize::MAX);
+            checks.finish_commit(last);
+            checks.remember(last, chain, 100);
+            assert!(!checks.covers(last, chain, 100));
+        }
+    }
+
+    #[test]
+    fn finality_scan_pinned_before_import_cannot_replace_a_newer_check() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        store
+            .read(|old| {
+                store.import_binding(&late)?;
+                assert!(!store.mark_final_has_work(chain, 79)?);
+                // The pinned reader still sees an empty index and finishes last.
+                assert!(
+                    old.open_table(IDX_UNSETTLED_BINDINGS)?
+                        .iter()?
+                        .next()
+                        .is_none()
+                );
+                checks.remember(before, chain, 100);
+                Ok(())
+            })
+            .expect("overlapping snapshots");
+        assert!(checks.covers(checks.finished.load(Ordering::Acquire), chain, 79));
+        assert!(store.mark_final_has_work(chain, 80).expect("late import"));
+    }
+
+    #[test]
+    fn finality_cache_contention_does_not_block_import_or_hide_a_late_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, u64::MAX).expect("set head");
+        store.mark_final(chain, u64::MAX).expect("check head");
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        {
+            let checks = store.finality_checks.through.lock();
+            assert!(checks.contains_key(&chain));
+            store.import_binding(&late).expect("import while busy");
+            assert!(store.mark_final_has_work(chain, 80).expect("busy"));
+        }
+        store.mark_final(chain, 80).expect("finalize late import");
+        let snapshot = store.snapshot(chain, late.holder).expect("snapshot");
+        assert_eq!(
+            snapshot.bindings.get(&late.address).map(|row| row.finality),
+            Some(Finality::Final)
+        );
     }
 
     #[test]
