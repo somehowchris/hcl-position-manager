@@ -697,6 +697,50 @@ fn wire_free_lhs_edges(
     Ok(mutated)
 }
 
+/// If the first target reaches all others and no source, the bucket only
+/// needs edges to that first target. Return None to keep the pairwise checks.
+fn wire_ordered_targets(
+    g: &mut GraphMut<'_>,
+    parts: &BipartiteScratch,
+) -> Result<Option<TopologyChange>, FlowGraphError> {
+    // Charge the reachability walks to a bucket that already checks at least
+    // this many pairs. Free targets are visited before wired targets.
+    if parts.wired_lhs.len() < 2
+        || parts.wired_lhs.len().saturating_mul(parts.wired_rhs.len())
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+    {
+        return Ok(None);
+    }
+    let mut targets = parts.free_rhs.iter().chain(&parts.wired_rhs).peekable();
+    let Some(&&first) = targets.peek() else {
+        return Ok(None);
+    };
+    let Ok(first_i) = usize::try_from(first.0) else {
+        return Ok(None);
+    };
+    g.scratch.mark_reachable(g.out_adj, first_i);
+    let reaches = |idx: &GraphIdx| usize::try_from(idx.0).is_ok_and(|i| g.scratch.is_marked(i));
+    if !targets.all(reaches) || parts.wired_lhs.iter().any(reaches) {
+        return Ok(None);
+    }
+
+    // No target can reach any source, so no inversion is possible. Keep
+    // source order: each new edge adds only that source and its ancestors
+    // to the set of nodes reaching first. Later targets are then redundant.
+    g.scratch.mark_reachable(g.in_adj, first_i);
+    let mut mutated = TopologyChange::Unchanged;
+    for &src in &parts.wired_lhs {
+        if let Ok(src_i) = usize::try_from(src.0)
+            && !g.scratch.is_marked(src_i)
+        {
+            g.push_resource_order_edge(src, src_i, first, first_i)?;
+            g.scratch.extend_reachable(g.in_adj, src_i);
+            mutated = TopologyChange::Mutated;
+        }
+    }
+    Ok(Some(mutated))
+}
+
 fn wire_wired_lhs_edges(
     g: &mut GraphMut<'_>,
     parts: &BipartiteScratch,
@@ -722,6 +766,10 @@ fn wire_wired_lhs_edges(
             }
         }
         return Ok(mutated);
+    }
+
+    if let Some(change) = wire_ordered_targets(g, parts)? {
+        return Ok(change);
     }
 
     for &src in &parts.wired_lhs {
@@ -1869,6 +1917,85 @@ mod tests {
                 o1.arena.has_path(GraphIdx(49), GraphIdx(50)),
                 "last improver must transitively reach first reducer"
             );
+        }
+    }
+
+    #[test]
+    fn pass4_orders_chained_targets_without_extra_edges_or_lost_inversions() {
+        for inverted in [false, true] {
+            let mut arena = FlowDagArena::new();
+            for i in 0..32 {
+                let kind = if i < 16 {
+                    FlowNodeKind::Deposit
+                } else {
+                    FlowNodeKind::Borrow
+                };
+                let mut v = make_test_vertex(format!("n_{i}"), kind, FlowNodePayload::Generic);
+                v.resources.push(ResourceAccess {
+                    key: ResourceKey::ProtocolRiskAccount {
+                        chain: Chain::Base,
+                        owner: OWNER,
+                        protocol: ProtocolId::AaveV3,
+                        market: B256::ZERO,
+                    },
+                    mode: AccessMode::Write,
+                });
+                assert_eq!(arena.push_vertex(v), Ok(GraphIdx(i)));
+            }
+            // Keep the first source wired. Source edges run against index order
+            // so a new edge must also cover the later sources upstream of it.
+            let tail = make_test_vertex(
+                "tail".to_owned(),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(tail), Ok(GraphIdx(32)));
+            push_edge_ok(
+                &mut arena,
+                GraphIdx(0),
+                GraphIdx(32),
+                DependencyKind::TokenFlow,
+            );
+            for i in 1..16 {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(i),
+                    GraphIdx(i - 1),
+                    DependencyKind::TokenFlow,
+                );
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(i + 15),
+                    GraphIdx(i + 16),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            if inverted {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(31),
+                    GraphIdx(0),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            let mut expected = arena.clone();
+            let source = if inverted { GraphIdx(1) } else { GraphIdx(0) };
+            push_edge_ok(
+                &mut expected,
+                source,
+                GraphIdx(16),
+                DependencyKind::ResourceOrder,
+            );
+            expected.deduplicate_edges();
+
+            let mut acc = OptimizationAccumulator::default();
+            assert!(
+                run_pass4_serialization(&mut arena, &FlowPlannerConfig::new(test_usdc()), &mut acc)
+                    .is_ok()
+            );
+            assert_eq!(arena.edges(), expected.edges());
+            assert_eq!(acc.diagnostics.len(), if inverted { 16 } else { 0 });
+            assert!(acc.diagnostics.iter().all(|d| d.code == DiagCode::E5001));
         }
     }
 
