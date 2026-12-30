@@ -41,6 +41,8 @@ use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 const X_ACCEL_BUFFERING_HEADER: HeaderName = HeaderName::from_static("x-accel-buffering");
 const SSE_KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
+const WS_LIVE_BATCH_FRAMES: usize = 32;
+const WS_LIVE_FLUSH_BYTES: usize = 4 * 1024;
 
 /// Query parameters scoping `GET /v1/events` SSE stream subscriptions.
 #[derive(Clone, Debug, Default, Deserialize, IntoParams)]
@@ -511,9 +513,10 @@ pub(crate) fn websocket_response(
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
         .max_message_size(max_bytes)
-        .on_upgrade(move |socket| async move {
-            let (mut sender, receiver) = socket.split();
-            let handler = handle_ws_socket(&mut sender, receiver, state, session_key);
+        .on_upgrade(move |mut socket| async move {
+            // Feed the socket directly. A split sink could still have a frame in
+            // its own slot when reading a peer close disables further writes.
+            let handler = handle_ws_socket(&mut socket, state, session_key);
             let Some(signal) = &mut shutdown else {
                 return handler.await;
             };
@@ -529,16 +532,11 @@ pub(crate) fn websocket_response(
                 code: close_code::AWAY,
                 reason: "server shutdown".into(),
             };
-            let _ = sender.send(Message::Close(Some(close))).now_or_never();
+            let _ = socket.send(Message::Close(Some(close))).now_or_never();
         }))
 }
 
-async fn handle_ws_socket(
-    sender: &mut stream::SplitSink<WebSocket, Message>,
-    mut receiver: stream::SplitStream<WebSocket>,
-    state: ApiState,
-    session_key: String,
-) {
+async fn handle_ws_socket(socket: &mut WebSocket, state: ApiState, session_key: String) {
     struct WsClientGuard {
         state: ApiState,
     }
@@ -555,20 +553,35 @@ async fn handle_ws_socket(
     let hello = WsServerMessageRef::Connected {
         latest_seq: guard.state.events().latest_seq(),
     };
-    if send_ws_json(sender, &hello).await.is_err() {
+    if send_ws_json(socket, &hello).await.is_err() {
         return;
     }
 
+    // Flush the first live event immediately. After each flush, batch only the
+    // frames already waiting at that instant. Keep polling for commands between
+    // frames, and send any pending telemetry before handling a command.
+    let mut remaining = 0usize;
+    let mut queued_bytes = 0usize;
     loop {
         tokio::select! {
-            inbound = receiver.next() => {
-                match inbound {
-                    Some(Ok(Message::Text(text))) => {
+            inbound = socket.next() => {
+                let Some(Ok(message)) = inbound else { break };
+                // Axum queues pong and close replies on read. Flush them once,
+                // after any pending telemetry and before handling commands.
+                if (queued_bytes != 0 || matches!(message, Message::Ping(_) | Message::Close(_)))
+                    && socket.flush().await.is_err()
+                {
+                    break;
+                }
+                remaining = 0;
+                queued_bytes = 0;
+                match message {
+                    Message::Text(text) => {
                         if handle_ws_command(
                             &guard.state,
                             session_key.as_str(),
                             text.as_str(),
-                            sender,
+                            socket,
                         )
                         .await
                         .is_err()
@@ -576,29 +589,37 @@ async fn handle_ws_socket(
                             return;
                         }
                     }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if sender.send(Message::Pong(payload)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(Message::Binary(_) | Message::Pong(_))) => {}
+                    Message::Close(_) => break,
+                    Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
                 }
             }
             event = live_rx.recv() => {
                 match event {
                     Ok(ev) => {
-                        if !ev.is_visible_to_session(session_key.as_str()) {
-                            continue;
+                        if ev.is_visible_to_session(session_key.as_str()) {
+                            let Ok(bytes) = feed_ws_event(socket, &ev).await else { break };
+                            queued_bytes = queued_bytes.saturating_add(bytes);
                         }
-                        if send_ws_event(sender, ev.as_ref()).await.is_err() {
-                            break;
+                        // Invisible events also consume their place in the
+                        // snapshot, so a filtered tail cannot hold up a flush.
+                        remaining = remaining.saturating_sub(1);
+                        // Cap the burst both by frame count and by JSON bytes,
+                        // including the frame that crosses the byte threshold.
+                        if queued_bytes != 0 && (remaining == 0 || queued_bytes >= WS_LIVE_FLUSH_BYTES)
+                        {
+                            if socket.flush().await.is_err() {
+                                break;
+                            }
+                            remaining = live_rx.len().min(WS_LIVE_BATCH_FRAMES);
+                            queued_bytes = 0;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        remaining = 0;
+                        queued_bytes = 0;
                         let latest = guard.state.events().latest_seq();
                         let envelope = resync_required_event(latest, latest, now_unix_ms());
-                        if send_ws_event(sender, &envelope).await.is_err() {
+                        if send_ws_event(socket, &envelope).await.is_err() {
                             break;
                         }
                     }
@@ -614,7 +635,7 @@ async fn handle_ws_check_hcl(
     session_key: &str,
     path: Option<String>,
     source: String,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    sender: &mut WebSocket,
 ) -> Result<(), ()> {
     let path_str = path.as_deref().unwrap_or("editor.hcl");
     let empty_bindings = std::collections::BTreeMap::new();
@@ -701,7 +722,7 @@ async fn handle_ws_command(
     state: &ApiState,
     session_key: &str,
     raw: &str,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    sender: &mut WebSocket,
 ) -> Result<(), ()> {
     let parsed: Result<WsClientCommand, _> = serde_json::from_str(raw);
     match parsed {
@@ -757,29 +778,22 @@ async fn handle_ws_command(
     }
 }
 
-async fn send_ws_event(
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    ev: &StreamEventEnvelope,
-) -> Result<(), ()> {
+async fn send_ws_event(sender: &mut WebSocket, ev: &StreamEventEnvelope) -> Result<(), ()> {
     feed_ws_event(sender, ev).await?;
     sender.flush().await.map_err(|_| ())
 }
 
-async fn feed_ws_event(
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    ev: &StreamEventEnvelope,
-) -> Result<(), ()> {
+async fn feed_ws_event(sender: &mut WebSocket, ev: &StreamEventEnvelope) -> Result<usize, ()> {
     let text = encode_ws_event_frame(ev).map_err(|_| ())?;
+    let bytes = text.len();
     sender
         .feed(Message::Text(text.into()))
         .await
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    Ok(bytes)
 }
 
-async fn send_ws_json(
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: &WsServerMessageRef<'_>,
-) -> Result<(), ()> {
+async fn send_ws_json(sender: &mut WebSocket, msg: &WsServerMessageRef<'_>) -> Result<(), ()> {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     sender
         .send(Message::Text(text.into()))
@@ -1069,6 +1083,67 @@ mod ws_wire_tests {
         assert_eq!(state.compile_cache_stats().0, 2);
 
         let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn ws_live_burst_flushes_visible_frames_before_a_filtered_tail() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let token = "unit-ws-live-token-0123456789abcdef0123456789abcdef";
+        let (state, _) = ws_cache_fixture(token);
+        let (addr, shutdown) = crate::spawn_ephemeral_server(state.share())
+            .await
+            .expect("server");
+        let mut ws = connect_ws_client(addr, token).await;
+
+        // Publish in one turn on the current-thread runtime. No further event or
+        // command can flush the last visible frame while we wait for it.
+        for i in 0..69 {
+            let owner = (i == 9 || i >= 67).then(|| String::from("another-session"));
+            let _ = state.events().publish_scoped(
+                "indexer.progress",
+                0,
+                None,
+                None,
+                owner,
+                serde_json::json!({ "i": i }),
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for ev in state.events().snapshot() {
+                if ev.session_key.is_none() {
+                    assert_eq!(
+                        read_ws_frame(&mut ws).await,
+                        encode_ws_event_frame(&ev).expect("event")
+                    );
+                }
+            }
+            // A masked protocol Ping must yield exactly one matching Pong,
+            // followed by the independent JSON command response.
+            ws.write_all(&[0x89, 0x81, 0x37, 0xfa, 0x21, 0x3d, b'p' ^ 0x37])
+                .await
+                .expect("protocol ping");
+            let mut pong = [0; 3];
+            ws.read_exact(&mut pong).await.expect("protocol pong");
+            assert_eq!(pong, [0x8a, 1, b'p']);
+            write_masked_ws_frame(&mut ws, r#"{"op":"ping"}"#).await;
+            let pong: serde_json::Value =
+                serde_json::from_str(&read_ws_frame(&mut ws).await).expect("pong");
+            assert_eq!(
+                pong.get("type").and_then(serde_json::Value::as_str),
+                Some("pong")
+            );
+            // A peer close also has a queued protocol response.
+            ws.write_all(&[0x88, 0x80, 1, 2, 3, 4])
+                .await
+                .expect("protocol close");
+            let mut close = [0; 2];
+            ws.read_exact(&mut close).await.expect("close reply");
+            assert_eq!(close, [0x88, 0]);
+        })
+        .await
+        .expect("drain live burst");
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]
