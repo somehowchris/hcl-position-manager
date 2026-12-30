@@ -79,6 +79,9 @@ pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
 /// A new portfolio source has yet to supply its first snapshot.
 pub const FLEET_WAITING: &str = "Waiting for portfolio data…";
 
+/// No usable bridge data is available for this portfolio.
+pub const BRIDGE_UNAVAILABLE: &str = "Bridge data unavailable";
+
 /// Maximum Strata / Rail Map nodes emitted in full before viewport A11y windowing engages.
 /// Keeps small trees (`<= 64` nodes) 100% byte-identical while bounding large (`5k–20k`) trees.
 pub const A11Y_FULL_EMISSION_LIMIT: usize = 64;
@@ -401,6 +404,13 @@ pub enum BackendProbeStatus {
     Unreachable(String),
 }
 
+/// The backend and portfolio observed when both snapshot requests were launched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetSourceGeneration {
+    backend: u64,
+    owner: u64,
+}
+
 /// Closed static Elm message enum driving the desktop shell.
 #[derive(Clone, Debug)]
 pub enum DesktopMessage {
@@ -511,7 +521,7 @@ pub enum DesktopMessage {
     /// Live portfolio snapshot (`GET /v1/positions` + `/v1/sagas`) completed.
     LiveSnapshotLoaded {
         /// Portfolio source that requested this snapshot.
-        source_generation: u64,
+        source_generation: FleetSourceGeneration,
         /// Monotonic request sequence.
         request_seq: u64,
         /// Hydrated snapshot payload or error detail.
@@ -556,6 +566,8 @@ pub enum DesktopMessage {
     },
     /// Wave-1 destination re-simulation result from `hpm serve`.
     SagaWave1ResimCompleted {
+        /// Bridge source at the time of the request.
+        generation: u64,
         /// Target bridge saga ID.
         saga_id: String,
         /// Fresh destination re-simulation receipt or error detail.
@@ -715,6 +727,54 @@ pub enum DesktopMessage {
     },
 }
 
+struct InFlightRequest {
+    handle: iced::task::Handle,
+    /// Only portfolio refreshes can supply a transfer observation.
+    refresh_source: Option<FleetSourceGeneration>,
+}
+
+/// Unpublished list at the latest status, and the last status that could contradict it.
+struct PendingSagas {
+    records: Vec<hpm_app_core::BridgeSagaRecord>,
+    conflict_end: Instant,
+}
+
+impl PendingSagas {
+    /// A large list can own thousands of separate string allocations. Keep at
+    /// most one release queued, falling back to an immediate drop under load.
+    fn retire(self, task: Task<DesktopMessage>) -> Task<DesktopMessage> {
+        static CLEANUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        if self.records.len() < 1024 {
+            return task;
+        }
+        let Ok(permit) = CLEANUP.try_acquire() else {
+            return task;
+        };
+        let cleanup = Task::future(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(self);
+                drop(permit);
+            })
+            .await;
+        });
+        Task::batch([task, cleanup.discard()])
+    }
+}
+
+fn same_sagas(
+    unpublished: &mut [hpm_app_core::BridgeSagaRecord],
+    current: &[hpm_app_core::BridgeSagaRecord],
+) -> bool {
+    unpublished.len() == current.len()
+        && unpublished.iter_mut().zip(current).all(|(a, b)| {
+            // The adapter assigns these timestamps at decode time. Only
+            // normalize records that will never be published.
+            a.started_at_unix_ms = b.started_at_unix_ms;
+            a.updated_at_unix_ms = b.updated_at_unix_ms;
+            a == b
+        })
+}
+
 /// Root desktop application state wrapping [`AppCore`] directly in-process (zero FFI).
 pub struct HpmDesktopApp {
     /// Shared sans-IO `AppCore` protected by `parking_lot::Mutex` (poison-free).
@@ -730,11 +790,12 @@ pub struct HpmDesktopApp {
     /// Durable `redb` signing-intent journal file path (`NAT-004`).
     pub journal_path: PathBuf,
     /// Active abort handles for in-flight cancellable async requests keyed by `request_seq`.
-    in_flight_requests: BTreeMap<u64, iced::task::Handle>,
+    in_flight_requests: BTreeMap<u64, InFlightRequest>,
     /// Monotonic process start instant for server-anchored clock interpolation (`P1-06`).
     monotonic_boot: Instant,
     /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
     pub hcl_editor: text_editor::Content,
+    score_cursor_line: Option<ScoreCursorLine>,
     /// Measured synchronous offline HCL analysis time in microseconds (`< 5,000 µs` target).
     pub last_intel_micros: u128,
     /// Optional deep-linked 1-based line highlighted in `focus_line_wash` inside Strategy Score.
@@ -794,13 +855,18 @@ pub struct HpmDesktopApp {
     /// The snapshot owns the visible rows until a Fleet update would replace them.
     fleet_row_source: FleetRowSource,
     /// Reject snapshot responses issued before a change of portfolio source.
-    fleet_source_generation: u64,
+    fleet_source_generation: FleetSourceGeneration,
     /// Latest completed positions request, including failures, on this connection.
     fleet_last_reply_seq: Option<u64>,
+    /// Bounds on the latest complete transfer observation on this connection.
+    last_saga_read: Option<std::ops::Range<Instant>>,
+    pending_sagas: Option<PendingSagas>,
     /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
-    /// The core retains bridge totals when a positions reply omits tracked sagas.
-    fleet_transit_stale: bool,
+    /// A backend can change portfolios without changing the connection generation.
+    saga_source_generation: u64,
+    /// The current source has no usable list of bridge transfers.
+    pub bridge_unavailable: bool,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
     /// Selected Fleet row ID highlighted in the scatter plot and table.
@@ -951,6 +1017,7 @@ impl HpmDesktopApp {
             in_flight_requests: BTreeMap::new(),
             monotonic_boot: Instant::now(),
             hcl_editor,
+            score_cursor_line: None,
             last_intel_micros: 0,
             score_focus_line: None,
             sidebar_preferred_open: false,
@@ -980,10 +1047,13 @@ impl HpmDesktopApp {
             fleet_pending_moves: 0,
             fleet_pending_sort: None,
             fleet_row_source: FleetRowSource::Live,
-            fleet_source_generation: 0,
+            fleet_source_generation: FleetSourceGeneration::default(),
             fleet_last_reply_seq: None,
+            last_saga_read: None,
+            pending_sagas: None,
             fleet_owner: None,
-            fleet_transit_stale: false,
+            saga_source_generation: 0,
+            bridge_unavailable: false,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
@@ -1515,10 +1585,13 @@ impl HpmDesktopApp {
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
-        let score_navigation = matches!(
-            cmd,
-            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. }
-        );
+        let navigation_slice = match cmd {
+            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. } => {
+                DirtySlices::SCORE
+            }
+            AppCommand::SelectSaga { .. } => DirtySlices::SAGA,
+            _ => 0,
+        };
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
@@ -1526,11 +1599,11 @@ impl HpmDesktopApp {
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
-        // Only a current, nonempty live projection can benefit. Keep frozen,
-        // hidden and stale projections on the ordinary replacement path.
+        // While the freeze still borrows the live rows, the first edit must
+        // retain them. Once retained, only the separate live list is edited.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
-            && !self.fleet_still_water_frozen
-            && !self.visible_fleet_rows().is_empty()
+            && !matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+            && !self.live_fleet_rows().is_empty()
             && self.cached_fleet_gap_projection().is_some()
         {
             self.sync_live_fleet_filter(cmd)
@@ -1546,7 +1619,12 @@ impl HpmDesktopApp {
                 };
             }
             if !out.dirty.is_empty() {
-                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), &out, score_navigation);
+                sync_dirty_slices(
+                    &mut self.snapshot,
+                    guard.snapshot(),
+                    &out,
+                    out.dirty.mask == navigation_slice,
+                );
             }
             (out, false)
         };
@@ -1565,7 +1643,8 @@ impl HpmDesktopApp {
             if fleet.chain_filter.is_none() && fleet.search_query.trim().is_empty() {
                 self.all_known_chains = extract_sorted_chains(&fleet.rows);
             }
-            self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+            // The chart follows the displayed rows, which may still be frozen.
+            self.fleet_gap_cached_rev = self.visible_fleet_rev();
             self.sync_live_accesskit();
             return Task::none();
         }
@@ -1599,7 +1678,7 @@ impl HpmDesktopApp {
                     .any(|effect| matches!(effect, AppEffect::RefreshPortfolioSnapshot { .. })));
         let resumed = hydrating && self.fleet_awaiting_snapshot();
         if hydrating && output.dirty.contains(DirtySlices::SAGA) {
-            self.fleet_transit_stale = false;
+            self.bridge_unavailable = false;
         }
         let privacy_changed = prev_shell_sig.privacy != self.snapshot.shell.privacy;
         if source_changed {
@@ -1608,6 +1687,7 @@ impl HpmDesktopApp {
                 self.restart_sse_stream(None);
             }
             self.reset_fleet_source(fleet_dirty);
+            self.reset_saga_source(output.dirty.contains(DirtySlices::SAGA));
         } else if resumed {
             // An identical first snapshot can legitimately leave the Fleet revision alone.
             self.fleet_row_source = FleetRowSource::Live;
@@ -1708,8 +1788,8 @@ impl HpmDesktopApp {
         for eff in effects {
             match eff {
                 AppEffect::CancelRequest { request_seq } => {
-                    if let Some(handle) = self.in_flight_requests.remove(&request_seq) {
-                        handle.abort();
+                    if let Some(request) = self.in_flight_requests.remove(&request_seq) {
+                        request.handle.abort();
                     }
                 }
                 AppEffect::RefreshPortfolioSnapshot { request_seq } => {
@@ -1737,7 +1817,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: Some(source_generation),
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::SimulateStrategy {
@@ -1774,7 +1860,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::SimulateSentinelExit {
@@ -1813,7 +1905,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::FetchHistoryAnalytics {
@@ -1824,30 +1922,20 @@ impl HpmDesktopApp {
                     let base = self.api_base_url.clone();
                     let now_ms = self.snapshot.shell.now_unix_ms;
                     let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::fetch_history_analytics(
-                                    &base,
-                                    request_seq,
-                                    &address,
-                                    window_days,
-                                    now_ms,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(bundle)) => Ok(bundle),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("history query failed: {join_err}")),
-                            }
-                        },
+                        backend::query_history(base, request_seq, address, window_days, now_ms),
                         move |result| DesktopMessage::HistoryLoaded {
                             request_seq,
                             result,
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::ResyncSseStream { last_event_id } => {
@@ -1961,6 +2049,7 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let sid = saga_id.clone();
+                    let generation = self.saga_source_generation;
                     tasks.push(Task::perform(
                         async move {
                             match tokio::task::spawn_blocking(move || {
@@ -1981,7 +2070,11 @@ impl HpmDesktopApp {
                                 }
                             }
                         },
-                        move |result| DesktopMessage::SagaWave1ResimCompleted { saga_id, result },
+                        move |result| DesktopMessage::SagaWave1ResimCompleted {
+                            generation,
+                            saga_id,
+                            result,
+                        },
                     ));
                 }
                 AppEffect::PausePolicyRemote {
@@ -2138,7 +2231,14 @@ impl HpmDesktopApp {
         };
 
         let saga_summary = saga.sagas.first().map_or_else(
-            || "No active cross-chain sagas".to_owned(),
+            || {
+                if self.bridge_unavailable {
+                    BRIDGE_UNAVAILABLE
+                } else {
+                    "No active cross-chain sagas"
+                }
+                .to_owned()
+            },
             |s| {
                 format!(
                     "{} · {} -> {} · {}/{}",
@@ -2726,6 +2826,7 @@ impl HpmDesktopApp {
                     api_base_url: target,
                 });
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 t1
             }
             DesktopMessage::EnterDemoMode => {
@@ -2746,6 +2847,7 @@ impl HpmDesktopApp {
                 self.link_qr_data = qr_data;
                 self.link_sas_code = sas;
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
                 self.strata_index_cache = build_strata_index(
@@ -2770,6 +2872,7 @@ impl HpmDesktopApp {
                 self.history_export_json = None;
                 let t = self.dispatch_core(AppCommand::ExitDemoMode);
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 self.history_address_input.clear();
                 self.all_known_chains.clear();
                 self.fleet_selected_row_id = None;
@@ -2976,20 +3079,49 @@ impl HpmDesktopApp {
                 request_seq,
                 result,
             } => {
-                self.in_flight_requests.remove(&request_seq);
+                let tracked = self.in_flight_requests.remove(&request_seq).is_some();
                 if self.snapshot.shell.operating_mode != OperatingMode::Live
-                    || source_generation != self.fleet_source_generation
+                    || source_generation.backend != self.fleet_source_generation.backend
                     || self
                         .fleet_last_reply_seq
                         .is_some_and(|last| request_seq <= last)
                 {
                     return Task::none();
                 }
+                // A higher sequence can still have started before an owner switch.
+                // Only positions explicitly naming the current owner can cross it.
+                let crossed_owner = source_generation.owner != self.fleet_source_generation.owner;
+                if crossed_owner
+                    && !result
+                        .as_ref()
+                        .is_ok_and(|reply| reply.owner.is_some() && reply.owner == self.fleet_owner)
+                {
+                    return Task::none();
+                }
                 // An older success must not undo a newer failure and mark stale data online.
                 self.fleet_last_reply_seq = Some(request_seq);
-                match result {
-                    Ok(FetchedLiveSnapshot { owner, payload }) => {
+                let task = match result {
+                    Ok(FetchedLiveSnapshot {
+                        owner,
+                        saga_read,
+                        mut payload,
+                    }) => {
                         self.accept_fleet_owner(owner);
+                        if crossed_owner {
+                            payload.sagas.clear();
+                        } else if let Some(read) = saga_read {
+                            self.apply_saga_read(read, &mut payload.sagas);
+                        } else if self.snapshot.saga.sagas.is_empty() && !self.bridge_unavailable {
+                            // A partial reply must hide a confirmed empty list. All
+                            // conflicts predate the last complete request start, so
+                            // a later matching request can confirm it again.
+                            self.bridge_unavailable = true;
+                            self.pending_sagas =
+                                self.last_saga_read.as_ref().map(|last| PendingSagas {
+                                    records: Vec::new(),
+                                    conflict_end: last.start,
+                                });
+                        }
                         let server_ms = payload.server_now_unix_ms;
                         let mono_ms =
                             u64::try_from(self.monotonic_boot.elapsed().as_millis()).unwrap_or(0);
@@ -3001,8 +3133,32 @@ impl HpmDesktopApp {
                             self.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(payload)));
                         Task::batch([t1, t2])
                     }
-                    Err(reason) => self.dispatch_core(AppCommand::DisconnectBackend { reason }),
+                    Err(reason) => {
+                        // Keep the last known portfolio offline, but retire pending requests.
+                        self.saga_source_generation = self.saga_source_generation.wrapping_add(1);
+                        self.dispatch_core(AppCommand::DisconnectBackend { reason })
+                    }
+                };
+                // Only a newer refresh from the current backend and owner can
+                // still compare transfers. Once the status time has passed,
+                // future requests must be disjoint. Keep the ordering bounds.
+                if tracked
+                    && self.pending_sagas.is_some()
+                    && !self
+                        .in_flight_requests
+                        .range(request_seq..)
+                        .any(|(_, request)| {
+                            request.refresh_source == Some(self.fleet_source_generation)
+                        })
+                    && self
+                        .last_saga_read
+                        .as_ref()
+                        .is_some_and(|last| last.end < Instant::now())
+                    && let Some(pending) = self.pending_sagas.take()
+                {
+                    return pending.retire(task);
                 }
+                task
             }
             DesktopMessage::SimulationFinished {
                 request_seq,
@@ -3083,12 +3239,20 @@ impl HpmDesktopApp {
                     reason,
                 }),
             },
-            DesktopMessage::SagaWave1ResimCompleted { saga_id, result } => match result {
-                Ok(receipt) => self.dispatch_core(AppCommand::SagaRecordWave1Resim {
-                    saga_id,
-                    receipt: Box::new(receipt),
-                }),
-                Err(_err) => Task::none(),
+            DesktopMessage::SagaWave1ResimCompleted {
+                generation,
+                saga_id,
+                result,
+            } => match result {
+                Ok(receipt)
+                    if generation == self.saga_source_generation && !self.bridge_unavailable =>
+                {
+                    self.dispatch_core(AppCommand::SagaRecordWave1Resim {
+                        saga_id,
+                        receipt: Box::new(receipt),
+                    })
+                }
+                _ => Task::none(),
             },
 
             // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
@@ -3465,7 +3629,8 @@ impl HpmDesktopApp {
                 let max_start = total.saturating_sub(DEFAULT_FLEET_WINDOW_ROWS);
                 let step = delta.unsigned_abs();
                 if delta < 0 {
-                    self.fleet_window_start = self.fleet_window_start.saturating_sub(step);
+                    self.fleet_window_start =
+                        self.fleet_table_window(total).start.saturating_sub(step);
                 } else {
                     self.fleet_window_start =
                         self.fleet_window_start.saturating_add(step).min(max_start);
@@ -3598,8 +3763,16 @@ impl HpmDesktopApp {
             DesktopMessage::ScoreEditorAction(action) => {
                 let is_edit = action.is_edit();
                 self.hcl_editor.perform(action);
+                let pos = self.hcl_editor.cursor().position;
+                if !is_edit
+                    && let Some(line) = &self.score_cursor_line
+                    && line.index == pos.line
+                {
+                    let cursor_utf16 = line.offset(pos.column);
+                    return self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 });
+                }
                 let buffer = self.hcl_editor.text();
-                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_line);
                 if is_edit {
                     let t0 = Instant::now();
                     let t = self.dispatch_core(AppCommand::EditHclBuffer {
@@ -3622,7 +3795,11 @@ impl HpmDesktopApp {
                         Arc::new(to_insert),
                     )));
                 let buffer = self.hcl_editor.text();
-                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                let cursor_utf16 = editor_offset(
+                    self.hcl_editor.cursor().position,
+                    &buffer,
+                    &mut self.score_cursor_line,
+                );
                 let t0 = Instant::now();
                 let t = self.dispatch_core(AppCommand::EditHclBuffer {
                     buffer,
@@ -3685,6 +3862,20 @@ impl HpmDesktopApp {
             }
 
             // --- Cross-Chain Sagas (`P0-08`) ---
+            DesktopMessage::SelectSaga(_)
+            | DesktopMessage::ToggleSagaReorgDrill
+            | DesktopMessage::SagaConfirmSource(_)
+            | DesktopMessage::SagaObserveFill(_)
+            | DesktopMessage::SagaSimulateReorg(_)
+            | DesktopMessage::SagaFinalizeDest(_)
+            | DesktopMessage::ResimulateSagaWave1(_)
+            | DesktopMessage::PrepareSagaWave1Review(_)
+            | DesktopMessage::SagaApproveWave1(_)
+            | DesktopMessage::TransitionOpStackPhase { .. }
+                if self.snapshot.saga.sagas.is_empty() =>
+            {
+                Task::none()
+            }
             DesktopMessage::SelectSaga(saga_id) => {
                 self.dispatch_core(AppCommand::SelectSaga { saga_id })
             }
@@ -3879,8 +4070,9 @@ impl HpmDesktopApp {
     }
 
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
-        self.fleet_source_generation = self.fleet_source_generation.wrapping_add(1);
+        self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
+        self.last_saga_read = None;
         self.fleet_owner = None;
         // Even an empty live slice can have a previously selected row held by a freeze.
         self.reset_fleet_view(if fleet_replaced {
@@ -3897,15 +4089,22 @@ impl HpmDesktopApp {
             && (self.fleet_owner.is_some()
                 || self.snapshot.fleet.total_count != 0
                 || !self.snapshot.saga.sagas.is_empty());
+        // Filtering or a privacy change can leave a freeze following an empty
+        // view. Preserve a first empty freeze only if there is no prior Fleet state.
         let unverified_freeze = self.fleet_owner.is_none()
-            && matches!(
-                self.fleet_row_source,
-                FleetRowSource::FrozenInSnapshot | FleetRowSource::Retained { .. }
-            );
+            && self.fleet_still_water_frozen
+            && (self.snapshot.fleet.total_count != 0
+                || !self.visible_fleet_rows().is_empty()
+                || self.fleet_selected_row_id.is_some()
+                || !self.all_known_chains.is_empty());
         if owner_changed || unverified_freeze {
             // Resume through the existing hydration path even when the rows compare
             // equal. Keep newer requests on this connection eligible to complete.
             self.reset_fleet_view(FleetRowSource::AwaitingSnapshot);
+        }
+        if self.fleet_owner != owner || owner.is_none() {
+            self.fleet_source_generation.owner = self.fleet_source_generation.owner.wrapping_add(1);
+            self.reset_saga_source(false);
         }
         self.fleet_owner = owner;
     }
@@ -3918,8 +4117,109 @@ impl HpmDesktopApp {
         self.fleet_window_start = 0;
         self.all_known_chains.clear();
         self.fleet_row_source = source;
-        self.fleet_transit_stale =
-            self.fleet_awaiting_snapshot() && !self.snapshot.saga.sagas.is_empty();
+    }
+
+    fn apply_saga_read(
+        &mut self,
+        read: std::ops::Range<Instant>,
+        sagas: &mut Vec<hpm_app_core::BridgeSagaRecord>,
+    ) {
+        if let Some(last) = &mut self.last_saga_read {
+            // Request sequence orders positions, but its transfer read can be older.
+            if read.end < last.start {
+                sagas.clear();
+                return;
+            }
+            if read.start <= last.end {
+                let previous_end = last.end;
+                last.start = last.start.max(read.start);
+                last.end = last.end.max(read.end);
+                if let Some(pending) = &mut self.pending_sagas {
+                    if same_sagas(&mut pending.records, sagas) {
+                        // A run of matching reads can overlap indefinitely. Once
+                        // every conflicting read is strictly older, all possible
+                        // latest observations agree. Publish only the new reply.
+                        if read.start > pending.conflict_end {
+                            self.pending_sagas = None;
+                            self.bridge_unavailable = false;
+                        } else {
+                            sagas.clear();
+                        }
+                        return;
+                    }
+                } else if !self.bridge_unavailable && same_sagas(sagas, &self.snapshot.saga.sagas) {
+                    sagas.clear();
+                    return;
+                }
+                // Only the list with the latest status can help a later overlap.
+                // A nested disagreement extends its conflict window. A tie rules
+                // out both lists until a read with a later status arrives.
+                let previous = self.pending_sagas.take();
+                self.reset_saga_source(false);
+                if read.end > previous_end {
+                    self.pending_sagas = Some(PendingSagas {
+                        records: std::mem::take(sagas),
+                        conflict_end: previous_end,
+                    });
+                } else {
+                    sagas.clear();
+                    if read.end < previous_end
+                        && let Some(mut pending) = previous
+                    {
+                        pending.conflict_end = pending.conflict_end.max(read.end);
+                        self.pending_sagas = Some(pending);
+                    }
+                }
+                return;
+            }
+        }
+        self.pending_sagas = None;
+        self.last_saga_read = Some(read);
+        if sagas.is_empty() {
+            if !self.snapshot.saga.sagas.is_empty() {
+                self.reset_saga_source(false);
+            }
+            self.bridge_unavailable = false;
+        }
+    }
+
+    fn reset_saga_source(&mut self, replaced: bool) {
+        self.pending_sagas = None;
+        self.saga_source_generation = self.saga_source_generation.wrapping_add(1);
+        self.saga_show_reorg_drill = false;
+        // A backend switch also invalidates a previously confirmed empty list.
+        self.bridge_unavailable = !replaced;
+        if !replaced && !self.snapshot.saga.sagas.is_empty() {
+            // Reset the source of the tray, inspector, Watch projection and
+            // AccessKit together, before any new snapshot can retain old records.
+            let mut core = self.core.lock();
+            let mut out = core.discard_portfolio_sagas();
+            self.last_dirty.mark(out.dirty.mask);
+            // Only the two bridge totals can change in Fleet. Keep its rows and warm map.
+            if out.dirty.contains(DirtySlices::FLEET) {
+                let fleet = &core.snapshot().fleet;
+                self.snapshot
+                    .fleet
+                    .in_transit_usdc_display
+                    .clone_from(&fleet.in_transit_usdc_display);
+                self.snapshot
+                    .fleet
+                    .awaiting_wave1_usdc_display
+                    .clone_from(&fleet.awaiting_wave1_usdc_display);
+                if self.fleet_gap_cached_rev == self.snapshot.slice_revs.fleet_rev {
+                    self.fleet_gap_cached_rev = core.snapshot().slice_revs.fleet_rev;
+                }
+                out.dirty.mask &= !DirtySlices::FLEET;
+            }
+            sync_dirty_slices(&mut self.snapshot, core.snapshot(), &out, false);
+            drop(core);
+            if out.dirty.contains(DirtySlices::REVIEW) {
+                self.reset_hold_to_arm();
+                self.digest_confirm_input.clear();
+                self.arming_revealed = false;
+                self.unsigned_json_copied = false;
+            }
+        }
     }
 
     /// A backend switch can precede the first snapshot from the new source.
@@ -3930,7 +4230,7 @@ impl HpmDesktopApp {
     /// Bridge amounts for the current Fleet header.
     #[must_use]
     pub fn fleet_transit_displays(&self) -> [&str; 2] {
-        if self.fleet_transit_stale {
+        if self.bridge_unavailable {
             return ["—"; 2];
         }
         let fleet = &self.snapshot.fleet;
@@ -3949,12 +4249,37 @@ impl HpmDesktopApp {
         }
     }
 
+    /// The table can end on a partial page after selection or a shorter live snapshot.
+    /// Rendering, page navigation and AccessKit must agree on the first displayed row.
+    pub(crate) fn fleet_table_window(&self, len: usize) -> std::ops::Range<usize> {
+        let last_page =
+            len.saturating_sub(1) / DEFAULT_FLEET_WINDOW_ROWS * DEFAULT_FLEET_WINDOW_ROWS;
+        let start = self.fleet_window_start.min(last_page);
+        start..start.saturating_add(DEFAULT_FLEET_WINDOW_ROWS).min(len)
+    }
+
     fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
         if self.fleet_awaiting_snapshot() {
             return Task::none();
         }
         // Both thaw and a repeated freeze switch back to the latest snapshot.
         let rows_changed = matches!(self.fleet_row_source, FleetRowSource::Retained { .. });
+        let sync_fleet = rows_changed
+            && self.snapshot.shell.route == Route::Fleet
+            && (frozen || self.fleet_pending_sort.is_none());
+        if sync_fleet {
+            // The summary already follows the live snapshot. Only the row count and
+            // the clamped table window come from the retained rows. Still Water
+            // itself has no node. Keep all other sync checks, including focus.
+            let live = &self.snapshot.fleet.rows;
+            let retained = self.visible_fleet_rows();
+            let window = self.fleet_table_window(live.len());
+            if retained.len() != live.len() || retained.get(window.clone()) != live.get(window) {
+                self.last_a11y_sync_key = None;
+            } else if let Some(key) = &mut self.last_a11y_sync_key {
+                key.fleet_still_water_frozen = frozen;
+            }
+        }
         self.fleet_still_water_frozen = frozen;
         self.fleet_row_source = self.snapshot_row_source();
         if !frozen {
@@ -3971,10 +4296,7 @@ impl HpmDesktopApp {
         if rows_changed || self.cached_fleet_gap_projection().is_none() {
             self.refresh_fleet_gap_dots_cache();
         }
-        if rows_changed && self.snapshot.shell.route == Route::Fleet {
-            // Refreezing can replace every visible value without changing the live
-            // revision, row count, selection or freeze flag in the sync key.
-            self.last_a11y_sync_key = None;
+        if sync_fleet {
             self.sync_live_accesskit();
         }
         Task::none()
@@ -5198,11 +5520,8 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                let start = self
-                    .fleet_window_start
-                    .min(rows.len().saturating_sub(DEFAULT_FLEET_WINDOW_ROWS));
-                let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(rows.len());
-                for (offset, r) in rows.get(start..end).unwrap_or(&[]).iter().enumerate() {
+                let window = self.fleet_table_window(rows.len());
+                for (offset, r) in rows.get(window).unwrap_or(&[]).iter().enumerate() {
                     let slug = sanitize_id_segment(&r.id);
                     b.push(
                         tbl,
@@ -5489,7 +5808,11 @@ impl HpmDesktopApp {
                         identifier: "hpm.saga.pearl-chain".to_owned(),
                         role: "region",
                         label: "Cross-Chain Saga PearlChain Timeline".to_owned(),
-                        value: Some(format!("{} active sagas", sg.active_count)),
+                        value: Some(if self.bridge_unavailable {
+                            BRIDGE_UNAVAILABLE.to_owned()
+                        } else {
+                            format!("{} active sagas", sg.active_count)
+                        }),
                         description: None,
                         bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 96.0),
                         enabled: true,
@@ -5747,7 +6070,7 @@ fn sync_dirty_slices(
     dst: &mut ViewModelSnapshot,
     src: &ViewModelSnapshot,
     output: &hpm_app_core::DispatchOutput,
-    score_navigation: bool,
+    navigation: bool,
 ) {
     let dirty = output.dirty;
     if dirty.contains(DirtySlices::REVIEW) {
@@ -5765,13 +6088,14 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
     }
-    // Navigation changes only the caret and (on a move) possibly completions.
     // A skipped dispatch or a saturated revision makes the previous state ambiguous.
-    if score_navigation
-        && dirty.mask == DirtySlices::SCORE
+    let consecutive_navigation = navigation
         && output.effects.is_empty()
         && src.revision != u64::MAX
-        && dst.revision.checked_add(1) == Some(src.revision)
+        && dst.revision.checked_add(1) == Some(src.revision);
+    // Score navigation changes only the caret and possibly completions.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SCORE
         && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
         && dst.score.document_version == src.score.document_version
         && dst.score.file_path == src.score.file_path
@@ -5790,7 +6114,19 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::SENTINEL) {
         dst.sentinel.clone_from(&src.sentinel);
     }
-    if dirty.contains(DirtySlices::SAGA) {
+    // SelectSaga changes only the focused ID. Keep the records and their totals
+    // together. Every other command, including hydration, copies the full slice.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SAGA
+        && src.slice_revs.saga_rev != u64::MAX
+        && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
+        && dst.saga.sagas.len() == src.saga.sagas.len()
+    {
+        sync_opt_string(
+            &mut dst.saga.selected_saga_id,
+            src.saga.selected_saga_id.as_deref(),
+        );
+    } else if dirty.contains(DirtySlices::SAGA) {
         dst.saga.clone_from(&src.saga);
     }
     if dirty.contains(DirtySlices::SIGNING_HANDOFF) {
@@ -6100,11 +6436,38 @@ pub fn visible_strata_nodes(
     out
 }
 
-fn compute_editor_cursor_utf16(editor: &text_editor::Content, full_text: &str) -> usize {
-    let pos = editor.cursor().position;
+// Keep at most one short line of the actual editor text. The core may have reset its
+// Score buffer independently. An edit, snippet insertion or editor replacement must
+// refresh or discard this line before subsequent navigation.
+struct ScoreCursorLine {
+    index: usize,
+    start: usize,
+    text: String,
+}
+
+impl ScoreCursorLine {
+    fn offset(&self, column: usize) -> usize {
+        self.start
+            .saturating_add(self.text.chars().take(column).map(char::len_utf16).sum())
+    }
+}
+
+fn editor_offset(
+    pos: text_editor::Position,
+    full_text: &str,
+    cached: &mut Option<ScoreCursorLine>,
+) -> usize {
+    *cached = None;
     let mut utf16 = 0_usize;
     for (idx, line) in full_text.split('\n').enumerate() {
         if idx == pos.line {
+            if line.len() <= 4096 {
+                *cached = Some(ScoreCursorLine {
+                    index: idx,
+                    start: utf16,
+                    text: line.to_owned(),
+                });
+            }
             let col_utf16: usize = line.chars().take(pos.column).map(char::len_utf16).sum();
             return utf16.saturating_add(col_utf16);
         }
@@ -6232,7 +6595,7 @@ fn sanitize_id_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod score_sync_tests {
+mod navigation_sync_tests {
     use hpm_app_core::{DispatchOutput, ViewModelSnapshot};
 
     use super::{
@@ -6299,6 +6662,48 @@ mod score_sync_tests {
         assert_eq!(app.snapshot.score.analysis.diagnostics, []);
         dispatch_and_compare(&mut app, AppCommand::FocusScoreLine { line: 3 });
         dispatch_and_compare(&mut app, AppCommand::ExitDemoMode);
+    }
+
+    #[test]
+    fn selecting_a_saga_preserves_records_and_matches_full_snapshots() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let records = app.snapshot.saga.sagas.as_ptr();
+        let first = app.snapshot.saga.sagas.first().map(|s| s.saga_id.clone());
+        assert!(first.is_some());
+        for saga_id in [None, first.clone(), first, Some("missing".to_owned()), None] {
+            dispatch_and_compare(&mut app, AppCommand::SelectSaga { saga_id });
+            assert_eq!(app.snapshot.saga.sagas.as_ptr(), records);
+            assert_eq!(app.snapshot.saga, app.core.lock().snapshot().saga);
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unexpected_selection_restores_the_full_saga_slice() {
+        let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+        let mut before = core.snapshot().clone();
+        let out = core.dispatch(AppCommand::SelectSaga {
+            saga_id: Some("missing".to_owned()),
+        });
+        let src = core.snapshot();
+        assert_eq!(out.dirty.mask, DirtySlices::SAGA);
+        before.saga.in_transit_usdc_display.push_str(" stale");
+        let check = |invalidate: fn(&mut ViewModelSnapshot, &mut DispatchOutput)| {
+            let mut dst = before.clone();
+            let mut output = out.clone();
+            invalidate(&mut dst, &mut output);
+            sync_dirty_slices(&mut dst, src, &output, true);
+            assert_eq!(&dst, src);
+        };
+        check(|dst, _| dst.revision = u64::MAX);
+        check(|dst, _| dst.slice_revs.saga_rev = u64::MAX);
+        check(|dst, _| dst.saga.sagas.clear());
+        check(|_, out| {
+            out.effects
+                .push(AppEffect::CancelRequest { request_seq: 1 });
+        });
+        check(|_, out| out.dirty.mark(DirtySlices::SHELL));
+        sync_dirty_slices(&mut before, src, &out, false);
+        assert_eq!(&before, src);
     }
 
     #[test]
@@ -6524,6 +6929,72 @@ mod fleet_freeze_tests {
         );
     }
 
+    fn numbered_snapshot(count: u32) -> LiveSnapshotPayload {
+        let mut next = snapshot("Original", 30);
+        let template = next.fleet_rows.pop().expect("one row");
+        next.fleet_rows = (0..count)
+            .map(|i| {
+                let mut row = template.clone();
+                row.id = format!("row{i}");
+                row.ice_realizable_raw -= i128::from(i) * 1_000_000;
+                row
+            })
+            .collect();
+        next
+    }
+
+    #[test]
+    fn thaw_and_refreeze_publish_the_partial_page_and_step_back_from_it() {
+        for frozen in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), numbered_snapshot(101));
+            let _ = app.update(DesktopMessage::SelectFleetRow("row100".into()));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            complete(&mut app, 3, Some([1; 20]), numbered_snapshot(21));
+            assert!(accessible_value(&app, "hpm.fleet.row.row100").is_some());
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert!(accessible_value(&app, "hpm.fleet.row.row100").is_none());
+            assert!(accessible_value(&app, "hpm.fleet.row.row20").is_some());
+            assert!(accessible_value(&app, "hpm.fleet.row.row19").is_none());
+            let _ = app.update(DesktopMessage::FleetWindowStep(-20));
+            assert_eq!(app.fleet_window_start, 0);
+            assert!(accessible_value(&app, "hpm.fleet.row.row0").is_some());
+            assert!(accessible_value(&app, "hpm.fleet.row.row20").is_none());
+            assert_projection(&app);
+        }
+    }
+
+    #[test]
+    fn reuse_the_published_window_only_for_offscreen_changes() {
+        for frozen in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), numbered_snapshot(21));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            let mut next = numbered_snapshot(21);
+            next.fleet_rows.last_mut().expect("last row").exit_gap_bps = 300;
+            complete(&mut app, 3, Some([1; 20]), next.clone());
+            let rev = app.accesskit_bridge.revision();
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            app.sync_live_accesskit();
+            assert_eq!(app.accesskit_bridge.revision(), rev);
+            assert_eq!(app.fleet_gap_counts.critical, 1);
+            assert_projection(&app);
+
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            next.fleet_rows.first_mut().expect("first row").exit_gap_bps = 310;
+            complete(&mut app, 4, Some([1; 20]), next);
+            let rev = app.accesskit_bridge.revision();
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert_eq!(app.accesskit_bridge.revision(), rev + 1);
+            assert!(
+                accessible_value(&app, "hpm.fleet.row.row0")
+                    .expect("updated row")
+                    .ends_with("310 bps")
+            );
+            assert_projection(&app);
+        }
+    }
+
     #[test]
     fn freeze_borrows_then_moves_the_original_rows_only_once() {
         let mut app = demo();
@@ -6609,6 +7080,11 @@ mod fleet_freeze_tests {
         }
     }
 
+    fn saga_read() -> std::ops::Range<super::Instant> {
+        let now = super::Instant::now();
+        now..now
+    }
+
     fn complete(
         app: &mut HpmDesktopApp,
         request_seq: u64,
@@ -6618,7 +7094,12 @@ mod fleet_freeze_tests {
         let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
             source_generation: app.fleet_source_generation,
             request_seq,
-            result: Ok(FetchedLiveSnapshot { owner, payload }),
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                // Empty synthetic payloads model a positions-only refresh.
+                saga_read: (!payload.sagas.is_empty()).then(saga_read),
+                payload,
+            }),
         });
     }
 
@@ -6717,6 +7198,7 @@ mod fleet_freeze_tests {
             source_generation: generation,
             request_seq: 5,
             result: Ok(FetchedLiveSnapshot {
+                saga_read: Some(saga_read()),
                 owner: Some([2; 20]),
                 payload: snapshot("Latest", 20),
             }),
@@ -6762,6 +7244,7 @@ mod fleet_freeze_tests {
             source_generation: previous,
             request_seq: 99,
             result: Ok(FetchedLiveSnapshot {
+                saga_read: Some(saga_read()),
                 owner: Some([1; 20]),
                 payload: snapshot("Original", 30),
             }),
@@ -6770,39 +7253,785 @@ mod fleet_freeze_tests {
         assert_replacement(&app);
     }
 
+    fn assert_bridge_unavailable(app: &HpmDesktopApp) {
+        assert_eq!(
+            app.tray_model().active_saga_summary,
+            super::BRIDGE_UNAVAILABLE
+        );
+        assert_eq!(
+            accessible_value(app, "hpm.saga.pearl-chain"),
+            Some(super::BRIDGE_UNAVAILABLE)
+        );
+        assert_eq!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.saga.bridge-checkpoint"),
+            None
+        );
+        assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+    }
+
     #[test]
     fn fleet_hides_unreplaced_bridge_amounts_across_accounts() {
         let mut old = snapshot("Original", 30);
         let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        saga.bridge_protocol = "Previous bridge".into();
         saga.state = hpm_app_core::BridgeSagaState::SourceConfirmed;
         saga.expected_amount_raw = 123_000_000;
         saga.actual_delivered_amount_raw = None;
         old.sagas.push(saga.clone());
         for reconnect in [false, true] {
             let mut app = live();
+            let previous = app.fleet_source_generation;
             complete(&mut app, 2, Some([1; 20]), old.clone());
             let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
             let _ = app.update(DesktopMessage::SetFleetStillWater(true));
             complete(&mut app, 3, Some([1; 20]), replacement());
             assert_eq!(app.fleet_transit_displays(), ["123.00 USDC", "0.00 USDC"]);
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+            assert!(
+                app.tray_model()
+                    .active_saga_summary
+                    .contains("Previous bridge")
+            );
             if reconnect {
                 let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
                     api_base_url: "http://127.0.0.1:9123".into(),
                 });
+                assert_bridge_unavailable(&app);
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 2,
+                    result: Err("offline".into()),
+                });
+                complete(&mut app, 1, Some([1; 20]), old.clone());
+                assert_eq!(
+                    app.snapshot.shell.connectivity,
+                    super::ConnectivityState::Offline503
+                );
+                assert_bridge_unavailable(&app);
             }
             complete(&mut app, 4, Some([2; 20]), replacement());
+            assert_bridge_unavailable(&app);
+            let _ = app.update(DesktopMessage::Navigate(Route::Fleet));
             assert_replacement(&app);
-            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
-            complete(&mut app, 3, Some([1; 20]), old.clone());
-            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation: previous,
+                request_seq: if reconnect { 99 } else { 3 },
+                result: Ok(FetchedLiveSnapshot {
+                    saga_read: Some(saga_read()),
+                    owner: Some([1; 20]),
+                    payload: old.clone(),
+                }),
+            });
+            assert_bridge_unavailable(&app);
             let mut fresh = replacement();
             let mut current = saga.clone();
+            current.bridge_protocol = "New bridge".into();
             current.state = hpm_app_core::BridgeSagaState::SettledReserved;
             current.actual_delivered_amount_raw = Some(110_000_000);
             fresh.sagas.push(current);
             complete(&mut app, 5, Some([2; 20]), fresh);
             assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            assert!(app.tray_model().active_saga_summary.contains("New bridge"));
+            assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
         }
+    }
+
+    #[test]
+    fn ownerless_refresh_cannot_keep_an_earlier_unidentified_bridge() {
+        let mut app = live();
+        let mut first = snapshot("Unidentified", 30);
+        let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        saga.bridge_protocol = "Previous bridge".into();
+        saga.state = hpm_app_core::BridgeSagaState::SettledReserved;
+        saga.actual_delivered_amount_raw = Some(123_000_000);
+        let id = saga.saga_id.clone();
+        first.sagas.push(saga);
+        complete(&mut app, 2, None, first);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "123.00 USDC"]);
+        // A mismatched amount leaves a diagnostic for this transfer.
+        let _ = app.update(receipt(&id, app.saga_source_generation));
+        assert!(
+            app.snapshot
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains(&id))
+        );
+        complete(&mut app, 3, None, replacement());
+        assert_replacement(&app);
+        assert_eq!(app.snapshot.shell.status_banner, None);
+        assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        let _ = app.update(DesktopMessage::ToggleLocale);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        assert_bridge_unavailable(&app);
+    }
+
+    fn settled_bridge() -> (LiveSnapshotPayload, String) {
+        let mut payload = replacement();
+        let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        let id = saga.saga_id.clone();
+        saga.state = hpm_app_core::BridgeSagaState::SettledReserved;
+        saga.actual_delivered_amount_raw = Some(110_000_000);
+        saga.dst_block_hash = Some("block".into());
+        saga.wave1_resim = None;
+        payload.sagas.push(saga);
+        (payload, id)
+    }
+
+    fn receipt(id: &str, generation: u64) -> DesktopMessage {
+        DesktopMessage::SagaWave1ResimCompleted {
+            generation,
+            saga_id: id.to_owned(),
+            result: Ok(super::Wave1ResimReceipt {
+                dst_block_number: 4,
+                dst_block_hash: "block".into(),
+                simulated_input_amount_raw: 110_000_000,
+                execution_id: "execution".into(),
+                approval_digest: "digest".into(),
+                market_drift_bps: 1,
+                expires_at_unix_ms: u64::MAX,
+            }),
+        }
+    }
+
+    #[test]
+    fn delayed_positions_must_not_republish_an_earlier_transfer_read() {
+        use std::time::{Duration, Instant};
+
+        let old = Instant::now();
+        let current = old + Duration::from_secs(1);
+        let fresh = current + Duration::from_secs(1);
+        let sender = Some([1; 20]);
+        let recipient = Some([2; 20]);
+        let (reserved, _) = settled_bridge();
+        for owner in [sender, recipient] {
+            for empty in [false, true] {
+                let mut app = live();
+                let source_generation = app.fleet_source_generation;
+                let reply =
+                    |request_seq, owner, payload, saga_read| DesktopMessage::LiveSnapshotLoaded {
+                        source_generation,
+                        request_seq,
+                        result: Ok(FetchedLiveSnapshot {
+                            owner,
+                            saga_read: Some(saga_read),
+                            payload,
+                        }),
+                    };
+                // Worker 3 reads transfers first but waits for positions. Both
+                // addresses participate, so the wallet filter alone cannot help.
+                let mut delayed = snapshot("Latest position", 50);
+                if !empty {
+                    let mut transfer = reserved.sagas.first().expect("reserved").clone();
+                    transfer.state = hpm_app_core::BridgeSagaState::SourceConfirmed;
+                    transfer.expected_amount_raw = 112_000_000;
+                    transfer.actual_delivered_amount_raw = None;
+                    delayed.sagas.push(transfer);
+                }
+                let _ = app.update(reply(2, sender, reserved.clone(), current..current));
+                let _ = app.update(reply(3, owner, delayed, old..old));
+                assert_eq!(
+                    app.visible_fleet_rows().first().expect("position").label,
+                    "Latest position"
+                );
+                assert_eq!(app.fleet_owner, owner);
+                if owner == sender {
+                    assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+                } else {
+                    assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                    assert_eq!(app.snapshot.saga.sagas, []);
+                }
+
+                // An intersecting empty read cannot prove settlement.
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 4,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner,
+                        saga_read: Some(old..fresh),
+                        payload: replacement(),
+                    }),
+                });
+                assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                let later = fresh + Duration::from_secs(1);
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 5,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner,
+                        saga_read: Some(later..later),
+                        payload: replacement(),
+                    }),
+                });
+                assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_transfer_reads_wait_for_a_disjoint_read_to_restore_amounts() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, id) = settled_bridge();
+        let owner = Some([1; 20]);
+        let mut app = live();
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let source_generation = app.fleet_source_generation;
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(at(start)..at(end)),
+                payload,
+            }),
+        };
+
+        let _ = app.update(reply(2, reserved.clone(), 2, 4));
+        let generation = app.saga_source_generation;
+        // Equal data can be decoded at different times.
+        let mut same = reserved.clone();
+        let transfer = same.sagas.first_mut().expect("transfer");
+        transfer.started_at_unix_ms += 1;
+        transfer.updated_at_unix_ms += 1;
+        let _ = app.update(reply(3, same, 1, 6));
+        assert_eq!(app.saga_source_generation, generation);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+
+        let mut other = reserved.clone();
+        other
+            .sagas
+            .first_mut()
+            .expect("transfer")
+            .actual_delivered_amount_raw = Some(99_000_000);
+        let _ = app.update(reply(4, other, 5, 7));
+        assert_bridge_unavailable(&app);
+        // Neither a partial result nor another overlap restores disputed data.
+        complete(&mut app, 5, owner, replacement());
+        let _ = app.update(reply(6, reserved.clone(), 7, 8));
+        assert_bridge_unavailable(&app);
+        let _ = app.update(reply(7, reserved, 9, 10));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        let revision = app.snapshot.revision;
+        let _ = app.update(receipt(&id, generation));
+        assert_eq!(app.snapshot.revision, revision);
+    }
+
+    #[test]
+    fn matching_reads_restore_totals_once_the_conflict_is_older() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, id) = settled_bridge();
+        let mut app = live();
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        let source_generation = app.fleet_source_generation;
+        let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner: Some([1; 20]),
+                saga_read: Some(at(start)..at(end)),
+                payload,
+            }),
+        };
+
+        let _ = app.update(reply(2, reserved.clone(), 1, 4));
+        let generation = app.saga_source_generation;
+        let _ = app.update(reply(3, replacement(), 3, 6));
+        assert_bridge_unavailable(&app);
+        // A tie still admits the earlier transfer. A partial read proves nothing.
+        let _ = app.update(reply(4, replacement(), 4, 7));
+        complete(&mut app, 5, Some([1; 20]), replacement());
+        assert_bridge_unavailable(&app);
+        // Every read that could still be newest is empty.
+        let _ = app.update(reply(6, replacement(), 5, 8));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+
+        let _ = app.update(reply(7, reserved.clone(), 6, 10));
+        assert_bridge_unavailable(&app);
+        let mut latest = reserved;
+        let transfer = latest.sagas.first_mut().expect("transfer");
+        transfer.started_at_unix_ms += 1;
+        transfer.updated_at_unix_ms += 1;
+        let _ = app.update(reply(8, latest.clone(), 9, 12));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        assert_eq!(app.snapshot.saga.sagas, latest.sagas);
+        let revision = app.snapshot.revision;
+        let _ = app.update(receipt(&id, generation));
+        assert_eq!(app.snapshot.revision, revision);
+    }
+
+    #[test]
+    fn nested_disagreement_cannot_replace_the_candidate_with_the_latest_status() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, id) = settled_bridge();
+        for conflict_end in [6, 10] {
+            let mut app = live();
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            let base = Instant::now();
+            let at = |offset| base + Duration::from_millis(offset);
+            let source_generation = app.fleet_source_generation;
+            let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq,
+                result: Ok(FetchedLiveSnapshot {
+                    owner: Some([1; 20]),
+                    saga_read: Some(at(start)..at(end)),
+                    payload,
+                }),
+            };
+
+            let _ = app.update(reply(2, replacement(), 1, 5));
+            let generation = app.saga_source_generation;
+            let _ = app.update(reply(3, reserved.clone(), 3, 10));
+            assert_bridge_unavailable(&app);
+            // Delayed positions can deliver a transfer read out of status order.
+            let _ = app.update(reply(4, replacement(), 4, conflict_end));
+            assert_bridge_unavailable(&app);
+            let _ = app.update(reply(5, reserved.clone(), 6, 7));
+            assert_bridge_unavailable(&app);
+            let _ = app.update(reply(6, reserved.clone(), 7, 8));
+            assert!(app.pending_sagas.is_none());
+            if conflict_end == 10 {
+                // Both conflicting statuses tie. Only a later read can resolve it.
+                assert_bridge_unavailable(&app);
+                let _ = app.update(reply(7, reserved.clone(), 11, 12));
+            }
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            let revision = app.snapshot.revision;
+            let _ = app.update(receipt(&id, generation));
+            assert_eq!(app.snapshot.revision, revision);
+        }
+    }
+
+    #[test]
+    fn partial_refresh_hides_empty_until_a_later_matching_read() {
+        use std::time::{Duration, Instant};
+
+        let mut app = live();
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        let owner = Some([1; 20]);
+        let source_generation = app.fleet_source_generation;
+        let empty = |request_seq, start, end| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(at(start)..at(end)),
+                payload: replacement(),
+            }),
+        };
+        let _ = app.update(empty(2, 3, 8));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+        complete(&mut app, 3, owner, replacement());
+        assert_bridge_unavailable(&app);
+        let _ = app.update(empty(4, 3, 9));
+        assert_bridge_unavailable(&app);
+        let _ = app.update(empty(5, 4, 10));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+
+        complete(&mut app, 6, owner, replacement());
+        complete(&mut app, 7, Some([2; 20]), replacement());
+        assert_bridge_unavailable(&app);
+        assert!(app.pending_sagas.is_none());
+    }
+
+    #[test]
+    fn only_a_newer_outstanding_refresh_can_use_the_pending_transfer_list() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, _) = settled_bridge();
+        for last in [4, 5] {
+            let newer = last == 5;
+            let mut app = live();
+            let owner = Some([1; 20]);
+            let source_generation = app.fleet_source_generation;
+            let base = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("earlier read");
+            let at = |offset| base + Duration::from_millis(offset);
+            let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq,
+                result: Ok(FetchedLiveSnapshot {
+                    owner,
+                    saga_read: Some(at(start)..at(end)),
+                    payload,
+                }),
+            };
+            // Keep request 2 outstanding. It is already too old to be accepted.
+            let tasks = app.execute_effects(
+                (2..=last)
+                    .map(|request_seq| super::AppEffect::RefreshPortfolioSnapshot { request_seq })
+                    .collect(),
+            );
+            let _ = app.update(reply(3, replacement(), 1, 4));
+            let _ = app.update(reply(4, reserved.clone(), 3, 7));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            assert_eq!(app.pending_sagas.is_some(), newer);
+            let _ = app.update(reply(2, replacement(), 3, 8));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            if newer {
+                let _ = app.update(reply(5, reserved.clone(), 5, 9));
+            } else {
+                let _ = app.update(reply(5, reserved.clone(), 10, 11));
+            }
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            assert!(app.pending_sagas.is_none());
+            drop(tasks);
+        }
+    }
+
+    #[test]
+    fn unrelated_work_cannot_keep_an_unpublished_transfer_list_alive() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, _) = settled_bridge();
+        for (newer, switched) in [(false, false), (true, false), (true, true)] {
+            let mut app = live();
+            let source_generation = app.fleet_source_generation;
+            let base = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("earlier read");
+            let at = |offset| base + Duration::from_millis(offset);
+            let reply =
+                |request_seq, owner, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                    source_generation,
+                    request_seq,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner: Some(owner),
+                        saga_read: Some(at(start)..at(end)),
+                        payload,
+                    }),
+                };
+            let mut work = vec![super::AppEffect::RefreshPortfolioSnapshot { request_seq: 3 }];
+            if newer {
+                work.push(super::AppEffect::RefreshPortfolioSnapshot { request_seq: 4 });
+            }
+            work.push(super::AppEffect::FetchHistoryAnalytics {
+                request_seq: 5,
+                address: format!("0x{}", "01".repeat(20)),
+                window_days: 30,
+            });
+            let tasks = app.execute_effects(work);
+            let owner = if switched { [2; 20] } else { [1; 20] };
+            let _ = app.update(reply(2, [1; 20], replacement(), 1, 4));
+            let _ = app.update(reply(3, owner, reserved.clone(), 3, 7));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            assert!(app.in_flight_requests.contains_key(&5));
+            assert_eq!(app.pending_sagas.is_some(), newer && !switched);
+            if newer {
+                let _ = app.update(reply(4, owner, reserved.clone(), 5, 9));
+                if switched {
+                    assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                } else {
+                    assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+                }
+            }
+            assert!(app.pending_sagas.is_none());
+            drop(tasks);
+        }
+    }
+
+    #[test]
+    fn large_transfer_cleanup_is_bounded_and_emits_no_message() {
+        use iced::futures::StreamExt;
+
+        let (snapshot, _) = settled_bridge();
+        let record = snapshot.sagas.first().expect("reserved transfer");
+        let retire = |count| {
+            super::PendingSagas {
+                records: vec![record.clone(); count],
+                conflict_end: super::Instant::now(),
+            }
+            .retire(iced::Task::none())
+        };
+        assert_eq!(retire(64).units(), 0);
+        let busy = retire(1024);
+        assert_eq!(busy.units(), 1);
+        assert_eq!(retire(1024).units(), 0);
+        drop(busy);
+
+        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        assert!(runtime.block_on(cleanup.next()).is_none());
+        assert_eq!(retire(1024).units(), 1);
+    }
+
+    #[test]
+    fn confirmed_empty_retires_transfers_and_recovers_after_a_source_change() {
+        let (old, id) = settled_bridge();
+        let original = Some([1; 20]);
+        for (reconnect, owner) in [
+            (false, original),
+            (false, Some([2; 20])),
+            (true, original),
+            (false, None),
+        ] {
+            let mut app = live();
+            complete(&mut app, 2, original, old.clone());
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            let previous = app.saga_source_generation;
+            let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+            if reconnect {
+                let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+                    api_base_url: "http://127.0.0.1:9123".into(),
+                });
+            }
+
+            let source_generation = app.fleet_source_generation;
+            let empty = |source_generation, request_seq| DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq,
+                result: Ok(FetchedLiveSnapshot {
+                    owner,
+                    saga_read: Some(saga_read()),
+                    payload: replacement(),
+                }),
+            };
+            // A partial refresh is not evidence of settlement. An older empty list
+            // cannot override it, even if it arrives on the current connection.
+            complete(&mut app, 4, owner, replacement());
+            let _ = app.update(empty(source_generation, 3));
+            if reconnect || owner != original {
+                assert_bridge_unavailable(&app);
+            } else {
+                assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            }
+
+            // Request 5 starts after the switch, unlike the stale request above.
+            let _ = app.update(empty(app.fleet_source_generation, 5));
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+            assert_eq!(
+                app.tray_model().active_saga_summary,
+                "No active cross-chain sagas"
+            );
+            assert_eq!(
+                accessible_value(&app, "hpm.saga.pearl-chain"),
+                Some("0 active sagas")
+            );
+            assert_eq!(accessible_value(&app, "hpm.saga.bridge-checkpoint"), None);
+            let rev = app.snapshot.revision;
+            let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id.clone()));
+            assert_eq!(app.snapshot.revision, rev);
+
+            complete(&mut app, 6, owner, old.clone());
+            let rev = app.snapshot.revision;
+            let _ = app.update(receipt(&id, previous));
+            assert_eq!(app.snapshot.revision, rev);
+            assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+        }
+    }
+
+    #[test]
+    fn overlapping_pair_cannot_roll_back_an_owner_or_clear_new_bridge_data() {
+        let (current, id) = settled_bridge();
+        for result in [
+            Err("late failure".into()),
+            Ok(FetchedLiveSnapshot {
+                owner: Some([1; 20]),
+                saga_read: Some(saga_read()),
+                payload: snapshot("Retired", 20),
+            }),
+            Ok(FetchedLiveSnapshot {
+                owner: None,
+                saga_read: Some(saga_read()),
+                payload: snapshot("Unknown", 20),
+            }),
+        ] {
+            let mut app = live();
+            // Requests 2 and 3 started together. The positions half of 3 observed
+            // the old owner but its slower saga half finished after 2 switched owners.
+            let source_generation = app.fleet_source_generation;
+            complete(&mut app, 2, Some([2; 20]), current.clone());
+            let revision = app.snapshot.revision;
+            let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq: 3,
+                result,
+            });
+            assert_eq!(app.snapshot.revision, revision);
+            assert_replacement(&app);
+            assert_eq!(app.fleet_owner, Some([2; 20]));
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            let _ = app.update(receipt(&id, app.saga_source_generation));
+            assert!(
+                app.snapshot
+                    .saga
+                    .sagas
+                    .first()
+                    .expect("active")
+                    .wave1_resim
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_pair_refreshes_matching_positions_and_preserves_current_sagas() {
+        let (current, _) = settled_bridge();
+        let mut app = live();
+        let source_generation = app.fleet_source_generation;
+        let owner = Some([2; 20]);
+        complete(&mut app, 2, owner, current);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let empty = |source_generation, request_seq| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(saga_read()),
+                payload: snapshot("Current position", 50),
+            }),
+        };
+        let _ = app.update(empty(source_generation, 3));
+        assert_eq!(
+            app.visible_fleet_rows().first().expect("position").label,
+            "Current position"
+        );
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+        let _ = app.update(empty(app.fleet_source_generation, 4));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+        assert_eq!(accessible_value(&app, "hpm.saga.bridge-checkpoint"), None);
+    }
+
+    #[test]
+    fn overlapping_pair_cannot_restore_a_transfer_after_an_owner_round_trip() {
+        let mut app = live();
+        let source_generation = app.fleet_source_generation;
+        let owner = Some([1; 20]);
+        complete(&mut app, 2, Some([2; 20]), replacement());
+        complete(&mut app, 3, owner, replacement());
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let (old, _) = settled_bridge();
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq: 4,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(saga_read()),
+                payload: old.clone(),
+            }),
+        });
+        assert_bridge_unavailable(&app);
+        complete(&mut app, 5, owner, old);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+    }
+
+    #[test]
+    fn late_resimulation_cannot_attach_to_a_reused_saga_id() {
+        let (payload, id) = settled_bridge();
+        for reconnect in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), payload.clone());
+            let previous = app.saga_source_generation;
+            let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+            assert!(matches!(
+                app.recorded_effects.as_slice(),
+                [super::AppEffect::RequestWave1Resimulation { .. }]
+            ));
+            if reconnect {
+                let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+                    api_base_url: "http://127.0.0.1:9123".into(),
+                });
+            } else {
+                complete(&mut app, 3, Some([2; 20]), payload.clone());
+            }
+            // Even a round trip back to the same owner cannot revive the old request.
+            complete(&mut app, 4, Some([1; 20]), payload.clone());
+            let rev = app.snapshot.revision;
+            app.recorded_effects.clear();
+            let _ = app.update(receipt(&id, previous));
+            let _ = app.update(DesktopMessage::SagaWave1ResimCompleted {
+                generation: previous,
+                saga_id: id.clone(),
+                result: Err("late".into()),
+            });
+            assert_eq!(app.snapshot.revision, rev);
+            assert_eq!(app.recorded_effects, []);
+            let current = app.saga_source_generation;
+            let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+            complete(&mut app, 5, Some([1; 20]), replacement());
+            let _ = app.update(receipt(&id, current));
+            assert!(
+                app.snapshot
+                    .saga
+                    .sagas
+                    .first()
+                    .expect("current saga")
+                    .wave1_resim
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn switching_portfolios_retires_prepared_bridge_review_and_keyboard_actions() {
+        let mut app = live();
+        let (old, id) = settled_bridge();
+        complete(&mut app, 2, Some([1; 20]), old);
+        let _ = app.update(DesktopMessage::SelectSaga(Some(id.clone())));
+        let _ = app.update(receipt(&id, app.saga_source_generation));
+        let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id.clone()));
+        assert_eq!(app.snapshot.shell.route, Route::Review);
+        assert!(app.snapshot.review.certificate.is_some());
+        let _ = app.update(DesktopMessage::UpdateDigestInput("abcdef".into()));
+        complete(&mut app, 3, Some([2; 20]), replacement());
+        assert_eq!(app.digest_confirm_input, "");
+        assert_eq!(accessible_value(&app, "hpm.review.ttl-meter"), None);
+        assert!(app.snapshot.review.certificate.is_none());
+        assert!(!app.snapshot.review.plan_title.contains(&id));
+        assert_eq!(app.core.lock().project_watch_snapshot_v1().active_sagas, []);
+        assert_eq!(app.snapshot.saga.selected_saga_id, None);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let rev = app.snapshot.revision;
+        app.recorded_effects.clear();
+        let _ = app.update(DesktopMessage::RouteStepSelection(1));
+        let _ = app.update(DesktopMessage::SelectSaga(Some(id.clone())));
+        let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+        let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id));
+        assert_eq!(app.snapshot.revision, rev);
+        assert_eq!(app.recorded_effects, []);
+        assert_eq!(app.snapshot.shell.route, Route::Sagas);
+    }
+
+    #[test]
+    fn failed_refresh_retires_pending_resimulation_and_ignores_older_success() {
+        let mut app = live();
+        let (old, id) = settled_bridge();
+        complete(&mut app, 2, Some([1; 20]), old.clone());
+        let previous = app.saga_source_generation;
+        let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: app.fleet_source_generation,
+            request_seq: 4,
+            result: Err("offline".into()),
+        });
+        complete(&mut app, 3, Some([2; 20]), old);
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Offline503
+        );
+        complete(&mut app, 5, Some([1; 20]), replacement());
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        let rev = app.snapshot.revision;
+        let _ = app.update(receipt(&id, previous));
+        assert_eq!(app.snapshot.revision, rev);
     }
 
     #[test]
@@ -6816,6 +8045,68 @@ mod fleet_freeze_tests {
             let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
             assert_replacement(&app);
         }
+    }
+
+    #[test]
+    fn an_empty_view_cannot_carry_frozen_selection_between_unverified_portfolios() {
+        for (drained, rebind) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = live();
+            complete(&mut app, 2, None, snapshot("Original", 30));
+            let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+            if drained {
+                let mut empty = replacement();
+                empty.fleet_rows.clear();
+                complete(&mut app, 3, None, empty);
+            }
+            if rebind {
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            }
+            let _ = app.update(DesktopMessage::FleetSearchChanged("next".into()));
+            if rebind {
+                // Rebind the frozen projection to the now-empty masked rows.
+                let _ = app.update(DesktopMessage::TogglePrivacy);
+            } else {
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            }
+            let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+            assert_eq!(app.visible_fleet_rows(), []);
+            assert!(app.fleet_still_water_frozen);
+
+            // The new portfolio uses the same ID for its second position.
+            let mut next = snapshot("Next position", 30);
+            let mut other = next.fleet_rows.first().expect("position").clone();
+            other.id = "first".into();
+            next.fleet_rows.push(other);
+            for row in &mut next.fleet_rows {
+                row.chain = "optimism".into();
+            }
+            complete(&mut app, 4, None, next);
+            assert_eq!(app.visible_fleet_rows().len(), 2);
+            assert_eq!(app.snapshot.fleet.search_query, "next");
+            assert_eq!(app.fleet_selected_row_id, None);
+            assert_eq!(app.fleet_gap_selected_idx, Some(0));
+            assert!(!app.fleet_still_water_frozen);
+            assert_eq!(app.fleet_pending_moves, 0);
+            assert_eq!(app.fleet_pending_sort, None);
+            assert!(!app.all_known_chains.iter().any(|chain| chain == "base"));
+            assert_projection(&app);
+        }
+    }
+
+    #[test]
+    fn an_initial_empty_freeze_can_follow_its_first_snapshot() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::fixture_default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        complete(&mut app, 1, None, replacement());
+        assert!(app.fleet_still_water_frozen);
+        assert_eq!(app.fleet_pending_sort, Some(FleetSortBy::LabelAsc));
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        assert_projection(&app);
     }
 
     #[test]
@@ -6988,6 +8279,7 @@ mod fleet_freeze_tests {
             source_generation: previous,
             request_seq: 0,
             result: Ok(FetchedLiveSnapshot {
+                saga_read: Some(saga_read()),
                 owner: Some([1; 20]),
                 payload: snapshot("Late", 50),
             }),
@@ -7103,5 +8395,79 @@ mod fleet_freeze_tests {
         assert!(!app.fleet_still_water_frozen);
         assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
         assert_projection(&app);
+    }
+}
+
+#[cfg(test)]
+mod editor_cursor_tests {
+    use super::{DesktopMessage, HpmDesktopApp, TestHarnessConfig, text_editor};
+    use text_editor::{Action, Edit, Motion};
+
+    // Independent reference for the shell's previous split-on-LF and take(column) convention.
+    fn compare(app: &mut HpmDesktopApp, action: Action) {
+        let _ = app.update(DesktopMessage::ScoreEditorAction(action));
+        let text = app.hcl_editor.text();
+        let pos = app.hcl_editor.cursor().position;
+        let expected = text
+            .split('\n')
+            .enumerate()
+            .take(pos.line + 1)
+            .map(|(index, line)| {
+                if index == pos.line {
+                    line.chars().take(pos.column).map(char::len_utf16).sum()
+                } else {
+                    line.encode_utf16().count() + 1
+                }
+            })
+            .sum::<usize>();
+        assert_eq!(app.snapshot.score.cursor_utf16, expected);
+        assert_eq!(app.snapshot.score, app.core.lock().snapshot().score);
+    }
+
+    #[test]
+    fn navigation_uses_editor_offsets_after_edits_pastes_and_resets() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::default(), None, false);
+        for sep in ["\n", "\r\n", "\r", "\n\r"] {
+            let _ = app.update(DesktopMessage::InsertScoreSnippet(format!(
+                "# 🧊é{sep}# नमस्ते{sep}# final"
+            )));
+            for action in [
+                Action::Move(Motion::DocumentStart),
+                Action::Move(Motion::Right),
+                Action::Move(Motion::Right),
+                Action::Select(Motion::Right),
+                Action::Move(Motion::End),
+                Action::Scroll { lines: 1 },
+                Action::Edit(Edit::Insert('♧')),
+                Action::Move(Motion::Left),
+                Action::Edit(Edit::Enter),
+                Action::Move(Motion::Home),
+                Action::Edit(Edit::Backspace),
+                Action::Move(Motion::Right),
+                Action::Move(Motion::DocumentEnd),
+                Action::Move(Motion::Left),
+            ] {
+                compare(&mut app, action);
+            }
+        }
+        let _ = app.update(DesktopMessage::EnterDemoMode);
+        assert!(app.score_cursor_line.is_none());
+        compare(&mut app, Action::Move(Motion::Right));
+        let _ = app.update(DesktopMessage::ExitDemoMode);
+        assert!(app.score_cursor_line.is_none());
+        compare(&mut app, Action::Move(Motion::DocumentStart));
+        let _ = app.update(DesktopMessage::ConnectLiveBackend);
+        assert!(app.score_cursor_line.is_none());
+    }
+
+    #[test]
+    fn a_long_line_does_not_leave_a_copy_in_the_cache() {
+        let mut cached = None;
+        let pos = text_editor::Position { line: 1, column: 3 };
+        assert_eq!(super::editor_offset(pos, "abc\nxyz", &mut cached), 7);
+        assert!(cached.is_some());
+        let long = format!("abc\n{}", "🧊".repeat(8192));
+        assert_eq!(super::editor_offset(pos, &long, &mut cached), 10);
+        assert!(cached.is_none());
     }
 }

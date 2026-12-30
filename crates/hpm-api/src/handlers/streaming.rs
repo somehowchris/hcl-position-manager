@@ -133,6 +133,7 @@ struct SseStreamState {
     activity: HeartbeatActivity,
     last_sent_seq: u64,
     sent_count: usize,
+    opening_comment: bool,
     done: bool,
 }
 
@@ -170,6 +171,9 @@ impl SseStreamState {
             // Drain the finite replay above, but don't let a busy live feed delay shutdown.
             if self.shutdown.as_ref().is_some_and(watch::Sender::is_closed) {
                 return None;
+            }
+            if std::mem::take(&mut self.opening_comment) {
+                return Some(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT)));
             }
             match self.live_rx.try_recv() {
                 Ok(ev) => {
@@ -345,12 +349,20 @@ pub(crate) fn events_response(
         pending.push_back(hb.sse_frame_bytes());
     }
 
+    reset_workbench_cursor(&state, headers, &query, &mut pending, &mut last_sent_seq);
     let mut heartbeat =
         tokio::time::interval_at(TokioInstant::now() + heartbeat_dur, heartbeat_dur);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     state.metrics().adjust_sse_clients(1);
     let stream_state = Box::new(SseStreamState {
+        // Next.js waits for a body chunk to flush headers. On a continuous
+        // reconnect with no replay, open EventSource now without advancing
+        // the cursor. A cursor beyond the head may indicate a server restart,
+        // so leave that case to the next heartbeat.
+        opening_comment: pending.is_empty()
+            && query.max_events.is_none()
+            && last_sent_seq <= state.events().latest_seq(),
         state,
         session_key,
         query,
@@ -380,6 +392,35 @@ pub(crate) fn events_response(
     resp.headers_mut()
         .insert(X_ACCEL_BUFFERING_HEADER, HeaderValue::from_static("no"));
     resp
+}
+
+fn reset_workbench_cursor(
+    state: &ApiState,
+    headers: &HeaderMap,
+    query: &EventsQuery,
+    pending: &mut VecDeque<Bytes>,
+    last_sent_seq: &mut u64,
+) {
+    // The workbench can reconnect after a daemon restart. Tell it to
+    // re-read the snapshot immediately instead of suppressing all new
+    // events through the old cursor. The live receiver is already attached.
+    if pending.is_empty()
+        && query.max_events.is_none()
+        && query.topic.is_none()
+        && query.plan_id.is_none()
+        && query.run_id.is_none()
+        && !headers.contains_key(&LAST_EVENT_ID_HEADER)
+        && headers
+            .get("x-hpm-resync-if-ahead")
+            .is_some_and(|value| value == "1")
+    {
+        let latest = state.events().latest_seq();
+        if *last_sent_seq > latest {
+            *last_sent_seq = latest;
+            let reset = crate::events::reset_cursor_event(latest, now_unix_ms());
+            pending.push_back(reset.sse_frame_bytes());
+        }
+    }
 }
 
 fn matches_query(ev: &StreamEventEnvelope, q: &EventsQuery) -> bool {
@@ -510,6 +551,10 @@ pub(crate) fn websocket_response(
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
+        // Telemetry subscribers often send only small pings or replay commands.
+        // Keep the initial per-connection read buffer small. Larger HCL requests
+        // are assembled across reads up to the configured message limit.
+        .read_buffer_size(8 * 1024)
         .max_message_size(max_bytes)
         .on_upgrade(move |socket| async move {
             let (mut sender, receiver) = socket.split();
@@ -632,7 +677,7 @@ async fn handle_ws_check_hcl(
     if let Some(ref key) = cache_key
         && let Some(cached) = state.get_cached_compile(key)
     {
-        let frame = cached.check_result.clone().ok_or(())?;
+        let frame = cached.check_frame().ok_or(())?;
         return sender.send(Message::Text(frame)).await.map_err(|_| ());
     }
     let Some(permit) = state.acquire_cpu_permit().await else {
@@ -676,7 +721,7 @@ async fn handle_ws_check_hcl(
             0,
             MietteRenderMode::Disabled,
         ));
-        let frame = artifact.check_result.clone();
+        let frame = artifact.check_frame();
         let _ = worker_state.insert_cached_compile(key, artifact);
         frame
     })
@@ -789,6 +834,80 @@ async fn send_ws_json(
 
 #[cfg(test)]
 #[tokio::test]
+async fn workbench_resets_a_cursor_beyond_the_head_and_follows_the_new_sequence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let subscribe = |headers: &HeaderMap, max_events, topic| {
+        events_response(
+            State(state.share()),
+            None,
+            headers,
+            Query(EventsQuery {
+                last_event_id: Some(4),
+                max_events,
+                topic,
+                ..EventsQuery::default()
+            }),
+            None,
+        )
+        .into_body()
+        .into_data_stream()
+    };
+
+    let mut headers = HeaderMap::new();
+    assert!(
+        subscribe(&headers, None, None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    headers.insert("x-hpm-resync-if-ahead", HeaderValue::from_static("1"));
+    assert!(
+        subscribe(&headers, Some(1), None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    assert!(
+        subscribe(&headers, None, Some(String::from("progress")))
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    let mut stream = subscribe(&headers, None, None);
+    headers.insert(&LAST_EVENT_ID_HEADER, HeaderValue::from_static("8"));
+    assert!(
+        subscribe(&headers, None, None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+
+    let first = stream
+        .next()
+        .now_or_never()
+        .expect("immediate")
+        .expect("frame")
+        .expect("SSE");
+    assert!(first.starts_with(b"id: 0\nevent: stream.resync_required\n"));
+    assert!(String::from_utf8_lossy(&first).contains("last_event_id_ahead_of_head"));
+    let _ = state.publish_session_event("other", "progress", None, None, serde_json::Value::Null);
+    let _ = state.publish_event("progress", None, None, serde_json::Value::Null);
+    let second = stream
+        .next()
+        .now_or_never()
+        .expect("ready")
+        .expect("frame")
+        .expect("SSE");
+    assert!(second.starts_with(b"id: 2\nevent: progress\n"));
+    assert!(stream.next().now_or_never().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn late_sse_subscription_drains_only_the_buffered_replay() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
@@ -820,6 +939,53 @@ async fn late_sse_subscription_drains_only_the_buffered_replay() {
         assert!(frame.starts_with(format!("id: {id}\n").as_bytes()));
     }
     assert!(frames.next().await.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_up_sse_opens_without_advancing_the_cursor() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let subscribe = |cursor, max_events| {
+        events_response(
+            State(state.share()),
+            None,
+            &HeaderMap::new(),
+            Query(EventsQuery {
+                last_event_id: Some(cursor),
+                max_events,
+                ..EventsQuery::default()
+            }),
+            None,
+        )
+        .into_body()
+        .into_data_stream()
+    };
+
+    let mut caught_up = subscribe(0, None);
+    let mut finite = subscribe(0, Some(1));
+    let mut future = subscribe(99, None);
+    let first = caught_up.next().now_or_never().expect("opens immediately");
+    assert_eq!(first.expect("comment").expect("SSE"), SSE_KEEPALIVE_COMMENT);
+    assert!(caught_up.next().now_or_never().is_none());
+    assert!(finite.next().now_or_never().is_none());
+    assert!(future.next().now_or_never().is_none());
+
+    let _ = state.publish_event("progress", None, None, serde_json::Value::Null);
+    let mut replay = subscribe(0, None);
+    for stream in [&mut caught_up, &mut finite, &mut replay] {
+        let frame = stream
+            .next()
+            .now_or_never()
+            .expect("ready")
+            .expect("event")
+            .expect("SSE");
+        assert!(frame.starts_with(b"id: 1\nevent: progress\n"));
+    }
+    assert!(finite.next().await.is_none());
 }
 
 #[cfg(test)]
@@ -1003,6 +1169,34 @@ mod ws_wire_tests {
             std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
                 .expect("read ex06");
         (state, source)
+    }
+
+    #[tokio::test]
+    async fn ws_check_larger_than_read_buffer_preserves_the_following_command() {
+        let token = "unit-ws-large-check-0123456789abcdef0123456789abcdef";
+        let (state, source) = ws_cache_fixture(token);
+        let (addr, shutdown) = crate::spawn_ephemeral_server(state).await.expect("server");
+        let mut ws = connect_ws_client(addr, token).await;
+        let cmd = serde_json::json!({
+            "op": "check_hcl",
+            "source": format!("#{}\n{source}", "x".repeat(24 * 1024)),
+        })
+        .to_string();
+        write_masked_ws_frame(&mut ws, &cmd).await;
+        write_masked_ws_frame(&mut ws, r#"{"op":"ping"}"#).await;
+        let check: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("check result");
+        assert_eq!(
+            check.pointer("/result/success"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        let pong: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("pong");
+        assert_eq!(
+            pong.get("type").and_then(serde_json::Value::as_str),
+            Some("pong")
+        );
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]

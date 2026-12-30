@@ -137,6 +137,8 @@ struct LineIndex<'a> {
     source: &'a str,
     line_starts: Vec<usize>,
     is_ascii: bool,
+    /// Last UTF-8 boundary visited and its zero-based character column.
+    last_column: std::cell::Cell<(usize, usize)>,
 }
 
 impl<'a> LineIndex<'a> {
@@ -153,6 +155,7 @@ impl<'a> LineIndex<'a> {
             source,
             line_starts,
             is_ascii: source.is_ascii(),
+            last_column: std::cell::Cell::new((0, 0)),
         }
     }
 
@@ -169,9 +172,21 @@ impl<'a> LineIndex<'a> {
             clamped.saturating_sub(line_start)
         } else {
             let safe_end = self.source.ceil_char_boundary(clamped);
-            self.source
-                .get(line_start..safe_end)
-                .map_or(0, |slice| slice.chars().count())
+            // Sorted diagnostics commonly point forward along the same line. Labels and
+            // edits can be out of order, so only continue from a known prefix of this line.
+            let (previous, column) = self.last_column.get();
+            let (start, prefix) = if (line_start..=safe_end).contains(&previous) {
+                (previous, column)
+            } else {
+                (line_start, 0)
+            };
+            let extra = self
+                .source
+                .get(start..safe_end)
+                .map_or(0, |slice| slice.chars().count());
+            let count = prefix.saturating_add(extra);
+            self.last_column.set((safe_end, count));
+            count
         };
         let line = u32::try_from(line_idx)
             .unwrap_or(u32::MAX)
@@ -1199,10 +1214,25 @@ impl CompileResponse {
         source: &str,
         rendered_diagnostics: Option<String>,
     ) -> Self {
-        let diagnostics = DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(source));
+        Self::from_compile_parts(
+            outcome.program.as_ref(),
+            &outcome.diagnostics,
+            source,
+            rendered_diagnostics,
+        )
+    }
+
+    /// Use the same serialization and redaction for fresh and cached diagnostics.
+    pub(crate) fn from_compile_parts(
+        program: Option<&CompiledProgram>,
+        diagnostics: &DiagnosticEnvelope,
+        source: &str,
+        rendered_diagnostics: Option<String>,
+    ) -> Self {
+        let diagnostics = DiagnosticEnvelopeDto::from_domain(diagnostics, Some(source));
         let rendered_diagnostics =
             rendered_diagnostics.map(|s| crate::error::redact_secrets(s.as_str()));
-        if let Some(program) = &outcome.program {
+        if let Some(program) = program {
             Self::from_program(program, diagnostics, rendered_diagnostics)
         } else {
             Self {
@@ -3195,11 +3225,16 @@ mod tests {
         for sample in samples {
             let index = LineIndex::new(sample);
             for offset in 0usize..=sample.len().saturating_add(4) {
-                assert_eq!(
-                    index.line_col(offset),
-                    byte_offset_to_line_col(sample, offset),
-                    "LineIndex mismatch at byte offset {offset} for sample {sample:?}"
-                );
+                // Earlier labels and edits can visit any other byte, including one on
+                // another line or inside a multibyte character.
+                for previous in 0..=sample.len().saturating_add(1) {
+                    let _ = index.line_col(previous);
+                    assert_eq!(
+                        index.line_col(offset),
+                        byte_offset_to_line_col(sample, offset),
+                        "offset {offset} after {previous} for sample {sample:?}"
+                    );
+                }
             }
             assert_eq!(
                 index.line_col(usize::MAX),

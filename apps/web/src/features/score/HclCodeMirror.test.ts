@@ -55,6 +55,27 @@ function collectRangesInSpan(
   return out;
 }
 
+test("an unfinished escaped value keeps token boundaries until the quote is restored", () => {
+  const metadata = JSON.stringify(Array.from({ length: 128 }, () => ({ asset: "position", amount: 12 })));
+  const closed = `  output "x" { value = ${JSON.stringify(metadata)}`;
+  const open = closed.slice(0, -1);
+
+  const tokens = (line: string) => {
+    const doc = Text.of(["# before", line]);
+    const decos = buildMonochromeDecorationsForWindows(doc, [{ fromLine: 2, toLine: 2 }]);
+    return collectRangesInSpan(decos, 0, doc.length).map(({ from, to }) => doc.sliceString(from, to));
+  };
+
+  assert.deepEqual(tokens(open), [
+    "output",
+    '"x"',
+    ...Array.from({ length: 128 }, () => ["asset", "position", "12"]).flat(),
+  ]);
+  assert.deepEqual(tokens(closed + " # done"), ["output", '"x"', JSON.stringify(metadata), "# done"]);
+  assert.deepEqual(tokens(String.raw`"open \"true\" // 1.5`), ["true", "1.5"]);
+  assert.deepEqual(tokens('"open \\\u2028 "closed" 7'), ['"closed"', "7"]);
+});
+
 test("computeBufferedLineWindows expands visibleRanges by ±20 lines and merges overlaps", () => {
   const doc = Text.of(buildLargeSampleHcl(180).split("\n"));
   assert.ok(doc.lines >= 1400);

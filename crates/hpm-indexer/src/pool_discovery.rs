@@ -674,8 +674,8 @@ const fn canonical_hubs_for_chain(chain: Chain) -> &'static [CanonicalHubMeta] {
 /// Mode-1 Pair-Directed On-Demand Discovery across all 29 live-verified AMM venues on
 /// `request.chain` (`#795 §3A`).
 ///
-/// Expands `(src, dst) + (src, hub_i) + (hub_i, dst)` across canonical chain hubs (`WETH`, `USDC`,
-/// `USDT`, `DAI`, `wstETH`, `WBTC`/`cbBTC` + any `request.hubs`) and batches deterministic view
+/// Expands every unordered pair of distinct nonzero addresses among `src`, `dst`, canonical
+/// chain hubs and `request.hubs`, including hub-to-hub pairs. Batches deterministic view
 /// probes across ALL composed venues via [`ErpcClient::multicall3_pinned_concurrent`] in 1–2
 /// passes, resolving ERC-20 decimals and attaching exact 1:1 [`PoolVenueMeta`].
 ///
@@ -690,6 +690,19 @@ pub async fn discover_pools_for_pair(
     request: &PairDiscoveryRequest,
 ) -> Result<PoolDiscoveryReport, IndexerError> {
     discover_pair(client, header, registry, store, request, None).await
+}
+
+/// Keep the first pair for each exact token set within one pinned route.
+/// Default requests probe every unordered pair in that set, regardless of
+/// direction. Custom hubs, windows or hook policies are outside this path.
+#[doc(hidden)]
+pub fn retain_distinct_route_pair_scopes(chain: Chain, pairs: &mut Vec<(Address, Address)>) {
+    if pairs.len() > 1 {
+        let mut seen = BTreeSet::new();
+        pairs.retain(|&(src, dst)| {
+            seen.insert(pair_tokens(&PairDiscoveryRequest::new(chain, src, dst)))
+        });
+    }
 }
 
 /// Internal bridge to the runtime's ordered, bounded poller. All requests
@@ -1453,7 +1466,7 @@ async fn discover_pair(
             let addresses = matched_cached
                 .iter()
                 .map(|rec| reconstruct_seed_ref(&rec.seed).fee_cap_address());
-            let cached_metas = st.load_pair_venue_meta(chain, addresses)?;
+            let cached_metas = st.load_route_venue_meta(chain, addresses, scan)?;
             for (mut rec, cached_meta) in matched_cached.into_iter().zip(cached_metas) {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
@@ -8063,6 +8076,38 @@ mod tests {
         let pairs = super::unordered_token_pairs(&tokens);
         assert_eq!(pairs.len(), 6);
         assert!(pairs.contains(&(hub_a, hub_b)));
+    }
+
+    #[test]
+    fn route_pair_scopes_keep_first_direction_and_distinct_non_hub_sets() {
+        let [token_x, token_y] = [0x99, 0xaa].map(Address::repeat_byte);
+        for chain in Chain::ALL {
+            let [hub_a, hub_b, hub_c] = super::canonical_hubs_for_chain(chain)
+                .first_chunk::<3>()
+                .expect("three canonical hubs")
+                .map(|hub| hub.address);
+            let mut pairs = vec![
+                (hub_b, token_x),
+                (hub_a, hub_b),
+                (token_x, hub_b),
+                (token_x, token_y),
+                (hub_b, hub_c),
+                (token_x, hub_a),
+                (hub_c, token_y),
+                (Address::ZERO, token_x),
+            ];
+            super::retain_distinct_route_pair_scopes(chain, &mut pairs);
+            assert_eq!(
+                pairs,
+                [
+                    (hub_b, token_x),
+                    (hub_a, hub_b),
+                    (token_x, token_y),
+                    (hub_c, token_y),
+                ],
+                "{chain:?}"
+            );
+        }
     }
 
     #[expect(

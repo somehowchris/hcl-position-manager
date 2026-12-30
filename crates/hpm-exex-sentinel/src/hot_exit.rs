@@ -6,7 +6,7 @@
 //! trigger time without cold route recomputation.
 
 use alloy_primitives::{Address, B256, Bytes, U256};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{BlockStateDeltaHeader, GuardianCustodyTier, PublishedSnapshotHeader};
 use hpm_lowering::LoweringCall;
@@ -218,19 +218,149 @@ impl HotExitPlan {
     }
 }
 
-/// Promotion threshold for [`PoolPlanBucket`]: stores up to 8 plans inline in a [`SmallVec`]
-/// without heap allocation, promoting to a [`HashSet`] on high-fanout hub pools (e.g. WETH/USDC)
-/// for O(1) insert and remove.
+/// Promotion threshold for [`PoolPlanBucket`]: stores up to 8 dense `u32` slot IDs inline in a
+/// [`SmallVec`] without heap allocation, promoting to a compact word-packed [`SlotBitset`] on
+/// high-fanout hub pools (e.g. WETH/USDC) for O(N/64) wordwise block-delta invalidation.
 const POOL_PLAN_BUCKET_INLINE_CAP: usize = 8;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline SmallVec<[HotExitCacheKey; 8]> keeps non-hub pools allocation-free while promoting high-fanout hub pools (>8 plans) to HashSet"
-)]
+/// Pool IDs `< 65_536` are pre-filtered via an L1-resident bitset (at most 8 KiB) so unwatched
+/// pools in `BlockStateDeltaHeader::touched_pool_ids` never probe `pool_to_plans`.
+const WATCHED_POOL_PREFILTER_LIMIT: u32 = 65_536;
+
+/// Dense word-packed bitset over `u32` plan slot indices with an exact O(1) population counter.
+#[derive(Clone, Debug, Default)]
+struct SlotBitset {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl SlotBitset {
+    #[inline]
+    fn word_and_mask(slot: u32) -> (usize, u64) {
+        let word_idx = usize::try_from(slot >> 6).unwrap_or(usize::MAX);
+        let mask = 1u64 << (slot & 63);
+        (word_idx, mask)
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn contains(&self, slot: u32) -> bool {
+        let (word_idx, mask) = Self::word_and_mask(slot);
+        self.words.get(word_idx).is_some_and(|&w| (w & mask) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32) -> bool {
+        let (word_idx, mask) = Self::word_and_mask(slot);
+        let needed = word_idx.saturating_add(1);
+        if self.words.len() < needed {
+            self.words.resize(needed, 0);
+        }
+        if let Some(word) = self.words.get_mut(word_idx)
+            && (*word & mask) == 0
+        {
+            *word |= mask;
+            self.count = self.count.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: u32) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let (word_idx, mask) = Self::word_and_mask(slot);
+        if let Some(word) = self.words.get_mut(word_idx)
+            && (*word & mask) != 0
+        {
+            *word &= !mask;
+            self.count = self.count.saturating_sub(1);
+            return true;
+        }
+        false
+    }
+
+    fn clear_in_place(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.words.fill(0);
+        self.count = 0;
+    }
+
+    fn clear_and_drop(&mut self) {
+        self.words.clear();
+        self.count = 0;
+    }
+
+    /// Wordwise OR of `src` into `self`, returning the number of newly set bits and optionally
+    /// clearing overlapping bits from `clear_other` in the same pass.
+    fn or_words(&mut self, src: &[u64], clear_other: Option<&mut Self>) -> usize {
+        if src.len() > self.words.len() {
+            self.words.resize(src.len(), 0);
+        }
+        let mut added: usize = 0;
+        for (dst_w, &src_w) in self.words.iter_mut().zip(src.iter()) {
+            let newly = src_w & !*dst_w;
+            if newly != 0 {
+                *dst_w |= newly;
+                added = added.saturating_add(usize::try_from(newly.count_ones()).unwrap_or(0));
+            }
+        }
+        self.count = self.count.saturating_add(added);
+
+        if let Some(other) = clear_other
+            && !other.is_empty()
+        {
+            let mut cleared_total: usize = 0;
+            for (other_w, &src_w) in other.words.iter_mut().zip(src.iter()) {
+                let overlap = *other_w & src_w;
+                if overlap != 0 {
+                    *other_w &= !overlap;
+                    cleared_total = cleared_total
+                        .saturating_add(usize::try_from(overlap.count_ones()).unwrap_or(0));
+                }
+            }
+            other.count = other.count.saturating_sub(cleared_total);
+        }
+        added
+    }
+
+    /// Visits every set slot index in ascending slot order without allocation.
+    fn for_each_one(&self, mut f: impl FnMut(u32)) {
+        if self.count == 0 {
+            return;
+        }
+        for (word_idx, &raw_word) in self.words.iter().enumerate() {
+            let mut word = raw_word;
+            if word == 0 {
+                continue;
+            }
+            let base = u32::try_from(word_idx).unwrap_or(0).saturating_mul(64);
+            while word != 0 {
+                let bit = word.trailing_zeros();
+                f(base.saturating_add(bit));
+                word &= word.wrapping_sub(1);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PoolPlanBucket {
-    Inline(SmallVec<[HotExitCacheKey; POOL_PLAN_BUCKET_INLINE_CAP]>),
-    Set(HashSet<HotExitCacheKey>),
+    Inline(SmallVec<[u32; POOL_PLAN_BUCKET_INLINE_CAP]>),
+    Bitset(SlotBitset),
 }
 
 impl Default for PoolPlanBucket {
@@ -240,39 +370,38 @@ impl Default for PoolPlanBucket {
 }
 
 impl PoolPlanBucket {
-    fn insert(&mut self, key: HotExitCacheKey) {
+    fn insert(&mut self, slot: u32) {
         match self {
             Self::Inline(vec) => {
-                if vec.contains(&key) {
+                if vec.contains(&slot) {
                     return;
                 }
                 if vec.len() < POOL_PLAN_BUCKET_INLINE_CAP {
-                    vec.push(key);
+                    vec.push(slot);
                 } else {
-                    let mut set =
-                        HashSet::with_capacity(POOL_PLAN_BUCKET_INLINE_CAP.saturating_mul(2));
+                    let mut bits = SlotBitset::default();
                     for existing in vec.drain(..) {
-                        set.insert(existing);
+                        bits.insert(existing);
                     }
-                    set.insert(key);
-                    *self = Self::Set(set);
+                    bits.insert(slot);
+                    *self = Self::Bitset(bits);
                 }
             }
-            Self::Set(set) => {
-                set.insert(key);
+            Self::Bitset(bits) => {
+                bits.insert(slot);
             }
         }
     }
 
-    fn remove(&mut self, key: &HotExitCacheKey) {
+    fn remove(&mut self, slot: u32) {
         match self {
             Self::Inline(vec) => {
-                if let Some(pos) = vec.iter().position(|k| k == key) {
+                if let Some(pos) = vec.iter().position(|&s| s == slot) {
                     let _ = vec.swap_remove(pos);
                 }
             }
-            Self::Set(set) => {
-                let _ = set.remove(key);
+            Self::Bitset(bits) => {
+                bits.remove(slot);
             }
         }
     }
@@ -280,7 +409,7 @@ impl PoolPlanBucket {
     fn is_empty(&self) -> bool {
         match self {
             Self::Inline(vec) => vec.is_empty(),
-            Self::Set(set) => set.is_empty(),
+            Self::Bitset(bits) => bits.is_empty(),
         }
     }
 }
@@ -292,11 +421,118 @@ struct CachedHotExitPlan {
     synced_delta_seq: u64,
 }
 
+/// Inverted `pool_id -> plan slot` index paired with an L1-resident watched-pool bit prefilter.
+#[derive(Clone, Debug, Default)]
+struct PoolPlanIndex {
+    pool_to_plans: HashMap<u32, PoolPlanBucket>,
+    /// Bitset over `pool_id < WATCHED_POOL_PREFILTER_LIMIT` (at most 8 KiB) to skip unwatched
+    /// pools in `on_block_delta` without hashing or probing `pool_to_plans`.
+    watched_pool_bits: Vec<u64>,
+    /// Number of indexed buckets with `pool_id >= WATCHED_POOL_PREFILTER_LIMIT`.
+    overflow_pool_count: usize,
+}
+
+impl PoolPlanIndex {
+    #[inline]
+    fn is_watched_fast(&self, pid: u32) -> bool {
+        if pid < WATCHED_POOL_PREFILTER_LIMIT {
+            let word_idx = usize::try_from(pid >> 6).unwrap_or(usize::MAX);
+            let mask = 1u64 << (pid & 63);
+            self.watched_pool_bits
+                .get(word_idx)
+                .is_some_and(|&w| (w & mask) != 0)
+        } else {
+            self.overflow_pool_count > 0
+        }
+    }
+
+    fn mark_pool_watched(&mut self, pid: u32) {
+        if pid < WATCHED_POOL_PREFILTER_LIMIT {
+            let word_idx = usize::try_from(pid >> 6).unwrap_or(usize::MAX);
+            let needed = word_idx.saturating_add(1);
+            if self.watched_pool_bits.len() < needed {
+                self.watched_pool_bits.resize(needed, 0);
+            }
+            if let Some(word) = self.watched_pool_bits.get_mut(word_idx) {
+                *word |= 1u64 << (pid & 63);
+            }
+        } else {
+            self.overflow_pool_count = self.overflow_pool_count.saturating_add(1);
+        }
+    }
+
+    fn unmark_pool_watched(&mut self, pid: u32) {
+        if pid < WATCHED_POOL_PREFILTER_LIMIT {
+            let word_idx = usize::try_from(pid >> 6).unwrap_or(usize::MAX);
+            if let Some(word) = self.watched_pool_bits.get_mut(word_idx) {
+                *word &= !(1u64 << (pid & 63));
+            }
+        } else {
+            self.overflow_pool_count = self.overflow_pool_count.saturating_sub(1);
+        }
+    }
+
+    fn insert_slot(&mut self, pid: u32, slot: u32) {
+        match self.pool_to_plans.entry(pid) {
+            hashbrown::hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().insert(slot);
+            }
+            hashbrown::hash_map::Entry::Vacant(vac) => {
+                let mut bucket = PoolPlanBucket::default();
+                bucket.insert(slot);
+                vac.insert(bucket);
+                self.mark_pool_watched(pid);
+            }
+        }
+    }
+
+    fn index_plan_pools(&mut self, slot: u32, pools: &RoaringBitmap) {
+        for pid in pools {
+            self.insert_slot(pid, slot);
+        }
+    }
+
+    fn unindex_plan_pool(&mut self, slot: u32, pid: u32) {
+        let remove_empty = self.pool_to_plans.get_mut(&pid).is_some_and(|bucket| {
+            bucket.remove(slot);
+            bucket.is_empty()
+        });
+        if remove_empty {
+            self.pool_to_plans.remove(&pid);
+            self.unmark_pool_watched(pid);
+        }
+    }
+
+    fn update_plan_pools(
+        &mut self,
+        slot: u32,
+        prev_pools: &RoaringBitmap,
+        next_pools: &RoaringBitmap,
+    ) {
+        for pid in prev_pools {
+            if !next_pools.contains(pid) {
+                self.unindex_plan_pool(slot, pid);
+            }
+        }
+        for pid in next_pools {
+            if !prev_pools.contains(pid) {
+                self.insert_slot(pid, slot);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pool_to_plans.clear();
+        self.watched_pool_bits.clear();
+        self.overflow_pool_count = 0;
+    }
+}
+
 /// In-memory cache of pre-computed hot exit plans (`SPEC-14 §3.6`).
 ///
-/// Invalidated incrementally on canonical block deltas via an inverted `pool_id -> keys` index
-/// (`O(N_touched_plans)`) with lazy untouched-plan header/digest refresh, and flushed atomically
-/// on chain reorgs.
+/// Invalidated incrementally on canonical block deltas via an inverted `pool_id -> slots` index
+/// (`O(N_touched_plans / 64)` on hub pools) with lazy untouched-plan header/digest refresh, and
+/// flushed atomically on chain reorgs.
 #[derive(Clone, Debug)]
 pub struct HotExitCache {
     chain: Chain,
@@ -305,14 +541,19 @@ pub struct HotExitCache {
     active_generation: u64,
     active_epoch: u64,
     delta_seq: u64,
-    plans: HashMap<HotExitCacheKey, CachedHotExitPlan>,
-    pool_to_plans: HashMap<u32, PoolPlanBucket>,
-    stale_keys: HashSet<HotExitCacheKey>,
-    /// Non-stale plans whose `inserted_at_epoch != active_epoch` (empty in steady state).
-    non_current_epoch_keys: HashSet<HotExitCacheKey>,
-    /// Non-stale current-epoch plans inserted at the current `delta_seq` whose
+    /// Dense slot array storing cached plans (`0..slots.len()` until reorg clear).
+    slots: Vec<CachedHotExitPlan>,
+    /// Single `HotExitCacheKey -> u32 slot` index.
+    key_to_slot: HashMap<HotExitCacheKey, u32>,
+    /// Inverted `pool_id -> plan slots` index with L1 watched-pool bit prefilter.
+    pool_index: PoolPlanIndex,
+    /// Stale plan slots awaiting background route refresh.
+    stale_bits: SlotBitset,
+    /// Non-stale plan slots whose `inserted_at_epoch != active_epoch` (empty in steady state).
+    non_current_epoch_bits: SlotBitset,
+    /// Non-stale current-epoch plan slots inserted at the current `delta_seq` whose
     /// `pinned_block_hash != active_block_hash` (empty in steady state).
-    unpinned_tip_keys: HashSet<HotExitCacheKey>,
+    unpinned_tip_bits: SlotBitset,
 }
 
 impl HotExitCache {
@@ -331,11 +572,12 @@ impl HotExitCache {
             active_generation,
             active_epoch: 1,
             delta_seq: 0,
-            plans: HashMap::new(),
-            pool_to_plans: HashMap::new(),
-            stale_keys: HashSet::new(),
-            non_current_epoch_keys: HashSet::new(),
-            unpinned_tip_keys: HashSet::new(),
+            slots: Vec::new(),
+            key_to_slot: HashMap::new(),
+            pool_index: PoolPlanIndex::default(),
+            stale_bits: SlotBitset::default(),
+            non_current_epoch_bits: SlotBitset::default(),
+            unpinned_tip_bits: SlotBitset::default(),
         }
     }
 
@@ -365,20 +607,20 @@ impl HotExitCache {
 
     /// Total cached plans (including any currently marked stale).
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.plans.len()
+    pub const fn len(&self) -> usize {
+        self.slots.len()
     }
 
     /// Returns `true` iff no exit plans are cached.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.plans.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     /// Number of cached plans currently flagged stale and awaiting background route refresh.
     #[must_use]
-    pub fn stale_count(&self) -> usize {
-        self.stale_keys.len()
+    pub const fn stale_count(&self) -> usize {
+        self.stale_bits.len()
     }
 
     /// Inserts or refreshes a pre-computed [`HotExitPlan`], enforcing `E7100` (`NativeArg`
@@ -420,41 +662,49 @@ impl HotExitCache {
         let key = plan.key;
         let is_unpinned_at_tip = plan.pinned_block_hash != self.active_block_hash;
 
-        if !self.stale_keys.is_empty() {
-            self.stale_keys.remove(&key);
-        }
-        if !self.non_current_epoch_keys.is_empty() {
-            self.non_current_epoch_keys.remove(&key);
-        }
-        if is_unpinned_at_tip {
-            self.unpinned_tip_keys.insert(key);
-        } else if !self.unpinned_tip_keys.is_empty() {
-            self.unpinned_tip_keys.remove(&key);
-        }
-
-        match self.plans.entry(key) {
-            hashbrown::hash_map::Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
-                if entry.plan.touched_pool_ids != plan.touched_pool_ids {
-                    update_plan_pool_index(
-                        &mut self.pool_to_plans,
-                        key,
-                        &entry.plan.touched_pool_ids,
-                        &plan.touched_pool_ids,
-                    );
+        let slot = match self.key_to_slot.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(occ) => {
+                let slot = *occ.get();
+                if let Some(slot_idx) = usize::try_from(slot).ok()
+                    && let Some(entry) = self.slots.get_mut(slot_idx)
+                {
+                    if entry.plan.touched_pool_ids != plan.touched_pool_ids {
+                        self.pool_index.update_plan_pools(
+                            slot,
+                            &entry.plan.touched_pool_ids,
+                            &plan.touched_pool_ids,
+                        );
+                    }
+                    entry.plan = plan;
+                    entry.inserted_at_epoch = self.active_epoch;
+                    entry.synced_delta_seq = self.delta_seq;
                 }
-                entry.plan = plan;
-                entry.inserted_at_epoch = self.active_epoch;
-                entry.synced_delta_seq = self.delta_seq;
+                slot
             }
             hashbrown::hash_map::Entry::Vacant(vac) => {
-                index_plan_pools(&mut self.pool_to_plans, key, &plan.touched_pool_ids);
-                vac.insert(CachedHotExitPlan {
+                let slot = u32::try_from(self.slots.len()).map_err(|_| {
+                    SentinelError::HotExitRouteUnavailable(String::from(
+                        "hot exit cache slot capacity exceeded",
+                    ))
+                })?;
+                self.pool_index
+                    .index_plan_pools(slot, &plan.touched_pool_ids);
+                self.slots.push(CachedHotExitPlan {
                     plan,
                     inserted_at_epoch: self.active_epoch,
                     synced_delta_seq: self.delta_seq,
                 });
+                vac.insert(slot);
+                slot
             }
+        };
+
+        self.stale_bits.remove(slot);
+        self.non_current_epoch_bits.remove(slot);
+        if is_unpinned_at_tip {
+            self.unpinned_tip_bits.insert(slot);
+        } else {
+            self.unpinned_tip_bits.remove(slot);
         }
         Ok(digest)
     }
@@ -470,7 +720,13 @@ impl HotExitCache {
         key: HotExitCacheKey,
         precondition_call: LoweringCall,
     ) -> Result<B256, SentinelError> {
-        if self.stale_keys.contains(&key) {
+        let Some(&slot) = self.key_to_slot.get(&key) else {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "no cached hot exit plan for ({}, {} bps)",
+                key.position_key, key.unwind_pct_bps
+            )));
+        };
+        if self.stale_bits.contains(slot) {
             return Err(SentinelError::HotExitRouteUnavailable(format!(
                 "cannot attach precondition to stale hot exit plan ({}, {} bps)",
                 key.position_key, key.unwind_pct_bps
@@ -481,7 +737,10 @@ impl HotExitCache {
         let active_generation = self.active_generation;
         let active_epoch = self.active_epoch;
         let delta_seq = self.delta_seq;
-        let Some(entry) = self.plans.get_mut(&key) else {
+        let Some(entry) = usize::try_from(slot)
+            .ok()
+            .and_then(|idx| self.slots.get_mut(idx))
+        else {
             return Err(SentinelError::HotExitRouteUnavailable(format!(
                 "no cached hot exit plan for ({}, {} bps)",
                 key.position_key, key.unwind_pct_bps
@@ -511,7 +770,13 @@ impl HotExitCache {
         key: HotExitCacheKey,
         expected_block_hash: B256,
     ) -> Result<&HotExitPlan, SentinelError> {
-        if self.stale_keys.contains(&key) {
+        let Some(&slot) = self.key_to_slot.get(&key) else {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "no hot exit plan cached for ({}, {} bps)",
+                key.position_key, key.unwind_pct_bps
+            )));
+        };
+        if self.stale_bits.contains(slot) {
             return Err(SentinelError::HotExitRouteUnavailable(format!(
                 "hot exit plan ({}, {} bps) invalidated by touched pool delta",
                 key.position_key, key.unwind_pct_bps
@@ -522,7 +787,10 @@ impl HotExitCache {
         let active_generation = self.active_generation;
         let active_epoch = self.active_epoch;
         let delta_seq = self.delta_seq;
-        let Some(entry) = self.plans.get_mut(&key) else {
+        let Some(entry) = usize::try_from(slot)
+            .ok()
+            .and_then(|idx| self.slots.get_mut(idx))
+        else {
             return Err(SentinelError::HotExitRouteUnavailable(format!(
                 "no hot exit plan cached for ({}, {} bps)",
                 key.position_key, key.unwind_pct_bps
@@ -611,7 +879,7 @@ impl HotExitCache {
     }
 
     /// Applies an incremental [`BlockStateDeltaHeader`] from `ExEx` #2 (`lane_id = 1`) in
-    /// strictly `O(N_touched_plans)` time:
+    /// strictly `O(N_touched_plans / 64)` wordwise time on hub pools:
     /// - Marks ONLY cached plans indexed under `delta.touched_pool_ids` as stale (`E9110` until
     ///   refreshed).
     /// - Untouched plans fast-forward lazily in O(1) on [`Self::lookup_fresh`] with zero
@@ -630,28 +898,29 @@ impl HotExitCache {
         self.delta_seq = self.delta_seq.saturating_add(1);
 
         let mut invalidated: usize = 0;
-        let has_non_current = !self.non_current_epoch_keys.is_empty();
-        for &pid in &delta.touched_pool_ids {
-            if let Some(bucket) = self.pool_to_plans.get(&pid) {
-                match bucket {
-                    PoolPlanBucket::Inline(vec) => {
-                        for &key in vec {
-                            if self.stale_keys.insert(key) {
-                                invalidated = invalidated.saturating_add(1);
-                            }
-                            if has_non_current {
-                                self.non_current_epoch_keys.remove(&key);
+        if !self.slots.is_empty() {
+            for &pid in &delta.touched_pool_ids {
+                if !self.pool_index.is_watched_fast(pid) {
+                    continue;
+                }
+                if let Some(bucket) = self.pool_index.pool_to_plans.get(&pid) {
+                    match bucket {
+                        PoolPlanBucket::Inline(vec) => {
+                            let has_non_current = !self.non_current_epoch_bits.is_empty();
+                            for &slot in vec {
+                                if self.stale_bits.insert(slot) {
+                                    invalidated = invalidated.saturating_add(1);
+                                }
+                                if has_non_current {
+                                    self.non_current_epoch_bits.remove(slot);
+                                }
                             }
                         }
-                    }
-                    PoolPlanBucket::Set(set) => {
-                        for &key in set {
-                            if self.stale_keys.insert(key) {
-                                invalidated = invalidated.saturating_add(1);
-                            }
-                            if has_non_current {
-                                self.non_current_epoch_keys.remove(&key);
-                            }
+                        PoolPlanBucket::Bitset(bits) => {
+                            let non_current = (!self.non_current_epoch_bits.is_empty())
+                                .then_some(&mut self.non_current_epoch_bits);
+                            let added = self.stale_bits.or_words(&bits.words, non_current);
+                            invalidated = invalidated.saturating_add(added);
                         }
                     }
                 }
@@ -659,16 +928,15 @@ impl HotExitCache {
         }
 
         if self.delta_seq > prev_delta_seq {
-            if !self.unpinned_tip_keys.is_empty() {
-                self.unpinned_tip_keys.clear();
-            }
+            self.unpinned_tip_bits.clear_in_place();
         } else {
-            for (&key, entry) in &self.plans {
-                if !self.stale_keys.contains(&key)
+            for (idx, entry) in self.slots.iter().enumerate() {
+                if let Ok(slot) = u32::try_from(idx)
+                    && !self.stale_bits.contains(slot)
                     && entry.inserted_at_epoch == self.active_epoch
                     && entry.plan.pinned_block_hash != new_hash
                 {
-                    self.unpinned_tip_keys.insert(key);
+                    self.unpinned_tip_bits.insert(slot);
                 }
             }
         }
@@ -692,59 +960,108 @@ impl HotExitCache {
         self.active_generation = header.generation;
 
         if matches_active_delta_tip {
-            if !self.non_current_epoch_keys.is_empty() {
-                let active_epoch = self.active_epoch;
-                let plans = &self.plans;
-                let stale_keys = &mut self.stale_keys;
-                self.non_current_epoch_keys.retain(|&key| {
-                    let Some(entry) = plans.get(&key) else {
-                        return false;
-                    };
-                    if entry.inserted_at_epoch == active_epoch || stale_keys.contains(&key) {
-                        return false;
-                    }
+            self.reconcile_matching_tip_snapshot(new_hash);
+        } else {
+            self.active_epoch = self.active_epoch.saturating_add(1);
+            self.non_current_epoch_bits.clear_in_place();
+            self.unpinned_tip_bits.clear_in_place();
+            for (idx, entry) in self.slots.iter().enumerate() {
+                if let Ok(slot) = u32::try_from(idx) {
                     if entry.plan.pinned_block_hash != new_hash {
-                        stale_keys.insert(key);
-                        return false;
+                        self.stale_bits.insert(slot);
+                    } else if !self.stale_bits.contains(slot)
+                        && entry.inserted_at_epoch != self.active_epoch
+                    {
+                        self.non_current_epoch_bits.insert(slot);
                     }
-                    true
-                });
+                }
             }
-            if !self.unpinned_tip_keys.is_empty() {
-                for key in self.unpinned_tip_keys.drain() {
-                    if let Some(entry) = self.plans.get(&key) {
-                        let lazily_current = entry.inserted_at_epoch == self.active_epoch
-                            && entry.synced_delta_seq < self.delta_seq;
+        }
+    }
+
+    fn reconcile_matching_tip_snapshot(&mut self, new_hash: B256) {
+        if !self.non_current_epoch_bits.is_empty() {
+            let active_epoch = self.active_epoch;
+            let mut cleared_total: usize = 0;
+            for (word_idx, word_ref) in self.non_current_epoch_bits.words.iter_mut().enumerate() {
+                let mut word = *word_ref;
+                if word == 0 {
+                    continue;
+                }
+                let base = u32::try_from(word_idx).unwrap_or(0).saturating_mul(64);
+                let mut keep = word;
+                while word != 0 {
+                    let bit = word.trailing_zeros();
+                    let mask = 1u64 << bit;
+                    word &= word.wrapping_sub(1);
+                    let slot = base.saturating_add(bit);
+                    let should_keep = usize::try_from(slot)
+                        .ok()
+                        .and_then(|idx| self.slots.get(idx))
+                        .is_some_and(|entry| {
+                            if entry.inserted_at_epoch == active_epoch
+                                || self.stale_bits.contains(slot)
+                            {
+                                return false;
+                            }
+                            if entry.plan.pinned_block_hash != new_hash {
+                                self.stale_bits.insert(slot);
+                                return false;
+                            }
+                            true
+                        });
+                    if !should_keep {
+                        keep &= !mask;
+                        cleared_total = cleared_total.saturating_add(1);
+                    }
+                }
+                *word_ref = keep;
+            }
+            self.non_current_epoch_bits.count = self
+                .non_current_epoch_bits
+                .count
+                .saturating_sub(cleared_total);
+        }
+
+        if !self.unpinned_tip_bits.is_empty() {
+            let active_epoch = self.active_epoch;
+            let delta_seq = self.delta_seq;
+            for (word_idx, word_ref) in self.unpinned_tip_bits.words.iter_mut().enumerate() {
+                let mut word = *word_ref;
+                if word == 0 {
+                    continue;
+                }
+                *word_ref = 0;
+                let base = u32::try_from(word_idx).unwrap_or(0).saturating_mul(64);
+                while word != 0 {
+                    let bit = word.trailing_zeros();
+                    word &= word.wrapping_sub(1);
+                    let slot = base.saturating_add(bit);
+                    if let Some(entry) = usize::try_from(slot)
+                        .ok()
+                        .and_then(|idx| self.slots.get(idx))
+                    {
+                        let lazily_current = entry.inserted_at_epoch == active_epoch
+                            && entry.synced_delta_seq < delta_seq;
                         if !lazily_current && entry.plan.pinned_block_hash != new_hash {
-                            self.stale_keys.insert(key);
+                            self.stale_bits.insert(slot);
                         }
                     }
                 }
             }
-        } else {
-            self.active_epoch = self.active_epoch.saturating_add(1);
-            self.non_current_epoch_keys.clear();
-            self.unpinned_tip_keys.clear();
-            for (&key, entry) in &self.plans {
-                if entry.plan.pinned_block_hash != new_hash {
-                    self.stale_keys.insert(key);
-                } else if !self.stale_keys.contains(&key)
-                    && entry.inserted_at_epoch != self.active_epoch
-                {
-                    self.non_current_epoch_keys.insert(key);
-                }
-            }
+            self.unpinned_tip_bits.count = 0;
         }
     }
 
     /// Atomically flushes all cached exit plans upon canonical chain reorg or revert so no
     /// orphaned route or calldata can ever be dispatched (`SPEC-14 §2.4`).
     pub fn invalidate_all_on_reorg(&mut self, new_block_number: u64, new_block_hash: B256) {
-        self.plans.clear();
-        self.pool_to_plans.clear();
-        self.stale_keys.clear();
-        self.non_current_epoch_keys.clear();
-        self.unpinned_tip_keys.clear();
+        self.slots.clear();
+        self.key_to_slot.clear();
+        self.pool_index.clear();
+        self.stale_bits.clear_and_drop();
+        self.non_current_epoch_bits.clear_and_drop();
+        self.unpinned_tip_bits.clear_and_drop();
         self.active_block_number = new_block_number;
         self.active_block_hash = new_block_hash;
         self.active_epoch = self.active_epoch.saturating_add(1);
@@ -754,51 +1071,17 @@ impl HotExitCache {
     /// `(position_key, unwind_pct_bps)` order.
     #[must_use]
     pub fn stale_keys(&self) -> Vec<HotExitCacheKey> {
-        let mut keys: Vec<HotExitCacheKey> = self.stale_keys.iter().copied().collect();
+        let mut keys = Vec::with_capacity(self.stale_bits.len());
+        self.stale_bits.for_each_one(|slot| {
+            if let Some(entry) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get(idx))
+            {
+                keys.push(entry.plan.key);
+            }
+        });
         keys.sort_unstable_by_key(|k| (k.position_key, k.unwind_pct_bps));
         keys
-    }
-}
-
-fn index_plan_pools(
-    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
-    key: HotExitCacheKey,
-    pools: &RoaringBitmap,
-) {
-    for pid in pools {
-        pool_to_plans.entry(pid).or_default().insert(key);
-    }
-}
-
-fn unindex_plan_pool(
-    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
-    key: HotExitCacheKey,
-    pid: u32,
-) {
-    let remove_empty = pool_to_plans.get_mut(&pid).is_some_and(|bucket| {
-        bucket.remove(&key);
-        bucket.is_empty()
-    });
-    if remove_empty {
-        pool_to_plans.remove(&pid);
-    }
-}
-
-fn update_plan_pool_index(
-    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
-    key: HotExitCacheKey,
-    prev_pools: &RoaringBitmap,
-    next_pools: &RoaringBitmap,
-) {
-    for pid in prev_pools {
-        if !next_pools.contains(pid) {
-            unindex_plan_pool(pool_to_plans, key, pid);
-        }
-    }
-    for pid in next_pools {
-        if !prev_pools.contains(pid) {
-            pool_to_plans.entry(pid).or_default().insert(key);
-        }
     }
 }
 
@@ -1056,11 +1339,11 @@ mod tests {
             cache.upsert_plan(plan).expect("insert hub plan");
         }
         assert!(matches!(
-            cache.pool_to_plans.get(&0),
-            Some(PoolPlanBucket::Set(set)) if set.len() == 12
+            cache.pool_index.pool_to_plans.get(&0),
+            Some(PoolPlanBucket::Bitset(bits)) if bits.len() == 12
         ));
         assert!(matches!(
-            cache.pool_to_plans.get(&101),
+            cache.pool_index.pool_to_plans.get(&101),
             Some(PoolPlanBucket::Inline(vec)) if vec.len() == 1
         ));
 
@@ -1099,8 +1382,12 @@ mod tests {
             .upsert_plan(plan_1_moved)
             .expect("refresh changed tail pool");
         assert!(
-            !cache.pool_to_plans.contains_key(&101),
+            !cache.pool_index.pool_to_plans.contains_key(&101),
             "empty old tail bucket must be pruned"
+        );
+        assert!(
+            !cache.pool_index.is_watched_fast(101),
+            "pruned tail pool must clear watched prefilter bit"
         );
         assert_eq!(
             cache.on_block_delta(&sample_delta(102, h3, vec![101])),
@@ -1146,11 +1433,11 @@ mod tests {
         let key_pinned = plan_pinned.key;
         cache.upsert_plan(plan_unpinned).expect("insert unpinned");
         cache.upsert_plan(plan_pinned).expect("insert pinned");
-        assert_eq!(cache.unpinned_tip_keys.len(), 1);
+        assert_eq!(cache.unpinned_tip_bits.len(), 1);
         cache.on_snapshot_published(&sample_snapshot_header(100, h1));
         assert_eq!(cache.stale_keys(), vec![key_unpinned]);
         assert!(cache.lookup_fresh(key_pinned, h1).is_ok());
-        assert!(cache.unpinned_tip_keys.is_empty());
+        assert!(cache.unpinned_tip_bits.is_empty());
 
         // Case 2: unpinned-at-tip plan followed by untouched delta fast-forwards cleanly and stays
         // fresh on matching-tip snapshot.
@@ -1164,7 +1451,7 @@ mod tests {
         let key_late = plan_late.key;
         cache.upsert_plan(plan_late).expect("insert late unpinned");
         assert_eq!(cache.on_block_delta(&sample_delta(101, h2, vec![999])), 0);
-        assert!(cache.unpinned_tip_keys.is_empty());
+        assert!(cache.unpinned_tip_bits.is_empty());
         cache.on_snapshot_published(&sample_snapshot_header(101, h2));
         assert!(
             cache.lookup_fresh(key_late, h2).is_ok(),
@@ -1172,7 +1459,7 @@ mod tests {
         );
 
         // Case 3: non-matching tip jump increments epoch; pre-pinned plan matching new tip survives
-        // into non_current_epoch_keys, stays fresh on repeat tip snapshot, then becomes stale once
+        // into non_current_epoch_bits, stays fresh on repeat tip snapshot, then becomes stale once
         // tip advances without refreshing it.
         let plan_prebuilt_h3 = sample_plan(
             0x04,
@@ -1185,6 +1472,7 @@ mod tests {
         cache
             .upsert_plan(plan_prebuilt_h3)
             .expect("insert pre-pinned h3");
+        let slot_h3 = *cache.key_to_slot.get(&key_h3).expect("slot_h3");
         // Tip jump h2 -> h3 (matches_active_delta_tip == false)
         cache.on_snapshot_published(&sample_snapshot_header(102, h3));
         assert!(
@@ -1195,26 +1483,88 @@ mod tests {
             cache.lookup_fresh(key_pinned, h3).is_err(),
             "plan pinned to h2 must become stale after tip jump to h3"
         );
-        assert!(cache.non_current_epoch_keys.contains(&key_h3));
+        assert!(cache.non_current_epoch_bits.contains(slot_h3));
 
-        // Repeat snapshot at h3 keeps key_h3 fresh and tracked in non_current_epoch_keys.
+        // Repeat snapshot at h3 keeps key_h3 fresh and tracked in non_current_epoch_bits.
         cache.on_snapshot_published(&sample_snapshot_header(102, h3));
         assert!(cache.lookup_fresh(key_h3, h3).is_ok());
-        assert!(cache.non_current_epoch_keys.contains(&key_h3));
+        assert!(cache.non_current_epoch_bits.contains(slot_h3));
 
         // Delta moves tip h3 -> h4 without touching pool 40: non-current-epoch key_h3 cannot
         // lazily fast-forward, so matching-tip snapshot at h4 MUST mark key_h3 stale.
         assert_eq!(cache.on_block_delta(&sample_delta(103, h4, vec![999])), 0);
         assert!(cache.lookup_fresh(key_h3, h4).is_err());
         cache.on_snapshot_published(&sample_snapshot_header(103, h4));
-        assert!(cache.stale_keys.contains(&key_h3));
-        assert!(cache.non_current_epoch_keys.is_empty());
+        assert!(cache.stale_bits.contains(slot_h3));
+        assert!(cache.non_current_epoch_bits.is_empty());
 
-        // Case 4: reorg flushes all auxiliary sets cleanly.
+        // Case 4: reorg flushes all auxiliary bitsets cleanly.
         cache.invalidate_all_on_reorg(100, h1);
         assert!(cache.is_empty());
-        assert!(cache.stale_keys.is_empty());
-        assert!(cache.non_current_epoch_keys.is_empty());
-        assert!(cache.unpinned_tip_keys.is_empty());
+        assert!(cache.stale_bits.is_empty());
+        assert!(cache.non_current_epoch_bits.is_empty());
+        assert!(cache.unpinned_tip_bits.is_empty());
+        assert_eq!(cache.pool_index.overflow_pool_count, 0);
+    }
+
+    #[test]
+    fn multi_word_hub_bitsets_and_overflow_pool_ids_preserve_exact_invalidation_counts() {
+        let h1 = B256::repeat_byte(0x11);
+        let h2 = B256::repeat_byte(0x22);
+        let h3 = B256::repeat_byte(0x33);
+        let h4 = B256::repeat_byte(0x44);
+        let mut cache = HotExitCache::new(Chain::Base, 100, h1, 100);
+
+        // Insert 150 plans (> 2 full u64 bitset words!) sharing hub pools 0 & 70_000 (overflow).
+        for idx in 0u16..150u16 {
+            let mut plan = sample_plan(
+                0x01,
+                h1,
+                &[0, 70_000, 1_000u32.saturating_add(u32::from(idx))],
+                GuardianCustodyTier::Tier2SafePresigned,
+                NativeArgBounds::Absent,
+            );
+            plan.key = HotExitCacheKey::new(B256::from(U256::from(idx)), 10_000);
+            cache.upsert_plan(plan).expect("insert multi-word plan");
+        }
+        assert_eq!(cache.len(), 150);
+        assert_eq!(cache.pool_index.overflow_pool_count, 1);
+
+        // Overlapping hub pools (0 + 70_000 + duplicate 0 + unwatched 99_999) count each plan once.
+        assert_eq!(
+            cache.on_block_delta(&sample_delta(101, h2, vec![55_555, 0, 70_000, 0, 99_999])),
+            150
+        );
+        assert_eq!(cache.stale_count(), 150);
+        let stale = cache.stale_keys();
+        assert_eq!(stale.len(), 150);
+        assert!(stale.is_sorted_by_key(|k| (k.position_key, k.unwind_pct_bps)));
+
+        // Re-touching already stale pools reports 0 newly invalidated plans.
+        assert_eq!(
+            cache.on_block_delta(&sample_delta(102, h3, vec![70_000])),
+            0
+        );
+        assert_eq!(cache.stale_count(), 150);
+
+        // Refresh half the plans off overflow pool 70_000 -> pool 70_001.
+        for idx in 0u16..75u16 {
+            let mut plan = sample_plan(
+                0x01,
+                h3,
+                &[0, 70_001, 1_000u32.saturating_add(u32::from(idx))],
+                GuardianCustodyTier::Tier2SafePresigned,
+                NativeArgBounds::Absent,
+            );
+            plan.key = HotExitCacheKey::new(B256::from(U256::from(idx)), 10_000);
+            cache.upsert_plan(plan).expect("refresh half");
+        }
+        assert_eq!(cache.stale_count(), 75);
+        assert_eq!(cache.pool_index.overflow_pool_count, 2);
+        assert_eq!(
+            cache.on_block_delta(&sample_delta(103, h4, vec![70_001])),
+            75
+        );
+        assert_eq!(cache.stale_count(), 150);
     }
 }

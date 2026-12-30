@@ -5,13 +5,818 @@
 
 use alloy_primitives::{I256, U256};
 use hpm_kernel::{KernelMathError, Rounding};
-use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
 use crate::math::fixed::{
-    WAD, div_wad_down, div_wad_up, exp_wad, ln_wad, mul_div_down, mul_div_up, mul_wad_down,
-    mul_wad_up,
+    WAD, WAD_U128, div_5pow18_u128, div_wad_down, div_wad_u128, div_wad_up, exp_wad, ln_wad,
+    mul_div_down, mul_div_up, mul_wad_down, mul_wad_up, u128_to_u256, u256_to_u128_opt,
+    wide_mul_u128,
 };
+
+const WAD_U64: u64 = 1_000_000_000_000_000_000;
+const WAD_I128: i128 = 1_000_000_000_000_000_000;
+const MAX_MARKET_PROPORTION_U64: u64 = 960_000_000_000_000_000;
+const MIN_MARKET_PROPORTION_U64: u64 = 1_000_000_000_000_000;
+const MIN_MARKET_PROPORTION_PLUS_ONE_U128: u128 = 1_000_000_000_000_001;
+const MAX_MARKET_PROPORTION_U128: u128 = 960_000_000_000_000_000;
+const RECIP_WAD_64: Recip64 = Recip64 {
+    divisor: WAD_U64,
+    shift: 4,
+    d_norm: 0xde0b_6b3a_7640_0000,
+    v: 0x2725_dd1d_243a_ba0e,
+};
+/// Möller & Granlund (2011) Algorithm 3 lookup table for division-free `reciprocal_2by1`.
+const RECIP_2BY1_TABLE: [u16; 256] = [
+    2045, 2037, 2029, 2021, 2013, 2005, 1998, 1990, 1983, 1975, 1968, 1960, 1953, 1946, 1938, 1931,
+    1924, 1917, 1910, 1903, 1896, 1889, 1883, 1876, 1869, 1863, 1856, 1849, 1843, 1836, 1830, 1824,
+    1817, 1811, 1805, 1799, 1792, 1786, 1780, 1774, 1768, 1762, 1756, 1750, 1745, 1739, 1733, 1727,
+    1722, 1716, 1710, 1705, 1699, 1694, 1688, 1683, 1677, 1672, 1667, 1661, 1656, 1651, 1646, 1641,
+    1636, 1630, 1625, 1620, 1615, 1610, 1605, 1600, 1596, 1591, 1586, 1581, 1576, 1572, 1567, 1562,
+    1558, 1553, 1548, 1544, 1539, 1535, 1530, 1526, 1521, 1517, 1513, 1508, 1504, 1500, 1495, 1491,
+    1487, 1483, 1478, 1474, 1470, 1466, 1462, 1458, 1454, 1450, 1446, 1442, 1438, 1434, 1430, 1426,
+    1422, 1418, 1414, 1411, 1407, 1403, 1399, 1396, 1392, 1388, 1384, 1381, 1377, 1374, 1370, 1366,
+    1363, 1359, 1356, 1352, 1349, 1345, 1342, 1338, 1335, 1332, 1328, 1325, 1322, 1318, 1315, 1312,
+    1308, 1305, 1302, 1299, 1295, 1292, 1289, 1286, 1283, 1280, 1276, 1273, 1270, 1267, 1264, 1261,
+    1258, 1255, 1252, 1249, 1246, 1243, 1240, 1237, 1234, 1231, 1228, 1226, 1223, 1220, 1217, 1214,
+    1211, 1209, 1206, 1203, 1200, 1197, 1195, 1192, 1189, 1187, 1184, 1181, 1179, 1176, 1173, 1171,
+    1168, 1165, 1163, 1160, 1158, 1155, 1153, 1150, 1148, 1145, 1143, 1140, 1138, 1135, 1133, 1130,
+    1128, 1125, 1123, 1121, 1118, 1116, 1113, 1111, 1109, 1106, 1104, 1102, 1099, 1097, 1095, 1092,
+    1090, 1088, 1086, 1083, 1081, 1079, 1077, 1074, 1072, 1070, 1068, 1066, 1064, 1061, 1059, 1057,
+    1055, 1053, 1051, 1049, 1047, 1044, 1042, 1040, 1038, 1036, 1034, 1032, 1030, 1028, 1026, 1024,
+];
+
+#[expect(
+    clippy::inline_always,
+    reason = "zero-cost limb split avoiding as casts on hot u128 arithmetic"
+)]
+#[inline(always)]
+fn split_u128(v: u128) -> (u64, u64) {
+    (
+        u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0),
+        u64::try_from(v >> 64).unwrap_or(0),
+    )
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "zero-cost limb join avoiding as casts on hot u128 arithmetic"
+)]
+#[inline(always)]
+fn u128_from_limbs(lo: u64, hi: u64) -> u128 {
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "zero-cost i128-to-I256 sign extension for derived logit anchor"
+)]
+#[inline(always)]
+fn i128_to_i256(v: i128) -> I256 {
+    let (lo, hi) = split_u128(v.cast_unsigned());
+    let ext = if v < 0 { u64::MAX } else { 0 };
+    I256::from_raw(U256::from_limbs([lo, hi, ext, ext]))
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "2-mulq u128*u64 widening product for WAD scaling and reciprocal division"
+)]
+#[inline(always)]
+fn mul_u128_by_u64_wide(a: u128, b: u64) -> (u128, u128) {
+    let (a0, a1) = split_u128(a);
+    let b128 = u128::from(b);
+    let (p0_lo, p0_hi) = split_u128(u128::from(a0).wrapping_mul(b128));
+    let (p1_lo, p1_hi) = split_u128(
+        u128::from(a1)
+            .wrapping_mul(b128)
+            .wrapping_add(u128::from(p0_hi)),
+    );
+    (u128::from(p1_hi), u128_from_limbs(p0_lo, p1_lo))
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "2-ns single-mulq WAD multiply for bounded <2^64 Householder intermediates"
+)]
+#[inline(always)]
+const fn mul_wad_small(a: u128, b: u128) -> u128 {
+    div_wad_u128(a.wrapping_mul(b))
+}
+
+#[inline(always)]
+const fn mul_wad_u128(a: u128, b: u128, rounding: Rounding) -> Option<u128> {
+    const FIVE_POW_18: u128 = 3_814_697_265_625;
+    const Q_2_128: u128 = 89_202_980_794_122_492_566_142_873;
+    const R_2_128: u128 = 345_586_570_831;
+    let (hi, lo) = wide_mul_u128(a, b);
+    let hi_n = hi >> 18;
+    let lo_n = (lo >> 18) | (hi << 110);
+    if hi_n >= (1u128 << 40) {
+        return None;
+    }
+    let (q_hi, rem) = if hi_n == 0 {
+        (0, lo_n)
+    } else {
+        let (s, carry) = lo_n.overflowing_add(hi_n.wrapping_mul(R_2_128));
+        if carry {
+            (
+                hi_n.wrapping_add(1).wrapping_mul(Q_2_128),
+                s.wrapping_add(R_2_128),
+            )
+        } else {
+            (hi_n.wrapping_mul(Q_2_128), s)
+        }
+    };
+    let q_rem = div_5pow18_u128(rem);
+    let q = q_hi.wrapping_add(q_rem);
+    match rounding {
+        Rounding::Down => Some(q),
+        Rounding::Up => {
+            if (lo & ((1u128 << 18) - 1)) == 0 && q_rem.wrapping_mul(FIVE_POW_18) == rem {
+                Some(q)
+            } else {
+                q.checked_add(1)
+            }
+        }
+    }
+}
+
+/// Möller–Granlund normalized 2-by-1 reciprocal for non-zero `u64` divisors (zero `divq`/`__udivti3`).
+#[derive(Clone, Copy, Debug)]
+struct Recip64 {
+    divisor: u64,
+    shift: u32,
+    d_norm: u64,
+    v: u64,
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "division-free Möller-Granlund Algorithm 3 reciprocal kernel"
+)]
+#[inline(always)]
+fn reciprocal_2by1(d: u64) -> u64 {
+    let d0 = d & 1;
+    let idx = usize::from(u8::try_from((d >> 55) & 0xff).unwrap_or(0));
+    let d40 = (d >> 24).wrapping_add(1);
+    let d63 = (d >> 1).wrapping_add(d0);
+    let v0 = u64::from(RECIP_2BY1_TABLE.get(idx).copied().unwrap_or(1024));
+    let v1 = (v0 << 11)
+        .wrapping_sub(v0.wrapping_mul(v0).wrapping_mul(d40) >> 40)
+        .wrapping_sub(1);
+    let e1 = (1u64 << 60).wrapping_sub(v1.wrapping_mul(d40));
+    let (v2_corr, _) = split_u128(u128::from(v1).wrapping_mul(u128::from(e1)) >> 47);
+    let v2 = (v1 << 13).wrapping_add(v2_corr);
+    let e = v2
+        .wrapping_mul(d63)
+        .wrapping_neg()
+        .wrapping_add((v2 >> 1).wrapping_mul(d0));
+    let (_, prod_hi) = split_u128(u128::from(v2).wrapping_mul(u128::from(e)));
+    let mut v3 = (v2 << 31).wrapping_add(prod_hi >> 1);
+    let (p_lo, p_hi) = split_u128(u128::from(v3).wrapping_mul(u128::from(d)));
+    let (_, c0) = p_lo.overflowing_add(d);
+    let (s1, c1) = d.overflowing_add(p_hi);
+    let (_, c2) = s1.overflowing_add(u64::from(c0));
+    if !(c1 || c2) {
+        v3 = v3.wrapping_add(1);
+    }
+    v3
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "hot division-free 2-by-1 limb kernel for invariant u64 divisors"
+)]
+#[inline(always)]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let (p_lo, p_hi) = split_u128(u128::from(u1).wrapping_mul(u128::from(v)));
+    let (q0, carry) = p_lo.overflowing_add(u0);
+    let mut q1 = p_hi
+        .wrapping_add(u1)
+        .wrapping_add(u64::from(carry))
+        .wrapping_add(1);
+    let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+    if rem > q0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(d);
+    }
+    if rem >= d {
+        q1 = q1.wrapping_add(1);
+        rem = rem.wrapping_sub(d);
+    }
+    (q1, rem)
+}
+
+impl Recip64 {
+    #[expect(
+        clippy::inline_always,
+        reason = "hot reciprocal constructor inlined into Pendle solver loops"
+    )]
+    #[inline(always)]
+    fn new(divisor: u64) -> Self {
+        let shift = divisor.leading_zeros();
+        let d_norm = divisor << shift;
+        Self {
+            divisor,
+            shift,
+            d_norm,
+            v: reciprocal_2by1(d_norm),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "division-free u192/u64 quotient+remainder kernel kept in registers"
+    )]
+    #[inline(always)]
+    fn div_rem_u256(self, hi: u128, lo: u128) -> Option<(u128, u64)> {
+        if hi >= u128::from(self.divisor) {
+            return None;
+        }
+        let (h0, _) = split_u128(hi);
+        let (l0, l1) = split_u128(lo);
+        let (u2, u1, u0) = if self.shift == 0 {
+            (h0, l1, l0)
+        } else {
+            let inv = 64u32.wrapping_sub(self.shift);
+            (
+                (h0 << self.shift) | (l1 >> inv),
+                (l1 << self.shift) | (l0 >> inv),
+                l0 << self.shift,
+            )
+        };
+        if u2 == 0 && u1 < self.d_norm {
+            let (q0, rem0) = udiv_2by1_norm(u1, u0, self.d_norm, self.v);
+            return Some((u128::from(q0), rem0 >> self.shift));
+        }
+        let (q1, rem1) = udiv_2by1_norm(u2, u1, self.d_norm, self.v);
+        let (q0, rem0) = udiv_2by1_norm(rem1, u0, self.d_norm, self.v);
+        Some((u128_from_limbs(q0, q1), rem0 >> self.shift))
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "division-free a*WAD/d kernel kept in registers"
+    )]
+    #[inline(always)]
+    fn div_wad(self, a: u128, rounding: Rounding) -> Option<u128> {
+        let (hi, lo) = mul_u128_by_u64_wide(a, WAD_U64);
+        let (q, rem) = self.div_rem_u256(hi, lo)?;
+        match rounding {
+            Rounding::Down => Some(q),
+            Rounding::Up if rem == 0 => Some(q),
+            Rounding::Up => q.checked_add(1),
+        }
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "fast u64-divisor path avoiding out-of-line Recip128::new on rates near WAD"
+)]
+#[inline(always)]
+fn div_wad_by_u128_fast(a: u128, d: u128, rounding: Rounding) -> Option<u128> {
+    let (d0, d1) = split_u128(d);
+    if d1 == 0 {
+        Recip64::new(d0).div_wad(a, rounding)
+    } else {
+        Some(Recip128::new(d).div_wad(a, rounding)?.0)
+    }
+}
+
+/// Möller–Granlund normalized 3-by-2 reciprocal for non-zero `u128` divisors (zero `__udivti3`).
+#[derive(Clone, Copy, Debug)]
+enum Recip128 {
+    Small(Recip64),
+    Wide {
+        divisor: u128,
+        shift: u32,
+        d1: u64,
+        d0: u64,
+        v: u64,
+    },
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "hot division-free 3-by-2 limb kernel (Möller-Granlund Algorithm 5)"
+)]
+#[inline(always)]
+fn udiv_3by2_norm(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u128) {
+    let (p_lo, p_hi) = split_u128(u128::from(v).wrapping_mul(u128::from(u2)));
+    let (q0, c0) = p_lo.overflowing_add(u1);
+    let mut q1 = p_hi.wrapping_add(u2).wrapping_add(u64::from(c0));
+    let r1 = u1.wrapping_sub(q1.wrapping_mul(d1));
+    let t = u128::from(d0).wrapping_mul(u128::from(q1));
+    let d128 = u128_from_limbs(d0, d1);
+    let mut r = u128_from_limbs(u0, r1).wrapping_sub(t).wrapping_sub(d128);
+    q1 = q1.wrapping_add(1);
+    if split_u128(r).1 >= q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d128);
+    }
+    if r >= d128 {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d128);
+    }
+    (q1, r)
+}
+
+impl Recip128 {
+    #[inline]
+    fn new(divisor: u128) -> Self {
+        let (d0_raw, d1_raw) = split_u128(divisor);
+        if d1_raw == 0 {
+            return Self::Small(Recip64::new(d0_raw));
+        }
+        let shift = d1_raw.leading_zeros();
+        let (d1, d0) = if shift == 0 {
+            (d1_raw, d0_raw)
+        } else {
+            let inv = 64u32.wrapping_sub(shift);
+            ((d1_raw << shift) | (d0_raw >> inv), d0_raw << shift)
+        };
+        let mut v = reciprocal_2by1(d1);
+        let mut p = d1.wrapping_mul(v).wrapping_add(d0);
+        if p < d0 {
+            v = v.wrapping_sub(1);
+            if p >= d1 {
+                v = v.wrapping_sub(1);
+                p = p.wrapping_sub(d1);
+            }
+            p = p.wrapping_sub(d1);
+        }
+        let (t0, t1) = split_u128(u128::from(v).wrapping_mul(u128::from(d0)));
+        p = p.wrapping_add(t1);
+        if p < t1 {
+            v = v.wrapping_sub(1);
+            if p > d1 || (p == d1 && t0 >= d0) {
+                v = v.wrapping_sub(1);
+            }
+        }
+        Self::Wide {
+            divisor,
+            shift,
+            d1,
+            d0,
+            v,
+        }
+    }
+
+    #[inline]
+    fn div_rem_u256(&self, hi: u128, lo: u128) -> Option<(u128, u128)> {
+        match *self {
+            Self::Small(r64) => r64.div_rem_u256(hi, lo).map(|(q, r)| (q, u128::from(r))),
+            Self::Wide {
+                divisor,
+                shift,
+                d1,
+                d0,
+                v,
+            } => {
+                if hi >= divisor {
+                    return None;
+                }
+                let (h0, h1) = split_u128(hi);
+                let (l0, l1) = split_u128(lo);
+                let (u3, u2, u1, u0) = if shift == 0 {
+                    (h1, h0, l1, l0)
+                } else {
+                    let inv = 64u32.wrapping_sub(shift);
+                    (
+                        (h1 << shift) | (h0 >> inv),
+                        (h0 << shift) | (l1 >> inv),
+                        (l1 << shift) | (l0 >> inv),
+                        l0 << shift,
+                    )
+                };
+                if u3 == 0 && (u2 < d1 || (u2 == d1 && u1 < d0)) {
+                    let (q0, rem0) = udiv_3by2_norm(u2, u1, u0, d1, d0, v);
+                    return Some((u128::from(q0), rem0 >> shift));
+                }
+                let (q1, rem1) = udiv_3by2_norm(u3, u2, u1, d1, d0, v);
+                let (r1_lo, r1_hi) = split_u128(rem1);
+                let (q0, rem0) = udiv_3by2_norm(r1_hi, r1_lo, u0, d1, d0, v);
+                Some((u128_from_limbs(q0, q1), rem0 >> shift))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "division-free a*WAD/d kernel avoiding 40-byte stack copies"
+    )]
+    #[inline(always)]
+    fn div_wad(&self, a: u128, rounding: Rounding) -> Option<(u128, u128)> {
+        let (hi, lo) = mul_u128_by_u64_wide(a, WAD_U64);
+        let (q, rem) = self.div_rem_u256(hi, lo)?;
+        match rounding {
+            Rounding::Down => Some((q, rem)),
+            Rounding::Up if rem == 0 => Some((q, 0)),
+            Rounding::Up => Some((q.checked_add(1)?, rem)),
+        }
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "hot logit ratio p*WAD/(1-p) computed without __udivti3"
+)]
+#[inline(always)]
+fn div_wad_u64_by_u64_down(p: u64, one_minus_p: u64) -> u128 {
+    let prod = u128::from(p).wrapping_mul(WAD_U128);
+    Recip64::new(one_minus_p)
+        .div_rem_u256(0, prod)
+        .map_or(0, |(q, _)| q)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FastSyHint {
+    amount_in: u128,
+    pt_out: u128,
+    proportion: u64,
+    post_fee_rate: u128,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FastSySolution {
+    pt_out: u128,
+    fee_sy: u128,
+    treasury_fee_sy: u128,
+    new_total_pt: u128,
+    new_total_sy: u128,
+    proportion: u64,
+    post_fee_rate: u128,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FastPtSolution {
+    net_sy_out: u128,
+    fee_sy: u128,
+    treasury_fee_sy: u128,
+    new_total_pt: u128,
+    new_total_sy: u128,
+}
+
+/// Precomputed invariant Möller–Granlund reciprocals and `u128` Pendle logit parameters for
+/// zero-`__udivti3` 5th-order Householder `SyForPt` plateau inversion and `PtForSy` quotes.
+#[derive(Clone, Copy, Debug)]
+struct PendleFastCtx {
+    time_to_expiry_recip: Recip64,
+    total_pt: u128,
+    total_sy: u128,
+    max_pt_out: u128,
+    rate_anchor: i128,
+    initial_proportion: u64,
+    spot_post_rate: u128,
+    fee_rate: u128,
+    py_index: u128,
+    py_index_is_wad: bool,
+    reserve_pct: u64,
+    sum_reserves_recip: Recip128,
+    rate_scalar_recip: Recip128,
+    denom_fsr_recip: Option<Recip128>,
+    fee_rate_recip: Recip64,
+    py_index_recip: Recip64,
+}
+
+impl PendleFastCtx {
+    #[expect(
+        clippy::inline_always,
+        reason = "hot py_index fast-path avoiding call frame on WAD bypass"
+    )]
+    #[inline(always)]
+    const fn sy_to_asset_down(&self, sy: u128) -> Option<u128> {
+        if self.py_index_is_wad {
+            Some(sy)
+        } else {
+            mul_wad_u128(sy, self.py_index, Rounding::Down)
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot py_index fast-path avoiding call frame on WAD bypass"
+    )]
+    #[inline(always)]
+    fn asset_to_sy(&self, asset: u128, rounding: Rounding) -> Option<u128> {
+        if self.py_index_is_wad {
+            Some(asset)
+        } else {
+            self.py_index_recip.div_wad(asset, rounding)
+        }
+    }
+
+    /// Division-free exact check matching [`post_trade_proportion_ok`] to 0 wei.
+    #[expect(
+        clippy::inline_always,
+        reason = "2-multiply division-free proportion check inlined into quote fast path"
+    )]
+    #[inline(always)]
+    fn post_trade_proportion_ok(&self, new_total_pt: u128, new_total_sy: u128) -> Option<bool> {
+        let new_sum = new_total_pt.checked_add(self.sy_to_asset_down(new_total_sy)?)?;
+        let lhs = wide_mul_u128(new_total_pt, WAD_U128);
+        Some(
+            lhs >= wide_mul_u128(new_sum, MIN_MARKET_PROPORTION_PLUS_ONE_U128)
+                && lhs < wide_mul_u128(new_sum, MAX_MARKET_PROPORTION_U128),
+        )
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "single-level logit rate helper avoiding nested call frames"
+    )]
+    #[inline(always)]
+    fn rate_from_proportion(&self, p: u64) -> Option<i128> {
+        let ratio = div_wad_u64_by_u64_down(p, WAD_U64.wrapping_sub(p));
+        let ln_p = ln_wad(u128_to_u256(ratio)).ok()?;
+        let ln_mag = u256_to_u128_opt(ln_p.unsigned_abs())?;
+        let (shift_mag, _) = self.rate_scalar_recip.div_wad(ln_mag, Rounding::Down)?;
+        let shift_i = i128::try_from(shift_mag).ok()?;
+        if ln_p.is_negative() {
+            self.rate_anchor.checked_sub(shift_i)
+        } else {
+            self.rate_anchor.checked_add(shift_i)
+        }
+    }
+
+    #[inline]
+    fn eval_pre_fee_rate_at_total_pt(&self, new_total_pt: u128) -> Option<(u64, u128)> {
+        let (p_u128, _) = self
+            .sum_reserves_recip
+            .div_wad(new_total_pt, Rounding::Down)?;
+        let p = u64::try_from(p_u128).ok()?;
+        if p <= MIN_MARKET_PROPORTION_U64 || p >= MAX_MARKET_PROPORTION_U64 {
+            return None;
+        }
+        let rate_i = self.rate_from_proportion(p)?;
+        (rate_i >= WAD_I128).then_some((p, rate_i.cast_unsigned()))
+    }
+
+    #[inline]
+    fn eval_rates_at_pt_out(&self, pt_out: u128) -> Option<(u64, u128, u128)> {
+        let (p, pre_fee_rate) =
+            self.eval_pre_fee_rate_at_total_pt(self.total_pt.checked_sub(pt_out)?)?;
+        let post_fee_rate = self.fee_rate_recip.div_wad(pre_fee_rate, Rounding::Down)?;
+        (post_fee_rate >= WAD_U128).then_some((p, pre_fee_rate, post_fee_rate))
+    }
+
+    /// 5th-order series inversion step for `h(x) = x - C * r(x) = 0` using closed-form
+    /// derivatives of `ln((p-t)/(1-p+t))` (zero `ln_wad`, zero `__udivti3`).
+    #[inline]
+    fn householder_step(&self, x: u128, p: u64, cand_pt: u128, c_over_sr: u128) -> Option<u128> {
+        let h_neg = cand_pt >= x;
+        let h_abs = if h_neg {
+            cand_pt.wrapping_sub(x)
+        } else {
+            x.wrapping_sub(cand_pt)
+        };
+        if h_abs == 0 {
+            return Some(x);
+        }
+        let u_wad = u64::try_from(div_wad_u128(
+            u128::from(p).wrapping_mul(u128::from(WAD_U64.wrapping_sub(p))),
+        ))
+        .ok()?;
+        if u_wad == 0 {
+            return None;
+        }
+        let u_recip = Recip64::new(u_wad);
+        let k_wad = u_recip.div_wad(c_over_sr, Rounding::Down)?;
+        if k_wad == 0 {
+            return Some(cand_pt);
+        }
+        let hp_wad = WAD_U128.checked_add(k_wad)?;
+        let (hp0, hp1) = split_u128(hp_wad);
+        let (dx_newton, k_frac) = if hp1 == 0 {
+            let hp_r64 = Recip64::new(hp0);
+            let dx = hp_r64.div_wad(h_abs, Rounding::Down)?.max(1);
+            let kf = hp_r64.div_wad(k_wad, Rounding::Down)?;
+            (dx, kf)
+        } else {
+            let hp_r128 = Recip128::new(hp_wad);
+            let dx = hp_r128.div_wad(h_abs, Rounding::Down)?.0.max(1);
+            let kf = hp_r128.div_wad(k_wad, Rounding::Down)?.0;
+            (dx, kf)
+        };
+        let dx_step = if x > 0 && h_abs <= (x >> 18) {
+            dx_newton
+        } else {
+            let (dx_over_s, _) = self.sum_reserves_recip.div_wad(dx_newton, Rounding::Down)?;
+            let t_over_u = u_recip.div_wad(dx_over_s, Rounding::Down)?;
+            if t_over_u >= (WAD_U128 >> 1) {
+                dx_newton
+            } else {
+                let two_p = p.wrapping_mul(2);
+                let one_m_2p_neg = two_p > WAD_U64;
+                let abs_1m2p = if one_m_2p_neg {
+                    two_p.wrapping_sub(WAD_U64)
+                } else {
+                    WAD_U64.wrapping_sub(two_p)
+                };
+                let u_128 = u128::from(u_wad);
+                let t_sq = mul_wad_small(t_over_u, t_over_u);
+                let q2_raw = mul_wad_small(t_over_u, u128::from(abs_1m2p)) >> 1;
+                let q3_raw = mul_wad_small(
+                    t_sq,
+                    u128::from(WAD_U64.wrapping_sub(u_wad.wrapping_mul(3))) / 3,
+                );
+                let q4_raw = mul_wad_small(
+                    mul_wad_small(q2_raw, t_sq),
+                    u128::from(WAD_U64.wrapping_sub(u_wad.wrapping_mul(2))) >> 1,
+                );
+                let coeff5 = WAD_U128
+                    .wrapping_add(mul_wad_small(u_128, u_128).wrapping_mul(5))
+                    .wrapping_sub(u_128.wrapping_mul(5));
+                let q5_raw = mul_wad_small(mul_wad_small(t_sq, t_sq), coeff5 / 5);
+                let q24 = mul_wad_small(q2_raw.wrapping_add(q4_raw), k_frac);
+                let q35 = mul_wad_small(q3_raw.wrapping_add(q5_raw), k_frac);
+                let lagrange_sq = mul_wad_small(q24, q24);
+                let q24_i = i128::try_from(q24).ok()?;
+                let base_d = i128::try_from(q35)
+                    .ok()?
+                    .checked_sub(i128::try_from(lagrange_sq).ok()?)?;
+                let d_signed = if h_neg == one_m_2p_neg {
+                    base_d.checked_sub(q24_i)?
+                } else {
+                    base_d.checked_add(q24_i)?
+                };
+                let d_abs = d_signed.unsigned_abs();
+                if d_abs < 1_000_000_000_000 {
+                    let d_sq = mul_wad_small(d_abs, d_abs);
+                    let inv_i = WAD_I128
+                        .checked_sub(d_signed)?
+                        .checked_add(i128::try_from(d_sq).ok()?)?;
+                    mul_wad_u128(dx_newton, inv_i.cast_unsigned(), Rounding::Down)?.max(1)
+                } else {
+                    let denom_i = WAD_I128.checked_add(d_signed)?;
+                    if (WAD_I128 / 2..=WAD_I128.wrapping_mul(2)).contains(&denom_i) {
+                        Recip64::new(u64::try_from(denom_i).ok()?)
+                            .div_wad(dx_newton, Rounding::Down)?
+                            .max(1)
+                    } else {
+                        dx_newton
+                    }
+                }
+            }
+        };
+        if h_neg {
+            x.checked_add(dx_step)
+        } else {
+            x.checked_sub(dx_step)
+        }
+    }
+
+    /// Solves `SyForPt` to 0-wei exactness in 1–2 `ln_wad` calls via pure-`u128` 5th-order
+    /// Householder iteration + 0-division plateau certification (`net_asset_in == max_asset_in`
+    /// identically for every `post_fee_rate >= WAD`).
+    #[inline]
+    fn solve_sy_for_pt_fast(
+        &self,
+        amount_in: u128,
+        warm_hint: Option<FastSyHint>,
+    ) -> Option<FastSySolution> {
+        if amount_in == 0 || self.max_pt_out == 0 {
+            return None;
+        }
+        let max_asset_in = self.sy_to_asset_down(amount_in)?;
+        if max_asset_in == 0 {
+            return None;
+        }
+        let c_over_sr = if let Some(ref fsr) = self.denom_fsr_recip {
+            fsr.div_wad(max_asset_in, Rounding::Down)?.0
+        } else {
+            let c_wad = self.fee_rate_recip.div_wad(max_asset_in, Rounding::Down)?;
+            let (c_over_s, _) = self.sum_reserves_recip.div_wad(c_wad, Rounding::Down)?;
+            self.rate_scalar_recip.div_wad(c_over_s, Rounding::Down)?.0
+        };
+
+        let mut x = if let Some(h) = warm_hint
+            && amount_in >= (h.amount_in >> 1)
+            && h.pt_out <= self.max_pt_out
+        {
+            let cand_w = mul_wad_u128(max_asset_in, h.post_fee_rate, Rounding::Down)?;
+            self.householder_step(h.pt_out, h.proportion, cand_w, c_over_sr)?
+        } else {
+            let cand_0 = mul_wad_u128(max_asset_in, self.spot_post_rate, Rounding::Down)?;
+            self.householder_step(0, self.initial_proportion, cand_0, c_over_sr)?
+        }
+        .clamp(1, self.max_pt_out);
+
+        for _ in 0..5u8 {
+            let (p, pre_fee_rate, post_fee_rate) = self.eval_rates_at_pt_out(x)?;
+            let cand_pt = mul_wad_u128(max_asset_in, post_fee_rate, Rounding::Down)?;
+            if cand_pt >= 1 && cand_pt <= self.max_pt_out {
+                let new_total_pt = self.total_pt.checked_sub(cand_pt)?;
+                let (p_cand, rem_cand) = self
+                    .sum_reserves_recip
+                    .div_wad(new_total_pt, Rounding::Down)?;
+                if p_cand == u128::from(p) {
+                    let next_pt = cand_pt.checked_add(1)?;
+                    if next_pt > self.max_pt_out {
+                        return None;
+                    }
+                    if rem_cand < WAD_U128
+                        && self
+                            .eval_rates_at_pt_out(next_pt)
+                            .is_none_or(|(_, _, np)| np > post_fee_rate)
+                    {
+                        return None;
+                    }
+                    // Exact identity for `cand_pt = floor(max_asset_in * post_fee_rate / WAD)`
+                    // and `post_fee_rate >= WAD`: `ceil(cand_pt * WAD / post_fee_rate) == max_asset_in`.
+                    let pre_fee_asset_in =
+                        div_wad_by_u128_fast(cand_pt, pre_fee_rate, Rounding::Down)?;
+                    let fee_asset = max_asset_in.saturating_sub(pre_fee_asset_in);
+                    let treasury_fee_asset =
+                        fee_asset.checked_mul(u128::from(self.reserve_pct))? / 100;
+                    let treasury_fee_sy = self
+                        .asset_to_sy(treasury_fee_asset, Rounding::Down)?
+                        .min(amount_in);
+                    let fee_sy = self.asset_to_sy(fee_asset, Rounding::Up)?;
+                    let new_total_sy = self
+                        .total_sy
+                        .checked_add(amount_in.checked_sub(treasury_fee_sy)?)?;
+                    let _ = i128::try_from(new_total_pt).ok()?;
+                    let _ = i128::try_from(new_total_sy).ok()?;
+                    if !self.post_trade_proportion_ok(new_total_pt, new_total_sy)? {
+                        return None;
+                    }
+                    return Some(FastSySolution {
+                        pt_out: cand_pt,
+                        fee_sy,
+                        treasury_fee_sy,
+                        new_total_pt,
+                        new_total_sy,
+                        proportion: p,
+                        post_fee_rate,
+                    });
+                }
+            }
+            let next_x = self
+                .householder_step(x, p, cand_pt, c_over_sr)?
+                .clamp(1, self.max_pt_out);
+            if next_x == x {
+                return None;
+            }
+            x = next_x;
+        }
+        None
+    }
+
+    #[inline]
+    fn quote_pt_for_sy_fast(&self, amount_in: u128) -> Option<FastPtSolution> {
+        let new_total_pt = self.total_pt.checked_add(amount_in)?;
+        let (_, pre_fee_rate) = self.eval_pre_fee_rate_at_total_pt(new_total_pt)?;
+        let post_fee_rate = mul_wad_u128(pre_fee_rate, self.fee_rate, Rounding::Up)?;
+        let pre_fee_asset_out = div_wad_by_u128_fast(amount_in, pre_fee_rate, Rounding::Down)?;
+        let net_asset_out = div_wad_by_u128_fast(amount_in, post_fee_rate, Rounding::Down)?;
+        let fee_asset = pre_fee_asset_out.saturating_sub(net_asset_out);
+        let treasury_fee_asset = fee_asset.checked_mul(u128::from(self.reserve_pct))? / 100;
+        let net_sy_out = self.asset_to_sy(net_asset_out, Rounding::Down)?;
+        let fee_sy = self.asset_to_sy(fee_asset, Rounding::Up)?;
+        let treasury_fee_sy = self.asset_to_sy(treasury_fee_asset, Rounding::Down)?;
+        let total_sy_removed = net_sy_out.checked_add(treasury_fee_sy)?;
+        if total_sy_removed >= self.total_sy {
+            return None;
+        }
+        let new_total_sy = self.total_sy.checked_sub(total_sy_removed)?;
+        let _ = i128::try_from(new_total_pt).ok()?;
+        let _ = i128::try_from(new_total_sy).ok()?;
+        Some(FastPtSolution {
+            net_sy_out,
+            fee_sy,
+            treasury_fee_sy,
+            new_total_pt,
+            new_total_sy,
+        })
+    }
+
+    #[inline]
+    fn post_trade_exchange_rate_and_ln_rate(
+        &self,
+        new_total_pt: u128,
+        new_total_sy: u128,
+    ) -> Option<u64> {
+        let new_sum = new_total_pt.checked_add(self.sy_to_asset_down(new_total_sy)?)?;
+        let (p_u128, _) = Recip128::new(new_sum).div_wad(new_total_pt, Rounding::Down)?;
+        let p = u64::try_from(p_u128).ok()?;
+        if p <= MIN_MARKET_PROPORTION_U64 || p >= MAX_MARKET_PROPORTION_U64 {
+            return None;
+        }
+        let rate_i = self.rate_from_proportion(p)?;
+        if rate_i <= WAD_I128 {
+            return Some(0);
+        }
+        let ln_rate = ln_wad(u128_to_u256(rate_i.cast_unsigned())).ok()?;
+        if ln_rate.is_negative() {
+            return Some(0);
+        }
+        let (hi, lo) =
+            mul_u128_by_u64_wide(u256_to_u128_opt(ln_rate.into_raw())?, IMPLIED_RATE_TIME);
+        u64::try_from(self.time_to_expiry_recip.div_rem_u256(hi, lo)?.0).ok()
+    }
+}
 
 /// Pendle `IMPLIED_RATE_TIME` = 365 days in seconds (`31_536_000`).
 pub const IMPLIED_RATE_TIME: u64 = 31_536_000;
@@ -103,122 +908,12 @@ pub(crate) struct PendleReadonlyQuote {
     pub(crate) fee_sy: U256,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SyForPtCachedProbe {
-    pt_out: U256,
-    req_sy: U256,
-    fee_asset: U256,
-    slope_wad: U256,
-    proportion: U256,
-    pre_fee_rate: U256,
-    post_fee_rate: U256,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SyForPtEvalData {
-    req_sy: U256,
-    fee_asset: U256,
-    slope_wad: U256,
-    proportion: U256,
-    pre_fee_rate: U256,
-    post_fee_rate: U256,
-}
-
-/// Computes exact required SY input (rounded UP) AND local integer derivative `df/d(pt_out)`
-/// (in `WAD`, `0` if degenerate) plus quantized `(proportion, pre_fee_rate, post_fee_rate)` for
-/// quadratic Newton + exact constant-proportion plateau inversion in [`PreparedPendle`].
-fn required_sy_and_slope_for_exact_pt_out(
-    params: &DerivedLogitParams,
-    py_index_stored: U256,
-    net_pt_out: U256,
-) -> Result<SyForPtEvalData, ProtocolError> {
-    if net_pt_out.is_zero() {
-        return Ok(SyForPtEvalData {
-            req_sy: U256::ZERO,
-            fee_asset: U256::ZERO,
-            slope_wad: U256::ZERO,
-            proportion: U256::ZERO,
-            pre_fee_rate: U256::ZERO,
-            post_fee_rate: U256::ZERO,
-        });
-    }
-    let new_total_pt =
-        params
-            .total_pt
-            .checked_sub(net_pt_out)
-            .ok_or(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "requested PT exceeds Pendle market total_pt",
-            })?;
-    let proportion = div_wad_down(new_total_pt, params.sum_reserves)?;
-    if proportion <= MIN_MARKET_PROPORTION || proportion >= MAX_MARKET_PROPORTION {
-        return Err(ProtocolError::PendleDomainError {
-            detail: "post-trade Pendle market proportion outside (0.001, 0.96)",
-        });
-    }
-    let one_minus_p = WAD
-        .checked_sub(proportion)
-        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-    let ratio = div_wad_down(proportion, one_minus_p)?;
-    let ln_p = ln_wad(ratio)?;
-    let logit_shift = div_signed_by_u256(ln_p, params.rate_scalar)?;
-    let rate_i = params
-        .rate_anchor
-        .checked_add(logit_shift)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-    if rate_i < wad_i {
-        return Err(ProtocolError::PendleDomainError {
-            detail: "Pendle implied exchange rate fell below 1.0 (negative implied yield)",
-        });
-    }
-    let pre_fee_rate = rate_i.into_raw();
-    let post_fee_rate = div_wad_down(pre_fee_rate, params.fee_rate)?;
-    if post_fee_rate < WAD {
-        return Err(ProtocolError::PendleDomainError {
-            detail: "post-fee exchange rate below 1.0",
-        });
-    }
-    let net_asset_in = div_wad_up(net_pt_out, post_fee_rate)?;
-    let pre_fee_asset_in = div_wad_down(net_pt_out, pre_fee_rate)?;
-    let fee_asset = net_asset_in.saturating_sub(pre_fee_asset_in);
-    let net_sy_in = div_wad_up(net_asset_in, py_index_stored)?;
-
-    // Exact analytical derivative:
-    //   f'(x) = (f(x) / x) * (1 + (x / sum_reserves) / (pre_fee_rate * rate_scalar * p * (1 - p)))
-    let slope_wad = (|| -> Option<U256> {
-        let p_1mp = mul_wad_down(proportion, one_minus_p).ok()?;
-        let rs_p = mul_wad_down(params.rate_scalar, p_1mp).ok()?;
-        let denom = mul_wad_down(pre_fee_rate, rs_p).ok()?;
-        if denom.is_zero() {
-            return None;
-        }
-        let x_over_s = div_wad_down(net_pt_out, params.sum_reserves).ok()?;
-        let elasticity = div_wad_down(x_over_s, denom).ok()?;
-        let avg_slope = div_wad_down(net_sy_in, net_pt_out).ok()?;
-        let factor = WAD.checked_add(elasticity)?;
-        mul_wad_down(avg_slope, factor).ok()
-    })()
-    .unwrap_or(U256::ZERO);
-
-    Ok(SyForPtEvalData {
-        req_sy: net_sy_in,
-        fee_asset,
-        slope_wad,
-        proportion,
-        pre_fee_rate,
-        post_fee_rate,
-    })
-}
-
-const MAX_SY_FOR_PT_PROBES: usize = 32;
-
 /// Prepared immutable read-only Pendle v3/v4 logit AMM quote context.
 ///
 /// Precomputes input-independent logit parameters (`rate_scalar`, `rate_anchor`, `fee_rate`,
-/// `initial_exchange_rate`, `sum_reserves`, `max_pt_out`, and post-rate overflow safety bounds)
-/// once per pool state, and lazily caches monotone `SyForPt` `(pt_out -> req_sy)` bracket probes
-/// across repeated read-only quotes with 0-wei bit-exact parity against
+/// `initial_exchange_rate`, `sum_reserves`, `max_pt_out`, invariant Möller–Granlund reciprocals,
+/// and post-rate overflow safety bounds) once per pool state, caching the latest fast `SyForPt`
+/// solution hint for 1-`ln_wad` warm convergence with 0-wei bit-exact parity against
 /// [`quote_pendle_exact_in_with_reserve_fee`].
 #[derive(Debug)]
 pub(crate) struct PreparedPendle {
@@ -226,12 +921,10 @@ pub(crate) struct PreparedPendle {
     py_index_stored: U256,
     reserve_pct: U256,
     params: DerivedLogitParams,
+    fast_ctx: Option<PendleFastCtx>,
     max_pt_out: U256,
-    spot_post_rate: Option<U256>,
     post_rate_guaranteed_safe: bool,
-    infeasible_pt_floor: Option<U256>,
-    sy_probes: SmallVec<[SyForPtCachedProbe; MAX_SY_FOR_PT_PROBES]>,
-    last_sy_solution: Option<SyForPtCachedProbe>,
+    last_fast_sy: Option<FastSyHint>,
 }
 
 fn derive_logit_params(
@@ -330,6 +1023,212 @@ fn derive_logit_params(
         total_asset,
         sum_reserves,
     })
+}
+
+struct FastBuiltCtx {
+    ctx: PendleFastCtx,
+    time_to_expiry: u64,
+    rate_scalar: u128,
+    initial_rate: u128,
+    total_asset: u128,
+    sum_reserves: u128,
+}
+
+impl FastBuiltCtx {
+    fn into_prepared(mut self) -> (DerivedLogitParams, PendleFastCtx) {
+        self.ctx.denom_fsr_recip =
+            mul_wad_u128(self.sum_reserves, self.ctx.fee_rate, Rounding::Down)
+                .and_then(|sf| mul_wad_u128(sf, self.rate_scalar, Rounding::Down))
+                .filter(|&d| d > 0)
+                .map(Recip128::new);
+        let params = DerivedLogitParams {
+            time_to_expiry: self.time_to_expiry,
+            rate_scalar: u128_to_u256(self.rate_scalar),
+            rate_anchor: i128_to_i256(self.ctx.rate_anchor),
+            initial_exchange_rate: u128_to_u256(self.initial_rate),
+            fee_rate: u128_to_u256(self.ctx.fee_rate),
+            total_pt: u128_to_u256(self.ctx.total_pt),
+            total_sy: u128_to_u256(self.ctx.total_sy),
+            total_asset: u128_to_u256(self.total_asset),
+            sum_reserves: u128_to_u256(self.sum_reserves),
+        };
+        (params, self.ctx)
+    }
+}
+
+/// Lightweight fast-context builder shared by [`PreparedPendle::prepare`] and single-shot
+/// [`quote_pendle_exact_in_with_reserve_fee`], avoiding `DerivedLogitParams`/`I256` construction
+/// on the 99.99% `u128` path.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass pure-u128 fast context derivation shared by prepared and single-shot quotes"
+)]
+fn try_build_fast_ctx_only(
+    state: &PendleMarketState,
+    direction: PendleSwapDirection,
+    now_timestamp: u64,
+    reserve_fee_percent: u8,
+) -> Result<Option<FastBuiltCtx>, ProtocolError> {
+    if now_timestamp >= state.expiry {
+        return Err(ProtocolError::MarketExpired {
+            expiry: state.expiry,
+            now: now_timestamp,
+        });
+    }
+    if state.total_pt <= 0 || state.total_sy <= 0 || state.scalar_root <= 0 {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Pendle market reserves or scalarRoot must be strictly positive",
+        });
+    }
+    if state.py_index_stored.is_zero() {
+        return Err(ProtocolError::InvalidParameters(
+            "Pendle py_index_stored must be non-zero",
+        ));
+    }
+    let Some(py_index) = u256_to_u128_opt(state.py_index_stored) else {
+        return Ok(None);
+    };
+    let Ok(py_index_u64) = u64::try_from(py_index) else {
+        return Ok(None);
+    };
+    let time_to_expiry = state.expiry.saturating_sub(now_timestamp);
+    let total_pt = state.total_pt.unsigned_abs();
+    let total_sy = state.total_sy.unsigned_abs();
+    let scalar_root = state.scalar_root.unsigned_abs();
+    let time_to_expiry_recip = Recip64::new(time_to_expiry);
+    let (rs_hi, rs_lo) = mul_u128_by_u64_wide(scalar_root, IMPLIED_RATE_TIME);
+    let Some((rate_scalar, _)) = time_to_expiry_recip.div_rem_u256(rs_hi, rs_lo) else {
+        return Ok(None);
+    };
+    if rate_scalar == 0 {
+        return Err(ProtocolError::PendleDomainError {
+            detail: "computed rateScalar == 0",
+        });
+    }
+    let py_index_is_wad = py_index == WAD_U128;
+    let Some(total_asset) = (if py_index_is_wad {
+        Some(total_sy)
+    } else {
+        mul_wad_u128(total_sy, py_index, Rounding::Down)
+    }) else {
+        return Ok(None);
+    };
+    let Some(sum_reserves) = total_pt.checked_add(total_asset) else {
+        return Ok(None);
+    };
+    let sum_reserves_recip = Recip128::new(sum_reserves);
+    let Some((p_u128, _)) = sum_reserves_recip.div_wad(total_pt, Rounding::Down) else {
+        return Ok(None);
+    };
+    let Ok(initial_proportion) = u64::try_from(p_u128) else {
+        return Err(ProtocolError::PendleDomainError {
+            detail: "initial Pendle market proportion outside (0.001, 0.96)",
+        });
+    };
+    if initial_proportion <= MIN_MARKET_PROPORTION_U64
+        || initial_proportion >= MAX_MARKET_PROPORTION_U64
+    {
+        return Err(ProtocolError::PendleDomainError {
+            detail: "initial Pendle market proportion outside (0.001, 0.96)",
+        });
+    }
+    let ratio =
+        div_wad_u64_by_u64_down(initial_proportion, WAD_U64.wrapping_sub(initial_proportion));
+    let ln_p = ln_wad(u128_to_u256(ratio))?;
+    let rate_exp_arg = u128::from(state.last_ln_implied_rate)
+        .wrapping_mul(u128::from(time_to_expiry))
+        / u128::from(IMPLIED_RATE_TIME);
+    let Ok(rate_exp_i128) = i128::try_from(rate_exp_arg) else {
+        return Ok(None);
+    };
+    let initial_exchange_rate_u256 = exp_wad(i128_to_i256(rate_exp_i128), Rounding::Down)?.max(WAD);
+    let Some(initial_rate) = u256_to_u128_opt(initial_exchange_rate_u256) else {
+        return Ok(None);
+    };
+    let Ok(initial_rate_i) = i128::try_from(initial_rate) else {
+        return Ok(None);
+    };
+    let rate_scalar_recip = Recip128::new(rate_scalar);
+    let Some(ln_mag) = u256_to_u128_opt(ln_p.unsigned_abs()) else {
+        return Ok(None);
+    };
+    let Some((shift_mag, _)) = rate_scalar_recip.div_wad(ln_mag, Rounding::Down) else {
+        return Ok(None);
+    };
+    let Ok(shift_i) = i128::try_from(shift_mag) else {
+        return Ok(None);
+    };
+    let Some(rate_anchor) = (if ln_p.is_negative() {
+        initial_rate_i.checked_add(shift_i)
+    } else {
+        initial_rate_i.checked_sub(shift_i)
+    }) else {
+        return Ok(None);
+    };
+    let fee_arg = u128::from(state.ln_fee_rate_root)
+        .wrapping_mul(u128::from(time_to_expiry))
+        .div_ceil(u128::from(IMPLIED_RATE_TIME));
+    let Ok(fee_arg_i128) = i128::try_from(fee_arg) else {
+        return Ok(None);
+    };
+    let fee_rate_u256 = exp_wad(i128_to_i256(fee_arg_i128), Rounding::Up)?.max(WAD);
+    let Some(fee_rate) = u256_to_u128_opt(fee_rate_u256) else {
+        return Ok(None);
+    };
+    let Ok(fee_rate_u64) = u64::try_from(fee_rate) else {
+        return Ok(None);
+    };
+    let fee_rate_recip = Recip64::new(fee_rate_u64);
+    let (max_pt_out, spot_post_rate) = match direction {
+        PendleSwapDirection::PtForSy => (0, 0),
+        PendleSwapDirection::SyForPt => {
+            let Some(spot) = fee_rate_recip.div_wad(initial_rate, Rounding::Down) else {
+                return Ok(None);
+            };
+            let Some(min_pt_raw) = mul_wad_u128(
+                sum_reserves,
+                u128::from(MIN_MARKET_PROPORTION_U64),
+                Rounding::Up,
+            ) else {
+                return Ok(None);
+            };
+            let Some(min_pt) = min_pt_raw.checked_add(1) else {
+                return Ok(None);
+            };
+            (total_pt.saturating_sub(min_pt), spot)
+        }
+    };
+    let py_index_recip = if py_index_is_wad {
+        RECIP_WAD_64
+    } else {
+        Recip64::new(py_index_u64)
+    };
+    Ok(Some(FastBuiltCtx {
+        ctx: PendleFastCtx {
+            time_to_expiry_recip,
+            total_pt,
+            total_sy,
+            max_pt_out,
+            rate_anchor,
+            initial_proportion,
+            spot_post_rate,
+            fee_rate,
+            py_index,
+            py_index_is_wad,
+            reserve_pct: u64::from(reserve_fee_percent),
+            sum_reserves_recip,
+            rate_scalar_recip,
+            denom_fsr_recip: None,
+            fee_rate_recip,
+            py_index_recip,
+        },
+        time_to_expiry,
+        rate_scalar,
+        initial_rate,
+        total_asset,
+        sum_reserves,
+    }))
 }
 
 /// Evaluates Pendle's pre-fee exchange rate (`PT per 1 underlying asset`, `>= WAD`) at target
@@ -520,16 +1419,25 @@ impl PreparedPendle {
                 "Pendle reserve_fee_percent must be <= 100",
             ));
         }
-        let params = derive_logit_params(state, now_timestamp)?;
-        let (max_pt_out, spot_post_rate) = match direction {
-            PendleSwapDirection::PtForSy => (U256::ZERO, None),
+        let (params, fast_ctx) = if let Some(built) =
+            try_build_fast_ctx_only(state, direction, now_timestamp, reserve_fee_percent)?
+        {
+            let (p, ctx) = built.into_prepared();
+            (p, Some(ctx))
+        } else {
+            (derive_logit_params(state, now_timestamp)?, None)
+        };
+        let max_pt_out = match direction {
+            PendleSwapDirection::PtForSy => U256::ZERO,
             PendleSwapDirection::SyForPt => {
-                let min_pt = mul_wad_up(params.sum_reserves, MIN_MARKET_PROPORTION)?
-                    .checked_add(U256::from(1u64))
-                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-                let max_pt = params.total_pt.saturating_sub(min_pt);
-                let spot = div_wad_up(params.initial_exchange_rate, params.fee_rate).ok();
-                (max_pt, spot)
+                if let Some(ref ctx) = fast_ctx {
+                    u128_to_u256(ctx.max_pt_out)
+                } else {
+                    let min_pt = mul_wad_up(params.sum_reserves, MIN_MARKET_PROPORTION)?
+                        .checked_add(U256::from(1u64))
+                        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                    params.total_pt.saturating_sub(min_pt)
+                }
             }
         };
         let post_rate_guaranteed_safe = prove_post_rate_safe(&params);
@@ -538,249 +1446,11 @@ impl PreparedPendle {
             py_index_stored: state.py_index_stored,
             reserve_pct: U256::from(reserve_fee_percent),
             params,
+            fast_ctx,
             max_pt_out,
-            spot_post_rate,
             post_rate_guaranteed_safe,
-            infeasible_pt_floor: None,
-            sy_probes: SmallVec::new(),
-            last_sy_solution: None,
+            last_fast_sy: None,
         })
-    }
-
-    fn record_sy_probe(&mut self, probe: SyForPtCachedProbe) {
-        match self
-            .sy_probes
-            .binary_search_by(|p| p.pt_out.cmp(&probe.pt_out))
-        {
-            Ok(_) => {}
-            Err(ins_idx) => {
-                if self.sy_probes.len() < MAX_SY_FOR_PT_PROBES {
-                    self.sy_probes.insert(ins_idx, probe);
-                } else {
-                    // Replace the closest interior neighbor so the sorted table stays spread
-                    // across the queried range rather than clustering on the first call.
-                    let victim = if ins_idx == 0 {
-                        0
-                    } else if ins_idx >= self.sy_probes.len() {
-                        self.sy_probes.len().saturating_sub(1)
-                    } else {
-                        let d_prev = self
-                            .sy_probes
-                            .get(ins_idx.saturating_sub(1))
-                            .map_or(U256::MAX, |p| probe.pt_out.saturating_sub(p.pt_out));
-                        let d_next = self
-                            .sy_probes
-                            .get(ins_idx)
-                            .map_or(U256::MAX, |p| p.pt_out.saturating_sub(probe.pt_out));
-                        if d_prev <= d_next {
-                            ins_idx.saturating_sub(1)
-                        } else {
-                            ins_idx
-                        }
-                    };
-                    if let Some(slot) = self.sy_probes.get_mut(victim) {
-                        *slot = probe;
-                    }
-                }
-            }
-        }
-    }
-
-    fn eval_required_sy_cached(&mut self, pt_out: U256) -> Result<SyForPtEvalData, ProtocolError> {
-        if pt_out.is_zero() {
-            return Ok(SyForPtEvalData {
-                req_sy: U256::ZERO,
-                fee_asset: U256::ZERO,
-                slope_wad: U256::ZERO,
-                proportion: U256::ZERO,
-                pre_fee_rate: U256::ZERO,
-                post_fee_rate: U256::ZERO,
-            });
-        }
-        if let Some(floor) = self.infeasible_pt_floor
-            && pt_out >= floor
-        {
-            return Err(ProtocolError::PendleDomainError {
-                detail: "Pendle SY->PT probe exceeds monotone infeasible floor",
-            });
-        }
-        if let Some(last) = self.last_sy_solution
-            && last.pt_out == pt_out
-        {
-            return Ok(SyForPtEvalData {
-                req_sy: last.req_sy,
-                fee_asset: last.fee_asset,
-                slope_wad: last.slope_wad,
-                proportion: last.proportion,
-                pre_fee_rate: last.pre_fee_rate,
-                post_fee_rate: last.post_fee_rate,
-            });
-        }
-        match self.sy_probes.binary_search_by(|p| p.pt_out.cmp(&pt_out)) {
-            Ok(idx) => {
-                if let Some(probe) = self.sy_probes.get(idx) {
-                    return Ok(SyForPtEvalData {
-                        req_sy: probe.req_sy,
-                        fee_asset: probe.fee_asset,
-                        slope_wad: probe.slope_wad,
-                        proportion: probe.proportion,
-                        pre_fee_rate: probe.pre_fee_rate,
-                        post_fee_rate: probe.post_fee_rate,
-                    });
-                }
-                required_sy_and_slope_for_exact_pt_out(&self.params, self.py_index_stored, pt_out)
-            }
-            Err(_) => {
-                match required_sy_and_slope_for_exact_pt_out(
-                    &self.params,
-                    self.py_index_stored,
-                    pt_out,
-                ) {
-                    Ok(data) => {
-                        self.record_sy_probe(SyForPtCachedProbe {
-                            pt_out,
-                            req_sy: data.req_sy,
-                            fee_asset: data.fee_asset,
-                            slope_wad: data.slope_wad,
-                            proportion: data.proportion,
-                            pre_fee_rate: data.pre_fee_rate,
-                            post_fee_rate: data.post_fee_rate,
-                        });
-                        Ok(data)
-                    }
-                    Err(err) => {
-                        self.infeasible_pt_floor = Some(
-                            self.infeasible_pt_floor
-                                .map_or(pt_out, |cur| cur.min(pt_out)),
-                        );
-                        Err(err)
-                    }
-                }
-            }
-        }
-    }
-
-    fn eval_sy_for_pt_candidate_cached(
-        &mut self,
-        amount_in: U256,
-        cand_pt: U256,
-    ) -> Result<(SyForPtEval, Option<SyForPtEvalData>), ProtocolError> {
-        let hundred = U256::from(100u64);
-        match self.eval_required_sy_cached(cand_pt) {
-            Ok(data) => {
-                if data.req_sy > amount_in {
-                    return Ok((
-                        SyForPtEval::OverBudget {
-                            req_sy: data.req_sy,
-                        },
-                        Some(data),
-                    ));
-                }
-                let cand_treasury_asset = mul_div_down(data.fee_asset, self.reserve_pct, hundred)?;
-                let cand_treasury =
-                    div_wad_down(cand_treasury_asset, self.py_index_stored)?.min(amount_in);
-                let cand_net_sy = amount_in.saturating_sub(cand_treasury);
-                let cand_ok = self
-                    .params
-                    .total_pt
-                    .checked_sub(cand_pt)
-                    .zip(self.params.total_sy.checked_add(cand_net_sy))
-                    .is_some_and(|(pt_after, sy_after)| {
-                        post_trade_proportion_ok(self.py_index_stored, pt_after, sy_after)
-                    });
-                if cand_ok {
-                    Ok((
-                        SyForPtEval::Feasible {
-                            req_sy: data.req_sy,
-                        },
-                        Some(data),
-                    ))
-                } else {
-                    Ok((SyForPtEval::Infeasible, None))
-                }
-            }
-            Err(_) => Ok((SyForPtEval::Infeasible, None)),
-        }
-    }
-
-    /// Exact 0-`ln_wad` fixed-point plateau check on a single evaluated probe `data`.
-    ///
-    /// Because `proportion = floor((total_pt - pt) * WAD / sum_reserves)` is piecewise constant on
-    /// plateaus of width `~sum_reserves / WAD`, whenever a probe lands in the same quantized
-    /// proportion plateau as the root `cand_pt = floor(floor(amount_in * py_index / WAD) * post_fee_rate / WAD)`,
-    /// `pre_fee_rate` and `post_fee_rate` at `cand_pt` are provably identical to `data`.
-    /// If `cand_pt + 1` also shares `data.proportion` and is over-budget, `cand_pt` is proven to
-    /// be the unique 0-wei exact solution with zero further `ln_wad` calls!
-    fn try_exact_plateau_root(
-        &self,
-        amount_in: U256,
-        lo: U256,
-        hi: U256,
-        data: SyForPtEvalData,
-    ) -> Option<(U256, SyForPtEvalData, (U256, U256))> {
-        if data.pre_fee_rate.is_zero() || data.post_fee_rate.is_zero() {
-            return None;
-        }
-        let max_asset_in = mul_wad_down(amount_in, self.py_index_stored).ok()?;
-        let cand_pt = mul_wad_down(max_asset_in, data.post_fee_rate).ok()?;
-        if cand_pt < lo || cand_pt > hi || cand_pt.is_zero() {
-            return None;
-        }
-        let p_cand = div_wad_down(
-            self.params.total_pt.checked_sub(cand_pt)?,
-            self.params.sum_reserves,
-        )
-        .ok()?;
-        if p_cand != data.proportion {
-            return None;
-        }
-        let next_pt = cand_pt.checked_add(U256::from(1u64))?;
-        if next_pt > self.max_pt_out {
-            return None;
-        }
-        let p_next = div_wad_down(
-            self.params.total_pt.checked_sub(next_pt)?,
-            self.params.sum_reserves,
-        )
-        .ok()?;
-        if p_next != data.proportion {
-            return None;
-        }
-        let net_asset_in = div_wad_up(cand_pt, data.post_fee_rate).ok()?;
-        let req_sy = div_wad_up(net_asset_in, self.py_index_stored).ok()?;
-        if req_sy > amount_in {
-            return None;
-        }
-        let upper_asset_in = div_wad_up(next_pt, data.post_fee_rate).ok()?;
-        let next_req_sy = div_wad_up(upper_asset_in, self.py_index_stored).ok()?;
-        if next_req_sy <= amount_in {
-            return None;
-        }
-        let pre_fee_asset_in = div_wad_down(cand_pt, data.pre_fee_rate).ok()?;
-        let fee_asset = net_asset_in.saturating_sub(pre_fee_asset_in);
-        let hundred = U256::from(100u64);
-        let cand_treasury_asset = mul_div_down(fee_asset, self.reserve_pct, hundred).ok()?;
-        let cand_treasury = div_wad_down(cand_treasury_asset, self.py_index_stored)
-            .ok()?
-            .min(amount_in);
-        let cand_net_sy = amount_in.saturating_sub(cand_treasury);
-        let pt_after = self.params.total_pt.checked_sub(cand_pt)?;
-        let sy_after = self.params.total_sy.checked_add(cand_net_sy)?;
-        if !post_trade_proportion_ok(self.py_index_stored, pt_after, sy_after) {
-            return None;
-        }
-        Some((
-            cand_pt,
-            SyForPtEvalData {
-                req_sy,
-                fee_asset,
-                slope_wad: data.slope_wad,
-                proportion: data.proportion,
-                pre_fee_rate: data.pre_fee_rate,
-                post_fee_rate: data.post_fee_rate,
-            },
-            (next_pt, next_req_sy),
-        ))
     }
 
     /// Quotes an exact-input read-only Pendle swap matching
@@ -802,6 +1472,19 @@ impl PreparedPendle {
 
         match self.direction {
             PendleSwapDirection::PtForSy => {
+                if self.post_rate_guaranteed_safe
+                    && let Some(ref ctx) = self.fast_ctx
+                    && let Some(amt_u128) = u256_to_u128_opt(amount_in)
+                    && let Some(sol) = ctx.quote_pt_for_sy_fast(amt_u128)
+                    && ctx.post_trade_proportion_ok(sol.new_total_pt, sol.new_total_sy)
+                        == Some(true)
+                {
+                    return Ok(PendleReadonlyQuote {
+                        amount_in,
+                        amount_out: u128_to_u256(sol.net_sy_out),
+                        fee_sy: u128_to_u256(sol.fee_sy),
+                    });
+                }
                 let new_total_pt = self
                     .params
                     .total_pt
@@ -857,436 +1540,40 @@ impl PreparedPendle {
                 })
             }
             PendleSwapDirection::SyForPt => {
-                if self.max_pt_out.is_zero() {
-                    return Err(ProtocolError::InsufficientLiquidity {
-                        pool_id: None,
-                        detail: "Pendle market has no removable PT within proportion bounds",
+                if self.post_rate_guaranteed_safe
+                    && let Some(ref ctx) = self.fast_ctx
+                    && let Some(amt_u128) = u256_to_u128_opt(amount_in)
+                    && let Some(sol) = ctx.solve_sy_for_pt_fast(amt_u128, self.last_fast_sy)
+                {
+                    self.last_fast_sy = Some(FastSyHint {
+                        amount_in: amt_u128,
+                        pt_out: sol.pt_out,
+                        proportion: sol.proportion,
+                        post_fee_rate: sol.post_fee_rate,
+                    });
+                    return Ok(PendleReadonlyQuote {
+                        amount_in,
+                        amount_out: u128_to_u256(sol.pt_out),
+                        fee_sy: u128_to_u256(sol.fee_sy),
                     });
                 }
-                if exceeds_post_fee_floor_ceiling(self.max_pt_out, self.py_index_stored, amount_in)
-                {
-                    return Err(ProtocolError::InsufficientLiquidity {
-                        pool_id: None,
-                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                    });
-                }
-                let one = U256::from(1u64);
-                let mut lo = U256::ZERO;
-                let mut f_lo = U256::ZERO;
-                let mut hi = self.max_pt_out;
-                if let Some(floor) = self.infeasible_pt_floor {
-                    hi = hi.min(floor.saturating_sub(one));
-                }
-                let mut hi_eval: Option<(U256, U256)> = None;
-
-                // Seed tight initial bracket [lo, hi] + Newton anchor from cached probes (0 ln_wad!).
-                let mut newton_anchor: Option<(U256, U256, U256)> = None;
-                let mut lo_data: Option<SyForPtEvalData> = None;
-                let mut solved_exact = false;
-                if !self.sy_probes.is_empty() {
-                    let upper_idx = self.sy_probes.partition_point(|p| p.req_sy <= amount_in);
-                    let mut best_dist = U256::MAX;
-                    if let Some(above) = self.sy_probes.get(upper_idx) {
-                        let cand_hi = above.pt_out.saturating_sub(one);
-                        if cand_hi < hi {
-                            hi = cand_hi;
-                            hi_eval = Some((above.pt_out, above.req_sy));
-                        }
-                        let dist = above.req_sy.saturating_sub(amount_in);
-                        if !above.slope_wad.is_zero() && dist < best_dist {
-                            best_dist = dist;
-                            newton_anchor = Some((above.pt_out, above.req_sy, above.slope_wad));
-                        }
-                    }
-                    if let Some(below_idx) = upper_idx.checked_sub(1)
-                        && let Some(below) = self.sy_probes.get(below_idx)
-                        && below.pt_out <= hi
-                    {
-                        let t_asset = mul_div_down(below.fee_asset, self.reserve_pct, hundred)?;
-                        let t_sy = div_wad_down(t_asset, self.py_index_stored)?.min(amount_in);
-                        let net_sy = amount_in.saturating_sub(t_sy);
-                        let ok = self
-                            .params
-                            .total_pt
-                            .checked_sub(below.pt_out)
-                            .zip(self.params.total_sy.checked_add(net_sy))
-                            .is_some_and(|(pt_after, sy_after)| {
-                                post_trade_proportion_ok(self.py_index_stored, pt_after, sy_after)
-                            });
-                        if ok {
-                            lo = below.pt_out;
-                            f_lo = below.req_sy;
-                            lo_data = Some(SyForPtEvalData {
-                                req_sy: below.req_sy,
-                                fee_asset: below.fee_asset,
-                                slope_wad: below.slope_wad,
-                                proportion: below.proportion,
-                                pre_fee_rate: below.pre_fee_rate,
-                                post_fee_rate: below.post_fee_rate,
-                            });
-                        }
-                        let dist = amount_in.saturating_sub(below.req_sy);
-                        if !below.slope_wad.is_zero() && dist < best_dist {
-                            newton_anchor = Some((below.pt_out, below.req_sy, below.slope_wad));
-                        }
-                    }
-                }
-                if let Some(last) = self.last_sy_solution
-                    && !last.slope_wad.is_zero()
-                {
-                    let last_data = SyForPtEvalData {
-                        req_sy: last.req_sy,
-                        fee_asset: last.fee_asset,
-                        slope_wad: last.slope_wad,
-                        proportion: last.proportion,
-                        pre_fee_rate: last.pre_fee_rate,
-                        post_fee_rate: last.post_fee_rate,
-                    };
-                    if let Some((pt, sdata, hn)) =
-                        self.try_exact_plateau_root(amount_in, lo, hi, last_data)
-                    {
-                        lo = pt;
-                        lo_data = Some(sdata);
-                        hi_eval = Some(hn);
-                        solved_exact = true;
-                    }
-                    let last_dist = if last.req_sy >= amount_in {
-                        last.req_sy.saturating_sub(amount_in)
-                    } else {
-                        amount_in.saturating_sub(last.req_sy)
-                    };
-                    let cur_dist = newton_anchor.map_or(U256::MAX, |(_, f, _)| {
-                        if f >= amount_in {
-                            f.saturating_sub(amount_in)
-                        } else {
-                            amount_in.saturating_sub(f)
-                        }
-                    });
-                    if last_dist < cur_dist {
-                        newton_anchor = Some((last.pt_out, last.req_sy, last.slope_wad));
-                    }
-                }
-
-                // Cold-start spot upper bound when no Newton anchor exists yet.
-                if !solved_exact
-                    && hi_eval.is_none()
-                    && newton_anchor.is_none()
-                    && let Some(spot_post_rate) = self.spot_post_rate
-                    && let Ok(amount_in_asset) = mul_wad_up(amount_in, self.py_index_stored)
-                    && let Ok(raw_est) = mul_wad_up(amount_in_asset, spot_post_rate)
-                {
-                    let est_hi = raw_est.saturating_add(U256::from(16u64)).min(hi);
-                    if est_hi > lo && est_hi < hi {
-                        match self.eval_sy_for_pt_candidate_cached(amount_in, est_hi)? {
-                            (SyForPtEval::Feasible { req_sy }, Some(data)) => {
-                                lo = est_hi;
-                                f_lo = req_sy;
-                                lo_data = Some(data);
-                                if let Some((pt, sdata, hn)) =
-                                    self.try_exact_plateau_root(amount_in, lo, hi, data)
-                                {
-                                    lo = pt;
-                                    lo_data = Some(sdata);
-                                    hi_eval = Some(hn);
-                                    solved_exact = true;
-                                } else if !data.slope_wad.is_zero() {
-                                    newton_anchor = Some((est_hi, req_sy, data.slope_wad));
-                                }
-                            }
-                            (SyForPtEval::OverBudget { req_sy }, Some(data)) => {
-                                hi = est_hi.saturating_sub(one);
-                                hi_eval = Some((est_hi, req_sy));
-                                if let Some((pt, sdata, hn)) =
-                                    self.try_exact_plateau_root(amount_in, lo, hi, data)
-                                {
-                                    lo = pt;
-                                    lo_data = Some(sdata);
-                                    hi_eval = Some(hn);
-                                    solved_exact = true;
-                                } else if !data.slope_wad.is_zero() {
-                                    newton_anchor = Some((est_hi, req_sy, data.slope_wad));
-                                }
-                            }
-                            _ => {
-                                hi = est_hi.saturating_sub(one);
-                            }
-                        }
-                    }
-                }
-
-                let mut stall_count: u8 = 0;
-                let mut last_newton_pt: Option<U256> = None;
-                while !solved_exact && lo < hi {
-                    let width = hi.saturating_sub(lo);
-                    let bisection_mid = lo
-                        .checked_add(width.saturating_add(one) >> 1)
-                        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-                    let mut used_newton = false;
-                    let mid = if stall_count < 3 {
-                        let newton_cand = newton_anchor.and_then(|(ax, af, slope)| {
-                            if slope.is_zero() {
-                                return None;
-                            }
-                            let est = if af > amount_in {
-                                let delta =
-                                    div_wad_down(af.saturating_sub(amount_in), slope).ok()?;
-                                ax.checked_sub(delta.max(one))?
-                            } else {
-                                let delta = div_wad_up(amount_in.saturating_sub(af), slope).ok()?;
-                                ax.checked_add(delta.max(one))?
-                            };
-                            let clamped = if est <= lo {
-                                lo.saturating_add(one)
-                            } else if est > hi {
-                                return None;
-                            } else {
-                                est
-                            };
-                            if last_newton_pt == Some(clamped) {
-                                None
-                            } else {
-                                Some(clamped)
-                            }
-                        });
-                        if let Some(est) = newton_cand {
-                            used_newton = true;
-                            last_newton_pt = Some(est);
-                            est
-                        } else if width > U256::from(2u64)
-                            && let Some((x_hi, f_hi)) = hi_eval
-                            && f_hi > f_lo
-                            && amount_in >= f_lo
-                        {
-                            let dx = x_hi.saturating_sub(lo);
-                            let df = f_hi.saturating_sub(f_lo);
-                            let target = amount_in.saturating_sub(f_lo);
-                            mul_div_down(dx, target, df).map_or(bisection_mid, |step| {
-                                used_newton = true;
-                                lo.saturating_add(step).max(lo.saturating_add(one)).min(hi)
-                            })
-                        } else {
-                            bisection_mid
-                        }
-                    } else {
-                        bisection_mid
-                    };
-
-                    match self.eval_sy_for_pt_candidate_cached(amount_in, mid)? {
-                        (SyForPtEval::Feasible { req_sy }, Some(data)) => {
-                            lo = mid;
-                            f_lo = req_sy;
-                            lo_data = Some(data);
-                            if let Some((pt, sdata, hn)) =
-                                self.try_exact_plateau_root(amount_in, lo, hi, data)
-                            {
-                                lo = pt;
-                                lo_data = Some(sdata);
-                                hi_eval = Some(hn);
-                                break;
-                            }
-                            if !data.slope_wad.is_zero() {
-                                newton_anchor = Some((mid, req_sy, data.slope_wad));
-                            }
-                        }
-                        (SyForPtEval::OverBudget { req_sy }, Some(data)) => {
-                            hi = mid.saturating_sub(one);
-                            hi_eval = Some((mid, req_sy));
-                            if let Some((pt, sdata, hn)) =
-                                self.try_exact_plateau_root(amount_in, lo, hi, data)
-                            {
-                                lo = pt;
-                                lo_data = Some(sdata);
-                                hi_eval = Some(hn);
-                                break;
-                            }
-                            if !data.slope_wad.is_zero() {
-                                newton_anchor = Some((mid, req_sy, data.slope_wad));
-                            }
-                        }
-                        _ => {
-                            hi = mid.saturating_sub(one);
-                            hi_eval = None;
-                            newton_anchor = None;
-                        }
-                    }
-
-                    let new_width = hi.saturating_sub(lo);
-                    if used_newton && new_width > (width >> 1) {
-                        stall_count = stall_count.saturating_add(1);
-                    } else {
-                        stall_count = 0;
-                    }
-                }
-
-                let mut net_pt_out = lo;
-                let mut sol_data = match lo_data {
-                    Some(data) if !net_pt_out.is_zero() => data,
-                    _ => self.eval_required_sy_cached(net_pt_out)?,
-                };
-                let mut cached_post_rate: Option<U256> = None;
-
-                if !self.post_rate_guaranteed_safe && !net_pt_out.is_zero() {
-                    let cand_treasury_asset =
-                        mul_div_down(sol_data.fee_asset, self.reserve_pct, hundred)?;
-                    let cand_treasury =
-                        div_wad_down(cand_treasury_asset, self.py_index_stored)?.min(amount_in);
-                    let cand_net_sy = amount_in.saturating_sub(cand_treasury);
-                    let rate_check = self
-                        .params
-                        .total_pt
-                        .checked_sub(net_pt_out)
-                        .zip(self.params.total_sy.checked_add(cand_net_sy))
-                        .and_then(|(pt_after, sy_after)| {
-                            post_trade_exchange_rate(
-                                &self.params,
-                                self.py_index_stored,
-                                pt_after,
-                                sy_after,
-                            )
-                            .ok()
-                        });
-                    if let Some(rate) = rate_check {
-                        cached_post_rate = Some(rate);
-                    } else {
-                        let mut retry_lo = U256::ZERO;
-                        let mut retry_hi = net_pt_out.saturating_sub(one);
-                        while retry_lo < retry_hi {
-                            let mid = retry_lo
-                                .checked_add(
-                                    retry_hi.saturating_sub(retry_lo).saturating_add(one) >> 1,
-                                )
-                                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-                            match self.eval_required_sy_cached(mid) {
-                                Ok(cand_data) if cand_data.req_sy <= amount_in => {
-                                    let t_asset = mul_div_down(
-                                        cand_data.fee_asset,
-                                        self.reserve_pct,
-                                        hundred,
-                                    )?;
-                                    let t_sy =
-                                        div_wad_down(t_asset, self.py_index_stored)?.min(amount_in);
-                                    let net_sy = amount_in.saturating_sub(t_sy);
-                                    let ok = self
-                                        .params
-                                        .total_pt
-                                        .checked_sub(mid)
-                                        .zip(self.params.total_sy.checked_add(net_sy))
-                                        .is_some_and(|(pt_after, sy_after)| {
-                                            post_trade_exchange_rate(
-                                                &self.params,
-                                                self.py_index_stored,
-                                                pt_after,
-                                                sy_after,
-                                            )
-                                            .is_ok()
-                                        });
-                                    if ok {
-                                        retry_lo = mid;
-                                    } else {
-                                        retry_hi = mid.saturating_sub(one);
-                                    }
-                                }
-                                _ => {
-                                    retry_hi = mid.saturating_sub(one);
-                                }
-                            }
-                        }
-                        net_pt_out = retry_lo;
-                        sol_data = self.eval_required_sy_cached(net_pt_out)?;
-                    }
-                }
-
-                if sol_data.req_sy < amount_in {
-                    let Some(next_pt) = net_pt_out.checked_add(one) else {
-                        return Err(ProtocolError::InsufficientLiquidity {
-                            pool_id: None,
-                            detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                        });
-                    };
-                    if next_pt > self.max_pt_out {
-                        return Err(ProtocolError::InsufficientLiquidity {
-                            pool_id: None,
-                            detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                        });
-                    }
-                    let already_over_budget = matches!(
-                        hi_eval,
-                        Some((x_hi, f_hi)) if x_hi == next_pt && f_hi > amount_in
-                    );
-                    if !already_over_budget {
-                        match self.eval_required_sy_cached(next_pt) {
-                            Ok(next_data) if next_data.req_sy > amount_in => {}
-                            _ => {
-                                return Err(ProtocolError::InsufficientLiquidity {
-                                    pool_id: None,
-                                    detail: "Pendle SY->PT swap hits logit domain / proportion limit before consuming amount_in",
-                                });
-                            }
-                        }
-                    }
-                }
-
-                let treasury_fee_asset =
-                    mul_div_down(sol_data.fee_asset, self.reserve_pct, hundred)?;
-                let treasury_fee_sy =
-                    div_wad_down(treasury_fee_asset, self.py_index_stored)?.min(amount_in);
-                let fee_sy = div_wad_up(sol_data.fee_asset, self.py_index_stored)?;
-                let net_sy_to_market = amount_in
-                    .checked_sub(treasury_fee_sy)
-                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-                let new_total_pt = self
-                    .params
-                    .total_pt
-                    .checked_sub(net_pt_out)
-                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-                let new_total_sy = self
-                    .params
-                    .total_sy
-                    .checked_add(net_sy_to_market)
-                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-                if self.post_rate_guaranteed_safe {
-                    check_post_trade_proportion_exact(
-                        self.py_index_stored,
-                        new_total_pt,
-                        new_total_sy,
-                    )?;
+                let mode = if self.post_rate_guaranteed_safe {
+                    PostRateMode::CheckProportionOnly
                 } else {
-                    let post_rate = match cached_post_rate {
-                        Some(rate) => rate,
-                        None => post_trade_exchange_rate(
-                            &self.params,
-                            self.py_index_stored,
-                            new_total_pt,
-                            new_total_sy,
-                        )?,
-                    };
-                    let _ = updated_ln_implied_rate(post_rate, self.params.time_to_expiry)?;
-                }
-                let _ = i128::try_from(new_total_pt)
-                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-                let _ = i128::try_from(new_total_sy)
-                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-                if !net_pt_out.is_zero() {
-                    let sol = SyForPtCachedProbe {
-                        pt_out: net_pt_out,
-                        req_sy: sol_data.req_sy,
-                        fee_asset: sol_data.fee_asset,
-                        slope_wad: sol_data.slope_wad,
-                        proportion: sol_data.proportion,
-                        pre_fee_rate: sol_data.pre_fee_rate,
-                        post_fee_rate: sol_data.post_fee_rate,
-                    };
-                    if self
-                        .last_sy_solution
-                        .is_none_or(|last| last.pt_out != sol.pt_out)
-                    {
-                        self.last_sy_solution = Some(sol);
-                    }
-                }
+                    PostRateMode::ComputeLnRate
+                };
+                let sol = solve_sy_for_pt_u256(
+                    &self.params,
+                    self.py_index_stored,
+                    amount_in,
+                    self.reserve_pct,
+                    self.max_pt_out,
+                    mode,
+                )?;
                 Ok(PendleReadonlyQuote {
                     amount_in,
-                    amount_out: net_pt_out,
-                    fee_sy,
+                    amount_out: sol.net_pt_out,
+                    fee_sy: sol.fee_sy,
                 })
             }
         }
@@ -1387,6 +1674,57 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
             "Pendle reserve_fee_percent must be <= 100",
         ));
     }
+    if let Some(amt_u128) = u256_to_u128_opt(amount_in)
+        && let Some(built) =
+            try_build_fast_ctx_only(state, direction, now_timestamp, reserve_fee_percent)?
+    {
+        let ctx = &built.ctx;
+        match direction {
+            PendleSwapDirection::PtForSy => {
+                if let Some(sol) = ctx.quote_pt_for_sy_fast(amt_u128)
+                    && let Some(new_ln_rate) =
+                        ctx.post_trade_exchange_rate_and_ln_rate(sol.new_total_pt, sol.new_total_sy)
+                    && let Ok(new_total_pt_i128) = i128::try_from(sol.new_total_pt)
+                    && let Ok(new_total_sy_i128) = i128::try_from(sol.new_total_sy)
+                {
+                    return Ok(PendleSwapQuote {
+                        amount_in,
+                        amount_out: u128_to_u256(sol.net_sy_out),
+                        fee_sy: u128_to_u256(sol.fee_sy),
+                        treasury_fee_sy: u128_to_u256(sol.treasury_fee_sy),
+                        post_state: PendleMarketState {
+                            total_pt: new_total_pt_i128,
+                            total_sy: new_total_sy_i128,
+                            last_ln_implied_rate: new_ln_rate,
+                            ..*state
+                        },
+                    });
+                }
+            }
+            PendleSwapDirection::SyForPt => {
+                if let Some(sol) = ctx.solve_sy_for_pt_fast(amt_u128, None)
+                    && let Some(new_ln_rate) =
+                        ctx.post_trade_exchange_rate_and_ln_rate(sol.new_total_pt, sol.new_total_sy)
+                    && let Ok(new_total_pt_i128) = i128::try_from(sol.new_total_pt)
+                    && let Ok(new_total_sy_i128) = i128::try_from(sol.new_total_sy)
+                {
+                    return Ok(PendleSwapQuote {
+                        amount_in,
+                        amount_out: u128_to_u256(sol.pt_out),
+                        fee_sy: u128_to_u256(sol.fee_sy),
+                        treasury_fee_sy: u128_to_u256(sol.treasury_fee_sy),
+                        post_state: PendleMarketState {
+                            total_pt: new_total_pt_i128,
+                            total_sy: new_total_sy_i128,
+                            last_ln_implied_rate: new_ln_rate,
+                            ..*state
+                        },
+                    });
+                }
+            }
+        }
+    }
+
     let params = derive_logit_params(state, now_timestamp)?;
     let reserve_pct = U256::from(reserve_fee_percent);
     let hundred = U256::from(100u64);
@@ -1447,225 +1785,273 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
             })
         }
         PendleSwapDirection::SyForPt => {
-            let one = U256::ONE;
-            let sum_reserves = params
-                .total_pt
-                .checked_add(params.total_asset)
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-            let min_pt = mul_wad_up(sum_reserves, MIN_MARKET_PROPORTION)?
-                .checked_add(one)
+            let min_pt = mul_wad_up(params.sum_reserves, MIN_MARKET_PROPORTION)?
+                .checked_add(U256::ONE)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
             let max_pt_out = params.total_pt.saturating_sub(min_pt);
-            if max_pt_out.is_zero() {
-                return Err(ProtocolError::InsufficientLiquidity {
-                    pool_id: None,
-                    detail: "Pendle market has no removable PT within proportion bounds",
-                });
-            }
-
-            // Exact O(1) `post_fee_rate >= WAD` feasibility ceiling: for every valid
-            // `x <= max_pt_out`, `required_sy(x) <= div_wad_up(x, py_index_stored)`.
-            if exceeds_post_fee_floor_ceiling(max_pt_out, state.py_index_stored, amount_in) {
-                return Err(ProtocolError::InsufficientLiquidity {
-                    pool_id: None,
-                    detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                });
-            }
-
-            let max_net_asset_in = mul_wad_down(amount_in, state.py_index_stored).ok();
-            let mut bracket = SyForPtBracket {
-                lo: U256::ZERO,
-                f_lo: U256::ZERO,
-                lo_fee_asset: U256::ZERO,
-                hi: max_pt_out,
-                hi_eval: None,
-                last_newton: None,
-            };
-
-            // Tighten initial upper bound using spot rate (verified before shrinking `hi`).
-            let mut need_rate_floor_probe = true;
-            if let Ok(amount_in_asset) = mul_wad_up(amount_in, state.py_index_stored)
-                && let Ok(spot_post_rate) =
-                    div_wad_up(params.initial_exchange_rate, params.fee_rate)
-                && let Ok(raw_est) = mul_wad_up(amount_in_asset, spot_post_rate)
-            {
-                let est_hi = raw_est.saturating_add(U256::from(16u64)).min(max_pt_out);
-                if !est_hi.is_zero() && est_hi < max_pt_out {
-                    let eval = eval_sy_for_pt_rich(
-                        &params,
-                        sum_reserves,
-                        state.py_index_stored,
-                        amount_in,
-                        reserve_pct,
-                        est_hi,
-                    )?;
-                    if !matches!(eval, SyForPtRichEval::Infeasible) {
-                        need_rate_floor_probe = false;
-                    }
-                    apply_rich_eval_to_bracket(
-                        &mut bracket,
-                        est_hi,
-                        eval,
-                        &params,
-                        sum_reserves,
-                        state.py_index_stored,
-                        amount_in,
-                        max_net_asset_in,
-                        reserve_pct,
-                        max_pt_out,
-                    )?;
-                }
-            }
-
-            // Closed-form `exp_wad` rate-floor probe hint (`rate_cap + 64`, always verified).
-            if need_rate_floor_probe
-                && bracket.lo < bracket.hi
-                && let Some(rate_cap) = estimate_rate_floor_cap(&params, sum_reserves)
-            {
-                let probe = rate_cap.saturating_add(U256::from(64u64)).min(bracket.hi);
-                if probe > bracket.lo && probe < bracket.hi {
-                    let eval = eval_sy_for_pt_rich(
-                        &params,
-                        sum_reserves,
-                        state.py_index_stored,
-                        amount_in,
-                        reserve_pct,
-                        probe,
-                    )?;
-                    apply_rich_eval_to_bracket(
-                        &mut bracket,
-                        probe,
-                        eval,
-                        &params,
-                        sum_reserves,
-                        state.py_index_stored,
-                        amount_in,
-                        max_net_asset_in,
-                        reserve_pct,
-                        max_pt_out,
-                    )?;
-                }
-            }
-
-            run_sy_for_pt_newton_loop(
-                &mut bracket,
+            let sol = solve_sy_for_pt_u256(
                 &params,
-                sum_reserves,
                 state.py_index_stored,
                 amount_in,
-                max_net_asset_in,
                 reserve_pct,
                 max_pt_out,
+                PostRateMode::ComputeLnRate,
             )?;
-
-            // Reuse cached `(f_lo, lo_fee_asset)` without post-loop `required_sy_for_exact_pt_out`.
-            let mut cached_post_rate: Option<U256> = None;
-            let mut net_pt_out = bracket.lo;
-            let mut req_sy_at_lo = bracket.f_lo;
-            let mut fee_asset = bracket.lo_fee_asset;
-
-            if !net_pt_out.is_zero() {
-                let cand_treasury_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
-                let cand_treasury =
-                    div_wad_down(cand_treasury_asset, state.py_index_stored)?.min(amount_in);
-                let cand_net_sy = amount_in.saturating_sub(cand_treasury);
-                let rate_check = params
-                    .total_pt
-                    .checked_sub(net_pt_out)
-                    .zip(params.total_sy.checked_add(cand_net_sy))
-                    .and_then(|(pt_after, sy_after)| {
-                        post_trade_exchange_rate(&params, state.py_index_stored, pt_after, sy_after)
-                            .ok()
-                    });
-                if let Some(rate) = rate_check {
-                    cached_post_rate = Some(rate);
-                } else {
-                    let (retry_lo, retry_req, retry_fee, retry_hi_eval) =
-                        retry_sy_for_pt_on_post_rate_overflow(
-                            &params,
-                            state.py_index_stored,
-                            amount_in,
-                            reserve_pct,
-                            net_pt_out,
-                        )?;
-                    net_pt_out = retry_lo;
-                    req_sy_at_lo = retry_req;
-                    fee_asset = retry_fee;
-                    bracket.hi_eval = retry_hi_eval;
-                }
-            }
-
-            if req_sy_at_lo < amount_in {
-                let Some(next_pt) = net_pt_out.checked_add(one) else {
-                    return Err(ProtocolError::InsufficientLiquidity {
-                        pool_id: None,
-                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                    });
-                };
-                if next_pt > max_pt_out {
-                    return Err(ProtocolError::InsufficientLiquidity {
-                        pool_id: None,
-                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
-                    });
-                }
-                let already_over_budget = matches!(
-                    bracket.hi_eval,
-                    Some((x_hi, f_hi)) if x_hi == next_pt && f_hi > amount_in
-                );
-                if !already_over_budget {
-                    match required_sy_for_exact_pt_out(&params, state.py_index_stored, next_pt) {
-                        Ok((req_sy_next, _)) if req_sy_next > amount_in => {}
-                        _ => {
-                            return Err(ProtocolError::InsufficientLiquidity {
-                                pool_id: None,
-                                detail: "Pendle SY->PT swap hits logit domain / proportion limit before consuming amount_in",
-                            });
-                        }
-                    }
-                }
-            }
-
-            let treasury_fee_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
-            let treasury_fee_sy =
-                div_wad_down(treasury_fee_asset, state.py_index_stored)?.min(amount_in);
-            let fee_sy = div_wad_up(fee_asset, state.py_index_stored)?;
-            let net_sy_to_market = amount_in
-                .checked_sub(treasury_fee_sy)
-                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let new_total_pt = params
-                .total_pt
-                .checked_sub(net_pt_out)
-                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let new_total_sy = params
-                .total_sy
-                .checked_add(net_sy_to_market)
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-            let post_rate = match cached_post_rate {
-                Some(rate) => rate,
-                None => post_trade_exchange_rate(
-                    &params,
-                    state.py_index_stored,
-                    new_total_pt,
-                    new_total_sy,
-                )?,
-            };
-            let new_ln_rate = updated_ln_implied_rate(post_rate, params.time_to_expiry)?;
             Ok(PendleSwapQuote {
                 amount_in,
-                amount_out: net_pt_out,
-                fee_sy,
-                treasury_fee_sy,
+                amount_out: sol.net_pt_out,
+                fee_sy: sol.fee_sy,
+                treasury_fee_sy: sol.treasury_fee_sy,
                 post_state: PendleMarketState {
-                    total_pt: i128::try_from(new_total_pt)
+                    total_pt: i128::try_from(sol.new_total_pt)
                         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
-                    total_sy: i128::try_from(new_total_sy)
+                    total_sy: i128::try_from(sol.new_total_sy)
                         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
-                    last_ln_implied_rate: new_ln_rate,
+                    last_ln_implied_rate: sol.new_ln_rate,
                     ..*state
                 },
             })
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum PostRateMode {
+    CheckProportionOnly,
+    ComputeLnRate,
+}
+
+struct SyForPtU256Solution {
+    net_pt_out: U256,
+    fee_sy: U256,
+    treasury_fee_sy: U256,
+    new_total_pt: U256,
+    new_total_sy: U256,
+    new_ln_rate: u64,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "safeguarded U256 fallback solver for SyForPt shared by PreparedPendle and public quote"
+)]
+fn solve_sy_for_pt_u256(
+    params: &DerivedLogitParams,
+    py_index_stored: U256,
+    amount_in: U256,
+    reserve_pct: U256,
+    max_pt_out: U256,
+    post_rate_mode: PostRateMode,
+) -> Result<SyForPtU256Solution, ProtocolError> {
+    let one = U256::ONE;
+    let hundred = U256::from(100u64);
+    let sum_reserves = params.sum_reserves;
+    if max_pt_out.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Pendle market has no removable PT within proportion bounds",
+        });
+    }
+
+    // Exact O(1) `post_fee_rate >= WAD` feasibility ceiling: for every valid
+    // `x <= max_pt_out`, `required_sy(x) <= div_wad_up(x, py_index_stored)`.
+    if exceeds_post_fee_floor_ceiling(max_pt_out, py_index_stored, amount_in) {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+        });
+    }
+
+    let max_net_asset_in = mul_wad_down(amount_in, py_index_stored).ok();
+    let mut bracket = SyForPtBracket {
+        lo: U256::ZERO,
+        f_lo: U256::ZERO,
+        lo_fee_asset: U256::ZERO,
+        hi: max_pt_out,
+        hi_eval: None,
+        last_newton: None,
+    };
+
+    // Tighten initial upper bound using spot rate (verified before shrinking `hi`).
+    let mut need_rate_floor_probe = true;
+    if let Ok(amount_in_asset) = mul_wad_up(amount_in, py_index_stored)
+        && let Ok(spot_post_rate) = div_wad_up(params.initial_exchange_rate, params.fee_rate)
+        && let Ok(raw_est) = mul_wad_up(amount_in_asset, spot_post_rate)
+    {
+        let est_hi = raw_est.saturating_add(U256::from(16u64)).min(max_pt_out);
+        if !est_hi.is_zero() && est_hi < max_pt_out {
+            let eval = eval_sy_for_pt_rich(
+                params,
+                sum_reserves,
+                py_index_stored,
+                amount_in,
+                reserve_pct,
+                est_hi,
+            )?;
+            if !matches!(eval, SyForPtRichEval::Infeasible) {
+                need_rate_floor_probe = false;
+            }
+            apply_rich_eval_to_bracket(
+                &mut bracket,
+                est_hi,
+                eval,
+                params,
+                sum_reserves,
+                py_index_stored,
+                amount_in,
+                max_net_asset_in,
+                reserve_pct,
+                max_pt_out,
+            )?;
+        }
+    }
+
+    // Closed-form `exp_wad` rate-floor probe hint (`rate_cap + 64`, always verified).
+    if need_rate_floor_probe
+        && bracket.lo < bracket.hi
+        && let Some(rate_cap) = estimate_rate_floor_cap(params, sum_reserves)
+    {
+        let probe = rate_cap.saturating_add(U256::from(64u64)).min(bracket.hi);
+        if probe > bracket.lo && probe < bracket.hi {
+            let eval = eval_sy_for_pt_rich(
+                params,
+                sum_reserves,
+                py_index_stored,
+                amount_in,
+                reserve_pct,
+                probe,
+            )?;
+            apply_rich_eval_to_bracket(
+                &mut bracket,
+                probe,
+                eval,
+                params,
+                sum_reserves,
+                py_index_stored,
+                amount_in,
+                max_net_asset_in,
+                reserve_pct,
+                max_pt_out,
+            )?;
+        }
+    }
+
+    run_sy_for_pt_newton_loop(
+        &mut bracket,
+        params,
+        sum_reserves,
+        py_index_stored,
+        amount_in,
+        max_net_asset_in,
+        reserve_pct,
+        max_pt_out,
+    )?;
+
+    // Reuse cached `(f_lo, lo_fee_asset)` without post-loop `required_sy_for_exact_pt_out`.
+    let mut cached_post_rate: Option<U256> = None;
+    let mut net_pt_out = bracket.lo;
+    let mut req_sy_at_lo = bracket.f_lo;
+    let mut fee_asset = bracket.lo_fee_asset;
+
+    if matches!(post_rate_mode, PostRateMode::ComputeLnRate) && !net_pt_out.is_zero() {
+        let cand_treasury_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
+        let cand_treasury = div_wad_down(cand_treasury_asset, py_index_stored)?.min(amount_in);
+        let cand_net_sy = amount_in.saturating_sub(cand_treasury);
+        let rate_check = params
+            .total_pt
+            .checked_sub(net_pt_out)
+            .zip(params.total_sy.checked_add(cand_net_sy))
+            .and_then(|(pt_after, sy_after)| {
+                post_trade_exchange_rate(params, py_index_stored, pt_after, sy_after).ok()
+            });
+        if let Some(rate) = rate_check {
+            cached_post_rate = Some(rate);
+        } else {
+            let (retry_lo, retry_req, retry_fee, retry_hi_eval) =
+                retry_sy_for_pt_on_post_rate_overflow(
+                    params,
+                    py_index_stored,
+                    amount_in,
+                    reserve_pct,
+                    net_pt_out,
+                )?;
+            net_pt_out = retry_lo;
+            req_sy_at_lo = retry_req;
+            fee_asset = retry_fee;
+            bracket.hi_eval = retry_hi_eval;
+        }
+    }
+
+    if req_sy_at_lo < amount_in {
+        let Some(next_pt) = net_pt_out.checked_add(one) else {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+            });
+        };
+        if next_pt > max_pt_out {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+            });
+        }
+        let already_over_budget = matches!(
+            bracket.hi_eval,
+            Some((x_hi, f_hi)) if x_hi == next_pt && f_hi > amount_in
+        );
+        if !already_over_budget {
+            match required_sy_for_exact_pt_out(params, py_index_stored, next_pt) {
+                Ok((req_sy_next, _)) if req_sy_next > amount_in => {}
+                _ => {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "Pendle SY->PT swap hits logit domain / proportion limit before consuming amount_in",
+                    });
+                }
+            }
+        }
+    }
+
+    let treasury_fee_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
+    let treasury_fee_sy = div_wad_down(treasury_fee_asset, py_index_stored)?.min(amount_in);
+    let fee_sy = div_wad_up(fee_asset, py_index_stored)?;
+    let net_sy_to_market = amount_in
+        .checked_sub(treasury_fee_sy)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    let new_total_pt = params
+        .total_pt
+        .checked_sub(net_pt_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    let new_total_sy = params
+        .total_sy
+        .checked_add(net_sy_to_market)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let new_ln_rate = match post_rate_mode {
+        PostRateMode::ComputeLnRate => {
+            let post_rate = match cached_post_rate {
+                Some(rate) => rate,
+                None => {
+                    post_trade_exchange_rate(params, py_index_stored, new_total_pt, new_total_sy)?
+                }
+            };
+            updated_ln_implied_rate(post_rate, params.time_to_expiry)?
+        }
+        PostRateMode::CheckProportionOnly => {
+            check_post_trade_proportion_exact(py_index_stored, new_total_pt, new_total_sy)?;
+            0
+        }
+    };
+    let _ =
+        i128::try_from(new_total_pt).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let _ =
+        i128::try_from(new_total_sy).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    Ok(SyForPtU256Solution {
+        net_pt_out,
+        fee_sy,
+        treasury_fee_sy,
+        new_total_pt,
+        new_total_sy,
+        new_ln_rate,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2644,6 +3030,227 @@ mod tests {
             let expired_prep =
                 PreparedPendle::prepare(&state, PendleSwapDirection::PtForSy, expiry, reserve_pct);
             assert!(expired_unprep.is_err() && expired_prep.is_err());
+        }
+    }
+
+    #[test]
+    fn recip64_and_recip128_match_exact_u256_division_across_adversarial_edges() {
+        let edge_d64: [u64; 10] = [
+            1,
+            2,
+            3,
+            100,
+            WAD_U64,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for d in edge_d64 {
+            let r64 = Recip64::new(d);
+            let d_u256 = U256::from(d);
+            for case in 0..32u32 {
+                let hi = match case {
+                    0 => 0u128,
+                    1 => u128::from(d.saturating_sub(1)),
+                    _ => u128::from(next_u64() % d),
+                };
+                let lo = match case {
+                    0 => 0u128,
+                    1 => u128::MAX,
+                    2 => 1u128,
+                    _ => (u128::from(next_u64()) << 64) | u128::from(next_u64()),
+                };
+                let (q, rem) = r64.div_rem_u256(hi, lo).expect("hi < d fits in u128");
+                let num = (u128_to_u256(hi) << 128) | u128_to_u256(lo);
+                assert_eq!(u128_to_u256(q), num / d_u256, "Recip64 q mismatch d={d}");
+                assert_eq!(U256::from(rem), num % d_u256, "Recip64 rem mismatch d={d}");
+            }
+            assert!(r64.div_rem_u256(u128::from(d), 0).is_none());
+        }
+
+        let edge_d128: [u128; 10] = [
+            1,
+            WAD_U128,
+            u128::from(u64::MAX),
+            1u128 << 64,
+            (1u128 << 64) + 1,
+            4_000_000_000_000_000_000_000_000,
+            1u128 << 127,
+            (1u128 << 127) | u128::from(u64::MAX),
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for d in edge_d128 {
+            let r128 = Recip128::new(d);
+            let d_u256 = u128_to_u256(d);
+            for case in 0..32u32 {
+                let hi = match case {
+                    0 => 0u128,
+                    1 => d.saturating_sub(1),
+                    2 => d >> 1,
+                    _ => ((u128::from(next_u64()) << 64) | u128::from(next_u64())) % d,
+                };
+                let lo = match case {
+                    0 => 0u128,
+                    1 => u128::MAX,
+                    2 => 1u128,
+                    _ => (u128::from(next_u64()) << 64) | u128::from(next_u64()),
+                };
+                let (q, rem) = r128.div_rem_u256(hi, lo).expect("hi < d fits in u128");
+                let num = (u128_to_u256(hi) << 128) | u128_to_u256(lo);
+                assert_eq!(u128_to_u256(q), num / d_u256, "Recip128 q mismatch d={d}");
+                assert_eq!(
+                    u128_to_u256(rem),
+                    num % d_u256,
+                    "Recip128 rem mismatch d={d}"
+                );
+            }
+            assert!(r128.div_rem_u256(d, 0).is_none());
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-regime Pendle fast-path vs U256 differential parity test"
+    )]
+    fn pendle_fast_path_matches_u256_fallback_across_dust_huge_py_index_and_random_order() {
+        let now = 1_750_000_000u64;
+        let expiry = now.saturating_add(IMPLIED_RATE_TIME / 3);
+        let configs = [
+            // Dust reserves (sum_reserves < WAD), huge py_index > u64::MAX (U256 fallback),
+            // skewed py_index != WAD, and deep balanced py_index == WAD.
+            (
+                500_000_000_000_000_000i128,
+                500_000_000_000_000_000i128,
+                WAD,
+                80u8,
+            ),
+            (
+                2_000_000_000_000_000_000_000_000i128,
+                100_000_000_000_000_000_000_000i128,
+                U256::from(20u64) * WAD,
+                80u8,
+            ),
+            (
+                1_200_000_000_000_000_000_000_000i128,
+                2_800_000_000_000_000_000_000_000i128,
+                U256::from(1_150_000_000_000_000_000u64),
+                50u8,
+            ),
+            (
+                15_000_000_000_000_000_000_000_000i128,
+                12_000_000_000_000_000_000_000_000i128,
+                WAD,
+                0u8,
+            ),
+        ];
+
+        for (cfg_idx, (pt, sy, py_index, reserve_pct)) in configs.into_iter().enumerate() {
+            let state = PendleMarketState {
+                total_pt: pt,
+                total_sy: sy,
+                total_lp: i128::midpoint(pt, sy),
+                expiry,
+                scalar_root: 45_000_000_000_000_000_000i128,
+                initial_anchor: 1_050_000_000_000_000_000i128,
+                ln_fee_rate_root: 12_000_000_000_000_000u64,
+                last_ln_implied_rate: 95_000_000_000_000_000u64,
+                py_index_stored: py_index,
+            };
+            let params = derive_logit_params(&state, now).expect("derive");
+            let min_pt = mul_wad_up(params.sum_reserves, MIN_MARKET_PROPORTION)
+                .expect("min_pt")
+                .saturating_add(U256::ONE);
+            let max_pt_out = params.total_pt.saturating_sub(min_pt);
+
+            let mut prep_sy =
+                PreparedPendle::prepare(&state, PendleSwapDirection::SyForPt, now, reserve_pct)
+                    .expect("prep sy");
+            let mut prep_pt =
+                PreparedPendle::prepare(&state, PendleSwapDirection::PtForSy, now, reserve_pct)
+                    .expect("prep pt");
+
+            let unit = U256::from(sy.unsigned_abs()) / U256::from(1_000u64);
+            // Non-monotone shuffled multipliers exercising both warm hits and cold reseeds.
+            let mults: [u64; 12] = [1, 400, 3, 250, 12, 80, 79, 81, 2, 600, 15, 5000];
+            for m in mults {
+                let amt = unit.saturating_mul(U256::from(m)).max(U256::ONE);
+                let direct_sy = quote_pendle_exact_in_with_reserve_fee(
+                    &state,
+                    PendleSwapDirection::SyForPt,
+                    amt,
+                    now,
+                    reserve_pct,
+                );
+                let u256_sy = solve_sy_for_pt_u256(
+                    &params,
+                    py_index,
+                    amt,
+                    U256::from(reserve_pct),
+                    max_pt_out,
+                    PostRateMode::ComputeLnRate,
+                );
+                let ro_sy = prep_sy.quote(amt);
+                assert_eq!(
+                    direct_sy.is_ok(),
+                    u256_sy.is_ok(),
+                    "cfg={cfg_idx} m={m} ok/err mismatch"
+                );
+                if let (Ok(d), Ok(u)) = (&direct_sy, &u256_sy) {
+                    assert_eq!(
+                        (
+                            d.amount_out,
+                            d.fee_sy,
+                            d.treasury_fee_sy,
+                            d.post_state.last_ln_implied_rate,
+                            U256::from(d.post_state.total_pt.unsigned_abs()),
+                            U256::from(d.post_state.total_sy.unsigned_abs()),
+                        ),
+                        (
+                            u.net_pt_out,
+                            u.fee_sy,
+                            u.treasury_fee_sy,
+                            u.new_ln_rate,
+                            u.new_total_pt,
+                            u.new_total_sy,
+                        ),
+                        "cfg={cfg_idx} m={m} sy quote mismatch"
+                    );
+                    let ro = ro_sy.expect("prepared sy ok");
+                    assert_eq!((ro.amount_out, ro.fee_sy), (d.amount_out, d.fee_sy));
+                } else if let (Err(de), Err(ue)) = (&direct_sy, &u256_sy) {
+                    assert_eq!(
+                        core::mem::discriminant(de),
+                        core::mem::discriminant(ue),
+                        "cfg={cfg_idx} m={m} err mismatch"
+                    );
+                    assert!(ro_sy.is_err(), "cfg={cfg_idx} m={m} prep should err");
+                }
+
+                let direct_pt = quote_pendle_exact_in_with_reserve_fee(
+                    &state,
+                    PendleSwapDirection::PtForSy,
+                    amt,
+                    now,
+                    reserve_pct,
+                );
+                let ro_pt = prep_pt.quote(amt);
+                assert_eq!(
+                    direct_pt.as_ref().ok().map(|q| (q.amount_out, q.fee_sy)),
+                    ro_pt.as_ref().ok().map(|q| (q.amount_out, q.fee_sy)),
+                    "cfg={cfg_idx} m={m} PtForSy mismatch"
+                );
+            }
         }
     }
 }

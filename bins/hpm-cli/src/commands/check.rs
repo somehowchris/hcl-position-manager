@@ -1,6 +1,5 @@
 //! `hpm check` — Stage 1 static verification & `miette` source-annotated diagnostics (`SPEC-09 §3.2 #2`).
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,9 +10,8 @@ use serde::Serialize;
 
 use crate::error::CliError;
 use crate::output::{
-    EvaluatedOutputJson, JsonMode, OutputFormat, TerminalStyle, build_evaluated_outputs_json,
-    effective_output_format, glyphs, render_evaluated_outputs_human, write_stderr_line,
-    write_stdout_json, write_stdout_line,
+    EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
+    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
 };
 use crate::workspace::{WorkspaceRegistries, parse_var_bindings};
 
@@ -34,7 +32,7 @@ pub struct CheckArgs {
 }
 
 #[derive(Debug, Serialize)]
-struct CheckJsonReport {
+struct CheckJsonReport<'a> {
     schema_version: &'static str,
     file: String,
     ok: bool,
@@ -45,7 +43,7 @@ struct CheckJsonReport {
     contract_calls_count: usize,
     error_count: usize,
     warning_count: usize,
-    outputs: BTreeMap<String, EvaluatedOutputJson>,
+    outputs: EvaluatedOutputs<'a>,
     diagnostics: DiagnosticEnvelope,
 }
 
@@ -100,7 +98,7 @@ pub fn run(
             contract_calls_count,
             outputs,
         ) = outcome.program.as_ref().map_or_else(
-            || (None, 0, 0, 0, 0, BTreeMap::new()),
+            || (None, 0, 0, 0, 0, EvaluatedOutputs(None)),
             |p| {
                 (
                     Some(format!("{:#x}", p.program_id.0)),
@@ -108,7 +106,7 @@ pub fn run(
                     p.protocols.len(),
                     p.contracts.len(),
                     p.contract_calls.len(),
-                    build_evaluated_outputs_json(p),
+                    EvaluatedOutputs(Some(p)),
                 )
             },
         );
