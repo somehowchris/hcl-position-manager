@@ -299,6 +299,39 @@ impl GraphMut<'_> {
         Ok(())
     }
 
+    /// For multiple independent resources with one pair each, re-use the
+    /// vertex indices as ranks when all existing and proposed edges go
+    /// forward. No inversion can occur and each insertion preserves the ranks.
+    fn wire_forward_pairs<'a, I>(
+        &mut self,
+        pairs: impl Fn() -> I,
+    ) -> Result<Option<TopologyChange>, FlowGraphError>
+    where
+        I: ExactSizeIterator<Item = (&'a [GraphIdx], &'a [GraphIdx])>,
+    {
+        if pairs().len() < 2
+            || self.arena.edge_count() == 0
+            || !pairs().all(|pair| matches!(pair, ([lhs], [rhs]) if lhs < rhs))
+            || !self.arena.edges().iter().all(|edge| edge.from < edge.to)
+        {
+            return Ok(None);
+        }
+        let rank: Vec<_> = (0..self.arena.node_count()).collect();
+        let mut change = TopologyChange::Unchanged;
+        for pair in pairs() {
+            if let (&[src], &[dst]) = pair
+                && let (Ok(i), Ok(j)) = (usize::try_from(src.0), usize::try_from(dst.0))
+                && !self
+                    .scratch
+                    .has_path_bidir_ranked(self.out_adj, self.in_adj, &rank, i, j)
+            {
+                self.push_resource_order_edge(src, i, dst, j)?;
+                change = TopologyChange::Mutated;
+            }
+        }
+        Ok(Some(change))
+    }
+
     fn chain_vertices(&mut self, nodes: &[GraphIdx]) -> Result<TopologyChange, FlowGraphError> {
         let mut mutated = TopologyChange::Unchanged;
         for pair in nodes.windows(2) {
@@ -1026,6 +1059,13 @@ fn serialize_lending_health_order(
     };
     let mut mutated = TopologyChange::Unchanged;
     if !any_compressible {
+        if let Some(change) = g.wire_forward_pairs(|| {
+            buckets
+                .iter()
+                .map(|(_, lhs, rhs)| (lhs.as_slice(), rhs.as_slice()))
+        })? {
+            return Ok(change);
+        }
         for (protocol, imp_nodes, red_nodes) in &buckets {
             mutated = merge_change(
                 mutated,
@@ -1173,6 +1213,13 @@ fn serialize_approvals_before_consumers(
     };
     let mut mutated = TopologyChange::Unchanged;
     if !any_compressible {
+        if let Some(change) = g.wire_forward_pairs(|| {
+            buckets
+                .iter()
+                .map(|(lhs, rhs)| (lhs.as_slice(), rhs.as_slice()))
+        })? {
+            return Ok(change);
+        }
         for (app_list, cons_list) in &buckets {
             mutated = merge_change(
                 mutated,
@@ -2019,6 +2066,79 @@ mod tests {
                 "1xR and Ix1 buckets must emit byte-exact identical edges to naive"
             );
         }
+    }
+
+    #[test]
+    fn forward_pairs_see_new_paths_and_reject_backward_edges() {
+        let mut arena = FlowDagArena::new();
+        for i in 0..6 {
+            let vertex = make_test_vertex(
+                format!("n_{i}"),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(vertex), Ok(GraphIdx(i)));
+        }
+        let [
+            outer_src,
+            inner_src,
+            direct_src,
+            direct_dst,
+            inner_dst,
+            outer_dst,
+        ] = [0, 1, 2, 3, 4, 5].map(GraphIdx);
+        push_edge_ok(&mut arena, outer_src, inner_src, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, inner_dst, outer_dst, DependencyKind::TokenFlow);
+        push_edge_ok(
+            &mut arena,
+            direct_src,
+            direct_dst,
+            DependencyKind::TokenFlow,
+        );
+
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let pairs = [
+            ([inner_src], [inner_dst]),
+            ([outer_src], [outer_dst]),
+            ([direct_src], [direct_dst]),
+        ];
+        let pairs = || {
+            pairs
+                .iter()
+                .map(|(src, dst)| (src.as_slice(), dst.as_slice()))
+        };
+        // Adding the inner edge makes the outer pair redundant. The direct edge already exists.
+        assert_eq!(
+            g.wire_forward_pairs(pairs),
+            Ok(Some(TopologyChange::Mutated))
+        );
+        assert_eq!(g.arena.edge_count(), 4);
+        assert!(g.arena.edges().last().is_some_and(|edge| {
+            edge.from == inner_src
+                && edge.to == inner_dst
+                && edge.kind == DependencyKind::ResourceOrder
+        }));
+        assert_eq!(
+            g.wire_forward_pairs(pairs),
+            Ok(Some(TopologyChange::Unchanged))
+        );
+
+        let reversed = [([inner_dst], [inner_src]), ([outer_src], [outer_dst])];
+        assert_eq!(
+            g.wire_forward_pairs(|| reversed
+                .iter()
+                .map(|(src, dst)| (src.as_slice(), dst.as_slice()))),
+            Ok(None)
+        );
+        // A backward edge elsewhere also rules out the identity ranking.
+        g.push_resource_order_edge(direct_dst, 3, inner_src, 1)
+            .expect("backward edge");
+        assert_eq!(g.wire_forward_pairs(pairs), Ok(None));
     }
 
     #[test]
