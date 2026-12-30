@@ -176,6 +176,25 @@ test("asset hints match full UTF-16 edit distance and keep declaration order on 
   }
 });
 
+test("reference diagnostics keep line comments across references and reset on LF", () => {
+  const source = [
+    'asset "token" {}',
+    'position "root" {}',
+    "locals {",
+    "  a = [asset.token, asset.a1, position.p1] # asset.skip position.skip",
+    "  b = asset.a2 // asset.skip position.skip",
+    '  c = "https://example/asset.skip" + asset.skip',
+    "  d = [position.p2, asset.a3]",
+    "}",
+    'locals { e = asset.a4 } locals { f = position.p3 }',
+  ].join("\r\n");
+  const { diagnostics } = analyzeFallback({ source, version: 1 });
+  assert.deepEqual(
+    diagnostics.map(({ span }) => source.slice(span.start_utf16, span.end_utf16)),
+    ["a1", "p1", "a2", "p2", "a3", "a4", "p3"],
+  );
+});
+
 test("completeFallback returns asset members, templates, params, enums, and Stage-0 builtins", () => {
   const assetCursorSource = `${STARTER_HCL}\nposition "p" {\n  receipt_asset = asset.`;
   const assetComp = completeFallback({
