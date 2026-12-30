@@ -4485,6 +4485,14 @@ impl CodeReplyGate {
 enum CheckedLogScript {
     DropFirstArray(AtomicBool),
     MixedReorg,
+    Dense(DenseReply),
+}
+
+#[derive(Clone, Copy)]
+enum DenseReply {
+    Valid,
+    ShortTransactionHash,
+    WrongHeight,
 }
 
 fn checked_log_rows() -> Value {
@@ -4522,6 +4530,23 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
             set_block_field(&mut orphan, "hash", json!(B256::repeat_byte(0xee)));
             return orphan;
         }
+    }
+    if let Some(CheckedLogScript::Dense(reply)) = state.checked_logs {
+        let mut response = reply_batch_fault_item(state, item);
+        let mut hashes = vec![json!(B256::repeat_byte(0x78)); 700];
+        // Block 125 is in the second array, after a successful live probe.
+        if item.pointer("/params/0").and_then(Value::as_str) == Some("0x7d") {
+            match reply {
+                DenseReply::Valid => {}
+                DenseReply::ShortTransactionHash => hashes.push(json!("0x00")),
+                DenseReply::WrongHeight => {
+                    // The block hash still matches the log at the requested height.
+                    set_block_field(&mut response, "number", json!("0x7e"));
+                }
+            }
+        }
+        set_block_field(&mut response, "transactions", Value::Array(hashes));
+        return response;
     }
     match (state.prefetch_item_limit, index) {
         (Some(_), 1) => rpc_error(id, -32000, "header not found"),
@@ -5358,6 +5383,45 @@ async fn checked_logs_batch_only_older_heights_and_recover_live_after_disconnect
         .unwrap();
     assert_eq!(repeated, logs);
     assert_eq!(state.http_posts.load(Ordering::SeqCst), 51);
+}
+
+#[tokio::test]
+async fn checked_logs_validate_dense_headers_after_the_probe() {
+    let chain = Chain::Base;
+    for reply in [
+        DenseReply::Valid,
+        DenseReply::ShortTransactionHash,
+        DenseReply::WrongHeight,
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::Dense(reply)),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let result = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await;
+        if matches!(reply, DenseReply::WrongHeight) {
+            assert!(matches!(
+                result,
+                Err(RpcError::BlockContextMismatch { block: 125, .. })
+            ));
+            continue;
+        }
+        // A malformed array item must be decoded and retried live as a singleton.
+        let retries = usize::from(matches!(reply, DenseReply::ShortTransactionHash));
+        assert_eq!(result.unwrap().len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50 + retries);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + retries);
+    }
 }
 
 #[tokio::test]
