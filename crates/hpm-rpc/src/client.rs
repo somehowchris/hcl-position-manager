@@ -3,6 +3,8 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
+mod canonical;
+
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
@@ -380,6 +382,8 @@ enum CodeRead {
 enum PermitTier {
     Standard,
     LogScan,
+    /// An uncached single read, carrying the number of attempts already spent in arrays.
+    LiveBatchRecovery(u32),
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -697,7 +701,10 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
-        let mut attempt = 0_u32;
+        let mut attempt = match tier {
+            PermitTier::LiveBatchRecovery(attempts) => attempts,
+            PermitTier::Standard | PermitTier::LogScan => 0,
+        };
         loop {
             let result =
                 {
@@ -765,7 +772,10 @@ impl ErpcClient {
         params: P,
         tier: PermitTier,
     ) -> Result<R, RpcError> {
-        let client = self.client_for(chain)?;
+        let client = match tier {
+            PermitTier::LiveBatchRecovery(_) => self.uncached_client_for(chain)?,
+            PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
+        };
         self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
             .map_err(|failure| failure.error)
@@ -8582,6 +8592,7 @@ mod tests {
         recorded: RecordedRequests,
         reject_batches: Arc<AtomicBool>,
         blk_val: Value,
+        drop_after: usize,
     ) {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8640,7 +8651,13 @@ mod tests {
                 MockBatchMode::Accept
             };
             let (method_summary, resp_json) = build_mock_rpc_reply(&payload, &blk_val, batch_mode);
-            recorded.lock().await.push((method_summary, skip_hdr));
+            {
+                let mut log = recorded.lock().await;
+                log.push((method_summary, skip_hdr));
+                if log.len() > drop_after {
+                    return;
+                }
+            }
 
             let out = serde_json::to_vec(&resp_json).unwrap();
             let resp_head = format!(
@@ -8657,6 +8674,7 @@ mod tests {
 
     async fn spawn_header_recording_mock(
         header: &crate::types::SnapshotHeader,
+        drop_after: usize,
     ) -> (
         ErpcClient,
         RecordedRequests,
@@ -8683,6 +8701,7 @@ mod tests {
                     Arc::clone(&recorded_srv),
                     Arc::clone(&reject_batches_srv),
                     block_json.clone(),
+                    drop_after,
                 ));
             }
         });
@@ -8709,21 +8728,10 @@ mod tests {
         use alloy_primitives::U256;
 
         use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
-        use crate::types::SnapshotHeader;
 
-        let header = SnapshotHeader {
-            chain: Chain::EthereumMainnet,
-            block_number: 21_600_000_u64,
-            block_hash: B256::repeat_byte(0xAB),
-            parent_hash: B256::repeat_byte(0xCD),
-            state_root: B256::repeat_byte(0x11),
-            timestamp: 1_735_000_000_u64,
-            base_fee_per_gas: 1_000_000_000_u128,
-            excess_blob_gas: None,
-            prevrandao: Some(B256::repeat_byte(0x44)),
-        };
+        let header = live_test_header();
         let (client, recorded, reject_batches, srv_handle) =
-            spawn_header_recording_mock(&header).await;
+            spawn_header_recording_mock(&header, usize::MAX).await;
         let target = Address::repeat_byte(0x22);
         let cached_target = Address::repeat_byte(0x33);
 
@@ -8809,14 +8817,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn skip_cache_read_directive_wired_for_batched_canonical_header_checks() {
-        use std::sync::atomic::Ordering;
-
-        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
-        use crate::types::SnapshotHeader;
-
-        let header = SnapshotHeader {
+    fn live_test_header() -> crate::types::SnapshotHeader {
+        crate::types::SnapshotHeader {
             chain: Chain::EthereumMainnet,
             block_number: 21_600_000_u64,
             block_hash: B256::repeat_byte(0xAB),
@@ -8826,9 +8828,57 @@ mod tests {
             base_fee_per_gas: 1_000_000_000_u128,
             excess_blob_gas: None,
             prevrandao: Some(B256::repeat_byte(0x44)),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn late_wave_disconnect_stops_after_one_slot_and_releases_rpc_permits() {
+        let header = live_test_header();
+        // Serve the initial probe and four full batches, then drop every request.
+        let (client, recorded, _, server) = spawn_header_recording_mock(&header, 5).await;
+        let capacity = client.rpc_semaphore.available_permits();
+        let schedule = vec![header; 512];
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.verify_headers_canonical(&schedule),
+        )
+        .await
+        .expect("a failed recovery must terminate");
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity);
+        assert!(client.is_json_rpc_batch_supported(header.chain));
+        assert_eq!(client.telemetry().canonical_checks, 416);
+        let log = recorded.lock().await;
+        assert_eq!(
+            log.len(),
+            12,
+            "five successes, four drops and three single attempts"
+        );
+        assert!(
+            log.iter()
+                .all(|(_, bypass)| bypass.as_deref() == Some("true"))
+        );
+
+        drop(log);
+
+        // Cancelling a subsequent in-flight read must also free the shared permit.
+        let mut pending = Box::pin(client.verify_headers_canonical(&schedule));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity - 1);
+        drop(pending);
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn skip_cache_read_directive_wired_for_batched_canonical_header_checks() {
+        use std::sync::atomic::Ordering;
+
+        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
+
+        let header = live_test_header();
         let (client, recorded, reject_batches, srv_handle) =
-            spawn_header_recording_mock(&header).await;
+            spawn_header_recording_mock(&header, usize::MAX).await;
 
         // Single-height, batched multi-height, and non-batch fallback canonicality checks must
         // all send `X-ERPC-Skip-Cache-Read: true`.
