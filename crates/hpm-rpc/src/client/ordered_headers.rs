@@ -3,9 +3,10 @@
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::VecDeque;
 
-use alloy_eips::BlockNumberOrTag;
+use alloy_eips::{BlockNumberOrTag, eip4895::Withdrawals};
 use alloy_json_rpc::{BorrowedResponse, BorrowedResponsePacket, Id, Request, ResponsePayload};
-use alloy_rpc_types_eth::Block;
+use alloy_primitives::B256;
+use alloy_rpc_types_eth::{Block, Header};
 use alloy_transport_http::reqwest;
 use futures_util::stream::{self, FuturesOrdered, StreamExt};
 use hpm_domain::Chain;
@@ -33,6 +34,44 @@ const INITIAL_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const OVERSIZED: &str = "header member exceeds 8 MiB response limit";
 const METHOD: &str = "eth_getBlockByNumber";
+
+// Mirror Alloy's Block fields, validating each transaction hash without storing
+// the untagged transaction list. Keep the original decoder for full transactions,
+// non-string hashes and all errors, including their exact diagnostics.
+#[derive(serde::Deserialize)]
+struct HashBlock {
+    #[serde(flatten)]
+    header: Header,
+    #[serde(default, rename = "uncles")]
+    _uncles: Vec<B256>,
+    #[serde(deserialize_with = "count_hashes")]
+    transactions: usize,
+    #[serde(default, rename = "withdrawals")]
+    _withdrawals: Option<Withdrawals>,
+}
+
+fn count_hashes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    struct Hashes;
+
+    impl<'de> serde::de::Visitor<'de> for Hashes {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an array of transaction hashes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while let Some(hash) = seq.next_element::<&str>()? {
+                hash.parse::<B256>().map_err(serde::de::Error::custom)?;
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+
+    de.deserialize_seq(Hashes)
+}
 
 enum Slot {
     Header(SnapshotHeader, usize),
@@ -536,6 +575,12 @@ impl Reader<'_> {
     ) -> Slot {
         match payload {
             ResponsePayload::Success(raw) => {
+                if let Ok(block) = serde_json::from_str::<HashBlock>(raw.get()) {
+                    return Slot::Header(
+                        snapshot_header(self.chain, &block.header),
+                        block.transactions,
+                    );
+                }
                 match serde_json::from_str::<Option<Block>>(raw.get()) {
                     Ok(Some(block)) => Slot::Header(
                         snapshot_header(self.chain, &block.header),
@@ -741,5 +786,43 @@ mod tests {
             reader.read_chunk(&[0, 1], &budget, Attempt::Initial)
         );
         assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn counted_hashes_preserve_alloy_validation_and_diagnostics() {
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let reader = reader(&client);
+        let good = serde_json::json!([B256::ZERO, B256::repeat_byte(1)]);
+        for (field, value) in [
+            ("transactions", good.clone()),
+            ("transactions", serde_json::json!([B256::ZERO, "0x1234"])),
+            ("transactions", serde_json::json!([vec![0_u8; 32]])),
+            ("transactions", serde_json::json!([{"hash": B256::ZERO}])),
+            ("transactions", serde_json::Value::Null),
+            ("withdrawals", serde_json::json!([{}])),
+            ("uncles", serde_json::json!([null])),
+            ("parentHash", serde_json::json!("bad hash")),
+        ] {
+            let mut result = serde_json::to_value(<Block>::default()).unwrap();
+            let fields = result.as_object_mut().unwrap();
+            fields.insert("transactions".to_owned(), good.clone());
+            fields.insert(field.to_owned(), value);
+            let body = serde_json::json!({"id":0,"result":result}).to_string();
+            let response = serde_json::from_str::<BorrowedResponse<'_>>(&body).unwrap();
+            let slot = reader.decode_member(0, 1, Attempt::Initial, response.payload);
+            match serde_json::from_str::<Block>(&result.to_string()) {
+                Ok(block) => {
+                    assert!(matches!(slot, Slot::Header(header, count)
+                        if header == snapshot_header(Chain::Base, &block.header)
+                        && count == block.transactions.len()));
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(slot, Slot::Failed(RpcError::RpcCallFailed { detail, .. })
+                        if detail == error.to_string())
+                    );
+                }
+            }
+        }
     }
 }
