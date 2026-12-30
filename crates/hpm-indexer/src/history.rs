@@ -1925,9 +1925,9 @@ async fn resolve_checkpoint_schedule_with_cache(
     //    caches cleanly and falls through to live secant resolution.
     let mut cached_to_verify: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
     let mut any_cold_target = false;
-    let cached_high = store.get_cached_block_header(chain, high_block)?;
+    let preflight = store.checkpoint_cache_read(chain, high_block)?;
     for &ts in &targets {
-        if let Some(cached) = store.get_cached_ts_resolution(chain, ts)?
+        if let Some(cached) = preflight.resolution(ts)?
             && cached.block_number >= low_block
             && cached.block_number <= high_block
             && cached.timestamp <= ts
@@ -1935,7 +1935,7 @@ async fn resolve_checkpoint_schedule_with_cache(
             if let Some(next_blk) = cached.block_number.checked_add(1)
                 && next_blk <= high_block
             {
-                if let Some(next_hdr) = store.get_cached_block_header(chain, next_blk)?
+                if let Some(next_hdr) = preflight.header(next_blk)?
                     && next_hdr.timestamp > ts
                 {
                     let _ = cached_to_verify
@@ -1952,7 +1952,7 @@ async fn resolve_checkpoint_schedule_with_cache(
                     .entry(cached.block_number)
                     .or_insert(cached);
             }
-        } else if let Some(hi) = cached_high
+        } else if let Some(hi) = preflight.high
             && hi.timestamp == ts
         {
             let _ = cached_to_verify.entry(hi.block_number).or_insert(hi);
@@ -1961,6 +1961,8 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
+    // The read-only tables pin their redb snapshot. Release it before live revalidation.
+    drop(preflight);
     // Amortize the extra planning only on long cold schedules.
     let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
         && cached_to_verify.is_empty()
