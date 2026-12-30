@@ -123,7 +123,8 @@ fun FleetScreen(
         }
     }
 
-    val liveIds = remember(liveSortedRows) { liveSortedRows.map { it.positionId } }
+    val order = remember(liveSortedRows) { FleetOrder(liveSortedRows) }
+    val liveIds = order.ids
     val latestLiveIds by rememberUpdatedState(liveIds)
     val stillWater = rememberStillWaterListState(latestRowIds = liveIds)
 
@@ -137,8 +138,8 @@ fun FleetScreen(
     }
 
     // Pure side-effect-free Still Water derivation keyed on inputs; sync count in SideEffect.
-    val resolvedDisplay = remember(liveSortedRows, stillWater.isFrozen, stillWater.frozenOrderIds) {
-        stillWater.computeDisplayedRows(liveSortedRows) { it.positionId }
+    val resolvedDisplay = remember(order, stillWater.isFrozen, stillWater.frozenOrderIds) {
+        order.display(stillWater)
     }
     val displayedRows = resolvedDisplay.rows
     SideEffect {
