@@ -148,6 +148,7 @@ impl PendingCheck {
 enum RunAccess<'a> {
     Pending(&'a PendingRecord),
     Holder,
+    Advance(u16, &'a RunState),
     Full,
 }
 
@@ -158,10 +159,12 @@ enum CachedRun {
         next_step: u16,
         state: Arc<RunState>,
     },
-    /// Only the holder and this executable's requirements are known.
+    /// Only the cursor, holder and this executable's requirements are known.
     /// The original refusal keeps a partial entry from being used as a full plan.
     Refused {
         id: RunId,
+        next_step: u16,
+        state: Arc<RunState>,
         check: PendingCheck,
         reason: RecordRefusal,
     },
@@ -180,8 +183,16 @@ impl CachedRun {
                 next_step: *next_step,
                 state: Arc::clone(state),
             },
-            Self::Refused { id, check, reason } => Self::Refused {
+            Self::Refused {
+                id,
+                next_step,
+                state,
+                check,
+                reason,
+            } => Self::Refused {
                 id: *id,
+                next_step: *next_step,
+                state: Arc::clone(state),
                 check: *check,
                 reason: *reason,
             },
@@ -202,6 +213,8 @@ impl CachedRun {
         {
             return Self::Refused {
                 id: run.run,
+                next_step: run.next_step,
+                state: Arc::new(run.state),
                 check,
                 reason,
             };
@@ -223,6 +236,7 @@ impl CachedRun {
         match access {
             RunAccess::Pending(rec) => rec.executable == check.executable,
             RunAccess::Holder => true,
+            RunAccess::Advance(step, state) => self.at(step, state),
             RunAccess::Full => false,
         }
     }
@@ -261,8 +275,12 @@ impl CachedRun {
                 next_step,
                 state: s,
                 ..
+            }
+            | Self::Refused {
+                next_step,
+                state: s,
+                ..
             } => *next_step == step && **s == *state,
-            Self::Refused { .. } => false,
         }
     }
 }
@@ -291,7 +309,7 @@ impl RunCache {
         if let Some(cached) = slot.as_mut() {
             if cached.bytes == bytes {
                 cached.contender = None;
-                // A different executable, advance or state op needs the full plan.
+                // A different executable, changed cursor or state op needs the full plan.
                 // Promote once so alternating inputs cannot thrash the cache.
                 if !cached.run.matches(access) {
                     cached.run = CachedRun::of(decode_row(bytes)?, None);
@@ -312,7 +330,7 @@ impl RunCache {
         }
         let pending = match access {
             RunAccess::Pending(rec) => Some(rec),
-            RunAccess::Holder | RunAccess::Full => None,
+            RunAccess::Holder | RunAccess::Advance(..) | RunAccess::Full => None,
         };
         let run = CachedRun::of(decode_row(bytes)?, pending);
         // Recycle the buffer when callers switch plans in short bursts.
@@ -576,7 +594,9 @@ impl StateStore {
     ) -> Result<(), StateError> {
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            let stored = self.run_cache.load(&runs, run, RunAccess::Full)?;
+            let stored = self
+                .run_cache
+                .load(&runs, run, RunAccess::Advance(next_step, &state))?;
             if stored.at(next_step, &state) {
                 return Ok(());
             }
@@ -2855,6 +2875,34 @@ fn refused_pending_retains_only_the_checked_fields_and_rechecks_a_changed_record
     store
         .advance_run(run.run, 0, RunState::Active)
         .expect("current cursor");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("same cursor").run,
+        CachedRun::Refused { .. }
+    ));
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("different state");
+    assert!(store.run_cache.0.lock().is_none());
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("unchanged signature wait");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("same cursor").run,
+        CachedRun::Refused { .. }
+    ));
+    assert!(matches!(
+        store.advance_run(run.run, 1, RunState::AwaitingSignatures),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::StepNotIncluded,
+            ..
+        })
+    ));
     assert!(matches!(
         store.run_cache.0.lock().as_ref().expect("promoted").run,
         CachedRun::Open(_)
