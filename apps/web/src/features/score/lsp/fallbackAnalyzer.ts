@@ -1338,6 +1338,16 @@ export function analyzeFallback(
 ): HclAnalyzeResponse {
   const { source, version, cursor_utf16 } = req;
   const { blocks, syntaxDiagnostics } = scanSyntaxAndBlocks(source);
+  // A top-level block ending before EOF has a closing brace outside
+  // strings and comments. Keep one bounded prefix ending at such a brace.
+  const boundary = source.length >= 16_384 && source.length <= 2 * 1024 * 1024
+    ? blocks.findLast((block) => block.end <= source.length - COMPLETION_TAIL)
+    : undefined;
+  completionPrefix = boundary ? source.slice(0, boundary.end) : "";
+  // A local suggestion normally precedes lint. Seed the same document
+  // index the full completion would have left for later hover and F12.
+  if (source === pendingCompletion) getCachedFallbackDocIndex(source, blocks);
+  pendingCompletion = null;
   const diagnostics: IntelDiagnosticDto[] = [...syntaxDiagnostics];
   let diagIdx = diagnostics.length;
 
@@ -1568,6 +1578,9 @@ function makeCompletion(
 
 const KNOWN_TEMPLATE_BY_NAME = new Map(KNOWN_TEMPLATES.map((t) => [t.name, t]));
 const FALLBACK_DOC_INDEX_CACHE_MAX = 2;
+const COMPLETION_TAIL = 4096;
+let completionPrefix = "";
+let pendingCompletion: string | null = null;
 
 interface FallbackDocIndex {
   readonly blocks: readonly ParsedBlock[];
@@ -1584,12 +1597,15 @@ interface FallbackDocIndex {
  */
 const fallbackDocIndexCache = new Map<string, FallbackDocIndex>();
 
-function getCachedFallbackDocIndex(source: string): FallbackDocIndex {
+function getCachedFallbackDocIndex(
+  source: string,
+  parsed?: readonly ParsedBlock[],
+): FallbackDocIndex {
   const cached = fallbackDocIndexCache.get(source);
   if (cached !== undefined) {
     return cached;
   }
-  const { blocks } = scanSyntaxAndBlocks(source);
+  const blocks = parsed ?? scanSyntaxAndBlocks(source).blocks;
   const blocksByKind = new Map<string, ParsedBlock[]>();
   const firstBlockByKindLabel = new Map<string, Map<string, ParsedBlock>>();
   const importedModules = new Set<string>();
@@ -1803,13 +1819,26 @@ export function completeFallback(
     return { items, replace_from_utf16: replaceFrom };
   }
 
-  // Determine enclosing block via cached document index
-  const enclosing = findEnclosingBlockByBody(getCachedFallbackDocIndex(source), cursor);
+  // Only block-local suggestions reach here. Restart at a known closing
+  // brace if the entire preceding text still matches the previous analysis.
+  // Keep the replacement range in document coordinates.
+  const end = completionPrefix.length;
+  const restart =
+    end > 0 && cursor >= end && source.length - end <= 2 * COMPLETION_TAIL &&
+    source.slice(0, end) === completionPrefix && !fallbackDocIndexCache.has(source)
+      ? end
+      : 0;
+  if (restart > 0) pendingCompletion = source;
+  const localCursor = cursor - restart;
+  const enclosing = findEnclosingBlockByBody(
+    getCachedFallbackDocIndex(source.slice(restart)),
+    localCursor,
+  );
 
   // 3. Inside `params = { ... }` of a `use` block
   if (enclosing && enclosing.kind === "use") {
     const paramsAttr = getAttr(enclosing, "params");
-    if (paramsAttr && cursor >= paramsAttr.valueStart && cursor <= paramsAttr.valueEnd + 2) {
+    if (paramsAttr && localCursor >= paramsAttr.valueStart && localCursor <= paramsAttr.valueEnd + 2) {
       const tplName = getAttr(enclosing, "template")?.stringValue;
       const tpl = tplName ? KNOWN_TEMPLATE_BY_NAME.get(tplName) : undefined;
       if (tpl) {
