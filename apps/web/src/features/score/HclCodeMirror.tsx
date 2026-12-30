@@ -109,7 +109,7 @@ const DIAG_WARNING_MARK = Decoration.mark({
 });
 const FOCUS_LINE_MARK = Decoration.line({ class: "cm-focus-target" });
 
-const HCL_TOKEN_RE = /"(?:\\.|[^"\\])*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
+const HCL_TOKEN_RE = /"(?:\\.|[^"\\])*"|"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
 
 export interface LineWindow {
   readonly fromLine: number;
@@ -209,7 +209,7 @@ export function buildMonochromeDecorationsForWindows(
       if (text.length === 0) continue;
 
       const commentStart = findCommentStart(text);
-      const codePart = commentStart === text.length ? text : text.slice(0, commentStart);
+      let codePart = commentStart === text.length ? text : text.slice(0, commentStart);
 
       if (codePart.length > 0) {
         HCL_TOKEN_RE.lastIndex = 0;
@@ -221,8 +221,16 @@ export function buildMonochromeDecorationsForWindows(
           const firstCode = tok.charCodeAt(0);
 
           if (firstCode === 34) {
-            // `"` string literal
-            builder.add(from, to, STRING_MARK);
+            if (tok.length > 1) {
+              builder.add(from, to, STRING_MARK);
+            } else {
+              // A lone quote means no closing quote matched. Mask all unfinished
+              // strings' quotes so the tokenizer won't retry every escaped quote.
+              // Spaces preserve offsets and boundaries for keywords and numbers.
+              codePart = codePart.replace(/"(?:\\.|[^"\\])*(")?/g, (value, closed) =>
+                closed ? value : value.replace(/"/g, " "),
+              );
+            }
           } else if (firstCode >= 48 && firstCode <= 57) {
             // numeric literal
             builder.add(from, to, NUMBER_MARK);
