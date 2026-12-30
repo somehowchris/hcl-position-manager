@@ -4596,6 +4596,18 @@ impl BatchFaultServerState {
     }
 }
 
+fn reply_pinned_access_list(id: &Value, params: &[Value]) -> Value {
+    assert!(
+        has_eip1898_canonical_pin(params),
+        "eth_createAccessList must preserve the canonical block hash pin"
+    );
+    let to = params.first().and_then(|tx| tx.get("to"));
+    rpc_result(
+        id,
+        json!({"accessList": [{"address": to, "storageKeys": []}]}),
+    )
+}
+
 fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value {
     let id = item.get("id").cloned().unwrap_or(Value::Null);
     let method = item.get("method").and_then(Value::as_str).unwrap_or("");
@@ -4664,6 +4676,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             );
             rpc_result(&id, json!("0x1234"))
         }
+        "eth_createAccessList" => reply_pinned_access_list(&id, params),
         "eth_getTransactionCount" => state.reply_pinned_nonce(&id, params),
         "eth_getStorageAt" => {
             let pin_ok = params
@@ -4890,6 +4903,72 @@ fn numbered_address(idx: u16) -> Address {
         tail.copy_from_slice(&hi_lo);
     }
     Address::from(bytes)
+}
+
+#[tokio::test]
+async fn access_lists_http_413_splits_once_and_preserves_request_order() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let targets = [1, 2, 3, 4, 5].map(numbered_address);
+    let requests = targets.map(|to| TransactionRequest::default().to(to));
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    for (cap, posts) in [(5, 1), (3, 3)] {
+        state.reset_counters();
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        let lists = client
+            .create_access_lists_pinned_batch(&header, &requests)
+            .await
+            .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(lists.len(), targets.len());
+        for (list, target) in lists.into_iter().zip(targets) {
+            assert_eq!(list.unwrap().0.first().unwrap().address, target);
+        }
+    }
+
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let err = client
+        .create_access_lists_pinned_batch(&header, &requests)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+    );
+}
+
+#[tokio::test]
+async fn access_lists_split_keeps_item_failures_at_their_original_indices() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let requests =
+        [1, 2, 3, 4, 5, 6].map(|n| TransactionRequest::default().to(numbered_address(n)));
+    let state = Arc::new(BatchFaultServerState {
+        max_batch_items: AtomicUsize::new(3),
+        prefetch_item_limit: Some((-32005, "payload too large")),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // The two halves [1, 3, 5] and [2, 4, 6] each retry the second item and reject the third.
+    let lists = client
+        .create_access_lists_pinned_batch(&header, &requests)
+        .await
+        .unwrap();
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 5);
+    let addresses: Vec<_> = lists
+        .into_iter()
+        .map(|list| list.map(|items| items.0.first().unwrap().address))
+        .collect();
+    let expected = [Some(1), Some(2), Some(3), Some(4), None, None];
+    assert_eq!(addresses, expected.map(|n| n.map(numbered_address)));
 }
 
 #[tokio::test]

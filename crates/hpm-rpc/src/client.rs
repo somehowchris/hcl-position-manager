@@ -3920,32 +3920,43 @@ impl ErpcClient {
                 start = end.saturating_add(1);
             }
 
-            let mut stream = stream::iter(chunks)
-                .map(|range| self.execute_access_list_batch_chunk(header, requests, range))
-                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
-
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(AccessListChunkOutcome::Completed(pairs)) => {
-                        for (idx, list) in pairs {
-                            if let Some(slot) = results.get_mut(idx) {
-                                *slot = Some(list);
+            // On a whole-array HTTP 413 only, distribute adjacent large probes
+            // (e.g. route candidates) between two smaller batches, once. Keep
+            // the same permit and wave limits and key every answer by its index.
+            for stride in [1, 2] {
+                let mut next = Vec::new();
+                let mut stream = stream::iter(chunks)
+                    .map(|range| {
+                        self.execute_access_list_batch_chunk(header, requests, range, stride)
+                    })
+                    .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
+                while let Some(chunk) = stream.next().await {
+                    match chunk? {
+                        AccessListChunkOutcome::Completed(pairs) => {
+                            for (idx, list) in pairs {
+                                if let Some(slot) = results.get_mut(idx) {
+                                    *slot = Some(list);
+                                }
                             }
                         }
-                    }
-                    Ok(AccessListChunkOutcome::BatchUnsupported { partial, remaining }) => {
-                        for (idx, list) in partial {
-                            if let Some(slot) = results.get_mut(idx) {
-                                *slot = Some(list);
+                        AccessListChunkOutcome::BatchUnsupported { partial, remaining } => {
+                            for (idx, list) in partial {
+                                if let Some(slot) = results.get_mut(idx) {
+                                    *slot = Some(list);
+                                }
                             }
+                            fallback_indices.extend(remaining);
                         }
-                        fallback_indices.extend(remaining);
-                    }
-                    Err(err) => {
-                        drop(stream);
-                        return Err(err);
+                        AccessListChunkOutcome::Split(range) => {
+                            next.push(range.start().saturating_add(1)..=*range.end());
+                            next.push(range);
+                        }
                     }
                 }
+                if next.is_empty() {
+                    break;
+                }
+                chunks = next;
             }
         } else {
             fallback_indices.extend(0..requests.len());
@@ -4043,11 +4054,12 @@ impl ErpcClient {
         header: &SnapshotHeader,
         requests: &[TransactionRequest],
         range: RangeInclusive<usize>,
+        stride: usize,
     ) -> Result<AccessListChunkOutcome, RpcError> {
         let chain = header.chain;
         let client = self.client_for(chain)?;
         let block_id = header.eip1898_block_id();
-        let mut pending: Vec<usize> = range.collect();
+        let mut pending: Vec<usize> = (*range.start()..=*range.end()).step_by(stride).collect();
         let mut collected: Vec<(usize, AccessList)> = Vec::new();
 
         for attempt in 1_u64..=4 {
@@ -4072,10 +4084,16 @@ impl ErpcClient {
                 break;
             }
 
-            if let Err((rpc_err, _)) = self
+            if let Err((rpc_err, kind)) = self
                 .send_batch_with_permit(chain, "eth_createAccessList", batch)
                 .await
             {
+                let rpc_err = rpc_err.map_pinned_canonicality(chain, header.block_hash);
+                let initial = stride == 1 && attempt == 1 && pending.len() > 1;
+                let limit = matches!(kind, BatchRecovery::Reduce) && rpc_err.is_payload_limit();
+                if initial && limit {
+                    return Ok(AccessListChunkOutcome::Split(range));
+                }
                 if let RpcError::RpcCallFailed { ref detail, .. } = rpc_err
                     && is_json_rpc_batch_unsupported_error(detail)
                 {
@@ -4084,11 +4102,10 @@ impl ErpcClient {
                         remaining: pending,
                     });
                 }
-                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
+                if matches!(rpc_err, RpcError::ReorgDetected { .. }) {
+                    return Err(rpc_err);
                 }
-                if attempt <= 3 && mapped.can_retry_pinned_read() {
+                if attempt <= 3 && rpc_err.can_retry_pinned_read() {
                     tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
                     continue;
                 }
@@ -6468,6 +6485,7 @@ enum BatchRecovery {
 }
 
 enum AccessListChunkOutcome {
+    Split(RangeInclusive<usize>),
     Completed(Vec<(usize, AccessList)>),
     BatchUnsupported {
         partial: Vec<(usize, AccessList)>,
