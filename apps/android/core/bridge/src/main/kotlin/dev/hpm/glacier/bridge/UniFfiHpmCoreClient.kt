@@ -180,7 +180,7 @@ class UniFfiHpmCoreClient(
         }
         val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
         val out = bridge.dispatchJson(cmdJson)
-        val snap = applyDispatchDeltaLocked(out)
+        val snap = applyDispatchDeltaLocked(command, out)
         val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
         // Two-phase durability (`P0-05`): `PersistSigningIntent` is returned in `effects` for
         // `HpmEffectCoordinator` to commit atomically via `journalStore` and acknowledge with
@@ -245,7 +245,7 @@ class UniFfiHpmCoreClient(
         return updated
     }
 
-    private fun applyDispatchDeltaLocked(out: NativeDispatchOutput): ViewModelSnapshot {
+    private fun applyDispatchDeltaLocked(command: AppCommand, out: NativeDispatchOutput): ViewModelSnapshot {
         val prev = cachedSnapshot ?: return loadFullSnapshotLocked()
         // Reuse `prev` immediately whenever the cache is already at `out.revision` — covering
         // both no-op dispatches (`dirtyMask == 0`) AND state-changing dispatches (`dirtyMask != 0`)
@@ -255,7 +255,8 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
-            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson)
+            val query = (command as? AppCommand.UpdateFleetFilter)?.query
+            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
         }
         // Revision gap or reset: fall back cleanly to full snapshot resync.
         return loadFullSnapshotLocked()
@@ -266,13 +267,27 @@ class UniFfiHpmCoreClient(
         expectedRevision: Long,
         dirtyMask: Int,
         dirtySlicesJson: String,
+        query: String? = null,
     ): ViewModelSnapshot {
-        // Fast path: single atomic FFI call returning revision + slice_revs + dirty slices only.
-        val payloadRaw = runCatching { bridge.dirtySlicesPayloadJson(dirtyMask) }.getOrNull()
+        // Only request metadata for prefix edits on larger tables. Older native libraries
+        // ignore the extra cursor field and return the complete Fleet slice.
+        val requestFilter = query != null && dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
+            prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE &&
+            prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE &&
+            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query))
+        val filterPoll = if (requestFilter) {
+            runCatching {
+                bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetFilterCursor(prev.sliceRevs))
+            }.getOrNull()
+        } else {
+            null
+        }
+        val payloadRaw = filterPoll ?: runCatching { bridge.dirtySlicesPayloadJson(dirtyMask) }.getOrNull()
         if (payloadRaw != null) {
             val merged = runCatching {
                 RustWireAdapter.decodeDirtySlicesPayload(
                     rawJson = payloadRaw,
+                    allowFleetFilter = filterPoll != null,
                     base = prev,
                     json = json,
                     selectedWalletOverride = selectedWalletOverride,

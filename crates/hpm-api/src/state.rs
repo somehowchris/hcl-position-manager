@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
+use hpm_bridge::SagaRecord;
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, Chain, Diagnostic, DualValuation, ExecutionTarget,
     FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION,
@@ -34,10 +35,10 @@ use crate::analyze_jobs::{AnalyzeJobLimits, AnalyzeJobs};
 use crate::config::ApiConfig;
 use crate::dto::{
     CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
-    DiagnosticDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto,
-    PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse, ProtocolModuleDto,
-    RemediationDto, SimulateResponse, TextEditDto, UnsignedEip1559TxDto,
-    VerifiedContractBindingDto,
+    DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse,
+    PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse,
+    ProtocolModuleDto, RemediationDto, SagaRecordDto, SimulateResponse, TextEditDto,
+    UnsignedEip1559TxDto, VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
@@ -217,12 +218,33 @@ impl PortfolioClaimGraph {
     }
 }
 
+/// Each portfolio setter installs a fresh snapshot Arc together with its graph, even
+/// for an unchanged observation time or an invalid graph. A weak reference identifies
+/// that publication without keeping the old positions alive while readers drain.
+#[derive(Debug)]
+struct FilteredPortfolio {
+    snapshot: Weak<PortfolioSnapshotDto>,
+    chain: Option<Chain>,
+    protocol: Option<String>,
+    json: Vec<u8>,
+}
+
+/// Give each response a view of the same allocation through `Bytes::from_owner`.
+struct FilteredBody(Arc<FilteredPortfolio>);
+
+impl AsRef<[u8]> for FilteredBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.json
+    }
+}
+
 /// Maximum number of cached Stage-1 HCL compile artifacts retained in memory per [`ApiState`].
 pub(crate) const MAX_COMPILE_CACHE_ENTRIES: usize = 64;
 
 /// Maximum accounted retained byte footprint (source + bindings + DTO + JSON wire bytes +
 /// retained `CompiledProgram`, including `outputs` constants) of any single Stage-1 compile cache
-/// entry (`2 MiB`); larger payloads bypass caching to prevent RAM exhaustion.
+/// entry (`2 MiB`). When only the additional IR provenance charge exceeds this limit, the
+/// cache can still retain the complete serialized reply.
 pub(crate) const MAX_COMPILE_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum aggregate accounted byte footprint across all entries in the Stage-1 compile cache
@@ -430,7 +452,29 @@ fn estimate_domain_diagnostic_bytes(diag: &Diagnostic) -> usize {
     total
 }
 
-fn estimate_ir_bytes(ir: &hpm_execution_ir::ProgramIr) -> usize {
+// Node and value sizes cover only the Vec headers. In a chain of reads, each successive
+// result can own another copy of all preceding snapshot IDs.
+fn estimate_ir_provenance_bytes(ir: &hpm_execution_ir::ProgramIr) -> usize {
+    let nodes = ir.graph.nodes().iter().map(|node| &node.provenance);
+    let values = ir.graph.values().iter().map(|value| &value.provenance);
+    nodes.chain(values).fold(0usize, |total, provenance| {
+        total
+            .saturating_add(
+                provenance
+                    .snapshot_ids
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_domain::SnapshotId>()),
+            )
+            .saturating_add(
+                provenance
+                    .boundary_ids
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_domain::BoundaryId>()),
+            )
+    })
+}
+
+fn estimate_ir_without_provenance(ir: &hpm_execution_ir::ProgramIr) -> usize {
     let mut total = ir
         .schema_version
         .capacity()
@@ -518,7 +562,7 @@ fn estimate_ir_bytes(ir: &hpm_execution_ir::ProgramIr) -> usize {
     total
 }
 
-/// Conservatively estimates total retained inline + heap bytes of a [`CompiledProgram`],
+/// Estimates retained bytes of a [`CompiledProgram`] excluding separately charged IR provenance,
 /// including evaluated `outputs` constants, SSA IR graph, contracts, positions, calls, protocols,
 /// mandates, and diagnostics.
 #[expect(
@@ -526,11 +570,11 @@ fn estimate_ir_bytes(ir: &hpm_execution_ir::ProgramIr) -> usize {
     reason = "field-by-field zero-clone memory accounting across all CompiledProgram collections"
 )]
 #[must_use]
-pub(crate) fn estimate_compiled_program_bytes(program: &CompiledProgram) -> usize {
+fn estimate_program_without_provenance(program: &CompiledProgram) -> usize {
     let mut total = size_of::<CompiledProgram>()
         .saturating_add(program.workspace.name.capacity())
         .saturating_add(program.workspace.schema_version.capacity())
-        .saturating_add(estimate_ir_bytes(&program.ir));
+        .saturating_add(estimate_ir_without_provenance(&program.ir));
 
     for (key, asset) in &program.assets {
         total = total
@@ -709,6 +753,21 @@ fn estimate_diagnostic_dto_bytes(diag: &DiagnosticDto) -> usize {
     total
 }
 
+fn estimate_diagnostics_bytes(diagnostics: &DiagnosticEnvelopeDto) -> usize {
+    let mut total = diagnostics.schema_version.capacity().saturating_add(
+        diagnostics
+            .diagnostics
+            .capacity()
+            .saturating_mul(size_of::<DiagnosticDto>()),
+    );
+
+    for diag in &diagnostics.diagnostics {
+        total = total.saturating_add(estimate_diagnostic_dto_bytes(diag));
+    }
+
+    total
+}
+
 /// Conservatively estimates total retained inline + heap bytes of a [`CompileResponse`] DTO
 /// retained alongside its pre-serialized JSON wire buffer.
 #[must_use]
@@ -721,17 +780,7 @@ pub(crate) fn estimate_compile_response_dto_bytes(resp: &CompileResponse) -> usi
                 .as_ref()
                 .map_or(0, String::capacity),
         )
-        .saturating_add(resp.diagnostics.schema_version.capacity())
-        .saturating_add(
-            resp.diagnostics
-                .diagnostics
-                .capacity()
-                .saturating_mul(size_of::<DiagnosticDto>()),
-        );
-
-    for diag in &resp.diagnostics.diagnostics {
-        total = total.saturating_add(estimate_diagnostic_dto_bytes(diag));
-    }
+        .saturating_add(estimate_diagnostics_bytes(&resp.diagnostics));
 
     if let Some(ws) = resp.workspace.as_ref() {
         total = total
@@ -911,22 +960,64 @@ impl CompileCacheKey {
     }
 }
 
+/// Only the compile-time portion of diff. Observations are always reconciled afresh.
+#[derive(Debug)]
+pub(crate) struct CompileDiff {
+    pub(crate) program_id: hpm_domain::ProgramId,
+    pub(crate) diagnostics: DiagnosticEnvelopeDto,
+    pub(crate) compact: Option<CompactProgram>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactProgram {
+    pub(crate) desired: crate::handlers::strategy::DesiredPositions,
+    // Only compiler-produced programs for this exact key. The plan cache can keep one
+    // alive, but never supplies an arbitrary program to the compiler cache.
+    program: Mutex<Weak<CompiledProgram>>,
+    base_bytes: usize,
+}
+
+impl CompactProgram {
+    fn new(
+        program: &Arc<CompiledProgram>,
+        diagnostics: &DiagnosticEnvelopeDto,
+        wire_bytes: usize,
+    ) -> Self {
+        let desired = crate::handlers::strategy::DesiredPositions::build(program);
+        // A weak reference keeps the inline program allocation (but none of its
+        // owned buffers) after the last plan releases it. Charge both Arc headers.
+        let base_bytes = wire_bytes
+            .saturating_add(size_of::<CompileDiff>())
+            .saturating_add(size_of::<CompiledProgram>())
+            .saturating_add(4 * size_of::<usize>())
+            .saturating_add(estimate_diagnostics_bytes(diagnostics))
+            .saturating_add(desired.heap_bytes());
+        Self {
+            desired,
+            program: Mutex::new(Arc::downgrade(program)),
+            base_bytes,
+        }
+    }
+}
+
 /// Immutable cached Stage-1 HCL compilation artifact shared zero-copy across `POST /v1/compile`,
 /// `POST /v1/plan`, `POST /v1/diff`, and `GET /v1/ws` within the same authenticated session.
 #[derive(Debug)]
 pub(crate) struct CachedCompileArtifact {
-    /// Compiled program if Stage-1 compilation succeeded with zero errors.
+    /// Strong ownership ends at admission if the full IR does not fit.
     pub(crate) program: Option<Arc<CompiledProgram>>,
     /// `true` iff compilation emitted any diagnostic (error, warning, or info).
     pub(crate) has_diagnostics: bool,
-    /// Only diff needs typed diagnostics, and only alongside a successful program.
-    diff_response: Option<Arc<CompileResponse>>,
+    /// The plain HTTP body reconstructs the original compiler errors exactly.
+    replayable_failure: bool,
+    /// Typed diff inputs for successful compiles.
+    pub(crate) diff_response: Option<Arc<CompileDiff>>,
     /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
-    pub(crate) check_result: Option<axum::extract::ws::Utf8Bytes>,
+    check_result: Option<axum::extract::ws::Utf8Bytes>,
     /// HTTP body sharing the frame allocation, or the existing `{}` fallback on error.
     pub(crate) response_no_miette_json: Bytes,
-    /// Base accounted retained byte footprint (struct overhead + source + input bindings +
-    /// retained `CompileResponse` DTO + pre-serialized JSON wire bytes + retained `CompiledProgram`).
+    /// Preserve the original DTO and program charge for admission and lazy miette, even
+    /// when we retain less. Full entries also include the IR provenance allocation.
     base_bytes: usize,
     /// Lazily populated pre-serialized JSON wire bytes for `POST /v1/compile` with
     /// `render_miette == true`.
@@ -934,6 +1025,11 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
+    /// Share the pre-validated UTF-8 buffer with the outgoing WebSocket message.
+    pub(crate) fn check_frame(&self) -> Option<axum::extract::ws::Utf8Bytes> {
+        self.check_result.clone()
+    }
+
     /// Write the unrendered response once. The HTTP body is a slice of the WebSocket
     /// frame, so both transports can send shared bytes without re-encoding on hits.
     fn wire_bytes(response: &CompileResponse) -> (Bytes, Option<axum::extract::ws::Utf8Bytes>) {
@@ -950,6 +1046,26 @@ impl CachedCompileArtifact {
         (bytes.slice(PREFIX.len()..end), bytes.try_into().ok())
     }
 
+    // The wire DTO adds fields such as line and column numbers. Verify that decoding it
+    // as domain diagnostics loses no information before allowing reuse. This excludes
+    // redacted messages and makes a future schema mismatch an ordinary cache miss.
+    fn decode_diagnostics(bytes: &[u8]) -> Option<hpm_domain::DiagnosticEnvelope> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            diagnostics: hpm_domain::DiagnosticEnvelope,
+        }
+        serde_json::from_slice::<Reply>(bytes)
+            .ok()
+            .map(|reply| reply.diagnostics)
+    }
+
+    pub(crate) fn failure_diagnostics(&self) -> Option<Vec<Diagnostic>> {
+        if !self.replayable_failure {
+            return None;
+        }
+        Some(Self::decode_diagnostics(&self.response_no_miette_json)?.diagnostics)
+    }
+
     /// Rendered responses have a separate budget charge, also based on buffer length.
     pub(crate) fn miette_bytes(response: &CompileResponse) -> Bytes {
         serde_json::to_vec(response).map_or_else(
@@ -958,8 +1074,7 @@ impl CachedCompileArtifact {
         )
     }
 
-    /// Builds a shared artifact from a freshly computed [`CompileOutcome`], accounting for all
-    /// retained program, DTO, binding, and wire-JSON allocations in [`Self::accounted_bytes`].
+    /// Builds the bounded representation shared by compile, diff and WebSocket checks.
     #[must_use]
     pub(crate) fn from_outcome(
         outcome: CompileOutcome,
@@ -968,14 +1083,32 @@ impl CachedCompileArtifact {
         bindings_bytes: usize,
         render_mode: MietteRenderMode,
     ) -> Self {
+        Self::with_program(outcome, path, source, bindings_bytes, render_mode).0
+    }
+
+    /// Planning needs the original program even when the cache can only retain a weak link.
+    pub(crate) fn with_program(
+        outcome: CompileOutcome,
+        path: &str,
+        source: &str,
+        bindings_bytes: usize,
+        render_mode: MietteRenderMode,
+    ) -> (Self, Option<Arc<CompiledProgram>>) {
         let has_errors = outcome.diagnostics.has_errors();
         let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
         let response = CompileResponse::from_outcome(&outcome, source, None);
         let (response_no_miette_json, check_result) = Self::wire_bytes(&response);
+        // Bound extra work on a cold compile and retain no additional diagnostic text.
+        // With no program, we cannot inspect transitive file reads from templates.
+        let replayable_failure = has_errors
+            && response_no_miette_json.len() <= 16 * 1024
+            && !contains_ident_token(source, "use")
+            && !contains_ident_token(source, "module")
+            && Self::decode_diagnostics(&response_no_miette_json).as_ref()
+                == Some(&outcome.diagnostics);
         let wire_len = check_result
             .as_ref()
             .map_or(response_no_miette_json.len(), |frame| frame.len());
-        let diff_response = (!has_errors && outcome.program.is_some()).then(|| Arc::new(response));
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
             let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
@@ -991,36 +1124,78 @@ impl CachedCompileArtifact {
         } else {
             outcome.program.map(Arc::new)
         };
-        let dto_bytes = diff_response
-            .as_deref()
-            .map_or(0, estimate_compile_response_dto_bytes);
-        let program_bytes = program
-            .as_deref()
-            .map_or(0, estimate_compiled_program_bytes);
-        let base_bytes = size_of::<Self>()
+        let wire_bytes = size_of::<Self>()
             .saturating_add(size_of::<CompileCacheKey>())
             .saturating_add(source.len())
             .saturating_add(bindings_bytes)
-            .saturating_add(dto_bytes)
-            .saturating_add(wire_len)
-            .saturating_add(program_bytes);
-        Self {
-            program,
+            .saturating_add(wire_len);
+        let miette_extra = if has_diagnostics {
+            response_miette_json.get().map_or(0, Bytes::len)
+        } else {
+            0
+        };
+        // Charge the original DTO even though diff only needs its diagnostics. An
+        // originally oversized entry (including retained outputs) must still bypass.
+        let mut base_bytes = wire_bytes;
+        let mut retain_program = None;
+        let diff_response = program.as_ref().map(|program| {
+            base_bytes = wire_bytes
+                .saturating_add(estimate_compile_response_dto_bytes(&response))
+                .saturating_add(estimate_program_without_provenance(program));
+            let prior = base_bytes.saturating_add(miette_extra);
+            let provenance = estimate_ir_provenance_bytes(&program.ir);
+            let compact = if prior <= MAX_COMPILE_CACHE_ENTRY_BYTES
+                && prior.saturating_add(provenance) > MAX_COMPILE_CACHE_ENTRY_BYTES
+                && check_result.is_some()
+            {
+                Some(CompactProgram::new(
+                    program,
+                    &response.diagnostics,
+                    wire_bytes,
+                ))
+            } else {
+                base_bytes = base_bytes.saturating_add(provenance);
+                retain_program = Some(Arc::clone(program));
+                None
+            };
+            Arc::new(CompileDiff {
+                program_id: program.program_id,
+                diagnostics: response.diagnostics,
+                compact,
+            })
+        });
+        let artifact = Self {
+            program: retain_program,
             has_diagnostics,
+            replayable_failure,
             diff_response,
             check_result,
             response_no_miette_json,
             base_bytes,
             response_miette_json,
-        }
+        };
+        (artifact, program)
     }
 
-    /// Failed compiles have only wire bytes. Diff recompiles them for domain errors.
-    pub(crate) fn diff_inputs(&self) -> Option<(Arc<CompiledProgram>, Arc<CompileResponse>)> {
-        Some((
-            Arc::clone(self.program.as_ref()?),
-            Arc::clone(self.diff_response.as_ref()?),
-        ))
+    fn compact(&self) -> Option<&CompactProgram> {
+        self.diff_response.as_ref()?.compact.as_ref()
+    }
+
+    pub(crate) fn plan_program(&self) -> Option<Arc<CompiledProgram>> {
+        self.program
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| self.compact()?.program.lock().upgrade())
+    }
+
+    /// Called only with fresh, diagnostic-free compiler output for this exact key.
+    pub(crate) fn remember_plan_program(&self, program: &Arc<CompiledProgram>) {
+        if let Some(diff) = &self.diff_response
+            && diff.program_id == program.program_id
+            && let Some(compact) = &diff.compact
+        {
+            *compact.program.lock() = Arc::downgrade(program);
+        }
     }
 
     /// Returns cached JSON bytes for `render_miette: true` if already rendered (O(1) `Bytes::clone`).
@@ -1030,15 +1205,20 @@ impl CachedCompileArtifact {
         Some(Bytes::clone(bytes))
     }
 
-    /// Returns the total accounted byte footprint of this artifact (base + extra `miette` bytes).
-    #[must_use]
-    pub(crate) fn accounted_bytes(&self) -> usize {
-        let miette_extra = if self.has_diagnostics {
+    /// Full entries retain their original DTO charge. Compact entries charge the
+    /// projection, subject to the original limit for rendered diagnostics.
+    fn accounted_bytes(&self) -> usize {
+        let extra = if self.has_diagnostics {
             self.response_miette_json.get().map_or(0, Bytes::len)
         } else {
             0
         };
-        self.base_bytes.saturating_add(miette_extra)
+        let prior = self.base_bytes.saturating_add(extra);
+        if prior > MAX_COMPILE_CACHE_ENTRY_BYTES {
+            return prior;
+        }
+        self.compact()
+            .map_or(prior, |compact| compact.base_bytes.saturating_add(extra))
     }
 
     /// Attempts to populate `response_miette_json` once, returning the added byte delta (`0` if
@@ -1166,7 +1346,11 @@ impl BoundedCompileCache {
         } else {
             0
         };
-        let new_entry_bytes = existing_entry.accounted_bytes.saturating_add(extra_len);
+        // Dropping typed inputs must not admit a rendered reply the original limit rejected.
+        let new_entry_bytes = existing_entry
+            .accounted_bytes
+            .max(existing_entry.artifact.base_bytes)
+            .saturating_add(extra_len);
         if new_entry_bytes > self.max_entry_bytes || new_entry_bytes > self.max_total_bytes {
             return (bytes, evicted);
         }
@@ -1204,6 +1388,14 @@ struct CachedSagaReadiness {
     result: Result<(), Arc<str>>,
 }
 
+/// FIFO of successful detail reads from one store epoch. The cache owns the
+/// decoded records, with the unbounded status notes removed before insertion.
+#[derive(Debug, Default)]
+struct CachedSagaDetails {
+    epoch: u64,
+    records: VecDeque<SagaRecord>,
+}
+
 /// Write-epoch-keyed pre-serialized JSON response for `GET /v1/sagas`.
 #[derive(Debug)]
 struct CachedSagasList {
@@ -1237,7 +1429,8 @@ pub(crate) struct ObservedPositionIndex {
     non_zero_spans: Vec<(usize, usize)>,
     /// Single contiguous JSON byte arena holding comma-prefixed pre-serialized
     /// `PositionDiffEntryDto` destroy objects for every non-zero entry in `sorted_entries`.
-    destroy_json_arena: Vec<u8>,
+    destroy_json_arena: Bytes,
+    pub(crate) destroy_json_capacity: usize,
 }
 
 impl ObservedPositionIndex {
@@ -1304,7 +1497,8 @@ impl ObservedPositionIndex {
             sorted_entries,
             by_id,
             non_zero_spans,
-            destroy_json_arena,
+            destroy_json_capacity: destroy_json_arena.capacity(),
+            destroy_json_arena: Bytes::from(destroy_json_arena),
         }
     }
 
@@ -1316,13 +1510,14 @@ impl ObservedPositionIndex {
     /// Returns the contiguous comma-prefixed JSON byte slice for non-zero entries `lo..hi`
     /// (`lo < hi <= non_zero_len()`). Byte 0 of the returned slice is `b','`.
     #[must_use]
-    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<Bytes> {
         if lo >= hi {
             return None;
         }
         let &(start, _) = self.non_zero_spans.get(lo)?;
         let &(_, end) = self.non_zero_spans.get(hi.saturating_sub(1))?;
-        self.destroy_json_arena.get(start..end)
+        self.destroy_json_arena.get(start..end)?;
+        Some(self.destroy_json_arena.slice(start..end))
     }
 }
 
@@ -1456,6 +1651,7 @@ struct ApiStateInner {
     saga_readiness_flight: Arc<AsyncMutex<()>>,
     /// Write-epoch-keyed pre-serialized JSON cache for `GET /v1/sagas`.
     sagas_list_cache: RwLock<Option<CachedSagasList>>,
+    saga_details: RwLock<CachedSagaDetails>,
     /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.
     sagas_list_flight: Arc<AsyncMutex<()>>,
     /// Detached `POST /v1/analyze` jobs and their recently finished results.
@@ -1467,11 +1663,25 @@ struct ApiStateInner {
     unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
+    /// One weak slot. The last response to drop releases the JSON and filter string.
+    filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
     portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
         Arc<ObservedPositionIndex>,
         PortfolioClaimGraph,
+        ActivePortfolioJson,
     )>,
+}
+
+type ActivePortfolioJson = Weak<Bytes>;
+
+/// Keep serialized JSON alive for the lifetime of the response and its slices only.
+struct PortfolioBody(Arc<Bytes>);
+
+impl AsRef<[u8]> for PortfolioBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -1559,16 +1769,19 @@ impl ApiState {
                 saga_readiness_cache: RwLock::new(None),
                 saga_readiness_flight: Arc::new(AsyncMutex::new(())),
                 sagas_list_cache: RwLock::new(None),
+                saga_details: RwLock::default(),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
                 analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
                 plans: RwLock::new(BoundedMap::new(cache_cap)),
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
+                filtered_portfolio: Mutex::new(Weak::new()),
                 portfolio: RwLock::new((
                     default_portfolio,
                     default_observed_index,
                     PortfolioClaimGraph::Absent,
+                    Weak::new(),
                 )),
             }),
         }
@@ -1600,6 +1813,7 @@ impl ApiState {
             Arc::new(snapshot),
             observed_index,
             PortfolioClaimGraph::Absent,
+            Weak::new(),
         );
         let prev = {
             let mut guard = self.inner.portfolio.write();
@@ -1621,7 +1835,7 @@ impl ApiState {
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
             });
-        let next = (Arc::new(snapshot), observed_index, graph);
+        let next = (Arc::new(snapshot), observed_index, graph, Weak::new());
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1683,6 +1897,41 @@ impl ApiState {
         Arc::clone(&guard.0)
     }
 
+    /// A weak handle in the same publication as the snapshot prevents stale body reuse.
+    pub(crate) fn portfolio_for_response(&self) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>) {
+        let (snapshot, body) = {
+            let guard = self.inner.portfolio.read();
+            (Arc::clone(&guard.0), guard.3.upgrade())
+        };
+        (
+            snapshot,
+            body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
+        )
+    }
+
+    /// Encoding runs outside the lock. A concurrent update or another reader may
+    /// have won the race, so check the publication again before sharing its JSON.
+    pub(crate) fn share_portfolio_json(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let body = Arc::new(Bytes::from(json));
+        let existing = {
+            let mut guard = self.inner.portfolio.write();
+            if Arc::ptr_eq(snapshot, &guard.0) {
+                let existing = guard.3.upgrade();
+                if existing.is_none() {
+                    guard.3 = Arc::downgrade(&body);
+                }
+                existing
+            } else {
+                None
+            }
+        };
+        Bytes::from_owner(PortfolioBody(existing.unwrap_or(body)))
+    }
+
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
     /// pre-validated backing accounting [`hpm_accounting::ValidatedClaimGraph`].
     #[must_use]
@@ -1708,6 +1957,39 @@ impl ApiState {
     ) -> (Arc<PortfolioSnapshotDto>, PortfolioClaimGraph) {
         let guard = self.inner.portfolio.read();
         (Arc::clone(&guard.0), guard.2.share())
+    }
+
+    /// Only upgrade the handle under the lock. Matching and serialization can run concurrently.
+    pub(crate) fn active_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<&str>,
+    ) -> Option<Bytes> {
+        let active = self.inner.filtered_portfolio.lock().upgrade()?;
+        (active.chain == chain
+            && active.protocol.as_deref() == protocol
+            && active.snapshot.ptr_eq(&Arc::downgrade(snapshot)))
+        .then(|| Bytes::from_owner(FilteredBody(active)))
+    }
+
+    /// Concurrent misses may publish independently. A late writer can only match its own snapshot.
+    pub(crate) fn share_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<String>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let active = Arc::new(FilteredPortfolio {
+            snapshot: Arc::downgrade(snapshot),
+            chain,
+            protocol,
+            json,
+        });
+        let mut slot = Arc::downgrade(&active);
+        core::mem::swap(&mut *self.inner.filtered_portfolio.lock(), &mut slot);
+        Bytes::from_owner(FilteredBody(active))
     }
 
     /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
@@ -1747,6 +2029,45 @@ impl ApiState {
         &self,
     ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
         Arc::clone(&self.inner.saga_readiness_flight).try_lock_owned()
+    }
+
+    #[must_use]
+    pub(crate) fn cached_saga_detail(&self, epoch: u64, saga_id: B256) -> Option<SagaRecordDto> {
+        let guard = self.inner.saga_details.read();
+        if guard.epoch != epoch {
+            return None;
+        }
+        guard
+            .records
+            .iter()
+            .find(|record| record.saga_id == saga_id)
+            .map(SagaRecordDto::from_bridge)
+    }
+
+    pub(crate) fn remember_saga_detail(&self, epoch: u64, mut record: SagaRecord) {
+        const CAPACITY: usize = 8;
+        // This free-form string is not part of SagaRecordDto. Drop it outside the lock.
+        record.status_note = None;
+        let mut guard = self.inner.saga_details.write();
+        // Recheck under the lock so a delayed worker cannot displace newer results.
+        if self
+            .runtime()
+            .saga_store()
+            .is_none_or(|store| store.write_epoch() != epoch)
+        {
+            return;
+        }
+        if epoch != guard.epoch {
+            guard.records.clear();
+            guard.epoch = epoch;
+        }
+        if guard.records.iter().any(|r| r.saga_id == record.saga_id) {
+            return;
+        }
+        if guard.records.len() == CAPACITY {
+            let _ = guard.records.pop_front();
+        }
+        guard.records.push_back(record);
     }
 
     /// Looks up a cached pre-serialized `GET /v1/sagas` JSON payload matching `epoch`.
@@ -2679,6 +3000,45 @@ mod tests {
         ApiState::from_workspace(&root, ApiConfig::default(), rt_cfg).expect("build test ApiState")
     }
 
+    #[test]
+    fn filtered_body_expires_with_last_slice_and_does_not_pin_a_replaced_snapshot() {
+        let state = test_api_state();
+        let snapshot = state.portfolio();
+        let chain = Some(Chain::Base);
+        let body = state.share_filtered_portfolio(&snapshot, chain, None, vec![1, 2, 3]);
+        let tail = body.slice(1..);
+        drop(body);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_some()
+        );
+        assert!(
+            test_api_state()
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+        drop(tail);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+
+        // Simulate an old request finishing serialization after a replacement.
+        let old = Arc::downgrade(&snapshot);
+        state.set_portfolio((*snapshot).clone());
+        let late = state.share_filtered_portfolio(&snapshot, chain, None, vec![4]);
+        drop(snapshot);
+        assert!(old.upgrade().is_none());
+        assert!(
+            state
+                .active_filtered_portfolio(&state.portfolio(), chain, None)
+                .is_none()
+        );
+        assert_eq!(late.as_ref(), &[4]);
+    }
+
     fn loopback_cfg(chain: Chain, port: u16) -> ErpcConfig {
         let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("parse loopback url");
         ErpcConfig::from_endpoints(
@@ -2687,6 +3047,41 @@ mod tests {
             PathValidationMode::AllowLocalForkPath,
         )
         .expect("loopback erpc config")
+    }
+
+    #[test]
+    fn unfiltered_json_lives_only_while_a_reader_holds_that_publication() {
+        let state = test_api_state();
+        let (snapshot, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let first = state.share_portfolio_json(&snapshot, vec![1, 2, 3]);
+        let slice = first.slice(..2);
+        drop(first);
+        let (_, active) = state.portfolio_for_response();
+        let active = active.expect("a slice retains the complete body");
+        assert_eq!(active.as_ptr(), slice.as_ptr());
+        assert_eq!(active.as_ref(), &[1, 2, 3]);
+        drop(active);
+        drop(slice);
+        assert!(state.portfolio_for_response().1.is_none());
+
+        let old = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        state.set_portfolio((*snapshot).clone());
+        let (current, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let fresh = state.share_portfolio_json(&current, vec![6]);
+        let late = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        assert_eq!(late, old);
+        let other = state.share_portfolio_json(&current, vec![6]);
+        assert_eq!(fresh.as_ptr(), other.as_ptr());
+        assert_eq!(
+            state
+                .portfolio_for_response()
+                .1
+                .expect("fresh body")
+                .as_ptr(),
+            fresh.as_ptr()
+        );
     }
 
     fn mk_header(
@@ -3330,12 +3725,124 @@ mod compile_cache_tests {
         Arc::new(CachedCompileArtifact {
             program: None,
             has_diagnostics,
+            replayable_failure: false,
             diff_response: None,
             check_result: None,
             response_no_miette_json,
             base_bytes: source_len.saturating_add(json_len),
             response_miette_json,
         })
+    }
+
+    fn read_artifact(bindings_bytes: usize) -> (Arc<CachedCompileArtifact>, usize) {
+        use hpm_domain::{AvailabilityProvenance, BoundaryId, Stage};
+        use hpm_execution_ir::{ActionGraph, IrType};
+
+        let source = r#"
+workspace "cache" { schema_version = "1.0.0" }
+input "unbound" { type = "uint256" }
+contract "oracle" {
+  chain = "base"
+  address = "0x3333333333333333333333333333333333333333"
+  runtime_bytecode = "0x608060405200"
+  signatures = ["preview(uint256 amount) view returns (uint256)"]
+}
+read "price" {
+  chain = "base"
+  call = oracle::preview(1)
+}
+"#;
+        let mut outcome = compile_str("test.hcl", source, None, &CompileOptions::default());
+        let program = outcome.program.as_mut().expect("valid read");
+        let mut node = program
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.provenance.has_snapshots())
+            .cloned()
+            .expect("read snapshot");
+        node.provenance = node.provenance.with_boundary(BoundaryId(7));
+        let mut graph = ActionGraph::new();
+        let id = graph.push_node(node).expect("node");
+        // Empty vectors with spare capacity still own the entire allocation.
+        let provenance = AvailabilityProvenance {
+            snapshot_ids: Vec::with_capacity(17),
+            boundary_ids: Vec::with_capacity(23),
+            in_tx_batch: None,
+        };
+        graph
+            .push_value_with_provenance(id, IrType::Uint256, Stage::Const, provenance)
+            .expect("value");
+        program.ir.graph = graph;
+        let response = CompileResponse::from_outcome(&outcome, source, None);
+        let prior = size_of::<CachedCompileArtifact>()
+            + size_of::<CompileCacheKey>()
+            + source.len()
+            + bindings_bytes
+            + estimate_compile_response_dto_bytes(&response)
+            + estimate_program_without_provenance(outcome.program.as_ref().expect("read"));
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+            outcome,
+            "test.hcl",
+            source,
+            bindings_bytes,
+            MietteRenderMode::Disabled,
+        ));
+        let prior = prior + artifact.check_result.as_ref().expect("frame").len();
+        (artifact, prior)
+    }
+
+    #[test]
+    fn compile_cache_charges_provenance_capacity_on_nodes_and_values() {
+        use hpm_domain::{BoundaryId, SnapshotId};
+
+        let (artifact, prior) = read_artifact(0);
+        let program = artifact.program.as_ref().expect("typed inputs");
+        let graph = &program.ir.graph;
+        let node = &graph.nodes().first().expect("node").provenance;
+        let value = &graph.values().first().expect("value").provenance;
+        let provenance = (node.snapshot_ids.capacity() + value.snapshot_ids.capacity())
+            * size_of::<SnapshotId>()
+            + (node.boundary_ids.capacity() + value.boundary_ids.capacity())
+                * size_of::<BoundaryId>();
+        assert_eq!(artifact.base_bytes, prior + provenance);
+        let room = MAX_COMPILE_CACHE_ENTRY_BYTES - prior;
+        let full = read_artifact(room - provenance).0;
+        assert_eq!(full.accounted_bytes(), MAX_COMPILE_CACHE_ENTRY_BYTES);
+        assert!(full.plan_program().is_some());
+
+        let compact = read_artifact(room - provenance + 1).0;
+        assert!(compact.plan_program().is_none());
+        assert!(compact.accounted_bytes() < MAX_COMPILE_CACHE_ENTRY_BYTES);
+        let mut cache = BoundedCompileCache::new(
+            1,
+            MAX_COMPILE_CACHE_ENTRY_BYTES,
+            MAX_COMPILE_CACHE_TOTAL_BYTES,
+        );
+        let key = CompileCacheKey([1; 32]);
+        assert!(
+            !cache.insert(key, read_artifact(room + 1).0).0,
+            "already oversized before charging provenance"
+        );
+
+        // If the old charge was exactly at the cap, neither eager nor lazy rendering
+        // may consume the space released by dropping the typed inputs.
+        let rendered = Bytes::from_static(b"{}");
+        let eager = read_artifact(room).0;
+        assert!(eager.has_diagnostics);
+        assert_eq!(eager.set_miette_json_once(rendered.clone()), rendered.len());
+        assert!(!cache.insert(key, eager).0);
+        assert!(cache.insert(key, read_artifact(room).0).0);
+        let (reply, _) = cache.attach_miette_json(&key, rendered.clone());
+        assert_eq!(reply, rendered);
+        assert!(
+            cache
+                .get(&key)
+                .expect("entry")
+                .miette_json_bytes()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3353,7 +3860,7 @@ mod compile_cache_tests {
             MietteRenderMode::Disabled,
         ));
         assert!(artifact.program.is_none() && artifact.diff_response.is_none());
-        let frame = artifact.check_result.as_ref().expect("check result");
+        let frame = artifact.check_frame().expect("check result");
         let body = &artifact.response_no_miette_json;
         assert!(frame.as_bytes().as_ptr_range().contains(&body.as_ptr()));
         assert_eq!(body.as_ref(), serde_json::to_vec(&response).expect("body"));
@@ -3378,6 +3885,50 @@ mod compile_cache_tests {
         assert!(cache.get(&first).is_none());
         assert!(cache.get(&second).is_some());
         assert_eq!(cache.total_bytes, budget);
+    }
+
+    #[test]
+    fn failed_compile_replays_only_exact_small_diagnostics_from_the_shared_body() {
+        let artifact = |source: &str, message: &str| {
+            let path = "bad.hcl";
+            let mut outcome = compile_str(path, source, None, &CompileOptions::default());
+            assert!(outcome.diagnostics.has_errors());
+            outcome
+                .diagnostics
+                .push(Diagnostic::new(hpm_domain::DiagCode::E1003, message));
+            CachedCompileArtifact::from_outcome(
+                outcome,
+                path,
+                source,
+                0,
+                MietteRenderMode::Disabled,
+            )
+        };
+        let source = r#"posiiton "café" {}"#;
+        let mut expected =
+            compile_str("bad.hcl", source, None, &CompileOptions::default()).diagnostics;
+        expected.push(Diagnostic::new(hpm_domain::DiagCode::E1003, "more detail"));
+        assert_eq!(
+            artifact(source, "more detail").failure_diagnostics(),
+            Some(expected.diagnostics)
+        );
+        assert!(
+            artifact(source, "Bearer synthetic_value_that_needs_redaction")
+                .failure_diagnostics()
+                .is_none()
+        );
+        assert!(
+            artifact(source, &"x".repeat(16 * 1024))
+                .failure_diagnostics()
+                .is_none()
+        );
+        for token in ["use", "module"] {
+            assert!(
+                artifact(&format!("{source}\n# {token}"), "more detail")
+                    .failure_diagnostics()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

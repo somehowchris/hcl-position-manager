@@ -458,6 +458,7 @@ pub fn validate_shape(shape: &AbiShape) -> Result<(), AbiShapeError> {
 }
 
 /// Checks a parameter or output list: a tuple, possibly empty, of valid shapes.
+#[cfg(test)]
 fn validate_sequence(shape: &AbiShape) -> Result<&[(Option<String>, AbiShape)], AbiShapeError> {
     let AbiShape::Tuple(components) = shape else {
         return Err(AbiShapeError::InvalidShape(ShapeDefect::NotASequence));
@@ -502,27 +503,103 @@ pub const fn output_value_shape(outputs: &AbiShape) -> &AbiShape {
 /// [`AbiShapeError::Decode`] if the data does not decode canonically or a value is wider than
 /// its type.
 pub fn decode_outputs(data: &[u8], outputs: &AbiShape) -> Result<AbiValue, AbiShapeError> {
-    let components = validate_sequence(outputs)?;
+    let AbiShape::Tuple(components) = outputs else {
+        return Err(AbiShapeError::InvalidShape(ShapeDefect::NotASequence));
+    };
     let undecodable = || AbiShapeError::Decode {
         ty: type_name(outputs),
     };
-    if let [(_, only)] = components {
-        let (value, consumed) = if is_dynamic(only) {
+    // Zero-plan fast paths for single static scalar, single static-scalar array, and flat static-scalar tuples.
+    if let [(_, only)] = components.as_slice() {
+        if let Some(scalar) = static_scalar_of(only) {
+            validate_shape(only)?;
+            let word = (data.len() == WORD)
+                .then(|| data.first_chunk::<WORD>())
+                .flatten()
+                .ok_or_else(undecodable)?;
+            return decode_static_scalar_word(scalar, word).ok_or_else(undecodable);
+        }
+        if let AbiShape::Array(element) = only
+            && let Some(scalar) = static_scalar_of(element)
+        {
+            validate_shape(element)?;
+            let header = data.get(..64).ok_or_else(undecodable)?;
+            if word_at(header, 0) != Some(WORD) {
+                return Err(undecodable());
+            }
+            let count = word_at(header, WORD).ok_or_else(undecodable)?;
+            let body_len = count.checked_mul(WORD).ok_or_else(undecodable)?;
+            if 64_usize.checked_add(body_len) != Some(data.len()) {
+                return Err(undecodable());
+            }
+            let (words, rem) = data.get(64..).ok_or_else(undecodable)?.as_chunks::<WORD>();
+            if !rem.is_empty() || words.len() != count {
+                return Err(undecodable());
+            }
+            return decode_static_scalar_words(scalar, words)
+                .map(AbiValue::Array)
+                .ok_or_else(undecodable);
+        }
+    } else if components
+        .iter()
+        .all(|(_, c)| static_scalar_of(c).is_some())
+    {
+        components.iter().try_for_each(|(_, c)| validate_shape(c))?;
+        let total = components.len().checked_mul(WORD).ok_or_else(undecodable)?;
+        if data.len() != total {
+            return Err(undecodable());
+        }
+        let (words, rem) = data.as_chunks::<WORD>();
+        if !rem.is_empty() || words.len() != components.len() {
+            return Err(undecodable());
+        }
+        let mut values = Vec::with_capacity(components.len());
+        for ((name, component), word) in components.iter().zip(words) {
+            let scalar = static_scalar_of(component).ok_or_else(undecodable)?;
+            let value = decode_static_scalar_word(scalar, word).ok_or_else(undecodable)?;
+            values.push((name.as_deref().map(String::from), value));
+        }
+        return Ok(AbiValue::Tuple(values));
+    }
+
+    let plan = ShapePlan::compile_sequence(components)?;
+    if components.len() == 1 {
+        let PlanKind::Tuple { start, .. } = plan.node(0).ok_or_else(undecodable)?.kind else {
+            return Err(undecodable());
+        };
+        let Some(&child) = plan.children_slice(start, 1).first() else {
+            return Err(undecodable());
+        };
+        let Some(child_node) = plan.node(child.node) else {
+            return Err(undecodable());
+        };
+        let (value, consumed) = if child_node.is_dynamic {
             if word_at(data, 0) != Some(WORD) {
                 return Err(undecodable());
             }
-            let (value, tail_len) = decode_dynamic(only, data, WORD).ok_or_else(undecodable)?;
+            let (value, tail_len) =
+                decode_plan_dynamic(&plan, child.node, data, WORD).ok_or_else(undecodable)?;
             let total = WORD.checked_add(tail_len).ok_or_else(undecodable)?;
             (value, total)
         } else {
-            decode_static(only, data, 0).ok_or_else(undecodable)?
+            let expected = child_node.static_size.ok_or_else(undecodable)?;
+            if data.len() != expected {
+                return Err(undecodable());
+            }
+            let (words, rem) = data.as_chunks::<WORD>();
+            if !rem.is_empty() {
+                return Err(undecodable());
+            }
+            let value =
+                decode_plan_static_words(&plan, child.node, words).ok_or_else(undecodable)?;
+            (value, expected)
         };
         if consumed != data.len() {
             return Err(undecodable());
         }
         return Ok(value);
     }
-    let (values, consumed) = decode_tuple_sequence(components, data, 0).ok_or_else(undecodable)?;
+    let (values, consumed) = decode_plan_tuple(&plan, 0, data, 0).ok_or_else(undecodable)?;
     if consumed != data.len() {
         return Err(undecodable());
     }
@@ -532,182 +609,408 @@ pub fn decode_outputs(data: &[u8], outputs: &AbiShape) -> Result<AbiValue, AbiSh
 /// Decoded named ABI tuple fields.
 type NamedAbiValues = Vec<(Option<String>, AbiValue)>;
 
-/// Decodes a canonical head/tail tuple sequence starting at `start` in `data`, returning the
-/// named field values and the total canonical byte length consumed.
-fn decode_tuple_sequence(
-    components: &[(Option<String>, AbiShape)],
-    data: &[u8],
-    start: usize,
-) -> Option<(NamedAbiValues, usize)> {
-    let mut heads = 0_usize;
-    let mut any_dynamic = false;
-    for (_, component) in components {
-        if is_dynamic(component) {
-            any_dynamic = true;
-            heads = heads.checked_add(WORD)?;
-        } else {
-            heads = heads.checked_add(static_size(component)?)?;
-        }
+#[inline]
+const fn static_scalar_of(shape: &AbiShape) -> Option<AbiScalar> {
+    match *shape {
+        AbiShape::Scalar(s) if !matches!(s, AbiScalar::Bytes | AbiScalar::String) => Some(s),
+        _ => None,
     }
-    if start.checked_add(heads)? > data.len() {
+}
+
+/// Zeroed 32-byte word for canonical zero-padding checks.
+const ZERO_WORD: [u8; WORD] = [0_u8; WORD];
+
+/// Views a 32-byte slice as four native-endian `u64` lanes for endian-independent bitwise masks.
+#[inline]
+const fn bytes_to_ne_u64x4(word: &[u8; WORD]) -> [u64; 4] {
+    let (chunks, _) = word.as_chunks::<8>();
+    match chunks {
+        [a, b, c, d] => [
+            u64::from_ne_bytes(*a),
+            u64::from_ne_bytes(*b),
+            u64::from_ne_bytes(*c),
+            u64::from_ne_bytes(*d),
+        ],
+        _ => [0; 4],
+    }
+}
+
+/// Returns a `U256` with the lowest `k` bits set to `1` and the upper `256 - k` bits `0`.
+#[inline]
+fn u256_low_bits_mask(k: usize) -> U256 {
+    let mut limbs = [0_u64; 4];
+    for (i, limb) in limbs.iter_mut().enumerate() {
+        let rem = k.saturating_sub(i.saturating_mul(64));
+        *limb = if rem >= 64 {
+            u64::MAX
+        } else if rem == 0 {
+            0
+        } else {
+            u64::MAX.wrapping_shr(u32::try_from(64_usize.saturating_sub(rem)).unwrap_or(0))
+        };
+    }
+    U256::from_limbs(limbs)
+}
+
+/// Native-endian lane mask whose bits are 1 in the forbidden high-padding bytes of `uint<bits>`.
+#[inline]
+fn uint_forbidden_mask_ne(bits: u16) -> [u64; 4] {
+    let mask = !u256_low_bits_mask(usize::from(bits));
+    bytes_to_ne_u64x4(&mask.to_be_bytes::<WORD>())
+}
+
+/// Native-endian lane mask covering the sign bit and all high-padding bits of `int<bits>` (`bits < 256`).
+#[inline]
+fn int_sign_pad_mask_ne(bits: u16) -> [u64; 4] {
+    let mask = !u256_low_bits_mask(usize::from(bits).saturating_sub(1));
+    bytes_to_ne_u64x4(&mask.to_be_bytes::<WORD>())
+}
+
+/// Native-endian lane mask covering the trailing zero-padding bytes of `bytes<len>` (`1 <= len <= 31`).
+#[inline]
+fn fixed_bytes_tail_mask_ne(len: u8) -> [u64; 4] {
+    let tail_bits = usize::from(MAX_FIXED_BYTES.saturating_sub(len)).saturating_mul(8);
+    let mask = u256_low_bits_mask(tail_bits);
+    bytes_to_ne_u64x4(&mask.to_be_bytes::<WORD>())
+}
+
+#[inline]
+fn word_top12_or(word: &[u8; WORD]) -> u64 {
+    let hi = word
+        .first_chunk::<8>()
+        .map_or(u64::MAX, |c| u64::from_ne_bytes(*c));
+    let lo = word
+        .get(8..12)
+        .and_then(|s| s.first_chunk::<4>())
+        .map_or(u32::MAX, |c| u32::from_ne_bytes(*c));
+    hi | u64::from(lo)
+}
+
+#[inline]
+fn word_tail20(word: &[u8; WORD]) -> [u8; 20] {
+    word.last_chunk::<20>().copied().unwrap_or([0_u8; 20])
+}
+
+#[inline]
+fn word_tail8_be(word: &[u8; WORD]) -> u64 {
+    word.last_chunk::<8>()
+        .map_or(u64::MAX, |c| u64::from_be_bytes(*c))
+}
+
+#[inline]
+fn word_as_usize(word: &[u8; WORD]) -> Option<usize> {
+    let [w0, w1, w2, _] = bytes_to_ne_u64x4(word);
+    if (w0 | w1 | w2) != 0 {
         return None;
     }
-    let mut values = Vec::with_capacity(components.len());
-    if !any_dynamic {
-        let mut cursor = start;
-        for (name, component) in components {
-            let (value, consumed) = decode_static(component, data, cursor)?;
-            cursor = cursor.checked_add(consumed)?;
-            values.push((name.as_deref().map(String::from), value));
-        }
-        return Some((values, heads));
-    }
-    let mut tail = heads;
-    let mut head = start;
-    for (name, component) in components {
-        let value = if is_dynamic(component) {
-            if word_at(data, head)? != tail {
-                return None;
-            }
-            let at = start.checked_add(tail)?;
-            let (value, consumed) = decode_dynamic(component, data, at)?;
-            tail = tail.checked_add(consumed)?;
-            head = head.checked_add(WORD)?;
-            value
-        } else {
-            let (value, consumed) = decode_static(component, data, head)?;
-            head = head.checked_add(consumed)?;
-            value
-        };
-        values.push((name.as_deref().map(String::from), value));
-    }
-    (start.checked_add(tail)? <= data.len()).then_some((values, tail))
+    usize::try_from(word_tail8_be(word)).ok()
 }
 
-/// Decodes a canonical static value at `at` in `data`, returning `(value, bytes_consumed)`.
-fn decode_static(shape: &AbiShape, data: &[u8], at: usize) -> Option<(AbiValue, usize)> {
-    match shape {
-        AbiShape::Scalar(scalar) => decode_static_scalar(*scalar, data, at).map(|val| (val, WORD)),
-        AbiShape::FixedArray(element, len) => {
-            let count = usize::from(*len);
-            let elem_size = static_size(element)?;
-            let total = count.checked_mul(elem_size)?;
-            if at.checked_add(total)? > data.len() {
-                return None;
-            }
-            let mut items = Vec::with_capacity(count);
-            let mut cursor = at;
-            for _ in 0..count {
-                let (item, consumed) = decode_static(element, data, cursor)?;
-                cursor = cursor.checked_add(consumed)?;
-                items.push(item);
-            }
-            Some((AbiValue::Array(items), total))
-        }
-        AbiShape::Tuple(components) => {
-            let total = static_size(shape)?;
-            if at.checked_add(total)? > data.len() {
-                return None;
-            }
-            let mut values = Vec::with_capacity(components.len());
-            let mut cursor = at;
-            for (name, component) in components {
-                let (val, consumed) = decode_static(component, data, cursor)?;
-                cursor = cursor.checked_add(consumed)?;
-                values.push((name.as_deref().map(String::from), val));
-            }
-            Some((AbiValue::Tuple(values), total))
-        }
-        AbiShape::Array(_) => None,
-    }
+#[inline]
+fn word_slice_at(data: &[u8], at: usize) -> Option<&[u8; WORD]> {
+    data.get(at..at.checked_add(WORD)?)?.first_chunk::<WORD>()
 }
 
-/// Decodes one canonical 32-byte static scalar word at `at` in `data`.
-fn decode_static_scalar(scalar: AbiScalar, data: &[u8], at: usize) -> Option<AbiValue> {
-    let word = data.get(at..at.checked_add(WORD)?)?;
+/// Decodes one canonical 32-byte static scalar word using register-wide padding checks.
+#[inline]
+fn decode_static_scalar_word(scalar: AbiScalar, word: &[u8; WORD]) -> Option<AbiValue> {
     match scalar {
         AbiScalar::Bool => {
-            let pad = word.get(..31)?;
-            let &last = word.get(31)?;
-            if pad != [0_u8; 31] || last > 1 {
-                return None;
-            }
-            Some(AbiValue::Bool(last == 1))
+            let [w0, w1, w2, _] = bytes_to_ne_u64x4(word);
+            let tail = word_tail8_be(word);
+            ((w0 | w1 | w2) == 0 && tail <= 1).then_some(AbiValue::Bool(tail == 1))
         }
         AbiScalar::Address => {
-            let pad = word.get(..12)?;
-            let raw = word.get(12..WORD)?;
-            if pad != [0_u8; 12] {
-                return None;
-            }
-            Some(AbiValue::Address(Address::from_slice(raw)))
+            (word_top12_or(word) == 0).then(|| AbiValue::Address(Address::from(word_tail20(word))))
         }
         AbiScalar::Uint(bits) => {
-            if bits < MAX_INT_BITS {
-                let byte_width = usize::from(bits).checked_div(8)?;
-                let pad_len = WORD.checked_sub(byte_width)?;
-                if !word.get(..pad_len)?.iter().all(|&b| b == 0) {
-                    return None;
-                }
-            }
-            Some(AbiValue::Uint(U256::from_be_slice(word), bits))
-        }
-        AbiScalar::Int(bits) => {
-            if bits < MAX_INT_BITS {
-                let byte_width = usize::from(bits).checked_div(8)?;
-                let pad_len = WORD.checked_sub(byte_width)?;
-                let &sign_byte = word.get(pad_len)?;
-                let expected_pad = if sign_byte & 0x80 != 0 {
-                    0xff_u8
-                } else {
-                    0x00_u8
-                };
-                if !word.get(..pad_len)?.iter().all(|&b| b == expected_pad) {
-                    return None;
-                }
-            }
-            Some(AbiValue::Int(
-                I256::from_raw(U256::from_be_slice(word)),
-                bits,
-            ))
-        }
-        AbiScalar::FixedBytes(len) => {
-            if len < MAX_FIXED_BYTES && !word.get(usize::from(len)..)?.iter().all(|&b| b == 0) {
+            let value = U256::from_be_bytes(*word);
+            if bits < MAX_INT_BITS && value.bit_len() > usize::from(bits) {
                 return None;
             }
-            Some(AbiValue::FixedBytes(B256::from_slice(word), len))
+            Some(AbiValue::Uint(value, bits))
+        }
+        AbiScalar::Int(bits) => {
+            let value = I256::from_raw(U256::from_be_bytes(*word));
+            if bits < MAX_INT_BITS && !fits_signed(value, bits) {
+                return None;
+            }
+            Some(AbiValue::Int(value, bits))
+        }
+        AbiScalar::FixedBytes(len) => {
+            let raw = B256::from(*word);
+            if len < MAX_FIXED_BYTES && !tail_is_zero(&raw, len) {
+                return None;
+            }
+            Some(AbiValue::FixedBytes(raw, len))
         }
         AbiScalar::Bytes | AbiScalar::String => None,
     }
 }
 
-/// Decodes a canonical dynamic value at `at` in `data`, returning `(value, bytes_consumed)`.
-fn decode_dynamic(shape: &AbiShape, data: &[u8], at: usize) -> Option<(AbiValue, usize)> {
-    match shape {
-        AbiShape::Scalar(AbiScalar::Bytes) => {
+#[inline]
+fn all_words_masked_zero(words: &[[u8; WORD]], [m0, m1, m2, m3]: [u64; 4]) -> bool {
+    let mut bad = 0_u64;
+    for w in words {
+        let [w0, w1, w2, w3] = bytes_to_ne_u64x4(w);
+        bad |= (w0 & m0) | (w1 & m1) | (w2 & m2) | (w3 & m3);
+    }
+    bad == 0
+}
+
+/// Decodes a contiguous slice of canonical 32-byte static scalar words with the scalar dispatch
+/// and bitmask validation hoisted outside the loop so LLVM emits a branchless `TrustedLen` build.
+fn decode_static_scalar_words(scalar: AbiScalar, words: &[[u8; WORD]]) -> Option<Vec<AbiValue>> {
+    match scalar {
+        AbiScalar::Uint(bits) => {
+            if bits < MAX_INT_BITS && !all_words_masked_zero(words, uint_forbidden_mask_ne(bits)) {
+                return None;
+            }
+            Some(
+                words
+                    .iter()
+                    .map(|w| AbiValue::Uint(U256::from_be_bytes(*w), bits))
+                    .collect(),
+            )
+        }
+        AbiScalar::Int(bits) => {
+            if bits < MAX_INT_BITS {
+                let [m0, m1, m2, m3] = int_sign_pad_mask_ne(bits);
+                let mut bad = 0_u64;
+                for w in words {
+                    let [w0, w1, w2, w3] = bytes_to_ne_u64x4(w);
+                    let (x0, x1, x2, x3) = (w0 & m0, w1 & m1, w2 & m2, w3 & m3);
+                    let nz = (x0 | x1 | x2 | x3) != 0;
+                    let no = ((x0 ^ m0) | (x1 ^ m1) | (x2 ^ m2) | (x3 ^ m3)) != 0;
+                    bad |= u64::from(nz && no);
+                }
+                if bad != 0 {
+                    return None;
+                }
+            }
+            Some(
+                words
+                    .iter()
+                    .map(|w| AbiValue::Int(I256::from_raw(U256::from_be_bytes(*w)), bits))
+                    .collect(),
+            )
+        }
+        AbiScalar::Address => {
+            let mut bad = 0_u64;
+            for w in words {
+                bad |= word_top12_or(w);
+            }
+            (bad == 0).then(|| {
+                words
+                    .iter()
+                    .map(|w| AbiValue::Address(Address::from(word_tail20(w))))
+                    .collect()
+            })
+        }
+        AbiScalar::Bool => {
+            let mut bad = 0_u64;
+            for w in words {
+                let [w0, w1, w2, _] = bytes_to_ne_u64x4(w);
+                bad |= w0 | w1 | w2 | u64::from(word_tail8_be(w) > 1);
+            }
+            (bad == 0).then(|| {
+                words
+                    .iter()
+                    .map(|w| AbiValue::Bool(w.last().copied() == Some(1)))
+                    .collect()
+            })
+        }
+        AbiScalar::FixedBytes(len) => {
+            if len < MAX_FIXED_BYTES && !all_words_masked_zero(words, fixed_bytes_tail_mask_ne(len))
+            {
+                return None;
+            }
+            Some(
+                words
+                    .iter()
+                    .map(|w| AbiValue::FixedBytes(B256::from(*w), len))
+                    .collect(),
+            )
+        }
+        AbiScalar::Bytes | AbiScalar::String => None,
+    }
+}
+
+/// Decodes a canonical static value from its pre-sliced 32-byte words using a compiled `ShapePlan`.
+fn decode_plan_static_words(
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    words: &[[u8; WORD]],
+) -> Option<AbiValue> {
+    let node = plan.node(node_id)?;
+    match node.kind {
+        PlanKind::Scalar(scalar) => {
+            let [word] = words else {
+                return None;
+            };
+            decode_static_scalar_word(scalar, word)
+        }
+        PlanKind::FixedArray { elem, len } => {
+            let count = usize::from(len);
+            let elem_node = plan.node(elem)?;
+            if let PlanKind::Scalar(scalar) = elem_node.kind {
+                if words.len() != count {
+                    return None;
+                }
+                return decode_static_scalar_words(scalar, words).map(AbiValue::Array);
+            }
+            let elem_words = elem_node.static_size?.checked_div(WORD)?;
+            if words.len() != count.checked_mul(elem_words)? || elem_words == 0 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count);
+            for chunk in words.chunks_exact(elem_words) {
+                items.push(decode_plan_static_words(plan, elem, chunk)?);
+            }
+            Some(AbiValue::Array(items))
+        }
+        PlanKind::Tuple { start, len, .. } => {
+            decode_plan_static_tuple_words(plan, start, len, words).map(AbiValue::Tuple)
+        }
+        PlanKind::Array { .. } => None,
+    }
+}
+
+/// Decodes a static tuple from its pre-sliced 32-byte words without recursive shape traversal.
+fn decode_plan_static_tuple_words(
+    plan: &ShapePlan<'_>,
+    start: usize,
+    len: usize,
+    words: &[[u8; WORD]],
+) -> Option<NamedAbiValues> {
+    let children = plan.children_slice(start, len);
+    let mut values = Vec::with_capacity(children.len());
+    let mut cursor = 0_usize;
+    for child in children {
+        let child_node = plan.node(child.node)?;
+        let value = match child_node.kind {
+            PlanKind::Scalar(scalar) => {
+                let word = words.get(cursor)?;
+                cursor = cursor.checked_add(1)?;
+                decode_static_scalar_word(scalar, word)?
+            }
+            PlanKind::FixedArray { .. } | PlanKind::Tuple { .. } => {
+                let total_words = child_node.static_size?.checked_div(WORD)?;
+                let end = cursor.checked_add(total_words)?;
+                let slice = words.get(cursor..end)?;
+                cursor = end;
+                decode_plan_static_words(plan, child.node, slice)?
+            }
+            PlanKind::Array { .. } => return None,
+        };
+        values.push((child.name.map(String::from), value));
+    }
+    (cursor == words.len()).then_some(values)
+}
+
+/// Decodes a canonical head/tail tuple sequence starting at `start` in `data`, returning the
+/// named field values and the total canonical byte length consumed.
+fn decode_plan_tuple(
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    data: &[u8],
+    start: usize,
+) -> Option<(NamedAbiValues, usize)> {
+    let PlanKind::Tuple {
+        start: child_start,
+        len,
+        heads_len,
+        any_dynamic,
+        ..
+    } = plan.node(node_id)?.kind
+    else {
+        return None;
+    };
+    let heads = heads_len?;
+    let heads_end = start.checked_add(heads)?;
+    if heads_end > data.len() {
+        return None;
+    }
+    if !any_dynamic {
+        let body = data.get(start..heads_end)?;
+        let (words, rem) = body.as_chunks::<WORD>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let values = decode_plan_static_tuple_words(plan, child_start, len, words)?;
+        return Some((values, heads));
+    }
+    let children = plan.children_slice(child_start, len);
+    let mut values = Vec::with_capacity(children.len());
+    let mut tail = heads;
+    let mut head = start;
+    for child in children {
+        let child_node = plan.node(child.node)?;
+        let value = if child_node.is_dynamic {
+            if word_at(data, head)? != tail {
+                return None;
+            }
+            let at = start.checked_add(tail)?;
+            let (value, consumed) = decode_plan_dynamic(plan, child.node, data, at)?;
+            tail = tail.checked_add(consumed)?;
+            head = head.checked_add(WORD)?;
+            value
+        } else if let PlanKind::Scalar(scalar) = child_node.kind {
+            let word = word_slice_at(data, head)?;
+            head = head.checked_add(WORD)?;
+            decode_static_scalar_word(scalar, word)?
+        } else {
+            let sz = child_node.static_size?;
+            let end = head.checked_add(sz)?;
+            let slice = data.get(head..end)?;
+            let (words, rem) = slice.as_chunks::<WORD>();
+            if !rem.is_empty() {
+                return None;
+            }
+            head = end;
+            decode_plan_static_words(plan, child.node, words)?
+        };
+        values.push((child.name.map(String::from), value));
+    }
+    (start.checked_add(tail)? <= data.len()).then_some((values, tail))
+}
+
+/// Decodes a canonical dynamic value at `at` in `data` using a compiled `ShapePlan`.
+fn decode_plan_dynamic(
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    data: &[u8],
+    at: usize,
+) -> Option<(AbiValue, usize)> {
+    let node = plan.node(node_id)?;
+    match node.kind {
+        PlanKind::Scalar(AbiScalar::Bytes) => {
             let (payload, total) = decode_dynamic_bytes_slice(data, at)?;
             Some((AbiValue::Bytes(Bytes::copy_from_slice(payload)), total))
         }
-        AbiShape::Scalar(AbiScalar::String) => {
+        PlanKind::Scalar(AbiScalar::String) => {
             let (payload, total) = decode_dynamic_bytes_slice(data, at)?;
             let text = std::str::from_utf8(payload).ok()?;
             Some((AbiValue::Text(String::from(text)), total))
         }
-        AbiShape::Array(element) => {
+        PlanKind::Array { elem } => {
             let count = word_at(data, at)?;
             let body = at.checked_add(WORD)?;
-            let (items, consumed) = decode_array_body(element, count, data, body)?;
+            let (items, consumed) = decode_plan_array_body(plan, elem, count, data, body)?;
             Some((AbiValue::Array(items), WORD.checked_add(consumed)?))
         }
-        AbiShape::FixedArray(element, len) => {
-            let (items, consumed) = decode_array_body(element, usize::from(*len), data, at)?;
+        PlanKind::FixedArray { elem, len } => {
+            let (items, consumed) = decode_plan_array_body(plan, elem, usize::from(len), data, at)?;
             Some((AbiValue::Array(items), consumed))
         }
-        AbiShape::Tuple(components) => {
-            let (values, consumed) = decode_tuple_sequence(components, data, at)?;
+        PlanKind::Tuple { .. } => {
+            let (values, consumed) = decode_plan_tuple(plan, node_id, data, at)?;
             Some((AbiValue::Tuple(values), consumed))
         }
-        AbiShape::Scalar(_) => decode_static(shape, data, at),
+        PlanKind::Scalar(scalar) => {
+            let word = word_slice_at(data, at)?;
+            decode_static_scalar_word(scalar, word).map(|v| (v, WORD))
+        }
     }
 }
 
@@ -721,39 +1024,50 @@ fn decode_dynamic_bytes_slice(data: &[u8], at: usize) -> Option<(&[u8], usize)> 
     let padded_end = at.checked_add(total)?;
     let payload = data.get(payload_start..payload_end)?;
     let padding = data.get(payload_end..padded_end)?;
-    if !padding.iter().all(|&b| b == 0) {
+    if ZERO_WORD.get(..padding.len()) != Some(padding) {
         return None;
     }
     Some((payload, total))
 }
 
-/// Decodes `count` elements of `element` starting at `start` (without any leading length word).
-fn decode_array_body(
-    element: &AbiShape,
+/// Decodes `count` elements of `elem_id` starting at `start` (without any leading length word).
+fn decode_plan_array_body(
+    plan: &ShapePlan<'_>,
+    elem_id: usize,
     count: usize,
     data: &[u8],
     start: usize,
 ) -> Option<(Vec<AbiValue>, usize)> {
-    let elem_dynamic = is_dynamic(element);
-    let elem_head = if elem_dynamic {
+    let elem_node = plan.node(elem_id)?;
+    let elem_head = if elem_node.is_dynamic {
         WORD
     } else {
-        static_size(element)?
+        elem_node.static_size?
     };
     let least = count.checked_mul(elem_head)?;
     if least > data.len().checked_sub(start)? || (least == 0 && count > 0) {
         return None;
     }
-    let mut items = Vec::with_capacity(count);
-    if !elem_dynamic {
-        let mut cursor = start;
-        for _ in 0..count {
-            let (item, consumed) = decode_static(element, data, cursor)?;
-            cursor = cursor.checked_add(consumed)?;
-            items.push(item);
+    if !elem_node.is_dynamic {
+        let body = data.get(start..start.checked_add(least)?)?;
+        let (words, rem) = body.as_chunks::<WORD>();
+        if !rem.is_empty() {
+            return None;
+        }
+        if let PlanKind::Scalar(scalar) = elem_node.kind {
+            return decode_static_scalar_words(scalar, words).map(|items| (items, least));
+        }
+        let elem_words = elem_head.checked_div(WORD)?;
+        if elem_words == 0 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(count);
+        for chunk in words.chunks_exact(elem_words) {
+            items.push(decode_plan_static_words(plan, elem_id, chunk)?);
         }
         return Some((items, least));
     }
+    let mut items = Vec::with_capacity(count);
     let mut tail = least;
     let mut head = start;
     for _ in 0..count {
@@ -761,7 +1075,7 @@ fn decode_array_body(
             return None;
         }
         let at = start.checked_add(tail)?;
-        let (item, consumed) = decode_dynamic(element, data, at)?;
+        let (item, consumed) = decode_plan_dynamic(plan, elem_id, data, at)?;
         tail = tail.checked_add(consumed)?;
         head = head.checked_add(WORD)?;
         items.push(item);
@@ -769,40 +1083,20 @@ fn decode_array_body(
     (start.checked_add(tail)? <= data.len()).then_some((items, tail))
 }
 
-/// Whether `shape` is encoded out of line (behind an offset).
-fn is_dynamic(shape: &AbiShape) -> bool {
-    match shape {
-        AbiShape::Scalar(scalar) => matches!(scalar, AbiScalar::Bytes | AbiScalar::String),
-        AbiShape::Array(_) => true,
-        AbiShape::FixedArray(element, _) => is_dynamic(element),
-        AbiShape::Tuple(components) => components
-            .iter()
-            .any(|(_, component)| is_dynamic(component)),
-    }
-}
-
-/// Bytes a static `shape` takes in place; `None` for a dynamic one.
-fn static_size(shape: &AbiShape) -> Option<usize> {
-    match shape {
-        AbiShape::Scalar(AbiScalar::Bytes | AbiScalar::String) | AbiShape::Array(_) => None,
-        AbiShape::Scalar(_) => Some(WORD),
-        AbiShape::FixedArray(element, len) => static_size(element)?.checked_mul(usize::from(*len)),
-        AbiShape::Tuple(components) => components
-            .iter()
-            .try_fold(0_usize, |total, (_, component)| {
-                total.checked_add(static_size(component)?)
-            }),
-    }
+#[cfg(test)]
+fn decode_tuple_sequence(
+    components: &[(Option<String>, AbiShape)],
+    data: &[u8],
+    start: usize,
+) -> Option<(NamedAbiValues, usize)> {
+    let plan = ShapePlan::compile_sequence(components).ok()?;
+    decode_plan_tuple(&plan, 0, data, start)
 }
 
 /// The word at `at` in `data` as a `usize`, if it is in range and fits.
+#[inline]
 fn word_at(data: &[u8], at: usize) -> Option<usize> {
-    let word = data.get(at..at.checked_add(WORD)?)?;
-    if word.get(..24)? != [0_u8; 24] {
-        return None;
-    }
-    let tail: [u8; 8] = word.get(24..WORD)?.try_into().ok()?;
-    usize::try_from(u64::from_be_bytes(tail)).ok()
+    word_as_usize(word_slice_at(data, at)?)
 }
 
 /// One step of a projection path.
@@ -997,6 +1291,10 @@ pub fn encode_call(
     if let Some(calldata) = try_encode_static_scalar_call(selector, args, params)? {
         return Ok(calldata);
     }
+    // Single-pass zero-plan fast path for a single dynamic array of static scalars.
+    if let Some(calldata) = try_encode_single_scalar_array_call(selector, args, params)? {
+        return Ok(calldata);
+    }
     let mut plan = ShapePlan::compile_sequence(params)?;
     let mut encoder = Encoder::default();
     if params.len() != args.len() {
@@ -1004,6 +1302,12 @@ pub fn encode_call(
             expected: params.len(),
             found: args.len(),
         }));
+    }
+    // Single-pass static-element array encoder (e.g., `tuple[]` of static structs) when every
+    // element is static and positional; falls back cleanly to the 2-pass encoder on any mismatch
+    // or out-of-order named tuple so diagnostics remain byte-for-byte identical.
+    if let Some(calldata) = try_encode_single_static_array_plan(selector, args, &plan) {
+        return Ok(calldata);
     }
     let mut orders = TupleOrderLog::default();
     let (body_size, any_dynamic) =
@@ -1024,6 +1328,301 @@ pub fn encode_call(
         write_plan_static_sequence(&mut calldata, 4, &plan, 0, args, &mut cursor);
     }
     Ok(Bytes::from(calldata))
+}
+
+/// Allocates a pre-zeroed calldata buffer for a single dynamic array argument (`selector`,
+/// head offset `32`, length `count`, and `count * elem_size` zeroed body bytes).
+fn alloc_single_array_calldata(
+    selector: [u8; 4],
+    count: usize,
+    elem_size: usize,
+) -> Option<Vec<u8>> {
+    let total_len = 68_usize.checked_add(count.checked_mul(elem_size)?)?;
+    let mut calldata = vec![0_u8; total_len];
+    if let Some(head) = calldata.get_mut(..4) {
+        head.copy_from_slice(&selector);
+    }
+    write_usize_word_at(&mut calldata, 4, WORD);
+    write_usize_word_at(&mut calldata, 36, count);
+    Some(calldata)
+}
+
+/// Single-pass zero-plan fast path for a single `T[]` parameter where `T` is a static scalar.
+fn try_encode_single_scalar_array_call(
+    selector: [u8; 4],
+    args: &[AbiValue],
+    params: &[(Option<String>, AbiShape)],
+) -> Result<Option<Bytes>, AbiShapeError> {
+    let [(_, AbiShape::Array(elem))] = params else {
+        return Ok(None);
+    };
+    let Some(scalar) = static_scalar_of(elem) else {
+        return Ok(None);
+    };
+    validate_shape(elem)?;
+    let [AbiValue::Array(items)] = args else {
+        return Ok(None);
+    };
+    let Some(mut calldata) = alloc_single_array_calldata(selector, items.len(), WORD) else {
+        return Ok(None);
+    };
+    let Some(body) = calldata.get_mut(68..) else {
+        return Ok(None);
+    };
+    let (slots, rem) = body.as_chunks_mut::<WORD>();
+    if !rem.is_empty()
+        || slots.len() != items.len()
+        || !write_validated_static_scalar_slots(slots, scalar, items)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Bytes::from(calldata)))
+}
+
+/// Validates and writes `items` as canonical 32-byte words of `scalar` into pre-zeroed `slots`
+/// in a single hoisted pass, returning `false` on any mismatch to fall back to `Encoder`.
+fn write_validated_static_scalar_slots(
+    slots: &mut [[u8; WORD]],
+    scalar: AbiScalar,
+    items: &[AbiValue],
+) -> bool {
+    match scalar {
+        AbiScalar::Uint(bits) => {
+            let max_bits = usize::from(bits);
+            for (item, slot) in items.iter().zip(slots) {
+                let AbiValue::Uint(word, _) = item else {
+                    return false;
+                };
+                if bits < MAX_INT_BITS && word.bit_len() > max_bits {
+                    return false;
+                }
+                *slot = word.to_be_bytes::<WORD>();
+            }
+            true
+        }
+        AbiScalar::Int(bits) => {
+            let mask = (bits < MAX_INT_BITS)
+                .then(|| !u256_low_bits_mask(usize::from(bits).saturating_sub(1)));
+            for (item, slot) in items.iter().zip(slots) {
+                let AbiValue::Int(word, _) = item else {
+                    return false;
+                };
+                let raw = word.into_raw();
+                if let Some(m) = mask {
+                    let masked = raw & m;
+                    if !masked.is_zero() && masked != m {
+                        return false;
+                    }
+                }
+                *slot = raw.to_be_bytes::<WORD>();
+            }
+            true
+        }
+        AbiScalar::Address => {
+            for (item, slot) in items.iter().zip(slots) {
+                let AbiValue::Address(addr) = item else {
+                    return false;
+                };
+                if let Some(tail) = slot.last_chunk_mut::<20>() {
+                    *tail = addr.0.0;
+                }
+            }
+            true
+        }
+        AbiScalar::Bool => {
+            for (item, slot) in items.iter().zip(slots) {
+                let AbiValue::Bool(flag) = item else {
+                    return false;
+                };
+                if let Some(last) = slot.last_mut() {
+                    *last = u8::from(*flag);
+                }
+            }
+            true
+        }
+        AbiScalar::FixedBytes(len) => {
+            let mask = (len < MAX_FIXED_BYTES).then(|| fixed_bytes_tail_mask_ne(len));
+            for (item, slot) in items.iter().zip(slots) {
+                let AbiValue::FixedBytes(word, vlen) = item else {
+                    return false;
+                };
+                if *vlen != len {
+                    return false;
+                }
+                if let Some([m0, m1, m2, m3]) = mask {
+                    let [w0, w1, w2, w3] = bytes_to_ne_u64x4(&word.0);
+                    if ((w0 & m0) | (w1 & m1) | (w2 & m2) | (w3 & m3)) != 0 {
+                        return false;
+                    }
+                }
+                *slot = word.0;
+            }
+            true
+        }
+        AbiScalar::Bytes | AbiScalar::String => false,
+    }
+}
+
+/// Single-pass encoder for a single `T[]` parameter where `T` is a static compound type (struct
+/// or fixed array). Returns `None` on any mismatch or reordered named tuple so the 2-pass encoder
+/// handles diagnostics and named permutations identically.
+fn try_encode_single_static_array_plan(
+    selector: [u8; 4],
+    args: &[AbiValue],
+    plan: &ShapePlan<'_>,
+) -> Option<Bytes> {
+    let [AbiValue::Array(items)] = args else {
+        return None;
+    };
+    let PlanKind::Tuple { start, len: 1, .. } = plan.node(0)?.kind else {
+        return None;
+    };
+    let &root_child = plan.children_slice(start, 1).first()?;
+    let PlanKind::Array { elem } = plan.node(root_child.node)?.kind else {
+        return None;
+    };
+    let elem_size = plan.node(elem)?.static_size?;
+    let elem_words = elem_size.checked_div(WORD)?;
+    if elem_words == 0 {
+        return None;
+    }
+    let mut calldata = alloc_single_array_calldata(selector, items.len(), elem_size)?;
+    let (slots, rem) = calldata.get_mut(68..)?.as_chunks_mut::<WORD>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for (item, chunk) in items.iter().zip(slots.chunks_exact_mut(elem_words)) {
+        if !write_validated_plan_static_slots(chunk, plan, elem, item) {
+            return None;
+        }
+    }
+    Some(Bytes::from(calldata))
+}
+
+#[inline]
+fn write_validated_static_scalar_slot(
+    slot: &mut [u8; WORD],
+    scalar: AbiScalar,
+    value: &AbiValue,
+) -> bool {
+    match (scalar, value) {
+        (AbiScalar::Uint(bits), AbiValue::Uint(word, _)) => {
+            if bits < MAX_INT_BITS && word.bit_len() > usize::from(bits) {
+                return false;
+            }
+            *slot = word.to_be_bytes::<WORD>();
+            true
+        }
+        (AbiScalar::Int(bits), AbiValue::Int(word, _)) => {
+            if bits < MAX_INT_BITS && !fits_signed(*word, bits) {
+                return false;
+            }
+            *slot = word.into_raw().to_be_bytes::<WORD>();
+            true
+        }
+        (AbiScalar::Address, AbiValue::Address(addr)) => {
+            if let Some(tail) = slot.last_chunk_mut::<20>() {
+                *tail = addr.0.0;
+            }
+            true
+        }
+        (AbiScalar::Bool, AbiValue::Bool(flag)) => {
+            if let Some(last) = slot.last_mut() {
+                *last = u8::from(*flag);
+            }
+            true
+        }
+        (AbiScalar::FixedBytes(len), AbiValue::FixedBytes(word, vlen)) => {
+            if *vlen != len || (len < MAX_FIXED_BYTES && !tail_is_zero(word, len)) {
+                return false;
+            }
+            *slot = word.0;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_validated_plan_static_slots(
+    slots: &mut [[u8; WORD]],
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    value: &AbiValue,
+) -> bool {
+    let Some(node) = plan.node(node_id) else {
+        return false;
+    };
+    match (node.kind, value) {
+        (PlanKind::Scalar(scalar), _) => {
+            let [slot] = slots else {
+                return false;
+            };
+            write_validated_static_scalar_slot(slot, scalar, value)
+        }
+        (PlanKind::FixedArray { elem, len }, AbiValue::Array(items)) => {
+            if items.len() != usize::from(len) {
+                return false;
+            }
+            let Some(elem_node) = plan.node(elem) else {
+                return false;
+            };
+            if let PlanKind::Scalar(scalar) = elem_node.kind {
+                return slots.len() == items.len()
+                    && write_validated_static_scalar_slots(slots, scalar, items);
+            }
+            let Some(elem_words) = elem_node.static_size.and_then(|s| s.checked_div(WORD)) else {
+                return false;
+            };
+            if elem_words == 0 || slots.len() != items.len().saturating_mul(elem_words) {
+                return false;
+            }
+            for (item, chunk) in items.iter().zip(slots.chunks_exact_mut(elem_words)) {
+                if !write_validated_plan_static_slots(chunk, plan, elem, item) {
+                    return false;
+                }
+            }
+            true
+        }
+        (PlanKind::Tuple { start, len, .. }, AbiValue::Tuple(fields)) => {
+            if fields.len() != len {
+                return false;
+            }
+            let children = plan.children_slice(start, len);
+            let mut all_unnamed = true;
+            let mut all_match_names = true;
+            let mut cursor = 0_usize;
+            for (child, (fname, field)) in children.iter().zip(fields) {
+                all_unnamed &= fname.is_none();
+                all_match_names &= fname.as_deref() == child.name;
+                let Some(child_node) = plan.node(child.node) else {
+                    return false;
+                };
+                if let PlanKind::Scalar(scalar) = child_node.kind {
+                    let Some(slot) = slots.get_mut(cursor) else {
+                        return false;
+                    };
+                    cursor = cursor.saturating_add(1);
+                    if !write_validated_static_scalar_slot(slot, scalar, field) {
+                        return false;
+                    }
+                } else {
+                    let Some(w) = child_node.static_size.and_then(|s| s.checked_div(WORD)) else {
+                        return false;
+                    };
+                    let end = cursor.saturating_add(w);
+                    let Some(sub) = slots.get_mut(cursor..end) else {
+                        return false;
+                    };
+                    cursor = end;
+                    if !write_validated_plan_static_slots(sub, plan, child.node, field) {
+                        return false;
+                    }
+                }
+            }
+            (all_unnamed || all_match_names) && cursor == slots.len()
+        }
+        _ => false,
+    }
 }
 
 /// Fast path for flat sequences of static scalars: validates shape defects first (preserving
@@ -2528,27 +3127,42 @@ fn write_plan_static_value(
 }
 
 /// Whether `value` is representable as `intN` with `bits = N` (a valid width).
+#[inline]
 fn fits_signed(value: I256, bits: u16) -> bool {
+    if bits == 0 {
+        return false;
+    }
     if bits >= MAX_INT_BITS {
         return true;
     }
-    let Some(half) = usize::from(bits)
-        .checked_sub(1)
-        .and_then(|shift| U256::from(1u8).checked_shl(shift))
-    else {
-        return false;
-    };
-    if value.is_negative() {
-        value.unsigned_abs() <= half
-    } else {
-        value.into_raw() < half
+    let raw = value.into_raw();
+    if bits <= 64 {
+        let &[l0, l1, l2, l3] = raw.as_limbs();
+        let hi_mask = u64::MAX.wrapping_shl(u32::from(bits).saturating_sub(1));
+        let masked = l0 & hi_mask;
+        return (masked == 0 && (l1 | l2 | l3) == 0)
+            || (masked == hi_mask && (l1 & l2 & l3) == u64::MAX);
     }
+    let mask = !u256_low_bits_mask(usize::from(bits).saturating_sub(1));
+    let masked = raw & mask;
+    masked.is_zero() || masked == mask
 }
 
 /// Whether every byte of `word` after the first `len` is zero.
+#[inline]
 fn tail_is_zero(word: &B256, len: u8) -> bool {
-    word.get(usize::from(len)..)
-        .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
+    if len > MAX_FIXED_BYTES {
+        return false;
+    }
+    if len == MAX_FIXED_BYTES {
+        return true;
+    }
+    if len == 0 {
+        return *word == B256::ZERO;
+    }
+    let [m0, m1, m2, m3] = fixed_bytes_tail_mask_ne(len);
+    let [w0, w1, w2, w3] = bytes_to_ne_u64x4(&word.0);
+    ((w0 & m0) | (w1 & m1) | (w2 & m2) | (w3 & m3)) == 0
 }
 
 #[cfg(test)]
@@ -4074,5 +4688,247 @@ mod tests {
             let reference = reference_decode_outputs(&mutated, &outputs);
             prop_assert_eq!(fast, reference);
         }
+    }
+
+    #[test]
+    fn bitmask_helpers_and_int_uint_array_fast_paths_match_reference() {
+        assert!(!fits_signed(I256::ZERO, 0));
+        assert!(fits_signed(I256::MIN, 256));
+        assert!(fits_signed(I256::MAX, 256));
+        assert!(!tail_is_zero(&B256::ZERO, 33));
+        assert!(tail_is_zero(&B256::ZERO, 0));
+        assert!(!tail_is_zero(&B256::repeat_byte(1), 0));
+        assert!(tail_is_zero(&B256::repeat_byte(0xff), 32));
+
+        for bits in (8_u16..=256).step_by(8) {
+            let max_u = u256_low_bits_mask(usize::from(bits));
+            let shape_u = AbiShape::Tuple(vec![(
+                None,
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::Uint(bits)))),
+            )]);
+            let vals_u = vec![
+                AbiValue::Uint(U256::ZERO, bits),
+                AbiValue::Uint(max_u, bits),
+            ];
+            let encoded = encode_call([1, 2, 3, 4], &[AbiValue::Array(vals_u.clone())], &shape_u)
+                .expect("encodes canonical uint[]");
+            let body_u = encoded.get(4..).expect("selector");
+            let decoded = decode_outputs(body_u, &shape_u).expect("decodes canonical uint[]");
+            assert_eq!(decoded, AbiValue::Array(vals_u));
+            assert_eq!(
+                reference_decode_outputs(body_u, &shape_u).expect("ref uint[]"),
+                decoded
+            );
+            if bits < 256 {
+                let overflow = max_u.saturating_add(U256::from(1_u8));
+                let err = encode_call(
+                    [1, 2, 3, 4],
+                    &[AbiValue::Array(vec![AbiValue::Uint(overflow, bits)])],
+                    &shape_u,
+                )
+                .expect_err("rejects uint overflow");
+                assert_eq!(err.diag_code(), DiagCode::E3101);
+                let mut dirty = body_u.to_vec();
+                if let Some(slot) = dirty.get_mut(64) {
+                    *slot |= 0x01;
+                }
+                assert_eq!(
+                    decode_outputs(&dirty, &shape_u).map_err(|e| e.diag_code()),
+                    Err(DiagCode::E3004)
+                );
+            }
+
+            let half_mask = u256_low_bits_mask(usize::from(bits).saturating_sub(1));
+            let max_pos = I256::from_raw(half_mask);
+            let min_neg = I256::from_raw(!half_mask);
+            assert!(fits_signed(max_pos, bits));
+            assert!(fits_signed(min_neg, bits));
+            let shape_i = AbiShape::Tuple(vec![(
+                None,
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::Int(bits)))),
+            )]);
+            let vals_i = vec![
+                AbiValue::Int(I256::ZERO, bits),
+                AbiValue::Int(I256::MINUS_ONE, bits),
+                AbiValue::Int(max_pos, bits),
+                AbiValue::Int(min_neg, bits),
+            ];
+            let enc_i = encode_call([5, 6, 7, 8], &[AbiValue::Array(vals_i.clone())], &shape_i)
+                .expect("encodes canonical int[]");
+            let body_i = enc_i.get(4..).expect("selector");
+            let dec_i = decode_outputs(body_i, &shape_i).expect("decodes canonical int[]");
+            assert_eq!(dec_i, AbiValue::Array(vals_i));
+            assert_eq!(
+                reference_decode_outputs(body_i, &shape_i).expect("ref int[]"),
+                dec_i
+            );
+            if bits < 256 {
+                let too_pos = I256::from_raw(max_pos.into_raw().saturating_add(U256::from(1_u8)));
+                let too_neg = I256::from_raw(min_neg.into_raw().saturating_sub(U256::from(1_u8)));
+                assert!(!fits_signed(too_pos, bits));
+                assert!(!fits_signed(too_neg, bits));
+                let err_i = encode_call(
+                    [5, 6, 7, 8],
+                    &[AbiValue::Array(vec![AbiValue::Int(too_pos, bits)])],
+                    &shape_i,
+                )
+                .expect_err("rejects int overflow");
+                assert_eq!(err_i.diag_code(), DiagCode::E3101);
+                let mut dirty_pos = body_i.to_vec();
+                if let Some(slot) = dirty_pos.get_mut(64) {
+                    *slot = 0x80;
+                }
+                assert_eq!(
+                    decode_outputs(&dirty_pos, &shape_i).map_err(|e| e.diag_code()),
+                    Err(DiagCode::E3004)
+                );
+                let mut dirty_neg = body_i.to_vec();
+                if let Some(slot) = dirty_neg.get_mut(96) {
+                    *slot = 0xfe;
+                }
+                assert_eq!(
+                    decode_outputs(&dirty_neg, &shape_i).map_err(|e| e.diag_code()),
+                    Err(DiagCode::E3004)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_bytes_array_fast_path_and_invalid_shape_precedence() {
+        for len in 1_u8..=32 {
+            let mut raw = [0_u8; 32];
+            for slot in raw.iter_mut().take(usize::from(len)) {
+                *slot = 0xab;
+            }
+            let shape_b = AbiShape::Tuple(vec![(
+                None,
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::FixedBytes(len)))),
+            )]);
+            let vals_b = vec![AbiValue::FixedBytes(B256::from(raw), len)];
+            let enc_b = encode_call([9, 9, 9, 9], &[AbiValue::Array(vals_b.clone())], &shape_b)
+                .expect("encodes bytesN[]");
+            let body_b = enc_b.get(4..).expect("selector");
+            assert_eq!(
+                decode_outputs(body_b, &shape_b).expect("decodes bytesN[]"),
+                AbiValue::Array(vals_b)
+            );
+            if len < 32 {
+                let mut dirty = body_b.to_vec();
+                if let Some(slot) = dirty.get_mut(95) {
+                    *slot = 0x01;
+                }
+                assert_eq!(
+                    decode_outputs(&dirty, &shape_b).map_err(|e| e.diag_code()),
+                    Err(DiagCode::E3004)
+                );
+            }
+        }
+
+        let bad_single = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Uint(7)))]);
+        assert_eq!(
+            decode_outputs(&[], &bad_single),
+            Err(AbiShapeError::InvalidShape(ShapeDefect::IntWidth(7)))
+        );
+        let bad_arr = AbiShape::Tuple(vec![(
+            None,
+            AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::FixedBytes(33)))),
+        )]);
+        assert_eq!(
+            decode_outputs(&[], &bad_arr),
+            Err(AbiShapeError::InvalidShape(ShapeDefect::FixedBytesWidth(
+                33
+            )))
+        );
+        assert_eq!(
+            encode_call([0; 4], &[], &bad_arr),
+            Err(AbiShapeError::InvalidShape(ShapeDefect::FixedBytesWidth(
+                33
+            )))
+        );
+        let bad_flat = AbiShape::Tuple(vec![
+            (None, AbiShape::Scalar(AbiScalar::Address)),
+            (None, AbiShape::Scalar(AbiScalar::Int(12))),
+        ]);
+        assert_eq!(
+            decode_outputs(&[], &bad_flat),
+            Err(AbiShapeError::InvalidShape(ShapeDefect::IntWidth(12)))
+        );
+    }
+
+    #[test]
+    fn static_struct_array_fast_path_mismatch_and_reordered_parity() {
+        let struct_shape = AbiShape::Tuple(vec![(
+            Some(String::from("items")),
+            AbiShape::Array(Box::new(AbiShape::Tuple(vec![
+                (
+                    Some(String::from("who")),
+                    AbiShape::Scalar(AbiScalar::Address),
+                ),
+                (
+                    Some(String::from("tick")),
+                    AbiShape::Scalar(AbiScalar::Int(24)),
+                ),
+                (
+                    Some(String::from("slots")),
+                    AbiShape::FixedArray(Box::new(AbiShape::Scalar(AbiScalar::Uint(16))), 2),
+                ),
+            ]))),
+        )]);
+        let bad_args = [AbiValue::Array(vec![
+            named(vec![
+                ("who", AbiValue::Address(HOLDER)),
+                (
+                    "tick",
+                    AbiValue::Int(I256::try_from(-10_i32).expect("i24"), 24),
+                ),
+                ("slots", AbiValue::Array(vec![uint(1, 16), uint(2, 16)])),
+            ]),
+            named(vec![
+                ("who", AbiValue::Address(TOKEN)),
+                (
+                    "tick",
+                    AbiValue::Int(I256::try_from(10_i32).expect("i24"), 24),
+                ),
+                (
+                    "slots",
+                    AbiValue::Array(vec![uint(3, 16), uint(70_000, 16)]),
+                ),
+            ]),
+        ])];
+        let err = encode_call([0xaa; 4], &bad_args, &struct_shape).expect_err("rejects u16");
+        assert_eq!(
+            err,
+            AbiShapeError::Mismatch {
+                path: String::from("items[1].slots[1]"),
+                problem: Mismatch::OutOfRange {
+                    expected: String::from("uint16"),
+                },
+            }
+        );
+        let reordered = [AbiValue::Array(vec![named(vec![
+            ("slots", AbiValue::Array(vec![uint(11, 16), uint(22, 16)])),
+            (
+                "tick",
+                AbiValue::Int(I256::try_from(-42_i32).expect("i24"), 24),
+            ),
+            ("who", AbiValue::Address(HOLDER)),
+        ])])];
+        let canonical = [AbiValue::Array(vec![named(vec![
+            ("who", AbiValue::Address(HOLDER)),
+            (
+                "tick",
+                AbiValue::Int(I256::try_from(-42_i32).expect("i24"), 24),
+            ),
+            ("slots", AbiValue::Array(vec![uint(11, 16), uint(22, 16)])),
+        ])])];
+        let enc_reordered = encode_call([0xbb; 4], &reordered, &struct_shape).expect("reordered");
+        let enc_canonical = encode_call([0xbb; 4], &canonical, &struct_shape).expect("canonical");
+        assert_eq!(enc_reordered, enc_canonical);
+        assert_eq!(
+            decode_outputs(enc_canonical.get(4..).expect("selector"), &struct_shape)
+                .expect("roundtrip"),
+            canonical.first().expect("canonical").clone()
+        );
     }
 }

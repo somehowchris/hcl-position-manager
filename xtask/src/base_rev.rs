@@ -50,8 +50,10 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::Deserialize;
+use serde::de::{self, SeqAccess, Visitor};
 #[cfg(test)]
 use serde_json::Value as Json;
 use toml::{Table, Value};
@@ -398,9 +400,150 @@ fn without_dot_segments(path: &str) -> String {
     kept.join("/")
 }
 
+/// Returns `Some(true)` if `authority` is a clean ASCII GitHub host (optional `user@`, valid
+/// `:port`, optional `www.` and trailing `.`, no punycode), `Some(false)` if it is cleanly
+/// another host, or `None` to defer to [`normalised_repo`].
+fn is_github_authority_fast(authority: &str) -> Option<bool> {
+    let host_port = match authority.rsplit_once('@') {
+        Some((user, hp)) => {
+            if user.is_empty()
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return None;
+            }
+            hp
+        }
+        None => authority,
+    };
+    let host_raw = match host_port.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+            h
+        }
+        None => host_port,
+    };
+    if host_raw.is_empty()
+        || !host_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || host_raw.contains("..")
+        || host_raw.split('.').any(|label| {
+            label
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        })
+    {
+        return None;
+    }
+    let host = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    let host = if host
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
+        host.get(4..).unwrap_or(host)
+    } else {
+        host
+    };
+    Some(host.eq_ignore_ascii_case("github.com"))
+}
+
+/// Zero-allocation single-pass fast path for clean ASCII URLs in standard `scheme://host/path`
+/// form with no escapes, backslashes, whitespace, queries, fragments, punycode, or dot segments.
+/// Returns `None` whenever anything non-trivial is present so [`normalised_repo`] handles it.
+#[inline]
+fn is_base_repo_ascii_fast(url: &str) -> Option<bool> {
+    // Fast path for the canonical `https://github.com/<owner>/<repo>` prefix (~99% of URLs).
+    if let Some((prefix, path)) = url.split_at_checked(19)
+        && prefix.eq_ignore_ascii_case("https://github.com/")
+    {
+        if path
+            .bytes()
+            .any(|b| !b.is_ascii() || b <= b' ' || matches!(b, b'%' | b'\\' | b'?' | b'#'))
+        {
+            return None;
+        }
+        return is_base_path_fast(path);
+    }
+    is_base_repo_ascii_general(url)
+}
+
+/// Checks whether a clean ASCII path (already verified free of `%`, `\`, `?`, `#`, whitespace,
+/// and non-ASCII) reduces to `base/base` or `base/base.git` without `.` or `..` segments.
+#[inline]
+fn is_base_path_fast(path: &str) -> Option<bool> {
+    let (mut seg1, mut seg2, mut extra) = (None, None, false);
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        if seg1.is_none() {
+            seg1 = Some(seg);
+        } else if seg2.is_none() {
+            seg2 = Some(seg);
+        } else {
+            extra = true;
+        }
+    }
+    if extra {
+        return Some(false);
+    }
+    let (Some(owner), Some(repo)) = (seg1, seg2) else {
+        return Some(false);
+    };
+    Some(
+        owner.eq_ignore_ascii_case("base")
+            && (repo.eq_ignore_ascii_case("base") || repo.eq_ignore_ascii_case("base.git")),
+    )
+}
+
+fn is_base_repo_ascii_general(url: &str) -> Option<bool> {
+    let bytes = url.as_bytes();
+    if bytes.is_empty() {
+        return Some(false);
+    }
+    let scheme_end = bytes.iter().position(|&b| b == b':')?;
+    let scheme = url.get(..scheme_end)?;
+    if !(scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("ssh")
+        || scheme.eq_ignore_ascii_case("git"))
+    {
+        return None;
+    }
+    let rest = url
+        .get(scheme_end.saturating_add(1)..)?
+        .strip_prefix("//")?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    let mut slash_pos = None;
+    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+        if !b.is_ascii() || b <= b' ' || matches!(b, b'%' | b'\\' | b'?' | b'#') {
+            return None;
+        }
+        if b == b'/' && slash_pos.is_none() {
+            slash_pos = Some(idx);
+        }
+    }
+    let Some(slash_idx) = slash_pos else {
+        return Some(false);
+    };
+    if !is_github_authority_fast(rest.get(..slash_idx)?)? {
+        return Some(false);
+    }
+    is_base_path_fast(rest.get(slash_idx.saturating_add(1)..)?)
+}
+
 /// Whether a git URL names `base/base` on GitHub, in any spelling [`normalised_repo`] reduces.
 fn is_base_repo(url: &str) -> bool {
-    normalised_repo(url) == BASE_REPO
+    is_base_repo_ascii_fast(url).unwrap_or_else(|| normalised_repo(url) == BASE_REPO)
 }
 
 /// A Cargo git source id of `base/base`: `git+<url>[?<request>][#<resolved commit>]`, as
@@ -791,6 +934,9 @@ struct Resolved {
     edges: Vec<MemberEdge>,
 }
 
+/// Maximum worker threads spawned for parallel checkout tree scanning.
+const MAX_IO_WORKERS: usize = 8;
+
 #[derive(Deserialize)]
 struct RawMetadata<'a> {
     #[serde(borrow, default)]
@@ -813,8 +959,10 @@ struct RawMetaPackage<'a> {
     source: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     manifest_path: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    dependencies: Option<Vec<RawMetaDependency<'a>>>,
+    /// Filters `packages[].dependencies` during deserialization to retain only `base/base` git
+    /// dependencies, avoiding allocations for the other ~99.8% of workspace/transitive deps.
+    #[serde(borrow, default, deserialize_with = "deserialize_base_deps_only")]
+    dependencies: Vec<RawMetaDependency<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -823,6 +971,52 @@ struct RawMetaDependency<'a> {
     name: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     source: Option<Cow<'a, str>>,
+}
+
+/// Streams a package's optional `dependencies` JSON array and retains only `base/base` entries.
+fn deserialize_base_deps_only<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RawMetaDependency<'de>>, D::Error> {
+    struct BaseDepsVisitor;
+
+    impl<'de> Visitor<'de> for BaseDepsVisitor {
+        type Value = Vec<RawMetaDependency<'de>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional package dependencies array")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut kept = Vec::new();
+            while let Some(dep) = seq.next_element::<RawMetaDependency<'de>>()? {
+                if dep
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| BaseSource::parse(s).is_some())
+                {
+                    kept.push(dep);
+                }
+            }
+            Ok(kept)
+        }
+    }
+
+    deserializer.deserialize_option(BaseDepsVisitor)
 }
 
 #[derive(Deserialize)]
@@ -917,19 +1111,13 @@ impl Resolved {
             if member_ids.contains(id) {
                 id_to_name.insert(id, name);
                 resolved.members.push(manifest_path.clone());
-                if let Some(dependencies) = package.dependencies.as_deref() {
-                    for dependency in dependencies {
-                        if let Some(source) = dependency
-                            .source
-                            .as_deref()
-                            .filter(|s| BaseSource::parse(s).is_some())
-                        {
-                            resolved.requests.push(MemberRequest {
-                                member: String::from(name),
-                                dependency: String::from(dependency.name.as_deref().unwrap_or("?")),
-                                source: String::from(source),
-                            });
-                        }
+                for dependency in &package.dependencies {
+                    if let Some(source) = dependency.source.as_deref() {
+                        resolved.requests.push(MemberRequest {
+                            member: String::from(name),
+                            dependency: String::from(dependency.name.as_deref().unwrap_or("?")),
+                            source: String::from(source),
+                        });
                     }
                 }
             }
@@ -1111,33 +1299,189 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Parses `package.name` from one `Cargo.toml` file, ignoring manifests with invalid TOML.
+fn parse_package_name_file(path: &Path) -> Result<Option<String>, BaseRevError> {
+    let text = fs::read_to_string(path).map_err(|source| BaseRevError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(toml::from_str::<PackageNameManifest>(&text)
+        .ok()
+        .and_then(|manifest| manifest.package)
+        .and_then(|package| package.name))
+}
+
+/// Scans one directory, pushing child subdirectories (skipping `.git`) and recording any direct
+/// `Cargo.toml` path without reading or parsing it yet (so callers can fan TOML parsing across
+/// workers).
+fn collect_dir_entries(
+    dir: &Path,
+    subdirs: &mut Vec<PathBuf>,
+    manifests: &mut Vec<PathBuf>,
+) -> Result<(), BaseRevError> {
+    let unreadable = |source| BaseRevError::Read {
+        path: dir.display().to_string(),
+        source,
+    };
+    for entry in fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let kind = entry.file_type().map_err(unreadable)?;
+        let file_name = entry.file_name();
+        if kind.is_dir() {
+            if file_name != ".git" {
+                subdirs.push(entry.path());
+            }
+        } else if kind.is_file() && file_name == ROOT_MANIFEST {
+            manifests.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Recursively walks one subtree starting at `root`, parsing every `Cargo.toml`'s `package.name`.
+fn scan_package_subtree(
+    root: PathBuf,
+    names: &mut Vec<String>,
+    aborted: &AtomicBool,
+) -> Result<(), BaseRevError> {
+    let mut stack = vec![root];
+    let mut manifests = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if aborted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        manifests.clear();
+        collect_dir_entries(&dir, &mut stack, &mut manifests)?;
+        for path in &manifests {
+            names.extend(parse_package_name_file(path)?);
+        }
+    }
+    Ok(())
+}
+
+/// Expands up to two directory hops (root -> top-level groups -> crate roots, capped so huge
+/// flat trees stay bounded) while deferring all `Cargo.toml` reads/parses to the worker pool.
+fn collect_package_seeds(
+    root: &Path,
+    workers: usize,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), BaseRevError> {
+    let mut pending_manifests = Vec::new();
+    let mut level1 = Vec::new();
+    collect_dir_entries(root, &mut level1, &mut pending_manifests)?;
+    if workers <= 1 || level1.is_empty() {
+        return Ok((pending_manifests, level1));
+    }
+    let mut level2 = Vec::new();
+    for dir in level1 {
+        collect_dir_entries(&dir, &mut level2, &mut pending_manifests)?;
+    }
+    let mut seeds = Vec::with_capacity(level2.len());
+    let mut expanded = 0usize;
+    for dir in level2 {
+        if expanded < 64 {
+            expanded = expanded.saturating_add(1);
+            collect_dir_entries(&dir, &mut seeds, &mut pending_manifests)?;
+        } else {
+            seeds.push(dir);
+        }
+    }
+    Ok((pending_manifests, seeds))
+}
+
 /// The `package.name` of every `Cargo.toml` under `root` (skipping `.git`, not following
 /// symlinks). A manifest that is not valid TOML names nothing.
 fn package_names(root: &Path) -> Result<BTreeSet<String>, BaseRevError> {
-    let mut names = BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let unreadable = |source| BaseRevError::Read {
-            path: dir.display().to_string(),
-            source,
-        };
-        for entry in fs::read_dir(&dir).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let kind = entry.file_type().map_err(unreadable)?;
-            let path = entry.path();
-            if kind.is_dir() && entry.file_name() != ".git" {
-                pending.push(path);
-            } else if kind.is_file() && entry.file_name() == ROOT_MANIFEST {
-                let shown = path.display().to_string();
-                let name = toml::from_str::<PackageNameManifest>(&read(&path, &shown)?)
-                    .ok()
-                    .and_then(|manifest| manifest.package)
-                    .and_then(|package| package.name);
-                names.extend(name);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_IO_WORKERS);
+    let (pending_manifests, seeds) = collect_package_seeds(root, workers)?;
+    let total_work = pending_manifests.len().saturating_add(seeds.len());
+    if workers <= 1 || total_work <= 1 {
+        let mut names = BTreeSet::new();
+        for path in &pending_manifests {
+            names.extend(parse_package_name_file(path)?);
+        }
+        let aborted = AtomicBool::new(false);
+        let mut sub_names = Vec::new();
+        for seed in seeds {
+            scan_package_subtree(seed, &mut sub_names, &aborted)?;
+        }
+        names.extend(sub_names);
+        return Ok(names);
+    }
+
+    let next_manifest = AtomicUsize::new(0);
+    let next_seed = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let manifests_ref = &pending_manifests;
+    let seeds_ref = &seeds;
+    let next_manifest_ref = &next_manifest;
+    let next_seed_ref = &next_seed;
+    let aborted_ref = &aborted;
+    let mut merged = BTreeSet::new();
+    let mut first_error: Option<BaseRevError> = None;
+
+    let run_worker = || -> Result<Vec<String>, BaseRevError> {
+        let mut local = Vec::new();
+        loop {
+            if aborted_ref.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_manifest_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = manifests_ref.get(idx) else {
+                break;
+            };
+            match parse_package_name_file(path) {
+                Ok(name) => local.extend(name),
+                Err(err) => {
+                    aborted_ref.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
             }
         }
+        loop {
+            if aborted_ref.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_seed_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(seed) = seeds_ref.get(idx) else {
+                break;
+            };
+            if let Err(err) = scan_package_subtree(seed.clone(), &mut local, aborted_ref) {
+                aborted_ref.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+        Ok(local)
+    };
+
+    std::thread::scope(|scope| {
+        let helper_count = workers.min(total_work).saturating_sub(1);
+        let mut handles = Vec::with_capacity(helper_count);
+        for _ in 0..helper_count {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(String::from("base-rev-scan"))
+                .spawn_scoped(scope, run_worker)
+            {
+                handles.push(handle);
+            }
+        }
+        match run_worker() {
+            Ok(chunk) => merged.extend(chunk),
+            Err(err) => first_error = Some(err),
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(chunk)) => merged.extend(chunk),
+                Ok(Err(err)) if first_error.is_none() => first_error = Some(err),
+                _ => {}
+            }
+        }
+    });
+    if let Some(err) = first_error {
+        return Err(err);
     }
-    Ok(names)
+    Ok(merged)
 }
 
 /// What Cargo resolved and the checkout of the commit it builds from.
@@ -3513,6 +3857,132 @@ mod tests {
         assert!(
             summary.contains("Cargo builds") && summary.contains("checkout's"),
             "the workspace check runs cargo metadata and binds names: {summary}"
+        );
+    }
+
+    #[test]
+    fn base_rev_ascii_fast_path_matches_normalised_repo_across_edge_cases() {
+        let cases = [
+            "",
+            "https://github.com/base/base",
+            "https://github.com/base/base.git",
+            "https://github.com/base/base.git/",
+            "https://github.com/base/base/",
+            "https://github.com/base//base///",
+            "HTTPS://GITHUB.COM/BASE/BASE.GIT",
+            "http://www.github.com./Base/Base",
+            "http://www.www.github.com/base/base",
+            "ssh://git@github.com:22/base/base.git",
+            "ssh://user:pass@github.com/base/base",
+            "git://github.com:443/base/base",
+            "https://github.com:99999/base/base",
+            "https://github.com:/base/base",
+            "https://github.com",
+            "https://github.com/",
+            "https://github.com/base",
+            "https://github.com/base/base/extra",
+            "https://github.com/base/base/x/..",
+            "https://github.com/base/./base",
+            "https://github.com/base/base.git.git",
+            "https://github.com/base/base.",
+            "https://github.com/base/base?rev=123",
+            "https://github.com/base/base#main",
+            "https://github..com/base/base",
+            "https://xn--github-abc.com/base/base",
+            "https:///github.com/base/base",
+            "https:github.com/base/base",
+            "https://github.com\\base\\base",
+            "https://github.com/base/base ",
+            " https://github.com/base/base",
+            "https://github.com/ba\tse/base",
+            "https://127.0.0.1/base/base",
+            "https://gitlab.com/base/base",
+            "git@github.com:base/base.git",
+            "git@github.com:base/base-anvil.git",
+            "ftp://github.com/base/base",
+        ];
+        for url in cases {
+            let expected = super::normalised_repo(url) == super::BASE_REPO;
+            assert_eq!(is_base_repo(url), expected, "mismatch for URL {url:?}");
+        }
+    }
+
+    #[test]
+    fn base_rev_parallel_package_names_walks_deep_workspace_and_skips_git_and_broken_toml() {
+        let tree = Scratch::new("base-rev-deep-names");
+        tree.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*/*\"]\n");
+        let mut expected = BTreeSet::new();
+        for group in ["common", "execution", "proof", "consensus"] {
+            for idx in 0..8usize {
+                let crate_name = format!("base-{group}-c{idx}");
+                tree.write(
+                    &format!("crates/{group}/c{idx}/Cargo.toml"),
+                    &format!("[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\n"),
+                );
+                tree.write(
+                    &format!("crates/{group}/c{idx}/src/lib.rs"),
+                    "pub fn ok() {}\n",
+                );
+                expected.insert(crate_name);
+            }
+        }
+        tree.write(
+            "bin/node/Cargo.toml",
+            "[package]\nname = \"base-node-bin\"\n",
+        );
+        expected.insert(String::from("base-node-bin"));
+        tree.write("crates/common/broken/Cargo.toml", "[package\nname = ");
+        tree.write(
+            ".git/worktrees/hidden/Cargo.toml",
+            "[package]\nname = \"must-not-appear\"\n",
+        );
+        let found = package_names(tree.root()).expect("parallel walk succeeds");
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn base_rev_streaming_deps_filter_handles_null_and_mixed_sources() {
+        let meta = json!({
+            "workspace_members": ["m1"],
+            "packages": [
+                {
+                    "id": "m1",
+                    "name": "member-one",
+                    "version": "0.1.0",
+                    "source": null,
+                    "manifest_path": "/ws/Cargo.toml",
+                    "dependencies": [
+                        { "name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index" },
+                        { "name": "local-crate", "source": null },
+                        { "name": "base-common-evm", "source": format!("git+https://github.com/base/base?rev={PINNED}") }
+                    ]
+                },
+                {
+                    "id": "dep1",
+                    "name": "dep-null-deps",
+                    "version": "0.1.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/reg/Cargo.toml",
+                    "dependencies": null
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "m1", "deps": [{ "name": "dep_null_deps", "pkg": "dep1" }] },
+                    { "id": "dep1", "deps": [] }
+                ]
+            }
+        });
+        let res = Resolved::from_metadata(&meta, PathBuf::from(CARGO_HOME)).expect("valid meta");
+        assert_eq!(res.requests.len(), 1);
+        assert_eq!(
+            res.requests.first().map(|r| r.dependency.as_str()),
+            Some("base-common-evm")
+        );
+        assert_eq!(res.edges.len(), 1);
+        assert_eq!(
+            res.edges.first().map(|e| e.crate_name.as_str()),
+            Some("dep_null_deps")
         );
     }
 }

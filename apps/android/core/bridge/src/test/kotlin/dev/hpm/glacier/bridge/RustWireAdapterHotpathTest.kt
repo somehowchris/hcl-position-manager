@@ -1,6 +1,7 @@
 package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,6 +28,42 @@ import java.util.Random
 class RustWireAdapterHotpathTest {
 
     private val baseNowMs = 1_795_876_200_000L
+
+    @Test
+    fun liveSnapshotCommandKeepsExplicitDefaultsAndEmptySagas() {
+        val payload = LiveSnapshotInput(10L, 42L, "Test", 99L, "0x0")
+        val prefix = """{"cmd":"hydrate_live_snapshot","server_now_unix_ms":10,"chain_id":42,"chain_label":"Test","block_number":99,"block_hash":"0x0","fleet_rows":["""
+        val suffix = """],"sagas":[]}"""
+        assertEquals(prefix + suffix, RustWireAdapter.encodeCommand(AppCommand.HydrateLiveSnapshot(payload)))
+
+        val row = LiveFleetRowInput("p", "雪\"\\\n", "貸", "chain", Long.MIN_VALUE, Long.MAX_VALUE)
+        val raw = RustWireAdapter.encodeCommand(
+            AppCommand.HydrateLiveSnapshot(payload.copy(fleetRows = listOf(row))),
+            json = Json { prettyPrint = true },
+        )
+        assertEquals(
+            prefix +
+                """{"id":"p","label":"雪\"\\\n","protocol":"貸","chain":"chain","firn_mark_raw":-9223372036854775808,"ice_realizable_raw":9223372036854775807,""" +
+                """"delta_24h_raw":0,"exit_gap_bps":0,"health_factor_bps":null,"needs_attention":false,"attention_reason":null,"tone":"lagoon"}""" +
+                suffix,
+            raw,
+        )
+    }
+
+    @Test
+    fun historyCommandPreservesUnpricedBreaksAndPointOrder() {
+        val payload = HistoryQueryResultInput(
+            requestSeq = 3L,
+            address = "synthetic",
+            points = listOf(HistoryPointInput(1L, "before"), HistoryPointInput(2L, "after", -5L, 7L, 12)),
+        )
+        assertEquals(
+            """{"cmd":"history_query_completed","request_seq":3,"address":"synthetic","window_days":90,"twr_bps":0,"mwr_bps":0,"snapshot_pin_label":"","points":[""" +
+                """{"timestamp_unix_ms":1,"date_label":"before","mark_raw":null,"realizable_raw":null,"exit_gap_bps":null},""" +
+                """{"timestamp_unix_ms":2,"date_label":"after","mark_raw":-5,"realizable_raw":7,"exit_gap_bps":12}]}""",
+            RustWireAdapter.encodeCommand(AppCommand.HistoryQueryCompleted(payload)),
+        )
+    }
 
     @Test
     fun nextFreeTableHandlesZeroSentinelMinIntAndNegativeWaves() {

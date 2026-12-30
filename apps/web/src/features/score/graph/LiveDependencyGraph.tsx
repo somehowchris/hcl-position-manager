@@ -35,6 +35,7 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { useRailViewport } from "@/lib/rail-viewport/useRailViewport";
+import { sameGraphRendering } from "../lsp/graphEquality";
 import type {
   LiveGraphDto,
   LiveGraphEdgeKind,
@@ -772,7 +773,7 @@ interface AppliedGraphDomState {
 }
 
 export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
-  graph,
+  graph: sourceGraph,
   engineMode,
   activeNodeId,
   isStale,
@@ -811,6 +812,17 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
   }, [initialViewMode]);
+
+  // Compare once per input, never on cursor moves. List skips the comparison
+  // so it can continue deferring bundle and edge-label work until Graph opens.
+  const [snapshot, setSnapshot] = useState({ sourceGraph, graph: sourceGraph });
+  let { graph } = snapshot;
+  if (sourceGraph !== snapshot.sourceGraph) {
+    if (viewMode !== "graph" || !graph || !sourceGraph || !sameGraphRendering(graph, sourceGraph)) {
+      graph = sourceGraph;
+    }
+    setSnapshot({ sourceGraph, graph });
+  }
 
   const nodeLayout = useMemo(
     () => (graph ? prepareGraphLayout(graph) : null),
@@ -937,10 +949,14 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, viewMode, fitBounds, reset, viewport.containerRef]);
 
-  const layoutRef = useRef(nodeLayout);
-  layoutRef.current = nodeLayout;
-  const activeNodeIdRef = useRef(activeNodeId);
-  activeNodeIdRef.current = activeNodeId;
+  // A suspended render must not publish its source spans or callbacks to
+  // handlers on the still-visible graph.
+  const navigation = { nodeLayout, activeNodeId, sourceGraph, graph, onSelectNode };
+  const navigationRef = useRef(navigation);
+  useIsomorphicLayoutEffect(() => {
+    navigationRef.current = navigation;
+  });
+
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const lastListWidthRef = useRef<number>(0);
   const pendingKeyboardFocusRef = useRef<number | null>(null);
@@ -1074,7 +1090,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   useEffect(() => {
     if (viewMode !== "list" || !listWindow?.virtualized) return;
     const el = listScrollRef.current;
-    const curLayout = layoutRef.current;
+    const curLayout = navigationRef.current.nodeLayout;
     if (!el || !curLayout || curLayout.nodes.length === 0) return;
     const btn = nodeRefs.current[focusedIndex];
     const elRect = el.getBoundingClientRect();
@@ -1139,7 +1155,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
         }
         btn.focus({ preventScroll: true });
       } else {
-        const curLayout = layoutRef.current;
+        const curLayout = navigationRef.current.nodeLayout;
         if (curLayout) {
           const bounds = computeListItemBounds(curLayout.nodes.length, targetIdx, rowMetricsRef.current);
           if (bounds.top < el.scrollTop) {
@@ -1415,24 +1431,27 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, fitBounds, reset, viewport.containerRef]);
 
-  const onSelectNodeRef = useRef(onSelectNode);
-  onSelectNodeRef.current = onSelectNode;
-
   const handleActivateNode = useCallback(
     (node: LiveGraphNodeDto, index: number) => {
+      const current = navigationRef.current;
       setLocalSelection({
-        baseActiveId: activeNodeIdRef.current,
+        baseActiveId: current.activeNodeId,
         nodeId: node.id,
         focusIdx: index,
       });
-      onSelectNodeRef.current(node);
+      // Layout order differs from source order. Resolve by ID in the committed
+      // graph so both Graph and List navigate with the latest span and callback.
+      const target = current.graph === current.sourceGraph
+        ? node
+        : current.sourceGraph?.nodes.find((candidate) => candidate.id === node.id);
+      if (target) current.onSelectNode(target);
     },
     [],
   );
 
   const handleNodeKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-      const curLayout = layoutRef.current;
+      const curLayout = navigationRef.current.nodeLayout;
       if (!curLayout || curLayout.nodes.length === 0) return;
       const total = curLayout.nodes.length;
       let nextIdx: number | null = null;
@@ -1459,7 +1478,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
       event.preventDefault();
       const nextNode = curLayout.nodes[nextIdx];
       setLocalSelection({
-        baseActiveId: activeNodeIdRef.current,
+        baseActiveId: navigationRef.current.activeNodeId,
         nodeId: nextNode ? nextNode.node.id : null,
         focusIdx: nextIdx,
       });

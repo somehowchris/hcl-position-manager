@@ -4,6 +4,7 @@
 //! (`SPEC-14 §4.1 & §5.2`, `SPEC-15 §5.4`), `0600` + `SO_PEERCRED` UDS listener binding, `rkyv
 //! 0.8.18` `bytecheck` helpers, and dual-lane priority isolation with zero `unsafe` and zero `mmap`.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::{self, Permissions};
 use std::io::{self, IoSlice};
@@ -18,7 +19,9 @@ use parking_lot::Mutex;
 use rkyv::api::high::{HighDeserializer, HighSerializer, HighValidator};
 use rkyv::bytecheck::CheckBytes;
 use rkyv::rancor::Error as RkyvError;
-use rkyv::ser::allocator::ArenaHandle;
+use rkyv::ser::Serializer;
+use rkyv::ser::allocator::{Arena, ArenaHandle};
+use rkyv::ser::sharing::Share;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -336,7 +339,26 @@ impl HpmxFrame {
     }
 }
 
-/// Serializes `value` into a 16-byte aligned `rkyv 0.8.18` buffer.
+/// Maximum thread-local `rkyv` scratch [`Arena`] capacity retained across IPC frame encodes
+/// (`64 KiB`); one-off oversized frames reset back to [`Arena::DEFAULT_CAPACITY`] after encoding.
+const MAX_RETAINED_IPC_ARENA_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static IPC_RKYV_ARENA: RefCell<Arena> = RefCell::new(Arena::new());
+}
+
+#[inline]
+const fn align_up_16(n: usize) -> usize {
+    let rem = n & 15;
+    if rem == 0 {
+        n
+    } else {
+        n.saturating_add(16usize.saturating_sub(rem))
+    }
+}
+
+/// Serializes `value` into a 16-byte aligned `rkyv 0.8.18` buffer, reusing a bounded thread-local
+/// scratch [`Arena`] and pre-sizing the output buffer to the archived root size.
 ///
 /// # Errors
 ///
@@ -345,8 +367,40 @@ pub fn rkyv_to_aligned_bytes<T>(value: &T) -> Result<AlignedVec<16>, ExExCoreErr
 where
     T: for<'a> RkyvSerialize<HighSerializer<AlignedVec<16>, ArenaHandle<'a>, RkyvError>>,
 {
-    rkyv::to_bytes::<RkyvError>(value)
-        .map_err(|err| ExExCoreError::Bytecheck(format!("rkyv serialize failed: {err}")))
+    let initial_cap = align_up_16(size_of::<T::Archived>());
+    IPC_RKYV_ARENA.with(|cell| {
+        cell.try_borrow_mut().map_or_else(
+            |_| {
+                let mut fallback = Arena::new();
+                let mut serializer = Serializer::new(
+                    AlignedVec::<16>::with_capacity(initial_cap),
+                    fallback.acquire(),
+                    Share::new(),
+                );
+                rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+                    .map(|_| serializer.into_writer())
+                    .map_err(|err| {
+                        ExExCoreError::Bytecheck(format!("rkyv serialize failed: {err}"))
+                    })
+            },
+            |mut arena| {
+                let mut serializer = Serializer::new(
+                    AlignedVec::<16>::with_capacity(initial_cap),
+                    arena.acquire(),
+                    Share::new(),
+                );
+                let res = rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+                    .map(|_| serializer.into_writer())
+                    .map_err(|err| {
+                        ExExCoreError::Bytecheck(format!("rkyv serialize failed: {err}"))
+                    });
+                if arena.capacity() > MAX_RETAINED_IPC_ARENA_BYTES {
+                    *arena = Arena::new();
+                }
+                res
+            },
+        )
+    })
 }
 
 /// Validates (`bytecheck`) and accesses an archived `rkyv 0.8.18` root `T` from 16-byte aligned
@@ -1267,6 +1321,12 @@ pub struct DualLaneSender<P, B> {
 }
 
 impl<P, B> DualLaneSender<P, B> {
+    /// Returns whether the sole receiver shared by both lanes has been dropped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.priority_tx.is_closed()
+    }
+
     /// Returns the bounded capacity of `lane_id = 0` (priority lane).
     #[must_use]
     pub const fn priority_capacity(&self) -> usize {

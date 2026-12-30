@@ -20,10 +20,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Serialize;
 
+use crate::a11y::{
+    A11yDiffReport, A11yNodeChange, A11yRect, ContrastViolation, DuplicateLabelViolation,
+    LayoutShift, TouchTargetViolation,
+};
 use crate::error::{HarnessError, HarnessResult};
 use crate::image_io::bytes_to_png_data_uri;
-use crate::report::{HarnessReport, StepArtifacts};
-use crate::visual_diff::EncodedVisualArtifacts;
+use crate::motion::{MotionFrameSample, MotionReport};
+use crate::report::{HarnessReport, ReportSummary, ScenarioReport, StepArtifacts, StepReport};
+use crate::visual_diff::{ChangeCluster, EncodedVisualArtifacts, VisualDiffMetrics};
 
 /// Data URI prefix prepended to base64-encoded PNG payloads.
 const PNG_DATA_URI_PREFIX: &[u8] = b"data:image/png;base64,";
@@ -147,29 +152,588 @@ fn validate_overwritten_disk_artifacts(
     Ok(())
 }
 
-/// Returns `true` iff `s` can be written verbatim inside a JSON string embedded in an HTML
-/// `<script type="application/json">` element without JSON escaping or `</` script-break escaping.
-///
-/// RFC 8259 / `serde_json` escapes only bytes `< 0x20`, `'"'`, and `'\\'`, and
-/// `ScriptSafeJsonWriter` escapes only `"</"`; therefore any UTF-8 string free of `< 0x20`,
-/// `'"'`, `'\\'`, and `'<'` serializes byte-for-byte identically to `b'"' + s.as_bytes() + b'"'`.
-fn is_raw_script_safe_json_str(s: &str) -> bool {
-    let (chunks, remainder) = s.as_bytes().as_chunks::<32>();
-    for chunk in chunks {
-        let mut bad: u8 = 0;
-        for &b in chunk {
-            bad |= u8::from(b < 0x20 || b == b'"' || b == b'\\' || b == b'<');
-        }
-        if bad != 0 {
-            return false;
+/// 8-byte SWAR scan finding the first byte requiring JSON escaping or `</` script-break checks
+/// (`< 0x20`, `'"'`, `'\\'`, or `'<'`).
+#[inline]
+fn find_script_safe_json_stop(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for (idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let ctrl = !((w | HI).wrapping_sub(0x2020_2020_2020_2020)) & !w & HI;
+        let xq = w ^ 0x2222_2222_2222_2222;
+        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let xl = w ^ 0x3c3c_3c3c_3c3c_3c3c;
+        let hit = ctrl
+            | (xq.wrapping_sub(LO) & !xq & HI)
+            | (xb.wrapping_sub(LO) & !xb & HI)
+            | (xl.wrapping_sub(LO) & !xl & HI);
+        if hit != 0 {
+            let lane = usize::try_from(hit.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(idx.saturating_mul(8).saturating_add(lane));
         }
     }
-    for &b in remainder {
-        if b < 0x20 || b == b'"' || b == b'\\' || b == b'<' {
-            return false;
+    let base = chunks.len().saturating_mul(8);
+    remainder
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\' || b == b'<')
+        .map(|r| base.saturating_add(r))
+}
+
+const DEC_DIGITS_LUT: [[u8; 2]; 100] = [
+    *b"00", *b"01", *b"02", *b"03", *b"04", *b"05", *b"06", *b"07", *b"08", *b"09", *b"10", *b"11",
+    *b"12", *b"13", *b"14", *b"15", *b"16", *b"17", *b"18", *b"19", *b"20", *b"21", *b"22", *b"23",
+    *b"24", *b"25", *b"26", *b"27", *b"28", *b"29", *b"30", *b"31", *b"32", *b"33", *b"34", *b"35",
+    *b"36", *b"37", *b"38", *b"39", *b"40", *b"41", *b"42", *b"43", *b"44", *b"45", *b"46", *b"47",
+    *b"48", *b"49", *b"50", *b"51", *b"52", *b"53", *b"54", *b"55", *b"56", *b"57", *b"58", *b"59",
+    *b"60", *b"61", *b"62", *b"63", *b"64", *b"65", *b"66", *b"67", *b"68", *b"69", *b"70", *b"71",
+    *b"72", *b"73", *b"74", *b"75", *b"76", *b"77", *b"78", *b"79", *b"80", *b"81", *b"82", *b"83",
+    *b"84", *b"85", *b"86", *b"87", *b"88", *b"89", *b"90", *b"91", *b"92", *b"93", *b"94", *b"95",
+    *b"96", *b"97", *b"98", *b"99",
+];
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const REPORT_STACK_BUF_CAP: usize = 8_192;
+
+/// Zero-heap-allocation stack-buffered JSON writer flushing in 8 KiB L1-resident chunks.
+struct ScriptSafeReportBuf<'a, W> {
+    inner: &'a mut W,
+    buf: [u8; REPORT_STACK_BUF_CAP],
+    len: usize,
+    err: Option<io::Error>,
+}
+
+struct StackFloatBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackFloatBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0_u8; 32],
+            len: 0,
         }
     }
-    true
+
+    fn as_slice(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or_default()
+    }
+}
+
+impl io::Write for StackFloatBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let end = self.len.saturating_add(data.len());
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
+            dst.copy_from_slice(data);
+            self.len = end;
+            Ok(data.len())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "float buffer overflow",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a, W: io::Write> ScriptSafeReportBuf<'a, W> {
+    const fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            buf: [0_u8; REPORT_STACK_BUF_CAP],
+            len: 0,
+            err: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_buf(&mut self) {
+        if self.len > 0 && self.err.is_none() {
+            if let Some(slice) = self.buf.get(..self.len)
+                && let Err(e) = self.inner.write_all(slice)
+            {
+                self.err = Some(e);
+            }
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        if self.len == REPORT_STACK_BUF_CAP {
+            self.flush_buf();
+        }
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = b;
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, data: &[u8]) {
+        let end = self.len.saturating_add(data.len());
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
+            dst.copy_from_slice(data);
+            self.len = end;
+            return;
+        }
+        self.push_bytes_slow(data);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_bytes_slow(&mut self, data: &[u8]) {
+        self.flush_buf();
+        if self.err.is_some() {
+            return;
+        }
+        if data.len() >= REPORT_STACK_BUF_CAP {
+            if let Err(e) = self.inner.write_all(data) {
+                self.err = Some(e);
+            }
+        } else if let Some(dst) = self.buf.get_mut(..data.len()) {
+            dst.copy_from_slice(data);
+            self.len = data.len();
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.flush_buf();
+        self.err.map_or(Ok(()), Err)
+    }
+
+    #[inline]
+    fn push_u64(&mut self, mut n: u64) {
+        let mut digits = [0_u8; 20];
+        let mut pos = digits.len();
+        while n >= 100 {
+            let rem = usize::try_from(n % 100).unwrap_or(0);
+            n /= 100;
+            pos = pos.saturating_sub(2);
+            if let (Some(dst), Some(pair)) = (
+                digits.get_mut(pos..pos.saturating_add(2)),
+                DEC_DIGITS_LUT.get(rem),
+            ) {
+                dst.copy_from_slice(pair);
+            }
+        }
+        if n >= 10 {
+            let rem = usize::try_from(n).unwrap_or(0);
+            pos = pos.saturating_sub(2);
+            if let (Some(dst), Some(pair)) = (
+                digits.get_mut(pos..pos.saturating_add(2)),
+                DEC_DIGITS_LUT.get(rem),
+            ) {
+                dst.copy_from_slice(pair);
+            }
+        } else {
+            pos = pos.saturating_sub(1);
+            if let Some(slot) = digits.get_mut(pos) {
+                *slot = b'0'.saturating_add(u8::try_from(n).unwrap_or(0));
+            }
+        }
+        if let Some(slice) = digits.get(pos..) {
+            self.push_bytes(slice);
+        }
+    }
+
+    #[inline]
+    fn push_usize(&mut self, n: usize) {
+        self.push_u64(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn push_bool(&mut self, v: bool) {
+        self.push_bytes(if v { b"true" } else { b"false" });
+    }
+
+    /// Appends a JSON number for `v` matching `serde_json` bit-for-bit, with a zero-allocation
+    /// IEEE-754 integer fast path for `0.0` and exact positive integers `1..=8_388_607`.
+    #[inline]
+    fn push_f64(&mut self, v: f64) {
+        let bits = v.to_bits();
+        if bits == 0 {
+            self.push_bytes(b"0.0");
+            return;
+        }
+        let exp = (bits >> 52) & 0x7ff;
+        if exp == 0x7ff {
+            self.push_bytes(b"null");
+            return;
+        }
+        let sign = bits >> 63;
+        let frac = bits & ((1_u64 << 52) - 1);
+        if sign == 0 && (1023..=1045).contains(&exp) {
+            let shift = 1075_u64.saturating_sub(exp);
+            let frac_mask = (1_u64 << shift).saturating_sub(1);
+            if (frac & frac_mask) == 0 {
+                let int_val = ((1_u64 << 52) | frac) >> shift;
+                self.push_u64(int_val);
+                self.push_bytes(b".0");
+                return;
+            }
+        }
+        let mut fbuf = StackFloatBuf::new();
+        if serde_json::to_writer(&mut fbuf, &v).is_ok() {
+            self.push_bytes(fbuf.as_slice());
+        } else {
+            self.push_bytes(b"null");
+        }
+    }
+
+    /// Appends a script-safe quoted JSON string matching
+    /// `serde_json::to_string(s).replace("</", "<\\/")` byte-for-byte in a single SWAR pass.
+    #[inline]
+    fn push_str(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        self.push_byte(b'"');
+        let Some(first_stop) = find_script_safe_json_stop(bytes) else {
+            self.push_bytes(bytes);
+            self.push_byte(b'"');
+            return;
+        };
+        self.push_str_slow(bytes, first_stop);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_str_slow(&mut self, bytes: &[u8], first_stop: usize) {
+        let mut rest = bytes;
+        let mut stop = first_stop;
+        loop {
+            if let Some(clean) = rest.get(..stop)
+                && !clean.is_empty()
+            {
+                self.push_bytes(clean);
+            }
+            let Some(&b) = rest.get(stop) else {
+                break;
+            };
+            let mut advance = stop.saturating_add(1);
+            match b {
+                b'"' => self.push_bytes(b"\\\""),
+                b'\\' => self.push_bytes(b"\\\\"),
+                0x08 => self.push_bytes(b"\\b"),
+                0x0c => self.push_bytes(b"\\f"),
+                b'\n' => self.push_bytes(b"\\n"),
+                b'\r' => self.push_bytes(b"\\r"),
+                b'\t' => self.push_bytes(b"\\t"),
+                b'<' => {
+                    if rest.get(advance) == Some(&b'/') {
+                        self.push_bytes(b"<\\/");
+                        advance = advance.saturating_add(1);
+                    } else {
+                        self.push_byte(b'<');
+                    }
+                }
+                ctrl => {
+                    let hi = HEX_LOWER
+                        .get(usize::from(ctrl >> 4))
+                        .copied()
+                        .unwrap_or(b'0');
+                    let lo = HEX_LOWER
+                        .get(usize::from(ctrl & 0x0f))
+                        .copied()
+                        .unwrap_or(b'0');
+                    self.push_bytes(&[b'\\', b'u', b'0', b'0', hi, lo]);
+                }
+            }
+            rest = rest.get(advance..).unwrap_or_default();
+            let Some(next_stop) = find_script_safe_json_stop(rest) else {
+                self.push_bytes(rest);
+                break;
+            };
+            stop = next_stop;
+        }
+        self.push_byte(b'"');
+    }
+
+    #[inline]
+    fn field_str(&mut self, prefix: &[u8], value: &str) {
+        self.push_bytes(prefix);
+        self.push_str(value);
+    }
+
+    #[inline]
+    fn field_opt_str(&mut self, prefix: &[u8], value: Option<&str>) {
+        self.push_bytes(prefix);
+        match value {
+            Some(s) => self.push_str(s),
+            None => self.push_bytes(b"null"),
+        }
+    }
+
+    #[inline]
+    fn field_bool(&mut self, prefix: &[u8], value: bool) {
+        self.push_bytes(prefix);
+        self.push_bool(value);
+    }
+
+    #[inline]
+    fn field_u32(&mut self, prefix: &[u8], value: u32) {
+        self.push_bytes(prefix);
+        self.push_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn field_usize(&mut self, prefix: &[u8], value: usize) {
+        self.push_bytes(prefix);
+        self.push_usize(value);
+    }
+
+    #[inline]
+    fn field_f64(&mut self, prefix: &[u8], value: f64) {
+        self.push_bytes(prefix);
+        self.push_f64(value);
+    }
+
+    #[inline]
+    fn push_array<T>(&mut self, items: &[T], mut emit: impl FnMut(&mut Self, &T)) {
+        self.push_byte(b'[');
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                self.push_byte(b',');
+            }
+            emit(self, item);
+        }
+        self.push_byte(b']');
+    }
+
+    fn push_str_slice(&mut self, items: &[String]) {
+        self.push_array(items, |w, item| w.push_str(item));
+    }
+
+    fn push_a11y_rect(&mut self, rect: A11yRect) {
+        self.field_f64(br#"{"x":"#, rect.x);
+        self.field_f64(br#","y":"#, rect.y);
+        self.field_f64(br#","width":"#, rect.width);
+        self.field_f64(br#","height":"#, rect.height);
+        self.push_byte(b'}');
+    }
+
+    fn push_change_cluster(&mut self, c: &ChangeCluster) {
+        self.field_u32(br#"{"x":"#, c.x);
+        self.field_u32(br#","y":"#, c.y);
+        self.field_u32(br#","width":"#, c.width);
+        self.field_u32(br#","height":"#, c.height);
+        self.field_u32(br#","pixel_count":"#, c.pixel_count);
+        self.field_f64(br#","max_yiq_delta":"#, c.max_yiq_delta);
+        self.push_byte(b'}');
+    }
+
+    fn push_visual_metrics(&mut self, v: &VisualDiffMetrics) {
+        self.field_bool(br#"{"baseline_exists":"#, v.baseline_exists);
+        self.field_u32(br#","width":"#, v.width);
+        self.field_u32(br#","height":"#, v.height);
+        self.field_u32(br#","diff_pixels":"#, v.diff_pixels);
+        self.field_u32(br#","compared_pixels":"#, v.compared_pixels);
+        self.field_u32(br#","ignored_pixels":"#, v.ignored_pixels);
+        self.field_f64(br#","diff_ratio":"#, v.diff_ratio);
+        self.field_f64(br#","ssim":"#, v.ssim);
+        self.field_f64(br#","max_yiq_delta":"#, v.max_yiq_delta);
+        self.field_u32(br#","anti_aliased_skipped":"#, v.anti_aliased_skipped);
+        self.push_bytes(br#","change_clusters":"#);
+        self.push_array(&v.change_clusters, Self::push_change_cluster);
+        self.field_bool(br#","passed":"#, v.passed);
+        self.field_f64(
+            br#","max_diff_ratio_threshold":"#,
+            v.max_diff_ratio_threshold,
+        );
+        self.field_f64(br#","min_ssim_threshold":"#, v.min_ssim_threshold);
+        self.push_byte(b'}');
+    }
+
+    fn push_node_change(&mut self, nc: &A11yNodeChange) {
+        self.field_str(br#"{"stable_key":"#, &nc.stable_key);
+        self.field_str(br#","field":"#, &nc.field);
+        self.field_str(br#","before":"#, &nc.before);
+        self.field_str(br#","after":"#, &nc.after);
+        self.push_byte(b'}');
+    }
+
+    fn push_layout_shift(&mut self, ls: &LayoutShift) {
+        self.field_str(br#"{"stable_key":"#, &ls.stable_key);
+        self.field_str(br#","label":"#, &ls.label);
+        self.push_bytes(br#","before":"#);
+        self.push_a11y_rect(ls.before);
+        self.push_bytes(br#","after":"#);
+        self.push_a11y_rect(ls.after);
+        self.field_f64(br#","max_delta_px":"#, ls.max_delta_px);
+        self.push_byte(b'}');
+    }
+
+    fn push_touch_violation(&mut self, tv: &TouchTargetViolation) {
+        self.field_str(br#"{"stable_key":"#, &tv.stable_key);
+        self.field_str(br#","role":"#, &tv.role);
+        self.field_str(br#","label":"#, &tv.label);
+        self.field_f64(br#","width":"#, tv.width);
+        self.field_f64(br#","height":"#, tv.height);
+        self.field_f64(br#","required_min_px":"#, tv.required_min_px);
+        self.push_byte(b'}');
+    }
+
+    fn push_contrast_violation(&mut self, cv: &ContrastViolation) {
+        self.field_str(br#"{"stable_key":"#, &cv.stable_key);
+        self.field_str(br#","label":"#, &cv.label);
+        self.field_str(br#","foreground_hex":"#, &cv.foreground_hex);
+        self.field_str(br#","background_hex":"#, &cv.background_hex);
+        self.field_f64(br#","contrast_ratio":"#, cv.contrast_ratio);
+        self.field_f64(br#","required_ratio":"#, cv.required_ratio);
+        self.push_byte(b'}');
+    }
+
+    fn push_duplicate_label_violation(&mut self, dv: &DuplicateLabelViolation) {
+        self.field_str(br#"{"role":"#, &dv.role);
+        self.field_str(br#","label":"#, &dv.label);
+        self.field_usize(br#","occurrences":"#, dv.occurrences);
+        self.push_byte(b'}');
+    }
+
+    fn push_a11y_report(&mut self, a: &A11yDiffReport) {
+        self.field_str(br#"{"snapshot_id":"#, &a.snapshot_id);
+        self.field_usize(br#","node_count":"#, a.node_count);
+        self.field_usize(br#","added_nodes":"#, a.added_nodes);
+        self.field_usize(br#","removed_nodes":"#, a.removed_nodes);
+        self.field_usize(br#","changed_nodes":"#, a.changed_nodes);
+        self.push_bytes(br#","added_keys":"#);
+        self.push_str_slice(&a.added_keys);
+        self.push_bytes(br#","removed_keys":"#);
+        self.push_str_slice(&a.removed_keys);
+        self.push_bytes(br#","node_changes":"#);
+        self.push_array(&a.node_changes, Self::push_node_change);
+        self.push_bytes(br#","layout_shifts":"#);
+        self.push_array(&a.layout_shifts, Self::push_layout_shift);
+        self.field_usize(br#","jitter_shifts_tolerated":"#, a.jitter_shifts_tolerated);
+        self.push_bytes(br#","touch_target_violations":"#);
+        self.push_array(&a.touch_target_violations, Self::push_touch_violation);
+        self.push_bytes(br#","contrast_violations":"#);
+        self.push_array(&a.contrast_violations, Self::push_contrast_violation);
+        self.push_bytes(br#","duplicate_label_violations":"#);
+        self.push_array(
+            &a.duplicate_label_violations,
+            Self::push_duplicate_label_violation,
+        );
+        self.field_bool(br#","passed":"#, a.passed);
+        self.push_byte(b'}');
+    }
+
+    fn push_motion_frame(&mut self, f: &MotionFrameSample) {
+        self.field_u32(br#"{"frame_index":"#, f.frame_index);
+        self.field_f64(br#","timestamp_ms":"#, f.timestamp_ms);
+        self.field_f64(br#","frame_duration_ms":"#, f.frame_duration_ms);
+        self.field_f64(br#","progress":"#, f.progress);
+        self.field_f64(br#","inter_frame_diff_ratio":"#, f.inter_frame_diff_ratio);
+        self.push_byte(b'}');
+    }
+
+    fn push_motion_report(&mut self, m: &MotionReport) {
+        self.field_usize(br#"{"frame_count":"#, m.frame_count);
+        self.field_f64(br#","settle_latency_ms":"#, m.settle_latency_ms);
+        self.field_f64(br#","max_frame_time_ms":"#, m.max_frame_time_ms);
+        self.field_f64(br#","p95_frame_time_ms":"#, m.p95_frame_time_ms);
+        self.field_u32(br#","dropped_frames":"#, m.dropped_frames);
+        self.field_f64(br#","start_progress":"#, m.start_progress);
+        self.field_f64(br#","end_progress":"#, m.end_progress);
+        self.field_bool(br#","monotonic_progress":"#, m.monotonic_progress);
+        self.field_f64(
+            br#","peak_inter_frame_diff_ratio":"#,
+            m.peak_inter_frame_diff_ratio,
+        );
+        self.push_bytes(br#","frames":"#);
+        self.push_array(&m.frames, Self::push_motion_frame);
+        self.push_bytes(br#","violations":"#);
+        self.push_str_slice(&m.violations);
+        self.field_bool(br#","passed":"#, m.passed);
+        self.push_byte(b'}');
+    }
+
+    fn push_step_artifacts(&mut self, art: &StepArtifacts) {
+        self.field_str(br#"{"baseline_png":"#, &art.baseline_png);
+        self.field_str(br#","actual_png":"#, &art.actual_png);
+        self.field_str(br#","diff_heatmap_png":"#, &art.diff_heatmap_png);
+        self.field_str(br#","side_by_side_png":"#, &art.side_by_side_png);
+        self.field_opt_str(
+            br#","baseline_a11y_json":"#,
+            art.baseline_a11y_json.as_deref(),
+        );
+        self.field_str(br#","actual_a11y_json":"#, &art.actual_a11y_json);
+        self.field_str(br#","actual_sha256":"#, &art.actual_sha256);
+        self.field_opt_str(br#","baseline_sha256":"#, art.baseline_sha256.as_deref());
+        self.push_byte(b'}');
+    }
+
+    fn push_step_report(&mut self, step: &StepReport) {
+        self.field_str(br#"{"id":"#, &step.id);
+        self.field_usize(br#","index":"#, step.index);
+        self.field_str(br#","action":"#, &step.action);
+        self.field_str(br#","status":"#, &step.status);
+        self.field_bool(br#","visual_changed":"#, step.visual_changed);
+        self.field_bool(br#","a11y_regressed":"#, step.a11y_regressed);
+        self.field_bool(br#","motion_regressed":"#, step.motion_regressed);
+        self.push_bytes(br#","visual":"#);
+        self.push_visual_metrics(&step.visual);
+        self.push_bytes(br#","a11y":"#);
+        self.push_a11y_report(&step.a11y);
+        self.push_bytes(br#","motion":"#);
+        match &step.motion {
+            Some(m) => self.push_motion_report(m),
+            None => self.push_bytes(b"null"),
+        }
+        self.push_bytes(br#","artifacts":"#);
+        self.push_step_artifacts(&step.artifacts);
+        self.push_bytes(br#","failure_reasons":"#);
+        self.push_str_slice(&step.failure_reasons);
+        self.push_byte(b'}');
+    }
+
+    fn push_summary(&mut self, s: &ReportSummary) {
+        self.field_usize(br#"{"scenarios_total":"#, s.scenarios_total);
+        self.field_usize(br#","scenarios_passed":"#, s.scenarios_passed);
+        self.field_usize(br#","scenarios_failed":"#, s.scenarios_failed);
+        self.field_usize(br#","steps_total":"#, s.steps_total);
+        self.field_usize(br#","steps_passed":"#, s.steps_passed);
+        self.field_usize(br#","steps_failed":"#, s.steps_failed);
+        self.field_usize(br#","visual_diffs_count":"#, s.visual_diffs_count);
+        self.field_usize(br#","a11y_issues_count":"#, s.a11y_issues_count);
+        self.field_usize(br#","motion_issues_count":"#, s.motion_issues_count);
+        self.field_f64(br#","min_ssim":"#, s.min_ssim);
+        self.field_f64(br#","max_diff_ratio":"#, s.max_diff_ratio);
+        self.push_byte(b'}');
+    }
+
+    fn push_scenario_report(&mut self, scen: &ScenarioReport) {
+        self.field_str(br#"{"id":"#, &scen.id);
+        self.field_str(br#","name":"#, &scen.name);
+        self.field_str(br#","surface":"#, &scen.surface);
+        self.field_str(br#","theme":"#, &scen.theme);
+        self.field_u32(br#","viewport":{"width":"#, scen.viewport.width);
+        self.field_u32(br#","height":"#, scen.viewport.height);
+        self.field_f64(br#","scale_factor":"#, scen.viewport.scale_factor);
+        self.field_bool(br#"},"passed":"#, scen.passed);
+        self.field_bool(
+            br#","visual_changes_detected":"#,
+            scen.visual_changes_detected,
+        );
+        self.field_bool(
+            br#","a11y_regressions_detected":"#,
+            scen.a11y_regressions_detected,
+        );
+        self.field_bool(
+            br#","motion_regressions_detected":"#,
+            scen.motion_regressions_detected,
+        );
+        self.push_bytes(br#","steps":"#);
+        self.push_array(&scen.steps, Self::push_step_report);
+        self.push_byte(b'}');
+    }
 }
 
 fn write_script_safe_json_string<W: io::Write>(
@@ -177,25 +741,23 @@ fn write_script_safe_json_string<W: io::Write>(
     value: &str,
     out_html: &Path,
 ) -> HarnessResult<()> {
-    if is_raw_script_safe_json_str(value) {
+    let bytes = value.as_bytes();
+    let Some(first_stop) = find_script_safe_json_stop(bytes) else {
         writer
             .write_all(b"\"")
             .map_err(|err| HarnessError::io(out_html, err))?;
         writer
-            .write_all(value.as_bytes())
+            .write_all(bytes)
             .map_err(|err| HarnessError::io(out_html, err))?;
         writer
             .write_all(b"\"")
             .map_err(|err| HarnessError::io(out_html, err))?;
         return Ok(());
-    }
-    let mut safe_writer = ScriptSafeJsonWriter::new(writer);
-    serde_json::to_writer(&mut safe_writer, value)
-        .map_err(|err| HarnessError::json("encoding offline HTML trace string", err))?;
-    let _ = safe_writer
-        .finish()
-        .map_err(|err| HarnessError::io(out_html, err))?;
-    Ok(())
+    };
+    let mut out = ScriptSafeReportBuf::new(writer);
+    out.push_byte(b'"');
+    out.push_str_slow(bytes, first_stop);
+    out.finish().map_err(|err| HarnessError::io(out_html, err))
 }
 
 fn write_embedded_step_images<W: io::Write>(
@@ -354,29 +916,72 @@ fn encode_disk_step_entry(
     Ok(())
 }
 
+fn write_escaped_html<W: io::Write>(writer: &mut W, s: &str, out_html: &Path) -> HarnessResult<()> {
+    let bytes = s.as_bytes();
+    let mut rest = bytes;
+    while let Some(pos) = rest
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | b'"'))
+    {
+        if let Some(clean) = rest.get(..pos)
+            && !clean.is_empty()
+        {
+            writer
+                .write_all(clean)
+                .map_err(|err| HarnessError::io(out_html, err))?;
+        }
+        let escaped: &[u8] = match rest.get(pos).copied() {
+            Some(b'&') => b"&amp;",
+            Some(b'<') => b"&lt;",
+            Some(b'>') => b"&gt;",
+            _ => b"&quot;",
+        };
+        writer
+            .write_all(escaped)
+            .map_err(|err| HarnessError::io(out_html, err))?;
+        rest = rest.get(pos.saturating_add(1)..).unwrap_or_default();
+    }
+    if !rest.is_empty() {
+        writer
+            .write_all(rest)
+            .map_err(|err| HarnessError::io(out_html, err))?;
+    }
+    Ok(())
+}
+
+fn write_title_text<W: io::Write>(
+    writer: &mut W,
+    suite_name: &str,
+    platform: &str,
+    out_html: &Path,
+) -> HarnessResult<()> {
+    writer
+        .write_all("HPM Native Trace — ".as_bytes())
+        .map_err(|err| HarnessError::io(out_html, err))?;
+    write_escaped_html(writer, suite_name, out_html)?;
+    writer
+        .write_all(b" (")
+        .map_err(|err| HarnessError::io(out_html, err))?;
+    write_escaped_html(writer, platform, out_html)?;
+    writer
+        .write_all(b")")
+        .map_err(|err| HarnessError::io(out_html, err))
+}
+
 fn write_html_header<W: io::Write>(
     writer: &mut W,
     suite_name: &str,
     platform: &str,
     out_html: &Path,
 ) -> HarnessResult<()> {
-    let title = format!(
-        "HPM Native Trace — {} ({})",
-        escape_html(suite_name),
-        escape_html(platform)
-    );
     writer
         .write_all(HTML_HEAD_OPEN.as_bytes())
         .map_err(|err| HarnessError::io(out_html, err))?;
-    writer
-        .write_all(title.as_bytes())
-        .map_err(|err| HarnessError::io(out_html, err))?;
+    write_title_text(writer, suite_name, platform, out_html)?;
     writer
         .write_all(HTML_AFTER_TITLE.as_bytes())
         .map_err(|err| HarnessError::io(out_html, err))?;
-    writer
-        .write_all(title.as_bytes())
-        .map_err(|err| HarnessError::io(out_html, err))?;
+    write_title_text(writer, suite_name, platform, out_html)?;
     writer
         .write_all(HTML_BEFORE_JSON.as_bytes())
         .map_err(|err| HarnessError::io(out_html, err))?;
@@ -388,19 +993,34 @@ fn write_report_json_prefix<W: io::Write>(
     report: &HarnessReport,
     out_html: &Path,
 ) -> HarnessResult<()> {
-    writer
-        .write_all(br#"{"report":"#)
-        .map_err(|err| HarnessError::io(out_html, err))?;
-    let mut safe_writer = ScriptSafeJsonWriter::new(writer);
-    serde_json::to_writer(&mut safe_writer, report)
-        .map_err(|err| HarnessError::json("encoding offline HTML trace report", err))?;
-    let writer = safe_writer
-        .finish()
-        .map_err(|err| HarnessError::io(out_html, err))?;
-    writer
-        .write_all(br#","images":{"#)
-        .map_err(|err| HarnessError::io(out_html, err))?;
-    Ok(())
+    let mut out = ScriptSafeReportBuf::new(writer);
+    out.field_str(br#"{"report":{"schema_version":"#, &report.schema_version);
+    out.field_str(br#","harness_version":"#, &report.harness_version);
+    out.field_str(br#","platform":"#, &report.platform);
+    out.field_str(br#","driver":"#, &report.driver);
+    out.field_str(br#","git_sha":"#, &report.git_sha);
+    out.field_str(br#","generated_at_utc":"#, &report.generated_at_utc);
+    out.field_str(br#","suite_name":"#, &report.suite_name);
+    out.field_bool(br#","passed":"#, report.passed);
+    out.field_bool(
+        br#","visual_changes_detected":"#,
+        report.visual_changes_detected,
+    );
+    out.field_bool(
+        br#","a11y_regressions_detected":"#,
+        report.a11y_regressions_detected,
+    );
+    out.field_bool(
+        br#","motion_regressions_detected":"#,
+        report.motion_regressions_detected,
+    );
+    out.push_bytes(br#","summary":"#);
+    out.push_summary(&report.summary);
+    out.field_str(br#","html_report_path":"#, &report.html_report_path);
+    out.push_bytes(br#","scenarios":"#);
+    out.push_array(&report.scenarios, ScriptSafeReportBuf::push_scenario_report);
+    out.push_bytes(br#"},"images":{"#);
+    out.finish().map_err(|err| HarnessError::io(out_html, err))
 }
 
 type EncodedStepChunk = Vec<(usize, Vec<u8>)>;
@@ -579,79 +1199,6 @@ fn write_html_document_streaming<W: io::Write>(
         .write_all(HTML_AFTER_JSON.as_bytes())
         .map_err(|err| HarnessError::io(out_html, err))?;
     Ok(())
-}
-
-/// Streaming writer that escapes every `</` byte sequence into `<\/` across arbitrary
-/// `Write::write` chunk boundaries so inline `<script type="application/json">` blocks
-/// can never be terminated prematurely, while forwarding `b'<'`-free slices (such as
-/// base64 PNG payloads) straight to the underlying buffered writer with zero copies.
-struct ScriptSafeJsonWriter<W> {
-    inner: W,
-    pending_lt: bool,
-}
-
-impl<W: io::Write> ScriptSafeJsonWriter<W> {
-    const fn new(inner: W) -> Self {
-        Self {
-            inner,
-            pending_lt: false,
-        }
-    }
-
-    fn finish(mut self) -> io::Result<W> {
-        if self.pending_lt {
-            self.inner.write_all(b"<")?;
-            self.pending_lt = false;
-        }
-        Ok(self.inner)
-    }
-}
-
-impl<W: io::Write> io::Write for ScriptSafeJsonWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut rest = buf;
-        if self.pending_lt {
-            self.pending_lt = false;
-            if rest.first() == Some(&b'/') {
-                self.inner.write_all(b"<\\/")?;
-                rest = rest.get(1..).unwrap_or_default();
-            } else {
-                self.inner.write_all(b"<")?;
-            }
-        }
-        while let Some(pos) = rest.iter().position(|&b| b == b'<') {
-            if let Some(before) = rest.get(..pos)
-                && !before.is_empty()
-            {
-                self.inner.write_all(before)?;
-            }
-            match rest.get(pos.saturating_add(1)) {
-                Some(&b'/') => {
-                    self.inner.write_all(b"<\\/")?;
-                    rest = rest.get(pos.saturating_add(2)..).unwrap_or_default();
-                }
-                Some(_) => {
-                    self.inner.write_all(b"<")?;
-                    rest = rest.get(pos.saturating_add(1)..).unwrap_or_default();
-                }
-                None => {
-                    self.pending_lt = true;
-                    return Ok(buf.len());
-                }
-            }
-        }
-        if !rest.is_empty() {
-            self.inner.write_all(rest)?;
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 #[cfg(test)]
@@ -1007,35 +1554,103 @@ const HTML_AFTER_JSON: &str = r##"</script>
 </html>
 "##;
 
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::io::Write as _;
+    use std::io::{self, Write as _};
     use std::path::Path;
 
     use serde_json::json;
 
     use super::{
         EmbeddedStepImages, HTML_AFTER_JSON, HTML_AFTER_TITLE, HTML_BEFORE_JSON, HTML_HEAD_OPEN,
-        ScriptSafeJsonWriter, TracePayload, escape_html, write_html_document,
-        write_offline_html_report,
+        TracePayload, write_html_document, write_offline_html_report,
     };
     use crate::report::{HarnessReport, ReportSummary};
+
+    struct ScriptSafeJsonWriter<W> {
+        inner: W,
+        pending_lt: bool,
+    }
+
+    impl<W: io::Write> ScriptSafeJsonWriter<W> {
+        const fn new(inner: W) -> Self {
+            Self {
+                inner,
+                pending_lt: false,
+            }
+        }
+
+        fn finish(mut self) -> io::Result<W> {
+            if self.pending_lt {
+                self.inner.write_all(b"<")?;
+                self.pending_lt = false;
+            }
+            Ok(self.inner)
+        }
+    }
+
+    impl<W: io::Write> io::Write for ScriptSafeJsonWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut rest = buf;
+            if self.pending_lt {
+                self.pending_lt = false;
+                if rest.first() == Some(&b'/') {
+                    self.inner.write_all(b"<\\/")?;
+                    rest = rest.get(1..).unwrap_or_default();
+                } else {
+                    self.inner.write_all(b"<")?;
+                }
+            }
+            while let Some(pos) = rest.iter().position(|&b| b == b'<') {
+                if let Some(before) = rest.get(..pos)
+                    && !before.is_empty()
+                {
+                    self.inner.write_all(before)?;
+                }
+                match rest.get(pos.saturating_add(1)) {
+                    Some(&b'/') => {
+                        self.inner.write_all(b"<\\/")?;
+                        rest = rest.get(pos.saturating_add(2)..).unwrap_or_default();
+                    }
+                    Some(_) => {
+                        self.inner.write_all(b"<")?;
+                        rest = rest.get(pos.saturating_add(1)..).unwrap_or_default();
+                    }
+                    None => {
+                        self.pending_lt = true;
+                        return Ok(buf.len());
+                    }
+                }
+            }
+            if !rest.is_empty() {
+                self.inner.write_all(rest)?;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    fn escape_html(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                other => out.push(other),
+            }
+        }
+        out
+    }
 
     fn stream_in_chunks(input: &[u8], chunk_size: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1414,5 +2029,366 @@ mod tests {
             .expect("write streaming report");
         let actual_html = fs::read(&out_path).expect("read output");
         assert_eq!(actual_html, expected_html.as_bytes());
+    }
+
+    fn build_realistic_bench_report() -> HarnessReport {
+        use crate::a11y::{
+            A11yDiffReport, A11yNodeChange, A11yRect, ContrastViolation, DuplicateLabelViolation,
+            LayoutShift, TouchTargetViolation,
+        };
+        use crate::motion::{MotionFrameSample, MotionReport};
+        use crate::report::{ScenarioReport, StepArtifacts, StepReport};
+        use crate::scenario::ViewportSpec;
+        use crate::visual_diff::{ChangeCluster, VisualDiffMetrics};
+
+        let mut scenarios = Vec::with_capacity(12);
+        for s_idx in 0..12_usize {
+            let mut steps = Vec::with_capacity(8);
+            for k in 0..8_usize {
+                let has_diffs = (s_idx + k) % 3 == 0;
+                let has_motion = k % 4 == 3;
+                let clusters = if has_diffs {
+                    vec![
+                        ChangeCluster {
+                            x: 24,
+                            y: 120,
+                            width: 310,
+                            height: 44,
+                            pixel_count: 420,
+                            max_yiq_delta: 0.1425,
+                        },
+                        ChangeCluster {
+                            x: 400,
+                            y: 300,
+                            width: 120,
+                            height: 36,
+                            pixel_count: 95,
+                            max_yiq_delta: 0.0875,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let node_changes = if has_diffs {
+                    vec![A11yNodeChange {
+                        stable_key: format!("id:hpm.review.verdict-band-{k}"),
+                        field: "label".to_owned(),
+                        before: "Verified to sign".to_owned(),
+                        after: "DO NOT SIGN — </script> guard block".to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let layout_shifts = if has_diffs {
+                    vec![LayoutShift {
+                        stable_key: format!("id:hpm.review.cta-{k}"),
+                        label: "Hand Off to Wallet".to_owned(),
+                        before: A11yRect::new(20.0, 316.0, 290.0, 44.0),
+                        after: A11yRect::new(34.0, 316.0, 290.0, 44.0),
+                        max_delta_px: 14.0,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let touch_violations = if has_diffs && k % 2 == 0 {
+                    vec![TouchTargetViolation {
+                        stable_key: "id:hpm.review.inspect-btn".to_owned(),
+                        role: "button".to_owned(),
+                        label: "Inspect Hazard".to_owned(),
+                        width: 220.0,
+                        height: 32.0,
+                        required_min_px: 44.0,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let contrast_violations = if has_diffs && k % 2 == 1 {
+                    vec![ContrastViolation {
+                        stable_key: "id:hpm.review.sub".to_owned(),
+                        label: "Exit gap caption".to_owned(),
+                        foreground_hex: "#776688".to_owned(),
+                        background_hex: "#f5eee4".to_owned(),
+                        contrast_ratio: 3.75,
+                        required_ratio: 4.5,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let dup_violations = if has_diffs && k == 0 {
+                    vec![DuplicateLabelViolation {
+                        role: "button".to_owned(),
+                        label: "Details".to_owned(),
+                        occurrences: 2,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let motion = has_motion.then(|| MotionReport {
+                    frame_count: 6,
+                    settle_latency_ms: 62.5,
+                    max_frame_time_ms: 8.25,
+                    p95_frame_time_ms: 8.1,
+                    dropped_frames: 0,
+                    start_progress: 0.0,
+                    end_progress: 1.0,
+                    monotonic_progress: true,
+                    peak_inter_frame_diff_ratio: 0.0425,
+                    frames: (0..6_u32)
+                        .map(|fi| MotionFrameSample {
+                            frame_index: fi,
+                            timestamp_ms: f64::from(fi) * 12.5,
+                            frame_duration_ms: 8.1,
+                            progress: f64::from(fi) / 5.0,
+                            inter_frame_diff_ratio: if fi == 0 { 0.0 } else { 0.03125 },
+                        })
+                        .collect(),
+                    violations: Vec::new(),
+                    passed: true,
+                });
+                steps.push(StepReport {
+                    id: format!("step-{k:02}"),
+                    index: k,
+                    action: if has_motion {
+                        "capture-motion".to_owned()
+                    } else {
+                        "snapshot".to_owned()
+                    },
+                    status: if has_diffs {
+                        "failed".to_owned()
+                    } else {
+                        "passed".to_owned()
+                    },
+                    visual_changed: has_diffs,
+                    a11y_regressed: has_diffs,
+                    motion_regressed: false,
+                    visual: VisualDiffMetrics {
+                        baseline_exists: true,
+                        width: 1280,
+                        height: 800,
+                        diff_pixels: if has_diffs { 515 } else { 0 },
+                        compared_pixels: 1_024_000,
+                        ignored_pixels: 0,
+                        diff_ratio: if has_diffs { 0.000_502_929_687_5 } else { 0.0 },
+                        ssim: if has_diffs { 0.9965 } else { 1.0 },
+                        max_yiq_delta: if has_diffs { 0.1425 } else { 0.0 },
+                        anti_aliased_skipped: 12,
+                        change_clusters: clusters,
+                        passed: !has_diffs,
+                        max_diff_ratio_threshold: 0.001,
+                        min_ssim_threshold: 0.995,
+                    },
+                    a11y: A11yDiffReport {
+                        snapshot_id: format!("s{s_idx:04x}_{k:02}"),
+                        node_count: 64,
+                        added_nodes: usize::from(has_diffs),
+                        removed_nodes: 0,
+                        changed_nodes: node_changes.len(),
+                        added_keys: if has_diffs {
+                            vec![format!("id:hpm.review.banner-{k}")]
+                        } else {
+                            Vec::new()
+                        },
+                        removed_keys: Vec::new(),
+                        node_changes,
+                        layout_shifts,
+                        jitter_shifts_tolerated: 2,
+                        touch_target_violations: touch_violations,
+                        contrast_violations,
+                        duplicate_label_violations: dup_violations,
+                        passed: !has_diffs,
+                    },
+                    motion,
+                    artifacts: StepArtifacts {
+                        baseline_png: format!("scenarios/scen-{s_idx:02}/step-{k:02}/baseline.png"),
+                        actual_png: format!("scenarios/scen-{s_idx:02}/step-{k:02}/actual.png"),
+                        diff_heatmap_png: format!(
+                            "scenarios/scen-{s_idx:02}/step-{k:02}/diff-heatmap.png"
+                        ),
+                        side_by_side_png: format!(
+                            "scenarios/scen-{s_idx:02}/step-{k:02}/side-by-side.png"
+                        ),
+                        baseline_a11y_json: Some(format!(
+                            "scenarios/scen-{s_idx:02}/step-{k:02}/a11y-baseline.json"
+                        )),
+                        actual_a11y_json: format!(
+                            "scenarios/scen-{s_idx:02}/step-{k:02}/a11y-actual.json"
+                        ),
+                        actual_sha256:
+                            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+                                .to_owned(),
+                        baseline_sha256: Some(
+                            "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+                                .to_owned(),
+                        ),
+                    },
+                    failure_reasons: if has_diffs {
+                        vec!["layout shift 14.0px exceeds 2.0px budget".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            scenarios.push(ScenarioReport {
+                id: format!("glacier-review-scenario-{s_idx:02}"),
+                name: format!("Glacier Review Desk Scenario #{s_idx:02}"),
+                surface: "review-desk".to_owned(),
+                theme: if s_idx % 2 == 0 {
+                    "light".to_owned()
+                } else {
+                    "dark".to_owned()
+                },
+                viewport: ViewportSpec {
+                    width: 1280,
+                    height: 800,
+                    scale_factor: 2.0,
+                },
+                passed: false,
+                visual_changes_detected: true,
+                a11y_regressions_detected: true,
+                motion_regressions_detected: false,
+                steps,
+            });
+        }
+        HarnessReport {
+            schema_version: "1.0.0".to_owned(),
+            harness_version: "0.1.0".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            driver: "synthetic".to_owned(),
+            git_sha: "f3fb87e8fc1592d881278b6742892943cf3beda6".to_owned(),
+            generated_at_utc: "2026-12-29T18:00:00Z".to_owned(),
+            suite_name: "Glacier Ledger Native Suite <ci> & \"strict\"".to_owned(),
+            passed: false,
+            visual_changes_detected: true,
+            a11y_regressions_detected: true,
+            motion_regressions_detected: false,
+            summary: ReportSummary {
+                scenarios_total: 12,
+                scenarios_passed: 0,
+                scenarios_failed: 12,
+                steps_total: 96,
+                steps_passed: 64,
+                steps_failed: 32,
+                visual_diffs_count: 32,
+                a11y_issues_count: 32,
+                motion_issues_count: 0,
+                min_ssim: 0.9965,
+                max_diff_ratio: 0.000_502_929_687_5,
+            },
+            html_report_path: "trace.html".to_owned(),
+            scenarios,
+        }
+    }
+
+    #[test]
+    fn direct_report_json_and_header_match_serde_reference_across_all_fields_floats_and_xss() {
+        let mut report = build_realistic_bench_report();
+
+        // Exercise adversarial XSS, control bytes (0x00..=0x1f), trailing '<', and huge >8 KiB
+        // strings crossing multiple stack-buffer flush boundaries.
+        let mut ctrl_and_xss = String::from("</script></SCRIPT><</script>\"\\");
+        for b in 0_u8..0x20 {
+            ctrl_and_xss.push(char::from(b));
+        }
+        if let Some(ls) = char::from_u32(0x2028) {
+            ctrl_and_xss.push(ls);
+        }
+        if let Some(ps) = char::from_u32(0x2029) {
+            ctrl_and_xss.push(ps);
+        }
+        ctrl_and_xss.push('<');
+
+        let long_clean = "A".repeat(10_500);
+        let long_xss = format!("{}<</script>{}", "B".repeat(9_000), "C".repeat(1_000));
+        report.git_sha = ctrl_and_xss.clone();
+        report.html_report_path = long_clean;
+
+        // Exercise every f64 boundary path: 0.0, -0.0, integer fast-path bounds (1.0, 8_388_607.0),
+        // above fast-path bound (8_388_608.0), negative integer, tiny/huge exponents, NaN, +/-Inf.
+        if let Some(scen) = report.scenarios.first_mut() {
+            scen.name = long_xss;
+            scen.viewport.scale_factor = -0.0;
+            if let Some(step) = scen.steps.first_mut() {
+                step.visual.diff_ratio = f64::NAN;
+                step.visual.ssim = f64::INFINITY;
+                step.visual.max_yiq_delta = f64::NEG_INFINITY;
+                step.visual.max_diff_ratio_threshold = 8_388_607.0;
+                step.visual.min_ssim_threshold = 8_388_608.0;
+                step.artifacts.baseline_a11y_json = None;
+                step.artifacts.baseline_sha256 = None;
+                if let Some(shift) = step.a11y.layout_shifts.first_mut() {
+                    shift.before.x = -42.0;
+                    shift.before.y = 1.0e-20;
+                    shift.after.width = 1.0e25;
+                    shift.after.height = 0.0;
+                    shift.max_delta_px = 1.0;
+                }
+                step.failure_reasons.push(ctrl_and_xss);
+            }
+        }
+
+        let out_path = Path::new("parity.html");
+        let mut actual = Vec::new();
+        super::write_html_header(&mut actual, &report.suite_name, &report.platform, out_path)
+            .expect("write_html_header");
+        super::write_report_json_prefix(&mut actual, &report, out_path)
+            .expect("write_report_json_prefix");
+
+        let expected_title = format!(
+            "HPM Native Trace — {} ({})",
+            escape_html(&report.suite_name),
+            escape_html(&report.platform)
+        );
+        let expected_report_json = serde_json::to_string(&report)
+            .expect("serde_json reference")
+            .replace("</", "<\\/");
+        let expected = format!(
+            "{HTML_HEAD_OPEN}{expected_title}{HTML_AFTER_TITLE}{expected_title}{HTML_BEFORE_JSON}{{\"report\":{expected_report_json},\"images\":{{"
+        );
+
+        assert_eq!(actual, expected.as_bytes());
+        assert!(
+            !String::from_utf8_lossy(&actual)
+                .split("<script id=\"hpm-trace-data\" type=\"application/json\">")
+                .nth(1)
+                .unwrap_or("")
+                .contains("</"),
+            "script payload must never contain unescaped closing tag sequence"
+        );
+    }
+
+    #[test]
+    fn direct_report_json_propagates_io_errors_cleanly() {
+        struct FailingWriter {
+            limit: usize,
+            written: usize,
+        }
+        impl io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "synthetic write failure",
+                    ));
+                }
+                let take = buf.len().min(self.limit.saturating_sub(self.written));
+                self.written = self.written.saturating_add(take);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let report = build_realistic_bench_report();
+        let mut writer = FailingWriter {
+            limit: 1024,
+            written: 0,
+        };
+        let err = super::write_report_json_prefix(&mut writer, &report, Path::new("fail.html"))
+            .expect_err("broken writer must return HarnessError::Io");
+        assert!(
+            err.to_string().contains("synthetic write failure"),
+            "unexpected error: {err}"
+        );
     }
 }
