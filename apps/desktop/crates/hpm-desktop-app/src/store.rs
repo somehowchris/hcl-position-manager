@@ -1824,23 +1824,7 @@ impl HpmDesktopApp {
                     let base = self.api_base_url.clone();
                     let now_ms = self.snapshot.shell.now_unix_ms;
                     let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::fetch_history_analytics(
-                                    &base,
-                                    request_seq,
-                                    &address,
-                                    window_days,
-                                    now_ms,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(bundle)) => Ok(bundle),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("history query failed: {join_err}")),
-                            }
-                        },
+                        backend::query_history(base, request_seq, address, window_days, now_ms),
                         move |result| DesktopMessage::HistoryLoaded {
                             request_seq,
                             result,
