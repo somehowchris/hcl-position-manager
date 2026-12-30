@@ -5793,6 +5793,16 @@ impl ErpcClient {
         };
 
         if let Err(err) = send_res {
+            // A bare gateway failure gives us no replies and says nothing about
+            // array support. Retry these windows singly, sharing the scan's one
+            // allowance for incomplete replies. Preserve richer error diagnostics.
+            if let Some(http) = err.as_transport_err().and_then(|t| t.as_http_error())
+                && is_bare_gateway_failure(http.status, &http.body)
+            {
+                return LogUnitOutcome::BatchIncomplete {
+                    windows: unit.windows,
+                };
+            }
             if let alloy_json_rpc::RpcError::Transport(transport) = &err
                 && !transport.is_http_error()
                 && !transport.is_non_retryable()
@@ -6599,6 +6609,15 @@ fn is_batch_payload_limit(detail: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+fn is_bare_gateway_failure(status: u16, body: &str) -> bool {
+    let body = body.trim();
+    match status {
+        502 => body.is_empty() || body.eq_ignore_ascii_case("bad gateway"),
+        503 => body.is_empty() || body.eq_ignore_ascii_case("service unavailable"),
+        _ => false,
+    }
 }
 
 fn classify_log_batch_send_error(

@@ -1317,7 +1317,7 @@ impl LogScanScheduler {
     }
 
     // The probe queue sends each window alone, preserving its kind and retry count.
-    // A second omission in this scan goes through the usual unsupported-array path.
+    // A second incomplete reply in this scan goes through the usual unsupported-array path.
     pub(crate) fn retry_incomplete_batch(&mut self, windows: &[BlockWindow]) -> bool {
         if self.incomplete_batch_retries_left == 0 {
             return false;
