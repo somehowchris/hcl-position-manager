@@ -1026,9 +1026,13 @@ impl IndexerUdsServer {
         let (sub_id, receiver) = self.publisher.subscribe_uds_frames();
         let (read_half, write_half) = stream.into_split();
 
-        let publisher_out = Arc::clone(&self.publisher);
+        let subscription = UdsSubscription {
+            id: sub_id,
+            publisher: Arc::downgrade(&self.publisher),
+        };
         tokio::spawn(async move {
-            run_outbound_peer_loop(sub_id, receiver, write_half, publisher_out).await;
+            let _subscription = subscription;
+            run_outbound_peer_loop_with_writer(sub_id, receiver, write_half).await;
         });
 
         let watchlist_tx = self.watchlist_tx.clone();
@@ -1465,14 +1469,19 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
     }
 }
 
-async fn run_outbound_peer_loop(
-    subscriber_id: u64,
-    receiver: UdsFrameReceiver,
-    writer: tokio::net::unix::OwnedWriteHalf,
-    publisher: Arc<SnapshotPublisher>,
-) {
-    run_outbound_peer_loop_with_writer(subscriber_id, receiver, writer).await;
-    publisher.unsubscribe_events(subscriber_id);
+// Own the registration even if the writer is cancelled before its first poll. The writer
+// must not keep its own sender alive. Once the last publisher drops, both lanes can drain.
+struct UdsSubscription {
+    id: u64,
+    publisher: Weak<SnapshotPublisher>,
+}
+
+impl Drop for UdsSubscription {
+    fn drop(&mut self) {
+        if let Some(publisher) = self.publisher.upgrade() {
+            publisher.unsubscribe_events(self.id);
+        }
+    }
 }
 
 async fn run_inbound_peer_loop(
@@ -1760,6 +1769,79 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn uds_writer_drains_queued_ack_without_keeping_publisher_alive() {
+        let dir = tempdir().expect("tempdir");
+        let config = SnapshotPublisherConfig::new(dir.path().join("snapshots"));
+        let publisher = Arc::new(SnapshotPublisher::new(config).expect("publisher"));
+        let owner = Arc::downgrade(&publisher);
+        let (server, _watchlist_rx) = IndexerUdsServer::bind(
+            dir.path().join("indexer.sock"),
+            PeerUidAllowlist::same_effective_uid().expect("allowlist"),
+            Arc::clone(&publisher),
+        )
+        .expect("bind");
+        let mut client = UnixStream::connect(server.socket_path())
+            .await
+            .expect("connect");
+        server.accept_and_spawn_one().await.expect("accept");
+        drop(server);
+
+        // A live publisher still owns its subscription even after the listener goes away.
+        let ack = Arc::new(IndexerIpcEvent::WatchlistAck {
+            chain_id: Chain::Base.chain_id().0,
+            revision: 1,
+        });
+        assert_eq!(publisher.broadcast_event(&ack), []);
+        drop(publisher);
+        assert!(owner.upgrade().is_none());
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let frame = read_hpmx_frame(&mut client, DEFAULT_MAX_HPMX_FRAME_BYTES)
+                .await
+                .expect("queued frame");
+            assert_eq!(
+                frame.deserialize_payload::<IndexerIpcEvent>().expect("ack"),
+                *ack
+            );
+            assert!(matches!(
+                read_hpmx_frame(&mut client, DEFAULT_MAX_HPMX_FRAME_BYTES).await,
+                Err(ExExCoreError::PeerClosed)
+            ));
+        })
+        .await
+        .expect("drain then EOF");
+    }
+
+    #[test]
+    fn dropping_peer_runtime_unregisters_uds_receiver() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let client = runtime.block_on(async {
+            let socket = dir.path().join("peer.sock");
+            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+            let (server, _watchlist) =
+                IndexerUdsServer::bind(&socket, allowlist, Arc::clone(&publisher)).expect("bind");
+            let client = UnixStream::connect(&socket).await.expect("connect");
+            server.accept_and_spawn_one().await.expect("accept");
+            tokio::task::yield_now().await;
+            assert_eq!(publisher.subscriber_count(), 1);
+            client
+        });
+
+        // Cancel the writer while its peer and the publisher remain live.
+        drop(runtime);
+        assert_eq!(publisher.subscriber_count(), 0);
+        assert!(!publisher.has_subscribers());
+        drop(client);
     }
 
     #[test]
