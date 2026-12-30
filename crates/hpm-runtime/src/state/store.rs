@@ -685,10 +685,16 @@ impl StateStore {
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
             let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
-            let is_forget = |op: &StateOp| matches!(op, StateOp::Forget { .. });
-            for group in ops
-                .chunk_by(|a, b| (is_release(a) && is_release(b)) || (is_forget(a) && is_forget(b)))
-            {
+            let is_binding =
+                |op: &StateOp| matches!(op, StateOp::Forget { .. } | StateOp::Unmanage { .. });
+            for mut group in ops.chunk_by(|a, b| {
+                (is_release(a) && is_release(b)) || (is_binding(a) && is_binding(b))
+            }) {
+                // A leading Unmanage can fail before the first pending lookup.
+                while let [op @ StateOp::Unmanage { .. }, rest @ ..] = group {
+                    apply_op(txn, &scope, op, policies)?;
+                    group = rest;
+                }
                 if let [StateOp::Forget { resource }, rest @ ..] = group
                     && !rest.is_empty()
                 {
@@ -1802,9 +1808,9 @@ fn drop_binding(
     remove_binding(txn, chain, holder, addr)
 }
 
-/// Forget only changes bindings and their secondary index. During the first
-/// scan remember the earliest later conflict, breaking ties by chain and
-/// pending index order. Defer reporting it until that exact removal so
+/// Forget and Unmanage leave pending records and their indexes unchanged.
+/// During the first removal, remember the earliest later conflict, breaking
+/// ties by chain and pending index order. Report it only at that removal so
 /// corrupt rows and earlier operations still fail in their original order.
 fn forget_batch(
     txn: &WriteTransaction,
@@ -1812,7 +1818,12 @@ fn forget_batch(
     first: &ResourceAddress,
     rest: &[StateOp],
 ) -> Result<(), StateError> {
-    let mut blocked_at = rest.len();
+    // Avoid revisiting trailing Unmanage operations for every pending row,
+    // especially when there is only one removal in the entire batch.
+    let mut blocked_at = rest
+        .iter()
+        .rposition(|op| matches!(op, StateOp::Forget { .. }))
+        .map_or(0, |index| index.saturating_add(1));
     let mut blocker = None;
     for chain in scope.chains() {
         drop_binding(txn, chain, scope.holder, first, |kind, executable| {
@@ -1825,6 +1836,10 @@ fn forget_batch(
         })?;
     }
     for (index, op) in rest.iter().enumerate() {
+        if let StateOp::Unmanage { resource, .. } = op {
+            unmanage(txn, scope, resource)?;
+            continue;
+        }
         let StateOp::Forget { resource } = op else {
             continue;
         };
