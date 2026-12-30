@@ -546,6 +546,17 @@ async function handleProxy(
     }
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+    // Only the workbench uses this hint. A restarted daemon may have an
+    // earlier head than the last cursor observed by the browser.
+    if (
+      method === "GET" &&
+      joinedPath === "/v1/events" &&
+      session.kind === "cookie" &&
+      !lastEventId &&
+      req.nextUrl.searchParams.has("last_event_id")
+    ) {
+      headers["X-HPM-Resync-If-Ahead"] = "1";
+    }
     const traceparent = req.headers.get("traceparent");
     if (traceparent) headers["traceparent"] = traceparent;
     const requestId = req.headers.get("x-request-id");
