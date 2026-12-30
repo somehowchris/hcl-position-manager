@@ -1611,15 +1611,51 @@ fn state_store_reservations_of_one_run_are_released_without_touching_another() {
         .reserve_earmarks(second.run, &[(second_key, 70)])
         .expect("reserved");
 
+    // On Unix the file can be read while redb holds its exclusive lock. Compare while
+    // the store is open, since closing it can itself change the file.
+    #[cfg(unix)]
+    let before = std::fs::read(&fixture.path).expect("read store before cleanup");
     store.release_reservations(first.run).expect("released");
     store
         .release_reservations(first.run)
         .expect("releasing again is a no-op");
+    #[cfg(unix)]
+    assert!(
+        before == std::fs::read(&fixture.path).expect("read store after cleanup"),
+        "cleanup after abort must not commit an empty transaction"
+    );
     assert_eq!(earmark_of(&store, &first_key).reserved, None);
     assert_eq!(
         earmark_of(&store, &second_key).reserved,
         Some((second.run, 70))
     );
+
+    store
+        .release_reservations(second.run)
+        .expect("the second run still has work");
+    drop(store);
+    assert_eq!(earmark_of(&fixture.open(), &second_key).reserved, None);
+}
+
+#[test]
+fn state_store_empty_release_still_reports_an_incompatible_earmark_table() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    txn.delete_table(RAW_ACTIVE_EARMARKS).expect("delete index");
+    let wrong: TableDefinition<'_, u64, ()> = TableDefinition::new("idx_active_earmarks");
+    txn.open_table(wrong)
+        .expect("replace index with wrong key type");
+    txn.commit().expect("commit");
+    drop(db);
+
+    let store = fixture.open();
+    assert!(matches!(
+        store.release_reservations(run_id(0xa1)),
+        Err(StateError::Storage(redb::Error::TableTypeMismatch(error)))
+            if error.table() == RAW_ACTIVE_EARMARKS.name()
+    ));
 }
 
 #[test]

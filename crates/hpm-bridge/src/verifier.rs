@@ -1247,6 +1247,7 @@ mod arrival_verify_concurrent_tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = socket.set_nodelay(true);
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     let Some(body) = read_http_body(&mut socket).await else {
@@ -6091,6 +6092,7 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = sock.set_nodelay(true);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     while let Some(body) = read_http_body(&mut sock).await {
@@ -6110,9 +6112,11 @@ mod tests {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                             resp_body.len()
                         );
-                        if sock.write_all(resp_hdr.as_bytes()).await.is_err()
-                            || sock.write_all(&resp_body).await.is_err()
-                        {
+                        let mut resp =
+                            Vec::with_capacity(resp_hdr.len().saturating_add(resp_body.len()));
+                        resp.extend_from_slice(resp_hdr.as_bytes());
+                        resp.extend_from_slice(&resp_body);
+                        if sock.write_all(&resp).await.is_err() {
                             return;
                         }
                     }

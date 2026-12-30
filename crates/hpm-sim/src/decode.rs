@@ -5,7 +5,8 @@
 use core::fmt::Write as _;
 use std::cell::RefCell;
 
-use alloy_dyn_abi::{DynSolValue, EventExt, JsonAbiExt};
+use alloy_dyn_abi::{DynSolType, DynSolValue, DynToken, EventExt, JsonAbiExt};
+use alloy_json_abi::Event;
 use alloy_primitives::{Address, B256, Log, U256, b256};
 use alloy_sol_types::{Panic, Revert, SolError, sol};
 use hpm_domain::{ChainId, DecodedEventDto, DecodedRevert, SourceSpan};
@@ -863,21 +864,9 @@ pub fn decode_log_event(
         && let Some(verified) = reg.get_by_address(chain_id, log.address)
     {
         for event in verified.events_for_topic0(event_sig) {
-            if let Ok(decoded) = event.decode_log_parts(log_topics.iter().copied(), &log.data.data)
+            if let Some(summary) =
+                word_event_summary(event, log).or_else(|| dynamic_event_summary(event, log))
             {
-                let field_count = decoded.indexed.len().saturating_add(decoded.body.len());
-                let mut summary = String::with_capacity(field_count.saturating_mul(48));
-                for (idx, val) in decoded
-                    .indexed
-                    .iter()
-                    .chain(decoded.body.iter())
-                    .enumerate()
-                {
-                    if idx > 0 {
-                        summary.push_str(", ");
-                    }
-                    push_dyn_sol_value(&mut summary, val);
-                }
                 return DecodedEventDto {
                     emitter: log.address,
                     event_name: String::from(event.name.as_str()),
@@ -893,6 +882,90 @@ pub fn decode_log_event(
         log_topics.len(),
         log.data.data.len(),
     )
+}
+
+/// Single-word types and estimated summary lengths, including the separator.
+/// Decimal lengths are hints, never bounds on the decoded value.
+fn event_word_type(ty: &str) -> Option<(&'static DynSolType, usize)> {
+    Some(match ty {
+        "address" => (&DynSolType::Address, 44),
+        "bytes32" => (&DynSolType::FixedBytes(32), 68),
+        "uint8" => (&DynSolType::Uint(8), 10),
+        "uint16" => (&DynSolType::Uint(16), 10),
+        "uint24" => (&DynSolType::Uint(24), 10),
+        "uint112" => (&DynSolType::Uint(112), 22),
+        "uint128" => (&DynSolType::Uint(128), 22),
+        "uint160" => (&DynSolType::Uint(160), 22),
+        "uint256" => (&DynSolType::Uint(256), 22),
+        "int24" => (&DynSolType::Int(24), 23),
+        "int128" => (&DynSolType::Int(128), 23),
+        "int256" => (&DynSolType::Int(256), 23),
+        _ => return None,
+    })
+}
+
+/// Only for candidates from `events_for_topic0`, which already matched the full selector.
+/// Leave all other layouts (including trailing data) to Alloy's event decoder.
+fn word_event_summary(event: &Event, log: &Log) -> Option<String> {
+    let (_, topics) = log.topics().split_first()?;
+    let (body, tail) = log.data.data.as_chunks::<32>();
+    if event.anonymous
+        || topics.len() > 3
+        || event.num_topics() != log.topics().len()
+        || !tail.is_empty()
+        || topics.len().checked_add(body.len())? != event.inputs.len()
+    {
+        return None;
+    }
+
+    let mut capacity = 0usize;
+    for param in &event.inputs {
+        if !param.components.is_empty() {
+            return None;
+        }
+        let (_, size) = event_word_type(&param.ty)?;
+        capacity = capacity.saturating_add(size);
+    }
+
+    let mut summary = String::with_capacity(capacity.saturating_sub(2));
+    let words = topics
+        .iter()
+        .copied()
+        .chain(body.iter().copied().map(B256::from));
+    // Alloy emits indexed values first, then the body, each in declaration order.
+    let inputs = event
+        .inputs
+        .iter()
+        .filter(|p| p.indexed)
+        .chain(event.inputs.iter().filter(|p| !p.indexed));
+    for (param, word) in inputs.zip(words) {
+        let (ty, _) = event_word_type(&param.ty)?;
+        // Use Alloy's word conversion for both locations, including noncanonical padding.
+        let value = ty.detokenize(DynToken::Word(word)).ok()?;
+        if !summary.is_empty() {
+            summary.push_str(", ");
+        }
+        push_dyn_sol_value(&mut summary, &value);
+    }
+    Some(summary)
+}
+
+fn dynamic_event_summary(event: &Event, log: &Log) -> Option<String> {
+    let decoded = event.decode_log(&log.data).ok()?;
+    let field_count = decoded.indexed.len().saturating_add(decoded.body.len());
+    let mut summary = String::with_capacity(field_count.saturating_mul(48));
+    for (idx, val) in decoded
+        .indexed
+        .iter()
+        .chain(decoded.body.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            summary.push_str(", ");
+        }
+        push_dyn_sol_value(&mut summary, val);
+    }
+    Some(summary)
 }
 
 fn decode_registry_custom_error(
@@ -1291,6 +1364,180 @@ mod tests {
             keccak256(b"Approval(address,address,uint256)"),
             "ERC20_APPROVAL_TOPIC must match runtime keccak256"
         );
+    }
+
+    #[test]
+    fn word_summaries_match_alloy_for_indexed_and_body_values() {
+        use alloy_json_abi::Event;
+        use alloy_primitives::{B256, Log};
+
+        use super::{dynamic_event_summary, word_event_summary};
+
+        for ty in [
+            "address", "bytes32", "uint8", "uint16", "uint24", "uint112", "uint128", "uint160",
+            "uint256", "int24", "int128", "int256",
+        ] {
+            // Interleave topics and body fields. Use distinct words and include dirty padding.
+            let event = Event::parse(&format!(
+                "Sample({ty} a, address indexed b, bytes32 c, {ty} indexed d)"
+            ))
+            .expect("valid event");
+            for fill in [0, 1, 0x80, 0xff] {
+                let topics = vec![
+                    event.selector(),
+                    B256::repeat_byte(0xab),
+                    B256::repeat_byte(!fill),
+                ];
+                let body = [[fill; 32], [0x42; 32]].concat();
+                let log = Log::new_unchecked(Address::ZERO, topics, body.into());
+                let expected =
+                    dynamic_event_summary(&event, &log).expect("Alloy accepts each word");
+                assert_eq!(
+                    word_event_summary(&event, &log),
+                    Some(expected),
+                    "{ty} {fill}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_summaries_defer_ambiguous_and_composite_layouts_to_alloy() {
+        use alloy_json_abi::Event;
+        use alloy_primitives::{B256, Log};
+
+        use super::word_event_summary;
+
+        // Even a single word may represent an indexed hash, a tuple or an array.
+        for (signature, indexed, bytes) in [
+            ("Sample(string indexed a)", 1, 0),
+            ("Sample((uint256) a)", 0, 32),
+            ("Sample(uint256[1] a)", 0, 32),
+            ("Sample(bytes a)", 0, 32),
+            ("Sample(uint256 a) anonymous", 0, 32),
+            (
+                "Sample(uint8 indexed a, uint8 indexed b, uint8 indexed c, uint8 indexed d)",
+                4,
+                0,
+            ),
+        ] {
+            let event = Event::parse(signature).expect("valid event declaration");
+            let mut topics = vec![event.selector()];
+            topics.resize(1 + indexed, B256::ZERO);
+            let log = Log::new_unchecked(Address::ZERO, topics, vec![0; bytes].into());
+            assert_eq!(word_event_summary(&event, &log), None, "{signature}");
+        }
+    }
+
+    #[test]
+    fn registry_fallback_preserves_tuples_and_dynamic_values() {
+        use std::path::Path;
+
+        use alloy_primitives::{B256, Bytes, Log};
+        use alloy_sol_types::SolValue;
+        use hpm_domain::DecodedEventDto;
+        use hpm_registry::ContractRegistry;
+
+        use super::decode_log_event;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&dir).expect("registry");
+        let hash = B256::repeat_byte(0xab);
+        let addr = Address::repeat_byte(0xcd);
+        for (abi, name, indexed, data, summary) in [
+            (
+                "AaveV4Spoke.json",
+                "Repay",
+                vec![B256::ZERO, addr.into_word(), addr.into_word()],
+                [1_u64, 2, 3, 4, 5].abi_encode(),
+                format!("0, {addr}, {addr}, 1, 2, (3, 4, 5)"),
+            ),
+            (
+                "AaveV3PoolAddressesProvider.json",
+                "MarketIdSet",
+                vec![hash, B256::ZERO],
+                Vec::new(),
+                format!("{hash}, {}", B256::ZERO),
+            ),
+            (
+                "CCTPV2MessageTransmitter.json",
+                "MessageSent",
+                Vec::new(),
+                Bytes::from_static(&[0xab, 0xcd]).abi_encode(),
+                "0xabcd".to_owned(),
+            ),
+        ] {
+            let contract = registry
+                .iter_contracts()
+                .find(|c| c.abi_path.ends_with(abi))
+                .expect("contract");
+            let event = contract
+                .abi_ref()
+                .events()
+                .find(|e| e.name == name)
+                .expect("event");
+            let mut topics = vec![event.selector()];
+            topics.extend(indexed);
+            let log = Log::new_unchecked(contract.address, topics, data.into());
+            assert_eq!(
+                decode_log_event(&log, Some(&registry), contract.chain_id),
+                DecodedEventDto {
+                    emitter: contract.address,
+                    event_name: name.to_owned(),
+                    summary,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn registry_event_dispatch_preserves_malformed_logs_and_erc20_precedence() {
+        use std::path::Path;
+
+        use alloy_primitives::{B256, Log};
+        use hpm_domain::DecodedEventDto;
+        use hpm_registry::ContractRegistry;
+
+        use super::{decode_log_event, dynamic_event_summary, word_event_summary};
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&dir).expect("registry");
+        let weth = registry
+            .iter_contracts()
+            .find(|c| c.abi_path.ends_with("WETH9.json"))
+            .expect("WETH");
+        let event = weth
+            .abi_ref()
+            .events()
+            .find(|e| e.name == "Deposit")
+            .expect("Deposit");
+        let who = Address::repeat_byte(0xab).into_word();
+        let decode = |log: &Log| decode_log_event(log, Some(&registry), weth.chain_id);
+        // Missing and excess topics also cover the right total word count in the wrong places.
+        for (indexed, bytes) in [(1, 32), (0, 64), (2, 0), (1, 31), (1, 33), (1, 64)] {
+            let mut topics = vec![event.selector()];
+            topics.resize(1 + indexed, who);
+            let log = Log::new_unchecked(weth.address, topics, vec![0xff; bytes].into());
+            let canonical = dynamic_event_summary(event, &log);
+            if (indexed, bytes) == (1, 32) {
+                assert_eq!(word_event_summary(event, &log), canonical);
+            } else {
+                assert_eq!(word_event_summary(event, &log), None);
+            }
+            let unknown = decode_log_event(&log, None, weth.chain_id);
+            assert_eq!(decode_log_event(&log, Some(&registry), ChainId(0)), unknown);
+            let expected = canonical.map_or(unknown, |summary| DecodedEventDto {
+                emitter: weth.address,
+                event_name: "Deposit".to_owned(),
+                summary,
+            });
+            assert_eq!(decode(&log), expected, "{indexed} topics and {bytes} bytes");
+        }
+        for selector in [erc20_transfer_topic(), erc20_approval_topic(), B256::ZERO] {
+            let log =
+                Log::new_unchecked(weth.address, vec![selector, who, who], vec![1; 32].into());
+            assert_eq!(decode(&log), decode_log_event(&log, None, weth.chain_id));
+        }
     }
 
     #[test]

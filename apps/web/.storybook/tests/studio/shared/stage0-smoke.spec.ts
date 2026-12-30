@@ -10,7 +10,7 @@ import {
 } from "./auditHelpers";
 import {
   assertFastOverflowAndClipping, assertFastOverflowAndGlow, openFastStudioStory,
-  runFastStrictAxeAudit, withManualA11yGlobals,
+  runFastStrictAxeAudit, runFastStudioAudit, runFastStudioMatrixSweep, withManualA11yGlobals,
 } from "./fastAudit";
 
 const family = "studio-shared-studio-smoke";
@@ -201,6 +201,28 @@ test("Stage 0 Compare updates child globals in place and fastAxe catches parent,
   await expect(page.getByRole("heading", { level: 2 })).toHaveText(["Option B", "Option C", "Option A"]);
   await runFastStrictAxeAudit(page);
 
+  // Switching to a different Compare family keeps all three child iframes mounted
+  // (zero iframe reload) while updating their loaded story and resetting reveal state.
+  await openFastStudioStory(page, "studio-foundation-brandart--compare", "scheme:light");
+  const brandOrder = ["c", "a", "b"] as const;
+  await Promise.all(
+    brandOrder.map(async (option, idx) => {
+      const child = frames.nth(idx).contentFrame();
+      await expect(child.locator("html")).toHaveAttribute(
+        "data-story-id",
+        `studio-foundation-brandart--option-${option}`,
+      );
+      await expect(child.locator("html")).toHaveAttribute("data-scheme", "light");
+      const stamp = await child.locator("html").evaluate(() =>
+        (window as unknown as { __compareStamp?: number }).__compareStamp,
+      );
+      expect(stamp).toBeGreaterThanOrEqual(100);
+      expect(stamp).toBeLessThan(103);
+    }),
+  );
+  await expect(page.getByRole("heading", { level: 2 })).toHaveText(["Candidate 1", "Candidate 2", "Candidate 3"]);
+  await openFastStudioStory(page, `${family}--compare`, preferences);
+
   // Verify fastAxe fails closed on an injected child-iframe violation.
   const child2 = page.frames()[2]!;
   await child2.evaluate(() => {
@@ -239,6 +261,68 @@ test("Stage 0 Compare updates child globals in place and fastAxe catches parent,
   ).rejects.toThrow(/label-content-name-mismatch/);
   await page.evaluate(() => document.getElementById("injected-label-mismatch")?.remove());
   await runFastStrictAxeAudit(page, { include: "#storybook-root", extraRules: ["label-content-name-mismatch"] });
+
+  // Verify runFastStudioAudit fails closed on clipped text, duplicate glow, and
+  // CSS orientation lock (proving CSSOM preload cache invalidates on stylesheet changes).
+  await runFastStudioAudit(page, studioViewports[1]);
+  await page.evaluate(() => {
+    const clipHost = document.createElement("div");
+    clipHost.id = "injected-clip-host";
+    clipHost.style.cssText = "width: 24px; overflow: hidden; white-space: nowrap;";
+    const clippedBtn = document.createElement("button");
+    clippedBtn.type = "button";
+    clippedBtn.textContent = "This text intentionally overflows its narrow clip container";
+    clipHost.appendChild(clippedBtn);
+    document.body.appendChild(clipHost);
+  });
+  await expect(runFastStudioAudit(page, studioViewports[1])).rejects.toThrow();
+  await page.evaluate(() => document.getElementById("injected-clip-host")?.remove());
+
+  await page.evaluate(() => {
+    const g1 = document.createElement("span");
+    g1.id = "injected-glow-1";
+    g1.dataset.glow = "true";
+    const g2 = document.createElement("span");
+    g2.id = "injected-glow-2";
+    g2.dataset.glow = "true";
+    document.body.append(g1, g2);
+  });
+  await expect(runFastStudioAudit(page, studioViewports[1])).rejects.toThrow();
+  await page.evaluate(() => {
+    document.getElementById("injected-glow-1")?.remove();
+    document.getElementById("injected-glow-2")?.remove();
+  });
+
+  await page.evaluate(() => {
+    const lockStyle = document.createElement("style");
+    lockStyle.id = "injected-orientation-lock";
+    lockStyle.textContent = "@media (orientation: landscape) { body { transform: rotate(90deg); } }";
+    document.head.appendChild(lockStyle);
+  });
+  await expect(
+    runFastStudioAudit(page, studioViewports[1], { extraRules: ["css-orientation-lock"] }),
+  ).rejects.toThrow(/css-orientation-lock/);
+  await page.evaluate(() => document.getElementById("injected-orientation-lock")?.remove());
+  await runFastStudioAudit(page, studioViewports[1], { extraRules: ["css-orientation-lock"] });
+
+  // Verify runFastStudioMatrixSweep covers all modes and fails closed with exact
+  // selector diagnostics when a violation is introduced.
+  await runFastStudioMatrixSweep(page, studioViewports[1], [
+    { scheme: "light", contrast: "standard", cvd: "off", label: "smoke-light" },
+    { scheme: "dark", contrast: "more", cvd: "plus", label: "smoke-dark-hc" },
+  ]);
+  await page.evaluate(() => {
+    const img = document.createElement("img");
+    img.id = "injected-matrix-violation";
+    img.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+    document.body.appendChild(img);
+  });
+  await expect(
+    runFastStudioMatrixSweep(page, studioViewports[1], [
+      { scheme: "light", contrast: "standard", cvd: "off", label: "smoke-fail" },
+    ]),
+  ).rejects.toThrow(/image-alt/);
+  await page.evaluate(() => document.getElementById("injected-matrix-violation")?.remove());
 });
 
 test("Stage 0 captures all independent scheme, contrast, CVD and viewport combinations", async ({ page }, info) => {
