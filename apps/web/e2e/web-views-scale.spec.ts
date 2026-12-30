@@ -1,4 +1,4 @@
-import { expect, test, type Route } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
@@ -406,7 +406,7 @@ test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bur
   expect(burstFetches).toBeLessThanOrEqual(2);
 });
 
-test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+async function installFleetStream(page: Page) {
   await page.addInitScript(() => {
     class PortfolioStream extends EventTarget {
       constructor() {
@@ -419,6 +419,71 @@ test("Fleet query edits release pinned SSE ranks even when the same rows still m
     }
     Object.defineProperty(window, "EventSource", { value: PortfolioStream });
   });
+}
+
+test("dense Fleet swaps only matching scatter pixels and drops them on a same-size refresh", async ({ page }) => {
+  await installFleetStream(page);
+  await installFixtureRoutes(page);
+  let gap = 10;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: 1500 }, (_, i) => ({
+        position_id: `deposit-${i}`,
+        label: `Deposit ${i}`,
+        dual_valuation: {
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+          onchain_mark_base: String((1000 + i) * 10000),
+          swap_realizable_base: String((1000 + i) * (10000 - gap)),
+          inefficiency_gap_bps: gap,
+        },
+      })),
+    },
+  }));
+  await page.goto("/fleet");
+  const canvas = page.locator("canvas.fleet-gap-canvas");
+  await expect(canvas).toBeVisible();
+  const monitor = await canvas.evaluateHandle(async (element: HTMLCanvasElement) => {
+    const settle = () => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    await settle();
+    const ctx = element.getContext("2d")!;
+    const begin = ctx.beginPath.bind(ctx);
+    let paths = 0;
+    ctx.beginPath = () => {
+      paths++;
+      begin();
+    };
+    return async () => {
+      await settle();
+      const pixels = ctx.getImageData(0, 0, element.width, element.height).data;
+      const digest = await crypto.subtle.digest("SHA-256", pixels);
+      return { paths, pixels: Array.from(new Uint8Array(digest)) };
+    };
+  });
+  const read = () => monitor.evaluate((snapshot) => snapshot());
+  const light = await read();
+  await page.getByTestId("scheme-dark-btn").click();
+  const dark = await read();
+  expect(dark.pixels).not.toEqual(light.pixels);
+  expect(dark.paths).toBe(1); // One nominal band, no pass with the old palette.
+  await page.getByTestId("scheme-light-btn").click();
+  expect(await read()).toEqual({ ...light, paths: 1 });
+
+  gap = 80;
+  await page.evaluate(() => window.dispatchEvent(new Event("update-fleet")));
+  await expect.poll(async () => (await read()).pixels).not.toEqual(light.pixels);
+  const updated = await read();
+  await page.getByTestId("scheme-dark-btn").click();
+  expect((await read()).pixels).not.toEqual(dark.pixels);
+  await page.getByTestId("scheme-light-btn").click();
+  expect((await read()).pixels).toEqual(updated.pixels);
+});
+
+test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+  await installFleetStream(page);
   await installFixtureRoutes(page, { positionsKind: "strata" });
   await page.goto("/fleet", { waitUntil: "domcontentloaded" });
   await page.locator('[data-app-ready="true"]').waitFor();

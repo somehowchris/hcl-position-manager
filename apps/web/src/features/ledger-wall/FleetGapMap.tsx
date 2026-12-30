@@ -1,7 +1,6 @@
 "use client";
 
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
-import { usePreferences } from "@/components/providers/PreferencesProvider";
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { MuseumLabel } from "@/components/glacier/Surfaces";
 import type { FleetPositionRow } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
@@ -383,11 +382,6 @@ type ResolvedCanvasPalette = Record<
   { readonly fill: string; readonly stroke: string; readonly lineWidth: number }
 >;
 
-interface PaletteCacheEntry {
-  key: string;
-  palette: ResolvedCanvasPalette;
-}
-
 const CANVAS_TOKEN_NAMES = [
   "--garnet-mark",
   "--garnet-ink",
@@ -399,41 +393,8 @@ const CANVAS_TOKEN_NAMES = [
   "--lagoon-ink",
 ] as const;
 
-let cachedCanvasPalette: PaletteCacheEntry | null = null;
-
-function computePaletteThemeKey(scheme: string, cvd: string, contrast: string): string {
-  const root = document.documentElement;
-  const forced =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(forced-colors: active)").matches
-      ? "1"
-      : "0";
-  const prefersDark =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "1"
-      : "0";
-  return `${scheme}|${cvd}|${contrast}|${root.dataset.scheme ?? ""}|${root.dataset.cvd ?? ""}|${root.dataset.contrast ?? ""}|${forced}|${prefersDark}`;
-}
-
-/**
- * Resolves all 8 Glacier Ledger scatter tokens in a SINGLE style recalc (zero write-read
- * interleaving) and caches the resolved palette across resizes and SSE ticks until theme,
- * CVD, contrast, or forced-colors actually changes.
- */
-function resolveCanvasPalette(
-  host: Element,
-  scheme: string,
-  cvd: string,
-  contrast: string,
-): ResolvedCanvasPalette {
-  const key = computePaletteThemeKey(scheme, cvd, contrast);
-  if (cachedCanvasPalette && cachedCanvasPalette.key === key) {
-    return cachedCanvasPalette.palette;
-  }
-
+/** Resolve the scatter tokens together, with a single style recalc. */
+function resolveCanvasPalette(host: Element): ResolvedCanvasPalette {
   const container = document.createElement("span");
   container.style.position = "absolute";
   container.style.visibility = "hidden";
@@ -455,120 +416,200 @@ function resolveCanvasPalette(
     stroke: colors[7]!,
     lineWidth: 0.75,
   };
-  const palette: ResolvedCanvasPalette = {
+  return {
     critical: { fill: colors[0]!, stroke: colors[1]!, lineWidth: 1.25 },
     elevated: { fill: colors[2]!, stroke: colors[3]!, lineWidth: 1.25 },
     caution: { fill: colors[4]!, stroke: colors[5]!, lineWidth: 1.25 },
     nominal: nominalStyle,
     unassessed: nominalStyle,
   };
-  cachedCanvasPalette = { key, palette };
-  return palette;
 }
 
-/**
- * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
- * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
- * (zero hardcoded color literals) and redraws automatically on theme/CVD/contrast changes.
- */
+function drawBands(
+  ctx: CanvasRenderingContext2D,
+  pointsByBand: GapMapGeometry["nonOutlierPointsByBand"],
+  palette: ResolvedCanvasPalette,
+) {
+  // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
+  for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
+    const band = BAND_DRAW_ORDER[b]!;
+    const bucket = pointsByBand[band];
+    const len = bucket.length;
+    if (len === 0) continue;
+
+    const style = palette[band];
+    ctx.fillStyle = style.fill;
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = style.lineWidth;
+    ctx.beginPath();
+    if (band === "critical") {
+      for (let i = 0; i < len; i += 1) {
+        const { cx, cy } = bucket[i]!;
+        ctx.moveTo(cx, cy - 5);
+        ctx.lineTo(cx + 5, cy);
+        ctx.lineTo(cx, cy + 5);
+        ctx.lineTo(cx - 5, cy);
+        ctx.closePath();
+      }
+    } else if (band === "elevated") {
+      for (let i = 0; i < len; i += 1) {
+        const { cx, cy } = bucket[i]!;
+        ctx.moveTo(cx, cy - 4.75);
+        ctx.lineTo(cx + 4.75, cy + 3.75);
+        ctx.lineTo(cx - 4.75, cy + 3.75);
+        ctx.closePath();
+      }
+    } else if (band === "caution") {
+      for (let i = 0; i < len; i += 1) {
+        const { cx, cy } = bucket[i]!;
+        ctx.moveTo(cx, cy - 4.5);
+        ctx.lineTo(cx + 4.5, cy + 3.5);
+        ctx.lineTo(cx - 4.5, cy + 3.5);
+        ctx.closePath();
+      }
+    } else {
+      const tau = Math.PI * 2;
+      for (let i = 0; i < len; i += 1) {
+        const { cx, cy } = bucket[i]!;
+        ctx.moveTo(cx + 3, cy);
+        ctx.arc(cx, cy, 3, 0, tau);
+      }
+    }
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+// At most one previous palette (4 MiB RGBA), and only for expensive paths.
+// A hit briefly owns a second bitmap while the two sets of marks swap places.
+const MAX_SAVED_PIXELS = 1024 * 1024;
+const DENSE_BAND_SIZE = 1024;
+
+/** Save only the outgoing scatter marks. Labels and selection stay in the SVG. */
+function createPaletteSwap() {
+  let saved: OffscreenCanvasRenderingContext2D | null = null;
+  let savedKey: string | null = null;
+
+  return (ctx: CanvasRenderingContext2D, current: string, next: string) => {
+    if (typeof OffscreenCanvas === "undefined") return false;
+    const { canvas } = ctx;
+    let hit: ImageBitmap | null = null;
+    try {
+      if (!saved) {
+        const buffer = new OffscreenCanvas(canvas.width, canvas.height);
+        saved = buffer.getContext("2d");
+        buffer.addEventListener("contextlost", () => {
+          savedKey = null;
+        });
+      }
+      if (!saved || saved.isContextLost?.()) return false;
+      // Transfer leaves a transparent buffer ready to receive the outgoing palette.
+      if (savedKey === next) hit = saved.canvas.transferToImageBitmap();
+      else saved.clearRect(0, 0, canvas.width, canvas.height);
+      saved.drawImage(canvas, 0, 0);
+      savedKey = current;
+      if (!hit) return false;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(hit, 0, 0);
+      return true;
+    } catch {
+      // Allocation/transfer can fail on a constrained device. Keep the direct draw path.
+      savedKey = null;
+      return false;
+    } finally {
+      hit?.close();
+    }
+  };
+}
+
+/** DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions). */
 const CanvasScatterLayer = memo(function CanvasScatterLayer({
   width,
   height,
   pointsByBand,
-  scheme,
-  cvd,
-  contrast,
 }: {
   readonly width: number;
   readonly height: number;
-  readonly pointsByBand: Readonly<Record<RiskBand, readonly PlottedPoint[]>>;
-  readonly scheme: string;
-  readonly cvd: string;
-  readonly contrast: string;
+  readonly pointsByBand: GapMapGeometry["nonOutlierPointsByBand"];
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const drawRef = useRef<() => void>(() => {});
+  const paletteRef = useRef<ResolvedCanvasPalette | null>(null);
+  const drawRef = useRef<(() => void) | null>(null);
+  const hasDrawn = useRef(false);
 
-  const draw = useCallback(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
-    const pixelW = Math.max(1, Math.round(width * dpr));
-    const pixelH = Math.max(1, Math.round(height * dpr));
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
 
-    const host = canvas.parentElement ?? document.body;
-    const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
-
-    // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
-    for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
-      const band = BAND_DRAW_ORDER[b]!;
-      const bucket = pointsByBand[band];
-      const len = bucket.length;
-      if (len === 0) continue;
-
-      const style = palette[band];
-      ctx.fillStyle = style.fill;
-      ctx.strokeStyle = style.stroke;
-      ctx.lineWidth = style.lineWidth;
-      ctx.beginPath();
-      if (band === "critical") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 5);
-          ctx.lineTo(cx + 5, cy);
-          ctx.lineTo(cx, cy + 5);
-          ctx.lineTo(cx - 5, cy);
-          ctx.closePath();
-        }
-      } else if (band === "elevated") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 4.75);
-          ctx.lineTo(cx + 4.75, cy + 3.75);
-          ctx.lineTo(cx - 4.75, cy + 3.75);
-          ctx.closePath();
-        }
-      } else if (band === "caution") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 4.5);
-          ctx.lineTo(cx + 4.5, cy + 3.5);
-          ctx.lineTo(cx - 4.5, cy + 3.5);
-          ctx.closePath();
-        }
-      } else {
-        const tau = Math.PI * 2;
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx + 3, cy);
-          ctx.arc(cx, cy, 3, 0, tau);
-        }
+    const dense = BAND_DRAW_ORDER.some((band) => pointsByBand[band].length > DENSE_BAND_SIZE);
+    let swap: ReturnType<typeof createPaletteSwap> | null = null;
+    let currentKey: string | null = null;
+    let scale = 0;
+    const draw = () => {
+      if (ctx.isContextLost?.()) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const pixelW = Math.max(1, Math.round(width * dpr));
+      const pixelH = Math.max(1, Math.round(height * dpr));
+      if (scale !== dpr || canvas.width !== pixelW || canvas.height !== pixelH) {
+        scale = dpr;
+        currentKey = null;
+        swap = null;
+        if (canvas.width !== pixelW) canvas.width = pixelW;
+        if (canvas.height !== pixelH) canvas.height = pixelH;
       }
-      ctx.fill();
-      ctx.stroke();
-    }
-  }, [width, height, pointsByBand, scheme, cvd, contrast]);
 
-  drawRef.current = draw;
-
-  useEffect(() => {
-    draw();
-  }, [draw]);
-
-  // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
-  useEffect(() => {
-    const onThemeChange = () => {
-      cachedCanvasPalette = null;
-      drawRef.current();
+      paletteRef.current ??= resolveCanvasPalette(canvas.parentElement ?? canvas);
+      const palette = paletteRef.current;
+      const key = JSON.stringify(palette);
+      if (key === currentKey) return;
+      ctx.resetTransform();
+      // No spare surface on mount, resize or live data updates.
+      if (currentKey && dense && pixelW * pixelH <= MAX_SAVED_PIXELS) {
+        swap ??= createPaletteSwap();
+      }
+      if (!currentKey || !swap?.(ctx, currentKey, key)) {
+        ctx.clearRect(0, 0, pixelW, pixelH);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawBands(ctx, pointsByBand, palette);
+      }
+      currentKey = key;
+      hasDrawn.current = true;
     };
+
+    // Skip the provisional width on mount. Afterwards commit new data with its SVG overlay.
+    drawRef.current = draw;
+    const frame = hasDrawn.current ? null : requestAnimationFrame(draw);
+    if (frame === null) draw();
+    const restore = () => {
+      currentKey = null;
+      draw();
+    };
+    canvas.addEventListener("contextrestored", restore);
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      canvas.removeEventListener("contextrestored", restore);
+      swap = null;
+      drawRef.current = null;
+    };
+  }, [width, height, pointsByBand]);
+
+  // The provider commits the CSS attributes after React renders. Observe that change
+  // directly so the old palette is never drawn in response to new preference props.
+  useLayoutEffect(() => {
+    const onThemeChange = () => {
+      paletteRef.current = null;
+      drawRef.current?.();
+    };
+    const resolution = () => window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    let dprMedia = resolution();
+    const onDprChange = () => {
+      dprMedia.removeEventListener("change", onDprChange);
+      dprMedia = resolution();
+      dprMedia.addEventListener("change", onDprChange);
+      drawRef.current?.();
+    };
+    dprMedia.addEventListener("change", onDprChange);
     const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
     const prefersDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
     forcedColorsMedia.addEventListener("change", onThemeChange);
@@ -579,9 +620,11 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       attributeFilter: ["data-scheme", "data-cvd", "data-contrast"],
     });
     return () => {
+      dprMedia.removeEventListener("change", onDprChange);
       forcedColorsMedia.removeEventListener("change", onThemeChange);
       prefersDarkMedia.removeEventListener("change", onThemeChange);
       attrObserver.disconnect();
+      paletteRef.current = null;
     };
   }, []);
 
@@ -790,7 +833,6 @@ export const FleetGapMap = memo(function FleetGapMap({
   onLocatePosition,
   t,
 }: FleetGapMapProps) {
-  const { scheme, cvd, contrast } = usePreferences();
   const plot = usePlotWidth(560);
 
   const gapMap = useMemo(() => buildGapMapGeometry(allRows, plot.width), [allRows, plot.width]);
@@ -843,9 +885,6 @@ export const FleetGapMap = memo(function FleetGapMap({
                 width={gapMap.W}
                 height={gapMap.H}
                 pointsByBand={gapMap.nonOutlierPointsByBand}
-                scheme={scheme}
-                cvd={cvd}
-                contrast={contrast}
               />
             )}
             <svg
