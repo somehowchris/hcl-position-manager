@@ -44,6 +44,22 @@ test("Fleet selection skips IDs outside the virtual window", async ({ page }) =>
   expect(await reads()).toBe(0);
 });
 
+test("Fleet previews four exceptions across filters and View all shows the full queue", async ({ page }) => {
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+  const search = page.getByTestId("fleet-search-input");
+  await search.fill("no matching position");
+  await expect(page.getByTestId("fleet-row-count")).toHaveText(/^0\b/);
+  await expect(page.getByTestId("fleet-exception-queue").getByRole("button")).toHaveText([
+    /pos-517$/, /pos-474$/, /pos-431$/, /pos-388$/,
+  ]);
+  const viewAll = page.getByTestId("fleet-queue-view-all");
+  await expect(viewAll).toContainText("4 of 43");
+  await viewAll.click();
+  await expect(search).toHaveValue("needs:review");
+  await expect(page.getByTestId("fleet-row-count")).toHaveText(/^43\b/);
+});
+
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await openPortfolio(page, "/fleet");

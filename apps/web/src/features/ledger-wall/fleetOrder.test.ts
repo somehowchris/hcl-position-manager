@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
+import { createFleetOrder, selectExceptionPreview, type IndexedFleetRow } from "./fleetOrder";
 
 function entries(labels: readonly string[]): IndexedFleetRow[] {
   return labels.map((label, sourceIndex) => ({
@@ -36,6 +36,50 @@ function entries(labels: readonly string[]): IndexedFleetRow[] {
     isExc: false,
   }));
 }
+
+test("Fleet exception preview keeps earlier ties when a late row displaces fourth place", () => {
+  const indexed = entries(["A", "B", "C", "D", "E", "F"]).map((entry, i) => ({
+    ...entry,
+    isExc: true,
+    row: { ...entry.row, gapBps: i === 5 ? 0 : null, exitBase: null, exceptionNote: "Review" },
+  }));
+  const { exceptionTotal, queuePreview } = selectExceptionPreview(indexed);
+  assert.equal(exceptionTotal, 6);
+  assert.deepEqual(queuePreview.map((row) => row.label), ["F", "A", "B", "C"]);
+});
+
+test("Fleet exception totals and cards match a stable full sort on sparse and dense snapshots", () => {
+  const bands = ["critical", "elevated", "caution", "nominal", "unassessed"] as const;
+  const samples = entries(Array.from({ length: 500 }, (_, i) => String(i)));
+  for (const stride of [0, 17, 4, 1]) {
+    const indexed = samples.map((entry, i) => {
+      const isExc = stride > 0 && i % stride === 0;
+      const row = Object.freeze({
+        ...entry.row,
+        riskBand: bands[(i * 3 + 2) % bands.length]!,
+        gapBps: [null, -2, 0, 20, 20, 100][i % 6] ?? null,
+        exitBase: i % 7 === 0 ? null : i % 11,
+        reasonCodes: isExc && i % 3 === 0 ? ["elevated_spread"] : [],
+        exceptionNote: isExc && i % 3 !== 0 ? "Review" : null,
+      });
+      return Object.freeze({ ...entry, row, isExc });
+    });
+    for (const size of [0, 1, 3, 4, 5, 25, 500]) {
+      const snapshot = Object.freeze(indexed.slice(0, size));
+      const expected = snapshot
+        .map(({ row }) => row)
+        .filter((row) => row.reasonCodes.length > 0 || row.exceptionNote !== null)
+        .sort((a, b) =>
+          bands.indexOf(a.riskBand) - bands.indexOf(b.riskBand) ||
+          (b.gapBps ?? -1) - (a.gapBps ?? -1) ||
+          (b.exitBase ?? -1) - (a.exitBase ?? -1),
+        );
+      const { exceptionTotal, queuePreview } = selectExceptionPreview(snapshot);
+      assert.equal(exceptionTotal, expected.length);
+      assert.deepEqual(queuePreview, expected.slice(0, 4));
+    }
+  }
+});
 
 test("Fleet reuses equal results and restricts a cached order without comparing values again", () => {
   const indexed = entries(["A", "B", "C", "D", "E", "F"]);
