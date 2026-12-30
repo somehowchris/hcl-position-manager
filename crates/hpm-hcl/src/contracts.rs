@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_json_abi::{Function, JsonAbi, Param, StateMutability};
-use alloy_primitives::{Address, B256, I256, U256, keccak256};
+use alloy_primitives::{Address, B256, I256, Keccak256, U256, keccak256};
 use hpm_domain::{
     CanonicalWriter, Chain, ContractId, DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel,
     MetamorphicPolicy, SourceSpan,
@@ -1663,7 +1663,7 @@ type MatchedOverload<'a> = (&'a Function, SmallVec<[DynSolType; 4]>);
 
 struct OverloadMatch<'a> {
     matching: SmallVec<[MatchedOverload<'a>; 2]>,
-    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
+    first_mismatch: Option<(usize, &'a Param)>,
 }
 
 fn match_abi_overloads<'a>(
@@ -1671,7 +1671,7 @@ fn match_abi_overloads<'a>(
     arg_vals: &[TypedValue],
 ) -> OverloadMatch<'a> {
     let mut matching: SmallVec<[MatchedOverload<'a>; 2]> = SmallVec::new();
-    let mut first_mismatch: Option<(usize, String, Cow<'static, str>)> = None;
+    let mut first_mismatch: Option<(usize, &'a Param)> = None;
 
     for func in overloads {
         if func.inputs.len() != arg_vals.len() {
@@ -1680,18 +1680,13 @@ fn match_abi_overloads<'a>(
         let mut parsed_params: SmallVec<[DynSolType; 4]> = SmallVec::with_capacity(arg_vals.len());
         let mut all_ok = true;
         for (idx, (param, arg_val)) in func.inputs.iter().zip(arg_vals.iter()).enumerate() {
-            let sol_type_str = param.selector_type();
-            let matched_sol = parse_sol_type_opt(sol_type_str.as_ref())
+            let matched_sol = param_to_dyn_sol_type(param)
                 .filter(|sol| typed_value_matches_sol_type(arg_val, sol));
             if let Some(sol) = matched_sol {
                 parsed_params.push(sol);
             } else {
                 if first_mismatch.is_none() {
-                    first_mismatch = Some((
-                        idx,
-                        sol_type_str.into_owned(),
-                        describe_typed_value(arg_val),
-                    ));
+                    first_mismatch = Some((idx, param));
                 }
                 all_ok = false;
                 break;
@@ -1727,12 +1722,16 @@ fn report_no_matching_overload(
     method_name: &str,
     overloads: &[Function],
     arg_vals: &[TypedValue],
-    first_mismatch: Option<(usize, String, Cow<'static, str>)>,
+    first_mismatch: Option<(usize, &Param)>,
     call_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) {
-    if let Some((idx, expected_sol, actual_desc)) = first_mismatch {
-        let bad_span = arg_vals.get(idx).map_or(call_span, |v| v.span);
+    if let Some((idx, expected_param)) = first_mismatch {
+        let expected_sol = expected_param.selector_type();
+        let (bad_span, actual_desc) = arg_vals.get(idx).map_or_else(
+            || (call_span, Cow::Borrowed("unknown")),
+            |v| (v.span, describe_typed_value(v)),
+        );
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
@@ -1871,12 +1870,13 @@ fn build_resolved_abi_call(
     call_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ResolvedAbiCall> {
-    let mut output_sol_types = SmallVec::new();
-    let mut outputs = SmallVec::new();
-    let mut output_names = SmallVec::new();
+    let out_len = selected.outputs.len();
+    let mut output_sol_types = SmallVec::with_capacity(out_len);
+    let mut outputs = SmallVec::with_capacity(out_len);
+    let mut output_names = SmallVec::with_capacity(out_len);
     for out in &selected.outputs {
-        let sol_str = out.selector_type();
-        let Some(parsed) = parse_sol_type_opt(sol_str.as_ref()) else {
+        let Some(parsed) = param_to_dyn_sol_type(out) else {
+            let sol_str = out.selector_type();
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3001,
@@ -1894,7 +1894,7 @@ fn build_resolved_abi_call(
     }
 
     Some(ResolvedAbiCall {
-        selector: selected.selector().0,
+        selector: function_selector_fast(selected),
         param_sol_types,
         output_sol_types,
         outputs,
@@ -2054,6 +2054,11 @@ pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool 
         return const_value_matches_sol_type(cv, sol);
     }
     if let Some(actual_sig) = val.abi_type.as_deref() {
+        if let Some(matched) =
+            sol_sig_assignable_to_fast(actual_sig, sol, IntWidthMatch::WidenAllowed, 0)
+        {
+            return matched;
+        }
         return parse_sol_type_opt(actual_sig)
             .is_some_and(|actual| sol_type_assignable_to(&actual, sol));
     }
@@ -2168,6 +2173,387 @@ fn parse_scalar_sol_type_fast(sol_type: &str) -> Option<DynSolType> {
     }
 }
 
+const MAX_ABI_FAST_DEPTH: usize = 64;
+
+/// Parses a canonical positive decimal array length (non-empty, no leading zeros, fits `usize`).
+#[inline]
+fn parse_canonical_array_len(bytes: &[u8]) -> Option<usize> {
+    let (&first, rest) = bytes.split_first()?;
+    if !matches!(first, b'1'..=b'9') {
+        return None;
+    }
+    let mut acc = usize::from(first.wrapping_sub(b'0'));
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc
+            .checked_mul(10)?
+            .checked_add(usize::from(b.wrapping_sub(b'0')))?;
+    }
+    Some(acc)
+}
+
+/// Wraps `base` in left-to-right canonical Solidity array suffixes (`[]` / `[N]`).
+fn wrap_array_suffixes(mut base: DynSolType, mut rest: &[u8]) -> Option<DynSolType> {
+    while !rest.is_empty() {
+        let after_open = rest.strip_prefix(b"[")?;
+        if let Some(after_close) = after_open.strip_prefix(b"]") {
+            base = DynSolType::Array(Box::new(base));
+            rest = after_close;
+        } else {
+            let close_pos = after_open.iter().position(|&b| b == b']')?;
+            let len_bytes = after_open.get(..close_pos)?;
+            let len = parse_canonical_array_len(len_bytes)?;
+            base = DynSolType::FixedArray(Box::new(base), len);
+            rest = after_open.get(close_pos.checked_add(1)?..)?;
+        }
+    }
+    Some(base)
+}
+
+/// Validates that `rest` consists solely of zero or more canonical `[]` / `[N]` array suffixes.
+#[inline]
+fn is_valid_canonical_array_suffixes(mut rest: &[u8]) -> bool {
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix(b"[") else {
+            return false;
+        };
+        if let Some(after_close) = after_open.strip_prefix(b"]") {
+            rest = after_close;
+        } else {
+            let Some(close_pos) = after_open.iter().position(|&b| b == b']') else {
+                return false;
+            };
+            let Some(len_bytes) = after_open.get(..close_pos) else {
+                return false;
+            };
+            if parse_canonical_array_len(len_bytes).is_none() {
+                return false;
+            }
+            let Some(next) = close_pos.checked_add(1).and_then(|i| after_open.get(i..)) else {
+                return false;
+            };
+            rest = next;
+        }
+    }
+    true
+}
+
+/// Single-pass parser for canonical Solidity scalar, array, fixed-array, and tuple ABI type
+/// strings. Non-canonical or exotic spellings (whitespace, `[0]`, `Contract.Enum`, `tuple(...)`,
+/// empty `()`, `function`, depth `>= 64`) return `None` so callers fall back to
+/// [`DynSolType::parse`] for 100% parity.
+fn parse_compound_sol_type_fast(sol_type: &str, depth: usize) -> Option<DynSolType> {
+    if depth >= MAX_ABI_FAST_DEPTH {
+        return None;
+    }
+    if let Some(scalar) = parse_scalar_sol_type_fast(sol_type) {
+        return Some(scalar);
+    }
+    let bytes = sol_type.as_bytes();
+    if bytes.first() == Some(&b'(') {
+        let next_depth = depth.checked_add(1)?;
+        let mut paren_depth = 0usize;
+        let mut elem_start = 1usize;
+        let mut fields = Vec::new();
+        for (idx, &b) in bytes.iter().enumerate().skip(1) {
+            match b {
+                b'(' => paren_depth = paren_depth.checked_add(1)?,
+                b')' => {
+                    if paren_depth == 0 {
+                        if idx == 1 {
+                            return None;
+                        }
+                        let elem = sol_type.get(elem_start..idx)?;
+                        if elem.is_empty() {
+                            return None;
+                        }
+                        fields.push(parse_compound_sol_type_fast(elem, next_depth)?);
+                        let rest = bytes.get(idx.checked_add(1)?..)?;
+                        return wrap_array_suffixes(DynSolType::Tuple(fields), rest);
+                    }
+                    paren_depth = paren_depth.checked_sub(1)?;
+                }
+                b',' if paren_depth == 0 => {
+                    let elem = sol_type.get(elem_start..idx)?;
+                    if elem.is_empty() {
+                        return None;
+                    }
+                    fields.push(parse_compound_sol_type_fast(elem, next_depth)?);
+                    elem_start = idx.checked_add(1)?;
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let bracket_idx = sol_type.find('[')?;
+    let base = parse_scalar_sol_type_fast(sol_type.get(..bracket_idx)?)?;
+    wrap_array_suffixes(base, bytes.get(bracket_idx..)?)
+}
+
+/// Converts an [`alloy_json_abi::Param`] directly into a [`DynSolType`] without formatting an
+/// intermediate `param.selector_type()` string or running `winnow`.
+fn param_to_dyn_sol_type_fast(param: &Param, depth: usize) -> Option<DynSolType> {
+    if depth >= MAX_ABI_FAST_DEPTH {
+        return None;
+    }
+    if let Some(suffix) = param.ty.strip_prefix("tuple")
+        && (suffix.is_empty() || suffix.starts_with('['))
+    {
+        if param.components.is_empty() {
+            return None;
+        }
+        let next_depth = depth.checked_add(1)?;
+        let mut fields = Vec::with_capacity(param.components.len());
+        for comp in &param.components {
+            fields.push(param_to_dyn_sol_type_fast(comp, next_depth)?);
+        }
+        return wrap_array_suffixes(DynSolType::Tuple(fields), suffix.as_bytes());
+    }
+    if !param.components.is_empty() {
+        return None;
+    }
+    parse_compound_sol_type_fast(&param.ty, depth)
+}
+
+#[inline]
+fn param_to_dyn_sol_type(param: &Param) -> Option<DynSolType> {
+    if let Some(parsed) = param_to_dyn_sol_type_fast(param, 0) {
+        return Some(parsed);
+    }
+    let sol_str = param.selector_type();
+    parse_sol_type_slow(sol_str.as_ref())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntWidthMatch {
+    WidenAllowed,
+    Exact,
+}
+
+fn sol_tuple_sig_assignable_to_fast(
+    inner: &str,
+    exp_fields: &[DynSolType],
+    next_depth: usize,
+) -> Option<bool> {
+    let mut paren_depth = 0usize;
+    let mut elem_start = 0usize;
+    let mut field_idx = 0usize;
+    for (idx, &b) in inner.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => paren_depth = paren_depth.checked_add(1)?,
+            b')' => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b',' if paren_depth == 0 => {
+                let elem = inner.get(elem_start..idx)?;
+                if elem.is_empty() {
+                    return None;
+                }
+                let Some(exp_field) = exp_fields.get(field_idx) else {
+                    return Some(false);
+                };
+                if !sol_sig_assignable_to_fast(elem, exp_field, IntWidthMatch::Exact, next_depth)? {
+                    return Some(false);
+                }
+                field_idx = field_idx.checked_add(1)?;
+                elem_start = idx.checked_add(1)?;
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    let last_elem = inner.get(elem_start..)?;
+    if last_elem.is_empty() {
+        return None;
+    }
+    let Some(exp_field) = exp_fields.get(field_idx) else {
+        return Some(false);
+    };
+    if !sol_sig_assignable_to_fast(last_elem, exp_field, IntWidthMatch::Exact, next_depth)? {
+        return Some(false);
+    }
+    Some(field_idx.checked_add(1)? == exp_fields.len())
+}
+
+/// Zero-allocation structural check matching a canonical Solidity ABI signature string
+/// (`actual_sig`) against an already-parsed `expected: &DynSolType`.
+///
+/// Mirrors [`sol_type_assignable_to`] exactly: integer width widening (`a <= e`) is permitted
+/// ONLY at the root (`IntWidthMatch::WidenAllowed`); nested array/tuple components require exact
+/// equality (`IntWidthMatch::Exact`). Returns `None` on non-canonical or deep (`>= 64`) strings so
+/// callers fall back to [`parse_sol_type_opt`] + [`sol_type_assignable_to`].
+fn sol_sig_assignable_to_fast(
+    actual_sig: &str,
+    expected: &DynSolType,
+    width_mode: IntWidthMatch,
+    depth: usize,
+) -> Option<bool> {
+    if depth >= MAX_ABI_FAST_DEPTH {
+        return None;
+    }
+    if let Some(actual_scalar) = parse_scalar_sol_type_fast(actual_sig) {
+        let ok = match (actual_scalar, expected) {
+            (DynSolType::Address, DynSolType::Address)
+            | (DynSolType::Bool, DynSolType::Bool)
+            | (DynSolType::Bytes, DynSolType::Bytes)
+            | (DynSolType::String, DynSolType::String) => true,
+            (DynSolType::Uint(a), DynSolType::Uint(e))
+            | (DynSolType::Int(a), DynSolType::Int(e)) => match width_mode {
+                IntWidthMatch::WidenAllowed => a <= *e,
+                IntWidthMatch::Exact => a == *e,
+            },
+            (DynSolType::FixedBytes(a), DynSolType::FixedBytes(e)) => a == *e,
+            _ => false,
+        };
+        return Some(ok);
+    }
+    let bytes = actual_sig.as_bytes();
+    if bytes.last() == Some(&b']') {
+        let last_idx = bytes.len().checked_sub(1)?;
+        let mut open_idx = last_idx;
+        while open_idx > 0 {
+            open_idx = open_idx.saturating_sub(1);
+            let b = *bytes.get(open_idx)?;
+            if b == b'[' {
+                let inner_sig = actual_sig.get(..open_idx)?;
+                let len_bytes = bytes.get(open_idx.checked_add(1)?..last_idx)?;
+                let next_depth = depth.checked_add(1)?;
+                if len_bytes.is_empty() {
+                    let DynSolType::Array(exp_inner) = expected else {
+                        return Some(false);
+                    };
+                    return sol_sig_assignable_to_fast(
+                        inner_sig,
+                        exp_inner,
+                        IntWidthMatch::Exact,
+                        next_depth,
+                    );
+                }
+                let actual_len = parse_canonical_array_len(len_bytes)?;
+                let DynSolType::FixedArray(exp_inner, exp_len) = expected else {
+                    return Some(false);
+                };
+                if actual_len != *exp_len {
+                    return Some(false);
+                }
+                return sol_sig_assignable_to_fast(
+                    inner_sig,
+                    exp_inner,
+                    IntWidthMatch::Exact,
+                    next_depth,
+                );
+            }
+            if !b.is_ascii_digit() {
+                return None;
+            }
+        }
+        return None;
+    }
+    if bytes.first() == Some(&b'(') && bytes.last() == Some(&b')') {
+        let DynSolType::Tuple(exp_fields) = expected else {
+            return Some(false);
+        };
+        if bytes.len() == 2 {
+            return None;
+        }
+        let inner = actual_sig.get(1..bytes.len().checked_sub(1)?)?;
+        return sol_tuple_sig_assignable_to_fast(inner, exp_fields, depth.checked_add(1)?);
+    }
+    None
+}
+
+/// Returns `true` iff `base` is already in canonical Solidity selector form (excludes aliases like
+/// `uint`, `int`, `byte`, `fixed`, `ufixed` that require canonical expansion before hashing).
+#[inline]
+fn is_canonical_selector_base(base: &str) -> bool {
+    match base.as_bytes() {
+        b"uint256" | b"address" | b"bool" | b"bytes32" | b"bytes" | b"string" | b"int256" => true,
+        [b'u', b'i', b'n', b't', rest @ ..] | [b'i', b'n', b't', rest @ ..] => {
+            parse_canonical_int_bits(rest).is_some()
+        }
+        [b'b', b'y', b't', b'e', b's', rest @ ..] => {
+            parse_canonical_fixed_bytes_len(rest).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn hash_param_selector_type_fast(param: &Param, hasher: &mut Keccak256, depth: usize) -> bool {
+    if depth >= MAX_ABI_FAST_DEPTH {
+        return false;
+    }
+    if let Some(suffix) = param.ty.strip_prefix("tuple")
+        && (suffix.is_empty() || suffix.starts_with('['))
+    {
+        if param.components.is_empty() || !is_valid_canonical_array_suffixes(suffix.as_bytes()) {
+            return false;
+        }
+        hasher.update(b"(");
+        for (idx, comp) in param.components.iter().enumerate() {
+            if idx > 0 {
+                hasher.update(b",");
+            }
+            if !hash_param_selector_type_fast(comp, hasher, depth.saturating_add(1)) {
+                return false;
+            }
+        }
+        hasher.update(b")");
+        hasher.update(suffix.as_bytes());
+        return true;
+    }
+    if !param.components.is_empty() {
+        return false;
+    }
+    let (base, suffix) = match param.ty.find('[') {
+        Some(i) => {
+            let (Some(b), Some(s)) = (param.ty.get(..i), param.ty.get(i..)) else {
+                return false;
+            };
+            (b, s)
+        }
+        None => (param.ty.as_str(), ""),
+    };
+    if is_canonical_selector_base(base) && is_valid_canonical_array_suffixes(suffix.as_bytes()) {
+        hasher.update(param.ty.as_bytes());
+        return true;
+    }
+    false
+}
+
+/// Computes the 4-byte Keccak-256 selector for `func` directly into a stack [`Keccak256`] state
+/// without allocating a full signature `String`, falling back to [`Function::selector`] on
+/// non-canonical aliases or deep tuples.
+#[inline]
+fn function_selector_fast(func: &Function) -> [u8; 4] {
+    let mut hasher = Keccak256::new();
+    hasher.update(func.name.as_bytes());
+    hasher.update(b"(");
+    for (idx, param) in func.inputs.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b",");
+        }
+        if !hash_param_selector_type_fast(param, &mut hasher, 0) {
+            return func.selector().0;
+        }
+    }
+    hasher.update(b")");
+    let [b0, b1, b2, b3, ..] = hasher.finalize().0;
+    [b0, b1, b2, b3]
+}
+
+#[inline]
+fn is_non_scalar_sol_type_syntax(sol_type: &str) -> bool {
+    sol_type.starts_with('(') || sol_type.starts_with("tuple(") || sol_type.ends_with(']')
+}
+
 #[cold]
 #[inline(never)]
 fn parse_sol_type_slow(sol_type: &str) -> Option<DynSolType> {
@@ -2176,7 +2562,7 @@ fn parse_sol_type_slow(sol_type: &str) -> Option<DynSolType> {
 
 #[inline]
 fn parse_sol_type_opt(sol_type: &str) -> Option<DynSolType> {
-    if let Some(parsed) = parse_scalar_sol_type_fast(sol_type) {
+    if let Some(parsed) = parse_compound_sol_type_fast(sol_type, 0) {
         return Some(parsed);
     }
     parse_sol_type_slow(sol_type)
@@ -2186,7 +2572,13 @@ fn parse_sol_type_opt(sol_type: &str) -> Option<DynSolType> {
 /// type string parsed via `alloy_dyn_abi::DynSolType`.
 #[must_use]
 pub fn ir_type_matches_sol_type(ir_ty: IrType, sol_type: &str) -> bool {
-    parse_sol_type_opt(sol_type)
+    if let Some(parsed) = parse_scalar_sol_type_fast(sol_type) {
+        return ir_type_matches_parsed_sol_type(ir_ty, &parsed);
+    }
+    if is_non_scalar_sol_type_syntax(sol_type) {
+        return false;
+    }
+    parse_sol_type_slow(sol_type)
         .is_some_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
 }
 
@@ -2206,7 +2598,14 @@ const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
 /// Maps a Solidity ABI output type string into a semantic [`IrType`].
 #[must_use]
 pub fn sol_type_to_ir_type(sol_type: &str) -> IrType {
-    parse_sol_type_opt(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
+    if let Some(parsed) = parse_scalar_sol_type_fast(sol_type) {
+        return parsed_sol_type_to_ir_type(&parsed);
+    }
+    if is_non_scalar_sol_type_syntax(sol_type) {
+        return IrType::Bytes;
+    }
+    parse_sol_type_slow(sol_type)
+        .map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
 }
 
 fn read_safe_abi_file(
@@ -2601,6 +3000,220 @@ mod tests {
                     ir_type_matches_sol_type(ir_ty, s),
                     ref_match,
                     "ir_type_matches_sol_type parity mismatch on ({ir_ty:?}, `{s}`)"
+                );
+            }
+        }
+    }
+
+    fn symbolic_abi_typed_value(ty: IrType, sig: &str) -> TypedValue {
+        let mut val = TypedValue::constant(
+            ConstValue::Bool(false),
+            ty,
+            SourceSpan::new(hpm_domain::FileId(0), 0, 0),
+        );
+        val.payload = EvalPayload::Symbolic {
+            value_id: hpm_execution_ir::ValueId(0),
+            receipt_standard: None,
+            producer_span: None,
+        };
+        val.abi_type = Some(sig.to_owned());
+        val
+    }
+
+    #[test]
+    fn compound_abi_fast_paths_match_reference_on_edge_cases_and_widening_invariance() {
+        let compound_cases = [
+            "uint256[]",
+            "uint256[2]",
+            "uint256[2][]",
+            "uint256[][2]",
+            "uint256[2][3]",
+            "address[]",
+            "bytes32[4]",
+            "(address,address,uint24,address,uint256,uint256,uint256,uint160)",
+            "(address,bool,bytes)[]",
+            "((address,uint256)[2],bytes32,bool)[3][]",
+            "uint8[]",
+            "int24[2]",
+            "uint[]",
+            "int[2]",
+            "uint256[0]",
+            "uint256[01]",
+            "()",
+            "(uint256,)",
+            "(uint256, address)",
+            "(uint256),(address)",
+            "tuple(uint256,address)",
+            "Contract.Enum",
+            "function",
+            "fixed128x18",
+            "not_a_type[]",
+        ];
+
+        let mut deep_sig = String::from("uint256");
+        for _ in 0..68 {
+            deep_sig = format!("({deep_sig})");
+        }
+        let mut all_cases: Vec<&str> = compound_cases.to_vec();
+        all_cases.push(&deep_sig);
+
+        let ir_types = sample_ir_types();
+        let expected_types: Vec<DynSolType> = [
+            "uint256",
+            "uint8",
+            "int256",
+            "int24",
+            "address",
+            "uint256[]",
+            "uint8[]",
+            "uint256[2]",
+            "uint256[2][]",
+            "uint256[][2]",
+            "int256[2]",
+            "int24[2]",
+            "(uint256,address)",
+            "(uint8,address)",
+            "(address,bool,bytes)[]",
+            "((address,uint256)[2],bytes32,bool)[3][]",
+        ]
+        .iter()
+        .filter_map(|s| DynSolType::parse(s).ok())
+        .collect();
+
+        for &sig in &all_cases {
+            let reference = DynSolType::parse(sig).ok();
+            assert_eq!(
+                parse_sol_type_opt(sig),
+                reference,
+                "parse_sol_type_opt mismatch on `{sig}`"
+            );
+            let ref_ir = reference
+                .as_ref()
+                .map_or(IrType::Bytes, parsed_sol_type_to_ir_type);
+            assert_eq!(
+                sol_type_to_ir_type(sig),
+                ref_ir,
+                "sol_type_to_ir_type mismatch on `{sig}`"
+            );
+            for &ir_ty in &ir_types {
+                let ref_match = reference
+                    .as_ref()
+                    .is_some_and(|p| ir_type_matches_parsed_sol_type(ir_ty, p));
+                assert_eq!(
+                    ir_type_matches_sol_type(ir_ty, sig),
+                    ref_match,
+                    "ir_type_matches_sol_type mismatch on ({ir_ty:?}, `{sig}`)"
+                );
+            }
+            let sym_val = symbolic_abi_typed_value(IrType::Bytes, sig);
+            for exp in &expected_types {
+                let ref_assign = reference
+                    .as_ref()
+                    .is_some_and(|actual| sol_type_assignable_to(actual, exp));
+                assert_eq!(
+                    typed_value_matches_sol_type(&sym_val, exp),
+                    ref_assign,
+                    "typed_value_matches_sol_type mismatch for actual=`{sig}` expected=`{exp}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sol_sig_assignable_to_fast_enforces_root_only_widening() {
+        // Verify root widening works while nested widening is strictly rejected.
+        let uint8_sym = symbolic_abi_typed_value(IrType::Uint256, "uint8");
+        let uint8_arr_sym = symbolic_abi_typed_value(IrType::Bytes, "uint8[]");
+        let uint8_tup_sym = symbolic_abi_typed_value(IrType::Bytes, "(uint8,address)");
+        assert!(typed_value_matches_sol_type(
+            &uint8_sym,
+            &DynSolType::Uint(256)
+        ));
+        assert!(!typed_value_matches_sol_type(
+            &uint8_arr_sym,
+            &DynSolType::Array(Box::new(DynSolType::Uint(256)))
+        ));
+        assert!(!typed_value_matches_sol_type(
+            &uint8_tup_sym,
+            &DynSolType::Tuple(vec![DynSolType::Uint(256), DynSolType::Address])
+        ));
+    }
+
+    #[test]
+    fn param_to_dyn_sol_type_and_selector_fast_match_alloy_across_repo_abis() {
+        let abis_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/abis");
+        let mut stack = vec![abis_dir];
+        let mut checked_functions = 0usize;
+        let mut checked_params = 0usize;
+
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Ok(abi) = serde_json::from_slice::<JsonAbi>(&bytes) else {
+                    continue;
+                };
+                for func in abi.functions() {
+                    checked_functions = checked_functions.saturating_add(1);
+                    assert_eq!(
+                        function_selector_fast(func),
+                        func.selector().0,
+                        "selector mismatch on `{}` in {}",
+                        func.name,
+                        path.display()
+                    );
+                    for param in func.inputs.iter().chain(func.outputs.iter()) {
+                        checked_params = checked_params.saturating_add(1);
+                        let sig = param.selector_type();
+                        let reference = DynSolType::parse(sig.as_ref()).ok();
+                        assert_eq!(
+                            param_to_dyn_sol_type(param),
+                            reference,
+                            "param_to_dyn_sol_type mismatch on `{sig}` in {}::{}",
+                            path.display(),
+                            func.name
+                        );
+                        if let Some(ref exp) = reference {
+                            let sym = symbolic_abi_typed_value(IrType::Bytes, sig.as_ref());
+                            assert!(
+                                typed_value_matches_sol_type(&sym, exp),
+                                "self-assignability failed on `{sig}` in {}::{}",
+                                path.display(),
+                                func.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_functions >= 50 && checked_params >= 100,
+            "expected substantial real ABI coverage (checked {checked_functions} fns, {checked_params} params)"
+        );
+
+        // Explicitly test non-canonical alias fallback (`uint`, `int`, `byte`) in function_selector_fast.
+        let alias_abi: JsonAbi = serde_json::from_str(
+            r#"[{"type":"function","name":"f","inputs":[{"name":"a","type":"uint"},{"name":"b","type":"int[]"},{"name":"c","type":"tuple","components":[{"name":"x","type":"uint"},{"name":"y","type":"bytes32"}]}],"outputs":[],"stateMutability":"nonpayable"}]"#,
+        )
+        .unwrap_or_default();
+        for func in alias_abi.functions() {
+            assert_eq!(function_selector_fast(func), func.selector().0);
+            for p in &func.inputs {
+                assert_eq!(
+                    param_to_dyn_sol_type(p),
+                    DynSolType::parse(p.selector_type().as_ref()).ok()
                 );
             }
         }

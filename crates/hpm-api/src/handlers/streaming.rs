@@ -15,12 +15,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures_util::{SinkExt as _, StreamExt as _, stream};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, stream};
 use hpm_domain::DiagCode;
 use hpm_hcl::{CompileMode, compile_str};
 use serde::{Deserialize, Serialize};
@@ -453,11 +453,22 @@ fn encode_ws_event_frame(ev: &StreamEventEnvelope) -> Result<String, serde_json:
     )
 )]
 pub async fn get_ws(
-    State(state): State<ApiState>,
+    state: State<ApiState>,
     headers: HeaderMap,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    websocket_response(state, &headers, ext.as_ref(), session_ext, ws, None)
+}
+
+pub(crate) fn websocket_response(
+    State(state): State<ApiState>,
+    headers: &HeaderMap,
+    ext: Option<&Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
+    ws: WebSocketUpgrade,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<Response, ApiError> {
     let Some(origin_header) = headers.get(header::ORIGIN) else {
         return Err(ApiError::Forbidden {
@@ -467,7 +478,7 @@ pub async fn get_ws(
                 "WebSocket upgrade strictly requires an `Origin` header matching server allowed_origins (CSWSH protection)",
             ),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     };
     let Ok(origin) = origin_header.to_str() else {
@@ -476,7 +487,7 @@ pub async fn get_ws(
             title: "Cross-Origin WebSocket Rejected",
             detail: String::from("malformed non-ASCII `Origin` header on WebSocket upgrade"),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     };
     let allowed = state
@@ -492,18 +503,46 @@ pub async fn get_ws(
                 "WebSocket `Origin` `{origin}` is not present in server allowed_origins allowlist"
             ),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     }
     let session_key =
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
+        // Telemetry subscribers often send only small pings or replay commands.
+        // Keep the initial per-connection read buffer small. Larger HCL requests
+        // are assembled across reads up to the configured message limit.
+        .read_buffer_size(8 * 1024)
         .max_message_size(max_bytes)
-        .on_upgrade(move |socket| handle_ws_socket(socket, state, session_key)))
+        .on_upgrade(move |socket| async move {
+            let (mut sender, receiver) = socket.split();
+            let handler = handle_ws_socket(&mut sender, receiver, state, session_key);
+            let Some(signal) = &mut shutdown else {
+                return handler.await;
+            };
+            // Race the whole handler, including a blocked replay. Check the
+            // current value first in case shutdown won before the upgrade.
+            tokio::select! {
+                biased;
+                _ = signal.wait_for(|stop| *stop) => {}
+                () = handler => return,
+            }
+            // Poll once: never wait for a stalled reader or a close handshake.
+            let close = CloseFrame {
+                code: close_code::AWAY,
+                reason: "server shutdown".into(),
+            };
+            let _ = sender.send(Message::Close(Some(close))).now_or_never();
+        }))
 }
 
-async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: String) {
+async fn handle_ws_socket(
+    sender: &mut stream::SplitSink<WebSocket, Message>,
+    mut receiver: stream::SplitStream<WebSocket>,
+    state: ApiState,
+    session_key: String,
+) {
     struct WsClientGuard {
         state: ApiState,
     }
@@ -515,13 +554,12 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
     state.metrics().adjust_ws_clients(1);
     let guard = WsClientGuard { state };
 
-    let (mut sender, mut receiver) = socket.split();
     let mut live_rx = guard.state.events().subscribe();
 
     let hello = WsServerMessageRef::Connected {
         latest_seq: guard.state.events().latest_seq(),
     };
-    if send_ws_json(&mut sender, &hello).await.is_err() {
+    if send_ws_json(sender, &hello).await.is_err() {
         return;
     }
 
@@ -534,7 +572,7 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
                             &guard.state,
                             session_key.as_str(),
                             text.as_str(),
-                            &mut sender,
+                            sender,
                         )
                         .await
                         .is_err()
@@ -557,14 +595,14 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
                         if !ev.is_visible_to_session(session_key.as_str()) {
                             continue;
                         }
-                        if send_ws_event(&mut sender, ev.as_ref()).await.is_err() {
+                        if send_ws_event(sender, ev.as_ref()).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let latest = guard.state.events().latest_seq();
                         let envelope = resync_required_event(latest, latest, now_unix_ms());
-                        if send_ws_event(&mut sender, &envelope).await.is_err() {
+                        if send_ws_event(sender, &envelope).await.is_err() {
                             break;
                         }
                     }
@@ -969,6 +1007,34 @@ mod ws_wire_tests {
             std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
                 .expect("read ex06");
         (state, source)
+    }
+
+    #[tokio::test]
+    async fn ws_check_larger_than_read_buffer_preserves_the_following_command() {
+        let token = "unit-ws-large-check-0123456789abcdef0123456789abcdef";
+        let (state, source) = ws_cache_fixture(token);
+        let (addr, shutdown) = crate::spawn_ephemeral_server(state).await.expect("server");
+        let mut ws = connect_ws_client(addr, token).await;
+        let cmd = serde_json::json!({
+            "op": "check_hcl",
+            "source": format!("#{}\n{source}", "x".repeat(24 * 1024)),
+        })
+        .to_string();
+        write_masked_ws_frame(&mut ws, &cmd).await;
+        write_masked_ws_frame(&mut ws, r#"{"op":"ping"}"#).await;
+        let check: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("check result");
+        assert_eq!(
+            check.pointer("/result/success"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        let pong: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("pong");
+        assert_eq!(
+            pong.get("type").and_then(serde_json::Value::as_str),
+            Some("pong")
+        );
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]

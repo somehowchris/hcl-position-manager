@@ -500,6 +500,29 @@ impl MorphoWatchIndex {
     }
 }
 
+/// Maximum cached `(address, id)` -> `B256` key mappings per protocol vertical to bound memory
+/// on blocks with arbitrary unregistered emitter addresses.
+const PROTOCOL_KEY_CACHE_LIMIT: usize = 4_096;
+
+/// Cache insertion policy for [`ProtocolKeyCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyCachePolicy {
+    /// Always cache (used for explicitly registered or snapshot-restored entities).
+    Always,
+    /// Cache up to [`PROTOCOL_KEY_CACHE_LIMIT`] (used for arbitrary incoming block logs).
+    Bounded,
+}
+
+/// Lazy O(1) cache of deterministic `blake3` map keys for tracked oracle feeds and lending markets.
+///
+/// Stored behind `Option<ProtocolKeyCache>` so [`ProtocolStateIndexer::new`] remains `const fn`
+/// with zero heap allocation until first registration or block ingestion.
+#[derive(Clone, Debug, Default)]
+struct ProtocolKeyCache {
+    oracle_keys: HashMap<(Address, Option<B256>), B256>,
+    lending_keys: HashMap<(Address, Option<B256>, Address), B256>,
+}
+
 /// Extended protocol state indexer maintaining lending markets, vaults, staking gauges, oracles,
 /// and governance timelocks with exact reorg unwind and `lane_id = 0` risk alert generation.
 #[derive(Clone, Debug)]
@@ -513,11 +536,13 @@ pub struct ProtocolStateIndexer {
     staking_gauges: BTreeMap<Address, StakingGaugeState>,
     oracles: BTreeMap<B256, OracleFeedState>,
     timelock_ops: BTreeMap<B256, TimelockOperationState>,
-    /// Tracked Morpho Blue `(morpho_contract, market_id, [slot0, slot1, slot2])` tuples watched
-    /// directly in Channel 2 (slots precomputed once at registration).
-    morpho_watched_markets: Vec<(Address, B256, [U256; 3])>,
+    /// Tracked Morpho Blue `(morpho_contract, market_id, [slot0, slot1, slot2], lending_key)`
+    /// tuples watched directly in Channel 2 (slots and lending key precomputed once at registration).
+    morpho_watched_markets: Vec<(Address, B256, [U256; 3], B256)>,
     /// Lazy O(1) Morpho watch index synchronized with `morpho_watched_markets`.
     morpho_watch_index: Option<MorphoWatchIndex>,
+    /// Lazy O(1) key cache avoiding repeated `blake3` hashing on steady-state oracle/lending logs.
+    protocol_key_cache: Option<ProtocolKeyCache>,
     /// Monotonic mutation epoch incremented whenever tracked protocol state changes.
     state_epoch: u64,
 }
@@ -538,8 +563,64 @@ impl ProtocolStateIndexer {
             timelock_ops: BTreeMap::new(),
             morpho_watched_markets: Vec::new(),
             morpho_watch_index: None,
+            protocol_key_cache: None,
             state_epoch: 0,
         }
+    }
+
+    fn cached_oracle_key(
+        &mut self,
+        contract: Address,
+        feed_id: Option<B256>,
+        policy: KeyCachePolicy,
+    ) -> B256 {
+        let lookup = (contract, feed_id);
+        if let Some(cache) = self.protocol_key_cache.as_ref()
+            && let Some(&key) = cache.oracle_keys.get(&lookup)
+        {
+            return key;
+        }
+        let key = oracle_key(contract, feed_id);
+        let should_cache = policy == KeyCachePolicy::Always
+            || self
+                .protocol_key_cache
+                .as_ref()
+                .is_none_or(|cache| cache.oracle_keys.len() < PROTOCOL_KEY_CACHE_LIMIT);
+        if should_cache {
+            self.protocol_key_cache
+                .get_or_insert_with(ProtocolKeyCache::default)
+                .oracle_keys
+                .insert(lookup, key);
+        }
+        key
+    }
+
+    fn cached_lending_key(
+        &mut self,
+        market: Address,
+        market_id: Option<B256>,
+        asset: Address,
+        policy: KeyCachePolicy,
+    ) -> B256 {
+        let lookup = (market, market_id, asset);
+        if let Some(cache) = self.protocol_key_cache.as_ref()
+            && let Some(&key) = cache.lending_keys.get(&lookup)
+        {
+            return key;
+        }
+        let key = lending_key(market, market_id, asset);
+        let should_cache = policy == KeyCachePolicy::Always
+            || self
+                .protocol_key_cache
+                .as_ref()
+                .is_none_or(|cache| cache.lending_keys.len() < PROTOCOL_KEY_CACHE_LIMIT);
+        if should_cache {
+            self.protocol_key_cache
+                .get_or_insert_with(ProtocolKeyCache::default)
+                .lending_keys
+                .insert(lookup, key);
+        }
+        key
     }
 
     /// Returns the monotonic state-mutation epoch used to skip redundant WAL subsystem writes.
@@ -600,7 +681,7 @@ impl ProtocolStateIndexer {
             morpho_watched_markets: self
                 .morpho_watched_markets
                 .iter()
-                .map(|(addr, id, _)| (AddressBytes::from(*addr), B256Bytes::from(*id)))
+                .map(|(addr, id, _, _)| (AddressBytes::from(*addr), B256Bytes::from(*id)))
                 .collect(),
         }
     }
@@ -610,12 +691,14 @@ impl ProtocolStateIndexer {
     pub fn restore_from_full_state(&mut self, snap: &ProtocolIndexerStateSnapshot) {
         self.block_number = snap.block_number;
         self.block_hash = snap.block_hash;
+        self.protocol_key_cache = None;
         self.lending_markets.clear();
         for market in &snap.lending_markets {
-            let key = lending_key(
+            let key = self.cached_lending_key(
                 market.market_address.to_address(),
                 market.market_id.map(B256Bytes::to_b256),
                 market.asset.to_address(),
+                KeyCachePolicy::Always,
             );
             self.lending_markets.insert(key, *market);
         }
@@ -630,9 +713,10 @@ impl ProtocolStateIndexer {
         }
         self.oracles.clear();
         for feed in &snap.oracles {
-            let key = oracle_key(
+            let key = self.cached_oracle_key(
                 feed.contract.to_address(),
                 feed.feed_id.map(B256Bytes::to_b256),
+                KeyCachePolicy::Always,
             );
             self.oracles.insert(key, *feed);
         }
@@ -665,9 +749,10 @@ impl ProtocolStateIndexer {
                     if index.watched_set.insert((morpho_addr, market_id)) {
                         let slots = morpho_blue_market_slots(market_id);
                         let [s0, s1, s2] = slots;
+                        let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
                         let market_idx = self.morpho_watched_markets.len();
                         self.morpho_watched_markets
-                            .push((morpho_addr, market_id, slots));
+                            .push((morpho_addr, market_id, slots, key));
                         slot_map.insert(s0, (market_idx, 0));
                         slot_map.insert(s1, (market_idx, 1));
                         slot_map.insert(s2, (market_idx, 2));
@@ -680,9 +765,10 @@ impl ProtocolStateIndexer {
                     let market_id = id.to_b256();
                     if index.watched_set.insert((morpho_addr, market_id)) {
                         let slots = morpho_blue_market_slots(market_id);
+                        let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
                         let market_idx = self.morpho_watched_markets.len();
                         self.morpho_watched_markets
-                            .push((morpho_addr, market_id, slots));
+                            .push((morpho_addr, market_id, slots, key));
                         index.insert_slots(morpho_addr, market_idx, slots, expected);
                     }
                 }
@@ -694,9 +780,10 @@ impl ProtocolStateIndexer {
 
     /// Registers an initial oracle baseline (decimals, heartbeat, circuit-breaker min/max bounds).
     pub fn register_oracle(&mut self, feed: OracleFeedState) {
-        let key = oracle_key(
+        let key = self.cached_oracle_key(
             feed.contract.to_address(),
             feed.feed_id.map(B256Bytes::to_b256),
+            KeyCachePolicy::Always,
         );
         self.oracles.insert(key, feed);
         self.state_epoch = self.state_epoch.wrapping_add(1);
@@ -710,9 +797,10 @@ impl ProtocolStateIndexer {
             .get_or_insert_with(MorphoWatchIndex::default);
         if index.watched_set.insert((morpho_contract, market_id)) {
             let slots = morpho_blue_market_slots(market_id);
+            let key = lending_key(morpho_contract, Some(market_id), Address::ZERO);
             let market_idx = self.morpho_watched_markets.len();
             self.morpho_watched_markets
-                .push((morpho_contract, market_id, slots));
+                .push((morpho_contract, market_id, slots, key));
             index.insert_slots(morpho_contract, market_idx, slots, 0);
             self.state_epoch = self.state_epoch.wrapping_add(1);
         }
@@ -726,10 +814,11 @@ impl ProtocolStateIndexer {
 
     /// Seeds a baseline lending market state.
     pub fn register_lending_market(&mut self, market: LendingMarketState) {
-        let key = lending_key(
+        let key = self.cached_lending_key(
             market.market_address.to_address(),
             market.market_id.map(B256Bytes::to_b256),
             market.asset.to_address(),
+            KeyCachePolicy::Always,
         );
         self.lending_markets.insert(key, market);
         self.state_epoch = self.state_epoch.wrapping_add(1);
@@ -756,21 +845,42 @@ impl ProtocolStateIndexer {
         tx_index: u32,
         outcome: &mut ProtocolBlockOutcome,
     ) {
-        let prev = self.vaults.get(&vault_addr).copied();
         let share_price = compute_share_price_wad(total_assets, total_supply);
-        let next = VaultProtocolState {
-            protocol_id: prev.map_or(ProtocolId::MetaMorpho.as_u8(), |v| v.protocol_id),
-            vault: AddressBytes::from(vault_addr),
-            underlying_asset: AddressBytes::from(underlying_asset),
-            total_assets: U256Bytes::from(total_assets),
-            total_supply: U256Bytes::from(total_supply),
-            share_price_wad: U256Bytes::from(share_price),
-            max_deposit: U256Bytes::from(max_deposit),
-            max_redeem: U256Bytes::from(max_redeem),
-            queued_exit_delay_secs: prev.map_or(0, |v| v.queued_exit_delay_secs),
-            pause_flags: prev.map_or(0, |v| v.pause_flags),
+        let (prev, next_protocol_id) = match self.vaults.entry(vault_addr) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let old = *entry.get();
+                let next = VaultProtocolState {
+                    protocol_id: old.protocol_id,
+                    vault: AddressBytes::from(vault_addr),
+                    underlying_asset: AddressBytes::from(underlying_asset),
+                    total_assets: U256Bytes::from(total_assets),
+                    total_supply: U256Bytes::from(total_supply),
+                    share_price_wad: U256Bytes::from(share_price),
+                    max_deposit: U256Bytes::from(max_deposit),
+                    max_redeem: U256Bytes::from(max_redeem),
+                    queued_exit_delay_secs: old.queued_exit_delay_secs,
+                    pause_flags: old.pause_flags,
+                };
+                entry.insert(next);
+                (Some(old), next.protocol_id)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let next = VaultProtocolState {
+                    protocol_id: ProtocolId::MetaMorpho.as_u8(),
+                    vault: AddressBytes::from(vault_addr),
+                    underlying_asset: AddressBytes::from(underlying_asset),
+                    total_assets: U256Bytes::from(total_assets),
+                    total_supply: U256Bytes::from(total_supply),
+                    share_price_wad: U256Bytes::from(share_price),
+                    max_deposit: U256Bytes::from(max_deposit),
+                    max_redeem: U256Bytes::from(max_redeem),
+                    queued_exit_delay_secs: 0,
+                    pause_flags: 0,
+                };
+                entry.insert(next);
+                (None, next.protocol_id)
+            }
         };
-        self.vaults.insert(vault_addr, next);
         self.state_epoch = self.state_epoch.wrapping_add(1);
         outcome
             .undo
@@ -790,7 +900,7 @@ impl ProtocolStateIndexer {
                         tx_index,
                         severity: RiskSeverity::Critical,
                         kind: ProtocolRiskKind::ProtocolPausedOrCapChanged {
-                            protocol_id: next.protocol_id,
+                            protocol_id: next_protocol_id,
                             target: AddressBytes::from(vault_addr),
                             pause_mask: 0x0100, // sudden share-price drop alert bit
                             new_supply_cap: Some(U256Bytes::from(max_deposit)),
@@ -838,18 +948,47 @@ impl ProtocolStateIndexer {
         self.block_number = block_number;
         self.block_hash = block_hash;
 
+        // 1. Direct Channel-2 Morpho Blue slot-3 updates (zero logs needed!)
+        let mut touched_morpho = self.collect_touched_morpho_writes(diff, extracted);
+        let mut oracle_cap = 0usize;
+        let mut lending_cap = touched_morpho.len();
+        let mut gauge_cap = 0usize;
+        let mut timelock_cap = 0usize;
+        for sig in &extracted.ch1_signals {
+            match sig.kind {
+                Channel1LogKind::OracleUpdate => oracle_cap = oracle_cap.saturating_add(1),
+                Channel1LogKind::LendingOrVaultOrStaking => {
+                    if sig.topic0 == proto_sol::ReserveDataUpdated::SIGNATURE_HASH {
+                        lending_cap = lending_cap.saturating_add(1);
+                    } else if sig.topic0 == proto_sol::GaugeCreated::SIGNATURE_HASH
+                        || sig.topic0 == proto_sol::GaugeKilled::SIGNATURE_HASH
+                    {
+                        gauge_cap = gauge_cap.saturating_add(1);
+                    }
+                }
+                Channel1LogKind::GovernanceOrTimelock
+                    if sig.topic0 != proto_sol::Paused::SIGNATURE_HASH =>
+                {
+                    timelock_cap = timelock_cap.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+
         let mut outcome = ProtocolBlockOutcome {
             undo: ProtocolBlockUndo {
                 block_number,
                 prev_block_number,
                 prev_block_hash,
-                ..ProtocolBlockUndo::default()
+                lending_diffs: Vec::with_capacity(lending_cap),
+                vault_diffs: Vec::new(),
+                gauge_diffs: Vec::with_capacity(gauge_cap),
+                oracle_diffs: Vec::with_capacity(oracle_cap),
+                timelock_diffs: Vec::with_capacity(timelock_cap),
             },
             risk_signals: Vec::new(),
         };
 
-        // 1. Direct Channel-2 Morpho Blue slot-3 updates (zero logs needed!)
-        let mut touched_morpho = self.collect_touched_morpho_writes(diff, extracted);
         if !touched_morpho.is_empty() {
             if touched_morpho.len() > 1 {
                 // Stable sort preserves exact intra-block write order for last-write-wins parity
@@ -890,104 +1029,127 @@ impl ProtocolStateIndexer {
             match sig.kind {
                 Channel1LogKind::LendingOrVaultOrStaking => {
                     if sig.topic0 == proto_sol::ReserveDataUpdated::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::ReserveDataUpdated::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((
+                            reserve,
+                            liquidity_rate,
+                            variable_borrow_rate,
+                            liquidity_index,
+                            variable_borrow_index,
+                        )) =
+                            decode_reserve_data_updated(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let key = lending_key(log.address, None, ev.reserve);
-                        let prev = self.lending_markets.get(&key).copied();
-                        let next = LendingMarketState {
-                            protocol_id: prev.map_or(ProtocolId::AaveV3.as_u8(), |m| m.protocol_id),
-                            market_address: AddressBytes::from(log.address),
-                            market_id: None,
-                            asset: AddressBytes::from(ev.reserve),
-                            total_supply_assets: prev
-                                .map_or_else(U256Bytes::default, |m| m.total_supply_assets),
-                            total_borrow_assets: prev
-                                .map_or_else(U256Bytes::default, |m| m.total_borrow_assets),
-                            liquidity_index_ray: U256Bytes::from(ev.liquidityIndex),
-                            borrow_index_ray: U256Bytes::from(ev.variableBorrowIndex),
-                            supply_rate_ray: U256Bytes::from(ev.liquidityRate),
-                            borrow_rate_ray: U256Bytes::from(ev.variableBorrowRate),
-                            supply_cap: prev.map_or_else(U256Bytes::default, |m| m.supply_cap),
-                            borrow_cap: prev.map_or_else(U256Bytes::default, |m| m.borrow_cap),
-                            ltv_bps: prev.map_or(0, |m| m.ltv_bps),
-                            liquidation_threshold_bps: prev
-                                .map_or(0, |m| m.liquidation_threshold_bps),
-                            status_flags: prev.map_or(
-                                LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
-                                |m| m.status_flags,
-                            ),
-                            last_update_ts: frame.header.timestamp,
+                        let key = self.cached_lending_key(
+                            log.address,
+                            None,
+                            reserve,
+                            KeyCachePolicy::Bounded,
+                        );
+                        let prev = match self.lending_markets.entry(key) {
+                            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                let old = *entry.get();
+                                let mut next = old;
+                                next.market_address = AddressBytes::from(log.address);
+                                next.market_id = None;
+                                next.asset = AddressBytes::from(reserve);
+                                next.liquidity_index_ray = U256Bytes::from(liquidity_index);
+                                next.borrow_index_ray = U256Bytes::from(variable_borrow_index);
+                                next.supply_rate_ray = U256Bytes::from(liquidity_rate);
+                                next.borrow_rate_ray = U256Bytes::from(variable_borrow_rate);
+                                next.last_update_ts = frame.header.timestamp;
+                                entry.insert(next);
+                                Some(old)
+                            }
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(LendingMarketState {
+                                    protocol_id: ProtocolId::AaveV3.as_u8(),
+                                    market_address: AddressBytes::from(log.address),
+                                    market_id: None,
+                                    asset: AddressBytes::from(reserve),
+                                    total_supply_assets: U256Bytes::default(),
+                                    total_borrow_assets: U256Bytes::default(),
+                                    liquidity_index_ray: U256Bytes::from(liquidity_index),
+                                    borrow_index_ray: U256Bytes::from(variable_borrow_index),
+                                    supply_rate_ray: U256Bytes::from(liquidity_rate),
+                                    borrow_rate_ray: U256Bytes::from(variable_borrow_rate),
+                                    supply_cap: U256Bytes::default(),
+                                    borrow_cap: U256Bytes::default(),
+                                    ltv_bps: 0,
+                                    liquidation_threshold_bps: 0,
+                                    status_flags: LENDING_FLAG_ACTIVE
+                                        | LENDING_FLAG_BORROWING_ENABLED,
+                                    last_update_ts: frame.header.timestamp,
+                                });
+                                None
+                            }
                         };
-                        self.lending_markets.insert(key, next);
                         outcome
                             .undo
                             .lending_diffs
                             .push((B256Bytes::from(key), prev));
                     } else if sig.topic0 == proto_sol::GaugeCreated::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::GaugeCreated::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((pool, gauge)) =
+                            decode_gauge_created(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let prev = self.staking_gauges.get(&ev.gauge).copied();
                         let next = StakingGaugeState {
                             protocol_id: ProtocolId::AeroMetaDex.as_u8(),
-                            gauge_or_escrow: AddressBytes::from(ev.gauge),
-                            pool_or_token: AddressBytes::from(ev.pool),
+                            gauge_or_escrow: AddressBytes::from(gauge),
+                            pool_or_token: AddressBytes::from(pool),
                             total_staked_or_locked: U256Bytes::default(),
                             reward_rate_per_sec: U256Bytes::default(),
                             emission_cap: U256Bytes::default(),
                             cooldown_secs: 0,
                             status_flags: GAUGE_FLAG_ALIVE | GAUGE_FLAG_CHAIN_ACTIVE,
                         };
-                        self.staking_gauges.insert(ev.gauge, next);
+                        let prev = self.staking_gauges.insert(gauge, next);
                         outcome
                             .undo
                             .gauge_diffs
-                            .push((AddressBytes::from(ev.gauge), prev));
+                            .push((AddressBytes::from(gauge), prev));
                     } else if sig.topic0 == proto_sol::GaugeKilled::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::GaugeKilled::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some(gauge) =
+                            decode_gauge_killed(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let prev = self.staking_gauges.get(&ev.gauge).copied();
-                        let mut next = prev.unwrap_or_else(|| StakingGaugeState {
-                            protocol_id: ProtocolId::AeroMetaDex.as_u8(),
-                            gauge_or_escrow: AddressBytes::from(ev.gauge),
-                            pool_or_token: AddressBytes::default(),
-                            total_staked_or_locked: U256Bytes::default(),
-                            reward_rate_per_sec: U256Bytes::default(),
-                            emission_cap: U256Bytes::default(),
-                            cooldown_secs: 0,
-                            status_flags: 0,
-                        });
-                        next.status_flags =
-                            (next.status_flags & !GAUGE_FLAG_ALIVE) | GAUGE_FLAG_KILLED;
-                        self.staking_gauges.insert(ev.gauge, next);
+                        let prev = match self.staking_gauges.entry(gauge) {
+                            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                let old = *entry.get();
+                                let mut next = old;
+                                next.status_flags =
+                                    (next.status_flags & !GAUGE_FLAG_ALIVE) | GAUGE_FLAG_KILLED;
+                                entry.insert(next);
+                                Some(old)
+                            }
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(StakingGaugeState {
+                                    protocol_id: ProtocolId::AeroMetaDex.as_u8(),
+                                    gauge_or_escrow: AddressBytes::from(gauge),
+                                    pool_or_token: AddressBytes::default(),
+                                    total_staked_or_locked: U256Bytes::default(),
+                                    reward_rate_per_sec: U256Bytes::default(),
+                                    emission_cap: U256Bytes::default(),
+                                    cooldown_secs: 0,
+                                    status_flags: GAUGE_FLAG_KILLED,
+                                });
+                                None
+                            }
+                        };
                         outcome
                             .undo
                             .gauge_diffs
-                            .push((AddressBytes::from(ev.gauge), prev));
+                            .push((AddressBytes::from(gauge), prev));
                     }
                 }
                 Channel1LogKind::OracleUpdate => {
                     if sig.topic0 == proto_sol::AnswerUpdated::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::AnswerUpdated::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((current, updated_at_u256)) =
+                            decode_answer_updated(log.topics.as_slice(), log.data.as_ref())
                     {
                         let updated_at =
-                            u64::try_from(ev.updatedAt).unwrap_or(frame.header.timestamp);
+                            u64::try_from(updated_at_u256).unwrap_or(frame.header.timestamp);
                         self.apply_oracle_update(
                             ORACLE_KIND_CHAINLINK,
                             log.address,
                             None,
-                            ev.current,
+                            current,
                             0,
                             updated_at,
                             frame.header.timestamp,
@@ -998,15 +1160,13 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::PriceFeedUpdate::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::PriceFeedUpdate::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((id, publish_time, price, conf)) =
+                            decode_price_feed_update(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let abs_price = u128::from(ev.price.unsigned_abs());
+                        let abs_price = u128::from(price.unsigned_abs());
                         let conf_bps_u128 = if abs_price > 0 {
                             mul_div_ceil_u128(
-                                u128::from(ev.conf),
+                                u128::from(conf),
                                 u128::from(BPS_DENOMINATOR),
                                 abs_price,
                             )
@@ -1015,14 +1175,14 @@ impl ProtocolStateIndexer {
                             u128::from(u16::MAX)
                         };
                         let conf_bps = u16::try_from(conf_bps_u128).unwrap_or(u16::MAX);
-                        let answer = I256::try_from(ev.price).unwrap_or(I256::ZERO);
+                        let answer = I256::try_from(price).unwrap_or(I256::ZERO);
                         self.apply_oracle_update(
                             ORACLE_KIND_PYTH,
                             log.address,
-                            Some(ev.id),
+                            Some(id),
                             answer,
                             conf_bps,
-                            ev.publishTime,
+                            publish_time,
                             frame.header.timestamp,
                             block_number,
                             block_hash,
@@ -1031,13 +1191,11 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::OpPoked::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::OpPoked::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((val, age)) =
+                            decode_op_poked(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let answer = I256::from_raw(ev.val);
-                        let updated_at = u64::try_from(ev.age).unwrap_or(frame.header.timestamp);
+                        let answer = I256::from_raw(val);
+                        let updated_at = u64::try_from(age).unwrap_or(frame.header.timestamp);
                         self.apply_oracle_update(
                             ORACLE_KIND_CHRONICLE,
                             log.address,
@@ -1406,45 +1564,70 @@ impl ProtocolStateIndexer {
         block_timestamp: u64,
         outcome: &mut ProtocolBlockOutcome,
     ) {
-        let Some(&(morpho_addr, market_id, _)) = self.morpho_watched_markets.get(market_idx) else {
+        let Some(&(morpho_addr, market_id, _, key)) = self.morpho_watched_markets.get(market_idx)
+        else {
             return;
         };
         let [w0, w1, w2] = words;
-        let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
-        let prev = self.lending_markets.get(&key).copied();
         let decoded = decode_morpho_blue_market(
             w0.unwrap_or(U256::ZERO),
             w1.unwrap_or(U256::ZERO),
             w2.unwrap_or(U256::ZERO),
         );
-        let mut next = prev.unwrap_or_else(|| LendingMarketState {
-            protocol_id: ProtocolId::MorphoBlue.as_u8(),
-            market_address: AddressBytes::from(morpho_addr),
-            market_id: Some(B256Bytes::from(market_id)),
-            asset: AddressBytes::default(),
-            total_supply_assets: U256Bytes::default(),
-            total_borrow_assets: U256Bytes::default(),
-            liquidity_index_ray: U256Bytes::default(),
-            borrow_index_ray: U256Bytes::default(),
-            supply_rate_ray: U256Bytes::default(),
-            borrow_rate_ray: U256Bytes::default(),
-            supply_cap: U256Bytes::default(),
-            borrow_cap: U256Bytes::default(),
-            ltv_bps: 0,
-            liquidation_threshold_bps: 0,
-            status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
-            last_update_ts: block_timestamp,
-        });
-        if w0.is_some() {
-            next.total_supply_assets = U256Bytes::from(U256::from(decoded.total_supply_assets));
-        }
-        if w1.is_some() {
-            next.total_borrow_assets = U256Bytes::from(U256::from(decoded.total_borrow_assets));
-        }
-        if w2.is_some() {
-            next.last_update_ts = u64::try_from(decoded.last_update).unwrap_or(block_timestamp);
-        }
-        self.lending_markets.insert(key, next);
+        let prev = match self.lending_markets.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let old = *entry.get();
+                let mut next = old;
+                if w0.is_some() {
+                    next.total_supply_assets =
+                        U256Bytes::from(U256::from(decoded.total_supply_assets));
+                }
+                if w1.is_some() {
+                    next.total_borrow_assets =
+                        U256Bytes::from(U256::from(decoded.total_borrow_assets));
+                }
+                if w2.is_some() {
+                    next.last_update_ts =
+                        u64::try_from(decoded.last_update).unwrap_or(block_timestamp);
+                }
+                entry.insert(next);
+                Some(old)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let mut next = LendingMarketState {
+                    protocol_id: ProtocolId::MorphoBlue.as_u8(),
+                    market_address: AddressBytes::from(morpho_addr),
+                    market_id: Some(B256Bytes::from(market_id)),
+                    asset: AddressBytes::default(),
+                    total_supply_assets: U256Bytes::default(),
+                    total_borrow_assets: U256Bytes::default(),
+                    liquidity_index_ray: U256Bytes::default(),
+                    borrow_index_ray: U256Bytes::default(),
+                    supply_rate_ray: U256Bytes::default(),
+                    borrow_rate_ray: U256Bytes::default(),
+                    supply_cap: U256Bytes::default(),
+                    borrow_cap: U256Bytes::default(),
+                    ltv_bps: 0,
+                    liquidation_threshold_bps: 0,
+                    status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
+                    last_update_ts: block_timestamp,
+                };
+                if w0.is_some() {
+                    next.total_supply_assets =
+                        U256Bytes::from(U256::from(decoded.total_supply_assets));
+                }
+                if w1.is_some() {
+                    next.total_borrow_assets =
+                        U256Bytes::from(U256::from(decoded.total_borrow_assets));
+                }
+                if w2.is_some() {
+                    next.last_update_ts =
+                        u64::try_from(decoded.last_update).unwrap_or(block_timestamp);
+                }
+                entry.insert(next);
+                None
+            }
+        };
         outcome
             .undo
             .lending_diffs
@@ -1470,48 +1653,80 @@ impl ProtocolStateIndexer {
         tx_index: u32,
         outcome: &mut ProtocolBlockOutcome,
     ) {
-        let key = oracle_key(contract, feed_id);
-        let prev = self.oracles.get(&key).copied();
-        let decimals = prev.map_or(8, |o| o.decimals);
-        let heartbeat_secs = prev.map_or(self.thresholds.default_oracle_heartbeat_secs, |o| {
-            o.heartbeat_secs
-        });
-        let min_answer = prev.map_or(I256::MIN, |o| o.min_answer.to_i256());
-        let max_answer = prev.map_or(I256::MAX, |o| o.max_answer.to_i256());
-
-        let next = OracleFeedState {
-            oracle_kind,
-            contract: AddressBytes::from(contract),
-            feed_id: feed_id.map(B256Bytes::from),
-            answer: I256Bytes::from(new_answer),
-            decimals,
-            confidence_bps,
-            updated_at_secs,
-            heartbeat_secs,
-            min_answer: I256Bytes::from(min_answer),
-            max_answer: I256Bytes::from(max_answer),
+        let key = self.cached_oracle_key(contract, feed_id, KeyCachePolicy::Bounded);
+        let default_hb = self.thresholds.default_oracle_heartbeat_secs;
+        let (prev, decimals, heartbeat_secs, min_answer, max_answer) = match self.oracles.entry(key)
+        {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let old = *entry.get();
+                let min_a = old.min_answer.to_i256();
+                let max_a = old.max_answer.to_i256();
+                let next = OracleFeedState {
+                    oracle_kind,
+                    contract: AddressBytes::from(contract),
+                    feed_id: feed_id.map(B256Bytes::from),
+                    answer: I256Bytes::from(new_answer),
+                    decimals: old.decimals,
+                    confidence_bps,
+                    updated_at_secs,
+                    heartbeat_secs: old.heartbeat_secs,
+                    min_answer: old.min_answer,
+                    max_answer: old.max_answer,
+                };
+                entry.insert(next);
+                (Some(old), old.decimals, old.heartbeat_secs, min_a, max_a)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let next = OracleFeedState {
+                    oracle_kind,
+                    contract: AddressBytes::from(contract),
+                    feed_id: feed_id.map(B256Bytes::from),
+                    answer: I256Bytes::from(new_answer),
+                    decimals: 8,
+                    confidence_bps,
+                    updated_at_secs,
+                    heartbeat_secs: default_hb,
+                    min_answer: I256Bytes::from(I256::MIN),
+                    max_answer: I256Bytes::from(I256::MAX),
+                };
+                entry.insert(next);
+                (None, 8, default_hb, I256::MIN, I256::MAX)
+            }
         };
-        self.oracles.insert(key, next);
         outcome.undo.oracle_diffs.push((B256Bytes::from(key), prev));
 
-        let old_e18 = prev.map_or(U256::ZERO, |o| {
-            normalize_oracle_answer_e18(o.answer.to_i256(), o.decimals)
-        });
-        let new_e18 = normalize_oracle_answer_e18(new_answer, decimals);
-        let deviation_bps = if prev.is_some() && !old_e18.is_zero() {
-            compute_deviation_bps_u256(old_e18, new_e18)
-        } else {
-            0
-        };
         let stale_secs = block_timestamp.saturating_sub(updated_at_secs);
         let circuit_breaker_hit = (min_answer != I256::MIN && new_answer <= min_answer)
             || (max_answer != I256::MAX && new_answer >= max_answer)
             || new_answer <= I256::ZERO;
 
+        let (deviation_bps, normalized) = try_fast_oracle_deviation_bps(prev, new_answer, decimals)
+            .map_or_else(
+                || {
+                    let old_e18 = prev.map_or(U256::ZERO, |o| {
+                        normalize_oracle_answer_e18(o.answer.to_i256(), o.decimals)
+                    });
+                    let new_e18 = normalize_oracle_answer_e18(new_answer, decimals);
+                    let bps = if prev.is_some() && !old_e18.is_zero() {
+                        compute_deviation_bps_u256(old_e18, new_e18)
+                    } else {
+                        0
+                    };
+                    (bps, Some((old_e18, new_e18)))
+                },
+                |bps| (bps, None),
+            );
+
         if deviation_bps > self.thresholds.oracle_jump_alert_bps
             || (heartbeat_secs > 0 && stale_secs > heartbeat_secs)
             || circuit_breaker_hit
         {
+            let (old_e18, new_e18) = normalized.unwrap_or_else(|| {
+                let old_val = prev.map_or(U256::ZERO, |o| {
+                    normalize_oracle_answer_e18(o.answer.to_i256(), o.decimals)
+                });
+                (old_val, normalize_oracle_answer_e18(new_answer, decimals))
+            });
             outcome.risk_signals.push(ProtocolRiskSignal {
                 chain_id: self.chain.chain_id().0,
                 block_number,
@@ -1550,7 +1765,6 @@ impl ProtocolStateIndexer {
         outcome: &mut ProtocolBlockOutcome,
     ) {
         let key = timelock_key(timelock, op_id);
-        let prev = self.timelock_ops.get(&key).copied();
         let op = TimelockOperationState {
             timelock: AddressBytes::from(timelock),
             op_id: B256Bytes::from(op_id),
@@ -1560,7 +1774,7 @@ impl ProtocolStateIndexer {
             selector,
             observed_block: block_number,
         };
-        self.timelock_ops.insert(key, op);
+        let prev = self.timelock_ops.insert(key, op);
         outcome
             .undo
             .timelock_diffs
@@ -1591,12 +1805,121 @@ impl ProtocolStateIndexer {
     }
 }
 
+const POW10_U128: [u128; 39] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
+const MAX_FAST_WAD_ASSETS: u128 = u128::MAX / WAD_SCALE;
+
+const fn u256_fits_u128(v: U256) -> bool {
+    let [_, _, l2, l3] = *v.as_limbs();
+    l2 == 0 && l3 == 0
+}
+
+fn u256_low_u128(v: U256) -> u128 {
+    let [l0, l1, _, _] = *v.as_limbs();
+    u128::from(l0) | (u128::from(l1) << 64)
+}
+
+fn pow10_u256(shift: u8) -> U256 {
+    if let Some(&small) = POW10_U128.get(usize::from(shift)) {
+        return U256::from(small);
+    }
+    if shift <= 76 {
+        let rem = usize::from(shift.saturating_sub(38));
+        if let (Some(&hi), Some(&lo)) = (POW10_U128.get(38), POW10_U128.get(rem)) {
+            return U256::from(hi).saturating_mul(U256::from(lo));
+        }
+    }
+    if shift == 77
+        && let (Some(&hi), Some(&mid)) = (POW10_U128.get(38), POW10_U128.get(38))
+    {
+        return U256::from(hi)
+            .saturating_mul(U256::from(mid))
+            .saturating_mul(U256::from(10u64));
+    }
+    U256::MAX
+}
+
+/// Fast exact unscaled oracle deviation path: for `decimals <= 18` and positive `u128` answers,
+/// `raw * 10^(18 - decimals) <= u128::MAX * 10^18 << U256::MAX` never saturates, so the scaling
+/// factor cancels identically in `|new - old| * 10_000 / old`, avoiding both e18 normalizations
+/// on nominal steady-state updates.
+fn try_fast_oracle_deviation_bps(
+    prev: Option<OracleFeedState>,
+    new_answer: I256,
+    decimals: u8,
+) -> Option<u32> {
+    let old_feed = prev?;
+    if decimals > 18 || new_answer <= I256::ZERO {
+        return None;
+    }
+    let prior_val = old_feed.answer.to_i256();
+    if prior_val <= I256::ZERO {
+        return None;
+    }
+    let prior_mag = prior_val.unsigned_abs();
+    let fresh_mag = new_answer.unsigned_abs();
+    if u256_fits_u128(prior_mag) && u256_fits_u128(fresh_mag) {
+        Some(compute_deviation_bps_u256(prior_mag, fresh_mag))
+    } else {
+        None
+    }
+}
+
 /// Computes exact integer vault share price (`floor(total_assets * 1e18 / total_supply)`),
 /// returning `1e18` when `total_supply == 0`.
 #[must_use]
 pub fn compute_share_price_wad(total_assets: U256, total_supply: U256) -> U256 {
     if total_supply.is_zero() {
         return U256::from(WAD_SCALE);
+    }
+    if u256_fits_u128(total_assets) && u256_fits_u128(total_supply) {
+        let assets = u256_low_u128(total_assets);
+        let supply = u256_low_u128(total_supply);
+        if assets <= MAX_FAST_WAD_ASSETS
+            && let Some(price) = assets.saturating_mul(WAD_SCALE).checked_div(supply)
+        {
+            return U256::from(price);
+        }
     }
     total_assets
         .saturating_mul(U256::from(WAD_SCALE))
@@ -1607,7 +1930,7 @@ pub fn compute_share_price_wad(total_assets: U256, total_supply: U256) -> U256 {
 /// Computes `|new - old| * 10_000 / old` in exact integer basis points.
 #[must_use]
 pub fn compute_deviation_bps_u256(old: U256, new: U256) -> u32 {
-    if old.is_zero() {
+    if old.is_zero() || old == new {
         return 0;
     }
     let diff = if new >= old {
@@ -1615,6 +1938,15 @@ pub fn compute_deviation_bps_u256(old: U256, new: U256) -> u32 {
     } else {
         old.saturating_sub(new)
     };
+    if u256_fits_u128(old) && u256_fits_u128(diff) {
+        let old_u128 = u256_low_u128(old);
+        let diff_u128 = u256_low_u128(diff);
+        if let Some(num) = diff_u128.checked_mul(u128::from(BPS_DENOMINATOR))
+            && let Some(bps) = num.checked_div(old_u128)
+        {
+            return u32::try_from(bps).unwrap_or(u32::MAX);
+        }
+    }
     let bps = diff
         .saturating_mul(U256::from(BPS_DENOMINATOR))
         .checked_div(old)
@@ -1629,17 +1961,154 @@ fn normalize_oracle_answer_e18(answer: I256, decimals: u8) -> U256 {
     let raw = answer.unsigned_abs();
     match decimals.cmp(&18) {
         core::cmp::Ordering::Less => {
-            let shift = u32::from(18u8.saturating_sub(decimals));
-            let factor = U256::from(10u64).saturating_pow(U256::from(shift));
+            let shift = 18u8.saturating_sub(decimals);
+            let factor = pow10_u256(shift);
             raw.saturating_mul(factor)
         }
         core::cmp::Ordering::Greater => {
-            let shift = u32::from(decimals.saturating_sub(18));
-            let factor = U256::from(10u64).saturating_pow(U256::from(shift));
+            let shift = decimals.saturating_sub(18);
+            let factor = pow10_u256(shift);
             raw.checked_div(factor).unwrap_or(U256::ZERO)
         }
         core::cmp::Ordering::Equal => raw,
     }
+}
+
+fn read_u256_word(data: &[u8], offset: usize) -> Option<U256> {
+    let slice = data.get(offset..offset.saturating_add(32))?;
+    let arr: [u8; 32] = slice.try_into().ok()?;
+    Some(U256::from_be_bytes(arr))
+}
+
+fn read_canonical_address_word(word: &[u8]) -> Option<Address> {
+    if word.get(0..12)? != [0u8; 12] {
+        return None;
+    }
+    let tail = word.get(12..32)?;
+    let arr: [u8; 20] = tail.try_into().ok()?;
+    Some(Address::from(arr))
+}
+
+fn read_canonical_u64_word(data: &[u8], offset: usize) -> Option<u64> {
+    let word = data.get(offset..offset.saturating_add(32))?;
+    if word.get(0..24)? != [0u8; 24] {
+        return None;
+    }
+    let tail: [u8; 8] = word.get(24..32)?.try_into().ok()?;
+    Some(u64::from_be_bytes(tail))
+}
+
+fn read_canonical_i64_word(data: &[u8], offset: usize) -> Option<i64> {
+    let word = data.get(offset..offset.saturating_add(32))?;
+    let tail: [u8; 8] = word.get(24..32)?.try_into().ok()?;
+    let val = i64::from_be_bytes(tail);
+    let expected_pad = if val < 0 { [0xFFu8; 24] } else { [0u8; 24] };
+    if word.get(0..24)? != expected_pad {
+        return None;
+    }
+    Some(val)
+}
+
+fn decode_reserve_data_updated(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(Address, U256, U256, U256, U256)> {
+    if let [_, topic1] = topics
+        && data.len() == 160
+        && let Some(reserve) = read_canonical_address_word(topic1.as_slice())
+        && let (Some(liq_rate), Some(var_borrow_rate), Some(liq_idx), Some(var_borrow_idx)) = (
+            read_u256_word(data, 0),
+            read_u256_word(data, 64),
+            read_u256_word(data, 96),
+            read_u256_word(data, 128),
+        )
+    {
+        return Some((reserve, liq_rate, var_borrow_rate, liq_idx, var_borrow_idx));
+    }
+    let ev = proto_sol::ReserveDataUpdated::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((
+        ev.reserve,
+        ev.liquidityRate,
+        ev.variableBorrowRate,
+        ev.liquidityIndex,
+        ev.variableBorrowIndex,
+    ))
+}
+
+fn decode_gauge_created(topics: &[B256], data: &[u8]) -> Option<(Address, Address)> {
+    if let [_, t1, t2, t3] = topics
+        && data.len() == 160
+        && read_canonical_address_word(t1.as_slice()).is_some()
+        && read_canonical_address_word(t2.as_slice()).is_some()
+        && read_canonical_address_word(t3.as_slice()).is_some()
+        && let Some(pool) = data.get(0..32).and_then(read_canonical_address_word)
+        && data
+            .get(32..64)
+            .and_then(read_canonical_address_word)
+            .is_some()
+        && data
+            .get(64..96)
+            .and_then(read_canonical_address_word)
+            .is_some()
+        && let Some(gauge) = data.get(96..128).and_then(read_canonical_address_word)
+        && data
+            .get(128..160)
+            .and_then(read_canonical_address_word)
+            .is_some()
+    {
+        return Some((pool, gauge));
+    }
+    let ev = proto_sol::GaugeCreated::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((ev.pool, ev.gauge))
+}
+
+fn decode_gauge_killed(topics: &[B256], data: &[u8]) -> Option<Address> {
+    if let [_, t1] = topics
+        && data.is_empty()
+        && let Some(gauge) = read_canonical_address_word(t1.as_slice())
+    {
+        return Some(gauge);
+    }
+    let ev = proto_sol::GaugeKilled::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some(ev.gauge)
+}
+
+fn decode_answer_updated(topics: &[B256], data: &[u8]) -> Option<(I256, U256)> {
+    if let [_, t1, _] = topics
+        && data.len() == 32
+        && let Some(updated_at) = read_u256_word(data, 0)
+    {
+        return Some((I256::from_raw(U256::from_be_bytes(t1.0)), updated_at));
+    }
+    let ev = proto_sol::AnswerUpdated::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((ev.current, ev.updatedAt))
+}
+
+fn decode_price_feed_update(topics: &[B256], data: &[u8]) -> Option<(B256, u64, i64, u64)> {
+    if let [_, t1] = topics
+        && data.len() == 96
+        && let (Some(publish_time), Some(price), Some(conf)) = (
+            read_canonical_u64_word(data, 0),
+            read_canonical_i64_word(data, 32),
+            read_canonical_u64_word(data, 64),
+        )
+    {
+        return Some((*t1, publish_time, price, conf));
+    }
+    let ev = proto_sol::PriceFeedUpdate::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((ev.id, ev.publishTime, ev.price, ev.conf))
+}
+
+fn decode_op_poked(topics: &[B256], data: &[u8]) -> Option<(U256, U256)> {
+    if let [_, t1] = topics
+        && data.len() == 64
+        && read_canonical_address_word(t1.as_slice()).is_some()
+        && let (Some(val), Some(age)) = (read_u256_word(data, 0), read_u256_word(data, 32))
+    {
+        return Some((val, age));
+    }
+    let ev = proto_sol::OpPoked::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((ev.val, ev.age))
 }
 
 fn extract_selector_4(data: &[u8]) -> [u8; 4] {
@@ -1648,39 +2117,66 @@ fn extract_selector_4(data: &[u8]) -> [u8; 4] {
         .unwrap_or([0u8; 4])
 }
 
-fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.exex.proto.lending.v1");
-    hasher.update(market.as_slice());
-    if let Some(id) = market_id {
-        hasher.update(&[1u8]);
-        hasher.update(id.as_slice());
-    } else {
-        hasher.update(&[0u8]);
+struct StackHashBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackHashBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
     }
-    hasher.update(asset.as_slice());
-    B256::new(*hasher.finalize().as_bytes())
+
+    fn push(&mut self, src: &[u8]) {
+        let end = self.len.saturating_add(src.len());
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
+            dst.copy_from_slice(src);
+            self.len = end;
+        }
+    }
+
+    fn finalize_b256(&self) -> B256 {
+        let slice = self.buf.get(0..self.len).unwrap_or(&[]);
+        B256::new(*blake3::hash(slice).as_bytes())
+    }
+}
+
+fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256 {
+    let mut buf = StackHashBuf::<98>::new();
+    buf.push(b"hpm.exex.proto.lending.v1");
+    buf.push(market.as_slice());
+    if let Some(id) = market_id {
+        buf.push(&[1u8]);
+        buf.push(id.as_slice());
+    } else {
+        buf.push(&[0u8]);
+    }
+    buf.push(asset.as_slice());
+    buf.finalize_b256()
 }
 
 fn oracle_key(contract: Address, feed_id: Option<B256>) -> B256 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.exex.proto.oracle.v1");
-    hasher.update(contract.as_slice());
+    let mut buf = StackHashBuf::<77>::new();
+    buf.push(b"hpm.exex.proto.oracle.v1");
+    buf.push(contract.as_slice());
     if let Some(id) = feed_id {
-        hasher.update(&[1u8]);
-        hasher.update(id.as_slice());
+        buf.push(&[1u8]);
+        buf.push(id.as_slice());
     } else {
-        hasher.update(&[0u8]);
+        buf.push(&[0u8]);
     }
-    B256::new(*hasher.finalize().as_bytes())
+    buf.finalize_b256()
 }
 
 fn timelock_key(timelock: Address, op_id: B256) -> B256 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.exex.proto.timelock.v1");
-    hasher.update(timelock.as_slice());
-    hasher.update(op_id.as_slice());
-    B256::new(*hasher.finalize().as_bytes())
+    let mut buf = StackHashBuf::<78>::new();
+    buf.push(b"hpm.exex.proto.timelock.v1");
+    buf.push(timelock.as_slice());
+    buf.push(op_id.as_slice());
+    buf.finalize_b256()
 }
 
 #[cfg(test)]
@@ -2324,5 +2820,200 @@ mod tests {
                 indexer = restored;
             }
         }
+    }
+
+    #[test]
+    fn pow10_u256_and_u128_math_fast_paths_match_u256_reference_bit_for_bit() {
+        for shift in 0u8..=255 {
+            assert_eq!(
+                pow10_u256(shift),
+                U256::from(10u64).saturating_pow(U256::from(shift)),
+                "pow10_u256 mismatch at shift={shift}"
+            );
+        }
+        let values = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(10_000u64),
+            U256::from(250_000_000_000_u64),
+            U256::from(251_234_567_890_u64),
+            U256::from(MAX_FAST_WAD_ASSETS),
+            U256::from(MAX_FAST_WAD_ASSETS).saturating_add(U256::from(1u64)),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX).saturating_add(U256::from(1u64)),
+            U256::MAX / U256::from(100_000u64),
+            U256::MAX,
+        ];
+        for a in values {
+            for b in values {
+                let ref_wad = if b.is_zero() {
+                    U256::from(WAD_SCALE)
+                } else {
+                    a.saturating_mul(U256::from(WAD_SCALE))
+                        .checked_div(b)
+                        .unwrap_or(U256::ZERO)
+                };
+                assert_eq!(compute_share_price_wad(a, b), ref_wad);
+
+                let ref_dev = if a.is_zero() {
+                    0
+                } else {
+                    let diff = if b >= a {
+                        b.saturating_sub(a)
+                    } else {
+                        a.saturating_sub(b)
+                    };
+                    let bps = diff
+                        .saturating_mul(U256::from(BPS_DENOMINATOR))
+                        .checked_div(a)
+                        .unwrap_or(U256::ZERO);
+                    u32::try_from(bps).unwrap_or(u32::MAX)
+                };
+                assert_eq!(compute_deviation_bps_u256(a, b), ref_dev);
+            }
+        }
+    }
+
+    #[test]
+    fn stack_blake3_keys_match_hasher_reference() {
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_b = Address::repeat_byte(0x22);
+        let id = B256::repeat_byte(0xAB);
+
+        let ref_lending = |m: Address, mid: Option<B256>, a: Address| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"hpm.exex.proto.lending.v1");
+            h.update(m.as_slice());
+            if let Some(x) = mid {
+                h.update(&[1u8]);
+                h.update(x.as_slice());
+            } else {
+                h.update(&[0u8]);
+            }
+            h.update(a.as_slice());
+            B256::new(*h.finalize().as_bytes())
+        };
+        assert_eq!(
+            lending_key(addr_a, None, addr_b),
+            ref_lending(addr_a, None, addr_b)
+        );
+        assert_eq!(
+            lending_key(addr_a, Some(id), addr_b),
+            ref_lending(addr_a, Some(id), addr_b)
+        );
+
+        let ref_oracle = |c: Address, fid: Option<B256>| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"hpm.exex.proto.oracle.v1");
+            h.update(c.as_slice());
+            if let Some(x) = fid {
+                h.update(&[1u8]);
+                h.update(x.as_slice());
+            } else {
+                h.update(&[0u8]);
+            }
+            B256::new(*h.finalize().as_bytes())
+        };
+        assert_eq!(oracle_key(addr_a, None), ref_oracle(addr_a, None));
+        assert_eq!(oracle_key(addr_a, Some(id)), ref_oracle(addr_a, Some(id)));
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"hpm.exex.proto.timelock.v1");
+        h.update(addr_a.as_slice());
+        h.update(id.as_slice());
+        assert_eq!(
+            timelock_key(addr_a, id),
+            B256::new(*h.finalize().as_bytes())
+        );
+    }
+
+    #[test]
+    fn word_decoders_match_sol_event_reference() {
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_b = Address::repeat_byte(0x22);
+        let id = B256::repeat_byte(0xAB);
+
+        let rdu = proto_sol::ReserveDataUpdated {
+            reserve: addr_b,
+            liquidityRate: U256::from(101u64),
+            stableBorrowRate: U256::from(202u64),
+            variableBorrowRate: U256::from(303u64),
+            liquidityIndex: U256::from(404u64),
+            variableBorrowIndex: U256::from(505u64),
+        };
+        let rdu_log: LogData = rdu.encode_log_data();
+        assert_eq!(
+            decode_reserve_data_updated(rdu_log.topics(), rdu_log.data.as_ref()),
+            Some((
+                addr_b,
+                U256::from(101u64),
+                U256::from(303u64),
+                U256::from(404u64),
+                U256::from(505u64),
+            ))
+        );
+        assert_eq!(
+            decode_reserve_data_updated(rdu_log.topics(), &[0u8; 4]),
+            None
+        );
+
+        for price in [i64::MIN, -1_234_567_890, 0, 1, 250_000_000_000, i64::MAX] {
+            let pfu = proto_sol::PriceFeedUpdate {
+                id,
+                publishTime: 1_700_000_000,
+                price,
+                conf: 42,
+            };
+            let pfu_log: LogData = pfu.encode_log_data();
+            assert_eq!(
+                decode_price_feed_update(pfu_log.topics(), pfu_log.data.as_ref()),
+                Some((id, 1_700_000_000, price, 42))
+            );
+        }
+
+        let ans = proto_sol::AnswerUpdated {
+            current: I256::try_from(-9_876_543_210i64).unwrap_or(I256::ZERO),
+            roundId: U256::from(77u64),
+            updatedAt: U256::from(1_700_000_123u64),
+        };
+        let ans_log: LogData = ans.encode_log_data();
+        assert_eq!(
+            decode_answer_updated(ans_log.topics(), ans_log.data.as_ref()),
+            Some((ans.current, ans.updatedAt))
+        );
+
+        let poked = proto_sol::OpPoked {
+            caller: addr_a,
+            val: U256::from(1_234_567_890_000_000_000u128),
+            age: U256::from(1_700_000_456u64),
+        };
+        let poked_log: LogData = poked.encode_log_data();
+        assert_eq!(
+            decode_op_poked(poked_log.topics(), poked_log.data.as_ref()),
+            Some((poked.val, poked.age))
+        );
+
+        let created = proto_sol::GaugeCreated {
+            poolFactory: addr_a,
+            votingRewardsFactory: addr_a,
+            gaugeFactory: addr_a,
+            pool: addr_a,
+            bribeVotingReward: addr_b,
+            feeVotingReward: addr_b,
+            gauge: addr_b,
+            creator: addr_a,
+        };
+        let created_log: LogData = created.encode_log_data();
+        assert_eq!(
+            decode_gauge_created(created_log.topics(), created_log.data.as_ref()),
+            Some((addr_a, addr_b))
+        );
+
+        let killed = proto_sol::GaugeKilled { gauge: addr_b };
+        let killed_log: LogData = killed.encode_log_data();
+        assert_eq!(
+            decode_gauge_killed(killed_log.topics(), killed_log.data.as_ref()),
+            Some(addr_b)
+        );
     }
 }

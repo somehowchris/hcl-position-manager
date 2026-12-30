@@ -1,20 +1,19 @@
 //! The lifecycle table of the typed diff (design §5.4.1; DD-40, DD-45).
 //!
-//! [`classify`] is one exhaustive `match` over `(desired, binding, present, pending, custody)`
-//! whose arms follow the table's rows, so the first matching row wins: a pending position
-//! first, then one whose presence is unavailable, then the rest. A desired bound position with
-//! no binding is decided by the ids discovery found (DD-40), and so is the create of a replace;
-//! a managed position the chain holds goes on to the per-attribute rules (`attr.rs`).
+//! [`classify`] is one exhaustive `match` over `(desired, binding, present, pending)` whose arms
+//! follow the table's rows, so the first matching row wins: a pending position first, then one
+//! whose presence is unavailable, then the rest. A desired bound position with no binding is
+//! decided by the ids discovery found (DD-40), and so is the create of a replace; a managed
+//! position the chain holds goes on to the per-attribute rules (`attr.rs`).
 
-use std::collections::hash_map::Entry as HashMapEntry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef, RunId, UnavailableReason};
 use hpm_execution_ir::model::{
     ApplyRun, AttrName, BindingIdentity, BindingRecord, BucketDestination, ChainObservation,
     DesiredResource, DestroyMode, Discovery, Fungibility, IdentityKind, IntentKind, Management,
-    NftCustody, Observed, ObservedState, PendingKind, PendingState, RequestQuantity,
+    NftCustody, Observed, ObservedState, PendingKind, PendingRecord, PendingState, RequestQuantity,
     ResourceObservation, ResourceSpec, ResourceSpecs, RunState, StateOp, StateSnapshot,
     TransitionKey,
 };
@@ -92,27 +91,554 @@ enum Pending {
     No,
 }
 
-/// Claims recorded for one `(type_ref, chain, nft_id)` across `records.bindings`.
+const EMPTY_BUCKET: u32 = u32::MAX;
+const INDEX_MASK: u32 = 0x00FF_FFFF;
+const MAX_PACKED_LEN: usize = 0x00FF_FFFE;
+const INLINE_SMALL_CAP: usize = 8;
+const CLAIM_STATE_SHIFT: u32 = 2;
+const CLAIM_CHAIN_MASK: u32 = 0b11;
+const CLAIM_UNMANAGED: u32 = 0;
+const CLAIM_MANAGED_ONE: u32 = 1;
+const CLAIM_MANAGED_MANY: u32 = 2;
+
+#[inline]
+const fn chain_u8(chain: Chain) -> u8 {
+    match chain {
+        Chain::EthereumMainnet => 0,
+        Chain::Base => 1,
+        Chain::Optimism => 2,
+        Chain::ArbitrumOne => 3,
+    }
+}
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    let mut h = u64::try_from(bytes.len())
+        .unwrap_or(0)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        h = (h ^ u64::from_ne_bytes(c)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = h.rotate_left(27);
+    }
+    let mut tail = 0u64;
+    for (i, &b) in rem.iter().enumerate() {
+        tail |= u64::from(b) << i.saturating_mul(8);
+    }
+    mix64(h ^ tail)
+}
+
+#[inline]
+fn b256_head_u64(b: B256) -> u64 {
+    let (chunks, _) = b.0.as_chunks::<8>();
+    chunks.first().copied().map_or(0, u64::from_ne_bytes)
+        ^ chunks
+            .get(1)
+            .copied()
+            .map_or(0, u64::from_ne_bytes)
+            .rotate_left(19)
+}
+
+#[inline]
+fn hash_type_ref(tr: &ResourceTypeRef) -> u64 {
+    mix64(
+        b256_head_u64(tr.module_sha256)
+            ^ hash_bytes_fast(tr.resource.as_bytes()).rotate_left(13)
+            ^ u64::try_from(tr.module_source.len())
+                .unwrap_or(0)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    )
+}
+
+#[inline]
+fn eq_type_ref(a: &ResourceTypeRef, b: &ResourceTypeRef) -> bool {
+    core::ptr::eq(a, b)
+        || (a.module_sha256 == b.module_sha256
+            && a.resource == b.resource
+            && a.module_source == b.module_source)
+}
+
+#[inline]
+fn hash_resource_addr(addr: &ResourceAddress) -> u64 {
+    let name_h = hash_bytes_fast(addr.name().as_bytes());
+    addr.key().map_or(name_h, |k| {
+        mix64(name_h ^ hash_bytes_fast(k.as_bytes()).rotate_left(29))
+    })
+}
+
+#[inline]
+fn hash_bound_key(type_id: u32, chain: u8, id: U256) -> u64 {
+    let [l0, l1, l2, l3] = *id.as_limbs();
+    let tag = (u64::from(type_id) << 8) | u64::from(chain);
+    mix64(
+        l0 ^ l1.rotate_left(17)
+            ^ l2.rotate_left(33)
+            ^ l3.rotate_left(49)
+            ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    )
+}
+
+#[inline]
+fn packed_tag(hash: u64) -> u32 {
+    u32::try_from(hash >> 56).unwrap_or(0).min(0xFE) << 24
+}
+
+/// Probes a power-of-two 4-byte `(tag8 | idx24)` open-addressed table.
+#[inline]
+fn probe_packed<E>(
+    buckets: &[u32],
+    entries: &[E],
+    hash: u64,
+    mut matches: impl FnMut(&E) -> bool,
+) -> Option<Result<usize, usize>> {
+    let mask = buckets.len().checked_sub(1)?;
+    let tag = packed_tag(hash);
+    let mut s = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+    for _ in 0..buckets.len() {
+        let p = buckets.get(s).copied().unwrap_or(EMPTY_BUCKET);
+        if p == EMPTY_BUCKET {
+            return Some(Err(s));
+        }
+        if (p & !INDEX_MASK) == tag {
+            let idx = usize::try_from(p & INDEX_MASK).unwrap_or(usize::MAX);
+            if entries.get(idx).is_some_and(&mut matches) {
+                return Some(Ok(idx));
+            }
+        }
+        s = s.wrapping_add(1) & mask;
+    }
+    None
+}
+
+/// Builds a power-of-two 4-byte `(tag8 | idx24)` bucket array from existing entries.
+fn build_packed_buckets<E>(
+    entries: &[E],
+    cap: usize,
+    mut hash_entry: impl FnMut(&E) -> u64,
+) -> Option<Vec<u32>> {
+    let mask = cap.checked_sub(1)?;
+    let mut buckets = vec![EMPTY_BUCKET; cap];
+    for (idx, entry) in entries.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).ok()?;
+        let h = hash_entry(entry);
+        let tag = packed_tag(h);
+        let mut s = usize::try_from(h & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+        for _ in 0..cap {
+            if let Some(b) = buckets.get_mut(s)
+                && *b == EMPTY_BUCKET
+            {
+                *b = tag | idx_u32;
+                break;
+            }
+            s = s.wrapping_add(1) & mask;
+        }
+    }
+    Some(buckets)
+}
+
+/// Inline small set / dense interner (`<= 8` entries on stack, spills to 4-byte packed open table).
 #[derive(Debug)]
-enum BoundClaim<'a> {
-    /// Claimed only by unmanaged binding(s).
-    UnmanagedOnly,
-    /// Claimed by a single managed binding (avoids a heap `Vec` in the common unshared case).
-    ManagedOne(&'a ResourceAddress),
-    /// Claimed by two or more managed bindings, in ascending address order (`E6104 SharedId`).
-    ManagedMany(Vec<&'a ResourceAddress>),
+struct SmallPackedSet<T: Copy> {
+    hashes: [u64; INLINE_SMALL_CAP],
+    small: [Option<T>; INLINE_SMALL_CAP],
+    small_len: usize,
+    buckets: Vec<u32>,
+    entries: Vec<T>,
+}
+
+impl<T: Copy> Default for SmallPackedSet<T> {
+    fn default() -> Self {
+        Self {
+            hashes: [0; INLINE_SMALL_CAP],
+            small: [None; INLINE_SMALL_CAP],
+            small_len: 0,
+            buckets: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> SmallPackedSet<T> {
+    #[inline]
+    fn find(&self, hash: u64, mut matches: impl FnMut(T) -> bool) -> Option<u32> {
+        if self.buckets.is_empty() {
+            if self.small_len == 0 {
+                return None;
+            }
+            for (i, (&sh, slot)) in self
+                .hashes
+                .get(..self.small_len)
+                .unwrap_or(&[])
+                .iter()
+                .zip(self.small.get(..self.small_len).unwrap_or(&[]))
+                .enumerate()
+            {
+                if sh == hash && slot.is_some_and(&mut matches) {
+                    return u32::try_from(i).ok();
+                }
+            }
+            return None;
+        }
+        let Ok(idx) = probe_packed(&self.buckets, &self.entries, hash, |&v| matches(v))? else {
+            return None;
+        };
+        u32::try_from(idx).ok()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: u32) -> Option<&mut T> {
+        let i = usize::try_from(idx).ok()?;
+        if self.buckets.is_empty() {
+            self.small.get_mut(i)?.as_mut()
+        } else {
+            self.entries.get_mut(i)
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.small_len == 0 && self.buckets.is_empty()
+    }
+
+    fn intern(
+        &mut self,
+        item: T,
+        hash_fn: impl Fn(T) -> u64,
+        eq_fn: impl Fn(T, T) -> bool,
+    ) -> Option<u32> {
+        let h = hash_fn(item);
+        if let Some(id) = self.find(h, |v| eq_fn(v, item)) {
+            return Some(id);
+        }
+        if self.buckets.is_empty() && self.small_len < INLINE_SMALL_CAP {
+            let idx = self.small_len;
+            if let Some(dst_h) = self.hashes.get_mut(idx) {
+                *dst_h = h;
+            }
+            if let Some(dst_v) = self.small.get_mut(idx) {
+                *dst_v = Some(item);
+            }
+            self.small_len = self.small_len.saturating_add(1);
+            return u32::try_from(idx).ok();
+        }
+        if self.buckets.is_empty() {
+            self.entries = self
+                .small
+                .get(..self.small_len)
+                .unwrap_or(&[])
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            self.buckets = build_packed_buckets(&self.entries, 32, |&v| hash_fn(v))?;
+        }
+        let idx = self.entries.len();
+        if idx >= MAX_PACKED_LEN {
+            return None;
+        }
+        if idx.saturating_add(1).saturating_mul(2) > self.buckets.len() {
+            let next = self.buckets.len().checked_mul(2)?;
+            self.buckets = build_packed_buckets(&self.entries, next, |&v| hash_fn(v))?;
+        }
+        let Err(slot) = probe_packed(&self.buckets, &self.entries, h, |&v| eq_fn(v, item))? else {
+            return None;
+        };
+        let idx_u32 = u32::try_from(idx).ok()?;
+        self.entries.push(item);
+        if let Some(b) = self.buckets.get_mut(slot) {
+            *b = packed_tag(h) | idx_u32;
+        }
+        Some(idx_u32)
+    }
+}
+
+/// Fast `ResourceTypeRef -> &ResourceSpec` lookup replacing per-position `BTreeMap` searches.
+#[derive(Debug)]
+enum SpecLookup<'a> {
+    Empty,
+    Small {
+        len: usize,
+        entries: [Option<(&'a ResourceTypeRef, &'a ResourceSpec)>; INLINE_SMALL_CAP],
+    },
+    Packed {
+        buckets: Vec<u32>,
+        entries: Vec<(&'a ResourceTypeRef, &'a ResourceSpec)>,
+    },
+    Fallback(&'a ResourceSpecs),
+}
+
+impl<'a> SpecLookup<'a> {
+    fn build(specs: &'a ResourceSpecs) -> Self {
+        let len = specs.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len <= INLINE_SMALL_CAP {
+            let mut entries = [None; INLINE_SMALL_CAP];
+            for (dst, pair) in entries.iter_mut().zip(specs.iter()) {
+                *dst = Some(pair);
+            }
+            return Self::Small { len, entries };
+        }
+        if len <= MAX_PACKED_LEN
+            && let Some(cap) = len.saturating_mul(2).max(16).checked_next_power_of_two()
+        {
+            let entries: Vec<_> = specs.iter().collect();
+            if let Some(buckets) = build_packed_buckets(&entries, cap, |(tr, _)| hash_type_ref(tr))
+            {
+                return Self::Packed { buckets, entries };
+            }
+        }
+        Self::Fallback(specs)
+    }
+
+    #[inline]
+    fn get(&self, tr: &ResourceTypeRef) -> Option<&'a ResourceSpec> {
+        match self {
+            Self::Empty => None,
+            Self::Small { len, entries } => entries
+                .get(..*len)
+                .unwrap_or(&[])
+                .iter()
+                .flatten()
+                .find_map(|&(k, v)| eq_type_ref(k, tr).then_some(v)),
+            Self::Packed { buckets, entries } => {
+                let Ok(idx) = probe_packed(buckets, entries, hash_type_ref(tr), |(k, _)| {
+                    eq_type_ref(k, tr)
+                })?
+                else {
+                    return None;
+                };
+                entries.get(idx).map(|&(_, v)| v)
+            }
+            Self::Fallback(specs) => specs.get(tr),
+        }
+    }
+}
+
+/// Compact 40-byte bound-claim entry (`meta` packs `chain: 2b | claim_state: 2b`).
+#[derive(Clone, Copy, Debug)]
+struct BoundEntry {
+    id: U256,
+    type_id: u32,
+    meta: u32,
+}
+
+impl BoundEntry {
+    #[inline]
+    fn matches(self, type_id: u32, chain: u8, id: U256) -> bool {
+        self.type_id == type_id
+            && (self.meta & CLAIM_CHAIN_MASK) == u32::from(chain)
+            && self.id == id
+    }
+}
+
+/// Compact open-addressed 4-byte `(tag8 | idx24)` table of `(type_id, chain, nft_id)` claims.
+#[derive(Debug)]
+struct BoundClaimsIndex<'a> {
+    bindings: &'a BTreeMap<ResourceAddress, BindingRecord>,
+    types: SmallPackedSet<&'a ResourceTypeRef>,
+    buckets: Vec<u32>,
+    entries: Vec<BoundEntry>,
+    has_shared: bool,
+    fallback: bool,
+}
+
+impl<'a> BoundClaimsIndex<'a> {
+    fn build(bindings: &'a BTreeMap<ResourceAddress, BindingRecord>) -> Self {
+        let mut idx = Self {
+            bindings,
+            types: SmallPackedSet::default(),
+            buckets: Vec::new(),
+            entries: Vec::new(),
+            has_shared: false,
+            fallback: false,
+        };
+        let mut last_type: Option<(&'a ResourceTypeRef, u32)> = None;
+        for binding in bindings.values() {
+            let BindingIdentity::Bound { id } = binding.identity else {
+                continue;
+            };
+            if idx.buckets.is_empty() {
+                let Some(cap) = (bindings.len() <= MAX_PACKED_LEN)
+                    .then(|| {
+                        bindings
+                            .len()
+                            .saturating_mul(2)
+                            .max(16)
+                            .checked_next_power_of_two()
+                    })
+                    .flatten()
+                else {
+                    return Self::fallback_index(bindings);
+                };
+                idx.buckets = vec![EMPTY_BUCKET; cap];
+                idx.entries = Vec::with_capacity(bindings.len());
+            }
+            let type_id = if let Some((prev_tr, prev_id)) = last_type
+                && eq_type_ref(prev_tr, &binding.type_ref)
+            {
+                prev_id
+            } else if let Some(tid) =
+                idx.types
+                    .intern(&binding.type_ref, hash_type_ref, eq_type_ref)
+            {
+                last_type = Some((&binding.type_ref, tid));
+                tid
+            } else {
+                return Self::fallback_index(bindings);
+            };
+            if idx
+                .insert_claim(type_id, chain_u8(binding.chain), id, binding.management)
+                .is_none()
+            {
+                return Self::fallback_index(bindings);
+            }
+        }
+        idx
+    }
+
+    fn fallback_index(bindings: &'a BTreeMap<ResourceAddress, BindingRecord>) -> Self {
+        Self {
+            bindings,
+            types: SmallPackedSet::default(),
+            buckets: Vec::new(),
+            entries: Vec::new(),
+            has_shared: true,
+            fallback: true,
+        }
+    }
+
+    #[inline]
+    fn insert_claim(
+        &mut self,
+        type_id: u32,
+        chain: u8,
+        id: U256,
+        management: Management,
+    ) -> Option<()> {
+        let hash = hash_bound_key(type_id, chain, id);
+        match probe_packed(&self.buckets, &self.entries, hash, |e| {
+            e.matches(type_id, chain, id)
+        })? {
+            Ok(idx) => {
+                if management == Management::Managed
+                    && let Some(entry) = self.entries.get_mut(idx)
+                {
+                    let next = if (entry.meta >> CLAIM_STATE_SHIFT) == CLAIM_UNMANAGED {
+                        CLAIM_MANAGED_ONE
+                    } else {
+                        self.has_shared = true;
+                        CLAIM_MANAGED_MANY
+                    };
+                    entry.meta = (entry.meta & CLAIM_CHAIN_MASK) | (next << CLAIM_STATE_SHIFT);
+                }
+            }
+            Err(slot) => {
+                let idx = self.entries.len();
+                let idx_u32 = u32::try_from(idx).ok().filter(|_| idx < MAX_PACKED_LEN)?;
+                let state = match management {
+                    Management::Managed => CLAIM_MANAGED_ONE,
+                    Management::Unmanaged => CLAIM_UNMANAGED,
+                };
+                self.entries.push(BoundEntry {
+                    id,
+                    type_id,
+                    meta: u32::from(chain) | (state << CLAIM_STATE_SHIFT),
+                });
+                if let Some(b) = self.buckets.get_mut(slot) {
+                    *b = packed_tag(hash) | idx_u32;
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn shared_positions(
+        &self,
+        tr: &ResourceTypeRef,
+        chain: Chain,
+        id: U256,
+    ) -> Option<Vec<ResourceAddress>> {
+        if !self.has_shared {
+            return None;
+        }
+        if !self.fallback {
+            let type_id = self.types.find(hash_type_ref(tr), |k| eq_type_ref(k, tr))?;
+            let c = chain_u8(chain);
+            let Ok(idx) = probe_packed(
+                &self.buckets,
+                &self.entries,
+                hash_bound_key(type_id, c, id),
+                |e| e.matches(type_id, c, id),
+            )?
+            else {
+                return None;
+            };
+            if self
+                .entries
+                .get(idx)
+                .is_none_or(|e| (e.meta >> CLAIM_STATE_SHIFT) != CLAIM_MANAGED_MANY)
+            {
+                return None;
+            }
+        }
+        let positions: Vec<ResourceAddress> = self
+            .bindings
+            .iter()
+            .filter(|(_, b)| {
+                b.management == Management::Managed
+                    && b.chain == chain
+                    && b.identity == (BindingIdentity::Bound { id })
+                    && eq_type_ref(&b.type_ref, tr)
+            })
+            .map(|(address, _)| address.clone())
+            .collect();
+        (positions.len() > 1).then_some(positions)
+    }
+
+    #[inline]
+    fn contains_for_type_id(&self, type_id: u32, chain: u8, id: U256) -> bool {
+        matches!(
+            probe_packed(
+                &self.buckets,
+                &self.entries,
+                hash_bound_key(type_id, chain, id),
+                |e| e.matches(type_id, chain, id),
+            ),
+            Some(Ok(_))
+        )
+    }
+
+    fn fallback_contains(&self, tr: &ResourceTypeRef, chain: Chain, id: U256) -> bool {
+        self.bindings.values().any(|b| {
+            b.chain == chain
+                && b.identity == (BindingIdentity::Bound { id })
+                && eq_type_ref(&b.type_ref, tr)
+        })
+    }
 }
 
 /// The inputs every position of one diff reads, indexed once.
 #[derive(Debug)]
 pub(super) struct Inputs<'a> {
     /// Provider specs by resource type.
-    specs: &'a ResourceSpecs,
+    specs: SpecLookup<'a>,
     /// What outstanding transactions and active runs touch.
     touched: Touched<'a>,
     /// Every bound NFT id claimed by any binding (managed or unmanaged) of `(type_ref, chain)`,
-    /// together with the managed positions bound to it in ascending address order.
-    bound_claims: HashMap<(&'a ResourceTypeRef, Chain, U256), BoundClaim<'a>>,
+    /// together with shared-claim detection for `E6104 SharedId`.
+    bound_claims: BoundClaimsIndex<'a>,
     /// Lazily indexed per-spec `followed_by` dependency graphs reused across positions.
     followed_by_graphs: HashMap<&'a ResourceTypeRef, attr::FollowedByGraph<'a>>,
 }
@@ -120,42 +646,10 @@ pub(super) struct Inputs<'a> {
 impl<'a> Inputs<'a> {
     /// Indexes the records once for every position.
     pub(super) fn new(specs: &'a ResourceSpecs, records: &'a StateSnapshot) -> Self {
-        let mut bound_claims: HashMap<(&'a ResourceTypeRef, Chain, U256), BoundClaim<'a>> =
-            HashMap::new();
-        for (address, binding) in &records.bindings {
-            if let BindingIdentity::Bound { id } = binding.identity {
-                let key = (&binding.type_ref, binding.chain, id);
-                match bound_claims.entry(key) {
-                    HashMapEntry::Vacant(slot) => {
-                        let claim = match binding.management {
-                            Management::Managed => BoundClaim::ManagedOne(address),
-                            Management::Unmanaged => BoundClaim::UnmanagedOnly,
-                        };
-                        slot.insert(claim);
-                    }
-                    HashMapEntry::Occupied(mut slot) => {
-                        if binding.management == Management::Managed {
-                            let claim = slot.get_mut();
-                            match claim {
-                                BoundClaim::UnmanagedOnly => {
-                                    *claim = BoundClaim::ManagedOne(address);
-                                }
-                                BoundClaim::ManagedOne(first) => {
-                                    *claim = BoundClaim::ManagedMany(vec![*first, address]);
-                                }
-                                BoundClaim::ManagedMany(positions) => {
-                                    positions.push(address);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         Self {
-            specs,
+            specs: SpecLookup::build(specs),
             touched: Touched::new(records),
-            bound_claims,
+            bound_claims: BoundClaimsIndex::build(&records.bindings),
             followed_by_graphs: HashMap::new(),
         }
     }
@@ -175,18 +669,14 @@ impl<'a> Inputs<'a> {
         let BindingIdentity::Bound { id } = binding.identity else {
             return Ok(());
         };
-        match self
-            .bound_claims
-            .get(&(&binding.type_ref, binding.chain, id))
-        {
-            Some(BoundClaim::ManagedMany(positions)) => {
+        self.bound_claims
+            .shared_positions(&binding.type_ref, binding.chain, id)
+            .map_or(Ok(()), |positions| {
                 Err(DiffError::ImportRequired(ImportReason::SharedId {
                     id,
-                    positions: positions.iter().copied().cloned().collect(),
+                    positions,
                 }))
-            }
-            Some(BoundClaim::UnmanagedOnly | BoundClaim::ManagedOne(_)) | None => Ok(()),
-        }
+            })
     }
 }
 
@@ -212,44 +702,41 @@ pub(super) fn classify(
         binding_of(desired, binding),
         present(observation),
         inputs.touched.touches(address, chain),
-        custody(binding, on_chain),
     );
     match row {
-        (_, _, _, Pending::Yes, _) => Verdict::Blocked(DiffError::Pending),
-        (_, _, Present::CodePin, Pending::No, _) => Verdict::Blocked(DiffError::CodePin),
-        (_, _, Present::Unavailable, Pending::No, _) => unknown_presence(),
+        (_, _, _, Pending::Yes) => Verdict::Blocked(DiffError::Pending),
+        (_, _, Present::CodePin, Pending::No) => Verdict::Blocked(DiffError::CodePin),
+        (_, _, Present::Unavailable, Pending::No) => unknown_presence(),
         // The last row ("nothing"), ahead of a missing observation: a position that is neither
         // declared nor managed needs no observation, so the observer may leave it unread.
-        (None, Binding::None | Binding::Unmanaged | Binding::Mismatched(_), _, Pending::No, _) => {
+        (None, Binding::None | Binding::Unmanaged | Binding::Mismatched(_), _, Pending::No) => {
             Verdict::Nothing
         }
-        (_, _, Present::NotObserved, Pending::No, _) => unknown_presence(),
-        (Some(desired), Binding::None, Present::No(observation), Pending::No, _) => {
+        (_, _, Present::NotObserved, Pending::No) => unknown_presence(),
+        (Some(desired), Binding::None, Present::No(observation), Pending::No) => {
             or_blocked(create_unbound(inputs, desired, observation))
         }
-        (Some(_), Binding::None, Present::Yes(_), Pending::No, _) => import(ImportReason::Held),
+        (Some(_), Binding::None, Present::Yes(_), Pending::No) => import(ImportReason::Held),
         // Two rows: custody `Clean` diffs every attribute; `Exposed` holds back every
         // transition and blocks it with the policy's harvests (`E6113`, DD-45).
-        (
-            Some(desired),
-            Binding::Managed(binding),
-            Present::Yes(observation),
-            Pending::No,
-            custody,
-        ) => converge(inputs, desired, binding, observation, custody),
-        (Some(desired), Binding::Managed(binding), Present::No(observation), Pending::No, _) => {
+        (Some(desired), Binding::Managed(binding), Present::Yes(observation), Pending::No) => {
+            let custody = custody(Some(binding), on_chain);
+            converge(inputs, desired, binding, observation, custody)
+        }
+        (Some(desired), Binding::Managed(binding), Present::No(observation), Pending::No) => {
             or_blocked(recreate(inputs, desired, binding, observation))
         }
-        (Some(_), Binding::Unmanaged, _, Pending::No, _) => import(ImportReason::Unmanaged),
-        (Some(_), Binding::Mismatched(mismatch), _, Pending::No, _) => {
+        (Some(_), Binding::Unmanaged, _, Pending::No) => import(ImportReason::Unmanaged),
+        (Some(_), Binding::Mismatched(mismatch), _, Pending::No) => {
             import(ImportReason::Mismatched(mismatch))
         }
         // Two rows: custody `Clean` destroys; `Exposed` blocks the destroy (`E6113`). Both
         // unmanage a resource whose provider says `destroy = "unmanage"`.
-        (None, Binding::Managed(binding), Present::Yes(observation), Pending::No, custody) => {
+        (None, Binding::Managed(binding), Present::Yes(observation), Pending::No) => {
+            let custody = custody(Some(binding), on_chain);
             remove(inputs, binding, observation, custody)
         }
-        (None, Binding::Managed(_), Present::No(_), Pending::No, _) => Verdict::Forget,
+        (None, Binding::Managed(_), Present::No(_), Pending::No) => Verdict::Forget,
     }
 }
 
@@ -442,14 +929,31 @@ fn unbound_ids(
             return Err(DiffError::Unobserved(Unobserved::Discovery));
         }
     };
+    if inputs.bound_claims.fallback {
+        return Ok(ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                !inputs
+                    .bound_claims
+                    .fallback_contains(&desired.type_ref, desired.chain, id)
+            })
+            .collect());
+    }
+    let Some(type_id) = inputs
+        .bound_claims
+        .types
+        .find(hash_type_ref(&desired.type_ref), |k| {
+            eq_type_ref(k, &desired.type_ref)
+        })
+    else {
+        return Ok(ids.iter().copied().collect());
+    };
+    let chain = chain_u8(desired.chain);
     Ok(ids
         .iter()
         .copied()
-        .filter(|&id| {
-            !inputs
-                .bound_claims
-                .contains_key(&(&desired.type_ref, desired.chain, id))
-        })
+        .filter(|&id| !inputs.bound_claims.contains_for_type_id(type_id, chain, id))
         .collect())
 }
 
@@ -585,10 +1089,59 @@ const fn chain_bit(chain: Chain) -> u8 {
     }
 }
 
+/// Indexes ONLY distinct outstanding pending `RunId`s -> `(matched_run, expanded)`.
+struct PendingRuns<'a> {
+    set: SmallPackedSet<(RunId, (Option<&'a ApplyRun>, bool))>,
+    fallback: Option<HashMap<RunId, (Option<&'a ApplyRun>, bool)>>,
+}
+
+impl<'a> PendingRuns<'a> {
+    fn build(pending: &'a [PendingRecord]) -> Self {
+        let mut set = SmallPackedSet::default();
+        for record in pending.iter().filter(|r| is_outstanding(&r.state)) {
+            if set
+                .intern(
+                    (record.run, (None, false)),
+                    |(rid, _)| mix64(b256_head_u64(rid.0)),
+                    |(a, _), (b, _)| a == b,
+                )
+                .is_none()
+            {
+                let mut map = HashMap::new();
+                for r in pending.iter().filter(|r| is_outstanding(&r.state)) {
+                    map.entry(r.run).or_insert((None, false));
+                }
+                return Self {
+                    set: SmallPackedSet::default(),
+                    fallback: Some(map),
+                };
+            }
+        }
+        Self {
+            set,
+            fallback: None,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.fallback.is_none()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, run_id: RunId) -> Option<&mut (Option<&'a ApplyRun>, bool)> {
+        if let Some(ref mut map) = self.fallback {
+            return map.get_mut(&run_id);
+        }
+        let h = mix64(b256_head_u64(run_id.0));
+        let idx = self.set.find(h, |(rid, _)| rid == run_id)?;
+        self.set.get_mut(idx).map(|(_, state)| state)
+    }
+}
+
 #[derive(Debug)]
 struct Touched<'a> {
     /// Positions touched by name.
-    positions: HashSet<&'a ResourceAddress>,
+    positions: SmallPackedSet<&'a ResourceAddress>,
     /// Bitmask of chains every position of which is touched.
     chains_mask: u8,
 }
@@ -596,59 +1149,99 @@ struct Touched<'a> {
 impl<'a> Touched<'a> {
     /// Indexes the outstanding records and active runs of `records`.
     fn new(records: &'a StateSnapshot) -> Self {
-        let has_outstanding = records
-            .pending
-            .iter()
-            .any(|record| is_outstanding(&record.state));
         let mut touched = Self {
-            positions: HashSet::new(),
+            positions: SmallPackedSet::default(),
             chains_mask: 0,
         };
-        if !has_outstanding {
+        let mut pending_runs = PendingRuns::build(&records.pending);
+        if pending_runs.is_empty() {
             for run in &records.runs {
                 if is_active(&run.state) {
-                    touched.positions.extend(run_positions(run));
+                    touched.extend_positions(run_positions(run));
                 }
             }
             return touched;
         }
-
-        let mut runs: HashMap<RunId, &'a ApplyRun> = HashMap::with_capacity(records.runs.len());
-        let mut expanded_runs: HashSet<RunId> = HashSet::new();
+        let mut active_seen: Option<RunId> = None;
+        let mut active_extra: Vec<RunId> = Vec::new();
         for run in &records.runs {
-            runs.insert(run.run, run);
-            if is_active(&run.state) && expanded_runs.insert(run.run) {
-                touched.positions.extend(run_positions(run));
+            let active = is_active(&run.state);
+            if let Some((slot_run, expanded)) = pending_runs.get_mut(run.run) {
+                *slot_run = Some(run);
+                if active && !*expanded {
+                    *expanded = true;
+                    touched.extend_positions(run_positions(run));
+                }
+            } else if active
+                && track_unexpanded_active(run.run, &mut active_seen, &mut active_extra)
+            {
+                touched.extend_positions(run_positions(run));
             }
         }
-        for record in records
-            .pending
-            .iter()
-            .filter(|record| is_outstanding(&record.state))
-        {
+        for record in records.pending.iter().filter(|r| is_outstanding(&r.state)) {
             let named = pending_positions(&record.kind);
-            touched.positions.extend(named);
-            match runs.get(&record.run) {
-                Some(run) => {
-                    if expanded_runs.insert(record.run) {
-                        touched.positions.extend(run_positions(run));
+            touched.extend_positions(named);
+            if let Some((slot_run, expanded)) = pending_runs.get_mut(record.run) {
+                match *slot_run {
+                    Some(run) if !*expanded => {
+                        *expanded = true;
+                        touched.extend_positions(run_positions(run));
                     }
+                    None if named.is_empty() => {
+                        touched.chains_mask |= chain_bit(record.chain);
+                    }
+                    _ => {}
                 }
-                None if named.is_empty() => {
-                    touched.chains_mask |= chain_bit(record.chain);
-                }
-                None => {}
             }
         }
         touched
     }
 
+    fn extend_positions(&mut self, iter: impl IntoIterator<Item = &'a ResourceAddress>) {
+        for addr in iter {
+            let _ = self
+                .positions
+                .intern(addr, hash_resource_addr, |a, b| a == b);
+        }
+    }
+
     /// The pending column for the position at `address` on `chain`.
+    #[inline]
     fn touches(&self, address: &ResourceAddress, chain: Chain) -> Pending {
-        if (self.chains_mask & chain_bit(chain)) != 0 || self.positions.contains(address) {
+        if (self.chains_mask & chain_bit(chain)) != 0
+            || !self.positions.is_empty()
+                && self
+                    .positions
+                    .find(hash_resource_addr(address), |a| a == address)
+                    .is_some()
+        {
             Pending::Yes
         } else {
             Pending::No
+        }
+    }
+}
+
+/// Deduplicates active `RunId`s not referenced by outstanding pending records.
+#[inline]
+fn track_unexpanded_active(
+    run_id: RunId,
+    first: &mut Option<RunId>,
+    extra: &mut Vec<RunId>,
+) -> bool {
+    match *first {
+        None => {
+            *first = Some(run_id);
+            true
+        }
+        Some(prev) if prev == run_id => false,
+        Some(_) => {
+            if extra.contains(&run_id) {
+                false
+            } else {
+                extra.push(run_id);
+                true
+            }
         }
     }
 }
@@ -716,4 +1309,341 @@ fn run_positions(run: &ApplyRun) -> impl Iterator<Item = &ResourceAddress> {
             BucketDestination::Recipient(_) | BucketDestination::Hold => None,
         });
     intents.chain(buckets)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod lifecycle_index_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{Address, B256, U256, address};
+    use hpm_domain::{
+        AccountStack, BlockRef, Chain, EoaAccount, EoaCode, ExecutableId, IntentId,
+        ResourceAddress, ResourceTypeRef, RunId,
+    };
+    use hpm_execution_ir::model::{
+        AbsorbsDecl, ApplyRun, BindingIdentity, BindingOrigin, BindingRecord, DestroyMode,
+        Discovery, Finality, FundingMode, Fungibility, IdentityKind, InitialPolicy, Intent,
+        IntentIndex, IntentKind, IntentSet, IntentStatus, Management, PLAN_ARTIFACT_SCHEMA,
+        PendingKind, PendingRecord, PendingState, PlanApproval, PlanArtifact,
+        RECORD_SCHEMA_VERSION, ReceiptRules, ResourceSpec, ResourceSpecs, RunState, StateOp,
+        StateSnapshot,
+    };
+
+    use super::{
+        BoundClaimsIndex, Pending, SpecLookup, Touched, chain_u8, eq_type_ref, hash_type_ref,
+    };
+
+    const HOLDER: Address = address!("0x1000000000000000000000000000000000000001");
+
+    fn addr(name: &str) -> Result<ResourceAddress, String> {
+        ResourceAddress::new(name, None).map_err(|e| format!("{e:?}"))
+    }
+
+    fn type_ref(idx: u8) -> ResourceTypeRef {
+        ResourceTypeRef {
+            module_source: format!("protocols/mod_{idx}.hcl"),
+            module_sha256: B256::repeat_byte(idx.wrapping_add(1)),
+            resource: format!("res_{idx}"),
+        }
+    }
+
+    fn make_spec(tr: &ResourceTypeRef) -> ResourceSpec {
+        ResourceSpec {
+            type_ref: tr.clone(),
+            identity: IdentityKind::Bound,
+            fungibility: Fungibility::NonFungible,
+            chains: BTreeSet::from([Chain::Base, Chain::Optimism]),
+            attrs: BTreeMap::new(),
+            transitions: BTreeSet::new(),
+            followed_by: BTreeMap::new(),
+            destroy: DestroyMode::Action,
+            absorbs: AbsorbsDecl::Declared,
+            discovery: Discovery::Declared,
+            initial: InitialPolicy::Accepted,
+            funding: FundingMode::Single,
+        }
+    }
+
+    fn make_binding(
+        ra: &ResourceAddress,
+        tr: &ResourceTypeRef,
+        chain: Chain,
+        id: u64,
+        management: Management,
+    ) -> BindingRecord {
+        BindingRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            workspace: "fixture".to_owned(),
+            address: ra.clone(),
+            type_ref: tr.clone(),
+            chain,
+            holder: HOLDER,
+            identity: BindingIdentity::Bound { id: U256::from(id) },
+            management,
+            origin: BindingOrigin::Imported { block: 1 },
+            basis: None,
+            last_intent: None,
+            finality: Finality::Final,
+            updated_at_block: 1,
+            operators: None,
+        }
+    }
+
+    fn make_run(id_byte: u8, state: RunState, resources: &[ResourceAddress]) -> ApplyRun {
+        let run = RunId(B256::repeat_byte(id_byte));
+        let intent = IntentId(B256::repeat_byte(id_byte));
+        let intents = resources
+            .iter()
+            .enumerate()
+            .map(|(i, ra)| Intent {
+                index: IntentIndex(u32::try_from(i).unwrap_or(0)),
+                kind: IntentKind::StateOnly(StateOp::Forget {
+                    resource: ra.clone(),
+                }),
+                status: IntentStatus::Executable,
+                inputs: Vec::new(),
+            })
+            .collect();
+        ApplyRun {
+            schema_version: RECORD_SCHEMA_VERSION,
+            run,
+            intent,
+            artifact: PlanArtifact {
+                schema: PLAN_ARTIFACT_SCHEMA.to_owned(),
+                intent_id: intent,
+                workspace: "fixture".to_owned(),
+                desired_digest: B256::ZERO,
+                mandate_hash: B256::ZERO,
+                providers: Vec::new(),
+                account: AccountStack::Eoa(EoaAccount {
+                    address: HOLDER,
+                    code: EoaCode::Empty,
+                }),
+                blocks: BTreeMap::from([(
+                    Chain::Base,
+                    BlockRef {
+                        chain: Chain::Base,
+                        number: 1,
+                        hash: B256::ZERO,
+                        parent_hash: B256::ZERO,
+                        state_root: B256::ZERO,
+                        timestamp: 1,
+                    },
+                )]),
+                inputs_digest: B256::ZERO,
+                intent_set: IntentSet {
+                    intents,
+                    buckets: Vec::new(),
+                    spend_ceilings: BTreeMap::new(),
+                },
+                intents: Vec::new(),
+                next_round: Vec::new(),
+                executables: Vec::new(),
+                simulation: Vec::new(),
+                approval: PlanApproval {
+                    intent_id: intent,
+                    executables: Vec::new(),
+                    fee_ceilings: BTreeMap::new(),
+                    cancel_fee_ceilings: BTreeMap::new(),
+                    expires_at_unix: 100,
+                    digest: run,
+                },
+            },
+            next_step: 0,
+            state,
+            started_at_unix: 1,
+        }
+    }
+
+    fn make_pending(
+        id_byte: u8,
+        chain: Chain,
+        kind: PendingKind,
+        state: PendingState,
+    ) -> PendingRecord {
+        PendingRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            executable: ExecutableId(B256::repeat_byte(id_byte)),
+            run: RunId(B256::repeat_byte(id_byte)),
+            intent: IntentId(B256::repeat_byte(id_byte)),
+            step: 0,
+            chain,
+            holder: HOLDER,
+            kind,
+            rules: ReceiptRules::default(),
+            spends: Vec::new(),
+            state,
+        }
+    }
+
+    #[test]
+    fn spec_lookup_handles_empty_small_and_packed_tables() {
+        let empty = ResourceSpecs::new();
+        assert!(SpecLookup::build(&empty).get(&type_ref(0)).is_none());
+
+        let mut specs = ResourceSpecs::new();
+        for idx in 0u8..4 {
+            let tr = type_ref(idx);
+            specs.insert(tr.clone(), make_spec(&tr));
+        }
+        let small = SpecLookup::build(&specs);
+        for idx in 0u8..4 {
+            let tr = type_ref(idx);
+            assert_eq!(small.get(&tr).map(|s| &s.type_ref), Some(&tr));
+        }
+        assert!(small.get(&type_ref(9)).is_none());
+
+        for idx in 4u8..16 {
+            let tr = type_ref(idx);
+            specs.insert(tr.clone(), make_spec(&tr));
+        }
+        let packed = SpecLookup::build(&specs);
+        for idx in 0u8..16 {
+            let tr = type_ref(idx);
+            assert_eq!(packed.get(&tr).map(|s| &s.type_ref), Some(&tr));
+        }
+        let mut wrong_source = type_ref(2);
+        wrong_source.module_source = "protocols/other.hcl".to_owned();
+        assert!(packed.get(&wrong_source).is_none());
+        let mut wrong_digest = type_ref(2);
+        wrong_digest.module_sha256 = B256::repeat_byte(0xFE);
+        assert!(packed.get(&wrong_digest).is_none());
+    }
+
+    #[test]
+    fn bound_claims_spills_type_interner_and_isolates_shared_and_unmanaged() -> Result<(), String> {
+        let mut bindings = BTreeMap::new();
+        for idx in 0u8..12 {
+            let ra = addr(&format!("p_{idx:02}"))?;
+            let tr = type_ref(idx);
+            bindings.insert(
+                ra.clone(),
+                make_binding(&ra, &tr, Chain::Base, 42, Management::Managed),
+            );
+        }
+        let unshared = BoundClaimsIndex::build(&bindings);
+        assert!(!unshared.has_shared);
+        for idx in 0u8..12 {
+            let tr = type_ref(idx);
+            assert!(
+                unshared
+                    .shared_positions(&tr, Chain::Base, U256::from(42u64))
+                    .is_none()
+            );
+            let tid = unshared
+                .types
+                .find(hash_type_ref(&tr), |k| eq_type_ref(k, &tr))
+                .ok_or_else(|| format!("missing interned type {idx}"))?;
+            assert!(unshared.contains_for_type_id(tid, chain_u8(Chain::Base), U256::from(42u64)));
+            assert!(!unshared.contains_for_type_id(
+                tid,
+                chain_u8(Chain::Optimism),
+                U256::from(42u64)
+            ));
+        }
+
+        // Add unmanaged + second managed binding on type 10, id 42 -> only the two managed
+        // addresses appear in ascending order.
+        let tr10 = type_ref(10);
+        let unm = addr("a_unmanaged")?;
+        let mgr2 = addr("z_managed_dup")?;
+        bindings.insert(
+            unm.clone(),
+            make_binding(&unm, &tr10, Chain::Base, 42, Management::Unmanaged),
+        );
+        bindings.insert(
+            mgr2.clone(),
+            make_binding(&mgr2, &tr10, Chain::Base, 42, Management::Managed),
+        );
+        let shared = BoundClaimsIndex::build(&bindings);
+        assert!(shared.has_shared);
+        let expected = vec![addr("p_10")?, mgr2];
+        assert_eq!(
+            shared.shared_positions(&tr10, Chain::Base, U256::from(42u64)),
+            Some(expected)
+        );
+        assert!(
+            shared
+                .shared_positions(&type_ref(11), Chain::Base, U256::from(42u64))
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_spills_pending_runs_and_positions_and_isolates_chain_fallback() -> Result<(), String>
+    {
+        let mut records = StateSnapshot::default();
+        let mut addrs = Vec::new();
+        for idx in 0u8..14 {
+            addrs.push(addr(&format!("pos_{idx:02}"))?);
+        }
+        // 12 distinct outstanding pending runs (> INLINE_SMALL_CAP=8) touching 12 positions.
+        for (i, ra) in addrs.iter().take(12).enumerate() {
+            let id = u8::try_from(i).unwrap_or(0).wrapping_add(1);
+            records
+                .runs
+                .push(make_run(id, RunState::Finished, core::slice::from_ref(ra)));
+            records.pending.push(make_pending(
+                id,
+                Chain::Base,
+                PendingKind::Approval,
+                PendingState::Broadcast {
+                    tx_hash: B256::repeat_byte(id),
+                    nonce: u64::from(id),
+                },
+            ));
+        }
+        // Settled pending record for a missing run must NOT trigger chain fallback.
+        records.pending.push(make_pending(
+            0xE0,
+            Chain::Optimism,
+            PendingKind::Approval,
+            PendingState::Settled { block: 5 },
+        ));
+        // Duplicate active run (not in pending) should touch pos_12 once.
+        let p12 = addrs
+            .get(12)
+            .ok_or_else(|| "missing pos_12".to_owned())?
+            .clone();
+        let p13 = addrs
+            .get(13)
+            .ok_or_else(|| "missing pos_13".to_owned())?
+            .clone();
+        records.runs.push(make_run(
+            0xAA,
+            RunState::Active,
+            core::slice::from_ref(&p12),
+        ));
+        records.runs.push(make_run(
+            0xAA,
+            RunState::Active,
+            core::slice::from_ref(&p13),
+        ));
+
+        let touched = Touched::new(&records);
+        for ra in addrs.iter().take(13) {
+            assert_eq!(touched.touches(ra, Chain::Base), Pending::Yes);
+        }
+        assert_eq!(touched.touches(&p13, Chain::Base), Pending::No);
+        assert_eq!(touched.touches(&p13, Chain::Optimism), Pending::No);
+
+        // Missing outstanding Approval on Optimism falls back to touching all of Optimism only.
+        records.pending.push(make_pending(
+            0xF1,
+            Chain::Optimism,
+            PendingKind::Approval,
+            PendingState::Written {
+                signed_tx_hash: Some(B256::repeat_byte(0xF1)),
+            },
+        ));
+        let touched2 = Touched::new(&records);
+        assert_eq!(touched2.touches(&p13, Chain::Base), Pending::No);
+        assert_eq!(touched2.touches(&p13, Chain::Optimism), Pending::Yes);
+        Ok(())
+    }
 }

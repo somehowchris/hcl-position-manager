@@ -1251,6 +1251,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   )}
                   <Link
                     href={scoreStepHref}
+                    prefetch={true}
                     data-testid="rail-open-step-link"
                     className="review-desktop-export firn-ghost-btn border border-line-control w-full px-5 py-2.5 type-body-sm font-medium text-ink min-h-11"
                   >
@@ -1850,7 +1851,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               </div>
             </div>
             {verdict.isHazardSlab ? (
-              <Link href={scoreStepHref} className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
+              <Link href={scoreStepHref} prefetch={true} className="firn-pill-cta px-4 py-2.5 type-body-sm min-h-11 shrink-0 whitespace-nowrap">
                 {t("review.hazard.openStep")}
               </Link>
             ) : isExpired ? (

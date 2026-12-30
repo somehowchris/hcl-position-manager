@@ -639,6 +639,13 @@ pub fn compute_prefix_mwr_series(
     let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
     let mut has_start_nav = false;
     let mut permanent_overflow = false;
+
+    if cash_only_curve(checkpoints).is_some() {
+        outcomes.push(MwrOutcome::InsufficientData);
+        outcomes.resize(checkpoints.len(), MwrOutcome::Solved(0));
+        return outcomes;
+    }
+
     let mut terms_buf: Vec<DirichletTerm> = Vec::with_capacity(32);
     let mut warm = RolleWarmState::new(horizon);
 
@@ -696,6 +703,90 @@ pub fn compute_prefix_mwr_series(
         outcomes.push(outcome);
     }
     outcomes
+}
+
+/// With deposits followed only by withdrawals, an exact cash balance at
+/// liquidation gives a single sign change and an exact MWR root at zero.
+/// A positive opening and a positive balance after each movement ensure
+/// the first and final net terms have opposite signs.
+/// Limit the check to unshifted coefficients and one year. Both horizons
+/// then separate opposite signs by at least `1 / 31_536_000` of a period.
+/// Even at the search endpoints, the smallest discount is 0.0001, so the
+/// residual there stays well above the solver's relative `10^-20` tolerance.
+struct CashBalance {
+    value: U256,
+    withdrawing: bool,
+}
+
+impl CashBalance {
+    // Keep every term unshifted by normalize_dirichlet_terms_into.
+    const UNSHIFTED_BITS: usize = 120;
+
+    fn new(opening: U256) -> Option<Self> {
+        (!opening.is_zero() && opening.bit_len() <= Self::UNSHIFTED_BITS).then_some(Self {
+            value: opening,
+            withdrawing: false,
+        })
+    }
+
+    fn apply(&mut self, flow: SignedU256) -> Option<()> {
+        if flow.is_negative() {
+            self.withdrawing = true;
+            self.value = self.value.checked_sub(flow.magnitude())?;
+            (!self.value.is_zero()).then_some(())
+        } else if flow.is_zero() {
+            Some(())
+        } else if self.withdrawing {
+            None
+        } else {
+            self.value = self.value.checked_add(flow.magnitude())?;
+            (self.value.bit_len() <= Self::UNSHIFTED_BITS).then_some(())
+        }
+    }
+}
+
+fn cash_only_curve(checkpoints: &[HistoricalCheckpointInput]) -> Option<()> {
+    let (first, rest) = checkpoints.split_first()?;
+    let mut balance = CashBalance::new(first.onchain_mark_base.or(first.swap_realizable_base)?)?;
+    let mut timestamp = first.block_ref.timestamp;
+    let limit = timestamp.saturating_add(SECS_PER_YEAR_U64);
+    for cp in rest {
+        if cp.block_ref.timestamp <= timestamp || cp.block_ref.timestamp > limit {
+            return None;
+        }
+        timestamp = cp.block_ref.timestamp;
+        balance.apply(cp.external_cashflow_base)?;
+        if cp.onchain_mark_base.or(cp.swap_realizable_base)? != balance.value {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Check the same invariant for a single window. Only the closing NAV may
+/// coincide with a transfer. Netting them then yields the previous balance.
+fn cash_only_window(flows: &[WideTimedCashFlow]) -> Option<()> {
+    let [first, rest @ .., last] = flows else {
+        return None;
+    };
+    let mut timestamp = first.timestamp_unix_secs;
+    if rest.is_empty()
+        || !first.amount_base.is_negative()
+        || last.amount_base.is_negative()
+        || last.timestamp_unix_secs > timestamp.saturating_add(SECS_PER_YEAR_U64)
+    {
+        return None;
+    }
+    let mut balance = CashBalance::new(first.amount_base.magnitude())?;
+    for flow in rest {
+        if flow.timestamp_unix_secs <= timestamp {
+            return None;
+        }
+        timestamp = flow.timestamp_unix_secs;
+        balance.apply(flow.amount_base.negate())?;
+    }
+    (timestamp <= last.timestamp_unix_secs && last.amount_base.magnitude() == balance.value)
+        .then_some(())
 }
 
 /// Builds sorted Dirichlet terms for `by_ts` plus a temporary terminal `+cur_nav` at `cur_ts`
@@ -861,6 +952,10 @@ pub fn compute_mwr_outcome(flows: &[TimedCashFlow], horizon: MwrHorizon) -> MwrO
 pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon) -> MwrOutcome {
     if flows.len() < 2 {
         return MwrOutcome::InsufficientData;
+    }
+
+    if cash_only_window(flows).is_some() {
+        return MwrOutcome::Solved(0);
     }
 
     // Strip ALL zero cash flows (and zero-net same-timestamp flows) BEFORE computing time span,

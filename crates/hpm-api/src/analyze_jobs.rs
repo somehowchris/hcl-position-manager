@@ -9,9 +9,10 @@
 //! its request, exactly as it did before jobs existed, so nothing ever queues.
 //!
 //! A finished body is served again for `result_ttl` after it was built. Every request names a fixed
-//! past window, so a fresh run could only differ after a reorg near the chain head, or where the
-//! node failed to return a price that it returns now. The short lifetime bounds both. Failures are
-//! handed to whoever is waiting and never kept.
+//! past window, so a fresh run could differ in two ways. The chain can have been reorganised: every
+//! request that did not start the run itself therefore has the last block of the window confirmed
+//! before it gets the body. And the node can now return a price it failed to return before, which
+//! only the short lifetime bounds. Failures are handed to whoever is waiting and never kept.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -23,10 +24,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy_primitives::B256;
 use axum::http::StatusCode;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -89,11 +91,18 @@ impl AnalyzeJobKey {
     }
 }
 
+/// Last block an analysis covered. While it is canonical, so is everything before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EndBlock {
+    pub number: u64,
+    pub hash: B256,
+}
+
 /// What an analysis produced, in a form several requests can share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AnalyzeOutcome {
     /// Encoded `AnalyzeResponse` body.
-    Body(Bytes),
+    Body(Bytes, EndBlock),
     /// RFC 9457 failure. Its `trace_id` belongs to the request that started the job.
     Problem(StatusCode, Arc<ProblemDetailsDto>),
 }
@@ -102,7 +111,7 @@ impl AnalyzeOutcome {
     /// Only bump reference counts while holding the watch channel's read guard.
     fn share(&self) -> Self {
         match self {
-            Self::Body(body) => Self::Body(Bytes::clone(body)),
+            Self::Body(body, end) => Self::Body(Bytes::clone(body), *end),
             Self::Problem(status, problem) => Self::Problem(*status, Arc::clone(problem)),
         }
     }
@@ -116,24 +125,18 @@ impl From<ApiError> for AnalyzeOutcome {
 }
 
 struct Job {
+    /// Tells apart the runs of one key.
+    run_id: u64,
     outcome: watch::Sender<Option<AnalyzeOutcome>>,
     joined: Notify,
-}
-
-struct RunningJob {
-    job: Arc<Job>,
-    abort: AbortHandle,
+    /// Ends the job without an outcome.
+    stop: Notify,
 }
 
 struct FinishedJob {
-    key: AnalyzeJobKey,
-    finished_at: Instant,
-    generation: u64,
-}
-
-struct FinishedEntry {
     body: Bytes,
-    generation: u64,
+    end: EndBlock,
+    run_id: u64,
 }
 
 /// Per-table `RandomState`-seeded universal hasher specialized for [`AnalyzeJobKey`]'s
@@ -204,23 +207,23 @@ impl BuildHasher for KeyedDigestBuildHasher {
 
 #[derive(Default)]
 struct Jobs {
-    running: HashMap<AnalyzeJobKey, RunningJob, KeyedDigestBuildHasher>,
-    /// Oldest first, governing FIFO TTL expiration and byte-budget eviction.
-    finished: VecDeque<FinishedJob>,
-    /// O(1) lookup index mapping active retained keys to their latest body and generation.
-    finished_index: HashMap<AnalyzeJobKey, FinishedEntry, KeyedDigestBuildHasher>,
-    next_finished_generation: u64,
+    running: HashMap<AnalyzeJobKey, Arc<Job>, KeyedDigestBuildHasher>,
+    /// Retained results.
+    finished: HashMap<AnalyzeJobKey, FinishedJob, KeyedDigestBuildHasher>,
+    /// Exactly the keys of `finished` with their time of completion, oldest first.
+    expiry: VecDeque<(AnalyzeJobKey, Instant)>,
     finished_bytes: usize,
+    next_run_id: u64,
+    /// The one task running [`sweep_finished`], while there are results to expire.
+    sweeper: Option<AbortHandle>,
+    /// Servers currently answering requests from this table.
+    servers: usize,
 }
 
 impl Jobs {
     fn drop_oldest_finished(&mut self) {
-        if let Some(oldest) = self.finished.pop_front()
-            && self
-                .finished_index
-                .get(&oldest.key)
-                .is_some_and(|entry| entry.generation == oldest.generation)
-            && let Some(removed) = self.finished_index.remove(&oldest.key)
+        if let Some((key, _)) = self.expiry.pop_front()
+            && let Some(removed) = self.finished.remove(&key)
         {
             self.finished_bytes = self.finished_bytes.saturating_sub(removed.body.len());
         }
@@ -228,45 +231,54 @@ impl Jobs {
 
     fn drop_expired(&mut self, ttl: Duration) {
         while self
-            .finished
+            .expiry
             .front()
-            .is_some_and(|oldest| oldest.finished_at.elapsed() >= ttl)
+            .is_some_and(|(_, finished_at)| finished_at.elapsed() >= ttl)
         {
             self.drop_oldest_finished();
         }
     }
 
-    /// Returns `false` if `body` alone is over the bound and was not kept.
-    fn keep_finished(&mut self, key: AnalyzeJobKey, body: Bytes, max_bytes: usize) -> bool {
-        if body.len() > max_bytes {
+    fn drop_finished(&mut self, key: &AnalyzeJobKey) {
+        if let Some(removed) = self.finished.remove(key) {
+            self.finished_bytes = self.finished_bytes.saturating_sub(removed.body.len());
+            self.expiry.retain(|(kept, _)| kept != key);
+        }
+    }
+
+    /// Returns `false` if the body alone is over the bound and was not kept.
+    fn keep_finished(&mut self, key: AnalyzeJobKey, finished: FinishedJob, max: usize) -> bool {
+        let len = finished.body.len();
+        if len > max {
             return false;
         }
-        if let Some(replaced) = self.finished_index.remove(&key) {
-            self.finished_bytes = self.finished_bytes.saturating_sub(replaced.body.len());
-        }
-        while self.finished_bytes.saturating_add(body.len()) > max_bytes
-            && !self.finished.is_empty()
-        {
+        while self.finished_bytes.saturating_add(len) > max && !self.expiry.is_empty() {
             self.drop_oldest_finished();
         }
-        let generation = self.next_finished_generation;
-        self.next_finished_generation = self.next_finished_generation.wrapping_add(1);
-        self.finished_bytes = self.finished_bytes.saturating_add(body.len());
-        let _ = self
-            .finished_index
-            .insert(key, FinishedEntry { body, generation });
-        self.finished.push_back(FinishedJob {
-            key,
-            finished_at: Instant::now(),
-            generation,
-        });
+        self.finished_bytes = self.finished_bytes.saturating_add(len);
+        let _ = self.finished.insert(key, finished);
+        self.expiry.push_back((key, Instant::now()));
         true
+    }
+
+    /// Stops every running job and forgets every result.
+    fn stop_all(&mut self) {
+        self.finished.clear();
+        self.expiry.clear();
+        self.finished_bytes = 0;
+        for (_, job) in self.running.drain() {
+            job.stop.notify_one();
+        }
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
+        }
     }
 }
 
 enum Admission<F> {
-    Finished(Bytes),
-    Waiting(watch::Receiver<Option<AnalyzeOutcome>>),
+    Finished(FinishedJob, Pin<Box<F>>),
+    Joined(watch::Receiver<Option<AnalyzeOutcome>>, u64, Pin<Box<F>>),
+    Started(watch::Receiver<Option<AnalyzeOutcome>>),
     AtCapacity(Pin<Box<F>>),
 }
 
@@ -301,34 +313,71 @@ impl AnalyzeJobs {
     /// Resolves to the outcome for `key`: from a retained result, from the job already running for
     /// it, or from a new job running `work`. With no free job slot `work` runs in this future.
     ///
+    /// A body that another request's run produced is only returned once `still_ends_at` confirms
+    /// its last block. On `Ok(false)` it is dropped and the request starts over. An error becomes
+    /// the outcome of this request alone, and the body stays available for the next one.
+    ///
     /// Dropping the returned future does not stop a job. Returns `None` if the job ended without an
-    /// outcome, which means it panicked or was aborted.
-    pub(crate) fn run<F>(
+    /// outcome, which means it panicked, was stopped, or its runtime ended.
+    pub(crate) fn run<F, C, V>(
         &self,
         key: AnalyzeJobKey,
         work: F,
+        still_ends_at: C,
     ) -> impl Future<Output = Option<AnalyzeOutcome>> + Send
     where
         F: Future<Output = AnalyzeOutcome> + Send + 'static,
+        C: Fn(EndBlock) -> V + Send + Sync,
+        V: Future<Output = Result<bool, ApiError>> + Send,
     {
-        let work = Box::pin(work);
+        let mut work = Box::pin(work);
         async move {
-            match self.admit(key, work) {
-                Admission::Finished(body) => Some(AnalyzeOutcome::Body(body)),
-                Admission::Waiting(mut outcome) => {
-                    let done = outcome.wait_for(Option::is_some).await.ok()?;
-                    done.as_ref().map(AnalyzeOutcome::share)
+            loop {
+                let (outcome, run_id, unused) = match self.admit(key, work) {
+                    Admission::Finished(FinishedJob { body, end, run_id }, work) => {
+                        (AnalyzeOutcome::Body(body, end), run_id, work)
+                    }
+                    Admission::Joined(outcome, run_id, work) => {
+                        (delivered(outcome).await?, run_id, work)
+                    }
+                    Admission::Started(outcome) => return delivered(outcome).await,
+                    Admission::AtCapacity(work) => return Some(work.await),
+                };
+                let AnalyzeOutcome::Body(_, end) = outcome else {
+                    return Some(outcome);
+                };
+                match still_ends_at(end).await {
+                    Ok(true) => return Some(outcome),
+                    Ok(false) => {
+                        tracing::info!(end_block = end.number, "analyze_result_reorged");
+                        self.forget(&key, run_id);
+                        work = unused;
+                    }
+                    Err(err) => return Some(AnalyzeOutcome::from(err)),
                 }
-                Admission::AtCapacity(work) => Some(work.await),
             }
         }
     }
 
-    /// Stops every running job and forgets every result.
-    pub(crate) fn abort_all(&self) {
-        let jobs = std::mem::take(&mut *self.shared.jobs.lock());
-        for running in jobs.running.values() {
-            running.abort.abort();
+    /// Registers a server that answers requests from this table. When the last one is dropped,
+    /// nobody is left to wait on a job, so all of them stop.
+    pub(crate) fn serve(&self) -> ServingJobs {
+        let mut jobs = self.shared.jobs.lock();
+        jobs.servers = jobs.servers.saturating_add(1);
+        ServingJobs {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Drops the result of run `run_id`, but not one that a newer run left for `key` since.
+    fn forget(&self, key: &AnalyzeJobKey, run_id: u64) {
+        let mut jobs = self.shared.jobs.lock();
+        if jobs
+            .finished
+            .get(key)
+            .is_some_and(|finished| finished.run_id == run_id)
+        {
+            jobs.drop_finished(key);
         }
     }
 
@@ -337,76 +386,114 @@ impl AnalyzeJobs {
         F: Future<Output = AnalyzeOutcome> + Send + 'static,
     {
         let limits = &self.shared.limits;
-        let mut jobs = self.shared.jobs.lock();
-        jobs.drop_expired(limits.result_ttl);
-        if let Some(finished) = jobs.finished_index.get(&key) {
-            return Admission::Finished(Bytes::clone(&finished.body));
-        }
-        if let Some(running) = jobs.running.get(&key) {
-            running.job.joined.notify_one();
-            return Admission::Waiting(running.job.outcome.subscribe());
-        }
-        let of_session = jobs
-            .running
-            .keys()
-            .filter(|running| running.session == key.session)
-            .count();
-        if jobs.running.len() >= limits.max_running || of_session >= limits.max_running_per_session
-        {
-            return Admission::AtCapacity(work);
-        }
+        let (listing, outcome) = {
+            let mut jobs = self.shared.jobs.lock();
+            jobs.drop_expired(limits.result_ttl);
+            if let Some(&FinishedJob {
+                ref body,
+                end,
+                run_id,
+            }) = jobs.finished.get(&key)
+            {
+                let body = Bytes::clone(body);
+                return Admission::Finished(FinishedJob { body, end, run_id }, work);
+            }
+            if let Some(job) = jobs.running.get(&key) {
+                // In this order: the job can wake at once and must then already see this request.
+                let outcome = job.outcome.subscribe();
+                job.joined.notify_one();
+                return Admission::Joined(outcome, job.run_id, work);
+            }
+            let of_session = jobs
+                .running
+                .keys()
+                .filter(|running| running.session == key.session)
+                .count();
+            if jobs.running.len() >= limits.max_running
+                || of_session >= limits.max_running_per_session
+            {
+                return Admission::AtCapacity(work);
+            }
 
-        let (sender, receiver) = watch::channel(None);
-        let job = Arc::new(Job {
-            outcome: sender,
-            joined: Notify::new(),
-        });
-        // Spawned while the table is locked, so the task cannot finish before it is listed.
-        let task = tokio::spawn(run_job(
-            Arc::clone(&self.shared),
-            key,
-            Arc::clone(&job),
-            work,
-        ));
-        let abort = task.abort_handle();
-        let _ = jobs.running.insert(key, RunningJob { job, abort });
-        Admission::Waiting(receiver)
+            let (sender, outcome) = watch::channel(None);
+            let run_id = jobs.next_run_id;
+            jobs.next_run_id = run_id.wrapping_add(1);
+            let job = Arc::new(Job {
+                run_id,
+                outcome: sender,
+                joined: Notify::new(),
+                stop: Notify::new(),
+            });
+            let _ = jobs.running.insert(key, Arc::clone(&job));
+            let shared = Arc::clone(&self.shared);
+            (Listing { shared, key, job }, outcome)
+        };
+        // Not under the lock: a runtime that is shutting down drops the task right here, and the
+        // listing in it takes the lock.
+        tokio::spawn(run_job(listing, work));
+        Admission::Started(outcome)
     }
 }
 
-/// Unlists the job if its task ends any other way than through [`publish`] or [`abandoned`], so a
-/// panic or an abort cannot leave the key stuck.
-struct UnlistOnDrop {
+async fn delivered(mut outcome: watch::Receiver<Option<AnalyzeOutcome>>) -> Option<AnalyzeOutcome> {
+    let done = outcome.wait_for(Option::is_some).await.ok()?;
+    done.as_ref().map(AnalyzeOutcome::share)
+}
+
+/// See [`AnalyzeJobs::serve`].
+#[must_use]
+pub(crate) struct ServingJobs {
+    shared: Arc<Shared>,
+}
+
+impl Drop for ServingJobs {
+    fn drop(&mut self) {
+        // Under one lock, so that a server that registers next finds the table already cleared.
+        let mut jobs = self.shared.jobs.lock();
+        jobs.servers = jobs.servers.saturating_sub(1);
+        if jobs.servers == 0 {
+            jobs.stop_all();
+        }
+    }
+}
+
+/// A job's entry in the table. It is made together with the entry and moved into the task, so the
+/// key is freed however the task ends, even if it never ran.
+struct Listing {
     shared: Arc<Shared>,
     key: AnalyzeJobKey,
     job: Arc<Job>,
 }
 
-impl Drop for UnlistOnDrop {
-    fn drop(&mut self) {
-        let mut jobs = self.shared.jobs.lock();
-        if jobs
+impl Listing {
+    /// Removes the entry and returns `true`, unless [`Jobs::stop_all`] removed it before. By then
+    /// a newer job can have the key.
+    fn unlist(&self, jobs: &mut Jobs) -> bool {
+        let own = jobs
             .running
             .get(&self.key)
-            .is_some_and(|running| Arc::ptr_eq(&running.job, &self.job))
-        {
+            .is_some_and(|job| Arc::ptr_eq(job, &self.job));
+        if own {
             let _ = jobs.running.remove(&self.key);
         }
+        own
     }
 }
 
-async fn run_job<F>(shared: Arc<Shared>, key: AnalyzeJobKey, job: Arc<Job>, mut work: Pin<Box<F>>)
+impl Drop for Listing {
+    fn drop(&mut self) {
+        let _ = self.unlist(&mut self.shared.jobs.lock());
+    }
+}
+
+async fn run_job<F>(listing: Listing, mut work: Pin<Box<F>>)
 where
     F: Future<Output = AnalyzeOutcome> + Send + 'static,
 {
-    let unlist = UnlistOnDrop {
-        shared: Arc::clone(&shared),
-        key,
-        job: Arc::clone(&job),
-    };
-    let hard_limit = shared.limits.hard_limit;
+    let hard_limit = listing.shared.limits.hard_limit;
     let outcome = tokio::select! {
         biased;
+        () = listing.job.stop.notified() => return,
         outcome = &mut work => outcome,
         () = tokio::time::sleep(hard_limit) => {
             tracing::warn!(limit_secs = hard_limit.as_secs(), "analyze_job_hard_limit_reached");
@@ -416,39 +503,44 @@ where
                 trace_id: String::new(),
             })
         }
-        () = abandoned(&shared, &key, &job) => {
+        () = abandoned(&listing) => {
             tracing::info!("analyze_job_abandoned");
             return;
         }
     };
     // On the hard limit this is what stops the analysis; do it before anyone sees the outcome.
     drop(work);
-    let kept = publish(&shared, &key, &job, outcome);
-    drop(unlist);
-    drop(job);
-    if kept {
-        tokio::time::sleep(shared.limits.result_ttl).await;
-        shared.jobs.lock().drop_expired(shared.limits.result_ttl);
-    }
+    publish(&listing, outcome);
 }
 
 /// Unlists the job, keeps a successful body for retries, and hands the outcome to the waiting
-/// requests. Returns whether the body was kept.
-fn publish(shared: &Shared, key: &AnalyzeJobKey, job: &Job, outcome: AnalyzeOutcome) -> bool {
+/// requests. A job that was stopped before it got here keeps nothing.
+fn publish(listing: &Listing, outcome: AnalyzeOutcome) {
+    let Listing { shared, key, job } = listing;
     let (waiting, kept) = {
         let mut jobs = shared.jobs.lock();
-        let _ = jobs.running.remove(key);
+        let own = listing.unlist(&mut jobs);
         let kept = match &outcome {
-            AnalyzeOutcome::Body(body) => {
-                jobs.keep_finished(*key, Bytes::clone(body), shared.limits.max_result_bytes)
+            AnalyzeOutcome::Body(body, end) if own => {
+                let finished = FinishedJob {
+                    body: Bytes::clone(body),
+                    end: *end,
+                    run_id: job.run_id,
+                };
+                jobs.keep_finished(*key, finished, shared.limits.max_result_bytes)
             }
-            AnalyzeOutcome::Problem(..) => false,
+            _ => false,
         };
+        // A sweeper also counts as finished if its runtime is gone.
+        if kept && jobs.sweeper.as_ref().is_none_or(AbortHandle::is_finished) {
+            let sweeper = tokio::spawn(sweep_finished(Arc::clone(shared)));
+            jobs.sweeper = Some(sweeper.abort_handle());
+        }
         // After this no request can join, so everyone counted here gets the outcome.
         (job.outcome.receiver_count(), kept)
     };
     match &outcome {
-        AnalyzeOutcome::Body(body) => {
+        AnalyzeOutcome::Body(body, _) => {
             tracing::info!(bytes = body.len(), waiting, kept, "analyze_job_completed");
         }
         AnalyzeOutcome::Problem(status, problem) => {
@@ -462,21 +554,41 @@ fn publish(shared: &Shared, key: &AnalyzeJobKey, job: &Job, outcome: AnalyzeOutc
         }
     }
     let _ = job.outcome.send_replace(Some(outcome));
-    kept
+}
+
+/// Frees each retained body when it expires, and returns once none is left.
+///
+/// If its runtime ends first, the next request or the next result does the same.
+async fn sweep_finished(shared: Arc<Shared>) {
+    let ttl = shared.limits.result_ttl;
+    loop {
+        let remaining = {
+            let mut jobs = shared.jobs.lock();
+            jobs.drop_expired(ttl);
+            let Some((_, finished_at)) = jobs.expiry.front() else {
+                jobs.sweeper = None;
+                return;
+            };
+            ttl.saturating_sub(finished_at.elapsed())
+        };
+        tokio::time::sleep(remaining).await;
+    }
 }
 
 /// Resolves once no request has waited on the job for `idle_limit`, with the job already unlisted.
-async fn abandoned(shared: &Shared, key: &AnalyzeJobKey, job: &Job) {
+async fn abandoned(listing: &Listing) {
+    let Listing { shared, job, .. } = listing;
     loop {
         job.outcome.closed().await;
         tokio::select! {
+            biased;
             () = job.joined.notified() => continue,
             () = tokio::time::sleep(shared.limits.idle_limit) => {}
         }
-        // Requests join under the same lock, so none can slip in between the check and the removal.
+        // Requests join under the same lock, so this sees all of them, also one that left again.
         let mut jobs = shared.jobs.lock();
-        if job.outcome.receiver_count() == 0 {
-            let _ = jobs.running.remove(key);
+        if job.outcome.receiver_count() == 0 && !pin!(job.joined.notified()).enable() {
+            let _ = listing.unlist(&mut jobs);
             return;
         }
     }
@@ -488,7 +600,8 @@ async fn abandoned(shared: &Shared, key: &AnalyzeJobKey, job: &Job) {
     reason = "unit tests assert loudly on job admission, limits and result retention"
 )]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
 
     use tokio::time::{advance, sleep, timeout};
 
@@ -496,6 +609,30 @@ mod tests {
 
     const WORK: Duration = Duration::from_secs(100);
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    const END: EndBlock = EndBlock {
+        number: 7,
+        hash: B256::repeat_byte(7),
+    };
+
+    impl AnalyzeJobs {
+        /// [`AnalyzeJobs::run`] on a chain without reorgs.
+        fn ask<F>(
+            &self,
+            key: AnalyzeJobKey,
+            work: F,
+        ) -> impl Future<Output = Option<AnalyzeOutcome>> + Send
+        where
+            F: Future<Output = AnalyzeOutcome> + Send + 'static,
+        {
+            self.run(key, work, |_| std::future::ready(Ok(true)))
+        }
+
+        fn running(&self, key: &AnalyzeJobKey) -> Arc<Job> {
+            let jobs = self.shared.jobs.lock();
+            Arc::clone(jobs.running.get(key).expect("running job"))
+        }
+    }
 
     fn limits() -> AnalyzeJobLimits {
         AnalyzeJobLimits {
@@ -562,7 +699,7 @@ mod tests {
     }
 
     fn body(bytes: &'static [u8]) -> AnalyzeOutcome {
-        AnalyzeOutcome::Body(Bytes::from_static(bytes))
+        AnalyzeOutcome::Body(Bytes::from_static(bytes), END)
     }
 
     fn failure() -> AnalyzeOutcome {
@@ -586,9 +723,9 @@ mod tests {
         let work = Arc::new(Work::default());
         let started = Instant::now();
         let results = tokio::join!(
-            jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x"))),
-            jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x"))),
-            jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x"))),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
         );
         let expected = Some(body(b"x"));
         assert_eq!(results, (expected.clone(), expected.clone(), expected));
@@ -604,7 +741,7 @@ mod tests {
         let ask = || {
             timeout(
                 REQUEST_TIMEOUT,
-                jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x"))),
+                jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
             )
         };
         for _ in 0..3 {
@@ -627,14 +764,14 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let work = Arc::new(Work::default());
         let (a, b) = tokio::join!(
-            jobs.run(key("a", 9), Arc::clone(&work).run(body(b"of a"))),
-            jobs.run(key("b", 9), Arc::clone(&work).run(body(b"of b"))),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"of a"))),
+            jobs.ask(key("b", 9), Arc::clone(&work).run(body(b"of b"))),
         );
         assert_eq!((a, b), (Some(body(b"of a")), Some(body(b"of b"))));
         assert_eq!(work.counts(), (2, 2, 0));
         // Both results are retained now; a third session still gets neither.
         let c = jobs
-            .run(key("c", 9), Arc::clone(&work).run(body(b"of c")))
+            .ask(key("c", 9), Arc::clone(&work).run(body(b"of c")))
             .await;
         assert_eq!(c, Some(body(b"of c")));
     }
@@ -670,8 +807,8 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let work = Arc::new(Work::default());
         let results = tokio::join!(
-            jobs.run(key("a", 9), Arc::clone(&work).run(failure())),
-            jobs.run(key("a", 9), Arc::clone(&work).run(failure())),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(failure())),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(failure())),
         );
         assert_eq!(results, (Some(failure()), Some(failure())));
         assert!(matches!(
@@ -681,7 +818,7 @@ mod tests {
         ));
         assert_eq!(work.counts(), (1, 1, 0));
         let retry = jobs
-            .run(key("a", 9), Arc::clone(&work).run(body(b"x")))
+            .ask(key("a", 9), Arc::clone(&work).run(body(b"x")))
             .await;
         assert_eq!(retry, Some(body(b"x")));
         assert_eq!(work.counts(), (2, 2, 0));
@@ -695,7 +832,7 @@ mod tests {
         let ask = |session, to, work: &Arc<Work>| {
             timeout(
                 REQUEST_TIMEOUT,
-                jobs.run(key(session, to), Arc::clone(work).run(body(b"x"))),
+                jobs.ask(key(session, to), Arc::clone(work).run(body(b"x"))),
             )
         };
         let results = tokio::join!(
@@ -725,7 +862,7 @@ mod tests {
             let work = Arc::clone(&work);
             timeout(
                 REQUEST_TIMEOUT,
-                jobs.run(key("a", 9), async move {
+                jobs.ask(key("a", 9), async move {
                     let _ = work.started.fetch_add(1, Ordering::SeqCst);
                     let _counted = DropCount(&work);
                     sleep(slow).await;
@@ -751,7 +888,7 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let started = Instant::now();
         let outcome = jobs
-            .run(key("a", 9), std::future::pending::<AnalyzeOutcome>())
+            .ask(key("a", 9), std::future::pending::<AnalyzeOutcome>())
             .await;
         assert_eq!(started.elapsed(), limits().hard_limit);
         let Some(AnalyzeOutcome::Problem(status, problem)) = outcome else {
@@ -762,7 +899,7 @@ mod tests {
             problem.detail,
             "request exceeded configured timeout of 1000s"
         );
-        let retry = jobs.run(key("a", 9), async { body(b"x") }).await;
+        let retry = jobs.ask(key("a", 9), async { body(b"x") }).await;
         assert_eq!(retry, Some(body(b"x")));
     }
 
@@ -772,12 +909,12 @@ mod tests {
         let jobs = AnalyzeJobs::new(limits());
         let kept = |to| {
             let jobs = jobs.shared.jobs.lock();
-            jobs.finished.iter().any(|f| f.key == key("a", to))
+            jobs.finished.contains_key(&key("a", to))
         };
         for (to, len) in [(1, 40), (2, 40), (3, 40)] {
             let bytes = CHUNK.get(..len).expect("within chunk");
             assert_eq!(
-                jobs.run(key("a", to), async move { body(bytes) }).await,
+                jobs.ask(key("a", to), async move { body(bytes) }).await,
                 Some(body(bytes))
             );
         }
@@ -785,7 +922,7 @@ mod tests {
         assert_eq!(jobs.shared.jobs.lock().finished_bytes, 80);
         // Larger than the whole bound: delivered, not kept, and nothing is evicted for it.
         assert_eq!(
-            jobs.run(key("a", 4), async { body(&CHUNK) }).await,
+            jobs.ask(key("a", 4), async { body(&CHUNK) }).await,
             Some(body(&CHUNK))
         );
         assert_eq!((kept(2), kept(3), kept(4)), (true, true, false));
@@ -796,7 +933,7 @@ mod tests {
     async fn a_result_expires_and_is_freed_without_another_request() {
         let jobs = AnalyzeJobs::new(limits());
         let work = Arc::new(Work::default());
-        let ask = || jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x")));
+        let ask = || jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x")));
         let _ = ask().await;
         advance(limits().result_ttl.saturating_sub(Duration::from_secs(1))).await;
         // Being served does not extend the lifetime.
@@ -816,22 +953,22 @@ mod tests {
     async fn a_panicking_or_aborted_job_frees_its_key() {
         let jobs = AnalyzeJobs::new(limits());
         let panicked = jobs
-            .run(key("a", 9), async { panic!("job panic under test") })
+            .ask(key("a", 9), async { panic!("job panic under test") })
             .await;
         assert_eq!(panicked, None);
         assert!(jobs.shared.jobs.lock().running.is_empty());
 
         let work = Arc::new(Work::default());
         let (aborted, ()) = tokio::join!(
-            jobs.run(key("a", 9), Arc::clone(&work).run(body(b"x"))),
+            jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x"))),
             async {
                 settle().await;
-                jobs.abort_all();
+                jobs.shared.jobs.lock().stop_all();
             }
         );
         assert_eq!(aborted, None);
         assert_eq!(work.counts(), (1, 0, 1));
-        let retry = jobs.run(key("a", 9), async { body(b"x") }).await;
+        let retry = jobs.ask(key("a", 9), async { body(b"x") }).await;
         assert_eq!(retry, Some(body(b"x")));
     }
 
@@ -844,12 +981,11 @@ mod tests {
         // Insert 256 distinct 8-byte results (2,048 B total > 512 B cap -> keeps latest 64).
         for idx in 0u64..256 {
             let payload = Bytes::from(idx.to_le_bytes().to_vec());
-            let expected = Some(AnalyzeOutcome::Body(Bytes::clone(&payload)));
+            let expected = Some(AnalyzeOutcome::Body(Bytes::clone(&payload), END));
             let out = jobs
-                .run(
-                    key("scale", idx),
-                    async move { AnalyzeOutcome::Body(payload) },
-                )
+                .ask(key("scale", idx), async move {
+                    AnalyzeOutcome::Body(payload, END)
+                })
                 .await;
             assert_eq!(out, expected);
         }
@@ -857,14 +993,14 @@ mod tests {
         {
             let table = jobs.shared.jobs.lock();
             assert_eq!(table.finished.len(), 64);
-            assert_eq!(table.finished_index.len(), 64);
+            assert_eq!(table.expiry.len(), 64);
             assert_eq!(table.finished_bytes, 512);
             for evicted in 0u64..192 {
-                assert!(!table.finished_index.contains_key(&key("scale", evicted)));
+                assert!(!table.finished.contains_key(&key("scale", evicted)));
             }
             for retained in 192u64..256 {
                 let entry = table
-                    .finished_index
+                    .finished
                     .get(&key("scale", retained))
                     .expect("retained key present in O(1) index");
                 assert_eq!(entry.body.as_ref(), &retained.to_le_bytes());
@@ -873,39 +1009,342 @@ mod tests {
 
         // Verify cache hit serves retained body without re-running work.
         let hit = jobs
-            .run(key("scale", 255), async {
+            .ask(key("scale", 255), async {
                 panic!("cached result must not re-run work")
             })
             .await;
         assert_eq!(
             hit,
-            Some(AnalyzeOutcome::Body(Bytes::from(
-                255u64.to_le_bytes().to_vec()
-            )))
+            Some(AnalyzeOutcome::Body(
+                Bytes::from(255u64.to_le_bytes().to_vec()),
+                END
+            ))
         );
 
-        // Direct duplicate-key replacement preserves exact byte accounting across later eviction.
+        // The byte count stays exact until the queue is empty.
         {
             let mut table = jobs.shared.jobs.lock();
-            let dup_key = key("scale", 200);
-            assert!(table.keep_finished(dup_key, Bytes::from_static(&[0xAB; 16]), 512));
-            let live_sum: usize = table.finished_index.values().map(|e| e.body.len()).sum();
+            let live_sum: usize = table.finished.values().map(|e| e.body.len()).sum();
             assert_eq!(table.finished_bytes, live_sum);
             assert!(table.finished_bytes <= 512);
             // Drain queue completely and confirm both index and byte counter reach zero.
-            while !table.finished.is_empty() {
+            while !table.expiry.is_empty() {
                 table.drop_oldest_finished();
             }
-            assert!(table.finished_index.is_empty());
+            assert!(table.finished.is_empty());
             assert_eq!(table.finished_bytes, 0);
         }
 
-        // `abort_all` clears both queue and O(1) index cleanly.
-        let _ = jobs.run(key("a", 1), async { body(b"keep") }).await;
-        jobs.abort_all();
+        // `stop_all` clears both queue and O(1) index cleanly.
+        let _ = jobs.ask(key("a", 1), async { body(b"keep") }).await;
+        jobs.shared.jobs.lock().stop_all();
         let table = jobs.shared.jobs.lock();
         assert!(table.finished.is_empty());
-        assert!(table.finished_index.is_empty());
+        assert!(table.expiry.is_empty());
         assert_eq!(table.finished_bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retained_result_is_served_only_while_its_end_block_stands() {
+        let jobs = AnalyzeJobs::new(limits());
+        let work = Arc::new(Work::default());
+        let ask = |stands: bool, bytes| {
+            let still_ends_at = move |end| {
+                assert_eq!(end, END);
+                std::future::ready(Ok(stands))
+            };
+            let work = Arc::clone(&work).run(body(bytes));
+            jobs.run(key("a", 9), work, still_ends_at)
+        };
+        assert_eq!(ask(false, b"old").await, Some(body(b"old")));
+        assert_eq!(ask(true, b"unused").await, Some(body(b"old")));
+        assert_eq!(work.counts(), (1, 1, 0));
+        assert_eq!(ask(false, b"new").await, Some(body(b"new")));
+        assert_eq!(ask(true, b"unused").await, Some(body(b"new")));
+        assert_eq!(work.counts(), (2, 2, 0));
+        let table = jobs.shared.jobs.lock();
+        assert_eq!((table.expiry.len(), table.finished_bytes), (1, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_joined_a_run_does_not_take_its_reorged_result() {
+        let jobs = AnalyzeJobs::new(limits());
+        let work = Arc::new(Work::default());
+        let reorged = AtomicBool::new(false);
+        let ask = |bytes| {
+            let stands = |_| std::future::ready(Ok(!reorged.load(Ordering::SeqCst)));
+            jobs.run(key("a", 9), Arc::clone(&work).run(body(bytes)), stands)
+        };
+        assert!(timeout(REQUEST_TIMEOUT, ask(b"old")).await.is_err());
+        reorged.store(true, Ordering::SeqCst);
+        assert_eq!(ask(b"new").await, Some(body(b"new")));
+        assert_eq!(work.counts(), (2, 2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_that_cannot_be_checked_is_withheld_but_not_lost() {
+        let jobs = AnalyzeJobs::new(limits());
+        let work = Arc::new(Work::default());
+        let run = || Arc::clone(&work).run(body(b"x"));
+        let _ = jobs.ask(key("a", 9), run()).await;
+        let unreachable = |_| {
+            std::future::ready(Err(ApiError::RequestTimeout {
+                timeout_secs: 1,
+                instance: String::new(),
+                trace_id: String::new(),
+            }))
+        };
+        let withheld = jobs.run(key("a", 9), run(), unreachable).await;
+        assert_eq!(withheld, Some(failure()));
+        assert_eq!(jobs.ask(key("a", 9), run()).await, Some(body(b"x")));
+        assert_eq!(work.counts(), (1, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_verdict_on_an_old_result_leaves_its_replacement_alone() {
+        let jobs = AnalyzeJobs::new(limits());
+        let _ = jobs.ask(key("a", 9), async { body(b"old") }).await;
+        // While this request checks the old result, another one replaces it. The chain went back
+        // and forth, so that both end at the same block.
+        let still_ends_at = |_| async {
+            if jobs.shared.jobs.lock().next_run_id == 1 {
+                jobs.shared.jobs.lock().drop_finished(&key("a", 9));
+                let _ = jobs.ask(key("a", 9), async { body(b"new") }).await;
+                return Ok(false);
+            }
+            Ok(true)
+        };
+        let served = jobs
+            .run(key("a", 9), async { body(b"third") }, still_ends_at)
+            .await;
+        assert_eq!(served, Some(body(b"new")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidated_results_leave_nothing_behind() {
+        let jobs = AnalyzeJobs::new(limits());
+        for _ in 0..5 {
+            let work = async { body(b"x") };
+            let _ = jobs
+                .run(key("a", 9), work, |_| std::future::ready(Ok(false)))
+                .await;
+            let table = jobs.shared.jobs.lock();
+            assert_eq!((table.finished.len(), table.expiry.len()), (1, 1));
+        }
+    }
+
+    /// Records how many requests a job had at the moment it was woken.
+    struct WaitersAtWake {
+        job: Arc<Job>,
+        seen: AtomicUsize,
+    }
+
+    impl Wake for WaitersAtWake {
+        fn wake(self: Arc<Self>) {
+            let waiting = self.job.outcome.receiver_count();
+            self.seen.store(waiting, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_woken_by_a_rejoin_already_sees_the_request() {
+        let jobs = AnalyzeJobs::new(limits());
+        let mut first = pin!(jobs.ask(key("a", 9), std::future::pending()));
+        assert_eq!(futures_util::poll!(first.as_mut()), Poll::Pending);
+        let job = jobs.running(&key("a", 9));
+        let witness = Arc::new(WaitersAtWake {
+            job: Arc::clone(&job),
+            seen: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&witness));
+        let mut joined = pin!(job.joined.notified());
+        let polled = joined.as_mut().poll(&mut Context::from_waker(&waker));
+        assert_eq!(polled, Poll::Pending);
+
+        let mut second = pin!(jobs.ask(key("a", 9), std::future::pending()));
+        assert_eq!(futures_util::poll!(second.as_mut()), Poll::Pending);
+        assert_eq!(witness.seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_came_and_left_at_the_idle_limit_still_restarts_it() {
+        let jobs = AnalyzeJobs::new(limits());
+        let shared = Arc::clone(&jobs.shared);
+        let job = Arc::new(Job {
+            run_id: 0,
+            outcome: watch::channel(None).0,
+            joined: Notify::new(),
+            stop: Notify::new(),
+        });
+        let _ = shared
+            .jobs
+            .lock()
+            .running
+            .insert(key("a", 9), Arc::clone(&job));
+        let listing = Listing {
+            shared,
+            key: key("a", 9),
+            job: Arc::clone(&job),
+        };
+        // Both sides of the race: the limit has passed, and a request came and left before the job
+        // was polled again.
+        let mut idle = pin!(abandoned(&listing));
+        assert_eq!(futures_util::poll!(idle.as_mut()), Poll::Pending);
+        advance(limits().idle_limit).await;
+        drop(job.outcome.subscribe());
+        job.joined.notify_one();
+        assert_eq!(futures_util::poll!(idle.as_mut()), Poll::Pending);
+        assert_eq!(jobs.shared.jobs.lock().running.len(), 1);
+        advance(limits().idle_limit).await;
+        assert_eq!(futures_util::poll!(idle.as_mut()), Poll::Ready(()));
+        assert!(jobs.shared.jobs.lock().running.is_empty());
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_job_dropped_before_its_first_poll_frees_its_key() {
+        let jobs = AnalyzeJobs::new(limits());
+        let runtime = current_thread_runtime();
+        runtime.block_on(async {
+            let mut ask = pin!(jobs.ask(key("a", 9), std::future::pending()));
+            assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
+            assert_eq!(jobs.shared.jobs.lock().running.len(), 1);
+        });
+        drop(runtime);
+        assert!(jobs.shared.jobs.lock().running.is_empty());
+        let retry = current_thread_runtime()
+            .block_on(async { jobs.ask(key("a", 9), async { body(b"x") }).await });
+        assert_eq!(retry, Some(body(b"x")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_job_that_still_finishes_leaves_its_successor_alone() {
+        let jobs = Arc::new(AnalyzeJobs::new(limits()));
+        let successor = Arc::new(Work::default());
+        let old = {
+            let jobs = Arc::clone(&jobs);
+            let successor = Arc::clone(&successor);
+            async move {
+                // Everything here happens in the poll that also completes the old job.
+                jobs.shared.jobs.lock().stop_all();
+                let mut ask = pin!(jobs.ask(key("a", 9), successor.run(body(b"new"))));
+                assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
+                body(b"old")
+            }
+        };
+        assert_eq!(jobs.ask(key("a", 9), old).await, Some(body(b"old")));
+        {
+            let table = jobs.shared.jobs.lock();
+            assert_eq!((table.running.len(), table.finished.len()), (1, 0));
+        }
+        let joined = jobs.ask(key("a", 9), async { body(b"third") }).await;
+        assert_eq!(joined, Some(body(b"new")));
+        assert_eq!(successor.counts(), (1, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jobs_stop_with_the_last_server_only() {
+        let jobs = AnalyzeJobs::new(limits());
+        let work = Arc::new(Work::default());
+        let (first, second) = (jobs.serve(), jobs.serve());
+        let ask = jobs.ask(key("a", 9), Arc::clone(&work).run(body(b"x")));
+        assert!(timeout(REQUEST_TIMEOUT, ask).await.is_err());
+        drop(first);
+        settle().await;
+        assert_eq!(work.counts(), (1, 0, 0));
+        drop(second);
+        settle().await;
+        assert_eq!(work.counts(), (1, 0, 1));
+        assert!(jobs.shared.jobs.lock().running.is_empty());
+    }
+
+    #[test]
+    fn a_request_waiting_on_a_job_whose_runtime_ends_gets_no_outcome() {
+        let jobs = AnalyzeJobs::new(limits());
+        let owner = current_thread_runtime();
+        owner.block_on(async {
+            let mut ask = pin!(jobs.ask(key("a", 9), std::future::pending()));
+            assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
+        });
+        let outcome = current_thread_runtime().block_on(async {
+            let mut ask = pin!(jobs.ask(key("a", 9), async { body(b"unused") }));
+            assert_eq!(futures_util::poll!(ask.as_mut()), Poll::Pending);
+            owner.shutdown_background();
+            timeout(Duration::from_secs(10), ask).await
+        });
+        assert_eq!(outcome, Ok(None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_task_expires_all_results_even_evicted_ones() {
+        static HALF: [u8; 50] = [7; 50];
+        let jobs = AnalyzeJobs::new(limits());
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        for to in 1..=6 {
+            let _ = jobs.ask(key("a", to), async { body(&HALF) }).await;
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(jobs.shared.jobs.lock().finished.len(), 2);
+        assert_eq!(tasks(), 1);
+        sleep(limits().result_ttl).await;
+        settle().await;
+        assert_eq!((jobs.shared.jobs.lock().finished_bytes, tasks()), (0, 0));
+        // The next result gets a new one, which goes with the last server.
+        let serving = jobs.serve();
+        let _ = jobs.ask(key("a", 1), async { body(&HALF) }).await;
+        settle().await;
+        assert_eq!(tasks(), 1);
+        drop(serving);
+        settle().await;
+        assert_eq!(tasks(), 0);
+    }
+
+    #[test]
+    fn results_still_expire_after_the_runtime_was_replaced() {
+        let jobs = AnalyzeJobs::new(AnalyzeJobLimits {
+            result_ttl: Duration::from_millis(20),
+            ..limits()
+        });
+        let _ = current_thread_runtime()
+            .block_on(async { jobs.ask(key("a", 1), async { body(b"x") }).await });
+        current_thread_runtime().block_on(async {
+            let _ = jobs.ask(key("a", 2), async { body(b"x") }).await;
+            let freed = async {
+                while !jobs.shared.jobs.lock().finished.is_empty() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(30), freed)
+                .await
+                .expect("a sweeper in the new runtime");
+        });
+    }
+
+    #[test]
+    fn any_later_request_frees_expired_results_of_an_ended_runtime() {
+        let ttl = Duration::from_millis(5);
+        let jobs = AnalyzeJobs::new(AnalyzeJobLimits {
+            result_ttl: ttl,
+            ..limits()
+        });
+        let _ = current_thread_runtime()
+            .block_on(async { jobs.ask(key("a", 1), async { body(b"x") }).await });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 1);
+        current_thread_runtime().block_on(async {
+            sleep(ttl).await;
+            // This one leaves no result itself.
+            let _ = jobs.ask(key("a", 2), async { failure() }).await;
+        });
+        assert_eq!(jobs.shared.jobs.lock().finished_bytes, 0);
     }
 }

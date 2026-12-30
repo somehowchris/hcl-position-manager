@@ -1611,15 +1611,51 @@ fn state_store_reservations_of_one_run_are_released_without_touching_another() {
         .reserve_earmarks(second.run, &[(second_key, 70)])
         .expect("reserved");
 
+    // On Unix the file can be read while redb holds its exclusive lock. Compare while
+    // the store is open, since closing it can itself change the file.
+    #[cfg(unix)]
+    let before = std::fs::read(&fixture.path).expect("read store before cleanup");
     store.release_reservations(first.run).expect("released");
     store
         .release_reservations(first.run)
         .expect("releasing again is a no-op");
+    #[cfg(unix)]
+    assert!(
+        before == std::fs::read(&fixture.path).expect("read store after cleanup"),
+        "cleanup after abort must not commit an empty transaction"
+    );
     assert_eq!(earmark_of(&store, &first_key).reserved, None);
     assert_eq!(
         earmark_of(&store, &second_key).reserved,
         Some((second.run, 70))
     );
+
+    store
+        .release_reservations(second.run)
+        .expect("the second run still has work");
+    drop(store);
+    assert_eq!(earmark_of(&fixture.open(), &second_key).reserved, None);
+}
+
+#[test]
+fn state_store_empty_release_still_reports_an_incompatible_earmark_table() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    txn.delete_table(RAW_ACTIVE_EARMARKS).expect("delete index");
+    let wrong: TableDefinition<'_, u64, ()> = TableDefinition::new("idx_active_earmarks");
+    txn.open_table(wrong)
+        .expect("replace index with wrong key type");
+    txn.commit().expect("commit");
+    drop(db);
+
+    let store = fixture.open();
+    assert!(matches!(
+        store.release_reservations(run_id(0xa1)),
+        Err(StateError::Storage(redb::Error::TableTypeMismatch(error)))
+            if error.table() == RAW_ACTIVE_EARMARKS.name()
+    ));
 }
 
 #[test]
@@ -2376,6 +2412,30 @@ fn state_store_release_batch_reports_errors_in_op_order() {
             ..
         })
     ));
+}
+
+#[test]
+fn state_store_release_batch_stops_at_the_first_policy_refusal() {
+    let (fixture, run) = release_fixture(6, 1);
+    // A later target would fail conservation if the scan planned past the refusal.
+    let mut later = earmark_of(&fixture.open(), &earmark_key_of(run_id(1), 0, 5, 0));
+    later.spent.push(spend(run, 0, PLAN_BLOCK + 2, 1_001));
+    overwrite_earmark(&fixture, &later.key, &later);
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let mut policy = policy(policy_id(1), &[10_000]);
+    policy.sources = vec![vault(4)];
+    let desired = BTreeMap::from([("compound".to_owned(), policy)]);
+    let ops = [0, 1, 2, 3, 4, 5].map(detach);
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SourceStillAttached,
+            ..
+        })
+    ));
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), before);
 }
 
 #[test]

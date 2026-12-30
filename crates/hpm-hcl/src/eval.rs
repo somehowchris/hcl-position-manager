@@ -1887,6 +1887,121 @@ fn can_borrow_traversal_root(
     !is_non_binding_dotted(root_name, &path)
 }
 
+fn filter_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
+    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
+        return None;
+    };
+    let ExprKind::Var(name) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let [step] = arena.traversal_ops(ops) else {
+        return None;
+    };
+    let TraversalOpKind::GetAttr(attr) = step.kind else {
+        return None;
+    };
+    Some((arena.resolve(name)?, arena.resolve(attr)?))
+}
+
+/// Select a row of `[for t in local.targets : t if t.enabled][i]`.
+/// A literal index and a single-field predicate allow a read-only scan.
+/// Check every row so an invalid later predicate still rejects the expression.
+fn project_filtered_list(
+    arena: &AstArena,
+    kind: ExprKind,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+) -> Option<TypedValue> {
+    let ExprKind::ForExpr {
+        key_var: None,
+        value_var,
+        collection,
+        key_expr: None,
+        value_expr,
+        cond: Some(predicate),
+    } = kind
+    else {
+        return None;
+    };
+    if !matches!(arena.get_expr(value_expr)?.kind, ExprKind::Var(var) if var == value_var) {
+        return None;
+    }
+    let (first, rest) = ops.split_first()?;
+    let TraversalOpKind::Index(idx) = first.kind else {
+        return None;
+    };
+    let ExprKind::Int { value, .. } = arena.get_expr(idx)?.kind else {
+        return None;
+    };
+    let index = usize::try_from(value).ok()?;
+    let field = match rest {
+        [] => None,
+        [step] => match step.kind {
+            TraversalOpKind::GetAttr(sym) => Some(arena.resolve(sym)?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let (var, flag) = filter_field(arena, predicate)?;
+    if var != arena.resolve(value_var)?
+        || matches!(var, "local" | "locals" | "input" | "param" | "var")
+        || is_non_binding_dotted(var, &[flag])
+    {
+        return None;
+    }
+    let ("local" | "locals", name) = filter_field(arena, collection)? else {
+        return None;
+    };
+    let DottedTarget::Binding { base, .. } = resolve_dotted_target(
+        "local",
+        &[name],
+        span,
+        scope,
+        &mut DiagnosticEnvelope::new(),
+    )?
+    else {
+        return None;
+    };
+    let ConstValue::List(rows) = base.as_const()? else {
+        return None;
+    };
+    if rows.len() > MAX_COMPREHENSION_ITEMS || index >= rows.len() {
+        return None;
+    }
+    let mut count = 0_usize;
+    let mut selected = None;
+    for row in rows {
+        let ConstValue::Map(entries) = row else {
+            return None;
+        };
+        let ConstValue::Bool(enabled) = map_entry(entries, flag)? else {
+            return None;
+        };
+        if *enabled {
+            if count == index {
+                selected = Some(row);
+            }
+            count = count.checked_add(1)?;
+        }
+    }
+    let mut found = selected?;
+    if let Some(key) = field {
+        found = lookup_const(found, &Key::Field(key), span, BindingOrigin::Uncached).ok()?;
+    }
+    // Index, comprehension and collection, then a loop step and predicate per
+    // row plus one body per match. Leave failures to the usual evaluator.
+    let budget = scope.budget?;
+    let cost = rows
+        .len()
+        .checked_mul(2)?
+        .checked_add(count)?
+        .checked_add(3)?;
+    budget.set(budget.get().checked_sub(cost)?);
+    Some(constant_at(found, span))
+}
+
 fn eval_traversal<'a>(
     arena: &'a AstArena,
     root: ExprId,
@@ -2145,6 +2260,12 @@ fn eval_traversal_owned<'a>(
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
+
+    if let ExprKind::ForExpr { cond: Some(_), .. } = root_node.kind
+        && let Some(value) = project_filtered_list(arena, root_node.kind, ops, span, scope)
+    {
+        return Some(value);
+    }
 
     if let ExprKind::Var(root_sym) = root_node.kind
         && !ops.is_empty()
@@ -9828,6 +9949,69 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
                     }
                 }
                 write_len_prefixed_const(v, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_rows_match_materialized_list_even_with_late_errors_and_short_budgets() {
+    use hpm_domain::{FileId, SourceFile};
+
+    let parse = |receiver: &str| {
+        let body = "
+            locals {
+                active = [for r in local.rows : r if r.enabled][1].amount
+                row = [for r in local.rows : r if r.enabled][0]
+                past_end = [for r in local.rows : r if r.enabled][2]
+                missing = [for r in local.rows : r if r.enabled][0].absent
+            }
+        "
+        .replace("local.rows", &format!("{receiver}.rows"));
+        let file = SourceFile::new(FileId(0), "filter.hcl", body).expect("source");
+        let parsed = crate::parse_source(&file);
+        assert!(!parsed.diagnostics.has_errors());
+        parsed.arena
+    };
+    // Equal-length names preserve spans. A parameter forces ordinary evaluation.
+    let direct = parse("local");
+    let materialized = parse("param");
+    let row = |enabled, amount: u64| {
+        ConstValue::Map(vec![
+            (ConstMapKey::String("enabled".into()), enabled),
+            (
+                ConstMapKey::String("amount".into()),
+                ConstValue::Uint256(U256::from(amount)),
+            ),
+        ])
+    };
+    for last in [ConstValue::Bool(true), ConstValue::Null] {
+        let rows = ConstValue::List(vec![
+            row(ConstValue::Bool(true), 10),
+            row(ConstValue::Bool(false), 20),
+            row(last, 30),
+        ]);
+        let table = TypedValue::constant(rows, IrType::Bytes, SourceSpan::new(FileId(0), 0, 0));
+        let mut env = EvalEnv::default();
+        env.locals.insert("rows".into(), table.clone());
+        env.inputs.insert("rows".into(), table);
+        for name in ["active", "row", "past_end", "missing"] {
+            for steps in 0..=14 {
+                let evaluate = |arena: &AstArena| {
+                    let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+                    let expr = arena.find_attr(block, name).expect("expression").value;
+                    let budget = core::cell::Cell::new(steps);
+                    let cache = ConstMapIndexCache::new();
+                    let scope = EvalScope::from_env(&env).with_call_state(&budget, &cache, &cache);
+                    let mut diagnostics = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, expr, scope, &mut diagnostics);
+                    (value, diagnostics, budget.get())
+                };
+                assert_eq!(
+                    evaluate(&direct),
+                    evaluate(&materialized),
+                    "{name}, {steps} steps"
+                );
             }
         }
     }

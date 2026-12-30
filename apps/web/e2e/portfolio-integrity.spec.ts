@@ -6,6 +6,69 @@ async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.locator('[data-app-ready="true"]').waitFor();
 }
 
+test("Fleet preserves a separate dense nominal band only while alert marks stay clear", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("move-alert", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  let alertGap = 170;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: 1200 }, (_, i) => {
+        const gap = i === 600 ? alertGap : 90;
+        return {
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: String((1000 + i) * 10000),
+            swap_realizable_base: String((1000 + i) * (10000 - gap)),
+            inefficiency_gap_bps: gap,
+          },
+        };
+      }),
+    },
+  }));
+  await openPortfolio(page, "/fleet");
+  const chart = page.locator("canvas.fleet-gap-canvas");
+  const read = await chart.evaluateHandle(async (canvas: HTMLCanvasElement) => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const ctx = canvas.getContext("2d")!;
+    const arc = ctx.arc.bind(ctx);
+    let circles = 0;
+    ctx.arc = (...args) => {
+      circles++;
+      arc(...args);
+    };
+    return () => ({ circles, image: canvas.toDataURL() });
+  });
+  const get = () => read.evaluate((snapshot) => snapshot());
+  const initial = await get();
+  async function move(gap: number) {
+    const previous = await get();
+    alertGap = gap;
+    await page.evaluate(() => window.dispatchEvent(new Event("move-alert")));
+    await expect.poll(async () => (await get()).image !== previous.image).toBe(true);
+    return get();
+  }
+  expect((await move(220)).circles).toBe(0);
+  expect(await move(170)).toEqual(initial);
+  // The old or new alert can overlap the nominal marks. Repaint both bands.
+  expect((await move(100)).circles).toBe(1199);
+  expect(await move(170)).toEqual({ ...initial, circles: 2398 });
+});
+
 test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {
@@ -42,6 +105,56 @@ test("Fleet selection skips IDs outside the virtual window", async ({ page }) =>
   await grid.press("ArrowDown");
   await expect(selected).toHaveAttribute("aria-rowindex", "4");
   expect(await reads()).toBe(0);
+});
+
+test("Fleet shares coincident circles without losing pixels or individual positions", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    const arc = CanvasRenderingContext2D.prototype.arc;
+    CanvasRenderingContext2D.prototype.arc = function (...args) {
+      if (this.canvas.classList.contains("fleet-gap-canvas")) performance.mark("fleet-circle");
+      arc.apply(this, args);
+    };
+  });
+  let count = 256;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: count }, (_, i) => ({
+        position_id: `deposit-${i}`,
+        label: `Deposit ${i}`,
+        dual_valuation: {
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+          onchain_mark_base: String((1000 + i % 64) * 10000),
+          swap_realizable_base: String((1000 + i % 64) * 9997),
+          inefficiency_gap_bps: 3,
+        },
+      })),
+    },
+  }));
+  const plot = async () => {
+    await openPortfolio(page, "/fleet");
+    return page.locator("canvas.fleet-gap-canvas").evaluate(async (canvas: HTMLCanvasElement) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        pixels: canvas.toDataURL(),
+        arcs: performance.getEntriesByName("fleet-circle").length,
+      };
+    });
+  };
+  // Repeat the same 64 distinct circles above and below the dense-band threshold.
+  const reference = await plot();
+  expect(reference.arcs).toBeGreaterThanOrEqual(count);
+  count = 4096;
+  const dense = await plot();
+  expect(dense.pixels).toBe(reference.pixels);
+  expect(dense.arcs).toBeGreaterThanOrEqual(64);
+  expect(dense.arcs).toBeLessThan(count);
+  await expect(page.getByTestId("fleet-gapmap-legend")).toContainText("4,096");
+  const grid = page.getByTestId("fleet-virtual-list");
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toHaveAttribute("aria-rowindex", "4097");
 });
 
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {

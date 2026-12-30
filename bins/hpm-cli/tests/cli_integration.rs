@@ -1461,6 +1461,40 @@ fn cli_analyze_rejects_specific_id_and_oversized_window_in_o1() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn cli_serve_busy_address_does_not_announce_or_open_stores() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let out = run_hpm(
+        &[
+            "--data-dir",
+            "state",
+            "--erpc-url",
+            "http://127.0.0.1:4000",
+            "serve",
+            "--bind",
+            &addr,
+        ],
+        tmp.path(),
+    )?;
+    assert_exit(&out, 7, "serve on occupied address")?;
+    ensure!(
+        stderr_str(&out).contains("serve hpm-api HTTP/SSE/WS listener"),
+        "unexpected startup error: {}",
+        stderr_str(&out)
+    );
+    ensure!(out.stdout.is_empty(), "server claimed to be listening");
+    ensure!(
+        !tmp.path().join("state").exists(),
+        "failed bind opened durable stores"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn cli_serve_wiring_boots_hpm_api_endpoints() -> TestResult {
     let root = workspace_root()?;
