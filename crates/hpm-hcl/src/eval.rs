@@ -8,6 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher as _;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
 use bytes::Bytes;
@@ -1093,6 +1094,7 @@ pub(crate) struct EvalScope<'a> {
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
     workspace_owner: Option<Address>,
+    compiler_locals: Option<&'a BTreeMap<String, Arc<TypedValue>>>,
     overlay: ScopeOverlay<'a>,
     budget: Option<&'a core::cell::Cell<usize>>,
 }
@@ -1110,6 +1112,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: None,
             active_module_ns: None,
             workspace_owner: None,
+            compiler_locals: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
@@ -1134,6 +1137,7 @@ impl<'a> EvalScope<'a> {
             active_prefix,
             active_module_ns,
             workspace_owner: None,
+            compiler_locals: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
@@ -1153,6 +1157,56 @@ impl<'a> EvalScope<'a> {
         self
     }
 
+    /// V1 keeps shared local values in compiler state. Other evaluators use
+    /// the ordinary public environment, including V2 and standalone calls.
+    #[must_use]
+    pub(crate) const fn with_compiler_locals(
+        mut self,
+        locals: &'a BTreeMap<String, Arc<TypedValue>>,
+    ) -> Self {
+        self.compiler_locals = Some(locals);
+        self
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<&'a TypedValue> {
+        self.compiler_locals.map_or_else(
+            || self.lookup_scoped(&self.env.locals, name).map(|(_, v)| v),
+            |locals| self.lookup_scoped(locals, name).map(|(_, v)| v.as_ref()),
+        )
+    }
+
+    /// An entire local declaration of the form `alias = local.source`
+    /// needs just one step of its fresh evaluation budget and has no SSA
+    /// effects. A read always uses its own source span. Share only a resolved
+    /// constant collection, leaving projections and failed lookups to evaluation.
+    pub(crate) fn collection_alias(&self, arena: &AstArena, id: ExprId) -> Option<Arc<TypedValue>> {
+        let ExprKind::Traversal { root, ops } = arena.get_expr(id)?.kind else {
+            return None;
+        };
+        let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+            return None;
+        };
+        if !matches!(arena.resolve(sym)?, "local" | "locals") {
+            return None;
+        }
+        let [
+            TraversalOpNode {
+                kind: TraversalOpKind::GetAttr(field),
+                ..
+            },
+        ] = arena.traversal_ops(ops)
+        else {
+            return None;
+        };
+        let (_, value) = self.lookup_scoped(self.compiler_locals?, arena.resolve(*field)?)?;
+        if value.stage != Stage::Const
+            || !matches!(value.as_const()?, ConstValue::List(_) | ConstValue::Map(_))
+        {
+            return None;
+        }
+        Some(Arc::clone(value))
+    }
+
     /// Attaches call-scoped budget and map caches for the duration of a top-level evaluation.
     #[must_use]
     const fn with_call_state(
@@ -1170,6 +1224,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: self.overlay,
             budget: Some(budget),
         }
@@ -1213,6 +1268,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: ScopeOverlay::Map {
                 bindings,
                 indexes,
@@ -1241,6 +1297,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
@@ -3108,7 +3165,7 @@ fn resolve_dotted_target<'a, 'p>(
             })
         }
         ("local" | "locals", [name, rest @ ..]) => {
-            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+            let Some(val) = scope.lookup_local(name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
@@ -3168,7 +3225,7 @@ fn resolve_dotted_reference(
             Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("local" | "locals", [name, rest @ ..]) => {
-            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+            let Some(val) = scope.lookup_local(name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
