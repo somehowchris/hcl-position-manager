@@ -925,6 +925,61 @@ fn push_net_flow(
 fn merge_and_sort_dirichlet_terms(
     flows: &[WideTimedCashFlow],
 ) -> Result<(u64, u64, Vec<DirichletTerm>), MwrOutcome> {
+    // Historical exports arrive in timestamp order. Finish each group
+    // before counting its sign, keeping the original checked addition order.
+    let mut terms = Vec::new();
+    let mut changes = 0;
+    let mut first = None;
+    let mut last = 0;
+    let mut rest = flows;
+    while let Some((head, tail)) = rest.split_first() {
+        rest = tail;
+        let mut net = head.amount_base;
+        if net.is_zero() {
+            continue;
+        }
+        let ts = head.timestamp_unix_secs;
+        if first.is_some() && ts <= last {
+            drop(terms);
+            return merge_unordered_dirichlet_terms(flows);
+        }
+        while let Some((next, tail)) = rest.split_first()
+            && next.timestamp_unix_secs == ts
+        {
+            net = if net.sign() != next.amount_base.sign()
+                && net.magnitude() == next.amount_base.magnitude()
+            {
+                SignedU256::ZERO
+            } else {
+                net.checked_add(next.amount_base)
+                    .map_err(|_| MwrOutcome::NumericOverflow)?
+            };
+            rest = tail;
+        }
+        if net.is_zero() {
+            continue;
+        }
+        last = ts;
+        let start = *first.get_or_insert(ts);
+        if let Err(err) = push_net_flow(&mut terms, &mut changes, ts.saturating_sub(start), net) {
+            // Only a later entry at or before this timestamp can undo a
+            // sign change in the prefix. A later sum overflow is the same error.
+            if rest.iter().any(|f| f.timestamp_unix_secs <= ts) {
+                drop(terms);
+                return merge_unordered_dirichlet_terms(flows);
+            }
+            return Err(err);
+        }
+    }
+    if changes == 0 {
+        return Err(MwrOutcome::InsufficientData);
+    }
+    Ok((first.ok_or(MwrOutcome::InsufficientData)?, last, terms))
+}
+
+fn merge_unordered_dirichlet_terms(
+    flows: &[WideTimedCashFlow],
+) -> Result<(u64, u64, Vec<DirichletTerm>), MwrOutcome> {
     let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
     for f in flows {
         if f.amount_base.is_zero() {
@@ -3194,6 +3249,53 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_net_flows_match_map_across_cancellations_and_late_revisions() {
+        let flow = |timestamp_unix_secs, amount_base| WideTimedCashFlow {
+            timestamp_unix_secs,
+            amount_base: SignedU256::from_i128(amount_base),
+        };
+        let check = |flows: &[WideTimedCashFlow]| {
+            let unpack = |(start, end, terms): (u64, u64, Vec<DirichletTerm>)| {
+                let raw: Vec<_> = terms.into_iter().map(|t| (t.dt, t.coeff)).collect();
+                (start, end, raw)
+            };
+            assert_eq!(
+                merge_and_sort_dirichlet_terms(flows).map(unpack),
+                merge_unordered_dirichlet_terms(flows).map(unpack),
+                "net flows for {flows:?}"
+            );
+        };
+        check(&[]);
+        check(&[flow(0, 0)]);
+        check(&[flow(0, 2), flow(1, -2), flow(1, 2), flow(2, -4)]);
+        check(&[
+            flow(0, 2),
+            flow(0, -2),
+            flow(1, -17),
+            flow(2, 9),
+            flow(0, 8),
+        ]);
+        check(&[flow(2, 1), flow(1, 0), flow(2, -1), flow(3, 4)]);
+        check(&[flow(0, -1), flow(u64::MAX, 2), flow(u64::MAX, -2)]);
+        let max = WideTimedCashFlow {
+            timestamp_unix_secs: 1,
+            amount_base: SignedU256::positive(U256::MAX),
+        };
+        check(&[max, flow(1, 1), flow(1, -1), flow(2, -100)]);
+        check(&[max, flow(1, -1), flow(1, 1), flow(2, -100)]);
+        for n in 16..=22 {
+            let mut flows: Vec<_> = (0..n)
+                .map(|ts| flow(ts, if ts % 2 == 0 { -1 } else { 1 }))
+                .collect();
+            check(&flows);
+            for ts in (0..n).rev() {
+                flows.push(flow(ts, if ts % 2 == 0 { 1 } else { -1 }));
+                check(&flows);
+            }
+        }
+    }
 
     #[test]
     fn rolle_derivative_removes_exactly_one_sign_change() {
