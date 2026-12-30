@@ -310,6 +310,42 @@ pub fn write_stdout_json<T: Serialize>(value: &T, format: OutputFormat) -> Resul
     write_stdout_line(&rendered)
 }
 
+/// Stream only check and plan reports, whose maps have string keys and whose
+/// values are JSON-compatible. A late serialization error can leave a prefix
+/// on stdout. Keep fallible serializers on [`write_stdout_json`].
+pub(crate) fn write_compiler_report(
+    out: impl io::Write,
+    report: &impl Serialize,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    let write_error = |e| CliError::io("write stdout", e);
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, out);
+    let result = match format {
+        OutputFormat::Ndjson => serde_json::to_writer(&mut writer, report),
+        OutputFormat::Human | OutputFormat::Json | OutputFormat::Compact => {
+            serde_json::to_writer_pretty(&mut writer, report)
+        }
+    }
+    .map_err(|err| {
+        if err.is_io() {
+            write_error(err.into())
+        } else {
+            CliError::Codec {
+                detail: format!("failed serializing JSON output: {err}"),
+            }
+        }
+    })
+    .and_then(|()| writer.write_all(b"\n").map_err(write_error));
+
+    // Disarm BufWriter before propagating errors so Drop never retries a
+    // failed write or sends an unfinished tail. Only flush after the last write.
+    let (mut out, tail) = writer.into_parts();
+    result?;
+    let tail = tail.map_err(|err| write_error(io::Error::other(err)))?;
+    out.write_all(&tail).map_err(write_error)?;
+    out.flush().map_err(|e| CliError::io("flush stdout", e))
+}
+
 /// Streams a signed raw integer with exact decimal scaling and explicit denomination directly into
 /// `out` without intermediate heap allocations (`SPEC-09`).
 pub(crate) fn push_scaled_signed_denom(
@@ -1259,6 +1295,81 @@ mod tests {
     use alloy_primitives::{Address, B256, I256};
     use bytes::Bytes;
     use hpm_domain::{Bps, Chain, FileId, Quantity, ReceiptStandard, SourceSpan};
+
+    #[test]
+    fn compiler_report_matches_json_and_ndjson_across_buffers() -> Result<(), String> {
+        let rows = vec!["Line\nβ\""; 16_384];
+        for format in [OutputFormat::Json, OutputFormat::Ndjson] {
+            let mut expected = match format {
+                OutputFormat::Ndjson => serde_json::to_vec(&rows),
+                _ => serde_json::to_vec_pretty(&rows),
+            }
+            .map_err(|e| e.to_string())?;
+            expected.push(b'\n');
+            let mut actual = Vec::new();
+            write_compiler_report(&mut actual, &rows, format).map_err(|e| e.to_string())?;
+            if actual != expected {
+                return Err(format!("compiler report changed in {format:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_report_discards_buffer_on_serialization_error() {
+        // JSON object keys cannot be tuples. The valid prefix is still buffered.
+        let report = ("prefix", BTreeMap::from([((1, 2), 3)]));
+        for format in [OutputFormat::Json, OutputFormat::Ndjson] {
+            let mut out = Vec::new();
+            let result = write_compiler_report(&mut out, &report, format);
+            assert!(
+                matches!(result, Err(CliError::Codec { .. })),
+                "expected a codec error"
+            );
+            assert!(out.is_empty(), "incomplete report leaked to stdout");
+        }
+    }
+
+    #[test]
+    fn compiler_report_propagates_broken_pipe_without_retry() {
+        struct BrokenPipe(usize);
+        impl io::Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(1);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for count in [1, 16_384] {
+            let mut out = BrokenPipe(0);
+            let result = write_compiler_report(&mut out, &vec!["row"; count], OutputFormat::Json);
+            assert!(
+                matches!(result, Err(CliError::Io { context: "write stdout", source }) if source.kind() == io::ErrorKind::BrokenPipe),
+                "expected stdout I/O error"
+            );
+            assert_eq!(out.0, 1, "failed write must not be retried");
+        }
+    }
+
+    #[test]
+    fn compiler_report_distinguishes_flush_failure_from_write_failure() {
+        struct FlushFailure;
+        impl io::Write for FlushFailure {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let result = write_compiler_report(FlushFailure, &"row", OutputFormat::Ndjson);
+        assert!(
+            matches!(result, Err(CliError::Io { context: "flush stdout", source }) if source.kind() == io::ErrorKind::BrokenPipe),
+            "expected stdout flush error"
+        );
+    }
 
     fn make_asset_map_with_duplicate_alias(count: usize) -> BTreeMap<String, AssetDef> {
         let mut assets = BTreeMap::new();

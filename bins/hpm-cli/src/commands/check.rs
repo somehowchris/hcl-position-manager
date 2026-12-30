@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::output::{
     EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
-    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
+    render_evaluated_outputs_human, write_compiler_report, write_stderr_line, write_stdout_line,
 };
 use crate::workspace::{WorkspaceRegistries, parse_var_bindings};
 
@@ -124,7 +124,7 @@ pub fn run(
             outputs,
             diagnostics: outcome.diagnostics,
         };
-        write_stdout_json(&report, fmt)?;
+        write_compiler_report(std::io::stdout().lock(), &report, fmt)?;
     } else {
         if !outcome.diagnostics.diagnostics.is_empty() {
             let rendered = render_envelope(&outcome.diagnostics, &source, style.miette_theme());

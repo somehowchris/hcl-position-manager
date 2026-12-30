@@ -59,7 +59,7 @@ use crate::lowering_bridge::{
 };
 use crate::output::{
     EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
-    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
+    render_evaluated_outputs_human, write_compiler_report, write_stderr_line, write_stdout_line,
 };
 use crate::render_dag::render_plan_dag;
 use crate::rpc_bridge::{ManagedErpcClient, connect_chain_rpc};
@@ -442,7 +442,7 @@ pub async fn run(
                 .as_ref()
                 .map(ExternalQuoteComparisonJson::from_domain),
         };
-        return write_stdout_json(&output, fmt);
+        return write_compiler_report(std::io::stdout().lock(), &output, fmt);
     }
 
     let dag_rendered = render_plan_dag(&planned.plan.response, planned.route.as_ref(), style);
