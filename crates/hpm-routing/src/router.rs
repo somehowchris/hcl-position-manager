@@ -34,7 +34,7 @@ use crate::error::RoutingError;
 use crate::exact_out::{CoverOutcome, ExactOutSolution, search_least_cover};
 use crate::gas::{
     BudgetGate, EvaluatedActiveSet, ExecutionBackendKind, GasContext, GasPricingMode,
-    HolderFunding, ResolvedGasPricer, RoutingDaModel, STAGE3_INFEASIBLE,
+    HolderFunding, PortfolioGasPools, ResolvedGasPricer, RoutingDaModel, STAGE3_INFEASIBLE,
     apply_leg_gas_and_da_bytes, certify_single_path_optimality, cmp_leg_order,
     compute_concave_gross_upper_bound, compute_discontinuous_gas_cost_for_legs,
     compute_min_two_leg_gas_out_token, evaluate_active_set_with_pricer_and_cache,
@@ -341,7 +341,7 @@ impl ConvexRouter {
             chain,
             request,
             eligible: &eligible,
-            pricing_snapshot: snapshot,
+            gas_pools: &PortfolioGasPools::new(snapshot),
             policy: *policy,
         };
         let progress = Progress {
@@ -439,7 +439,7 @@ impl ConvexRouter {
             chain,
             request,
             eligible: &eligible,
-            pricing_snapshot: snapshot,
+            gas_pools: &PortfolioGasPools::new(snapshot),
             policy: *policy,
         };
         let progress = Progress {
@@ -496,7 +496,7 @@ impl ConvexRouter {
     ) -> Result<RoutingResult, RoutingError> {
         let request = ctx.request;
         let view = SnapshotView::base(snapshot);
-        let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+        let mut pricer = ctx.gas_pools.pricer();
         let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
         let paths = trade_paths_with_pricer(
             scratch,
@@ -854,7 +854,7 @@ struct ThreadSolveParams<'a> {
     chain: Chain,
     request: &'a RouteRequest,
     eligible: &'a RoaringBitmap,
-    pricing_snapshot: &'a PoolSnapshot,
+    gas_pools: &'a PortfolioGasPools<'a>,
     policy: ExecutionPolicy,
     base_graph: Option<&'a Arc<GraphRoutingIndex>>,
     prefix_cache: Option<&'a Stage1PrefixCache>,
@@ -1038,7 +1038,7 @@ fn search_portfolio(
                 .collect();
             let mutated_union =
                 collect_prefix_mutated_pools(snapshot, &curve_base_index, &prior_lists);
-            let mut base_pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+            let mut base_pricer = ctx.gas_pools.pricer();
             let screen = DirectScreenContext {
                 amount_in: trade.amount_in,
                 gas: gas_context(ctx, trade),
@@ -1072,7 +1072,7 @@ fn search_portfolio(
                 chain: ctx.chain,
                 request: ctx.request,
                 eligible: ctx.eligible,
-                pricing_snapshot: ctx.pricing_snapshot,
+                gas_pools: ctx.gas_pools,
                 policy: ctx.policy,
                 base_graph: base_graph.as_ref(),
                 prefix_cache: prefix_cache.as_ref(),
@@ -1236,7 +1236,7 @@ fn run_prefix_worker(
         chain: params.chain,
         request: params.request,
         eligible: params.eligible,
-        pricing_snapshot: params.pricing_snapshot,
+        gas_pools: params.gas_pools,
         policy: params.policy,
     };
     let res = route_trade_finalists(
@@ -1336,7 +1336,7 @@ struct SolveCtx<'a, 'c> {
     chain: Chain,
     request: &'a RouteRequest,
     eligible: &'a RoaringBitmap,
-    pricing_snapshot: &'a PoolSnapshot,
+    gas_pools: &'a PortfolioGasPools<'a>,
     policy: ExecutionPolicy,
 }
 
@@ -1446,7 +1446,7 @@ fn trade_paths(
     snapshot: &PoolSnapshot,
     trade: &NetExternalTrade,
 ) -> Result<TradePaths, RoutingError> {
-    let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+    let mut pricer = ctx.gas_pools.pricer();
     trade_paths_with_pricer(
         scratch,
         ctx,
@@ -1522,7 +1522,7 @@ fn search_trade(
     amount_in: U256,
 ) -> Result<TradeSearch, RoutingError> {
     let view = SnapshotView::base(snapshot);
-    let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+    let mut pricer = ctx.gas_pools.pricer();
     let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     search_trade_with_pricer(
         scratch,
@@ -1812,7 +1812,7 @@ fn route_trade_finalists(
     floors: PortfolioFloors<'_>,
     prefix_cache: Option<&Stage1PrefixCache>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
-    let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+    let mut pricer = ctx.gas_pools.pricer();
     let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     let paths = trade_paths_with_pricer(
         scratch,
@@ -4096,7 +4096,7 @@ impl CoverPricing<'_> {
 
 const fn cover_pricing<'a>(ctx: &SolveCtx<'a, '_>, trade: &NetExternalTrade) -> CoverPricing<'a> {
     CoverPricing {
-        snapshot: ctx.pricing_snapshot,
+        snapshot: ctx.gas_pools.snapshot(),
         chain: ctx.chain,
         token_in: trade.token_in_id,
         gas: gas_context(ctx, trade),
@@ -4863,7 +4863,7 @@ mod tests {
             chain: Chain::Base,
             request: &request,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
         };
         let residuals = flow_only_residuals(&snap, &request.demands).expect("residuals");
@@ -4929,7 +4929,7 @@ mod tests {
             chain: Chain::Base,
             request: &request,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
         };
         let residuals = flow_only_residuals(&snap, &request.demands).expect("residuals");
@@ -5046,7 +5046,7 @@ mod tests {
             chain: Chain::Base,
             request: &request,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
         };
         let residuals = flow_only_residuals(&snap, &request.demands).expect("residuals");
@@ -6170,7 +6170,7 @@ mod tests {
             chain: Chain::Base,
             request: &req,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
             base_graph: None,
             prefix_cache: None,
@@ -6812,7 +6812,7 @@ mod tests {
             chain: Chain::Base,
             request: &req,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: router.policy,
         };
         let progress = Progress {
@@ -7117,7 +7117,7 @@ mod tests {
             chain: Chain::Base,
             request: &req,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
         };
         let residuals = flow_only_residuals(&snap, &req.demands).unwrap();
@@ -7580,7 +7580,7 @@ mod tests {
                 chain: Chain::Base,
                 request: &req,
                 eligible: &eligible,
-                pricing_snapshot: &snap,
+                gas_pools: &PortfolioGasPools::new(&snap),
                 policy: ExecutionPolicy::default(),
             };
             let cow = run_cow_netting(&snap, &req.demands, req.netting).unwrap();
@@ -7892,7 +7892,7 @@ mod tests {
             chain: Chain::Base,
             request: &req,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: router.policy,
         };
         let progress = Progress {
@@ -8194,7 +8194,7 @@ mod tests {
             chain: Chain::Base,
             request: &req,
             eligible: &eligible,
-            pricing_snapshot: &snap,
+            gas_pools: &PortfolioGasPools::new(&snap),
             policy: ExecutionPolicy::default(),
         };
         let residuals = flow_only_residuals(&snap, &req.demands).unwrap();
