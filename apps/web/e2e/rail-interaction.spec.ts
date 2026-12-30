@@ -350,3 +350,76 @@ test.describe("touch Rails", () => {
     await cdp.detach();
   });
 });
+
+test("Rail Map releases the first cached graph after live plan changes", async ({ page }) => {
+  await installFixtureRoutes(page);
+  let reads = 0;
+  await page.route("**/api/hpm/v1/review/latest", async (route) => {
+    const review = buildReviewLatestFixture("clean");
+    // A pre-normalized graph passes through the adapter by identity. Give
+    // each plan identical dimensions to exercise the fit callback as well.
+    reads++;
+    review.plan = {
+      planId: `plan-${reads}`, chains: ["Base"], asyncStrategy: "parallel_pre_async",
+      edges: [], bundles: [], boundaries: [], worldWidth: 640, worldHeight: 260,
+      nodes: [{
+        id: "n-0", stepIndex: 1, label: `Deposit ${reads}`, protocol: null,
+        kind: "deposit", chain: "Base", wave: 0, bundleId: null, stage: "TX",
+        status: "simulated", tokenIn: null, tokenOut: null, valueBase: null,
+        baseCurrency: "USDC", x: 64, y: 64, dependsOn: [], abiCall: null,
+        bundleCalldataHash: null, executionTarget: null,
+      }],
+    };
+    await route.fulfill({ json: review });
+  });
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      onopen?: () => void;
+      constructor() {
+        super();
+        window.addEventListener("change-plan", () => {
+          this.dispatchEvent(new MessageEvent("review.updated", { data: "{}" }));
+        });
+        queueMicrotask(() => this.onopen?.());
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let first: WeakRef<object> | undefined;
+    Object.defineProperty(window, "hasFirstGraph", { value: () => !!first?.deref() });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] !== "/api/hpm/v1/review/latest" || first) return response;
+      const json = response.json.bind(response);
+      response.json = async () => {
+        const body = await json();
+        first = new WeakRef(body.plan);
+        return body;
+      };
+      return response;
+    };
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
+  await page.getByRole("link", { name: "Rail Map", exact: true }).first().click();
+  const heading = page.locator("#rail-detail-heading");
+  await expect(heading).toHaveText("Deposit 1");
+  expect(reads).toBe(1);
+
+  const hasFirstGraph = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { hasFirstGraph: () => boolean }).hasFirstGraph());
+  };
+  expect(await hasFirstGraph()).toBe(true);
+  for (const n of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("change-plan")));
+    await expect(heading).toHaveText(`Deposit ${n}`);
+  }
+  await expect.poll(hasFirstGraph).toBe(false);
+  await page.getByRole("link", { name: "Review Desk", exact: true }).first().click();
+  await expect(page.getByTestId("sign-execute-btn")).toBeEnabled();
+  expect(reads).toBe(3);
+});
