@@ -169,7 +169,7 @@ pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
 /// Maximum JSON-RPC sub-calls packed into one chunked state-prefetch array batch.
 const PREFETCH_JSON_RPC_BATCH_MAX_CALLS: usize = 256;
 
-/// One full rejected storage array fits in a single wave of smaller requests.
+/// One full rejected state array fits in a single wave of smaller requests.
 const PREFETCH_REDUCED_WIDTH: usize =
     PREFETCH_JSON_RPC_BATCH_MAX_CALLS / PREFETCH_MAX_CONCURRENT_BATCHES;
 
@@ -4121,7 +4121,7 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
-    /// Large storage-only arrays rejected with HTTP 413 get one pass at 32 calls per array
+    /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
     /// within the same attempt budget. Remaining size or compatibility failures fall back to
     /// bounded single reads. Only an array rejection disables batching for `header.chain`.
     ///
@@ -4403,7 +4403,14 @@ impl ErpcClient {
         stopped: &AtomicBool,
     ) -> Result<PrefetchChunkOutcome, RpcError> {
         let chain = header.chain;
-        let client = self.client_for(chain)?;
+        // A reduced array replaces single reads, which bypass the gateway
+        // cache for bytecode. The directive applies to the entire HTTP request.
+        let reads_code = |item: &PrefetchRpcItem| matches!(item, PrefetchRpcItem::Code(_));
+        let client = if first_attempt > 1 && initial.iter().any(reads_code) {
+            self.uncached_client_for(chain)?
+        } else {
+            self.client_for(chain)?
+        };
         let block_id = header.eip1898_block_id();
         let mut pending: Vec<PrefetchRpcItem> = initial.to_vec();
         let mut collected = PrefetchChunkResults::default();
@@ -4423,12 +4430,7 @@ impl ErpcClient {
                 let oversized = status == Some(413) && attempt == 1 && mapped.is_payload_limit();
                 if let Some(mut reason) = prefetch_fallback(mapped, attempt)? {
                     // Never repack a partial response, a retry or an item-level size hint.
-                    if oversized
-                        && pending.len() >= 2 * PREFETCH_REDUCED_WIDTH
-                        && pending
-                            .iter()
-                            .all(|item| matches!(item, PrefetchRpcItem::Storage(..)))
-                    {
+                    if oversized && pending.len() >= 2 * PREFETCH_REDUCED_WIDTH {
                         reason = PrefetchFallback::ReduceWidth;
                     }
                     return Ok(PrefetchChunkOutcome::Fallback {
