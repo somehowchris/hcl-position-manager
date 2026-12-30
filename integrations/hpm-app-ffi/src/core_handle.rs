@@ -45,6 +45,8 @@ struct HclAdHocCacheEntry {
     json: String,
 }
 
+const LIVE_ROWS_SUFFIX: &str = r#"],"sagas":[]}"#;
+
 // Only the compact layout emitted by Android. Decode the complete header through
 // AppCommand on both misses and hits. Supplying both arrays here also rejects
 // duplicate fields and ensures the delimiter is at the top object level.
@@ -53,7 +55,7 @@ fn split_live_snapshot(command: &str) -> Option<(Box<hpm_app_core::LiveSnapshotP
         return None;
     }
     let (prefix, rows) = command.split_once(r#","fleet_rows":"#)?;
-    if prefix.len() > 1024 || !rows.starts_with('[') || !rows.ends_with(r#"],"sagas":[]}"#) {
+    if prefix.len() > 1024 || !rows.starts_with("[{") || !rows.ends_with(LIVE_ROWS_SUFFIX) {
         return None;
     }
     let small = format!(r#"{prefix},"fleet_rows":[],"sagas":[]}}"#);
@@ -572,6 +574,20 @@ impl HpmCoreHandle {
                 serde_json::from_str(&command_json).map_err(|err| HpmFfiError::InvalidCommand {
                     detail: err.to_string(),
                 })?;
+            // A valid command can have ignored fields between fleet_rows and sagas.
+            // Never keep those bytes. Check only on a miss, outside the lock. A
+            // literal "]," inside a label conservatively skips caching as well.
+            let row_offset = row_offset.filter(|&offset| {
+                command_json
+                    .get(offset..)
+                    .and_then(|tail| tail.strip_suffix(LIVE_ROWS_SUFFIX))
+                    .is_some_and(|rows| {
+                        !rows
+                            .split(']')
+                            .skip(1)
+                            .any(|s| s.trim_start().starts_with(','))
+                    })
+            });
             let clear_rows = matches!(
                 cmd,
                 AppCommand::ConnectLiveBackend { .. }
@@ -1189,6 +1205,15 @@ mod tests {
             )))
             .map_err(|err| err.to_string())
         };
+        // Serde accepts extensions after the array. Their bytes do not belong
+        // in the row cache, even if the extension is itself a list of objects.
+        let extended =
+            wire(0, 599)?.replacen(r#"],"sagas":[]}"#, r#"] , "ignored":[{}],"sagas":[]}"#, 1);
+        let full = reference.dispatch_json(format!("{extended} "));
+        assert!(full.is_ok());
+        assert_eq!(cached.dispatch_json(extended), full);
+        assert!(cached.state.lock().cache.live_rows.is_none());
+        assert_eq!(cached.snapshot_json(), reference.snapshot_json());
         for (block, mark) in [(1, 600), (2, 600), (3, 601), (4, 601)] {
             let cmd = wire(block, mark)?;
             // Legal trailing whitespace forces the full decode in the second handle.
@@ -1204,16 +1229,25 @@ mod tests {
         let prev = cached.current_revision();
         assert!(cached.dispatch_json(duplicate).is_err());
         assert_eq!(cached.current_revision(), prev);
-        let _ = cached
-            .dispatch_json(String::from(
-                r#"{"cmd":"disconnect_backend","reason":"offline"}"#,
-            ))
-            .map_err(|err| err.to_string())?;
-        assert!(cached.state.lock().cache.live_rows.is_none());
-        let _ = cached
-            .dispatch_json(wire(5, 601)?)
-            .map_err(|err| err.to_string())?;
-        assert!(cached.state.lock().cache.live_rows.is_some());
+        for switch in [
+            String::from(r#"{"cmd":"disconnect_backend","reason":"offline"}"#),
+            String::from(
+                r#"{"cmd":"connect_live_backend","api_base_url":"http://127.0.0.1:9876"}"#,
+            ),
+            format!(
+                r#"{{"cmd":"set_watch_only_address","address":"0x{:040x}"}}"#,
+                11
+            ),
+        ] {
+            let _ = cached
+                .dispatch_json(switch)
+                .map_err(|err| err.to_string())?;
+            assert!(cached.state.lock().cache.live_rows.is_none());
+            let _ = cached
+                .dispatch_json(wire(5, 601)?)
+                .map_err(|err| err.to_string())?;
+            assert!(cached.state.lock().cache.live_rows.is_some());
+        }
         let _ = cached
             .dispatch_json(String::from(r#"{"cmd":"enter_demo_mode"}"#))
             .map_err(|err| err.to_string())?;
