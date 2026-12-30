@@ -1069,6 +1069,76 @@ fn ensure_compiled_spec<'a>(compiled: &mut CompiledYieldRule<'a>, rule: &'a Yiel
     }
 }
 
+// When many positions pay the same token from distinct contracts, a transfer
+// can satisfy at most one active rule for that token. Restrict this to the
+// canonical ERC-20 event to preserve decoding, field names and swap exclusions.
+fn transfer_senders(
+    rules: &ReceiptRules,
+    active: &[CompiledYieldRule<'_>],
+    group: &[usize],
+) -> Option<HashMap<Address, usize>> {
+    let mut senders = HashMap::with_capacity(group.len());
+    for &idx in group {
+        let compiled = active.get(idx)?;
+        let event = &rules.yields.get(compiled.rule_idx)?.event;
+        let [from, to, amount] = event.inputs.as_slice() else {
+            return None;
+        };
+        if !compiled.is_erc20_transfer
+            || event.name != "Transfer"
+            || from.name != "from"
+            || to.name != "to"
+            || amount.name != "value"
+            || event.inputs.iter().any(|p| !p.components.is_empty())
+            || senders.insert(compiled.expected_from?, idx).is_some()
+        {
+            return None;
+        }
+    }
+    Some(senders)
+}
+
+#[derive(Default)]
+struct TransferGroups {
+    by_token: HashMap<Address, Option<HashMap<Address, usize>>>,
+}
+
+impl TransferGroups {
+    fn narrow<'a>(
+        &'a mut self,
+        rules: &ReceiptRules,
+        compiled: &CompiledYieldSet<'_>,
+        group: &'a [usize],
+        log: &DecodableLog,
+        log_count: usize,
+    ) -> &'a [usize] {
+        // Keep the same bound on expanded emitter pairs as the existing
+        // lookup. Skip short receipts, small groups and malformed logs.
+        if group.len() >= 32
+            && log_count >= 4
+            && matches!(compiled.lookup, ActiveYieldLookup::Indexed { .. })
+            && let [TRANSFER_TOPIC, from, to] = log.topics.as_slice()
+            && let Some(sender) = decode_topic_address(*from)
+            && decode_topic_address(*to).is_some()
+            && log.data.len() >= 32
+            && let Some(index) = self
+                .by_token
+                .entry(log.address)
+                .or_insert_with(|| transfer_senders(rules, &compiled.active, group))
+                .as_ref()
+        {
+            // A miss means every rule rejects this source. All of them
+            // classify it identically as unrelated swap or filter mismatch.
+            index
+                .get(&sender)
+                .or_else(|| group.first())
+                .map_or(group, std::slice::from_ref)
+        } else {
+            group
+        }
+    }
+}
+
 fn decode_yields(
     chain: Chain,
     rules: &ReceiptRules,
@@ -1080,6 +1150,7 @@ fn decode_yields(
         return Ok((Vec::new(), BookedLogIndices::new()));
     }
 
+    let mut transfer_groups = TransferGroups::default();
     let mut yield_set = compile_active_yield_rules(rules, logs)?;
     if yield_set.active.is_empty() {
         return Ok((Vec::new(), BookedLogIndices::new()));
@@ -1145,6 +1216,7 @@ fn decode_yields(
         if candidates.is_empty() {
             continue;
         }
+        let candidates = transfer_groups.narrow(rules, &yield_set, candidates, log, logs.len());
         if let Some(proceed) = match_log_against_yield_candidates(
             chain,
             rules,
@@ -3422,6 +3494,85 @@ mod tests {
             native_alias: None,
             program_assets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn receipt_decode_shared_token_sender_filters_preserve_swaps_and_ambiguity() {
+        let event =
+            Event::parse("event Transfer(address indexed from, address indexed to, uint256 value)")
+                .expect("Transfer event");
+        let make_rule = |i: u8| {
+            make_transfer_yield_rule(
+                &format!("stake_{i}"),
+                REWARD_TOKEN,
+                Address::repeat_byte(i),
+                event.clone(),
+            )
+        };
+        let mut rules = ReceiptRules {
+            yields: (1..=64).map(make_rule).collect(),
+            outputs: vec![OutputRule {
+                token: AssetId::erc20(Chain::Base, REWARD_TOKEN),
+                to: HOLDER,
+                bucket: BucketId(B256::ZERO),
+                enforced_min: U256::from(1),
+            }],
+            ..ReceiptRules::default()
+        };
+        let transfer =
+            |sender, index| erc20_transfer_log(REWARD_TOKEN, sender, HOLDER, U256::from(7), index);
+        let sender = Address::repeat_byte(64);
+        let senders = BTreeSet::from([sender, ROUTER]);
+        let decode = |rules: &ReceiptRules, last| {
+            let logs = [
+                transfer(Address::repeat_byte(1), 0),
+                transfer(ROUTER, 1),
+                transfer(Address::repeat_byte(2), 2),
+                last,
+            ];
+            decode_logs(Chain::Base, rules, &logs, HOLDER, &senders)
+        };
+        let matched = transfer(sender, 3);
+        let decoded = decode(&rules, matched.clone()).expect("matched even when also a sender");
+        assert_eq!(
+            decoded
+                .proceeds
+                .iter()
+                .map(|p| &p.source)
+                .collect::<Vec<_>>(),
+            [&src("stake_1"), &src("stake_2"), &src("stake_64")]
+        );
+        assert_eq!(decoded.surplus.len(), 1);
+        assert_eq!(
+            decoded.surplus.first().map(|s| s.amount),
+            Some(U256::from(6))
+        );
+        for bad in [
+            transfer(GAUGE, 3),
+            erc20_transfer_log(REWARD_TOKEN, sender, OTHER, U256::from(7), 3),
+        ] {
+            assert_eq!(
+                decode(&rules, bad),
+                Err(DecodeError::FilterMismatch {
+                    event: "Transfer".into(),
+                    log_index: 3,
+                })
+            );
+        }
+        let mut malformed = transfer(ROUTER, 3);
+        malformed.data = Bytes::new();
+        assert!(
+            matches!(
+                decode(&rules, malformed),
+                Err(DecodeError::EventDecodeFailed { log_index: 3, .. })
+            ),
+            "validate swap data"
+        );
+        rules.yields.push(make_rule(64));
+        assert_eq!(
+            decode(&rules, matched),
+            Err(DecodeError::AmbiguousYieldLog { log_index: 3 })
+        );
     }
 
     #[test]
