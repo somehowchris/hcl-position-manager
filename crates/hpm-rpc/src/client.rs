@@ -3136,7 +3136,13 @@ impl ErpcClient {
             if is_batch_payload_limit(detail) || error.is_payload_limit() {
                 return Err(BatchChunkError::PayloadTooLarge);
             }
-            if code_batch::rejects_batches(detail) {
+            // Compare capability diagnostics against the original message. The
+            // formatted error chain can repeat the HTTP status and response body.
+            let message = err
+                .as_transport_err()
+                .and_then(|transport| transport.as_http_error())
+                .map_or(detail.as_str(), |http| http.body.as_str());
+            if code_batch::rejects_batches(message) {
                 return Err(BatchChunkError::BatchUnsupported);
             }
             return Err(BatchChunkError::Rpc(error));

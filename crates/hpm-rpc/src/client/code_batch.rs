@@ -130,9 +130,27 @@ fn record_error(
 // Match rejection of the array itself. "Unsupported block parameter in
 // batch" and invalid-parameter codes are not evidence of that.
 pub(super) fn rejects_batches(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+    let lower = message.trim().trim_end_matches('.').to_ascii_lowercase();
+    // Match complete diagnostics here. A prefix such as "unsupported
+    // batch" can instead describe an invalid parameter or method.
+    if matches!(
+        lower.strip_prefix("json-rpc ").unwrap_or(&lower),
+        "unsupported batch"
+            | "unsupported batches"
+            | "unsupported batching"
+            | "unsupported batch request"
+            | "unsupported batch requests"
+            | "unsupported batch request format"
+            | "batch requests are disabled"
+            | "batch requests not allowed"
+            | "batching is disabled"
+            | "batching not supported"
+            | "batch is not supported"
+            | "batches are not supported"
+    ) {
+        return true;
+    }
     [
-        "unsupported batch",
         "does not support batch",
         "batch unsupported",
         "batch not supported",

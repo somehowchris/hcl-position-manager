@@ -5151,6 +5151,36 @@ async fn scripted_code_pair(
 
 // HTTP status, gateway body and expected diagnostic for the final pair.
 const CODE_BATCH_FAILURES: &[(u16, &str, &str)] = &[
+    (
+        400,
+        "unsupported batch parameter",
+        "unsupported batch parameter",
+    ),
+    (
+        400,
+        "unsupported batch method eth_getCode",
+        "unsupported batch method",
+    ),
+    (
+        400,
+        "batch is not supported for this block parameter",
+        "block parameter",
+    ),
+    (
+        200,
+        r#"{"id":null,"error":{"code":-32602,"message":"unsupported batch parameter: invalid block parameter"}}"#,
+        "invalid block parameter",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32600,"message":"Batch requests are disabled"}},{"id":SECOND,"error":{"code":3,"message":"execution reverted"}}]"#,
+        "execution reverted",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32600,"message":"Batch requests are disabled"}},{"id":SECOND,"error":{"code":-32000,"message":"block is not canonical"}}]"#,
+        "reorg",
+    ),
     (400, "execution reverted", "execution reverted"),
     (413, "execution reverted", "execution reverted"),
     (
@@ -5262,6 +5292,39 @@ async fn get_codes_pinned_batch_rejects_terminal_gateway_errors_before_fallback(
             state.http_posts.load(Ordering::SeqCst),
             if reorg { 16 } else { 10 }
         );
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_recovers_explicit_array_rejections_after_split() {
+    let addresses: Vec<_> = (1..=8).map(numbered_address).collect();
+    for (status, body) in [
+        (400, "batch requests are disabled"),
+        (400, "JSON-RPC batching is disabled"),
+        (400, "batching not supported"),
+        (400, "batch is not supported"),
+        (400, "batch requests not allowed"),
+        (400, "batches are not supported"),
+        (400, "unsupported batch"),
+        (400, "unsupported batch requests"),
+        (
+            200,
+            r#"{"id":null,"error":{"code":-32600,"message":"Batch requests are disabled."}}"#,
+        ),
+    ] {
+        let (state, client, header) = scripted_code_pair(status, body).await.unwrap();
+        let codes = client
+            .get_codes_pinned_batch(&header, &addresses, 1)
+            .await
+            .unwrap();
+        assert_eq!(codes.len(), 8);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 10, "{body}");
+        assert!(!client.is_json_rpc_batch_supported(header.chain));
+        for index in 1_u16..=8 {
+            let [hi, lo] = index.to_be_bytes();
+            let code = codes.get(&numbered_address(index)).unwrap();
+            assert_eq!(code.as_ref(), &[0x60, 0x80, hi, lo]);
+        }
     }
 }
 
