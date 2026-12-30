@@ -115,11 +115,20 @@ class GlacierSseStore {
     };
   };
 
+  private readonly retryOnOnline = (): void => {
+    if (this.reconnectTimer !== null && !this.eventSource) this.connect();
+  };
+
   private clearTimers(): void {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+      window.removeEventListener?.("online", this.retryOnOnline);
     }
+    this.clearStableTimer();
+  }
+
+  private clearStableTimer(): void {
     if (this.stableOpenTimer !== null) {
       clearTimeout(this.stableOpenTimer);
       this.stableOpenTimer = null;
@@ -160,15 +169,20 @@ class GlacierSseStore {
     }
     const delay = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(SSE_MAX_RECONNECT_MS, this.reconnectDelayMs * 2);
+    // Going online is a hint, not proof the API is back. Try once while
+    // preserving the scheduled retry in case the hint arrives too early.
+    if (window.navigator?.onLine === false) {
+      window.addEventListener("online", this.retryOnOnline, { once: true });
+    }
     this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.listeners.size === 0) return;
+      this.clearTimers();
+      if (this.listeners.size === 0 || this.eventSource) return;
       this.connect();
     }, delay);
   }
 
   private handleDisconnect(): void {
-    this.clearTimers();
+    this.clearStableTimer();
     this.hadDisconnect = true;
     this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
     this.emit();
@@ -255,7 +269,6 @@ class GlacierSseStore {
 
   private connect(): void {
     this.started = true;
-    this.clearTimers();
     if (typeof EventSource === "undefined") return;
 
     try {
@@ -267,6 +280,7 @@ class GlacierSseStore {
 
       es.onopen = () => {
         if (this.eventSource !== es) return;
+        this.clearTimers();
         const reconnected = this.hadDisconnect;
         this.hadDisconnect = false;
         this.stableOpenTimer = setTimeout(() => {
