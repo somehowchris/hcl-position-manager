@@ -2614,6 +2614,22 @@ fn build_counterparty_batch_from_members(
     CounterpartySwapBatch { request, members }
 }
 
+/// A batch can contain at most one gap wider than half the public scan limit.
+/// Splitting there avoids downloading every intervening swap from a busy emitter.
+/// Keep both reads multi-block so logs without block numbers remain ineligible.
+fn counterparty_gap_split(members: &[(u64, Address)]) -> Option<(usize, u64)> {
+    let first = members.first()?.0;
+    let last = members.last()?.0;
+    let half = MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2;
+    if last.saturating_sub(first) <= half {
+        return None;
+    }
+    let cut = members.partition_point(|&(block, _)| block.saturating_sub(first) <= half);
+    let left = members.get(cut.checked_sub(1)?)?.0;
+    let right = members.get(cut)?.0;
+    (left > first && right < last && right.saturating_sub(left) > half).then_some((cut, left))
+}
+
 /// Coalesces `(block, counterparty)` DEX swap corroboration lookups into disjoint, compact
 /// `(block_range, address_subset)` batches while retaining exact `members` for lossless
 /// single-block fallback on [`RpcError::ChunkLimitExhausted`].
@@ -2621,8 +2637,9 @@ fn build_counterparty_batch_from_members(
 /// Consecutive sorted lookup blocks are grouped into spans of at most `max_span_blocks` (capped
 /// at [`MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS`]), never bridging wide gaps. Within each span, distinct
 /// counterparty addresses are chunked to at most [`MAX_COUNTERPARTY_ADDRESSES_PER_BATCH`] and
-/// trimmed to the tightest `[min_block, max_block]` where those addresses appear. Because spans
-/// have disjoint block ranges and intra-span chunks have disjoint address sets, every requested
+/// trimmed to the tightest `[min_block, max_block]` where those addresses appear. Only one extra
+/// request may be planned per scan. Other gaps can be skipped if the preceding batch can absorb
+/// the prefix. The resulting block ranges or address sets remain disjoint, so every requested
 /// `(block, counterparty)` pair is covered by exactly one batch.
 fn build_counterparty_swap_scan_batches(
     chain: Chain,
@@ -2639,8 +2656,9 @@ fn build_counterparty_swap_scan_batches(
     let mut span_addr_blocks: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
     let mut batches: Vec<CounterpartySwapBatch> = Vec::new();
 
-    let flush_span = |addr_blocks: &mut BTreeMap<Address, Vec<u64>>,
-                      out: &mut Vec<CounterpartySwapBatch>| {
+    let mut used_extra_batch = false;
+    let mut flush_span = |addr_blocks: &mut BTreeMap<Address, Vec<u64>>,
+                          out: &mut Vec<CounterpartySwapBatch>| {
         if addr_blocks.is_empty() {
             return;
         }
@@ -2670,6 +2688,34 @@ fn build_counterparty_swap_scan_batches(
                 break;
             }
             members.sort_unstable();
+            if let Some((cut, prefix_end)) = counterparty_gap_split(&members) {
+                // Only join adjacent ranges for the same emitter so we never query
+                // a new height. Keep single-block reads separate for missing block numbers.
+                if count == 1
+                    && let Some(&(start, addr)) = members.first()
+                    && let Some(prev) = out.last_mut()
+                    && prev.request.addresses == [addr]
+                    && prev.request.from_block < prev.request.to_block
+                    && prev.request.to_block.checked_add(1) == Some(start)
+                    && prefix_end.saturating_sub(prev.request.from_block)
+                        < MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2
+                {
+                    let suffix = members.split_off(cut);
+                    prev.members.extend(members);
+                    prev.request.to_block = prefix_end;
+                    prev.request.initial_chunk_size = prefix_end
+                        .saturating_sub(prev.request.from_block)
+                        .saturating_add(1);
+                    members = suffix;
+                } else if !used_extra_batch {
+                    used_extra_batch = true;
+                    let suffix = members.split_off(cut);
+                    out.push(build_counterparty_batch_from_members(
+                        chain, span_cap, members,
+                    ));
+                    members = suffix;
+                }
+            }
             out.push(build_counterparty_batch_from_members(
                 chain, span_cap, members,
             ));
@@ -4117,6 +4163,84 @@ mod tests {
             .map(|r| r.request.topics[0].as_ref().unwrap().len())
             .collect();
         assert_eq!(lengths, vec![64, 64, 2]);
+    }
+
+    #[test]
+    fn counterparty_batches_omit_wide_gaps_between_multi_block_groups() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let ranges = |pairs: &[(u64, Address)]| {
+            let lookups = pairs.iter().map(|&pair| (pair, BTreeSet::new())).collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            let members: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| &batch.members)
+                .copied()
+                .collect();
+            assert_eq!(members, pairs);
+            batches
+                .into_iter()
+                .map(|batch| {
+                    let request = batch.request;
+                    (request.from_block, request.to_block, request.addresses)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (956, b), (959, b)]),
+            [(10, 13, vec![a, b]), (956, 959, vec![b])]
+        );
+        let two_spans = |end, emitter| {
+            ranges(&[
+                (0, a),
+                (3, a),
+                (996, a),
+                (end, a),
+                (1_000, emitter),
+                (1_003, emitter),
+                (1_996, emitter),
+                (1_999, emitter),
+            ])
+        };
+        assert_eq!(
+            two_spans(999, a),
+            [
+                (0, 3, vec![a]),
+                (996, 1_003, vec![a]),
+                (1_996, 1_999, vec![a])
+            ]
+        );
+        // Leave an unqueried block out of the scan and respect the one extra batch budget.
+        assert_eq!(
+            two_spans(998, a),
+            [
+                (0, 3, vec![a]),
+                (996, 998, vec![a]),
+                (1_000, 1_999, vec![a])
+            ]
+        );
+        assert_eq!(
+            two_spans(999, b),
+            [
+                (0, 3, vec![a]),
+                (996, 999, vec![a]),
+                (1_000, 1_999, vec![b])
+            ]
+        );
+        // Multiple counterparties at a single height still make a single-block read.
+        assert_eq!(
+            ranges(&[(10, a), (10, b), (956, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (513, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
     }
 
     #[test]
