@@ -835,6 +835,11 @@ fn cancel_bidirectional_group(
     cleared_boundaries: &mut Vec<BoundaryId>,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
+    // Every forward leg with the same predecessor and successor lists
+    // has the same paths to and from the opposite chain's legs. Reuse
+    // only a complete row of causal refusals, never a fee or amount
+    // refusal. The adjacency is immutable for this pass.
+    let mut blocked_neighbors = None;
     let mut rev_cursor: usize = 0;
     for &f_idx in fwd_nodes {
         let Ok(f_i) = usize::try_from(f_idx.0) else {
@@ -865,6 +870,11 @@ fn cancel_bidirectional_group(
         } else {
             BidirQueryMode::SingleRev
         };
+        let neighbors = (out_adj.get(f_i), in_adj.get(f_i));
+        if blocked_neighbors == Some(neighbors) {
+            continue;
+        }
+        let mut blocked = 0usize;
         for &r_idx in active_revs {
             let Ok(r_i) = usize::try_from(r_idx.0) else {
                 continue;
@@ -886,6 +896,7 @@ fn cancel_bidirectional_group(
             // Causally dependent opposing bridges are round-trips handled by 5A-1; never
             // cancel across an intervening destination write or required yield hop.
             if reach_cache.has_causal_path(out_adj, in_adj, f_i, r_i, query_mode) {
+                blocked = blocked.saturating_add(1);
                 continue;
             }
             let _ = try_cancel_bridge_pair_deferred(
@@ -896,6 +907,9 @@ fn cancel_bidirectional_group(
                 acc,
                 cleared_boundaries,
             )?;
+        }
+        if blocked == active_revs.len() {
+            blocked_neighbors = Some(neighbors);
         }
     }
     Ok(())
@@ -4870,6 +4884,58 @@ mod tests {
             p1.response.dag.async_boundaries.len() >= 20,
             "expected cross-chain async boundaries"
         );
+    }
+
+    #[test]
+    fn bidirectional_shared_write_preserves_independent_legs() {
+        let eth = AssetId::erc20(Chain::EthereumMainnet, test_token(1));
+        let base = AssetId::erc20(Chain::Base, test_token(2));
+        let owner = test_token(3);
+        let cfg = FlowPlannerConfig::new(base);
+        for (input, output) in [(eth, base), (base, eth)] {
+            let mut arena = FlowDagArena::new();
+            let gate = arena
+                .push_vertex(make_test_node_vertex(
+                    String::from("deposit"),
+                    FlowNodeKind::Deposit,
+                    output.chain,
+                    owner,
+                ))
+                .expect("gate");
+            for i in 0..10 {
+                let (from, to) = if i < 5 {
+                    (input, output)
+                } else {
+                    (output, input)
+                };
+                let leg = arena
+                    .push_vertex(make_test_bridge_vertex(
+                        format!("leg_{i}"),
+                        None,
+                        owner,
+                        "vault",
+                        owner,
+                        owner,
+                        from.chain,
+                        to.chain,
+                        from,
+                        to,
+                        if i == 3 { 999 } else { 1000 },
+                        990,
+                        AmountResolution::Resolved,
+                        IntermediateYieldRequirement::None,
+                    ))
+                    .expect("bridge");
+                match i {
+                    0..=2 => push_test_edge(&mut arena, leg, gate),
+                    // Identical adjacency, but only the second independent leg
+                    // can cancel. A fee refusal cannot stand in for a path.
+                    3 | 4 => {}
+                    _ => push_test_edge(&mut arena, gate, leg),
+                }
+            }
+            assert_pass5_matches_reference("shared write and independent legs", &arena, &cfg);
+        }
     }
 
     fn push_test_edge(arena: &mut FlowDagArena, from: GraphIdx, to: GraphIdx) {
