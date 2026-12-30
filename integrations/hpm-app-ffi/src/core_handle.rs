@@ -45,8 +45,28 @@ struct HclAdHocCacheEntry {
     json: String,
 }
 
+// Only the compact layout emitted by Android. Decode the complete header through
+// AppCommand on both misses and hits. Supplying both arrays here also rejects
+// duplicate fields and ensures the delimiter is at the top object level.
+fn split_live_snapshot(command: &str) -> Option<(Box<hpm_app_core::LiveSnapshotPayload>, &str)> {
+    if command.len() < 16 * 1024 || !command.starts_with(r#"{"cmd":"hydrate_live_snapshot","#) {
+        return None;
+    }
+    let (prefix, rows) = command.split_once(r#","fleet_rows":"#)?;
+    if prefix.len() > 1024 || !rows.starts_with('[') || !rows.ends_with(r#"],"sagas":[]}"#) {
+        return None;
+    }
+    let small = format!(r#"{prefix},"fleet_rows":[],"sagas":[]}}"#);
+    let AppCommand::HydrateLiveSnapshot(header) = serde_json::from_str(&small).ok()? else {
+        return None;
+    };
+    Some((header, rows))
+}
+
 #[derive(Default)]
 struct CoreJsonCache {
+    // At most one bounded, fully validated Android row list per handle.
+    live_rows: Option<String>,
     sign_gate: Option<(u64, String)>,
     export_auth: Option<(u64, String)>,
     slices: [Option<(u64, String)>; SLICE_COUNT],
@@ -55,6 +75,7 @@ struct CoreJsonCache {
 
 impl CoreJsonCache {
     fn clear_all(&mut self) {
+        self.live_rows = None;
         self.sign_gate = None;
         self.export_auth = None;
         self.slices.fill(None);
@@ -75,6 +96,9 @@ impl CoreJsonCache {
                     *slot = None;
                 }
             }
+        }
+        if dirty.contains(DirtySlices::FLEET) {
+            self.live_rows = None;
         }
         if dirty.contains(DirtySlices::SCORE) {
             self.hcl_ad_hoc = None;
@@ -521,12 +545,39 @@ impl HpmCoreHandle {
     /// Returns [`HpmFfiError::InvalidCommand`] if `command_json` fails `AppCommand` deserialization,
     /// or [`HpmFfiError::Serialization`] if encoding emitted effects or dirty slices fails.
     pub fn dispatch_json(&self, command_json: String) -> Result<FfiDispatchResult, HpmFfiError> {
-        let cmd: AppCommand =
-            serde_json::from_str(&command_json).map_err(|err| HpmFfiError::InvalidCommand {
-                detail: err.to_string(),
-            })?;
+        let parts = (command_json.capacity() <= 4 * 1024 * 1024)
+            .then(|| split_live_snapshot(&command_json))
+            .flatten();
+        let row_offset = parts
+            .as_ref()
+            .map(|(_, rows)| command_json.len().saturating_sub(rows.len()));
+        let reused = parts.and_then(|(header, rows)| {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            if state.cache.live_rows.as_deref() != Some(rows) {
+                return None;
+            }
+            let prev = state.core.revision();
+            let out = state.core.dispatch_unchanged_live_fleet(header)?;
+            state
+                .cache
+                .invalidate_after_dispatch(out.dirty, &state.core.snapshot().slice_revs);
+            Some((prev, out))
+        });
 
-        let (prev_revision, output) = {
+        let (prev_revision, output) = if let Some(hit) = reused {
+            hit
+        } else {
+            let cmd: AppCommand =
+                serde_json::from_str(&command_json).map_err(|err| HpmFfiError::InvalidCommand {
+                    detail: err.to_string(),
+                })?;
+            let clear_rows = matches!(
+                cmd,
+                AppCommand::ConnectLiveBackend { .. }
+                    | AppCommand::DisconnectBackend { .. }
+                    | AppCommand::SetWatchOnlyAddress { .. }
+            );
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
@@ -535,6 +586,16 @@ impl HpmCoreHandle {
                 state
                     .cache
                     .invalidate_after_dispatch(out.dirty, &state.core.snapshot().slice_revs);
+            }
+            if clear_rows {
+                state.cache.live_rows = None;
+            } else if let Some(offset) = row_offset
+                && out.dirty.contains(DirtySlices::SHELL)
+            {
+                // Only keep an accepted hydration. Demo mode ignores this command.
+                let mut rows = command_json;
+                rows.replace_range(..offset, "");
+                state.cache.live_rows = Some(rows);
             }
             (prev, out)
         };
@@ -1087,6 +1148,79 @@ mod tests {
             ));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn reused_live_rows_match_full_dispatch_and_clear_on_reset() -> Result<(), String> {
+        let open = || {
+            HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+                .map_err(|err| err.to_string())
+        };
+        let cached = open()?;
+        let reference = open()?;
+        let wire = |block: u64, mark: i64| {
+            serde_json::to_string(&hpm_app_core::AppCommand::HydrateLiveSnapshot(Box::new(
+                hpm_app_core::LiveSnapshotPayload {
+                    server_now_unix_ms: block,
+                    chain_id: 8453,
+                    chain_label: String::from("Base"),
+                    block_number: block,
+                    block_hash: format!("0x{block:064x}"),
+                    fleet_rows: (0..90)
+                        .map(|id| hpm_app_core::LiveFleetRowInput {
+                            id: id.to_string(),
+                            label: format!(r#"Position {id} "fleet_rows":"#),
+                            protocol: String::from("Aave"),
+                            chain: String::from("base"),
+                            firn_mark_raw: i128::from(mark),
+                            ice_realizable_raw: 500,
+                            delta_24h_raw: -1,
+                            exit_gap_bps: 10,
+                            health_factor_bps: None,
+                            needs_attention: false,
+                            attention_reason: None,
+                            tone: hpm_app_core::StatusTone::Active,
+                        })
+                        .collect(),
+                    sagas: Vec::new(),
+                },
+            )))
+            .map_err(|err| err.to_string())
+        };
+        for (block, mark) in [(1, 600), (2, 600), (3, 601), (4, 601)] {
+            let cmd = wire(block, mark)?;
+            // Legal trailing whitespace forces the full decode in the second handle.
+            let full = reference.dispatch_json(format!("{cmd} "));
+            let fast = cached.dispatch_json(cmd);
+            assert_eq!(fast, full);
+            assert!(cached.state.lock().cache.live_rows.is_some());
+            assert!(reference.state.lock().cache.live_rows.is_none());
+            assert_eq!(cached.snapshot_json(), reference.snapshot_json());
+        }
+        let duplicate =
+            wire(5, 601)?.replacen(r#","fleet_rows":"#, r#","sagas":[],"fleet_rows":"#, 1);
+        let prev = cached.current_revision();
+        assert!(cached.dispatch_json(duplicate).is_err());
+        assert_eq!(cached.current_revision(), prev);
+        let _ = cached
+            .dispatch_json(String::from(
+                r#"{"cmd":"disconnect_backend","reason":"offline"}"#,
+            ))
+            .map_err(|err| err.to_string())?;
+        assert!(cached.state.lock().cache.live_rows.is_none());
+        let _ = cached
+            .dispatch_json(wire(5, 601)?)
+            .map_err(|err| err.to_string())?;
+        assert!(cached.state.lock().cache.live_rows.is_some());
+        let _ = cached
+            .dispatch_json(String::from(r#"{"cmd":"enter_demo_mode"}"#))
+            .map_err(|err| err.to_string())?;
+        assert!(cached.state.lock().cache.live_rows.is_none());
+        let _ = cached
+            .dispatch_json(wire(6, 601)?)
+            .map_err(|err| err.to_string())?;
+        assert!(cached.state.lock().cache.live_rows.is_none());
         Ok(())
     }
 

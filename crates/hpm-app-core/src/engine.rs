@@ -1159,6 +1159,12 @@ fn build_saga_index(sagas: &[BridgeSagaRecord]) -> HashMap<String, usize> {
     index
 }
 
+#[derive(Clone, Copy)]
+enum FleetHydration {
+    Supplied,
+    Unchanged,
+}
+
 /// Shared headless sans-IO application engine (`ADR-031`, `SPEC-17`).
 ///
 /// Construct via [`AppCore::new`] (clean empty state), [`AppCore::with_fixture_demo`] (realistic
@@ -1392,18 +1398,40 @@ impl AppCore {
     ) -> (DispatchOutput, Option<u64>) {
         let previous = self.snapshot.slice_revs.fleet_rev;
         let mut filter_only = false;
-        let out = self.dispatch_inner(cmd, &mut filter_only);
+        let out = self.dispatch_inner(cmd, &mut filter_only, FleetHydration::Supplied);
         (
             out,
             (filter_only && previous != u64::MAX).then_some(previous),
         )
     }
 
+    /// Apply fresh header information after an adapter has established exact equality
+    /// with the previously accepted live rows. No projection may be pending and the
+    /// caller must supply only the header, with both collections empty.
+    pub fn dispatch_unchanged_live_fleet(
+        &mut self,
+        header: Box<LiveSnapshotPayload>,
+    ) -> Option<DispatchOutput> {
+        if !self.live_fleet_projected || !header.fleet_rows.is_empty() || !header.sagas.is_empty() {
+            return None;
+        }
+        Some(self.dispatch_inner(
+            AppCommand::HydrateLiveSnapshot(header),
+            &mut false,
+            FleetHydration::Unchanged,
+        ))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
+    fn dispatch_inner(
+        &mut self,
+        cmd: AppCommand,
+        filter_only: &mut bool,
+        hydration: FleetHydration,
+    ) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1534,7 +1562,7 @@ impl AppCore {
                 self.handle_exit_demo_mode(&mut dirty);
             }
             AppCommand::HydrateLiveSnapshot(payload) => {
-                self.handle_hydrate_live_snapshot(*payload, &mut dirty, &mut effects);
+                self.handle_hydrate_live_snapshot(*payload, hydration, &mut dirty, &mut effects);
             }
             AppCommand::SetWatchOnlyAddress { address } => {
                 self.handle_set_watch_only_address(&address, &mut dirty, &mut effects);
@@ -2683,6 +2711,7 @@ impl AppCore {
     fn handle_hydrate_live_snapshot(
         &mut self,
         payload: LiveSnapshotPayload,
+        hydration: FleetHydration,
         dirty: &mut DirtySlices,
         effects: &mut Vec<AppEffect>,
     ) {
@@ -2714,7 +2743,9 @@ impl AppCore {
             }
             dirty.mark(DirtySlices::SAGA);
         }
-        if self.refresh_live_fleet(payload.fleet_rows) {
+        if matches!(hydration, FleetHydration::Supplied)
+            && self.refresh_live_fleet(payload.fleet_rows)
+        {
             dirty.mark(DirtySlices::FLEET);
         }
         self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
