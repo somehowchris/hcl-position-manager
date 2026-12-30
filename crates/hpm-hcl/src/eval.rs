@@ -929,13 +929,14 @@ enum MapCacheProbe {
     NotIndexed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MapCacheInner {
+    row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
 }
 
-/// Lazy auxiliary `O(1)` index cache for large borrowed `ConstValue::Map` instances (`len() >= 16`).
+/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -943,7 +944,7 @@ struct MapCacheInner {
 /// [`Self::clear`] on any environment overwrite).
 ///
 /// Construction is `const` and zero-cost (no `RandomState` initialization or heap allocation) until
-/// a large map (`len() >= 16`) is actually looked up.
+/// a large map or list is actually looked up.
 #[derive(Debug, Default)]
 pub(crate) struct ConstMapIndexCache {
     inner: RefCell<Option<MapCacheInner>>,
@@ -971,6 +972,7 @@ impl ConstMapIndexCache {
         if let Ok(mut guard) = self.inner.try_borrow_mut()
             && let Some(inner) = guard.as_mut()
         {
+            inner.row_index = None;
             inner.maps.clear();
         }
     }
@@ -1009,10 +1011,7 @@ impl ConstMapIndexCache {
         let Ok(mut guard) = self.inner.try_borrow_mut() else {
             return map_entry(entries, name);
         };
-        let inner = guard.get_or_insert_with(|| MapCacheInner {
-            hasher: RandomState::new(),
-            maps: HashMap::new(),
-        });
+        let inner = guard.get_or_insert_with(MapCacheInner::default);
         let Some(built) = StringMapIndex::build(entries, &inner.hasher) else {
             return map_entry(entries, name);
         };
@@ -9534,6 +9533,138 @@ fn check_comprehension_len(
     false
 }
 
+/// Cache one immutable table and field. Only row numbers are retained, so
+/// the index costs at most `MAX_COMPREHENSION_ITEMS` slots even for long keys.
+/// An empty index records a rejected table to avoid repeated validation.
+#[derive(Debug)]
+struct RowIndex {
+    list: (usize, usize),
+    field: String,
+    order: Vec<usize>,
+}
+
+fn row_field<'a>(row: &'a ConstValue, field: &str) -> Option<&'a ConstValue> {
+    let ConstValue::Map(entries) = row else {
+        return None;
+    };
+    map_entry(entries, field)
+}
+
+impl ConstMapIndexCache {
+    fn unique_row<'a>(
+        &self,
+        items: &'a [ConstValue],
+        field: &str,
+        needle: &str,
+    ) -> Option<&'a ConstValue> {
+        let list = (items.as_ptr().addr(), items.len());
+        let key = |i: usize| match row_field(items.get(i)?, field)? {
+            ConstValue::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let mut guard = self.inner.try_borrow_mut().ok()?;
+        let inner = guard.get_or_insert_with(MapCacheInner::default);
+        let index = inner.row_index.get_or_insert_with(|| {
+            let mut order: Vec<_> = (0..items.len()).collect();
+            order.sort_by_cached_key(|&i| key(i));
+            if order.first().and_then(|&i| key(i)).is_none()
+                || order
+                    .windows(2)
+                    .any(|pair| matches!(pair, [a, b] if key(*a) == key(*b)))
+            {
+                order.clear();
+            }
+            Box::new(RowIndex {
+                list,
+                field: field.to_owned(),
+                order,
+            })
+        });
+        if index.list != list || index.field != field {
+            return None;
+        }
+        let hit = index
+            .order
+            .binary_search_by_key(&Some(needle), |&i| key(i))
+            .ok()?;
+        items.get(*index.order.get(hit)?)
+    }
+}
+
+/// Recognize only a single dotted access whose receiver is the loop
+/// variable. Reserved namespaces take precedence over loop bindings.
+fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a str> {
+    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
+        return None;
+    };
+    let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let [step] = arena.traversal_ops(ops) else {
+        return None;
+    };
+    let TraversalOpKind::GetAttr(field) = step.kind else {
+        return None;
+    };
+    let field = arena.resolve(field)?;
+    if arena.resolve(sym)? != var
+        || matches!(var, "local" | "locals" | "input" | "param" | "var")
+        || is_non_binding_dotted(var, &[field])
+    {
+        return None;
+    }
+    Some(field)
+}
+
+/// A lookup of the form `[for r in local.rows : r.amount if r.id == "desk"]`.
+/// Return to normal evaluation for incomplete or ambiguous tables, misses,
+/// other projections, or insufficient budget so diagnostics retain their spans.
+fn indexed_for_expr(
+    arena: &AstArena,
+    args: &ForExprArgs,
+    scope: EvalScope<'_>,
+    items: &[ConstValue],
+    cache: &ConstMapIndexCache,
+) -> Option<TypedValue> {
+    if args.key_var.is_some() || args.key_expr.is_some() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOpKind::Eq,
+        lhs,
+        rhs,
+    } = arena.get_expr(args.cond?)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::String(literal) = arena.get_expr(rhs)?.kind else {
+        return None;
+    };
+    let var = arena.resolve(args.value_var)?;
+    let key = loop_field(arena, lhs, var)?;
+    let projection = match arena.get_expr(args.value_expr)?.kind {
+        ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
+        _ => Some(loop_field(arena, args.value_expr, var)?),
+    };
+    // Each iteration charges the loop, equality, field, and literal.
+    // The unique match adds one step for the projected field or variable.
+    let budget = scope.budget?;
+    let remaining = budget
+        .get()
+        .checked_sub(items.len().checked_mul(4)?.checked_add(1)?)?;
+    let row = cache.unique_row(items, key, arena.resolve(literal)?)?;
+    let value = match projection {
+        Some(name) => row_field(row, name)?,
+        None => row,
+    };
+    budget.set(remaining);
+    Some(TypedValue::constant(
+        ConstValue::List(vec![copy_const_value(value)]),
+        IrType::Bytes,
+        args.span,
+    ))
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -9577,6 +9708,14 @@ fn eval_for_expr(
 
     if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
         return None;
+    }
+
+    if items.len() >= MAP_INDEX_THRESHOLD
+        && borrowed_target.borrowed_const().is_some()
+        && let BindingOrigin::Cached(cache) = item_origin
+        && let Some(result) = indexed_for_expr(arena, args, scope, items, cache)
+    {
+        return Some(result);
     }
 
     let val_var = arena.resolve(args.value_var)?;
@@ -10463,6 +10602,120 @@ mod compound_sweep_differential_tests {
                 prop_assert_eq!(actual, expected, "huge u256 mismatch for mode={:?}", mode);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod filtered_rows_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_row_index_keeps_only_unique_string_keys_and_follows_clear() {
+        let cache = ConstMapIndexCache::new();
+        let rows = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| {
+                    ConstValue::Map(vec![
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String((*name).to_owned()),
+                        ),
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String("ignored".into()),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>()
+        };
+        let table = rows(&["z", "é", "", "aa"]);
+        for (i, name) in [(2, ""), (0, "z"), (1, "é"), (3, "aa")] {
+            let row = table.get(i).expect("test row");
+            assert_eq!(cache.unique_row(&table, "id", name), Some(row));
+        }
+        assert_eq!(cache.unique_row(&table, "id", "ignored"), None);
+        assert_eq!(cache.unique_row(&table, "other", "z"), None);
+        let replacement = rows(&["first", "z"]);
+        assert_eq!(cache.unique_row(&replacement, "id", "z"), None);
+        cache.clear();
+        assert_eq!(
+            cache.unique_row(&replacement, "id", "z"),
+            replacement.last()
+        );
+        let duplicate = rows(&["z", "é", "z"]);
+        cache.clear();
+        assert_eq!(cache.unique_row(&duplicate, "id", "z"), None);
+        let mut malformed = rows(&["z", "é"]);
+        malformed.push(ConstValue::Map(Vec::new()));
+        cache.clear();
+        assert_eq!(cache.unique_row(&malformed, "id", "z"), None);
+    }
+
+    #[test]
+    fn filtered_comprehension_preserves_values_diagnostics_and_step_budget() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "filter.hcl",
+            r#"
+            locals {
+                amount = [for r in local.rows : r.amount if r.id == "desk7"]
+                row = [for r in local.rows : r if r.id == "desk15"]
+                missing = [for r in local.rows : r.amount if r.id == "desk20"]
+                absent = [for r in local.rows : r.other if r.id == "desk0"]
+            }
+        "#,
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let rows = (0..16u64)
+            .map(|i| {
+                ConstValue::Map(vec![
+                    (
+                        ConstMapKey::String("id".into()),
+                        ConstValue::String(format!("desk{i}")),
+                    ),
+                    (
+                        ConstMapKey::String("amount".into()),
+                        ConstValue::Uint256(U256::from(i)),
+                    ),
+                ])
+            })
+            .collect();
+        let mut env = EvalEnv::default();
+        env.locals.insert(
+            "rows".into(),
+            TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+        );
+        let indexed = ConstMapIndexCache::new();
+        let scan = ConstMapIndexCache::new();
+        // Hold a borrow so the second cache must always use the ordinary scan.
+        let _borrow = scan.inner.borrow();
+        for name in ["amount", "row", "missing", "absent"] {
+            let expr = arena.find_attr(block, name).expect("expression").value;
+            for steps in 0..=70 {
+                let evaluate = |cache: &ConstMapIndexCache| {
+                    let budget = core::cell::Cell::new(steps);
+                    let scope = EvalScope::from_env(&env).with_call_state(&budget, cache, cache);
+                    let mut diags = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                    (value, diags, budget.get())
+                };
+                assert_eq!(evaluate(&indexed), evaluate(&scan), "{name}, {steps} steps");
+            }
+        }
+        assert!(
+            indexed
+                .inner
+                .borrow()
+                .as_ref()
+                .is_some_and(|inner| inner.row_index.is_some())
+        );
     }
 }
 
