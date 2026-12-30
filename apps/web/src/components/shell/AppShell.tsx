@@ -237,6 +237,8 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     };
   }, [mobileNavOpen]);
 
+  // The default partial prefetch returns no page content on these dynamic
+  // routes. A click would wait for it and then fetch the route again.
   const renderNavigation = (compact: boolean) => (
     <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "workbench-nav-groups"}>
       {NAV_GROUPS.map((group) => (
@@ -252,6 +254,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
+                  prefetch={false}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
@@ -388,6 +391,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
                 <Link
                   href="/"
+                  prefetch={false}
                   aria-label={t("app.brandFull")}
                   className="flex items-center gap-2.5 rounded-lg py-1 text-ink shrink-0"
                 >
