@@ -3672,8 +3672,9 @@ impl<'a> ColdCheckpointPlan<'a> {
                 headers: self.headers.split_off(start),
                 ..self
             };
-            let tasks: Vec<_> = window.into_tasks().collect();
-            Some(tasks.into_iter().rev())
+            let mut tasks: Vec<_> = window.into_tasks().collect();
+            tasks.reverse();
+            Some(tasks)
         })
         .flatten()
     }
