@@ -2663,6 +2663,137 @@ fn state_store_forget_keeps_a_binding_an_executable_in_flight_may_settle() {
     assert!(snapshot(&store).bindings.is_empty());
 }
 
+fn forget_op(name: &str) -> StateOp {
+    StateOp::Forget {
+        resource: position(name),
+    }
+}
+
+#[test]
+fn state_store_forget_batch_removes_bindings_and_unsettled_sources_on_pinned_chains() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut run = apply_run(run_id(0xa1), HOLDER, 1);
+    let mainnet = Chain::EthereumMainnet;
+    run.artifact.blocks.insert(
+        mainnet,
+        BlockRef {
+            chain: mainnet,
+            ..block(PLAN_BLOCK)
+        },
+    );
+    for &chain in run.artifact.blocks.keys() {
+        for name in ["old", "vault"] {
+            let imported = BindingOrigin::Imported { block: PLAN_BLOCK };
+            store
+                .import_binding(&BindingRecord {
+                    chain,
+                    ..binding(name, HOLDER, imported, settled_at(PLAN_BLOCK))
+                })
+                .expect("imported");
+        }
+    }
+    store.begin_run(&run).expect("run begins");
+    let approval = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    store.write_pending(&approval).expect("unrelated approval");
+    let ops = [forget_op("old"), forget_op("old"), forget_op("vault")];
+    store
+        .apply_state_ops(run.run, &ops, &BTreeMap::new())
+        .expect("duplicate removal is harmless");
+    drop(store);
+
+    let reopened = fixture.open();
+    assert!(snapshot(&reopened).bindings.is_empty());
+    assert!(
+        reopened
+            .snapshot(mainnet, HOLDER)
+            .expect("mainnet")
+            .bindings
+            .is_empty()
+    );
+    assert_eq!(reopened.unsettled_sources().expect("sources"), Vec::new());
+    assert_eq!(snapshot(&reopened).pending, [approval]);
+}
+
+#[test]
+fn state_store_forget_batch_reports_the_first_blocked_op_and_rolls_back() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    for (name, number) in [
+        ("old", PLAN_BLOCK),
+        ("spare", PLAN_BLOCK + 1),
+        ("left", PLAN_BLOCK + 2),
+        ("right", PLAN_BLOCK + 2),
+        ("both", PLAN_BLOCK + 2),
+    ] {
+        let imported = BindingOrigin::Imported { block: number };
+        store
+            .import_binding(&binding(name, HOLDER, imported, settled_at(number)))
+            .expect("imported");
+    }
+    let run = apply_run(run_id(0xa1), HOLDER, 2);
+    store.begin_run(&run).expect("run begins");
+    for (step, name) in [(0, "left"), (1, "right")] {
+        let kind = PendingKind::Harvest {
+            resources: vec![position(name), position("both")],
+        };
+        let record = pending(&run, step, kind, written(run.run, step));
+        store.write_pending(&record).expect("written");
+        store
+            .mark_pending(record.executable, broadcast(run.run, step))
+            .expect("broadcast");
+        let landed = included(run.run, step, step_number(step));
+        store
+            .mark_pending(record.executable, landed)
+            .expect("included");
+        store
+            .advance_run(run.run, step + 1, RunState::Active)
+            .expect("advance without settling");
+    }
+    let before = snapshot(&store);
+    let sources = store.unsettled_sources().expect("sources");
+    let left = executable_id(run.run, 0);
+    let right = executable_id(run.run, 1);
+    // Both op orders must win over index order. A shared target breaks the tie by executable ID.
+    for (first, last, expected) in [
+        ("left", "right", left),
+        ("right", "left", right),
+        ("both", "right", left.min(right)),
+    ] {
+        let ops = [
+            forget_op("old"),
+            forget_op("spare"),
+            forget_op(first),
+            forget_op(last),
+        ];
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &BTreeMap::new()),
+            Err(StateError::BindingInFlight { chain: Chain::Base, holder: HOLDER, address, executable })
+                if address == position(first).to_string() && executable == expected
+        ));
+    }
+    let mixed = [
+        forget_op("old"),
+        forget_op("spare"),
+        StateOp::Unmanage {
+            resource: position("spare"),
+            ends_at: None,
+        },
+        forget_op("left"),
+        forget_op("right"),
+    ];
+    assert!(matches!(
+        store.apply_state_ops(run.run, &mixed, &BTreeMap::new()),
+        Err(StateError::BindingNotFound { address, .. }) if address == position("spare").to_string()
+    ));
+    drop(store);
+
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(reopened.unsettled_sources().expect("sources"), sources);
+    reopened.verify_invariants().expect("no partial writes");
+}
+
 #[test]
 fn state_store_import_manage_and_forget_keep_bindings_by_chain_holder_and_address() {
     let fixture = Fixture::new();
