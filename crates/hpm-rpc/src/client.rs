@@ -437,12 +437,13 @@ fn make_rpc_client(
 ///
 /// A fresh window starts at normal concurrency. After throttling, new
 /// requests join the first backoff and at most four arrays resume at a time.
-/// If two histories on the same client and chain each back off repeatedly,
-/// their overlapping peers also limit new arrays without sharing delays or
-/// refusals.
+/// Two histories resuming after repeated backoffs also narrow overlapping
+/// peers on the same client and chain. Those peers can keep reading during
+/// the initial backoff and never share the delay or refusal.
 #[derive(Debug)]
 pub struct PinnedBatchWindow {
     initial_reports: OnceLock<u64>,
+    repeated: AtomicBool,
     reported: AtomicBool,
     reduced: OnceLock<tokio::time::Instant>,
     recovery: Semaphore,
@@ -452,6 +453,7 @@ impl Default for PinnedBatchWindow {
     fn default() -> Self {
         Self {
             initial_reports: OnceLock::new(),
+            repeated: AtomicBool::new(false),
             reported: AtomicBool::new(false),
             reduced: OnceLock::new(),
             recovery: Semaphore::new(4),
@@ -460,36 +462,51 @@ impl Default for PinnedBatchWindow {
 }
 
 impl PinnedBatchWindow {
-    async fn acquire(
-        &self,
+    async fn acquire<'a>(
+        &'a self,
         reports: &AtomicU64,
-    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::AcquireError> {
-        if let Some(&deadline) = self.reduced.get() {
-            if deadline > tokio::time::Instant::now() {
-                tokio::time::sleep_until(deadline).await;
-            }
-        } else {
-            // A healthy history can otherwise refill every gateway slot
-            // while its peers back off. Ignore an isolated failing history.
-            let initial = *self
-                .initial_reports
-                .get_or_init(|| reports.load(Ordering::Relaxed));
-            if reports.load(Ordering::Relaxed).wrapping_sub(initial) < 2 {
-                return Ok(None);
-            }
+        slots: &'a Semaphore,
+        attempt: u32,
+    ) -> Option<(
+        tokio::sync::SemaphorePermit<'a>,
+        Option<tokio::sync::SemaphorePermit<'a>>,
+    )> {
+        const RECOVERY_WIDTH: usize = 16;
+        let initial = *self
+            .initial_reports
+            .get_or_init(|| reports.load(Ordering::Relaxed));
+        if let Some(&deadline) = self.reduced.get()
+            && deadline > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(deadline).await;
         }
-        self.recovery.acquire().await.map(Some)
+        // Report pressure once, when this history resumes. Other histories
+        // can still use idle slots while their peers are backing off.
+        let repeated = self.repeated.load(Ordering::Relaxed);
+        if repeated && !self.reported.swap(true, Ordering::Relaxed) {
+            reports.fetch_add(1, Ordering::Relaxed);
+        }
+        let shared = reports.load(Ordering::Relaxed).wrapping_sub(initial) >= 2;
+        let local = if shared || self.reduced.get().is_some() {
+            Some(self.recovery.acquire().await.ok()?)
+        } else {
+            None
+        };
+        // Wait for room in a 16-array wave before resuming. FIFO keeps
+        // later arrivals behind this read. Retain only the slot we use.
+        let slot = if (repeated && attempt > 0) || shared {
+            let needed = u32::try_from(DEFAULT_MAX_IN_FLIGHT_RPCS - RECOVERY_WIDTH + 1).ok()?;
+            slots.acquire_many(needed).await.ok()?.split(1)?
+        } else {
+            slots.acquire().await.ok()?
+        };
+        (!self.recovery.is_closed()).then_some((slot, local))
     }
 
-    fn reduce(&self, delay: Duration, reports: &AtomicU64) {
-        // Share only repeated pressure, once per affected history.
-        if self
-            .reduced
-            .set(tokio::time::Instant::now() + delay)
-            .is_err()
-            && !self.reported.swap(true, Ordering::Relaxed)
-        {
-            reports.fetch_add(1, Ordering::Relaxed);
+    fn reduce(&self, delay: Duration) {
+        let deadline = tokio::time::Instant::now() + delay;
+        if self.reduced.set(deadline).is_err() {
+            self.repeated.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -521,6 +538,7 @@ pub struct ErpcClient {
     receipt_probe_semaphore: Semaphore,
     receipt_wide_batches: AtomicUsize,
     receipt_bulk_semaphore: Semaphore,
+    pinned_slots: [Semaphore; CHAIN_SLOT_COUNT],
     pinned_pressure: [AtomicU64; CHAIN_SLOT_COUNT],
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
@@ -594,6 +612,7 @@ impl ErpcClient {
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_wide_batches: AtomicUsize::new(0),
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
+            pinned_slots: std::array::from_fn(|_| Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             pinned_pressure: [const { AtomicU64::new(0) }; CHAIN_SLOT_COUNT],
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
@@ -5092,11 +5111,12 @@ impl ErpcClient {
         let client = self.client_for(chain).ok()?;
         let tx = call_transaction(MULTICALL3_ADDRESS, encode_with_suffix(calls, &[]));
         let reports = self.pinned_pressure.get(chain_slot(chain))?;
+        let slots = self.pinned_slots.get(chain_slot(chain))?;
         let mut attempt = 0;
         loop {
             // Admission precedes both array construction and RPC permits.
             let admission = match window {
-                Some(w) => w.acquire(reports).await.ok()?,
+                Some(w) => Some(w.acquire(reports, slots, attempt).await?),
                 None => None,
             };
 
@@ -5127,7 +5147,7 @@ impl ErpcClient {
                         let w = window?;
                         // Allow the wider wave time to drain before this one retry.
                         let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 1);
-                        w.reduce(delay, reports);
+                        w.reduce(delay);
                         attempt += 1;
                         tokio::time::sleep(delay).await;
                         continue;
@@ -5172,7 +5192,7 @@ impl ErpcClient {
             };
             if !delay.is_zero() {
                 if let Some(w) = window {
-                    w.reduce(delay, reports);
+                    w.reduce(delay);
                 }
                 tokio::time::sleep(delay).await;
             }
@@ -8311,31 +8331,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_throttled_histories_narrow_only_overlapping_windows() {
+    async fn two_throttled_histories_narrow_peers_only_when_resuming() {
+        use futures_util::FutureExt as _;
+
         let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
         let healthy = super::PinnedBatchWindow::default();
         let busy = super::PinnedBatchWindow::default();
-        assert!(healthy.acquire(&reports).await.unwrap().is_none());
-        busy.reduce(Duration::ZERO, &reports);
-        assert!(healthy.acquire(&reports).await.unwrap().is_none());
-
-        busy.reduce(Duration::ZERO, &reports);
-        assert!(healthy.acquire(&reports).await.unwrap().is_none());
-        busy.reduce(Duration::ZERO, &reports);
-        assert!(healthy.acquire(&reports).await.unwrap().is_none());
-        busy.recovery.close();
         let second = super::PinnedBatchWindow::default();
-        second.reduce(Duration::ZERO, &reports);
-        assert!(healthy.acquire(&reports).await.unwrap().is_none());
-        second.reduce(Duration::ZERO, &reports);
-        let active = healthy.acquire(&reports).await.unwrap().unwrap();
-        assert_eq!(healthy.recovery.available_permits(), 3);
-        assert!(healthy.reduced.get().is_none());
-        drop(active);
-        assert_eq!(healthy.recovery.available_permits(), 4);
+        let read = || healthy.acquire(&reports, &slots, 0);
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push(read().await.unwrap());
+        }
 
+        for window in [&busy, &second] {
+            window.reduce(Duration::ZERO);
+            window.reduce(Duration::ZERO);
+        }
+        assert!(read().now_or_never().unwrap().unwrap().1.is_none());
+        for _ in 0..2 {
+            assert!(busy.acquire(&reports, &slots, 1).now_or_never().is_none());
+        }
+        assert_eq!(busy.recovery.available_permits(), 4);
+        assert!(read().now_or_never().unwrap().unwrap().1.is_none());
+        busy.recovery.close();
+
+        assert!(second.acquire(&reports, &slots, 1).now_or_never().is_none());
+        assert!(read().now_or_never().is_none());
+        drop(active.pop());
+        let resumed = read().now_or_never().unwrap().unwrap();
+        assert!(resumed.1.is_some());
+        assert!(healthy.reduced.get().is_none());
         let later = super::PinnedBatchWindow::default();
-        assert!(later.acquire(&reports).await.unwrap().is_none());
+        assert!(
+            later
+                .acquire(&reports, &slots, 0)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .1
+                .is_none()
+        );
+        drop((active, resumed));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
     }
 
     #[tokio::test]
