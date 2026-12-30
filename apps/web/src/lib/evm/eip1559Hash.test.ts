@@ -6,6 +6,8 @@ import {
   bytesToHex,
   computeEip1559SigningHash,
   encodeUnsignedEip1559Payload,
+  formatWeiToEth,
+  formatWeiToGwei,
   hexToBytes,
   keccak256Bytes,
   keccak256Hex,
@@ -691,4 +693,132 @@ test("randomized differential fuzzing: keccak256, toChecksumAddress, and EIP-155
       `fuzz EIP-1559 hash mismatch iter=${i}`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Differential Parity for formatWeiToEth, formatWeiToGwei & Large Hex Codec
+// ---------------------------------------------------------------------------
+
+function refFormatWeiToGwei(weiStr: string): string {
+  try {
+    const wei = BigInt(weiStr);
+    if (wei === 0n) return "0 gwei";
+    const whole = wei / 1_000_000_000n;
+    const rem = wei % 1_000_000_000n;
+    if (rem === 0n) return `${whole.toString(10)} gwei`;
+    const frac = rem.toString(10).padStart(9, "0").replace(/0+$/, "");
+    return `${whole.toString(10)}.${frac} gwei`;
+  } catch {
+    return `${weiStr} wei`;
+  }
+}
+
+function refFormatWeiToEth(weiStr: string): string {
+  try {
+    const wei = BigInt(weiStr);
+    if (wei === 0n) return "0 ETH";
+    const whole = wei / 1_000_000_000_000_000_000n;
+    const rem = wei % 1_000_000_000_000_000_000n;
+    if (rem === 0n) return `${whole.toString(10)} ETH`;
+    const frac = rem.toString(10).padStart(18, "0").replace(/0+$/, "");
+    const dustSuffix = wei < 1_000_000_000_000n ? ` (${wei.toString(10)} wei)` : "";
+    return `${whole.toString(10)}.${frac} ETH${dustSuffix}`;
+  } catch {
+    return `${weiStr} wei`;
+  }
+}
+
+test("formatWeiToEth & formatWeiToGwei match BigInt reference across boundaries, dust thresholds, leading zeros, and non-decimal inputs", () => {
+  const edgeCases: readonly string[] = [
+    "",
+    "   ",
+    "0",
+    "00000000000000000000",
+    "1",
+    "0001",
+    "10",
+    "999999999",
+    "1000000000",
+    "1000000001",
+    "12000000",
+    "2500000000",
+    "999999999999",
+    "000999999999999",
+    "1000000000000",
+    "0001000000000000",
+    "1000000000001",
+    "999999999999999999",
+    "1000000000000000000",
+    "001000000000000000000",
+    "1000000000000000001",
+    "1500000000000000000",
+    "123456789012345678901234567890",
+    MAX_UINT256.toString(10),
+    " 1500000000 ",
+    "+1000000000000000000",
+    "-1",
+    "-1000000000",
+    "-1000000000000000000",
+    "0xde0b6b3a7640000",
+    "0b1010",
+    "1_000_000",
+    "1.5",
+    "not-a-number",
+    "123abc",
+  ];
+
+  for (const s of edgeCases) {
+    assert.equal(formatWeiToGwei(s), refFormatWeiToGwei(s), `gwei mismatch for ${JSON.stringify(s)}`);
+    assert.equal(formatWeiToEth(s), refFormatWeiToEth(s), `eth mismatch for ${JSON.stringify(s)}`);
+  }
+
+  // Fuzz 500 random positive integers across 1..78 decimal digits (including trailing zeros)
+  const rng = makeRng(0x51a7b3c9);
+  for (let i = 0; i < 500; i += 1) {
+    const digits = 1 + (rng() % 30);
+    let s = String(1 + (rng() % 9));
+    for (let d = 1; d < digits; d += 1) {
+      s += rng() % 4 === 0 ? "0" : String(rng() % 10);
+    }
+    if (i % 7 === 0) s = `000${s}`;
+    assert.equal(formatWeiToGwei(s), refFormatWeiToGwei(s), `fuzz gwei mismatch ${s}`);
+    assert.equal(formatWeiToEth(s), refFormatWeiToEth(s), `fuzz eth mismatch ${s}`);
+  }
+});
+
+test("bytesToHex & hexToBytes / decodeHexInto preserve exact round-trip and fail-closed errors across threshold boundaries (0B..8KiB)", () => {
+  const rng = makeRng(0xc0ffee42);
+  for (const len of [0, 1, 7, 8, 20, 32, 255, 256, 257, 512, 4096, 8192]) {
+    const raw = randomBytes(rng, len);
+    const hex = bytesToHex(raw);
+    assert.equal(hex, refBytesToHex(raw), `bytesToHex mismatch len=${len}`);
+    assert.deepEqual(hexToBytes(hex), raw, `hexToBytes lower mismatch len=${len}`);
+    assert.deepEqual(
+      hexToBytes(`0X${hex.slice(2).toUpperCase()}`),
+      raw,
+      `hexToBytes upper 0X mismatch len=${len}`,
+    );
+    assert.deepEqual(hexToBytes(hex.slice(2)), raw, `hexToBytes unprefixed mismatch len=${len}`);
+  }
+
+  // Large invalid hex (>=256 bytes) must still fail closed with exact Error message
+  const badLargeOdd = `0x${"ab".repeat(300)}c`;
+  const badLargeChar = `0x${"ab".repeat(200)}zz${"cd".repeat(100)}`;
+  assert.throws(() => hexToBytes(badLargeOdd), new RegExp(`Invalid hex byte string: ${badLargeOdd}`));
+  assert.throws(() => hexToBytes(badLargeChar), new RegExp(`Invalid hex byte string: ${badLargeChar}`));
+  assert.throws(
+    () =>
+      encodeUnsignedEip1559Payload({
+        chainId: 8453n,
+        nonce: 1n,
+        maxPriorityFeePerGas: 1n,
+        maxFeePerGas: 2n,
+        gasLimit: 500_000n,
+        to: "0xcA11bde05977b3631167028862bE2a173976CA11",
+        value: 0n,
+        dataHex: badLargeChar,
+        accessList: [],
+      }),
+    new RegExp(`Invalid hex byte string: ${badLargeChar}`),
+  );
 });

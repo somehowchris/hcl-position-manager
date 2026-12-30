@@ -16,6 +16,10 @@ use hmac::{Hmac, Mac};
 use hpm_domain::Chain;
 use hpm_kernel::ConfirmationTier;
 use hpm_pool_state::{AddressBytes, B256Bytes};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::Serializer;
+use rkyv::ser::writer::Buffer;
+use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -281,6 +285,50 @@ pub struct ProtectionTriggerIntent {
     pub ipc_auth_hmac: [u8; 32],
 }
 
+impl ProtectionTriggerIntent {
+    /// Exact archived byte size of [`ProtectionTriggerIntent`] (`496` bytes).
+    pub const ARCHIVED_LEN: usize = size_of::<ArchivedProtectionTriggerIntent>();
+
+    /// Serializes this intent with `rkyv 0.8.18` directly into caller-provided `dst` with zero
+    /// heap allocations and zero `Arena` scratch space, returning the encoded byte slice.
+    ///
+    /// The encoded bytes are bit-for-bit identical to [`crate::ipc::rkyv_to_aligned_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if `rkyv` serialization fails.
+    pub fn encode_rkyv_into<'a>(
+        &self,
+        dst: &'a mut [u8; Self::ARCHIVED_LEN],
+    ) -> Result<&'a [u8], ExExCoreError> {
+        let mut serializer = Serializer::new(Buffer::from(dst.as_mut_slice()), (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("serialize ProtectionTriggerIntent: {err}"))
+        })?;
+        let written = serializer.into_writer().len();
+        dst.get(..written).ok_or_else(|| {
+            ExExCoreError::Bytecheck(
+                "serialized ProtectionTriggerIntent length exceeds ARCHIVED_LEN".to_owned(),
+            )
+        })
+    }
+
+    /// Serializes this intent into an exact-capacity 16-byte-aligned [`AlignedVec<16>`] without
+    /// allocating an `rkyv` `Arena` or performing buffer reallocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if `rkyv` serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        let mut serializer =
+            Serializer::new(AlignedVec::<16>::with_capacity(Self::ARCHIVED_LEN), (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("serialize ProtectionTriggerIntent: {err}"))
+        })?;
+        Ok(serializer.into_writer())
+    }
+}
+
 /// Authenticated reorg cancellation notice sent to the isolated `hpm-exec` guardian
 /// (`SPEC-14 §2.4`).
 ///
@@ -342,6 +390,28 @@ pub struct ProtectionIntentAck {
     pub tx_hash: Option<B256Bytes>,
     /// Concise human-readable status or rejection reason.
     pub detail: String,
+}
+
+impl ProtectionIntentAck {
+    /// Serializes this guardian acknowledgment into a pre-sized 16-byte-aligned
+    /// [`AlignedVec<16>`] without allocating an `rkyv` `Arena` (`ProtectionIntentAck` contains
+    /// only fixed fields and `detail: String`, requiring no scratch allocator).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if `rkyv` serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        // Out-of-line `String` payloads (> 8 bytes) precede the root struct, padded up to
+        // `align_of::<ArchivedProtectionIntentAck>()`, so `+ 16` headroom guarantees zero reallocs.
+        let cap = size_of::<ArchivedProtectionIntentAck>()
+            .saturating_add(self.detail.len())
+            .saturating_add(16);
+        let mut serializer = Serializer::new(AlignedVec::<16>::with_capacity(cap), (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("serialize ProtectionIntentAck: {err}"))
+        })?;
+        Ok(serializer.into_writer())
+    }
 }
 
 /// Validates minimum shared HMAC key length (`>= 32` bytes) and initializes `HmacSha256`.
@@ -885,6 +955,126 @@ mod tests {
             }
             let flip_err = verify_trigger_intent(&TEST_KEY, &bad, NOW, None).unwrap_err();
             proptest::prop_assert_eq!(flip_err.diag_code(), DiagCode::E9130);
+        }
+    }
+
+    #[test]
+    fn trigger_intent_zero_alloc_rkyv_matches_reference_across_options_enums_and_dirty_buffers() {
+        let tiers = [
+            GuardianConfirmationTier::Tier0UnconfirmedMempool,
+            GuardianConfirmationTier::Tier1SequencerPreconf,
+            GuardianConfirmationTier::Tier2CanonicalBlock,
+        ];
+        let custodies = [
+            GuardianCustodyTier::Tier0UnsignedWebhook,
+            GuardianCustodyTier::Tier1MakinaLeaf,
+            GuardianCustodyTier::Tier2SafePresigned,
+            GuardianCustodyTier::Tier2SafeModule,
+            GuardianCustodyTier::Tier2EoaGuardian,
+        ];
+        let modes = [
+            BundleConditioningMode::L1AtomicBackrun,
+            BundleConditioningMode::L1AtomicFrontrunIfPreserving,
+            BundleConditioningMode::L1PrivateStandaloneCredible,
+            BundleConditioningMode::L2SequencerPga,
+        ];
+
+        // Cover all 2^4 = 16 Option<T> combinations alongside every enum variant.
+        for mask in 0u8..16 {
+            let mut intent = sample_intent(
+                u64::from(mask).saturating_add(1),
+                NOW.saturating_add(MAX_GUARDIAN_INTENT_TTL_SECS),
+            );
+            intent.overlay_pin.preconf_index = ((mask & 1) != 0).then_some(7);
+            intent.overlay_pin.effective_timestamp_ms =
+                ((mask & 2) != 0).then_some(NOW.saturating_mul(1_000).saturating_add(250));
+            intent.threat_tx_hash = ((mask & 4) != 0).then_some(B256Bytes([0x5A; 32]));
+            intent.replacement_uuid = ((mask & 8) != 0).then_some([0xA5; 16]);
+            intent.confirmation_tier = tiers
+                .get(usize::from(mask) % tiers.len())
+                .copied()
+                .expect("tier index in bounds");
+            intent.custody_tier = custodies
+                .get(usize::from(mask) % custodies.len())
+                .copied()
+                .expect("custody index in bounds");
+            intent.bundle_conditioning = modes
+                .get(usize::from(mask) % modes.len())
+                .copied()
+                .expect("mode index in bounds");
+            sign_trigger_intent(&TEST_KEY, &mut intent).expect("sign intent");
+
+            let reference = rkyv_to_aligned_bytes(&intent).expect("ref encode");
+            assert_eq!(reference.len(), ProtectionTriggerIntent::ARCHIVED_LEN);
+
+            let aligned = intent.to_rkyv_bytes().expect("to_rkyv_bytes");
+            assert_eq!(aligned.as_slice(), reference.as_slice());
+
+            // Pre-fill stack buffer with 0xFF to prove zero stale-byte leakage in padding/None slots.
+            let mut dirty_buf = [0xFFu8; ProtectionTriggerIntent::ARCHIVED_LEN];
+            let encoded = intent
+                .encode_rkyv_into(&mut dirty_buf)
+                .expect("encode_rkyv_into dirty");
+            assert_eq!(encoded, reference.as_slice());
+
+            // Also verify writing through an unaligned byte offset (offset +1).
+            let mut unaligned_storage = [0xAAu8; ProtectionTriggerIntent::ARCHIVED_LEN + 1];
+            let unaligned_arr: &mut [u8; ProtectionTriggerIntent::ARCHIVED_LEN] = unaligned_storage
+                .get_mut(1..)
+                .expect("unaligned slice")
+                .try_into()
+                .expect("exact unaligned array slice");
+            let unaligned_encoded = intent
+                .encode_rkyv_into(unaligned_arr)
+                .expect("encode_rkyv_into unaligned");
+            assert_eq!(unaligned_encoded, reference.as_slice());
+
+            let decoded: ProtectionTriggerIntent =
+                deserialize_rkyv_payload(&aligned).expect("roundtrip decode");
+            assert_eq!(decoded, intent);
+        }
+    }
+
+    #[test]
+    fn intent_ack_zero_arena_rkyv_matches_reference_across_detail_lengths_and_variants() {
+        let statuses = [
+            GuardianIntentStatus::Accepted,
+            GuardianIntentStatus::Submitted,
+            GuardianIntentStatus::Cancelled,
+            GuardianIntentStatus::RejectedAuth,
+            GuardianIntentStatus::RejectedExpired,
+            GuardianIntentStatus::RejectedReplay,
+            GuardianIntentStatus::RejectedGateFailed,
+            GuardianIntentStatus::RejectedReorged,
+        ];
+        let long_detail = "guardian-rejection-".repeat(220);
+        let details = [
+            "",
+            "ok",
+            "1234567",
+            "12345678",
+            "123456789",
+            "submitted via base sequencer pga rail",
+            "utf8-✓-🚀-boundary-check",
+            long_detail.as_str(),
+        ];
+
+        for (idx, (&status, &detail)) in statuses.iter().zip(details.iter()).enumerate() {
+            let ack = ProtectionIntentAck {
+                intent_seq: u64::try_from(idx).unwrap_or(0).saturating_add(1),
+                chain_id: Chain::Base.chain_id().0,
+                status,
+                diag_code: ((idx & 1) != 0).then_some(9130),
+                tx_hash: ((idx & 2) != 0).then_some(B256Bytes([0xEE; 32])),
+                detail: detail.to_owned(),
+            };
+            let reference = rkyv_to_aligned_bytes(&ack).expect("ref ack encode");
+            let fast = ack.to_rkyv_bytes().expect("fast ack encode");
+            assert_eq!(fast.as_slice(), reference.as_slice());
+
+            let decoded: ProtectionIntentAck =
+                deserialize_rkyv_payload(&fast).expect("roundtrip ack decode");
+            assert_eq!(decoded, ack);
         }
     }
 }

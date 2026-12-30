@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use alloy_primitives::{Address, B256, keccak256};
 use hpm_domain::{BlockRef, Chain, DiagCode, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_indexer::{
-    DeltaSyncConfig, DeltaSyncEngine, IndexerError, IndexerStore, ReversibleAuxiliaryDelta,
+    DeltaSyncConfig, DeltaSyncEngine, IndexerError, IndexerStore, NonLogRefreshMode,
+    ReversibleAuxiliaryDelta,
 };
 use hpm_pool_state::{
     AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr,
@@ -224,12 +226,21 @@ fn respond(request: &Value, head: u64, fork_after: u64) -> Value {
 
 /// A node at `head` whose chain left the journaled one after `fork_after`; no block has logs.
 async fn forked_node(head: u64, fork_after: u64) -> Result<ErpcClient, String> {
+    rpc_node(move |request| Some(respond(request, head, fork_after))).await
+}
+
+/// Returning `None` drops the connection without sending a response.
+async fn rpc_node(
+    respond: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+) -> Result<ErpcClient, String> {
+    let respond = Arc::new(respond);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let respond = Arc::clone(&respond);
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let body = loop {
@@ -243,9 +254,16 @@ async fn forked_node(head: u64, fork_after: u64) -> Result<ErpcClient, String> {
                     }
                 };
                 let answer = body.as_array().map_or_else(
-                    || respond(&body, head, fork_after),
-                    |batch| batch.iter().map(|r| respond(r, head, fork_after)).collect(),
+                    || respond(&body),
+                    |batch| {
+                        batch
+                            .iter()
+                            .map(&*respond)
+                            .collect::<Option<Vec<_>>>()
+                            .map(Value::Array)
+                    },
                 );
+                let Some(answer) = answer else { return };
                 let answer = answer.to_string();
                 let http = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -273,6 +291,121 @@ fn config(max_reorg_depth: u64) -> DeltaSyncConfig {
 }
 
 #[tokio::test]
+async fn canonical_tip_seeds_the_journal_and_reuses_the_verified_snapshot() {
+    let store = IndexerStore::open_in_memory().unwrap();
+    let active = store
+        .set_active_snapshot_in_memory(CHAIN, snapshot_at(START).unwrap())
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let node = rpc_node(move |request| {
+        assert_eq!(request.get("method")?, "eth_getBlockByNumber");
+        assert_eq!(request.pointer("/params/0")?, &format!("{START:#x}"));
+        observed.fetch_add(1, Ordering::Relaxed);
+        Some(respond(request, START, u64::MAX))
+    })
+    .await
+    .unwrap();
+    let engine = DeltaSyncEngine::new(&node, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly);
+
+    for target in [START, START, START - 1] {
+        let report = engine.sync_to_block(CHAIN, target).await.unwrap();
+        assert!(Arc::ptr_eq(&active, &report.snapshot));
+        assert!(Arc::ptr_eq(&active, &store.active_snapshot(CHAIN).unwrap()));
+        assert_eq!(report.synced_from_block, START);
+        assert_eq!(report.synced_to_block, START);
+        assert_eq!(report.blocks_applied, 0);
+        assert_eq!(report.logs_processed, 0);
+        assert_eq!(report.uni_v2_updates, 0);
+        assert_eq!(report.clmm_updates, 0);
+        assert_eq!(report.auxiliary_pool_updates, 0);
+        assert_eq!(report.factory_pool_creations, []);
+        assert!(report.reorg_recovery.is_none());
+        assert!(report.published_snapshot_path.is_none());
+        let seeded = store.journal().latest_block(CHAIN).unwrap().unwrap();
+        assert_eq!(seeded.block_hash, active.header.block_hash);
+        assert!(
+            store
+                .journal()
+                .aux_delta_bytes(CHAIN, START)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn same_tip_reconciles_pending_deltas_and_rejects_an_orphaned_baseline() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let (base, _) = store
+        .publish_snapshot(CHAIN, snapshot_at(START).unwrap())
+        .unwrap();
+    let tip = START + 1;
+    append(&store, START, tip).unwrap();
+    let node = forked_node(tip, u64::MAX).await.unwrap();
+    let engine = DeltaSyncEngine::new(&node, &store, DeltaSyncConfig::default());
+    let report = engine.sync_to_block(CHAIN, tip).await.unwrap();
+    assert_eq!(report.blocks_applied, 0);
+    assert_eq!(report.snapshot.uni_v2.reserve0, [u128::from(tip)]);
+    assert_eq!(base.uni_v2.reserve0, [u128::from(START)]);
+    assert!(Arc::ptr_eq(
+        &report.snapshot,
+        &store.active_snapshot(CHAIN).unwrap()
+    ));
+
+    let mut orphan = snapshot_at(tip).unwrap();
+    orphan.header.block_hash = B256Bytes::from(hash(tip, START));
+    let _ = store.set_active_snapshot_in_memory(CHAIN, orphan).unwrap();
+    assert!(refused(&engine.sync_to_block(CHAIN, tip).await));
+}
+
+#[tokio::test]
+async fn same_tip_still_publishes_if_a_writer_replaces_the_snapshot_during_the_rpc() {
+    let store = Arc::new(IndexerStore::open_in_memory().unwrap());
+    let active = store
+        .set_active_snapshot_in_memory(CHAIN, snapshot_at(START).unwrap())
+        .unwrap();
+    let writer = Arc::clone(&store);
+    let node = rpc_node(move |request| {
+        let mut replacement = snapshot_at(START).unwrap();
+        replacement.uni_v2.reserve0.fill(42);
+        let _ = writer
+            .set_active_snapshot_in_memory(CHAIN, replacement)
+            .unwrap();
+        Some(respond(request, START, u64::MAX))
+    })
+    .await
+    .unwrap();
+    let engine = DeltaSyncEngine::new(&node, &store, DeltaSyncConfig::default());
+    let report = engine.sync_to_block(CHAIN, START).await.unwrap();
+    assert_eq!(report.snapshot.uni_v2.reserve0, active.uni_v2.reserve0);
+    assert!(Arc::ptr_eq(
+        &report.snapshot,
+        &store.active_snapshot(CHAIN).unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn same_tip_propagates_a_dropped_header_connection_without_publishing() {
+    let store = IndexerStore::open_in_memory().unwrap();
+    let active = store
+        .set_active_snapshot_in_memory(CHAIN, snapshot_at(START).unwrap())
+        .unwrap();
+    let node = rpc_node(|_| None).await.unwrap();
+    let engine = DeltaSyncEngine::new(&node, &store, DeltaSyncConfig::default());
+    assert!(matches!(
+        engine.sync_to_block(CHAIN, START).await,
+        Err(IndexerError::Rpc(_))
+    ));
+    assert!(Arc::ptr_eq(&active, &store.active_snapshot(CHAIN).unwrap()));
+    let seeded = store.journal().latest_block(CHAIN).unwrap().unwrap();
+    assert_eq!(seeded.block_hash, active.header.block_hash);
+}
+
+#[tokio::test]
 async fn reorgs_recover_up_to_the_limit_and_fail_closed_past_it() {
     let tip = START + 400;
     let default_depth = DeltaSyncConfig::default().max_reorg_depth;
@@ -291,6 +424,7 @@ async fn reorgs_recover_up_to_the_limit_and_fail_closed_past_it() {
         let ancestor = tip - reorg;
         let node = forked_node(tip, ancestor).await.unwrap();
         let engine = DeltaSyncEngine::new(&node, &store, config(max_depth));
+        let original = store.active_snapshot(CHAIN).unwrap();
         let result = engine.sync_to_head(CHAIN).await;
         if recovers {
             let report = result.unwrap();
@@ -298,6 +432,12 @@ async fn reorgs_recover_up_to_the_limit_and_fail_closed_past_it() {
             assert_eq!(recovery.common_ancestor_block, ancestor);
             // The new fork has no swaps, so the pool stays at the ancestor's reserve.
             let snapshot = report.snapshot;
+            assert!(!Arc::ptr_eq(&original, &snapshot));
+            assert_eq!(original.uni_v2.reserve0, [u128::from(tip)]);
+            assert!(Arc::ptr_eq(
+                &snapshot,
+                &store.active_snapshot(CHAIN).unwrap()
+            ));
             assert_eq!(
                 snapshot.uni_v2.reserve0.first(),
                 Some(&u128::from(ancestor))
@@ -340,6 +480,15 @@ async fn two_deepest_reorgs_back_to_back_recover() {
         let node = forked_node(ancestor, ancestor).await.unwrap();
         let engine = DeltaSyncEngine::new(&node, &store, config(depth));
         let report = engine.sync_to_head(CHAIN).await.unwrap();
+        assert_eq!(report.blocks_applied, 0);
+        assert_eq!(
+            report.reorg_recovery.unwrap().common_ancestor_block,
+            ancestor
+        );
+        assert!(Arc::ptr_eq(
+            &report.snapshot,
+            &store.active_snapshot(CHAIN).unwrap()
+        ));
         assert_eq!(report.snapshot.header.block_number, ancestor);
         assert_eq!(
             report.snapshot.uni_v2.reserve0.first(),

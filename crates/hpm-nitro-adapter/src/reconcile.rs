@@ -8,6 +8,7 @@
 
 use core::cmp::Ordering as CmpOrdering;
 use core::fmt;
+use core::hash::{BuildHasherDefault, Hasher};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
@@ -65,6 +66,10 @@ pub const DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE: usize = 100;
 /// Maximum concurrent JSON-RPC batch array POSTs issued for multi-chunk prefetch or raw-tx backfill.
 const NITRO_RPC_BATCH_MAX_CONCURRENCY: usize = 16;
 
+/// Maximum concurrent full-block reconciliations issued during multi-block forward catch-up or
+/// deep reorg ancestry walks after cryptographic header-chain pre-discovery.
+const NITRO_RECONCILE_MAX_CONCURRENCY: usize = 16;
+
 /// Maximum concurrent individual JSON-RPC requests used when an endpoint rejects batch arrays
 /// or when isolating per-item errors after a failed mixed-state batch.
 const NITRO_RPC_FALLBACK_MAX_CONCURRENCY: usize = 16;
@@ -74,6 +79,121 @@ pub const STYLUS_WASM_PREFIX: [u8; 3] = [0xEF, 0xF0, 0x00];
 
 /// Canonical `ArbOS` internal state storage account (`0xA4B05FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF`).
 pub const ARBOS_STATE_ADDRESS: Address = address!("0xA4B05FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+
+const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast deterministic non-cryptographic hasher for internal fixed-width EVM keys (`Address`,
+/// `B256`, `(Address, U256)`, `u64`), avoiding `SipHash` overhead during block reconciliation.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    #[inline]
+    const fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_HASH_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks8, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks8 {
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+        }
+        let (chunks4, tail) = rem.as_chunks::<4>();
+        for &chunk in chunks4 {
+            self.add_to_hash(u64::from(u32::from_ne_bytes(chunk)));
+        }
+        for &byte in tail {
+            self.add_to_hash(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+/// Single-word hashed wrapper for [`Address`] keys inside internal [`FxHashMap`] tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastAddressKey(Address);
+
+impl core::hash::Hash for FastAddressKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let [
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            a8,
+            a9,
+            a10,
+            a11,
+            a12,
+            a13,
+            a14,
+            a15,
+            a16,
+            a17,
+            a18,
+            a19,
+        ] = self.0.0.0;
+        let lo = u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+        let hi = u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15]);
+        let tail = u64::from(u32::from_ne_bytes([a16, a17, a18, a19]));
+        state.write_u64(lo.rotate_left(5) ^ hi ^ tail.rotate_left(13));
+    }
+}
+
+/// Single-word hashed wrapper for [`U256`] storage slot keys inside internal [`FxHashMap`] tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastU256Key(U256);
+
+impl core::hash::Hash for FastU256Key {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let &[l0, l1, l2, l3] = self.0.as_limbs();
+        state.write_u64(l0 ^ l1.rotate_left(7) ^ l2.rotate_left(17) ^ l3.rotate_left(29));
+    }
+}
 
 /// Permanently banned third-party indexer, explorer, and simulation vendor host patterns (`ADR-001`).
 const BANNED_HOST_PATTERNS: [&str; 16] = [
@@ -582,6 +702,51 @@ impl NitroRpcClient {
             .await
     }
 
+    async fn get_block_headers_by_number_batch(
+        &self,
+        numbers: &[u64],
+    ) -> Option<Vec<Option<NitroRpcBlockHeader>>> {
+        if numbers.is_empty() {
+            return Some(Vec::new());
+        }
+        if !self.inner.batch_supported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(numbers.len());
+        for chunk in numbers.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
+            let mut entries = Vec::with_capacity(chunk.len());
+            for &num in chunk {
+                let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                entries.push(JsonRpcBatchEntry {
+                    jsonrpc: "2.0",
+                    id,
+                    method: "eth_getBlockByNumber",
+                    params: JsonRpcBatchParams::BlockHeaderByNumber(
+                        HexBlockNumberParam(num),
+                        false,
+                    ),
+                });
+            }
+            let BatchRpcOutcome::Responses(results) = self
+                .rpc_batch_raw("eth_getBlockByNumber", &entries)
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            for res in results {
+                let val = res.ok()?;
+                if val.is_null() {
+                    out.push(None);
+                } else {
+                    let header: NitroRpcBlockHeader = serde_json::from_value(val).ok()?;
+                    out.push(Some(header));
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Fetches all transaction receipts for `block_hash` via `eth_getBlockReceipts(block_hash)`.
     ///
     /// # Errors
@@ -616,6 +781,24 @@ impl NitroRpcClient {
             tracer_config: PrestateTracerConfig { diff_mode: true },
         };
         let maybe_traces: Option<Vec<PrestateTxTraceEntry>> = self
+            .rpc_call("debug_traceBlockByHash", &(hash_hex, tracer_opts))
+            .await?;
+        maybe_traces.ok_or_else(|| NitroAdapterError::RpcTransport {
+            method: "debug_traceBlockByHash",
+            detail: format!("prestate trace for block {block_hash:#x} returned null"),
+        })
+    }
+
+    async fn debug_trace_block_prestate_streamed(
+        &self,
+        block_hash: B256,
+    ) -> Result<StreamedPrestateBlock, NitroAdapterError> {
+        let hash_hex = format!("{block_hash:#x}");
+        let tracer_opts = PrestateTracerOptions {
+            tracer: "prestateTracer",
+            tracer_config: PrestateTracerConfig { diff_mode: true },
+        };
+        let maybe_traces: Option<StreamedPrestateBlock> = self
             .rpc_call("debug_traceBlockByHash", &(hash_hex, tracer_opts))
             .await?;
         maybe_traces.ok_or_else(|| NitroAdapterError::RpcTransport {
@@ -772,28 +955,28 @@ impl NitroRpcClient {
                 method: method_label,
                 detail: format!("failed to read JSON-RPC batch response body: {err}"),
             })?;
-        let parsed: serde_json::Value =
+        let parsed: BatchResponseWire =
             serde_json::from_slice(&body).map_err(|err| NitroAdapterError::RpcTransport {
                 method: method_label,
                 detail: format!("failed to parse JSON-RPC batch response: {err}"),
             })?;
-        self.decode_batch_response_value(method_label, requests, parsed)
+        self.decode_batch_response_wire(method_label, requests, parsed)
     }
 
-    fn decode_batch_response_value(
+    fn decode_batch_response_wire(
         &self,
         method_label: &'static str,
         requests: &[JsonRpcBatchEntry<'_>],
-        parsed: serde_json::Value,
+        parsed: BatchResponseWire,
     ) -> Result<BatchRpcOutcome, NitroAdapterError> {
         let items = match parsed {
-            serde_json::Value::Array(arr) => arr,
-            serde_json::Value::Object(_) => {
+            BatchResponseWire::Array(arr) => arr,
+            BatchResponseWire::Object => {
                 // Single JSON object returned for a batch array -> server rejects JSON-RPC arrays.
                 self.inner.batch_supported.store(false, Ordering::Relaxed);
                 return Ok(BatchRpcOutcome::Unsupported);
             }
-            _ => {
+            BatchResponseWire::Other => {
                 return Err(NitroAdapterError::RpcTransport {
                     method: method_label,
                     detail: "unexpected non-array JSON-RPC batch response".to_owned(),
@@ -805,31 +988,36 @@ impl NitroRpcClient {
             if items.len() == 1
                 && items
                     .first()
-                    .and_then(|v| v.get("error"))
-                    .and_then(|e| e.get("code"))
-                    .and_then(serde_json::Value::as_i64)
-                    == Some(-32600)
+                    .and_then(|item| item.error.as_ref())
+                    .is_some_and(|err| err.code == -32600)
             {
                 self.inner.batch_supported.store(false, Ordering::Relaxed);
             }
             return Ok(BatchRpcOutcome::Unsupported);
         }
 
-        let mut id_to_pos: HashMap<u64, usize> = HashMap::with_capacity(requests.len());
+        // Fast path: most JSON-RPC servers return batch responses in exact request order.
+        let in_order = items
+            .iter()
+            .zip(requests.iter())
+            .all(|(item, req)| item.id == Some(req.id));
+        if in_order {
+            let mut results = Vec::with_capacity(items.len());
+            for (item, req) in items.into_iter().zip(requests.iter()) {
+                results.push(resolve_batch_item(req.method, item));
+            }
+            return Ok(BatchRpcOutcome::Responses(results));
+        }
+
+        let mut id_to_pos: FxHashMap<u64, usize> =
+            FxHashMap::with_capacity_and_hasher(requests.len(), FxBuildHasher::default());
         for (pos, req) in requests.iter().enumerate() {
             id_to_pos.insert(req.id, pos);
         }
 
         let mut ordered: Vec<Option<Result<serde_json::Value, NitroAdapterError>>> =
             (0..requests.len()).map(|_| None).collect();
-        for raw_item in items {
-            let item: JsonRpcBatchResponseItem =
-                serde_json::from_value(raw_item).map_err(|err| {
-                    NitroAdapterError::RpcTransport {
-                        method: method_label,
-                        detail: format!("failed to parse JSON-RPC batch response entry: {err}"),
-                    }
-                })?;
+        for item in items {
             let Some(resp_id) = item.id else {
                 return Ok(BatchRpcOutcome::Unsupported);
             };
@@ -840,19 +1028,7 @@ impl NitroRpcClient {
                 });
             };
             let item_method = requests.get(pos).map_or(method_label, |req| req.method);
-            let outcome = if let Some(rpc_err) = item.error {
-                Err(NitroAdapterError::RpcTransport {
-                    method: item_method,
-                    detail: format!("JSON-RPC error {}: {}", rpc_err.code, rpc_err.message),
-                })
-            } else if let Some(val) = item.result {
-                Ok(val)
-            } else {
-                Err(NitroAdapterError::RpcTransport {
-                    method: item_method,
-                    detail: "JSON-RPC response missing both result and error".to_owned(),
-                })
-            };
+            let outcome = resolve_batch_item(item_method, item);
             let Some(slot) = ordered.get_mut(pos) else {
                 return Err(NitroAdapterError::RpcTransport {
                     method: method_label,
@@ -1500,6 +1676,25 @@ impl NitroRpcClient {
     }
 }
 
+fn resolve_batch_item(
+    item_method: &'static str,
+    item: JsonRpcBatchResponseItem,
+) -> Result<serde_json::Value, NitroAdapterError> {
+    if let Some(rpc_err) = item.error {
+        Err(NitroAdapterError::RpcTransport {
+            method: item_method,
+            detail: format!("JSON-RPC error {}: {}", rpc_err.code, rpc_err.message),
+        })
+    } else if let Some(val) = item.result {
+        Ok(val)
+    } else {
+        Err(NitroAdapterError::RpcTransport {
+            method: item_method,
+            detail: "JSON-RPC response missing both result and error".to_owned(),
+        })
+    }
+}
+
 fn decode_raw_tx_batch_chunk(
     chunk: &[B256],
     results: Vec<Result<serde_json::Value, NitroAdapterError>>,
@@ -1507,11 +1702,36 @@ fn decode_raw_tx_batch_chunk(
 ) -> Result<(), NitroAdapterError> {
     for (&tx_hash, res) in chunk.iter().zip(results) {
         let val = res?;
-        let raw_opt: Option<Bytes> =
-            serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
-                method: "eth_getRawTransactionByHash",
-                detail: format!("failed to parse eth_getRawTransactionByHash result: {err}"),
-            })?;
+        let raw_opt: Option<Bytes> = match val {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(ref s) => {
+                if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(Bytes::from(
+                        alloy_primitives::hex::decode(hex_body).map_err(|err| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getRawTransactionByHash",
+                                detail: format!(
+                                    "failed to parse eth_getRawTransactionByHash result: {err}"
+                                ),
+                            }
+                        })?,
+                    ))
+                } else {
+                    serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
+                        method: "eth_getRawTransactionByHash",
+                        detail: format!(
+                            "failed to parse eth_getRawTransactionByHash result: {err}"
+                        ),
+                    })?
+                }
+            }
+            other => {
+                serde_json::from_value(other).map_err(|err| NitroAdapterError::RpcTransport {
+                    method: "eth_getRawTransactionByHash",
+                    detail: format!("failed to parse eth_getRawTransactionByHash result: {err}"),
+                })?
+            }
+        };
         out.push(verify_raw_transaction_bytes(tx_hash, raw_opt)?);
     }
     Ok(())
@@ -1643,7 +1863,8 @@ fn apply_prefetch_batch_results(
 }
 
 fn dedup_copy_slice<T: Copy + Eq + core::hash::Hash>(items: &[T]) -> Vec<T> {
-    let mut seen: HashSet<T> = HashSet::with_capacity(items.len());
+    let mut seen: FxHashSet<T> =
+        FxHashSet::with_capacity_and_hasher(items.len(), FxBuildHasher::default());
     let mut out: Vec<T> = Vec::with_capacity(items.len());
     for &item in items {
         if seen.insert(item) {
@@ -1672,30 +1893,74 @@ fn decode_batch_u256(
     method: &'static str,
     val: serde_json::Value,
 ) -> Result<U256, NitroAdapterError> {
-    let raw: HexU256 =
-        serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
-            method,
-            detail: format!("failed to parse {method} U256 result: {err}"),
-        })?;
-    Ok(raw.0)
+    match val {
+        serde_json::Value::String(ref s) => {
+            parse_u256_str(s).map_err(|err| NitroAdapterError::RpcTransport {
+                method,
+                detail: format!("failed to parse {method} U256 result: {err}"),
+            })
+        }
+        serde_json::Value::Number(ref n) => {
+            n.as_u64()
+                .map(U256::from)
+                .ok_or_else(|| NitroAdapterError::RpcTransport {
+                    method,
+                    detail: format!("failed to parse {method} U256 result: invalid integer {n}"),
+                })
+        }
+        other => {
+            let raw: HexU256 =
+                serde_json::from_value(other).map_err(|err| NitroAdapterError::RpcTransport {
+                    method,
+                    detail: format!("failed to parse {method} U256 result: {err}"),
+                })?;
+            Ok(raw.0)
+        }
+    }
 }
 
 fn decode_batch_u64(
     method: &'static str,
     val: serde_json::Value,
 ) -> Result<u64, NitroAdapterError> {
-    let raw: HexU64 =
-        serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
-            method,
-            detail: format!("failed to parse {method} u64 result: {err}"),
-        })?;
-    Ok(raw.0)
+    match val {
+        serde_json::Value::String(ref s) => {
+            parse_u64_hex_or_dec(s).map_err(|err| NitroAdapterError::RpcTransport {
+                method,
+                detail: format!("failed to parse {method} u64 result: {err}"),
+            })
+        }
+        serde_json::Value::Number(ref n) => {
+            n.as_u64().ok_or_else(|| NitroAdapterError::RpcTransport {
+                method,
+                detail: format!("failed to parse {method} u64 result: invalid integer {n}"),
+            })
+        }
+        other => {
+            let raw: HexU64 =
+                serde_json::from_value(other).map_err(|err| NitroAdapterError::RpcTransport {
+                    method,
+                    detail: format!("failed to parse {method} u64 result: {err}"),
+                })?;
+            Ok(raw.0)
+        }
+    }
 }
 
 fn decode_batch_bytes(
     method: &'static str,
     val: serde_json::Value,
 ) -> Result<Bytes, NitroAdapterError> {
+    if let serde_json::Value::String(ref s) = val
+        && let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+    {
+        return alloy_primitives::hex::decode(hex_body)
+            .map(Bytes::from)
+            .map_err(|err| NitroAdapterError::RpcTransport {
+                method,
+                detail: format!("failed to parse {method} bytes result: {err}"),
+            });
+    }
     serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
         method,
         detail: format!("failed to parse {method} bytes result: {err}"),
@@ -1733,12 +1998,116 @@ struct JsonRpcBatchEntry<'a> {
     params: JsonRpcBatchParams<'a>,
 }
 
+struct HexBlockNumberParam(u64);
+
+impl Serialize for HexBlockNumberParam {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if self.0 == 0 {
+            return serializer.serialize_str("0x0");
+        }
+        let mut buf = [0u8; 18];
+        let mut pos = buf.len();
+        let mut n = self.0;
+        while n > 0 {
+            pos = pos.saturating_sub(1);
+            let nib = usize::try_from(n & 0x0f).unwrap_or(0);
+            if let (Some(slot), Some(&ch)) = (buf.get_mut(pos), HEX.get(nib)) {
+                *slot = ch;
+            }
+            n >>= 4;
+        }
+        pos = pos.saturating_sub(2);
+        if let Some(prefix) = buf.get_mut(pos..pos.saturating_add(2)) {
+            prefix.copy_from_slice(b"0x");
+        }
+        let hex_str = buf
+            .get(pos..)
+            .and_then(|slice| core::str::from_utf8(slice).ok())
+            .unwrap_or("0x0");
+        serializer.serialize_str(hex_str)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum JsonRpcBatchParams<'a> {
     AccountPinned(Address, &'a Eip1898BlockHashParam),
     StoragePinned(Address, B256, &'a Eip1898BlockHashParam),
     SingleHash([B256; 1]),
+    BlockHeaderByNumber(HexBlockNumberParam, bool),
+}
+
+enum BatchResponseWire {
+    Array(Vec<JsonRpcBatchResponseItem>),
+    Object,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for BatchResponseWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BatchResponseWireVisitor;
+
+        impl<'de> de::Visitor<'de> for BatchResponseWireVisitor {
+            type Value = BatchResponseWire;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("JSON-RPC batch response array or error object")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<JsonRpcBatchResponseItem>()? {
+                    items.push(item);
+                }
+                Ok(BatchResponseWire::Array(items))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(BatchResponseWire::Object)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BatchResponseWire::Other)
+            }
+        }
+
+        deserializer.deserialize_any(BatchResponseWireVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1777,6 +2146,7 @@ struct JsonRpcResponse<R> {
 #[derive(Deserialize)]
 struct JsonRpcErrorBody {
     code: i64,
+    #[serde(default)]
     message: String,
 }
 
@@ -2268,10 +2638,11 @@ struct AccountAccumulator {
     prev_codehash: Option<B256>,
     next_codehash: Option<B256>,
     stylus_bytecode_len: Option<usize>,
+    slots: FxHashMap<FastU256Key, SlotAccumulator>,
 }
 
 impl AccountAccumulator {
-    const fn new(lifecycle: AccountLifecycle) -> Self {
+    fn new(lifecycle: AccountLifecycle) -> Self {
         Self {
             lifecycle,
             header_mutated: false,
@@ -2282,6 +2653,7 @@ impl AccountAccumulator {
             prev_codehash: None,
             next_codehash: None,
             stylus_bytecode_len: None,
+            slots: FxHashMap::default(),
         }
     }
 
@@ -2294,6 +2666,688 @@ impl AccountAccumulator {
 struct SlotAccumulator {
     prev_value: U256,
     next_value: U256,
+}
+
+#[derive(Debug)]
+struct StreamedTxMeta {
+    tx_hash: Option<B256>,
+    error: Option<String>,
+    has_result: bool,
+}
+
+#[derive(Debug)]
+struct ScratchAccount {
+    balance: Option<U256>,
+    nonce: Option<u64>,
+    code: Option<Bytes>,
+    storage_start: usize,
+    storage_len: usize,
+}
+
+#[derive(Default)]
+struct StreamedTxScratch {
+    pre_accounts: FxHashMap<FastAddressKey, ScratchAccount>,
+    post_accounts: FxHashMap<FastAddressKey, ScratchAccount>,
+    pre_storage: Vec<(U256, U256)>,
+    post_storage: Vec<(U256, U256)>,
+    pre_slot_map: FxHashMap<FastU256Key, U256>,
+    post_slot_map: FxHashMap<FastU256Key, U256>,
+}
+
+impl StreamedTxScratch {
+    fn clear_tx(&mut self) {
+        self.pre_accounts.clear();
+        self.post_accounts.clear();
+        self.pre_storage.clear();
+        self.post_storage.clear();
+    }
+}
+
+struct StreamedPrestateBlock {
+    tx_meta: Vec<StreamedTxMeta>,
+    accounts: FxHashMap<FastAddressKey, AccountAccumulator>,
+    deployed_codes: FxHashMap<B256, Bytes>,
+    arbos_touched: SmallVec<[Address; 4]>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum StreamAccountField {
+    Balance,
+    Nonce,
+    Code,
+    Storage,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum StreamFrameField {
+    Pre,
+    Post,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum StreamTxEntryField {
+    #[serde(rename = "txHash")]
+    TxHash,
+    #[serde(rename = "error")]
+    Error,
+    #[serde(rename = "result")]
+    Result,
+    #[serde(other)]
+    Other,
+}
+
+struct ScratchAccountSeed<'a> {
+    storage_buf: &'a mut Vec<(U256, U256)>,
+}
+
+impl<'de> de::DeserializeSeed<'de> for ScratchAccountSeed<'_> {
+    type Value = ScratchAccount;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ScratchAccountVisitor<'a> {
+            storage_buf: &'a mut Vec<(U256, U256)>,
+        }
+
+        impl<'de> de::Visitor<'de> for ScratchAccountVisitor<'_> {
+            type Value = ScratchAccount;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("prestateTracer account state object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut balance: Option<U256> = None;
+                let mut nonce: Option<u64> = None;
+                let mut code: Option<Bytes> = None;
+                let mut storage_start = self.storage_buf.len();
+                let mut storage_len = 0usize;
+
+                while let Some(key) = map.next_key::<StreamAccountField>()? {
+                    match key {
+                        StreamAccountField::Balance => {
+                            balance = map.next_value::<Option<HexU256>>()?.map(|v| v.0);
+                        }
+                        StreamAccountField::Nonce => {
+                            nonce = map.next_value::<Option<HexU64>>()?.map(|v| v.0);
+                        }
+                        StreamAccountField::Code => {
+                            code = map.next_value::<Option<Bytes>>()?;
+                        }
+                        StreamAccountField::Storage => {
+                            storage_start = self.storage_buf.len();
+                            map.next_value_seed(ScratchStorageOptSeed {
+                                storage_buf: self.storage_buf,
+                            })?;
+                            storage_len = self.storage_buf.len().saturating_sub(storage_start);
+                        }
+                        StreamAccountField::Other => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ScratchAccount {
+                    balance,
+                    nonce,
+                    code,
+                    storage_start,
+                    storage_len,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ScratchAccountVisitor {
+            storage_buf: self.storage_buf,
+        })
+    }
+}
+
+struct ScratchStorageOptSeed<'a> {
+    storage_buf: &'a mut Vec<(U256, U256)>,
+}
+
+impl<'de> de::DeserializeSeed<'de> for ScratchStorageOptSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ScratchStorageOptVisitor<'a> {
+            storage_buf: &'a mut Vec<(U256, U256)>,
+        }
+
+        impl<'de> de::Visitor<'de> for ScratchStorageOptVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("optional map of storage slots to values")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, deserializer: D2) -> Result<(), D2::Error> {
+                deserializer.deserialize_map(self)
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+                while let Some((k, v)) = map.next_entry::<HexU256, HexU256>()? {
+                    self.storage_buf.push((k.0, v.0));
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_option(ScratchStorageOptVisitor {
+            storage_buf: self.storage_buf,
+        })
+    }
+}
+
+struct ScratchAccountMapSeed<'a> {
+    accounts: &'a mut FxHashMap<FastAddressKey, ScratchAccount>,
+    storage_buf: &'a mut Vec<(U256, U256)>,
+}
+
+impl<'de> de::DeserializeSeed<'de> for ScratchAccountMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ScratchAccountMapVisitor<'a> {
+            accounts: &'a mut FxHashMap<FastAddressKey, ScratchAccount>,
+            storage_buf: &'a mut Vec<(U256, U256)>,
+        }
+
+        impl<'de> de::Visitor<'de> for ScratchAccountMapVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("prestateTracer address-to-account map")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, deserializer: D2) -> Result<(), D2::Error> {
+                deserializer.deserialize_map(self)
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+                while let Some(addr) = map.next_key::<Address>()? {
+                    let acct = map.next_value_seed(ScratchAccountSeed {
+                        storage_buf: self.storage_buf,
+                    })?;
+                    self.accounts.insert(FastAddressKey(addr), acct);
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_option(ScratchAccountMapVisitor {
+            accounts: self.accounts,
+            storage_buf: self.storage_buf,
+        })
+    }
+}
+
+struct StreamedDiffFrameOptSeed<'a> {
+    scratch: &'a mut StreamedTxScratch,
+}
+
+impl<'de> de::DeserializeSeed<'de> for StreamedDiffFrameOptSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FrameOptVisitor<'a> {
+            scratch: &'a mut StreamedTxScratch,
+        }
+
+        impl<'de> de::Visitor<'de> for FrameOptVisitor<'_> {
+            type Value = bool;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("optional prestateTracer diffMode frame")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<bool, D2::Error> {
+                deserializer.deserialize_map(self)
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+                while let Some(key) = map.next_key::<StreamFrameField>()? {
+                    match key {
+                        StreamFrameField::Pre => {
+                            map.next_value_seed(ScratchAccountMapSeed {
+                                accounts: &mut self.scratch.pre_accounts,
+                                storage_buf: &mut self.scratch.pre_storage,
+                            })?;
+                        }
+                        StreamFrameField::Post => {
+                            map.next_value_seed(ScratchAccountMapSeed {
+                                accounts: &mut self.scratch.post_accounts,
+                                storage_buf: &mut self.scratch.post_storage,
+                            })?;
+                        }
+                        StreamFrameField::Other => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+
+        deserializer.deserialize_option(FrameOptVisitor {
+            scratch: self.scratch,
+        })
+    }
+}
+
+struct StreamedTxEntrySeed<'a> {
+    scratch: &'a mut StreamedTxScratch,
+}
+
+impl<'de> de::DeserializeSeed<'de> for StreamedTxEntrySeed<'_> {
+    type Value = StreamedTxMeta;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TxEntryVisitor<'a> {
+            scratch: &'a mut StreamedTxScratch,
+        }
+
+        impl<'de> de::Visitor<'de> for TxEntryVisitor<'_> {
+            type Value = StreamedTxMeta;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("prestateTracer transaction entry")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut tx_hash: Option<B256> = None;
+                let mut error: Option<String> = None;
+                let mut has_result = false;
+                while let Some(key) = map.next_key::<StreamTxEntryField>()? {
+                    match key {
+                        StreamTxEntryField::TxHash => {
+                            tx_hash = map.next_value::<Option<B256>>()?;
+                        }
+                        StreamTxEntryField::Error => {
+                            error = map.next_value::<Option<String>>()?;
+                        }
+                        StreamTxEntryField::Result => {
+                            has_result = map.next_value_seed(StreamedDiffFrameOptSeed {
+                                scratch: self.scratch,
+                            })?;
+                        }
+                        StreamTxEntryField::Other => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(StreamedTxMeta {
+                    tx_hash,
+                    error,
+                    has_result,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(TxEntryVisitor {
+            scratch: self.scratch,
+        })
+    }
+}
+
+fn flush_streamed_tx_scratch(
+    scratch: &mut StreamedTxScratch,
+    accounts: &mut FxHashMap<FastAddressKey, AccountAccumulator>,
+    deployed_codes: &mut FxHashMap<B256, Bytes>,
+    arbos_touched: &mut SmallVec<[Address; 4]>,
+) {
+    for (addr_key, pre_acct) in scratch.pre_accounts.drain() {
+        let post_opt = scratch.post_accounts.remove(&addr_key);
+        apply_scratch_account_step(
+            addr_key,
+            Some(pre_acct),
+            post_opt,
+            &scratch.pre_storage,
+            &scratch.post_storage,
+            &mut scratch.pre_slot_map,
+            &mut scratch.post_slot_map,
+            accounts,
+            deployed_codes,
+            arbos_touched,
+        );
+    }
+    for (addr_key, post_acct) in scratch.post_accounts.drain() {
+        apply_scratch_account_step(
+            addr_key,
+            None,
+            Some(post_acct),
+            &scratch.pre_storage,
+            &scratch.post_storage,
+            &mut scratch.pre_slot_map,
+            &mut scratch.post_slot_map,
+            accounts,
+            deployed_codes,
+            arbos_touched,
+        );
+    }
+}
+
+fn apply_post_code_transition(
+    code: &Bytes,
+    pre_code: Option<&Bytes>,
+    pre_code_hash: Option<B256>,
+    acc: &mut AccountAccumulator,
+    deployed_codes: &mut FxHashMap<B256, Bytes>,
+) {
+    let unchanged_from_pre = pre_code.is_some_and(|p| p == code);
+    let hash = if unchanged_from_pre {
+        pre_code_hash
+            .or(acc.next_codehash)
+            .unwrap_or_else(|| code_bytes_hash(code))
+    } else {
+        code_bytes_hash(code)
+    };
+    acc.prev_codehash.get_or_insert(KECCAK256_EMPTY);
+    acc.next_codehash = Some(hash);
+    acc.header_mutated = true;
+    if !code.is_empty() {
+        if is_stylus_wasm_bytecode(code) {
+            acc.stylus_bytecode_len = Some(code.len());
+        }
+        deployed_codes
+            .entry(hash)
+            .or_insert_with(|| Bytes::clone(code));
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses scratch storage buffers across streamed prestateTracer transactions with zero intermediate BTreeMaps"
+)]
+fn apply_scratch_account_step(
+    addr_key: FastAddressKey,
+    pre_opt: Option<ScratchAccount>,
+    post_opt: Option<ScratchAccount>,
+    pre_storage_buf: &[(U256, U256)],
+    post_storage_buf: &[(U256, U256)],
+    pre_slot_map: &mut FxHashMap<FastU256Key, U256>,
+    post_slot_map: &mut FxHashMap<FastU256Key, U256>,
+    accounts: &mut FxHashMap<FastAddressKey, AccountAccumulator>,
+    deployed_codes: &mut FxHashMap<B256, Bytes>,
+    arbos_touched: &mut SmallVec<[Address; 4]>,
+) {
+    if is_arbos_precompile(addr_key.0) {
+        record_arbos_precompile(arbos_touched, addr_key.0);
+    }
+    let initial_lifecycle = if pre_opt.is_some() {
+        AccountLifecycle::Existing
+    } else {
+        AccountLifecycle::Created
+    };
+    let acc = accounts
+        .entry(addr_key)
+        .or_insert_with(|| AccountAccumulator::new(initial_lifecycle));
+
+    let mut pre_code_hash: Option<B256> = None;
+    if let Some(ref pre) = pre_opt {
+        if let Some(bal) = pre.balance {
+            acc.prev_balance.get_or_insert(bal);
+            acc.next_balance.get_or_insert(bal);
+        }
+        if let Some(nonce) = pre.nonce {
+            acc.prev_nonce.get_or_insert(nonce);
+            acc.next_nonce.get_or_insert(nonce);
+        }
+        if let Some(code) = &pre.code
+            && acc.prev_codehash.is_none()
+        {
+            let hash = code_bytes_hash(code);
+            pre_code_hash = Some(hash);
+            acc.prev_codehash = Some(hash);
+            acc.next_codehash.get_or_insert(hash);
+        }
+    }
+
+    match (pre_opt, post_opt) {
+        (Some(pre), None) => {
+            acc.lifecycle = acc.lifecycle.on_destroy();
+            acc.header_mutated = true;
+            acc.next_balance = Some(U256::ZERO);
+            acc.next_nonce = Some(0);
+            acc.next_codehash = Some(KECCAK256_EMPTY);
+            let pre_end = pre.storage_start.saturating_add(pre.storage_len);
+            if let Some(slice) = pre_storage_buf.get(pre.storage_start..pre_end) {
+                for &(slot, pre_val) in slice {
+                    record_acct_slot(&mut acc.slots, FastU256Key(slot), pre_val, U256::ZERO);
+                }
+            }
+        }
+        (pre_any, Some(post)) => {
+            acc.lifecycle = acc.lifecycle.on_present();
+            if let Some(bal) = post.balance {
+                acc.prev_balance.get_or_insert(U256::ZERO);
+                acc.next_balance = Some(bal);
+                acc.header_mutated = true;
+            }
+            if let Some(nonce) = post.nonce {
+                acc.prev_nonce.get_or_insert(0);
+                acc.next_nonce = Some(nonce);
+                acc.header_mutated = true;
+            }
+            if let Some(ref code) = post.code {
+                apply_post_code_transition(
+                    code,
+                    pre_any.as_ref().and_then(|p| p.code.as_ref()),
+                    pre_code_hash,
+                    acc,
+                    deployed_codes,
+                );
+            }
+
+            let post_end = post.storage_start.saturating_add(post.storage_len);
+            let post_slice = post_storage_buf
+                .get(post.storage_start..post_end)
+                .unwrap_or(&[]);
+            let pre_slice = pre_any
+                .as_ref()
+                .and_then(|p| {
+                    pre_storage_buf
+                        .get(p.storage_start..p.storage_start.saturating_add(p.storage_len))
+                })
+                .unwrap_or(&[]);
+            merge_scratch_storage_step(
+                pre_slice,
+                post_slice,
+                pre_slot_map,
+                post_slot_map,
+                &mut acc.slots,
+            );
+        }
+        (None, None) => {}
+    }
+}
+
+fn merge_scratch_storage_step(
+    pre_slice: &[(U256, U256)],
+    post_slice: &[(U256, U256)],
+    pre_slot_map: &mut FxHashMap<FastU256Key, U256>,
+    post_slot_map: &mut FxHashMap<FastU256Key, U256>,
+    slots: &mut FxHashMap<FastU256Key, SlotAccumulator>,
+) {
+    if pre_slice.is_empty() {
+        for &(slot, post_val) in post_slice {
+            record_acct_slot(slots, FastU256Key(slot), U256::ZERO, post_val);
+        }
+    } else if post_slice.is_empty() {
+        for &(slot, pre_val) in pre_slice {
+            record_acct_slot(slots, FastU256Key(slot), pre_val, U256::ZERO);
+        }
+    } else {
+        pre_slot_map.clear();
+        post_slot_map.clear();
+        for &(slot, pre_val) in pre_slice {
+            pre_slot_map.insert(FastU256Key(slot), pre_val);
+        }
+        for &(slot, post_val) in post_slice {
+            post_slot_map.insert(FastU256Key(slot), post_val);
+        }
+        for (slot_key, pre_val) in pre_slot_map.drain() {
+            let next_val = post_slot_map.remove(&slot_key).unwrap_or(U256::ZERO);
+            record_acct_slot(slots, slot_key, pre_val, next_val);
+        }
+        for (slot_key, post_val) in post_slot_map.drain() {
+            record_acct_slot(slots, slot_key, U256::ZERO, post_val);
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamedPrestateBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StreamedPrestateBlockVisitor;
+
+        impl<'de> de::Visitor<'de> for StreamedPrestateBlockVisitor {
+            type Value = StreamedPrestateBlock;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("array of prestateTracer transaction entries")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut tx_meta = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut accounts: FxHashMap<FastAddressKey, AccountAccumulator> =
+                    FxHashMap::default();
+                let mut deployed_codes: FxHashMap<B256, Bytes> = FxHashMap::default();
+                let mut arbos_touched: SmallVec<[Address; 4]> = SmallVec::new();
+                let mut scratch = StreamedTxScratch::default();
+
+                while let Some(meta) = seq.next_element_seed(StreamedTxEntrySeed {
+                    scratch: &mut scratch,
+                })? {
+                    if meta.error.is_none() && meta.has_result {
+                        flush_streamed_tx_scratch(
+                            &mut scratch,
+                            &mut accounts,
+                            &mut deployed_codes,
+                            &mut arbos_touched,
+                        );
+                    }
+                    scratch.clear_tx();
+                    tx_meta.push(meta);
+                }
+
+                Ok(StreamedPrestateBlock {
+                    tx_meta,
+                    accounts,
+                    deployed_codes,
+                    arbos_touched,
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(StreamedPrestateBlockVisitor)
+    }
+}
+
+fn finalize_streamed_prestate_block(
+    block_number: u64,
+    block_hash: B256,
+    txs: &[NitroRpcTransaction],
+    receipts: &[NitroRpcReceipt],
+    streamed: StreamedPrestateBlock,
+) -> Result<(BundleDiffView, ReconciliationSummary), NitroAdapterError> {
+    if receipts.len() != txs.len() {
+        return Err(NitroAdapterError::Decode(format!(
+            "incomplete block receipts for block {block_number} ({block_hash:#x}): got {} receipts for {} txs",
+            receipts.len(),
+            txs.len()
+        )));
+    }
+    if streamed.tx_meta.len() != txs.len() {
+        return Err(NitroAdapterError::Decode(format!(
+            "incomplete prestateTracer entries for block {block_number} ({block_hash:#x}): got {} traces for {} txs",
+            streamed.tx_meta.len(),
+            txs.len()
+        )));
+    }
+    validate_receipt_set_completeness(block_number, block_hash, txs, receipts)?;
+
+    for (idx, (tx, meta)) in txs.iter().zip(streamed.tx_meta.iter()).enumerate() {
+        if let Some(trace_tx_hash) = meta.tx_hash
+            && trace_tx_hash != tx.hash
+        {
+            return Err(NitroAdapterError::Decode(format!(
+                "prestateTracer txHash mismatch at index {idx} in block {block_hash:#x}: expected {:#x}, got {trace_tx_hash:#x}",
+                tx.hash
+            )));
+        }
+        if let Some(err_msg) = &meta.error {
+            return Err(NitroAdapterError::Decode(format!(
+                "prestateTracer error on tx index {idx} in block {block_hash:#x}: {err_msg}"
+            )));
+        }
+        if !meta.has_result {
+            return Err(NitroAdapterError::Decode(format!(
+                "missing prestateTracer result on tx index {idx} ({:#x}) in block {block_hash:#x}",
+                tx.hash
+            )));
+        }
+    }
+
+    finalize_reconciled_diff(
+        block_number,
+        block_hash,
+        txs,
+        receipts,
+        streamed.accounts,
+        streamed.deployed_codes,
+        streamed.arbos_touched,
+    )
 }
 
 /// Pure offline conversion of local Nitro `eth_getBlockReceipts` +
@@ -2334,38 +3388,52 @@ pub fn convert_prestate_traces_to_bundle_diff(
     }
     validate_receipt_set_completeness(block_number, block_hash, txs, receipts)?;
 
-    let mut accounts: BTreeMap<Address, AccountAccumulator> = BTreeMap::new();
-    let mut slots: BTreeMap<(Address, U256), SlotAccumulator> = BTreeMap::new();
-    let mut deployed_codes_map: BTreeMap<B256, Bytes> = BTreeMap::new();
-    let mut arbos_touched: BTreeSet<Address> = BTreeSet::new();
+    let acct_cap = traces.len().min(256);
+    let mut accounts: FxHashMap<FastAddressKey, AccountAccumulator> =
+        FxHashMap::with_capacity_and_hasher(acct_cap, FxBuildHasher::default());
+    let mut deployed_codes_map: FxHashMap<B256, Bytes> = FxHashMap::default();
+    let mut arbos_touched: SmallVec<[Address; 4]> = SmallVec::new();
 
     accumulate_prestate_traces(
         block_hash,
         txs,
         traces,
         &mut accounts,
-        &mut slots,
         &mut deployed_codes_map,
         &mut arbos_touched,
     )?;
 
-    let (account_diffs, stylus_mutations) = finalize_account_diffs(accounts);
-    let storage_diffs = slots
-        .into_iter()
-        .filter(|(_, slot_acc)| slot_acc.prev_value != slot_acc.next_value)
-        .map(|((address, slot), slot_acc)| StorageSlotDiff {
-            address,
-            slot,
-            prev_value: slot_acc.prev_value,
-            next_value: slot_acc.next_value,
-        })
-        .collect();
-    let deployed_codes = deployed_codes_map
+    finalize_reconciled_diff(
+        block_number,
+        block_hash,
+        txs,
+        receipts,
+        accounts,
+        deployed_codes_map,
+        arbos_touched,
+    )
+}
+
+fn finalize_reconciled_diff(
+    block_number: u64,
+    block_hash: B256,
+    txs: &[NitroRpcTransaction],
+    receipts: &[NitroRpcReceipt],
+    accounts: FxHashMap<FastAddressKey, AccountAccumulator>,
+    deployed_codes_map: FxHashMap<B256, Bytes>,
+    mut arbos_touched: SmallVec<[Address; 4]>,
+) -> Result<(BundleDiffView, ReconciliationSummary), NitroAdapterError> {
+    let (account_diffs, storage_diffs, stylus_mutations) = finalize_accounts_and_slots(accounts);
+
+    let mut deployed_codes: Vec<DeployedCodeDiff> = deployed_codes_map
         .into_iter()
         .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
         .collect();
+    deployed_codes.sort_unstable_by_key(|diff| diff.codehash);
+
     let receipt_logs =
         extract_receipt_logs(block_number, block_hash, receipts, &mut arbos_touched)?;
+    arbos_touched.sort_unstable();
 
     let delayed_or_system_tx_count = txs
         .iter()
@@ -2386,11 +3454,18 @@ pub fn convert_prestate_traces_to_bundle_diff(
         tx_count: txs.len(),
         receipt_log_count,
         stylus_mutations,
-        arbos_precompiles_touched: arbos_touched.into_iter().collect(),
+        arbos_precompiles_touched: arbos_touched.into_vec(),
         delayed_or_system_tx_count,
     };
 
     Ok((diff, summary))
+}
+
+#[inline]
+fn record_arbos_precompile(arbos_touched: &mut SmallVec<[Address; 4]>, addr: Address) {
+    if !arbos_touched.contains(&addr) {
+        arbos_touched.push(addr);
+    }
 }
 
 fn validate_receipt_set_completeness(
@@ -2399,7 +3474,8 @@ fn validate_receipt_set_completeness(
     txs: &[NitroRpcTransaction],
     receipts: &[NitroRpcReceipt],
 ) -> Result<(), NitroAdapterError> {
-    let mut by_hash: HashMap<B256, &NitroRpcReceipt> = HashMap::with_capacity(receipts.len());
+    let mut by_hash: FxHashMap<B256, &NitroRpcReceipt> =
+        FxHashMap::with_capacity_and_hasher(receipts.len(), FxBuildHasher::default());
     for receipt in receipts {
         if receipt.block_hash != block_hash || receipt.block_number != block_number {
             return Err(NitroAdapterError::ContinuityMismatch {
@@ -2438,10 +3514,9 @@ fn accumulate_prestate_traces(
     block_hash: B256,
     txs: &[NitroRpcTransaction],
     traces: &[PrestateTxTraceEntry],
-    accounts: &mut BTreeMap<Address, AccountAccumulator>,
-    slots: &mut BTreeMap<(Address, U256), SlotAccumulator>,
-    deployed_codes_map: &mut BTreeMap<B256, Bytes>,
-    arbos_touched: &mut BTreeSet<Address>,
+    accounts: &mut FxHashMap<FastAddressKey, AccountAccumulator>,
+    deployed_codes_map: &mut FxHashMap<B256, Bytes>,
+    arbos_touched: &mut SmallVec<[Address; 4]>,
 ) -> Result<(), NitroAdapterError> {
     for (idx, (tx, trace_entry)) in txs.iter().zip(traces.iter()).enumerate() {
         if let Some(trace_tx_hash) = trace_entry.tx_hash
@@ -2507,7 +3582,7 @@ fn accumulate_prestate_traces(
             };
 
             if is_arbos_precompile(addr) {
-                arbos_touched.insert(addr);
+                record_arbos_precompile(arbos_touched, addr);
             }
             let initial_lifecycle = if pre_opt.is_some() {
                 AccountLifecycle::Existing
@@ -2515,22 +3590,32 @@ fn accumulate_prestate_traces(
                 AccountLifecycle::Created
             };
             let acc = accounts
-                .entry(addr)
+                .entry(FastAddressKey(addr))
                 .or_insert_with(|| AccountAccumulator::new(initial_lifecycle));
 
-            apply_account_prestate_step(addr, pre_opt, post_opt, acc, slots, deployed_codes_map);
+            apply_account_prestate_step(pre_opt, post_opt, acc, deployed_codes_map);
         }
     }
     Ok(())
 }
 
-fn finalize_account_diffs(
-    accounts: BTreeMap<Address, AccountAccumulator>,
-) -> (Vec<AccountDiff>, Vec<StylusContractMutation>) {
-    let mut account_diffs = Vec::new();
+fn finalize_accounts_and_slots(
+    accounts: FxHashMap<FastAddressKey, AccountAccumulator>,
+) -> (
+    Vec<AccountDiff>,
+    Vec<StorageSlotDiff>,
+    Vec<StylusContractMutation>,
+) {
+    let mut sorted_accounts: Vec<(Address, AccountAccumulator)> =
+        accounts.into_iter().map(|(k, v)| (k.0, v)).collect();
+    sorted_accounts.sort_unstable_by_key(|(addr, _)| *addr);
+
+    let total_slots: usize = sorted_accounts.iter().map(|(_, a)| a.slots.len()).sum();
+    let mut account_diffs = Vec::with_capacity(sorted_accounts.len());
+    let mut storage_diffs = Vec::with_capacity(total_slots);
     let mut stylus_mutations = Vec::new();
 
-    for (address, acc) in accounts {
+    for (address, acc) in sorted_accounts {
         let status = acc.transition_kind();
         let prev_codehash = acc.prev_codehash.unwrap_or(KECCAK256_EMPTY);
         let next_codehash = acc.next_codehash.unwrap_or(prev_codehash);
@@ -2566,17 +3651,39 @@ fn finalize_account_diffs(
                 next_codehash,
             });
         }
+
+        if !acc.slots.is_empty() {
+            let start = storage_diffs.len();
+            for (slot_key, slot_acc) in acc.slots {
+                if slot_acc.prev_value != slot_acc.next_value {
+                    storage_diffs.push(StorageSlotDiff {
+                        address,
+                        slot: slot_key.0,
+                        prev_value: slot_acc.prev_value,
+                        next_value: slot_acc.next_value,
+                    });
+                }
+            }
+            if storage_diffs.len() > start.saturating_add(1)
+                && let Some(slice) = storage_diffs.get_mut(start..)
+            {
+                slice.sort_unstable_by_key(|diff| diff.slot);
+            }
+        }
     }
-    (account_diffs, stylus_mutations)
+    (account_diffs, storage_diffs, stylus_mutations)
 }
 
 fn extract_receipt_logs(
     block_number: u64,
     block_hash: B256,
     receipts: &[NitroRpcReceipt],
-    arbos_touched: &mut BTreeSet<Address>,
+    arbos_touched: &mut SmallVec<[Address; 4]>,
 ) -> Result<Vec<CommittedReceiptLog>, NitroAdapterError> {
-    let mut receipt_logs = Vec::new();
+    let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
+    let mut receipt_logs = Vec::with_capacity(total_logs);
+    let mut prev_sort_key: Option<(u32, u32)> = None;
+    let mut is_sorted = true;
     for receipt in receipts {
         if receipt.block_hash != block_hash {
             return Err(NitroAdapterError::ContinuityMismatch {
@@ -2592,34 +3699,111 @@ fn extract_receipt_logs(
                 continue;
             }
             if is_arbos_precompile(log.address) {
-                arbos_touched.insert(log.address);
+                record_arbos_precompile(arbos_touched, log.address);
             }
-            let mut topics: SmallVec<[B256; 4]> = SmallVec::new();
-            for &topic in &log.topics {
-                topics.push(topic);
+            let sort_key = (log.transaction_index, log.log_index);
+            if let Some(prev) = prev_sort_key
+                && sort_key < prev
+            {
+                is_sorted = false;
             }
+            prev_sort_key = Some(sort_key);
             receipt_logs.push(CommittedReceiptLog {
                 block_number: log.block_number,
                 tx_index: log.transaction_index,
                 tx_hash: log.transaction_hash,
                 log_index: log.log_index,
                 address: log.address,
-                topics,
+                topics: SmallVec::from_slice(&log.topics),
                 data: Bytes::clone(&log.data),
             });
         }
     }
-    receipt_logs.sort_by_key(|log| (log.tx_index, log.log_index));
+    if !is_sorted {
+        receipt_logs.sort_by_key(|log| (log.tx_index, log.log_index));
+    }
     Ok(receipt_logs)
 }
 
+#[inline]
+fn record_acct_slot(
+    slots: &mut FxHashMap<FastU256Key, SlotAccumulator>,
+    slot: FastU256Key,
+    prev_val: U256,
+    next_val: U256,
+) {
+    let entry = slots.entry(slot).or_insert(SlotAccumulator {
+        prev_value: prev_val,
+        next_value: prev_val,
+    });
+    entry.next_value = next_val;
+}
+
+fn merge_account_storage_step(
+    pre_storage: &BTreeMap<U256, U256>,
+    post_storage: &BTreeMap<U256, U256>,
+    slots: &mut FxHashMap<FastU256Key, SlotAccumulator>,
+) {
+    if pre_storage.is_empty() {
+        for (&slot, &post_val) in post_storage {
+            record_acct_slot(slots, FastU256Key(slot), U256::ZERO, post_val);
+        }
+        return;
+    }
+    if post_storage.is_empty() {
+        for (&slot, &pre_val) in pre_storage {
+            record_acct_slot(slots, FastU256Key(slot), pre_val, U256::ZERO);
+        }
+        return;
+    }
+    let mut pre_iter = pre_storage.iter().peekable();
+    let mut post_iter = post_storage.iter().peekable();
+    loop {
+        match (pre_iter.peek(), post_iter.peek()) {
+            (Some(&(&pre_slot, _)), Some(&(&post_slot, _))) => match pre_slot.cmp(&post_slot) {
+                CmpOrdering::Less => {
+                    let Some((&slot, &pre_val)) = pre_iter.next() else {
+                        break;
+                    };
+                    record_acct_slot(slots, FastU256Key(slot), pre_val, U256::ZERO);
+                }
+                CmpOrdering::Greater => {
+                    let Some((&slot, &post_val)) = post_iter.next() else {
+                        break;
+                    };
+                    record_acct_slot(slots, FastU256Key(slot), U256::ZERO, post_val);
+                }
+                CmpOrdering::Equal => {
+                    let (Some((&slot, &pre_val)), Some((_, &post_val))) =
+                        (pre_iter.next(), post_iter.next())
+                    else {
+                        break;
+                    };
+                    record_acct_slot(slots, FastU256Key(slot), pre_val, post_val);
+                }
+            },
+            (Some(_), None) => {
+                for (&slot, &pre_val) in pre_iter {
+                    record_acct_slot(slots, FastU256Key(slot), pre_val, U256::ZERO);
+                }
+                break;
+            }
+            (None, Some(_)) => {
+                for (&slot, &post_val) in post_iter {
+                    record_acct_slot(slots, FastU256Key(slot), U256::ZERO, post_val);
+                }
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+}
+
 fn apply_account_prestate_step(
-    addr: Address,
     pre_opt: Option<&PrestateAccountState>,
     post_opt: Option<&PrestateAccountState>,
     acc: &mut AccountAccumulator,
-    slots: &mut BTreeMap<(Address, U256), SlotAccumulator>,
-    deployed_codes: &mut BTreeMap<B256, Bytes>,
+    deployed_codes: &mut FxHashMap<B256, Bytes>,
 ) {
     let mut pre_code_hash: Option<B256> = None;
     if let Some(pre) = pre_opt {
@@ -2650,11 +3834,7 @@ fn apply_account_prestate_step(
             acc.next_nonce = Some(0);
             acc.next_codehash = Some(KECCAK256_EMPTY);
             for (&slot, &pre_val) in &pre.storage {
-                let entry = slots.entry((addr, slot)).or_insert(SlotAccumulator {
-                    prev_value: pre_val,
-                    next_value: pre_val,
-                });
-                entry.next_value = U256::ZERO;
+                record_acct_slot(&mut acc.slots, FastU256Key(slot), pre_val, U256::ZERO);
             }
         }
         (pre_any, Some(post)) => {
@@ -2670,50 +3850,21 @@ fn apply_account_prestate_step(
                 acc.header_mutated = true;
             }
             if let Some(code) = &post.code {
-                let unchanged_from_pre = pre_any
-                    .and_then(|p| p.code.as_ref())
-                    .is_some_and(|pre_code| pre_code == code);
-                let hash = if unchanged_from_pre {
-                    pre_code_hash
-                        .or(acc.next_codehash)
-                        .unwrap_or_else(|| code_bytes_hash(code))
-                } else {
-                    code_bytes_hash(code)
-                };
-                acc.prev_codehash.get_or_insert(KECCAK256_EMPTY);
-                acc.next_codehash = Some(hash);
-                acc.header_mutated = true;
-                if !code.is_empty() {
-                    if is_stylus_wasm_bytecode(code) {
-                        acc.stylus_bytecode_len = Some(code.len());
-                    }
-                    deployed_codes
-                        .entry(hash)
-                        .or_insert_with(|| Bytes::clone(code));
-                }
+                apply_post_code_transition(
+                    code,
+                    pre_any.and_then(|p| p.code.as_ref()),
+                    pre_code_hash,
+                    acc,
+                    deployed_codes,
+                );
             }
 
-            // Consolidate storage slots:
-            // 1) Slots in pre.storage but absent from post.storage were cleared to ZERO.
+            // Consolidate storage slots via O(S) 2-pointer merge over sorted pre/post maps.
             if let Some(pre) = pre_any {
-                for (&slot, &pre_val) in &pre.storage {
-                    let next_val = post.storage.get(&slot).copied().unwrap_or(U256::ZERO);
-                    let entry = slots.entry((addr, slot)).or_insert(SlotAccumulator {
-                        prev_value: pre_val,
-                        next_value: pre_val,
-                    });
-                    entry.next_value = next_val;
-                }
-            }
-            // 2) Slots present in post.storage that were absent from pre.storage transitioned from ZERO.
-            for (&slot, &post_val) in &post.storage {
-                let pre_has_slot = pre_any.is_some_and(|pre| pre.storage.contains_key(&slot));
-                if !pre_has_slot {
-                    let entry = slots.entry((addr, slot)).or_insert(SlotAccumulator {
-                        prev_value: U256::ZERO,
-                        next_value: U256::ZERO,
-                    });
-                    entry.next_value = post_val;
+                merge_account_storage_step(&pre.storage, &post.storage, &mut acc.slots);
+            } else {
+                for (&slot, &post_val) in &post.storage {
+                    record_acct_slot(&mut acc.slots, FastU256Key(slot), U256::ZERO, post_val);
                 }
             }
         }
@@ -2948,6 +4099,14 @@ pub fn build_canonical_block_frame(
     block: &NitroRpcBlock,
     receipts: &[NitroRpcReceipt],
 ) -> Result<CanonicalBlockFrame, NitroAdapterError> {
+    build_canonical_block_frame_inner(block, receipts, None)
+}
+
+fn build_canonical_block_frame_inner(
+    block: &NitroRpcBlock,
+    receipts: &[NitroRpcReceipt],
+    mut preverified_envelopes: Option<Vec<Option<Bytes>>>,
+) -> Result<CanonicalBlockFrame, NitroAdapterError> {
     if receipts.len() != block.transactions.len() {
         return Err(NitroAdapterError::Decode(format!(
             "incomplete block receipts for block {} ({:#x}): got {} receipts for {} txs",
@@ -2957,8 +4116,8 @@ pub fn build_canonical_block_frame(
             block.transactions.len()
         )));
     }
-    let mut receipt_by_hash: HashMap<B256, &NitroRpcReceipt> =
-        HashMap::with_capacity(receipts.len());
+    let mut receipt_by_hash: FxHashMap<B256, &NitroRpcReceipt> =
+        FxHashMap::with_capacity_and_hasher(receipts.len(), FxBuildHasher::default());
     for receipt in receipts {
         if receipt.block_hash != block.hash || receipt.block_number != block.number {
             return Err(NitroAdapterError::ContinuityMismatch {
@@ -3010,12 +4169,20 @@ pub fn build_canonical_block_frame(
                 )));
             }
         };
-        let raw_eip2718 = reconstruct_signed_eip2718_envelope(tx)?.ok_or_else(|| {
-            NitroAdapterError::Decode(format!(
-                "tx {:#x} missing raw EIP-2718 envelope and complete typed signing fields",
-                tx.hash
-            ))
-        })?;
+        let preverified = preverified_envelopes
+            .as_mut()
+            .and_then(|v| v.get_mut(idx))
+            .and_then(Option::take);
+        let raw_eip2718 = if let Some(verified) = preverified {
+            verified
+        } else {
+            reconstruct_signed_eip2718_envelope(tx)?.ok_or_else(|| {
+                NitroAdapterError::Decode(format!(
+                    "tx {:#x} missing raw EIP-2718 envelope and complete typed signing fields",
+                    tx.hash
+                ))
+            })?
+        };
         committed_txs.push(RawCommittedTx {
             tx_index,
             tx_hash: tx.hash,
@@ -3041,11 +4208,26 @@ pub fn build_canonical_block_frame(
 /// canonical reorg) into one unified [`BundleDiffView`].
 #[must_use]
 pub fn merge_bundle_diffs(diffs: Vec<BundleDiffView>) -> BundleDiffView {
+    let mut extra_accts = 0usize;
+    let mut extra_slots = 0usize;
+    let mut extra_logs = 0usize;
+    for d in diffs.iter().skip(1) {
+        extra_accts = extra_accts.saturating_add(d.account_diffs.len());
+        extra_slots = extra_slots.saturating_add(d.storage_diffs.len());
+        extra_logs = extra_logs.saturating_add(d.receipt_logs.len());
+    }
     let mut iter = diffs.into_iter();
     let Some(mut merged) = iter.next() else {
         return BundleDiffView::default();
     };
-    let mut seen_codes: BTreeSet<B256> = merged.deployed_codes.iter().map(|c| c.codehash).collect();
+    merged.account_diffs.reserve(extra_accts);
+    merged.storage_diffs.reserve(extra_slots);
+    merged.receipt_logs.reserve(extra_logs);
+    let mut seen_codes: FxHashSet<B256> =
+        FxHashSet::with_capacity_and_hasher(merged.deployed_codes.len(), FxBuildHasher::default());
+    for code in &merged.deployed_codes {
+        seen_codes.insert(code.codehash);
+    }
     for next in iter {
         merged.account_diffs.extend(next.account_diffs);
         merged.storage_diffs.extend(next.storage_diffs);
@@ -3116,19 +4298,25 @@ impl NitroCanonicalReconciler {
         &self,
         block_hash: B256,
     ) -> Result<ReconciledBlock, NitroAdapterError> {
-        let (mut block, receipts, traces) = tokio::try_join!(
+        let (block, receipts, streamed_traces) = tokio::try_join!(
             self.rpc.get_block_by_hash(block_hash),
             self.rpc.get_block_receipts(block_hash),
-            self.rpc.debug_trace_block_prestate_diff(block_hash),
+            self.rpc.debug_trace_block_prestate_streamed(block_hash),
         )?;
 
         // D2-15: Ensure every tx carries a real hash-verified EIP-2718 raw envelope via typed
         // reconstruction or batched `eth_getRawTransactionByHash` fallback (never substituting
-        // `tx.input`).
+        // `tx.input`), retaining each verified envelope so `build_canonical_block_frame_inner`
+        // never re-encodes or re-hashes transactions twice.
+        let mut verified_envelopes: Vec<Option<Bytes>> =
+            Vec::with_capacity(block.transactions.len());
         let mut missing_indices: Vec<usize> = Vec::new();
         let mut missing_hashes: Vec<B256> = Vec::new();
         for (idx, tx) in block.transactions.iter().enumerate() {
-            if reconstruct_signed_eip2718_envelope(tx)?.is_none() {
+            if let Some(raw) = reconstruct_signed_eip2718_envelope(tx)? {
+                verified_envelopes.push(Some(raw));
+            } else {
+                verified_envelopes.push(None);
                 missing_indices.push(idx);
                 missing_hashes.push(tx.hash);
             }
@@ -3146,22 +4334,22 @@ impl NitroCanonicalReconciler {
                 )));
             }
             for (tx_idx, raw) in missing_indices.into_iter().zip(fetched_raws) {
-                let Some(tx) = block.transactions.get_mut(tx_idx) else {
+                let Some(slot) = verified_envelopes.get_mut(tx_idx) else {
                     return Err(NitroAdapterError::Decode(format!(
                         "tx index {tx_idx} out of bounds during raw tx backfill"
                     )));
                 };
-                tx.raw = Some(raw);
+                *slot = Some(raw);
             }
         }
 
-        let frame = build_canonical_block_frame(&block, &receipts)?;
-        let (diff, summary) = convert_prestate_traces_to_bundle_diff(
+        let frame = build_canonical_block_frame_inner(&block, &receipts, Some(verified_envelopes))?;
+        let (diff, summary) = finalize_streamed_prestate_block(
             block.number,
             block.hash,
             &block.transactions,
             &receipts,
-            &traces,
+            streamed_traces,
         )?;
         Ok(ReconciledBlock {
             frame,
@@ -3227,6 +4415,120 @@ impl NitroCanonicalReconciler {
         self.apply_ancestor_branch(ancestor_idx, &mut branch_reversed)
     }
 
+    async fn discover_ancestor_chain_hashes(
+        &self,
+        target_ref: BlockRef,
+        current_tip: BlockRef,
+        remaining_budget: usize,
+    ) -> Vec<B256> {
+        if remaining_budget <= 1
+            || target_ref.number == 0
+            || !self.rpc.inner.batch_supported.load(Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let mut verified = Vec::new();
+        let mut scan_parent = target_ref.parent_hash;
+        let mut scan_height = target_ref.number.saturating_sub(1);
+        let mut hit_ancestor = false;
+        let mut mismatched = false;
+
+        // Stage 1: forward multi-block catch-up above `current_tip.number`.
+        if target_ref.number > current_tip.number.saturating_add(1) {
+            let max_span = u64::try_from(remaining_budget).unwrap_or(u64::MAX);
+            let min_h = current_tip
+                .number
+                .saturating_add(1)
+                .max(scan_height.saturating_add(1).saturating_sub(max_span));
+            if min_h <= scan_height {
+                let numbers: Vec<u64> = (min_h..=scan_height).collect();
+                let Some(headers) = self.rpc.get_block_headers_by_number_batch(&numbers).await
+                else {
+                    return verified;
+                };
+                self.verify_header_segment(
+                    &numbers,
+                    &headers,
+                    remaining_budget,
+                    &mut verified,
+                    &mut scan_parent,
+                    &mut scan_height,
+                    &mut hit_ancestor,
+                    &mut mismatched,
+                );
+            }
+        }
+
+        // Stage 2: deep reorg ancestry walk down to `canonical_window`'s oldest block + 1.
+        if !hit_ancestor && !mismatched && verified.len() < remaining_budget && scan_height > 0 {
+            let left = remaining_budget.saturating_sub(verified.len());
+            let max_span = u64::try_from(left).unwrap_or(u64::MAX);
+            let window_oldest = self.canonical_window.front().map_or(0, |b| b.number);
+            let min_h = window_oldest
+                .saturating_add(1)
+                .max(scan_height.saturating_add(1).saturating_sub(max_span));
+            if min_h <= scan_height {
+                let numbers: Vec<u64> = (min_h..=scan_height).collect();
+                let Some(headers) = self.rpc.get_block_headers_by_number_batch(&numbers).await
+                else {
+                    return verified;
+                };
+                self.verify_header_segment(
+                    &numbers,
+                    &headers,
+                    remaining_budget,
+                    &mut verified,
+                    &mut scan_parent,
+                    &mut scan_height,
+                    &mut hit_ancestor,
+                    &mut mismatched,
+                );
+            }
+        }
+
+        verified
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "descending header-chain verifier threads explicit cursor and termination flags"
+    )]
+    fn verify_header_segment(
+        &self,
+        numbers: &[u64],
+        headers: &[Option<NitroRpcBlockHeader>],
+        budget: usize,
+        verified: &mut Vec<B256>,
+        scan_parent: &mut B256,
+        scan_height: &mut u64,
+        hit_ancestor: &mut bool,
+        mismatched: &mut bool,
+    ) {
+        for (&height, maybe_hdr) in numbers.iter().zip(headers.iter()).rev() {
+            if verified.len() >= budget {
+                break;
+            }
+            let Some(hdr) = maybe_hdr else {
+                *mismatched = true;
+                break;
+            };
+            if hdr.number != height || hdr.hash != *scan_parent {
+                *mismatched = true;
+                break;
+            }
+            verified.push(hdr.hash);
+            *scan_parent = hdr.parent_hash;
+            *scan_height = height.saturating_sub(1);
+            if self.canonical_window.iter().any(|b| b.hash == *scan_parent) {
+                *hit_ancestor = true;
+                break;
+            }
+            if height == 0 {
+                break;
+            }
+        }
+    }
+
     async fn walk_to_common_ancestor(
         &self,
         reconciled: ReconciledBlock,
@@ -3240,6 +4542,41 @@ impl NitroCanonicalReconciler {
             .canonical_window
             .iter()
             .position(|b| b.hash == cursor_parent);
+
+        if common_ancestor_pos.is_none() {
+            let remaining_budget = self.max_reorg_depth.saturating_sub(branch_reversed.len());
+            let verified_hashes = self
+                .discover_ancestor_chain_hashes(target_ref, current_tip, remaining_budget)
+                .await;
+            if !verified_hashes.is_empty() {
+                let sem = tokio::sync::Semaphore::new(NITRO_RECONCILE_MAX_CONCURRENCY);
+                let futs = verified_hashes.iter().map(|&block_hash| {
+                    let sem_ref = &sem;
+                    async move {
+                        let _permit = sem_ref.acquire().await.map_err(|_| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getBlockByHash",
+                                detail: "reconcile concurrency semaphore closed".to_owned(),
+                            }
+                        })?;
+                        self.reconcile_block(block_hash).await
+                    }
+                });
+                let results = join_all(futs).await;
+                for res in results {
+                    let parent_reconciled = res?;
+                    cursor_parent = parent_reconciled.frame.header.parent_hash;
+                    branch_reversed.push(parent_reconciled);
+                    common_ancestor_pos = self
+                        .canonical_window
+                        .iter()
+                        .position(|b| b.hash == cursor_parent);
+                    if common_ancestor_pos.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
 
         while common_ancestor_pos.is_none() && branch_reversed.len() < self.max_reorg_depth {
             let parent_reconciled = self.reconcile_block(cursor_parent).await?;
@@ -4058,7 +5395,141 @@ impl<'de> Deserialize<'de> for HexU128 {
     }
 }
 
+const HEX_INVALID: u8 = 0x80;
+const HEX_X: u8 = HEX_INVALID;
+
+#[rustfmt::skip]
+const HEX_NIBBLE_LUT: [u8; 256] = [
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, 10, 11, 12, 13, 14, 15, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, 10, 11, 12, 13, 14, 15, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+    HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X, HEX_X,
+];
+
+#[inline]
+const fn strip_leading_zero_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    bytes
+}
+
+#[inline]
+fn decode_hex_u64_fast(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let digits = if bytes.len() > 16 {
+        strip_leading_zero_bytes(bytes)
+    } else {
+        bytes
+    };
+    if digits.len() > 16 {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut err = 0u8;
+    for &b in digits {
+        let n = HEX_NIBBLE_LUT
+            .get(usize::from(b))
+            .copied()
+            .unwrap_or(HEX_INVALID);
+        err |= n;
+        acc = (acc << 4) | u64::from(n & 0x0F);
+    }
+    (err & HEX_INVALID == 0).then_some(acc)
+}
+
+#[inline]
+fn decode_hex_u128_fast(bytes: &[u8]) -> Option<u128> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let digits = if bytes.len() > 32 {
+        strip_leading_zero_bytes(bytes)
+    } else {
+        bytes
+    };
+    if digits.len() > 32 {
+        return None;
+    }
+    let mut acc = 0u128;
+    let mut err = 0u8;
+    for &b in digits {
+        let n = HEX_NIBBLE_LUT
+            .get(usize::from(b))
+            .copied()
+            .unwrap_or(HEX_INVALID);
+        err |= n;
+        acc = (acc << 4) | u128::from(n & 0x0F);
+    }
+    (err & HEX_INVALID == 0).then_some(acc)
+}
+
+#[inline]
+fn decode_hex_u256_fast(bytes: &[u8]) -> Option<U256> {
+    let len = bytes.len();
+    if len == 64 {
+        let mut out = [0u8; 32];
+        alloy_primitives::hex::decode_to_slice(bytes, &mut out).ok()?;
+        return Some(U256::from_be_bytes(out));
+    }
+    if len <= 16 {
+        return decode_hex_u64_fast(bytes).map(U256::from);
+    }
+    let digits = if len > 64 {
+        strip_leading_zero_bytes(bytes)
+    } else {
+        bytes
+    };
+    let dlen = digits.len();
+    if dlen == 0 {
+        return Some(U256::ZERO);
+    }
+    if dlen > 64 {
+        return None;
+    }
+    if dlen == 64 {
+        let mut out = [0u8; 32];
+        alloy_primitives::hex::decode_to_slice(digits, &mut out).ok()?;
+        return Some(U256::from_be_bytes(out));
+    }
+    if dlen <= 16 {
+        return decode_hex_u64_fast(digits).map(U256::from);
+    }
+    let mut padded = [b'0'; 64];
+    let pad_len = 64usize.saturating_sub(dlen);
+    let (_, dst) = padded.split_at_mut_checked(pad_len)?;
+    dst.copy_from_slice(digits);
+    let mut out = [0u8; 32];
+    alloy_primitives::hex::decode_to_slice(padded, &mut out).ok()?;
+    Some(U256::from_be_bytes(out))
+}
+
+#[inline]
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
+    if let Some(hex_digits) = raw.strip_prefix("0x")
+        && let Some(val) = decode_hex_u64_fast(hex_digits.as_bytes())
+    {
+        return Ok(val);
+    }
+    parse_u64_hex_or_dec_slow(raw)
+}
+
+#[cold]
+fn parse_u64_hex_or_dec_slow(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if let Some(hex_digits) = trimmed
         .strip_prefix("0x")
@@ -4075,7 +5546,18 @@ fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
     }
 }
 
+#[inline]
 fn parse_u128_hex_or_dec(raw: &str) -> Result<u128, String> {
+    if let Some(hex_digits) = raw.strip_prefix("0x")
+        && let Some(val) = decode_hex_u128_fast(hex_digits.as_bytes())
+    {
+        return Ok(val);
+    }
+    parse_u128_hex_or_dec_slow(raw)
+}
+
+#[cold]
+fn parse_u128_hex_or_dec_slow(raw: &str) -> Result<u128, String> {
     let trimmed = raw.trim();
     if let Some(hex_digits) = trimmed
         .strip_prefix("0x")
@@ -4093,7 +5575,18 @@ fn parse_u128_hex_or_dec(raw: &str) -> Result<u128, String> {
     }
 }
 
+#[inline]
 fn parse_u256_str(raw: &str) -> Result<U256, String> {
+    if let Some(hex_digits) = raw.strip_prefix("0x")
+        && let Some(val) = decode_hex_u256_fast(hex_digits.as_bytes())
+    {
+        return Ok(val);
+    }
+    parse_u256_str_slow(raw)
+}
+
+#[cold]
+fn parse_u256_str_slow(raw: &str) -> Result<U256, String> {
     let trimmed = raw.trim();
     if let Some(hex_digits) = trimmed
         .strip_prefix("0x")
@@ -5640,5 +7133,667 @@ mod tests {
             assert_eq!(err.diag_code(), DiagCode::E9007);
             bad_srv.abort();
         }
+    }
+
+    #[test]
+    fn fast_hex_parsers_match_slow_radix_on_all_boundary_and_error_cases() {
+        let u256_cases = [
+            "0x",
+            "0X",
+            "0x0",
+            "0x00",
+            "0x1",
+            "0xdeadbeef",
+            "0xffffffffffffffff",
+            "0x10000000000000000",
+            "0x0123456789abcdefABCDEF0123456789abcdef",
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "0x000000000000000000000000000000000000000000000000000000000000000000000001",
+            "0x10000000000000000000000000000000000000000000000000000000000000000",
+            "  0x0aBc  ",
+            "0X1f",
+            "123456789012345678901234567890",
+            "0xzz",
+            "0x123g",
+            "",
+        ];
+        for raw in u256_cases {
+            assert_eq!(
+                parse_u256_str(raw),
+                parse_u256_str_slow(raw),
+                "parse_u256_str mismatch on {raw:?}"
+            );
+        }
+
+        let u64_cases = [
+            "0x",
+            "0X",
+            "0x0",
+            "0x00000000000000000001",
+            "0xffffffffffffffff",
+            "0x10000000000000000",
+            "  0x2a  ",
+            "42",
+            "0xgg",
+            "",
+        ];
+        for raw in u64_cases {
+            assert_eq!(
+                parse_u64_hex_or_dec(raw),
+                parse_u64_hex_or_dec_slow(raw),
+                "parse_u64_hex_or_dec mismatch on {raw:?}"
+            );
+        }
+
+        let u128_cases = [
+            "0x",
+            "0x0",
+            "0x000000000000000000000000000000000001",
+            "0xffffffffffffffffffffffffffffffff",
+            "0x100000000000000000000000000000000",
+            "  0xbeef  ",
+            "999999999999999999999",
+            "0xnothex",
+        ];
+        for raw in u128_cases {
+            assert_eq!(
+                parse_u128_hex_or_dec(raw),
+                parse_u128_hex_or_dec_slow(raw),
+                "parse_u128_hex_or_dec mismatch on {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-tx adversarial fixture validating sorted AccountDiff, StorageSlotDiff, unsorted receipts, and ArbOS dedup"
+    )]
+    fn two_pointer_storage_merge_and_unsorted_logs_preserve_exact_sorted_diff_order() {
+        let block_num = 300_000_777u64;
+        let block_hash = B256::repeat_byte(0x77);
+        let tx0_hash = B256::repeat_byte(0x01);
+        let tx1_hash = B256::repeat_byte(0x02);
+        let addr_hi = Address::repeat_byte(0xBB);
+        let addr_lo = Address::repeat_byte(0x11);
+        let s1 = U256::from(1u64);
+        let s2 = U256::from(2u64);
+        let s3 = U256::from(3u64);
+        let s4 = U256::from(4u64);
+
+        let txs = vec![
+            NitroRpcTransaction {
+                hash: tx0_hash,
+                from: addr_lo,
+                transaction_index: Some(0),
+                ..NitroRpcTransaction::default()
+            },
+            NitroRpcTransaction {
+                hash: tx1_hash,
+                from: addr_hi,
+                transaction_index: Some(1),
+                ..NitroRpcTransaction::default()
+            },
+        ];
+        // Deliberately deliver receipts and logs out of order to verify stable sorting fallback.
+        let receipts = vec![
+            NitroRpcReceipt {
+                transaction_hash: tx1_hash,
+                transaction_index: 1,
+                block_number: block_num,
+                block_hash,
+                status: Some(1),
+                gas_used: 30_000,
+                logs: vec![NitroRpcLog {
+                    address: ARB_SYS_PRECOMPILE,
+                    topics: SmallVec::from_slice(&[B256::repeat_byte(0xAA)]),
+                    data: Bytes::from_static(&[0x02]),
+                    block_number: block_num,
+                    transaction_hash: tx1_hash,
+                    transaction_index: 1,
+                    log_index: 1,
+                    removed: false,
+                }],
+            },
+            NitroRpcReceipt {
+                transaction_hash: tx0_hash,
+                transaction_index: 0,
+                block_number: block_num,
+                block_hash,
+                status: Some(1),
+                gas_used: 25_000,
+                logs: vec![NitroRpcLog {
+                    address: ARB_GAS_INFO_PRECOMPILE,
+                    topics: SmallVec::from_slice(&[B256::repeat_byte(0x99)]),
+                    data: Bytes::from_static(&[0x01]),
+                    block_number: block_num,
+                    transaction_hash: tx0_hash,
+                    transaction_index: 0,
+                    log_index: 0,
+                    removed: false,
+                }],
+            },
+        ];
+
+        // Tx 0: s1 cleared (10->0), s2 modified (20->25), s3 created (0->30), s4 modified (40->41).
+        // Tx 1: s4 reverted back (41->40, net no-op must be filtered out!), s1 recreated (0->99).
+        let mut pre0 = BTreeMap::new();
+        pre0.insert(
+            addr_hi,
+            PrestateAccountState {
+                balance: Some(U256::from(100u64)),
+                storage: BTreeMap::from([
+                    (s1, U256::from(10u64)),
+                    (s2, U256::from(20u64)),
+                    (s4, U256::from(40u64)),
+                ]),
+                ..PrestateAccountState::default()
+            },
+        );
+        let mut post0 = BTreeMap::new();
+        post0.insert(
+            addr_hi,
+            PrestateAccountState {
+                balance: Some(U256::from(90u64)),
+                storage: BTreeMap::from([
+                    (s2, U256::from(25u64)),
+                    (s3, U256::from(30u64)),
+                    (s4, U256::from(41u64)),
+                ]),
+                ..PrestateAccountState::default()
+            },
+        );
+        let mut pre1 = BTreeMap::new();
+        pre1.insert(
+            addr_hi,
+            PrestateAccountState {
+                storage: BTreeMap::from([(s4, U256::from(41u64))]),
+                ..PrestateAccountState::default()
+            },
+        );
+        let mut post1 = BTreeMap::new();
+        post1.insert(
+            addr_hi,
+            PrestateAccountState {
+                storage: BTreeMap::from([(s1, U256::from(99u64)), (s4, U256::from(40u64))]),
+                ..PrestateAccountState::default()
+            },
+        );
+        post1.insert(
+            addr_lo,
+            PrestateAccountState {
+                balance: Some(U256::from(5u64)),
+                ..PrestateAccountState::default()
+            },
+        );
+
+        let traces = vec![
+            PrestateTxTraceEntry {
+                tx_hash: Some(tx0_hash),
+                result: Some(PrestateDiffFrame {
+                    pre: pre0,
+                    post: post0,
+                }),
+                error: None,
+            },
+            PrestateTxTraceEntry {
+                tx_hash: Some(tx1_hash),
+                result: Some(PrestateDiffFrame {
+                    pre: pre1,
+                    post: post1,
+                }),
+                error: None,
+            },
+        ];
+
+        let (diff, summary) =
+            convert_prestate_traces_to_bundle_diff(block_num, block_hash, &txs, &receipts, &traces)
+                .expect("convert");
+
+        // Account diffs strictly sorted ascending by Address.
+        assert_eq!(diff.account_diffs.len(), 2);
+        assert_eq!(diff.account_diffs.first().expect("a0").address, addr_lo);
+        assert_eq!(diff.account_diffs.get(1).expect("a1").address, addr_hi);
+
+        // Storage diffs strictly sorted ascending by (Address, slot), with s4 no-op omitted.
+        assert_eq!(diff.storage_diffs.len(), 3);
+        assert_eq!(
+            diff.storage_diffs.first().expect("s1"),
+            &StorageSlotDiff {
+                address: addr_hi,
+                slot: s1,
+                prev_value: U256::from(10u64),
+                next_value: U256::from(99u64),
+            }
+        );
+        assert_eq!(
+            diff.storage_diffs.get(1).expect("s2"),
+            &StorageSlotDiff {
+                address: addr_hi,
+                slot: s2,
+                prev_value: U256::from(20u64),
+                next_value: U256::from(25u64),
+            }
+        );
+        assert_eq!(
+            diff.storage_diffs.get(2).expect("s3"),
+            &StorageSlotDiff {
+                address: addr_hi,
+                slot: s3,
+                prev_value: U256::ZERO,
+                next_value: U256::from(30u64),
+            }
+        );
+
+        // Unsorted receipts sorted cleanly by (tx_index, log_index) and ArbOS addresses sorted.
+        assert_eq!(diff.receipt_logs.len(), 2);
+        assert_eq!(diff.receipt_logs.first().expect("l0").tx_index, 0);
+        assert_eq!(diff.receipt_logs.get(1).expect("l1").tx_index, 1);
+        assert_eq!(
+            summary.arbos_precompiles_touched,
+            vec![ARB_SYS_PRECOMPILE, ARB_GAS_INFO_PRECOMPILE]
+        );
+
+        // Verify streaming prestate JSON deserializer matches Vec<PrestateTxTraceEntry> bit-for-bit,
+        // including when "post" appears before "pre" and across Stylus/destroy/recreate cases!
+        let json = serde_json::to_string(&traces).expect("serialize traces");
+        let streamed: StreamedPrestateBlock = serde_json::from_str(&json).expect("streamed parse");
+        let (streamed_diff, streamed_summary) =
+            finalize_streamed_prestate_block(block_num, block_hash, &txs, &receipts, streamed)
+                .expect("streamed finalize");
+        assert_eq!(streamed_diff, diff);
+        assert_eq!(streamed_summary, summary);
+
+        // Adversarial JSON ordering: "post" before "pre" + unknown extra fields + Stylus deployment.
+        let stylus_code = Bytes::from_static(&[0xEF, 0xF0, 0x00, 0x01, 0x02, 0x03]);
+        let post_before_pre_json = format!(
+            r#"[{{"txHash":"{tx0_hash:#x}","extraIgnored":123,"result":{{"post":{{"{addr_hi:#x}":{{"balance":"0x5a","code":"0x{}","storage":{{"0x02":"0x19","0x03":"0x1e"}}}}}},"pre":{{"{addr_hi:#x}":{{"balance":"0x64","storage":{{"0x01":"0x0a","0x02":"0x14"}}}}}}}}}},{{"txHash":"{tx1_hash:#x}","result":{{"pre":{{"{addr_hi:#x}":{{"balance":"0x5a","storage":{{"0x02":"0x19"}}}}}},"post":{{}}}}}}]"#,
+            hex::encode(&stylus_code)
+        );
+        let parsed_vec: Vec<PrestateTxTraceEntry> =
+            serde_json::from_str(&post_before_pre_json).expect("vec parse");
+        let expected = convert_prestate_traces_to_bundle_diff(
+            block_num,
+            block_hash,
+            &txs,
+            &receipts,
+            &parsed_vec,
+        )
+        .expect("vec convert");
+        let parsed_streamed: StreamedPrestateBlock =
+            serde_json::from_str(&post_before_pre_json).expect("streamed parse 2");
+        let actual = finalize_streamed_prestate_block(
+            block_num,
+            block_hash,
+            &txs,
+            &receipts,
+            parsed_streamed,
+        )
+        .expect("streamed convert 2");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn hex_block_number_param_serializes_canonical_minimal_hex() {
+        for num in [0u64, 1, 9, 10, 15, 16, 255, 256, 0x1234_abcd, u64::MAX] {
+            let encoded = serde_json::to_string(&HexBlockNumberParam(num)).expect("serialize");
+            assert_eq!(encoded, format!("\"0x{num:x}\""));
+        }
+    }
+
+    struct BatchMockChainState {
+        by_hash: HashMap<String, (u64, B256, B256)>,
+        by_num: HashMap<u64, (B256, B256)>,
+        fail_hashes: HashMap<String, u64>,
+    }
+
+    async fn spawn_batch_capable_mock_rpc(
+        state: Arc<BatchMockChainState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rpc");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state_ref = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let body_start = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(chunk) = tmp.get(..n) {
+                            buf.extend_from_slice(chunk);
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos.saturating_add(4);
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(buf.get(..body_start).unwrap_or(&[]));
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len().saturating_sub(body_start) < content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(chunk) = tmp.get(..n) {
+                            buf.extend_from_slice(chunk);
+                        }
+                    }
+                    let body = buf.get(body_start..).unwrap_or(&[]);
+                    let Ok(parsed): Result<serde_json::Value, _> = serde_json::from_slice(body)
+                    else {
+                        return;
+                    };
+                    let resp_val = match parsed {
+                        serde_json::Value::Array(items) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                out.push(eval_batch_mock_item(&state_ref, &item).await);
+                            }
+                            serde_json::Value::Array(out)
+                        }
+                        single => eval_batch_mock_item(&state_ref, &single).await,
+                    };
+                    let resp_body = resp_val.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    async fn eval_batch_mock_item(
+        state: &BatchMockChainState,
+        v: &serde_json::Value,
+    ) -> serde_json::Value {
+        let id = v.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+        let method = v
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let arg0 = v
+            .get("params")
+            .and_then(|p| p.get(0))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if method == "eth_getBlockByHash"
+            && let Some(&delay_ms) = state.fail_hashes.get(arg0)
+        {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": format!("mock fail for {arg0}") }
+            });
+        }
+        let result =
+            match method {
+                "eth_getBlockByNumber" => {
+                    let hex = arg0.strip_prefix("0x").unwrap_or(arg0);
+                    let num = u64::from_str_radix(hex, 16).unwrap_or(0);
+                    state.by_num.get(&num).map_or(serde_json::Value::Null, |&(h, parent)| {
+                    serde_json::json!({
+                        "number": format!("0x{num:x}"),
+                        "hash": format!("{h:#x}"),
+                        "parentHash": format!("{parent:#x}"),
+                        "stateRoot": format!("{:#x}", B256::repeat_byte(0xaa)),
+                        "timestamp": format!("0x{:x}", 1_800_000_000u64.saturating_add(num)),
+                    })
+                })
+                }
+                "eth_getBlockByHash" => state.by_hash.get(arg0).map_or(
+                    serde_json::Value::Null,
+                    |&(num, h, parent)| {
+                        serde_json::json!({
+                            "number": format!("0x{num:x}"),
+                            "hash": format!("{h:#x}"),
+                            "parentHash": format!("{parent:#x}"),
+                            "stateRoot": format!("{:#x}", B256::repeat_byte(0xaa)),
+                            "timestamp": format!("0x{:x}", 1_800_000_000u64.saturating_add(num)),
+                            "baseFeePerGas": "0x5f5e100",
+                            "transactions": []
+                        })
+                    },
+                ),
+                "eth_getBlockReceipts" | "debug_traceBlockByHash" => serde_json::json!([]),
+                _ => serde_json::Value::Null,
+            };
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    fn make_chain_hash(tag: u8, num: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = tag;
+        if let Some(tail) = bytes.get_mut(24..32) {
+            tail.copy_from_slice(&num.to_be_bytes());
+        }
+        B256::from(bytes)
+    }
+
+    fn make_seeded_ref(tag: u8, num: u64) -> BlockRef {
+        BlockRef {
+            chain: Chain::ArbitrumOne,
+            number: num,
+            hash: make_chain_hash(tag, num),
+            parent_hash: make_chain_hash(tag, num.saturating_sub(1)),
+            state_root: B256::repeat_byte(0xaa),
+            timestamp: 1_800_000_000u64.saturating_add(num),
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_concurrent_walk_matches_serial_for_catchup_and_reorg() {
+        let mut by_hash = HashMap::new();
+        let mut by_num = HashMap::new();
+
+        for n in 100u64..=116 {
+            let h = make_chain_hash(0x01, n);
+            let p = make_chain_hash(0x01, n.saturating_sub(1));
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num.insert(n, (h, p));
+        }
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+        }
+
+        // 1. 16-block forward catch-up parity (batched concurrent vs serial)
+        let state_catchup = Arc::new(BatchMockChainState {
+            by_hash: by_hash.clone(),
+            by_num: by_num.clone(),
+            fail_hashes: HashMap::new(),
+        });
+        let (addr1, srv1) = spawn_batch_capable_mock_rpc(state_catchup).await;
+        let fast_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr1}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr1}")).expect("cfg"))
+                .expect("rpc");
+        serial_client
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+
+        let mut fast_walk = NitroCanonicalReconciler::new(fast_client, 32);
+        let mut serial_walk = NitroCanonicalReconciler::new(serial_client, 32);
+        fast_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+        serial_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+
+        let fast_res = fast_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect("fast catchup");
+        let serial_res = serial_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect("serial catchup");
+        assert_eq!(fast_res, serial_res);
+        srv1.abort();
+
+        // 2. 16-block deep reorg parity (headers reflect new fork 0x02)
+        let mut by_num_fork = by_num;
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_num_fork.insert(n, (h, p));
+        }
+        let state_reorg = Arc::new(BatchMockChainState {
+            by_hash,
+            by_num: by_num_fork,
+            fail_hashes: HashMap::new(),
+        });
+        let (addr2, srv2) = spawn_batch_capable_mock_rpc(state_reorg).await;
+        let fast_client2 =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr2}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client2 =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr2}")).expect("cfg"))
+                .expect("rpc");
+        serial_client2
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+        let mut fast_walk2 = NitroCanonicalReconciler::new(fast_client2, 32);
+        let mut serial_walk2 = NitroCanonicalReconciler::new(serial_client2, 32);
+        for n in 100u64..=116 {
+            fast_walk2.push_canonical_ref(make_seeded_ref(0x01, n));
+            serial_walk2.push_canonical_ref(make_seeded_ref(0x01, n));
+        }
+        let fast_reorg = fast_walk2
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("fast reorg");
+        let serial_reorg = serial_walk2
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("serial reorg");
+        assert_eq!(fast_reorg, serial_reorg);
+        assert!(matches!(
+            fast_reorg,
+            Some((ChainFeedEvent::CanonicalReorged { .. }, _))
+        ));
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn batched_concurrent_walk_handles_midwalk_mismatch_and_descending_error_order() {
+        let mut by_hash = HashMap::new();
+        let mut by_num = HashMap::new();
+        for n in 100u64..=116 {
+            let h = make_chain_hash(0x01, n);
+            let p = make_chain_hash(0x01, n.saturating_sub(1));
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num.insert(n, (h, p));
+        }
+        let mut by_num_mismatch = by_num.clone();
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num_mismatch.insert(n, (h, p));
+        }
+        // Corrupt header at height 108 to force mid-walk fallback to serial parent-hash walk.
+        by_num_mismatch.insert(108, (B256::repeat_byte(0xff), B256::repeat_byte(0xfe)));
+
+        let state_mismatch = Arc::new(BatchMockChainState {
+            by_hash: by_hash.clone(),
+            by_num: by_num_mismatch,
+            fail_hashes: HashMap::new(),
+        });
+        let (addr3, srv3) = spawn_batch_capable_mock_rpc(state_mismatch).await;
+        let mismatch_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr3}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr3}")).expect("cfg"))
+                .expect("rpc");
+        serial_client
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+        let mut mismatch_walk = NitroCanonicalReconciler::new(mismatch_client, 32);
+        let mut serial_walk = NitroCanonicalReconciler::new(serial_client, 32);
+        for n in 100u64..=116 {
+            mismatch_walk.push_canonical_ref(make_seeded_ref(0x01, n));
+            serial_walk.push_canonical_ref(make_seeded_ref(0x01, n));
+        }
+        let mm_res = mismatch_walk
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("mismatch fallback reorg");
+        let serial_res = serial_walk
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("serial reorg");
+        assert_eq!(mm_res, serial_res);
+        srv3.abort();
+
+        // Deterministic descending error precedence: higher block 114 fails slower than 110,
+        // yet block 114's error must be returned matching serial descending walk.
+        let h114 = make_chain_hash(0x01, 114);
+        let h110 = make_chain_hash(0x01, 110);
+        let state_err = Arc::new(BatchMockChainState {
+            by_hash,
+            by_num,
+            fail_hashes: HashMap::from([(format!("{h114:#x}"), 40), (format!("{h110:#x}"), 0)]),
+        });
+        let (addr4, srv4) = spawn_batch_capable_mock_rpc(state_err).await;
+        let err_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr4}")).expect("cfg"))
+                .expect("rpc");
+        let mut err_walk = NitroCanonicalReconciler::new(err_client, 32);
+        err_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+        let err = err_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect_err("expected error");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(&format!("{h114:#x}")),
+            "expected descending-first error for block 114, got: {msg}"
+        );
+        srv4.abort();
     }
 }

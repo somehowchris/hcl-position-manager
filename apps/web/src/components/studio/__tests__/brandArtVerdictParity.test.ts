@@ -8,10 +8,12 @@ import { PreferencesProvider } from "@/components/providers/PreferencesProvider"
 import { ReviewContext, type Lock, type Option, type Review } from "../decision/Review";
 import {
   Verdict,
+  buildVerdictContours,
   getVerdictContours,
   isVerdictContoursInitialized,
 } from "../decision/Verdict";
-import { Landscape, getBrandArtPlates } from "../foundation/BrandArt";
+import { MAX_FIXED1_BYTES, decodeAscii, ensureByteCapacity, writeFixed1 } from "../fixed1";
+import { Landscape, buildBrandArtPlates, getBrandArtPlates } from "../foundation/BrandArt";
 
 function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -193,4 +195,100 @@ test("BrandArt getBrandArtPlates memoizes across mounts with byte-exact SHA-256 
   assert.ok(mount1.includes(expected[0]));
   assert.ok(mount1.includes(expected[1]));
   assert.ok(mount1.includes(expected[2]));
+});
+
+test("writeFixed1 and decodeAscii match Number.prototype.toFixed(1) across adversarial IEEE-754 boundaries", () => {
+  const edgeCases = [
+    0,
+    -0,
+    0.04,
+    -0.04,
+    0.049_999_999,
+    -0.049_999_999,
+    0.05,
+    -0.05,
+    0.15,
+    -0.15,
+    0.25,
+    -0.25,
+    0.35,
+    -0.35,
+    1.25,
+    -1.25,
+    2.55,
+    -2.55,
+    9.94,
+    9.95,
+    9.96,
+    -9.95,
+    99.94,
+    99.95,
+    99.96,
+    -99.95,
+    999.94,
+    999.95,
+    999.96,
+    -999.95,
+    9_999.94,
+    9_999.95,
+    9_999.96,
+    -9_999.94,
+    -9_999.95,
+    -9_999.96,
+    10_000,
+    -10_000,
+    123_456.78,
+    -123_456.78,
+    9.999_999_999_999_999e20,
+    -9.999_999_999_999_999e20,
+    1e21,
+    -1e21,
+    Number.MAX_VALUE,
+    -Number.MAX_VALUE,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ];
+  const scratch = new Uint8Array(MAX_FIXED1_BYTES);
+  for (const value of edgeCases) {
+    const written = writeFixed1(scratch, 0, value);
+    assert.ok(written <= MAX_FIXED1_BYTES, `overflow for ${String(value)}: ${written}`);
+    assert.equal(decodeAscii(scratch, written), value.toFixed(1), `mismatch for ${String(value)}`);
+  }
+
+  // Dense sweep across coordinate range including exact tenths and half-tenths.
+  for (let k = -2_500; k <= 17_500; k++) {
+    const value = k * 0.05;
+    const written = writeFixed1(scratch, 0, value);
+    assert.equal(decodeAscii(scratch, written), value.toFixed(1), `sweep mismatch at k=${k}`);
+  }
+});
+
+test("ensureByteCapacity grows empty and small buffers without losing prefix bytes", () => {
+  let buf = ensureByteCapacity(new Uint8Array(0), 0, 16);
+  assert.ok(buf.length >= 16);
+  buf[0] = 77;
+  buf[1] = 49;
+  const grown = ensureByteCapacity(buf, 2, buf.length);
+  assert.ok(grown.length >= buf.length + 2);
+  assert.equal(decodeAscii(grown, 2), "M1");
+});
+
+test("buildBrandArtPlates and buildVerdictContours are deterministic across repeated fresh builds", () => {
+  const platesA = buildBrandArtPlates();
+  const platesB = buildBrandArtPlates();
+  assert.deepEqual(platesA, platesB);
+  assert.equal(
+    sha256Hex(platesA.join("|")),
+    "5f4ded8cd8f79cd184fcbbd9cbbc2a4cbf8773ab5bd61770dbadcfae8eaad9a4",
+  );
+
+  const contoursA = renderToStaticMarkup(React.createElement("g", null, ...buildVerdictContours()));
+  const contoursB = renderToStaticMarkup(React.createElement("g", null, ...buildVerdictContours()));
+  assert.equal(contoursA, contoursB);
+  assert.equal(contoursA, referenceContourMarkup());
+  assert.equal(
+    sha256Hex(contoursA),
+    "b877a6823ef6923df270296ef429a0c1d72ecc9a133d6e627e9cc5146abe1fbb",
+  );
 });

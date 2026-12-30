@@ -282,43 +282,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_argv_parallel_preserves_trace_order_and_first_error_by_index() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::driver::delayed_command;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ok_script = tmp.path().join("ok.sh");
-        fs::write(&ok_script, "#!/bin/sh\nsleep \"$1\"\n").expect("write ok.sh");
-        let mut perms = fs::metadata(&ok_script).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&ok_script, perms).expect("chmod");
-        let ok_bin = ok_script.display().to_string();
-
-        let cmds = vec![
-            vec![ok_bin.clone(), "0.05".to_owned(), "appearance".to_owned()],
-            vec![ok_bin, "0.01".to_owned(), "reduce-motion".to_owned()],
+        let cmds = [
+            delayed_command("0.05", "appearance", 0),
+            delayed_command("0.01", "reduce-motion", 0),
         ];
         let trace = run_argv_parallel(&cmds).expect("parallel ok");
         let expected: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
         assert_eq!(trace, expected);
 
-        let fail_script = tmp.path().join("fail.sh");
-        fs::write(
-            &fail_script,
-            "#!/bin/sh\nsleep \"$1\"\necho \"$2\" >&2\nexit 1\n",
-        )
-        .expect("write fail.sh");
-        let mut fperms = fs::metadata(&fail_script).expect("meta").permissions();
-        fperms.set_mode(0o755);
-        fs::set_permissions(&fail_script, fperms).expect("chmod");
-        let fail_bin = fail_script.display().to_string();
-
         let err = run_argv_parallel(&[
-            vec![
-                fail_bin.clone(),
-                "0.05".to_owned(),
-                "macos-err-0".to_owned(),
-            ],
-            vec![fail_bin, "0.01".to_owned(), "macos-err-1".to_owned()],
+            delayed_command("0.05", "macos-err-0", 1),
+            delayed_command("0.01", "macos-err-1", 1),
         ])
         .expect_err("must fail");
         assert!(

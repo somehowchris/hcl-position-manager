@@ -521,8 +521,8 @@ fn synthetic_scenario_snapshot_delta(scenario: &ScenarioSpec) -> u32 {
 /// Effective raw-frame buffer weight for a synthetic scenario: takes the maximum of its step count
 /// and its total captured frames (`CaptureMotion` retains `frames.max(2) + 1` RGBA images per step).
 fn synthetic_scenario_buffer_weight(scenario: &ScenarioSpec) -> usize {
-    let frame_weight = usize::try_from(synthetic_scenario_snapshot_delta(scenario))
-        .unwrap_or(usize::MAX);
+    let frame_weight =
+        usize::try_from(synthetic_scenario_snapshot_delta(scenario)).unwrap_or(usize::MAX);
     scenario.steps.len().max(frame_weight)
 }
 

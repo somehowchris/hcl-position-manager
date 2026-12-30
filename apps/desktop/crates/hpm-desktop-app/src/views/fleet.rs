@@ -63,6 +63,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
+    if app.fleet_awaiting_snapshot() {
+        return column![
+            sub_bar,
+            container(
+                text(crate::store::FLEET_WAITING)
+                    .font(font_sans())
+                    .color(ink_c)
+            )
+            .padding([24, 40])
+        ]
+        .width(Length::Fill)
+        .into();
+    }
+
     let v_field_rule = || {
         container(text(""))
             .width(Length::Fixed(1.0))
@@ -79,16 +93,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .rsplit_once(' ')
         .map_or((nav_full, ""), |(n, u)| (n, u));
 
-    let in_transit_str = if fl.in_transit_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
-    } else {
-        fl.in_transit_usdc_display.clone()
-    };
-    let wave1_str = if fl.awaiting_wave1_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
-    } else {
-        fl.awaiting_wave1_usdc_display.clone()
-    };
+    let [in_transit_str, wave1_str] = app.fleet_transit_displays();
 
     // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
     let locale = app.snapshot.shell.locale;

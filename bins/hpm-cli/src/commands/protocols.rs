@@ -242,7 +242,7 @@ pub fn run(
     } else {
         let root = resolve_workspace_root(workspace_root)?;
         let contracts_verified = count_contracts_from_manifest(&root.join("contracts"))?;
-        let protocols = ProtocolModuleRegistry::load_from_workspace(&root)?;
+        let protocols = ProtocolModuleRegistry::load_from_workspace_verified(&root)?;
         (protocols, None, contracts_verified)
     };
 

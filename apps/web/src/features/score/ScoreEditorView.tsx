@@ -29,6 +29,11 @@ import type { HclCodeMirrorProps } from "@/features/score/HclCodeMirror";
 import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
 import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
 import { buildStarterHcl, sortModulesCanonically } from "@/features/score/starterHcl";
+import {
+  buildProtocolModuleSearchIndex,
+  filterProtocolModules,
+  findFocusLine,
+} from "@/features/score/scoreEditorHelpers";
 import type {
   DefinitionLocationDto,
   HclAnalyzeResponse,
@@ -172,22 +177,6 @@ function clearDraft(): void {
   } catch {
     // Best-effort clear when session storage is unavailable.
   }
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Resolves a Review Desk step reference to a 1-based source line, or `null` when the reference
- * cannot be located honestly (e.g. a DAG node index with no source span in this file).
- */
-function findFocusLine(source: string, stepId: string): number | null {
-  const id = stepId.trim();
-  if (!id || /^n-\d+$/.test(id)) return null;
-  const declaration = new RegExp(`^\\s*(?:action|use|position)\\s+"${escapeRegExp(id)}"\\s*\\{`);
-  const matches = source.split("\n").flatMap((line, index) => (declaration.test(line) ? [index + 1] : []));
-  return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
 type StatusBanner =
@@ -479,18 +468,12 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
 
   const isDemo = Boolean(catalogResult?.ok && catalogResult.source === "demo");
 
-  const filteredModules = useMemo(() => {
-    const q = catalogSearch.trim().toLowerCase();
-    return modules.filter((m) => {
-      if (catalogKind !== "all" && m.kind !== catalogKind) return false;
-      if (!q) return true;
-      return (
-        m.id.toLowerCase().includes(q) ||
-        m.path.toLowerCase().includes(q) ||
-        m.protocols.some((p) => p.toLowerCase().includes(q))
-      );
-    });
-  }, [modules, catalogSearch, catalogKind]);
+  const moduleSearchIndex = useMemo(() => buildProtocolModuleSearchIndex(modules), [modules]);
+
+  const filteredModules = useMemo(
+    () => filterProtocolModules(moduleSearchIndex, catalogSearch, catalogKind),
+    [moduleSearchIndex, catalogSearch, catalogKind],
+  );
 
   const handleCompile = useCallback(async () => {
     const reqRevision = sourceRevisionRef.current;

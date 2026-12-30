@@ -12,10 +12,11 @@
 //! - **`TMPO19-29`:** Account headers returned from [`SimStateRead::basic_account`] strip inline
 //!   `code` to `None`; runtime bytecode is always loaded through [`SimStateRead::code_by_hash`].
 
+use core::array;
 use core::cell::RefCell;
+use core::hash::{BuildHasherDefault, Hash, Hasher};
 use std::collections::HashMap;
-use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
@@ -170,123 +171,248 @@ pub enum PersistentBridgeMessage {
     },
 }
 
-#[derive(Debug)]
-struct LruNode {
-    key: B256,
-    value: SimBytecode,
-    prev: Option<usize>,
-    next: Option<usize>,
+const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+const ACCOUNT_CACHE_SHARDS: usize = 16;
+const STORAGE_CACHE_SHARDS: usize = 32;
+
+/// Fast deterministic non-cryptographic hasher for internal fixed-width EVM keys (`B256`,
+/// `Address`, `(Address, U256)`, `u64`), avoiding `SipHash` overhead on hot state-cache reads.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
 }
 
-/// Zero-`unsafe`, O(1) bounded LRU map storing cryptographically verified `B256 -> SimBytecode`.
-#[derive(Debug)]
-struct BoundedCodeLru {
-    capacity: usize,
-    index: HashMap<B256, usize>,
-    nodes: Vec<LruNode>,
-    head: Option<usize>,
-    tail: Option<usize>,
+impl FxHasher {
+    #[inline]
+    const fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_HASH_K);
+    }
 }
 
-impl BoundedCodeLru {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            index: HashMap::new(),
-            nodes: Vec::new(),
-            head: None,
-            tail: None,
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks8, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks8 {
+            self.add_to_hash(u64::from_ne_bytes(chunk));
         }
-    }
-
-    fn detach(&mut self, idx: usize) {
-        let Some(node) = self.nodes.get(idx) else {
-            return;
-        };
-        let prev = node.prev;
-        let next = node.next;
-        if let Some(p) = prev {
-            if let Some(prev_node) = self.nodes.get_mut(p) {
-                prev_node.next = next;
-            }
-        } else {
-            self.head = next;
+        let (chunks4, tail) = rem.as_chunks::<4>();
+        for &chunk in chunks4 {
+            self.add_to_hash(u64::from(u32::from_ne_bytes(chunk)));
         }
-        if let Some(n) = next {
-            if let Some(next_node) = self.nodes.get_mut(n) {
-                next_node.prev = prev;
-            }
-        } else {
-            self.tail = prev;
+        for &byte in tail {
+            self.add_to_hash(u64::from(byte));
         }
-        if let Some(node_mut) = self.nodes.get_mut(idx) {
-            node_mut.prev = None;
-            node_mut.next = None;
-        }
-    }
-
-    fn push_front(&mut self, idx: usize) {
-        let old_head = self.head;
-        if let Some(node_mut) = self.nodes.get_mut(idx) {
-            node_mut.prev = None;
-            node_mut.next = old_head;
-        }
-        if let Some(h) = old_head {
-            if let Some(head_node) = self.nodes.get_mut(h) {
-                head_node.prev = Some(idx);
-            }
-        } else {
-            self.tail = Some(idx);
-        }
-        self.head = Some(idx);
-    }
-
-    fn move_to_front(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
-        }
-        self.detach(idx);
-        self.push_front(idx);
     }
 
     #[inline]
-    fn peek(&self, key: &B256) -> Option<(usize, SimBytecode)> {
-        let &idx = self.index.get(key)?;
-        let node = self.nodes.get(idx)?;
-        Some((idx, node.value.share()))
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
     }
 
-    fn insert(&mut self, key: B256, value: SimBytecode) {
-        if let Some(&existing_idx) = self.index.get(&key) {
-            if let Some(node) = self.nodes.get_mut(existing_idx) {
-                node.value = value;
-            }
-            self.move_to_front(existing_idx);
-            return;
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+/// 64-byte cache-line-aligned wrapper preventing false sharing across concurrent shard locks.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CachePadded<T>(T);
+
+#[inline]
+fn account_shard_index(address: Address) -> usize {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = address.0.0;
+    let lo = u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+    let hi = u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15]);
+    let tail = u64::from(u32::from_ne_bytes([a16, a17, a18, a19]));
+    let mixed = (lo.rotate_left(5) ^ hi ^ tail.rotate_left(13)).wrapping_mul(FX_HASH_K);
+    let [top, ..] = mixed.to_be_bytes();
+    usize::from(top & 0x0F)
+}
+
+#[inline]
+fn storage_shard_index(address: Address, slot: U256) -> usize {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = address.0.0;
+    let lo = u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+    let hi = u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15]);
+    let tail = u64::from(u32::from_ne_bytes([a16, a17, a18, a19]));
+    let &[l0, l1, l2, l3] = slot.as_limbs();
+    let mixed = (lo.rotate_left(5)
+        ^ hi
+        ^ tail.rotate_left(13)
+        ^ l0
+        ^ l1.rotate_left(7)
+        ^ l2.rotate_left(17)
+        ^ l3.rotate_left(29))
+    .wrapping_mul(FX_HASH_K);
+    let [top, ..] = mixed.to_be_bytes();
+    usize::from(top & 0x1F)
+}
+
+#[derive(Debug)]
+struct ClockSlot {
+    key: B256,
+    value: SimBytecode,
+    referenced: AtomicBool,
+}
+
+/// Zero-`unsafe`, O(1) bounded CLOCK second-chance map storing cryptographically verified
+/// `B256 -> SimBytecode` with strictly read-only lock hits (no write-lock promotion on hits).
+#[derive(Debug)]
+struct ClockCodeShard {
+    capacity: usize,
+    index: FxHashMap<B256, usize>,
+    slots: Vec<ClockSlot>,
+    hand: usize,
+}
+
+impl ClockCodeShard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            index: FxHashMap::default(),
+            slots: Vec::new(),
+            hand: 0,
         }
-        if self.nodes.len() < self.capacity {
-            let idx = self.nodes.len();
-            self.nodes.push(LruNode {
+    }
+
+    #[inline]
+    fn get(&self, key: &B256) -> Option<SimBytecode> {
+        let &idx = self.index.get(key)?;
+        let slot = self.slots.get(idx)?;
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(slot.value.share())
+    }
+
+    /// Inserts `(key, value)` into this shard and returns `true` iff total entry count increased.
+    fn insert(&mut self, key: B256, value: SimBytecode) -> bool {
+        if let Some(&existing_idx) = self.index.get(&key) {
+            if let Some(slot) = self.slots.get_mut(existing_idx) {
+                slot.value = value;
+                *slot.referenced.get_mut() = true;
+            }
+            return false;
+        }
+        if self.slots.len() < self.capacity {
+            let idx = self.slots.len();
+            self.slots.push(ClockSlot {
                 key,
                 value,
-                prev: None,
-                next: None,
+                referenced: AtomicBool::new(false),
             });
             self.index.insert(key, idx);
-            self.push_front(idx);
-            return;
+            return true;
         }
-        if let Some(evict_idx) = self.tail {
-            self.detach(evict_idx);
-            if let Some(node) = self.nodes.get_mut(evict_idx) {
-                let evicted_key = node.key;
-                self.index.remove(&evicted_key);
-                node.key = key;
-                node.value = value;
-                self.index.insert(key, evict_idx);
-                self.push_front(evict_idx);
+        let len = self.slots.len();
+        if len == 0 {
+            return false;
+        }
+        for _ in 0..=len {
+            let idx = if self.hand >= len { 0 } else { self.hand };
+            let next_hand = idx.saturating_add(1);
+            self.hand = if next_hand >= len { 0 } else { next_hand };
+            let Some(slot) = self.slots.get_mut(idx) else {
+                return false;
+            };
+            if *slot.referenced.get_mut() {
+                *slot.referenced.get_mut() = false;
+                continue;
             }
+            let evicted_key = slot.key;
+            self.index.remove(&evicted_key);
+            slot.key = key;
+            slot.value = value;
+            *slot.referenced.get_mut() = false;
+            self.index.insert(key, idx);
+            return false;
         }
+        false
+    }
+}
+
+#[derive(Debug)]
+struct SharedCodeCacheInner {
+    capacity: usize,
+    shard_mask: u8,
+    len: AtomicUsize,
+    shards: Box<[CachePadded<RwLock<ClockCodeShard>>]>,
+}
+
+impl SharedCodeCacheInner {
+    #[inline]
+    fn shard_for(&self, code_hash: &B256) -> Option<&RwLock<ClockCodeShard>> {
+        let [b0, ..] = code_hash.0;
+        let idx = usize::from(b0 & self.shard_mask);
+        self.shards.get(idx).map(|padded| &padded.0)
     }
 }
 
@@ -299,7 +425,7 @@ impl BoundedCodeLru {
 /// account, storage, and block-hash state NEVER lives here.
 #[derive(Debug)]
 pub struct SharedCodeCache {
-    inner: Arc<RwLock<BoundedCodeLru>>,
+    inner: Arc<SharedCodeCacheInner>,
 }
 
 impl Default for SharedCodeCache {
@@ -313,8 +439,28 @@ impl SharedCodeCache {
     /// distinct verified `B256 -> SimBytecode` entries (minimum `1`).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let (shard_count, shard_mask) = if cap >= 1_024 {
+            (32usize, 31u8)
+        } else if cap >= 256 {
+            (16usize, 15u8)
+        } else {
+            (1usize, 0u8)
+        };
+        let base = cap.checked_div(shard_count).unwrap_or(1);
+        let rem = cap.checked_rem(shard_count).unwrap_or(0);
+        let mut shards = Vec::with_capacity(shard_count);
+        for i in 0..shard_count {
+            let shard_cap = base.saturating_add(usize::from(i < rem));
+            shards.push(CachePadded(RwLock::new(ClockCodeShard::new(shard_cap))));
+        }
         Self {
-            inner: Arc::new(RwLock::new(BoundedCodeLru::new(capacity))),
+            inner: Arc::new(SharedCodeCacheInner {
+                capacity: cap,
+                shard_mask,
+                len: AtomicUsize::new(0),
+                shards: shards.into_boxed_slice(),
+            }),
         }
     }
 
@@ -327,27 +473,25 @@ impl SharedCodeCache {
         }
     }
 
-    /// Looks up a verified bytecode by `code_hash` under a shared read lock, returning an `O(1)`
-    /// [`SimBytecode::share`] handle on hit and promoting non-head hits to MRU when uncontended.
+    /// Looks up a verified bytecode by `code_hash` under a shared shard read lock, returning an
+    /// `O(1)` [`SimBytecode::share`] handle on hit without taking a write lock.
     #[must_use]
     #[inline]
     pub fn get(&self, code_hash: &B256) -> Option<SimBytecode> {
-        let (idx, code, already_head) = {
-            let guard = self.inner.read();
-            let (idx, code) = guard.peek(code_hash)?;
-            (idx, code, guard.head == Some(idx))
-        };
-        if !already_head
-            && let Some(mut write_guard) = self.inner.try_write()
-            && write_guard.index.get(code_hash) == Some(&idx)
+        let shard = self.inner.shard_for(code_hash)?;
+        shard.read().get(code_hash)
+    }
+
+    fn insert_preverified(&self, code_hash: B256, code: SimBytecode) {
+        if let Some(shard) = self.inner.shard_for(&code_hash)
+            && shard.write().insert(code_hash, code)
         {
-            write_guard.move_to_front(idx);
+            self.inner.len.fetch_add(1, Ordering::Relaxed);
         }
-        Some(code)
     }
 
     /// Cryptographically verifies `keccak256(code) == code_hash` once and inserts `(code_hash,
-    /// code)` into the bounded LRU cache.
+    /// code)` into the bounded cache.
     ///
     /// # Errors
     ///
@@ -357,26 +501,29 @@ impl SharedCodeCache {
             return Ok(());
         }
         code.verify_code_hash(code_hash)?;
-        self.inner.write().insert(code_hash, code);
+        self.insert_preverified(code_hash, code);
         Ok(())
     }
 
     /// Returns the number of cached verified bytecodes.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
-        self.inner.read().index.len()
+        self.inner.len.load(Ordering::Relaxed)
     }
 
     /// Returns `true` iff no verified bytecodes are currently cached.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.read().index.is_empty()
+        self.len() == 0
     }
 
     /// Returns the maximum number of entries retained by this cache.
     #[must_use]
+    #[inline]
     pub fn capacity(&self) -> usize {
-        self.inner.read().capacity
+        self.inner.capacity
     }
 }
 
@@ -387,26 +534,69 @@ impl Clone for SharedCodeCache {
     }
 }
 
-type WaiterMap<K, T> = Mutex<HashMap<K, Vec<mpsc::SyncSender<Result<T, SimError>>>>>;
+type WaiterMap<K, T> = Mutex<FxHashMap<K, Vec<mpsc::SyncSender<Result<T, SimError>>>>>;
+type AccountShard = CachePadded<RwLock<FxHashMap<Address, Option<SimAccountInfo>>>>;
+type StorageShard = CachePadded<RwLock<FxHashMap<(Address, U256), U256>>>;
 
 /// Block-scoped snapshot-pinned read-through cache for mutable state (`accounts`, `storage`,
-/// `block_hashes`) with independent per-table `RwLock`s honoring `TMPO19-13`/`19`, `TMPO19-24`,
-/// and `TMPO19-29`.
+/// `block_hashes`) with cache-line-padded sharded `RwLock`s honoring `TMPO19-13`/`19`,
+/// `TMPO19-24`, and `TMPO19-29`.
 ///
 /// Immutable verified contract bytecodes live separately in [`SharedCodeCache`] so they survive
 /// across blocks and reorgs without redundant MDBX fetches or `keccak256` hashing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PinnedReadCache {
-    accounts: RwLock<HashMap<Address, Option<SimAccountInfo>>>,
-    storage: RwLock<HashMap<(Address, U256), U256>>,
-    block_hashes: RwLock<HashMap<u64, B256>>,
+    accounts: [AccountShard; ACCOUNT_CACHE_SHARDS],
+    storage: [StorageShard; STORAGE_CACHE_SHARDS],
+    block_hashes: CachePadded<RwLock<FxHashMap<u64, B256>>>,
+}
+
+impl Default for PinnedReadCache {
+    fn default() -> Self {
+        Self {
+            accounts: array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))),
+            storage: array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))),
+            block_hashes: CachePadded(RwLock::new(FxHashMap::default())),
+        }
+    }
 }
 
 impl PinnedReadCache {
+    #[inline]
+    fn account_shard(
+        &self,
+        address: Address,
+    ) -> &RwLock<FxHashMap<Address, Option<SimAccountInfo>>> {
+        let [first, ..] = &self.accounts;
+        &self
+            .accounts
+            .get(account_shard_index(address))
+            .unwrap_or(first)
+            .0
+    }
+
+    #[inline]
+    fn storage_shard(
+        &self,
+        address: Address,
+        slot: U256,
+    ) -> &RwLock<FxHashMap<(Address, U256), U256>> {
+        let [first, ..] = &self.storage;
+        &self
+            .storage
+            .get(storage_shard_index(address, slot))
+            .unwrap_or(first)
+            .0
+    }
+
     fn clear(&self) {
-        self.accounts.write().clear();
-        self.storage.write().clear();
-        self.block_hashes.write().clear();
+        for shard in &self.accounts {
+            shard.0.write().clear();
+        }
+        for shard in &self.storage {
+            shard.0.write().clear();
+        }
+        self.block_hashes.0.write().clear();
     }
 }
 
@@ -630,14 +820,14 @@ impl ChannelStateInner {
 
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         self.ensure_head_current()?;
-        if let Some(cached) = self.cache.accounts.read().get(&address) {
+        let acct_shard = self.cache.account_shard(address);
+        if let Some(cached) = acct_shard.read().get(&address) {
             return Ok(cached.as_ref().map(SimAccountInfo::without_code));
         }
 
         let epoch = self.cache_epoch.load(Ordering::Acquire);
         match begin_coalesced_lookup(&self.in_flight.basic, address, || {
-            self.cache
-                .accounts
+            acct_shard
                 .read()
                 .get(&address)
                 .map(|cached| cached.as_ref().map(SimAccountInfo::without_code))
@@ -687,9 +877,9 @@ impl ChannelStateInner {
                 // Publish verified bytecode BEFORE account metadata so readers observing a
                 // code_hash never miss an already-fetched contract (`TMPO19-29`).
                 if let Some((hash, code)) = extracted_code {
-                    let _ = self.code_cache.insert_verified(hash, code);
+                    self.code_cache.insert_preverified(hash, code);
                 }
-                self.cache.accounts.write().insert(address, normalized);
+                acct_shard.write().insert(address, normalized);
             }
             Ok(result)
         })();
@@ -738,7 +928,7 @@ impl ChannelStateInner {
             // the bridge worker already verified via `SimBytecode::from_stored_verified`).
             fetched.verify_code_hash(code_hash)?;
             let shared = fetched.share();
-            self.code_cache.inner.write().insert(code_hash, fetched);
+            self.code_cache.insert_preverified(code_hash, fetched);
             Ok(shared)
         })();
 
@@ -754,13 +944,14 @@ impl ChannelStateInner {
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
         self.ensure_head_current()?;
         let key = (address, slot);
-        if let Some(&val) = self.cache.storage.read().get(&key) {
+        let slot_shard = self.cache.storage_shard(address, slot);
+        if let Some(&val) = slot_shard.read().get(&key) {
             return Ok(val);
         }
 
         let epoch = self.cache_epoch.load(Ordering::Acquire);
         match begin_coalesced_lookup(&self.in_flight.storage, key, || {
-            self.cache.storage.read().get(&key).copied()
+            slot_shard.read().get(&key).copied()
         }) {
             CoalesceStep::Hit(hit) => return Ok(hit),
             CoalesceStep::Follower(rx) => {
@@ -787,7 +978,7 @@ impl ChannelStateInner {
             if self.cache_epoch.load(Ordering::Acquire) == epoch
                 && self.ensure_head_current().is_ok()
             {
-                self.cache.storage.write().insert(key, val);
+                slot_shard.write().insert(key, val);
             }
             Ok(val)
         })();
@@ -798,13 +989,13 @@ impl ChannelStateInner {
 
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
         self.ensure_head_current()?;
-        if let Some(&hash) = self.cache.block_hashes.read().get(&number) {
+        if let Some(&hash) = self.cache.block_hashes.0.read().get(&number) {
             return Ok(hash);
         }
 
         let epoch = self.cache_epoch.load(Ordering::Acquire);
         match begin_coalesced_lookup(&self.in_flight.block_hash, number, || {
-            self.cache.block_hashes.read().get(&number).copied()
+            self.cache.block_hashes.0.read().get(&number).copied()
         }) {
             CoalesceStep::Hit(hit) => return Ok(hit),
             CoalesceStep::Follower(rx) => {
@@ -830,7 +1021,7 @@ impl ChannelStateInner {
             if self.cache_epoch.load(Ordering::Acquire) == epoch
                 && self.ensure_head_current().is_ok()
             {
-                self.cache.block_hashes.write().insert(number, hash);
+                self.cache.block_hashes.0.write().insert(number, hash);
             }
             Ok(hash)
         })();
@@ -3820,5 +4011,203 @@ mod tests {
             U256::from(125u64),
             "fork B recipient balance must equal canonical 25 + fork B L1 transfer 100"
         );
+    }
+
+    #[test]
+    fn shared_code_cache_sharded_clock_bounds_and_multithreaded_parity() {
+        use std::sync::Barrier;
+
+        // 1. Capacity=1 edge case (minimum clamped from 0) must evict cleanly even when referenced.
+        let tiny = SharedCodeCache::new(0);
+        assert_eq!(tiny.capacity(), 1);
+        let c1 = Bytes::from_static(&[0x60, 0x11, 0x00]);
+        let h1 = keccak256(&c1);
+        let c2 = Bytes::from_static(&[0x60, 0x22, 0x00]);
+        let h2 = keccak256(&c2);
+        tiny.insert_verified(h1, SimBytecode::from_stored(Bytes::clone(&c1)))
+            .expect("insert c1");
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny.get(&h1).is_some(), "touch sets referenced bit");
+        // Duplicate insert must not inflate len.
+        tiny.insert_verified(h1, SimBytecode::from_stored(Bytes::clone(&c1)))
+            .expect("re-insert c1");
+        assert_eq!(tiny.len(), 1);
+        // Inserting c2 into cap=1 cache must sweep referenced bit and evict c1.
+        tiny.insert_verified(h2, SimBytecode::from_stored(Bytes::clone(&c2)))
+            .expect("insert c2");
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny.get(&h1).is_none(), "c1 evicted in cap=1 cache");
+        assert_eq!(
+            tiny.get(&h2).expect("c2 retained").original_byte_slice(),
+            c2.as_ref()
+        );
+
+        // 2. Sharded capacities (256 -> 16 shards, 1024 -> 32 shards, default 4096 -> 32 shards)
+        //    must honor exact upper capacity bound under heavy eviction and 8-thread concurrent hits.
+        for cap in [256usize, 1_024, DEFAULT_IMMUTABLE_CODE_CACHE_CAPACITY] {
+            let cache = SharedCodeCache::new(cap);
+            assert_eq!(cache.capacity(), cap);
+            let total_entries = cap.min(512).saturating_add(128);
+            let mut entries = Vec::with_capacity(total_entries);
+            for i in 0..total_entries {
+                let mut raw = [0u8; 16];
+                raw[0] = 0x60;
+                let idx_bytes = u64::try_from(i).unwrap_or(0).to_le_bytes();
+                raw[1..9].copy_from_slice(&idx_bytes);
+                let bytes = Bytes::copy_from_slice(&raw);
+                let hash = keccak256(&bytes);
+                cache
+                    .insert_verified(hash, SimBytecode::from_stored(Bytes::clone(&bytes)))
+                    .expect("insert verified bytecode");
+                entries.push((hash, bytes));
+            }
+            assert!(
+                cache.len() <= cache.capacity(),
+                "sharded cache length {} must never exceed capacity {}",
+                cache.len(),
+                cache.capacity()
+            );
+
+            // Exercise 8 concurrent reader threads verifying byte-exact parity on every hit.
+            let entries = Arc::new(entries);
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                let c = cache.share();
+                let e = Arc::clone(&entries);
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    let mut hits = 0usize;
+                    for step in 0..512usize {
+                        let idx = step
+                            .wrapping_mul(31)
+                            .wrapping_add(tid.wrapping_mul(17))
+                            .checked_rem(e.len())
+                            .unwrap_or(0);
+                        let (hash, expected) = e.get(idx).expect("entry in bounds");
+                        if let Some(code) = c.get(hash) {
+                            assert_eq!(
+                                code.original_byte_slice(),
+                                expected.as_ref(),
+                                "bytecode payload mismatch under concurrent sharded reads"
+                            );
+                            hits = hits.saturating_add(1);
+                        }
+                    }
+                    hits
+                }));
+            }
+            let total_hits: usize = handles
+                .into_iter()
+                .map(|h| h.join().expect("reader thread"))
+                .sum();
+            assert!(total_hits > 0, "concurrent readers must observe cache hits");
+        }
+    }
+
+    #[test]
+    fn sharded_pinned_read_cache_concurrent_reads_and_full_clear_invalidation() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+            Chain::Base,
+            500,
+            B256::repeat_byte(0x55),
+            DEFAULT_STATE_CHANNEL_CAPACITY,
+        );
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls_bg = Arc::clone(&worker_calls);
+        let worker = thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                let call_no = worker_calls_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                match req {
+                    StateReadRequest::StorageAt {
+                        address,
+                        slot,
+                        reply,
+                    } => {
+                        let val = U256::from(u64::from(address.0.0[19]))
+                            .wrapping_add(slot)
+                            .wrapping_add(U256::from(call_no));
+                        let _ = reply.send(Ok(val));
+                    }
+                    StateReadRequest::BasicAccount { address, reply } => {
+                        let nonce = u64::from(address.0.0[19]);
+                        let _ = reply.send(Ok(Some(SimAccountInfo::new(
+                            U256::from(nonce.saturating_mul(100)),
+                            nonce,
+                            KECCAK256_EMPTY,
+                            None,
+                        ))));
+                    }
+                    StateReadRequest::CodeByHash { reply, .. } => {
+                        let _ = reply.send(Ok(SimBytecode::empty()));
+                    }
+                    StateReadRequest::BlockHash { number, reply } => {
+                        let mut b = [0u8; 32];
+                        b[..8].copy_from_slice(&number.to_le_bytes());
+                        let _ = reply.send(Ok(B256::from(b)));
+                    }
+                }
+            }
+        });
+
+        let mut expected_slots = Vec::with_capacity(128);
+        for i in 0u8..64u8 {
+            let mut raw = [0u8; 20];
+            raw[0] = i.wrapping_mul(37);
+            raw[19] = i;
+            let addr = Address::from(raw);
+            let acct = handle.basic_account(addr).expect("acct").expect("present");
+            assert_eq!(acct.nonce, u64::from(i));
+            for s in 0u64..2u64 {
+                let slot = U256::from(u64::from(i).wrapping_mul(17).wrapping_add(s));
+                let val = handle.storage_at(addr, slot).expect("populate storage");
+                expected_slots.push((addr, slot, val));
+            }
+        }
+        let populated_calls = worker_calls.load(AtomicOrdering::SeqCst);
+        assert_eq!(populated_calls, 192);
+
+        let expected_slots = Arc::new(expected_slots);
+        let barrier = Arc::new(Barrier::new(8));
+        let mut threads = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let h = handle.share();
+            let slots = Arc::clone(&expected_slots);
+            let b = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                b.wait();
+                for step in 0..512usize {
+                    let idx = step
+                        .wrapping_add(tid.wrapping_mul(13))
+                        .checked_rem(slots.len())
+                        .unwrap_or(0);
+                    let &(addr, slot, expected_val) = slots.get(idx).expect("slot in bounds");
+                    assert_eq!(h.storage_at(addr, slot).expect("warm slot"), expected_val);
+                    let acct = h.basic_account(addr).expect("warm acct").expect("cached");
+                    assert_eq!(acct.nonce, u64::from(addr.0.0[19]));
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("reader thread");
+        }
+        assert_eq!(worker_calls.load(AtomicOrdering::SeqCst), populated_calls);
+
+        // TMPO19-24: clear_cache MUST flush EVERY account and storage shard completely.
+        handle.clear_cache();
+        for &(addr, slot, old_val) in expected_slots.iter().take(64) {
+            let refreshed = handle.storage_at(addr, slot).expect("post-clear storage");
+            assert_ne!(refreshed, old_val, "post-clear read must miss all shards");
+        }
+        assert_eq!(
+            worker_calls.load(AtomicOrdering::SeqCst),
+            populated_calls.saturating_add(64)
+        );
+        drop(handle);
+        worker.join().expect("worker join");
     }
 }

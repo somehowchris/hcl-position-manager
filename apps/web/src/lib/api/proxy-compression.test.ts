@@ -96,6 +96,98 @@ test("Accept-Encoding is read with quality values and wildcards", () => {
   }
 });
 
+test("acceptsGzip and isDirectLoopbackClient match reference parser across adversarial edge cases", () => {
+  const referenceAcceptsGzip = (acceptEncoding: string | undefined): boolean => {
+    let wildcard = false;
+    for (const entry of (acceptEncoding ?? "").toLowerCase().split(",")) {
+      const [coding = "", ...params] = entry.split(";").map((part) => part.trim());
+      const accepted = !params.some((param) => /^q\s*=\s*0(?:\.0*)?$/.test(param));
+      if (coding === "gzip" || coding === "x-gzip") return accepted;
+      if (coding === "*") wildcard = accepted;
+    }
+    return wildcard;
+  };
+
+  const cases: readonly (string | undefined)[] = [
+    undefined,
+    "",
+    "   ",
+    ",,,",
+    "gzip",
+    "GZIP",
+    "X-GZIP",
+    " \t\r\n x-GZip \t ; foo = 1 ; Q \t = \t 0.0000 ",
+    "gzip;q=0.",
+    "gzip;q=0.0",
+    "gzip;q=0.0001",
+    "gzip;q=0.10",
+    "gzip;q=1.0",
+    "gzip;q=00",
+    "gzip;q=-0",
+    "gzip;q=0.0a",
+    "gzip;level=0;q=0",
+    "gzip;level=0;q=0.5",
+    "br, deflate;q=0, gzip;q=0.0, *;q=1",
+    "*;q=0, *;q=0.5",
+    "*;q=0.5, *;q=0",
+    "*;q=0, x-gzip;q=0.8",
+    "\u00a0gzip\u00a0;\u00a0q\u00a0=\u00a00.0\u00a0",
+    "\u00a0gzip\u00a0;\u00a0q\u00a0=\u00a00.5\u00a0",
+    "gzipx, x-gzip2, *2",
+    "br, zstd, deflate, , , ",
+    "gzip;",
+    "gzip;;q=0;",
+    "gzip;q=0;q=1",
+    "gzip;q=1;q=0",
+    "*, gzip;q=0",
+    "*;q=0, gzip",
+  ];
+  for (const input of cases) {
+    assert.equal(acceptsGzip(input), referenceAcceptsGzip(input), `mismatch for ${JSON.stringify(input)}`);
+  }
+
+  // Case-sensitive ::ffff: prefix and undefined remoteAddress / empty-string forwarding headers
+  const refLoopback = /^(?:::ffff:)?127\.|^::1$/;
+  const addrs: readonly (string | undefined)[] = [
+    undefined,
+    "",
+    "127.0.0.1",
+    "127.255.255.254",
+    "127",
+    "::1",
+    "::10",
+    "::ffff:127.0.0.1",
+    "::FFFF:127.0.0.1",
+    " ::1",
+    "127.0.0.1 ",
+    "::ffff:10.0.0.1",
+    "0.0.0.0",
+  ];
+  const headerVariants: readonly Record<string, string | undefined>[] = [
+    {},
+    { "x-forwarded-for": "" },
+    { forwarded: "" },
+    { via: "" },
+    { "x-forwarded-for": undefined, forwarded: undefined, via: undefined },
+    { "x-custom": "1" },
+  ];
+  for (const addr of addrs) {
+    for (const headers of headerVariants) {
+      const req = { socket: { remoteAddress: addr }, headers } as unknown as IncomingMessage;
+      const expected =
+        refLoopback.test(addr ?? "") &&
+        headers["x-forwarded-for"] === undefined &&
+        headers.forwarded === undefined &&
+        headers.via === undefined;
+      assert.equal(
+        isDirectLoopbackClient(req),
+        expected,
+        `mismatch for addr=${JSON.stringify(addr)} headers=${JSON.stringify(headers)}`,
+      );
+    }
+  }
+});
+
 test("loopback is judged by the socket, and a local reverse proxy is not a direct client", () => {
   for (const address of ["127.0.0.1", "127.8.0.1", "::1", "::ffff:127.0.0.1"]) {
     assert.equal(isDirectLoopbackClient(requestFrom(address)), true, address);

@@ -26,10 +26,12 @@ pub mod telemetry;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, header};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Router, middleware};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -75,6 +77,18 @@ pub const API_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 /// - Route-level W3C `traceparent` extraction/propagation + `MatchedPath`-only structured JSON
 ///   logging + atomic Prometheus telemetry + optional OTLP/HTTP JSON span emission.
 pub fn build_router(state: ApiState) -> Router {
+    router_with_streams(
+        state,
+        get(handlers::streaming::get_events_sse),
+        get(handlers::streaming::get_ws),
+    )
+}
+
+fn router_with_streams(
+    state: ApiState,
+    events: MethodRouter<ApiState>,
+    websocket: MethodRouter<ApiState>,
+) -> Router {
     let cors = build_cors_layer(state.config());
     let max_body = state.config().max_body_bytes;
 
@@ -128,8 +142,8 @@ pub fn build_router(state: ApiState) -> Router {
     // while strictly enforcing `X-HPM-Session` authentication (`New Major 1`) so strategy
     // telemetry events are scoped per authenticated caller session.
     let streaming_routes = Router::new()
-        .route("/v1/events", get(handlers::streaming::get_events_sse))
-        .route("/v1/ws", get(handlers::streaming::get_ws))
+        .route("/v1/events", events)
+        .route("/v1/ws", websocket)
         .route_layer(middleware::from_fn_with_state(
             state.share(),
             telemetry::session_auth_middleware,
@@ -169,6 +183,10 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
 
 /// Binds `state.config().bind_addr` and serves `hpm-api` until `shutdown` resolves.
 ///
+/// On shutdown, writable WebSocket connections receive a best-effort close frame (1001).
+/// After the HTTP drain, it waits up to one second for upgraded handlers to exit.
+/// Already running blocking HCL checks may finish later.
+///
 /// # Errors
 ///
 /// Returns `std::io::Error` if binding the TCP listener or serving connections fails.
@@ -180,13 +198,58 @@ where
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(bind_addr = %local_addr, schema_version = API_SCHEMA_VERSION, "hpm_api_listening");
-    let app = build_router(state.share());
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+    serve_listener(listener, state, shutdown).await
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    // Detached analyses stop with the last listener that shares this ApiState.
+    let _serving = state.analyze_jobs().serve();
+    // Axum drains active bodies. Wake only this listener's SSE streams, even if another
+    // listener shares the same ApiState. A late request also observes the closed channel.
+    let (signal, stop_streams) = tokio::sync::watch::channel(());
+    let events = get(move |state, session, headers, query| async move {
+        handlers::streaming::events_response(state, session, &headers, query, Some(signal))
+    });
+    // Axum detaches upgrades. Capture a receiver before handing off the socket
+    // so the drain also counts upgrades racing shutdown.
+    let (stop_sockets, socket_shutdown) = tokio::sync::watch::channel(false);
+    let websocket = get(
+        move |state, headers, ext: Option<axum::Extension<TraceContext>>, session, ws| async move {
+            handlers::streaming::websocket_response(
+                state,
+                &headers,
+                ext.as_ref(),
+                session,
+                ws,
+                Some(socket_shutdown),
+            )
+        },
+    );
+    // Axum spawns the shutdown future. Keep the sender owned by the listener so
+    // cancelling the listener itself also wakes the sockets.
+    let stop_sockets = Arc::new(stop_sockets);
+    let signal_sockets = Arc::downgrade(&stop_sockets);
+    let result = axum::serve(listener, router_with_streams(state, events, websocket))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            drop(stop_streams);
+            if let Some(signal) = signal_sockets.upgrade() {
+                signal.send_replace(true);
+            }
+        })
         .await;
-    // No request is left to wait on a detached analysis, so do not let one outlive the server.
-    state.analyze_jobs().abort_all();
-    served
+    // The router is gone, so only outstanding upgrades can hold receivers.
+    if tokio::time::timeout(Duration::from_secs(1), stop_sockets.closed())
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out draining WebSocket upgrades");
+    }
+    result
 }
 
 /// Binds `state.config().bind_addr` and serves `hpm-api` until `Ctrl+C` (SIGINT) is received.
@@ -212,14 +275,9 @@ pub async fn spawn_ephemeral_server(
 ) -> std::io::Result<(SocketAddr, tokio::sync::oneshot::Sender<()>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = build_router(state);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
-    });
+    tokio::spawn(serve_listener(listener, state, async {
+        let _ = rx.await;
+    }));
     Ok((addr, tx))
 }

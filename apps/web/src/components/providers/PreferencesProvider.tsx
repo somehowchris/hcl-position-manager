@@ -95,13 +95,13 @@ export function PreferencesProvider({
     };
   }, [locale, deChMessages]);
 
-  // Sync DOM attributes cleanly whenever preference state updates
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.scheme = scheme;
-    root.dataset.cvd = cvd;
-    root.dataset.contrast = contrast;
-    root.dataset.density = density;
+    // Rewriting unchanged palette attributes makes Fleet redraw its canvas on locale changes.
+    if (root.dataset.scheme !== scheme) root.dataset.scheme = scheme;
+    if (root.dataset.cvd !== cvd) root.dataset.cvd = cvd;
+    if (root.dataset.contrast !== contrast) root.dataset.contrast = contrast;
+    if (root.dataset.density !== density) root.dataset.density = density;
     root.lang = htmlLangFor(locale);
   }, [scheme, cvd, contrast, density, locale]);
 

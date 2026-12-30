@@ -469,13 +469,317 @@ pub fn integer_log2_q8_u64(val: u64) -> i32 {
     i32::try_from(q16 >> 8).unwrap_or(i32::MAX)
 }
 
+/// Precomputed `c * integer_log2_q16_u64(c)` table for byte counts `0..256` (`0` for `c <= 1`;
+/// maximum entry at `c = 255` is `133_570_755 << u32::MAX`).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time LUT construction with loop indices strictly bounded by array length"
+)]
+const C_LOG2_Q16_LUT: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut c_idx: usize = 2;
+    let mut c_u32: u32 = 2;
+    while c_idx < 256 {
+        let msb = 31u32.saturating_sub(c_u32.leading_zeros());
+        let frac_idx = if msb >= 6 {
+            (c_idx >> msb.saturating_sub(6)) & 63
+        } else {
+            (c_idx << 6u32.saturating_sub(msb)) & 63
+        };
+        let [lo, hi] = LOG2_FRAC_Q16_LUT[frac_idx].to_le_bytes();
+        let frac = u32::from_le_bytes([lo, hi, 0, 0]);
+        let log_q16 = msb.saturating_mul(65_536).saturating_add(frac);
+        table[c_idx] = c_u32.saturating_mul(log_q16);
+        c_idx += 1;
+        c_u32 += 1;
+    }
+    table
+};
+
+#[inline]
+fn weighted_c_log2_q16(c: u32) -> u64 {
+    if let Some(&w) = C_LOG2_Q16_LUT.get(usize::try_from(c).unwrap_or(usize::MAX)) {
+        u64::from(w)
+    } else {
+        let c64 = u64::from(c);
+        c64.wrapping_mul(integer_log2_q16_u64(c64))
+    }
+}
+
 /// Computes deterministic zero-float Shannon byte entropy (`0..=80_000`) AND non-zero byte ratio
 /// (`0..=10_000` bps) in a **single pass** over `bytes`.
 #[must_use]
 pub fn calldata_entropy_and_nonzero_bps(bytes: &[u8]) -> (i32, i32) {
-    if bytes.is_empty() {
+    let n_usize = bytes.len();
+    if n_usize == 0 {
         return (0, 0);
     }
+    if n_usize == 1 {
+        let nonzero = i32::from(bytes.first().copied().unwrap_or(0) != 0).saturating_mul(10_000);
+        return (0, nonzero);
+    }
+
+    let Ok(n_u32) = u32::try_from(n_usize) else {
+        return calldata_entropy_and_nonzero_bps_large(bytes);
+    };
+    let n = u64::from(n_u32);
+    let log2_n_q16 = integer_log2_q16_u64(n);
+
+    let (zero_count, weighted_sum) = if n_usize <= 255 {
+        histogram_u8_entropy_sum(bytes)
+    } else if n_usize < 1_024 {
+        histogram_u16_single_entropy_sum(bytes)
+    } else if u16::try_from(n_usize).is_ok() {
+        histogram_u16_wide_entropy_sum(bytes)
+    } else {
+        histogram_u32_wide_entropy_sum(bytes)
+    };
+
+    let nonzero_count = n.saturating_sub(u64::from(zero_count));
+    let nonzero_ratio_bps = {
+        let num = nonzero_count.saturating_mul(10_000);
+        i32::try_from(num.checked_div(n.max(1)).unwrap_or(0)).unwrap_or(10_000)
+    };
+
+    // Exact in u64 for all n <= u32::MAX: max sum <= n * log2_q16(n) <= 2^32 * 2^21 = 2^53 << u64::MAX.
+    let avg_c_log_q16 = weighted_sum.checked_div(n).unwrap_or(0);
+    let entropy_q16 = log2_n_q16.saturating_sub(avg_c_log_q16);
+    let bps = entropy_q16.saturating_mul(10_000) >> 16;
+    let clamped = bps.min(80_000);
+    (i32::try_from(clamped).unwrap_or(80_000), nonzero_ratio_bps)
+}
+
+/// Compact 256-byte `u8` histogram for short calldata (`<= 255` B): skips zero 8-byte words and
+/// checks 8 buckets per cycle via `0xfefe_fefe_fefe_fefe` mask.
+fn histogram_u8_entropy_sum(bytes: &[u8]) -> (u32, u64) {
+    let mut counts = [0u8; 256];
+    let mut zero_words: u8 = 0;
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        if u64::from_ne_bytes(chunk) == 0 {
+            zero_words = zero_words.wrapping_add(1);
+            continue;
+        }
+        for b in chunk {
+            if let Some(s) = counts.get_mut(usize::from(b)) {
+                *s = s.wrapping_add(1);
+            }
+        }
+    }
+    for &b in rem {
+        if let Some(s) = counts.get_mut(usize::from(b)) {
+            *s = s.wrapping_add(1);
+        }
+    }
+    counts[0] = counts[0].wrapping_add(zero_words.wrapping_mul(8));
+
+    let mut weighted_sum: u64 = 0;
+    let (groups, _) = counts.as_chunks::<8>();
+    for &group in groups {
+        if (u64::from_ne_bytes(group) & 0xfefe_fefe_fefe_fefe) == 0 {
+            continue;
+        }
+        for c in group {
+            weighted_sum = weighted_sum.wrapping_add(u64::from(
+                C_LOG2_Q16_LUT.get(usize::from(c)).copied().unwrap_or(0),
+            ));
+        }
+    }
+    (u32::from(counts[0]), weighted_sum)
+}
+
+/// Compact 512-byte `u16` histogram for medium calldata (`256..1_024` B): skips zero 8-byte and
+/// 4-byte ABI words and checks 8 buckets per cycle via bitwise OR.
+fn histogram_u16_single_entropy_sum(bytes: &[u8]) -> (u32, u64) {
+    let mut counts = [0u16; 256];
+    let mut zero_quads: u16 = 0;
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        if u64::from_ne_bytes(chunk) == 0 {
+            zero_quads = zero_quads.wrapping_add(2);
+            continue;
+        }
+        let lo = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        if u32::from_ne_bytes(lo) == 0 {
+            zero_quads = zero_quads.wrapping_add(1);
+        } else {
+            for b in lo {
+                if let Some(s) = counts.get_mut(usize::from(b)) {
+                    *s = s.wrapping_add(1);
+                }
+            }
+        }
+        let hi = [chunk[4], chunk[5], chunk[6], chunk[7]];
+        if u32::from_ne_bytes(hi) == 0 {
+            zero_quads = zero_quads.wrapping_add(1);
+        } else {
+            for b in hi {
+                if let Some(s) = counts.get_mut(usize::from(b)) {
+                    *s = s.wrapping_add(1);
+                }
+            }
+        }
+    }
+    for &b in rem {
+        if let Some(s) = counts.get_mut(usize::from(b)) {
+            *s = s.wrapping_add(1);
+        }
+    }
+    counts[0] = counts[0].wrapping_add(zero_quads.wrapping_mul(4));
+
+    let mut weighted_sum: u64 = 0;
+    let (groups, _) = counts.as_chunks::<8>();
+    for &g in groups {
+        if (g[0] | g[1] | g[2] | g[3] | g[4] | g[5] | g[6] | g[7]) <= 1 {
+            continue;
+        }
+        for c in g {
+            weighted_sum = weighted_sum.wrapping_add(weighted_c_log2_q16(u32::from(c)));
+        }
+    }
+    (u32::from(counts[0]), weighted_sum)
+}
+
+/// 4-way unrolled `u16` histogram (2 KiB stack) with 8-byte & 4-byte zero-word fast-skip for
+/// calldata `1_024..=65_535` B.
+fn histogram_u16_wide_entropy_sum(bytes: &[u8]) -> (u32, u64) {
+    let mut c0 = [0u16; 256];
+    let mut c1 = [0u16; 256];
+    let mut c2 = [0u16; 256];
+    let mut c3 = [0u16; 256];
+    let mut zero_quads: u32 = 0;
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        if u64::from_ne_bytes(chunk) == 0 {
+            zero_quads = zero_quads.wrapping_add(2);
+            continue;
+        }
+        if u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == 0 {
+            zero_quads = zero_quads.wrapping_add(1);
+        } else {
+            if let Some(s) = c0.get_mut(usize::from(chunk[0])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c1.get_mut(usize::from(chunk[1])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c2.get_mut(usize::from(chunk[2])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c3.get_mut(usize::from(chunk[3])) {
+                *s = s.wrapping_add(1);
+            }
+        }
+        if u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) == 0 {
+            zero_quads = zero_quads.wrapping_add(1);
+        } else {
+            if let Some(s) = c0.get_mut(usize::from(chunk[4])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c1.get_mut(usize::from(chunk[5])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c2.get_mut(usize::from(chunk[6])) {
+                *s = s.wrapping_add(1);
+            }
+            if let Some(s) = c3.get_mut(usize::from(chunk[7])) {
+                *s = s.wrapping_add(1);
+            }
+        }
+    }
+    for &b in rem {
+        if let Some(s) = c0.get_mut(usize::from(b)) {
+            *s = s.wrapping_add(1);
+        }
+    }
+
+    let zero_count = u32::from(c0[0])
+        .wrapping_add(u32::from(c1[0]))
+        .wrapping_add(u32::from(c2[0]))
+        .wrapping_add(u32::from(c3[0]))
+        .wrapping_add(zero_quads.wrapping_mul(4));
+    let mut weighted_sum = weighted_c_log2_q16(zero_count);
+    let tail0 = c0.get(1..).unwrap_or_default();
+    let tail1 = c1.get(1..).unwrap_or_default();
+    let tail2 = c2.get(1..).unwrap_or_default();
+    let tail3 = c3.get(1..).unwrap_or_default();
+    for (((&a, &b), &c), &d) in tail0.iter().zip(tail1).zip(tail2).zip(tail3) {
+        let total = u32::from(a)
+            .wrapping_add(u32::from(b))
+            .wrapping_add(u32::from(c))
+            .wrapping_add(u32::from(d));
+        if total > 1 {
+            weighted_sum = weighted_sum.wrapping_add(weighted_c_log2_q16(total));
+        }
+    }
+    (zero_count, weighted_sum)
+}
+
+/// 4-way unrolled `u32` histogram for large calldata (`> 65_535` B).
+fn histogram_u32_wide_entropy_sum(bytes: &[u8]) -> (u32, u64) {
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let mut zero_words: u32 = 0;
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        if u64::from_ne_bytes(chunk) == 0 {
+            zero_words = zero_words.wrapping_add(1);
+            continue;
+        }
+        if let Some(s) = c0.get_mut(usize::from(chunk[0])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c1.get_mut(usize::from(chunk[1])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c2.get_mut(usize::from(chunk[2])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c3.get_mut(usize::from(chunk[3])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c0.get_mut(usize::from(chunk[4])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c1.get_mut(usize::from(chunk[5])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c2.get_mut(usize::from(chunk[6])) {
+            *s = s.wrapping_add(1);
+        }
+        if let Some(s) = c3.get_mut(usize::from(chunk[7])) {
+            *s = s.wrapping_add(1);
+        }
+    }
+    for &b in rem {
+        if let Some(s) = c0.get_mut(usize::from(b)) {
+            *s = s.wrapping_add(1);
+        }
+    }
+    c0[0] = c0[0].wrapping_add(zero_words.wrapping_mul(8));
+
+    let zero_count = c0[0]
+        .wrapping_add(c1[0])
+        .wrapping_add(c2[0])
+        .wrapping_add(c3[0]);
+    let mut weighted_sum: u64 = 0;
+    for (((&a, &b), &c), &d) in c0.iter().zip(&c1).zip(&c2).zip(&c3) {
+        let total = a.wrapping_add(b).wrapping_add(c).wrapping_add(d);
+        if total > 1 {
+            weighted_sum = weighted_sum.wrapping_add(weighted_c_log2_q16(total));
+        }
+    }
+    (zero_count, weighted_sum)
+}
+
+/// Saturating `u128` fallback for theoretical buffers exceeding `u32::MAX` bytes.
+fn calldata_entropy_and_nonzero_bps_large(bytes: &[u8]) -> (i32, i32) {
     let mut counts = [0u32; 256];
     for &b in bytes {
         if let Some(slot) = counts.get_mut(usize::from(b)) {
@@ -492,10 +796,6 @@ pub fn calldata_entropy_and_nonzero_bps(bytes: &[u8]) -> (i32, i32) {
             .saturating_mul(10_000);
         i32::try_from(num.checked_div(n.max(1)).unwrap_or(0)).unwrap_or(10_000)
     };
-    if n_usize <= 1 {
-        return (0, nonzero_ratio_bps);
-    }
-
     let log2_n_q16 = integer_log2_q16_u64(n);
     let mut weighted_sum: u128 = 0;
     for &c in &counts {
@@ -531,47 +831,103 @@ pub fn pack_selector_i32(input: &[u8]) -> i32 {
     }
 }
 
+/// Compile-time 256-entry branchless EVM opcode-to-feature-slot LUT (`0..18` tracked opcodes,
+/// `18..32` distributed dummy sinks for untracked opcodes to eliminate store-to-load forwarding
+/// hazards across consecutive untracked instructions).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time LUT construction with loop index strictly bounded by 256"
+)]
+const EVM_OPCODE_SLOT_LUT: [u8; 256] = {
+    let mut table = [18u8; 256];
+    let mut i: usize = 0;
+    let mut sink: u8 = 18;
+    while i < 256 {
+        table[i] = sink;
+        sink = if sink == 31 { 18 } else { sink + 1 };
+        i += 1;
+    }
+    table[0xf4] = 0; // DELEGATECALL
+    table[0xf2] = 1; // CALLCODE
+    table[0xfa] = 2; // STATICCALL
+    table[0xf1] = 3; // CALL
+    table[0xf0] = 4; // CREATE
+    table[0xf5] = 5; // CREATE2
+    table[0xff] = 6; // SELFDESTRUCT
+    table[0x55] = 7; // SSTORE
+    table[0x5d] = 8; // TSTORE
+    table[0x54] = 9; // SLOAD
+    table[0x3f] = 10; // EXTCODEHASH
+    table[0x3a] = 11; // GASPRICE
+    table[0x41] = 12; // COINBASE
+    table[0x32] = 13; // ORIGIN
+    table[0x44] = 14; // PREVRANDAO
+    table[0x56] = 15; // JUMP
+    table[0x57] = 15; // JUMPI
+    table[0x63] = 16; // PUSH4
+    table[0xfd] = 17; // REVERT
+    table
+};
+
 /// Scans EVM bytecode skipping `PUSH1..=PUSH32` (`0x60..=0x7f`) immediate bytes and counts the
 /// exact 18 security-relevant opcodes corresponding to `tier_a_meta[14..32]` (`SPEC-14 §4.2`).
 #[must_use]
 pub fn scan_evm_opcodes_18(bytecode: &[u8]) -> [i32; 18] {
-    let mut counts = [0i32; 18];
+    if bytecode.len() <= usize::try_from(i32::MAX).unwrap_or(usize::MAX) {
+        // 32-slot u32 counter bank avoids 16-bit prefix stalls while slots 18..32 absorb
+        // untracked opcodes without store-to-load forwarding collisions.
+        let mut counts = [0u32; 32];
+        let mut pc: usize = 0;
+        while let Some(&op) = bytecode.get(pc) {
+            let slot = usize::from(
+                EVM_OPCODE_SLOT_LUT
+                    .get(usize::from(op))
+                    .copied()
+                    .unwrap_or(18)
+                    & 31,
+            );
+            if let Some(c) = counts.get_mut(slot) {
+                *c = c.wrapping_add(1);
+            }
+            let step = if (op & 0xe0) == 0x60 {
+                usize::from(op & 0x1f).wrapping_add(2)
+            } else {
+                1
+            };
+            pc = pc.wrapping_add(step);
+        }
+        let mut out = [0i32; 18];
+        for (dst, &src) in out.iter_mut().zip(counts.iter()) {
+            *dst = i32::try_from(src).unwrap_or(i32::MAX);
+        }
+        return out;
+    }
+
+    let mut counts = [0i32; 32];
     let mut pc: usize = 0;
     while let Some(&op) = bytecode.get(pc) {
-        let slot_idx = match op {
-            0xf4 => Some(0),         // DELEGATECALL
-            0xf2 => Some(1),         // CALLCODE
-            0xfa => Some(2),         // STATICCALL
-            0xf1 => Some(3),         // CALL
-            0xf0 => Some(4),         // CREATE
-            0xf5 => Some(5),         // CREATE2
-            0xff => Some(6),         // SELFDESTRUCT
-            0x55 => Some(7),         // SSTORE
-            0x5d => Some(8),         // TSTORE
-            0x54 => Some(9),         // SLOAD
-            0x3f => Some(10),        // EXTCODEHASH
-            0x3a => Some(11),        // GASPRICE
-            0x41 => Some(12),        // COINBASE
-            0x32 => Some(13),        // ORIGIN
-            0x44 => Some(14),        // PREVRANDAO
-            0x56 | 0x57 => Some(15), // JUMP + JUMPI
-            0x63 => Some(16),        // PUSH4
-            0xfd => Some(17),        // REVERT
-            _ => None,
-        };
-        if let Some(idx) = slot_idx
-            && let Some(slot) = counts.get_mut(idx)
-        {
-            *slot = slot.saturating_add(1);
+        let slot = usize::from(
+            EVM_OPCODE_SLOT_LUT
+                .get(usize::from(op))
+                .copied()
+                .unwrap_or(18)
+                & 31,
+        );
+        if let Some(c) = counts.get_mut(slot) {
+            *c = c.saturating_add(1);
         }
-        if (0x60..=0x7f).contains(&op) {
-            let imm_len = usize::from(op.saturating_sub(0x5f));
-            pc = pc.saturating_add(1).saturating_add(imm_len);
+        let step = if (op & 0xe0) == 0x60 {
+            usize::from(op & 0x1f).saturating_add(2)
         } else {
-            pc = pc.saturating_add(1);
-        }
+            1
+        };
+        pc = pc.saturating_add(step);
     }
-    counts
+    let mut out = [0i32; 18];
+    if let Some(src) = counts.get(..18) {
+        out.copy_from_slice(src);
+    }
+    out
 }
 
 /// Bitflags for Tier-A transaction structural attributes (`tier_a_meta[10..=12]`).
@@ -624,6 +980,9 @@ pub struct TierAFeatureInput<'a> {
 
 const TIER_A_CODE_CACHE_DOMAIN: &str = "hpm.dev/v2.1/tier-a-code-cache";
 const MAX_TIER_A_CODE_CACHE_ENTRIES: usize = 256;
+/// Maximum bytecode length stored verbatim in [`TierACodeCache::by_bytes`] (`32 KiB`, covering
+/// 100% of EIP-170 deployed EVM contracts `<= 24,576` B while bounding worst-case cache memory).
+const MAX_INLINE_CACHE_BYTECODE_BYTES: usize = 32_768;
 
 #[derive(Debug)]
 struct CachedTierACode {
@@ -631,11 +990,36 @@ struct CachedTierACode {
     code_tokens: Box<[u16; TIER_A_CODE_LEN]>,
 }
 
-/// Bounded BLAKE3-keyed cache memoizing Tier-A `target_code` dual-window tokens and 18-opcode
-/// histogram counts across repeated wrapper invocations targeting identical bytecode.
+impl CachedTierACode {
+    fn compute(target_code: &[u8]) -> Self {
+        let mut code_tokens = Box::new([0u16; TIER_A_CODE_LEN]);
+        encode_head_tail_into(
+            target_code,
+            TIER_A_CODE_HEAD,
+            TIER_A_CODE_TAIL,
+            code_tokens.as_mut_slice(),
+        );
+        let opcodes = scan_evm_opcodes_18(target_code);
+        Self {
+            opcodes,
+            code_tokens,
+        }
+    }
+}
+
+/// Bounded cache memoizing Tier-A `target_code` dual-window tokens and 18-opcode histogram counts
+/// across repeated wrapper invocations targeting identical bytecode.
+///
+/// Standard EVM contracts (`<= 32 KiB`) are keyed directly by exact byte content via `hashbrown`
+/// (`foldhash` + exact equality) to skip per-lookup BLAKE3 hashing; oversized blobs fall back to
+/// domain-separated BLAKE3 keys so total memory remains strictly bounded. Storing compact `usize`
+/// indices into a dense `entries` arena guarantees a single hash probe per hit even when the cache
+/// is at its `256`-entry cap.
 #[derive(Debug, Default)]
 pub struct TierACodeCache {
-    entries: HashMap<B256, CachedTierACode>,
+    entries: Vec<CachedTierACode>,
+    by_bytes: HashMap<Box<[u8]>, usize>,
+    by_digest: HashMap<B256, usize>,
 }
 
 impl TierACodeCache {
@@ -645,40 +1029,75 @@ impl TierACodeCache {
         Self::default()
     }
 
-    /// Number of currently cached bytecode digests.
+    /// Number of currently cached bytecode entries.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns `true` iff no bytecode entries are cached.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    fn get_or_compute(&mut self, target_code: &[u8]) -> &CachedTierACode {
+    fn clear_if_full(&mut self) {
+        if self.entries.len() >= MAX_TIER_A_CODE_CACHE_ENTRIES {
+            self.entries.clear();
+            self.by_bytes.clear();
+            self.by_digest.clear();
+        }
+    }
+
+    fn copy_tokens_and_opcodes(
+        &mut self,
+        target_code: &[u8],
+        code_tokens_dst: &mut [u16; TIER_A_CODE_LEN],
+    ) -> [i32; 18] {
+        if target_code.len() <= MAX_INLINE_CACHE_BYTECODE_BYTES {
+            if let Some(&idx) = self.by_bytes.get(target_code)
+                && let Some(entry) = self.entries.get(idx)
+            {
+                code_tokens_dst.copy_from_slice(entry.code_tokens.as_slice());
+                return entry.opcodes;
+            }
+            self.clear_if_full();
+            let computed = CachedTierACode::compute(target_code);
+            code_tokens_dst.copy_from_slice(computed.code_tokens.as_slice());
+            let opcodes = computed.opcodes;
+            let idx = self.entries.len();
+            self.entries.push(computed);
+            self.by_bytes.insert(Box::<[u8]>::from(target_code), idx);
+            return opcodes;
+        }
+
         let mut w = CanonicalWriter::new(TIER_A_CODE_CACHE_DOMAIN);
         w.write_bytes(target_code);
         let key = w.finalize();
-        if self.entries.len() >= MAX_TIER_A_CODE_CACHE_ENTRIES && !self.entries.contains_key(&key) {
-            self.entries.clear();
+        if let Some(&idx) = self.by_digest.get(&key)
+            && let Some(entry) = self.entries.get(idx)
+        {
+            code_tokens_dst.copy_from_slice(entry.code_tokens.as_slice());
+            return entry.opcodes;
         }
-        self.entries.entry(key).or_insert_with(|| {
-            let mut code_tokens = Box::new([0u16; TIER_A_CODE_LEN]);
-            encode_head_tail_into(
-                target_code,
-                TIER_A_CODE_HEAD,
-                TIER_A_CODE_TAIL,
-                code_tokens.as_mut_slice(),
-            );
-            let opcodes = scan_evm_opcodes_18(target_code);
-            CachedTierACode {
-                opcodes,
-                code_tokens,
-            }
-        })
+        self.clear_if_full();
+        let computed = CachedTierACode::compute(target_code);
+        code_tokens_dst.copy_from_slice(computed.code_tokens.as_slice());
+        let opcodes = computed.opcodes;
+        let idx = self.entries.len();
+        self.entries.push(computed);
+        self.by_digest.insert(key, idx);
+        opcodes
     }
+}
+
+#[inline]
+fn boxed_zero_tier_a_request() -> Box<TierAInferenceRequest> {
+    Box::new(TierAInferenceRequest {
+        calldata_tokens: [0u16; hpm_exex_core::TIER_A_CALLDATA_LEN],
+        target_code_tokens: [0u16; TIER_A_CODE_LEN],
+        tier_a_meta: [0i32; hpm_exex_core::TIER_A_META_LEN],
+    })
 }
 
 /// Deterministically encodes a heap-boxed [`TierAInferenceRequest`] (`6,272` B archived).
@@ -690,17 +1109,15 @@ pub fn encode_tier_a_request_cached(
     input: &TierAFeatureInput<'_>,
     cache: &mut TierACodeCache,
 ) -> Box<TierAInferenceRequest> {
-    let mut req = TierAInferenceRequest::boxed_empty();
+    let mut req = boxed_zero_tier_a_request();
     encode_head_tail_into(
         input.calldata,
         TIER_A_CALLDATA_HEAD,
         TIER_A_CALLDATA_TAIL,
         &mut req.calldata_tokens,
     );
-    let cached = cache.get_or_compute(input.target_code);
-    req.target_code_tokens
-        .copy_from_slice(cached.code_tokens.as_slice());
-    fill_tier_a_meta(input, &cached.opcodes, &mut req.tier_a_meta);
+    let opcodes = cache.copy_tokens_and_opcodes(input.target_code, &mut req.target_code_tokens);
+    fill_tier_a_meta(input, &opcodes, &mut req.tier_a_meta);
     req
 }
 
@@ -712,7 +1129,7 @@ pub fn encode_tier_a_request_cached(
 /// contracts carrying `DELEGATECALL`/`SELFDESTRUCT`/`CREATE2` are detected before `evm2`!
 #[must_use]
 pub fn encode_tier_a_request(input: &TierAFeatureInput<'_>) -> Box<TierAInferenceRequest> {
-    let mut req = TierAInferenceRequest::boxed_empty();
+    let mut req = boxed_zero_tier_a_request();
 
     encode_head_tail_into(
         input.calldata,
@@ -3342,5 +3759,290 @@ mod tests {
         assert_eq!(err_empty.diag_code(), DiagCode::E9120);
 
         server.await.expect("batch mock exit");
+    }
+
+    #[test]
+    fn c_log2_q16_lut_matches_integer_log2_for_all_bytes() {
+        for c in 0u32..256 {
+            let expected = if c <= 1 {
+                0u64
+            } else {
+                u64::from(c).saturating_mul(integer_log2_q16_u64(u64::from(c)))
+            };
+            assert_eq!(
+                u64::from(
+                    C_LOG2_Q16_LUT
+                        .get(usize::try_from(c).unwrap())
+                        .copied()
+                        .unwrap()
+                ),
+                expected,
+                "C_LOG2_Q16_LUT mismatch at c={c}"
+            );
+        }
+    }
+
+    #[test]
+    fn calldata_entropy_differential_parity_across_all_tiers_and_boundaries() {
+        let reference = |bytes: &[u8]| -> (i32, i32) {
+            if bytes.is_empty() {
+                return (0, 0);
+            }
+            let mut counts = [0u32; 256];
+            for &b in bytes {
+                if let Some(slot) = counts.get_mut(usize::from(b)) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            let n_usize = bytes.len();
+            let zero_count = usize::try_from(counts[0]).unwrap();
+            let nonzero_count = n_usize.saturating_sub(zero_count);
+            let n = u64::try_from(n_usize).unwrap();
+            let nonzero_bps =
+                i32::try_from(u64::try_from(nonzero_count).unwrap().saturating_mul(10_000) / n)
+                    .unwrap();
+            if n_usize == 1 {
+                return (0, nonzero_bps);
+            }
+            let log2_n = integer_log2_q16_u64(n);
+            let mut weighted: u128 = 0;
+            for &c in &counts {
+                if c > 1 {
+                    let c64 = u64::from(c);
+                    weighted += u128::from(c64) * u128::from(integer_log2_q16_u64(c64));
+                }
+            }
+            let avg = weighted / u128::from(n);
+            let ent = u128::from(log2_n).saturating_sub(avg);
+            let bps = ((ent * 10_000) >> 16).min(80_000);
+            (i32::try_from(bps).unwrap(), nonzero_bps)
+        };
+
+        let sizes = [
+            0usize, 1, 2, 3, 7, 8, 9, 15, 16, 68, 254, 255, 256, 257, 260, 511, 512, 1_023, 1_024,
+            1_025, 4_096, 65_535, 65_536, 66_000,
+        ];
+        for &len in &sizes {
+            // All zeros.
+            let zeros = vec![0u8; len];
+            assert_eq!(
+                calldata_entropy_and_nonzero_bps(&zeros),
+                reference(&zeros),
+                "all-zero mismatch at len={len}"
+            );
+            // All 0xFF (hits c == len max-count boundary in u8/u16/u32 tiers).
+            let ones = vec![0xffu8; len];
+            assert_eq!(
+                calldata_entropy_and_nonzero_bps(&ones),
+                reference(&ones),
+                "all-0xff mismatch at len={len}"
+            );
+            // Uniform / cyclic bytes.
+            let cyclic: Vec<u8> = (0..len).map(|i| u8::try_from(i & 0xff).unwrap()).collect();
+            assert_eq!(
+                calldata_entropy_and_nonzero_bps(&cyclic),
+                reference(&cyclic),
+                "cyclic mismatch at len={len}"
+            );
+            // Sparse ABI-like buffer (zeros + non-zero tail in 32-byte words).
+            let mut abi = vec![0u8; len];
+            for (idx, b) in abi.iter_mut().enumerate() {
+                if idx % 32 >= 20 {
+                    *b = u8::try_from(((idx.wrapping_mul(37)) % 251) + 1).unwrap();
+                }
+            }
+            assert_eq!(
+                calldata_entropy_and_nonzero_bps(&abi),
+                reference(&abi),
+                "abi-sparse mismatch at len={len}"
+            );
+        }
+
+        // Single non-zero byte at every alignment offset inside 16-byte buffer.
+        for pos in 0..16 {
+            let mut buf = [0u8; 16];
+            if let Some(slot) = buf.get_mut(pos) {
+                *slot = 0x42;
+            }
+            assert_eq!(
+                calldata_entropy_and_nonzero_bps(&buf),
+                reference(&buf),
+                "single-nonzero alignment mismatch at pos={pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_evm_opcodes_18_differential_parity_and_push_edges() {
+        let reference = |bytecode: &[u8]| -> [i32; 18] {
+            let mut counts = [0i32; 18];
+            let mut pc: usize = 0;
+            while let Some(&op) = bytecode.get(pc) {
+                let slot = match op {
+                    0xf4 => Some(0),
+                    0xf2 => Some(1),
+                    0xfa => Some(2),
+                    0xf1 => Some(3),
+                    0xf0 => Some(4),
+                    0xf5 => Some(5),
+                    0xff => Some(6),
+                    0x55 => Some(7),
+                    0x5d => Some(8),
+                    0x54 => Some(9),
+                    0x3f => Some(10),
+                    0x3a => Some(11),
+                    0x41 => Some(12),
+                    0x32 => Some(13),
+                    0x44 => Some(14),
+                    0x56 | 0x57 => Some(15),
+                    0x63 => Some(16),
+                    0xfd => Some(17),
+                    _ => None,
+                };
+                if let Some(s) = slot
+                    && let Some(c) = counts.get_mut(s)
+                {
+                    *c = c.saturating_add(1);
+                }
+                if (0x60..=0x7f).contains(&op) {
+                    let imm_len = usize::from(op - 0x5f);
+                    pc = pc.saturating_add(1usize.saturating_add(imm_len));
+                } else {
+                    pc = pc.saturating_add(1);
+                }
+            }
+            counts
+        };
+
+        assert_eq!(scan_evm_opcodes_18(&[]), reference(&[]));
+        // Every single 1-byte opcode 0x00..=0xff.
+        for op in 0u8..=255 {
+            assert_eq!(
+                scan_evm_opcodes_18(&[op]),
+                reference(&[op]),
+                "single opcode mismatch for 0x{op:02x}"
+            );
+        }
+        // Every PUSH1..PUSH32 carrying tracked opcodes (0xf4/0xff/0x63) inside immediates.
+        for push_op in 0x60u8..=0x7f {
+            let imm_len = usize::from(push_op - 0x5f);
+            let mut code = Vec::with_capacity(imm_len + 3);
+            code.push(push_op);
+            code.extend(std::iter::repeat_n(0xf4u8, imm_len));
+            code.push(0xfd); // REVERT right after immediate must be counted.
+            assert_eq!(
+                scan_evm_opcodes_18(&code),
+                reference(&code),
+                "push immediate skip mismatch for 0x{push_op:02x}"
+            );
+            // Truncated immediate at EOF.
+            let truncated = code.get(..code.len().saturating_sub(2)).unwrap_or_default();
+            assert_eq!(
+                scan_evm_opcodes_18(truncated),
+                reference(truncated),
+                "truncated push mismatch for 0x{push_op:02x}"
+            );
+        }
+        // Pseudo-random 24 KiB bytecode.
+        let mut x: u64 = 0xdead_beef_cafe_babe;
+        let mut code = Vec::with_capacity(24_576);
+        for _ in 0..24_576 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            code.push(u8::try_from((x >> 56) & 0xff).unwrap());
+        }
+        assert_eq!(scan_evm_opcodes_18(&code), reference(&code));
+    }
+
+    #[test]
+    fn tier_a_code_cache_inline_oversized_and_full_cap_semantics() {
+        let base_input = TierAFeatureInput {
+            calldata: &[0x38, 0xed, 0x17, 0x39, 0x00, 0x00, 0x00, 0x01],
+            target_code: &[],
+            tx_value_wei: U256::from(100u64),
+            gas_limit: 210_000,
+            priority_fee_ratio_bps: 500,
+            sender_nonce: 7,
+            target_age_blocks: 100,
+            flags: TierAFlags::default(),
+            touches_watched_pool_bitmap: 1,
+        };
+        let mut cache = TierACodeCache::new();
+        assert!(cache.is_empty());
+
+        // Empty bytecode, exact 32 KiB inline boundary, and 32 KiB + 1 B BLAKE3 fallback.
+        let code_32k = vec![0x54u8; MAX_INLINE_CACHE_BYTECODE_BYTES];
+        let mut code_32k_plus_1 = vec![0x54u8; MAX_INLINE_CACHE_BYTECODE_BYTES + 1];
+        if let Some(last) = code_32k_plus_1.get_mut(MAX_INLINE_CACHE_BYTECODE_BYTES) {
+            *last = 0xf4;
+        }
+        for code in [&[][..], &code_32k[..], &code_32k_plus_1[..]] {
+            let input = TierAFeatureInput {
+                target_code: code,
+                ..base_input
+            };
+            let expected = encode_tier_a_request(&input);
+            let miss = encode_tier_a_request_cached(&input, &mut cache);
+            let hit = encode_tier_a_request_cached(&input, &mut cache);
+            assert_eq!(miss, expected, "cache miss parity len={}", code.len());
+            assert_eq!(hit, expected, "cache hit parity len={}", code.len());
+        }
+        assert_eq!(cache.len(), 3);
+
+        // Fill to exact 256-entry cap, verify steady-state hit does NOT evict, and 257th entry clears.
+        let mut filler = vec![0x60u8; 32];
+        for i in 0..253u16 {
+            if let Some(head) = filler.get_mut(0..2) {
+                head.copy_from_slice(&i.to_le_bytes());
+            }
+            let input = TierAFeatureInput {
+                target_code: &filler,
+                ..base_input
+            };
+            let _ = encode_tier_a_request_cached(&input, &mut cache);
+        }
+        assert_eq!(cache.len(), MAX_TIER_A_CODE_CACHE_ENTRIES);
+
+        // Hitting existing inline and oversized entries at full cap must preserve len == 256.
+        let hit_inline = encode_tier_a_request_cached(
+            &TierAFeatureInput {
+                target_code: &code_32k,
+                ..base_input
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            hit_inline,
+            encode_tier_a_request(&TierAFeatureInput {
+                target_code: &code_32k,
+                ..base_input
+            })
+        );
+        assert_eq!(cache.len(), MAX_TIER_A_CODE_CACHE_ENTRIES);
+
+        let hit_oversized = encode_tier_a_request_cached(
+            &TierAFeatureInput {
+                target_code: &code_32k_plus_1,
+                ..base_input
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            hit_oversized,
+            encode_tier_a_request(&TierAFeatureInput {
+                target_code: &code_32k_plus_1,
+                ..base_input
+            })
+        );
+        assert_eq!(cache.len(), MAX_TIER_A_CODE_CACHE_ENTRIES);
+
+        // 257th distinct bytecode clears both maps and inserts cleanly.
+        let fresh = vec![0xf5u8; 64];
+        let input_fresh = TierAFeatureInput {
+            target_code: &fresh,
+            ..base_input
+        };
+        let evicted = encode_tier_a_request_cached(&input_fresh, &mut cache);
+        assert_eq!(evicted, encode_tier_a_request(&input_fresh));
+        assert_eq!(cache.len(), 1);
     }
 }

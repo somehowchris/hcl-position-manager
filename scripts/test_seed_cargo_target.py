@@ -145,6 +145,19 @@ name = "local"
             self.copy()
         self.assertEqual(before, set(self.dest.parent.iterdir()))
 
+    def test_policy_cli_seeds_only_policy_dependencies(self):
+        shutil.copytree(self.source / "debug", self.source / "policy")
+        (self.source / "policy/build/dep" / HASH / "out/lib").write_text("policy")
+        args = ["seed", str(self.source), str(self.dest), "--profile", "policy"]
+        with patch.dict(module["main"].__globals__, {
+            "__file__": str(self.dest.parent / "scripts/seed-cargo-target.py")
+        }), patch.object(sys, "argv", args):
+            module["main"]()
+        copied = self.dest / "policy/build"
+        self.assertEqual(list(copied.iterdir()), [copied / "dep"])
+        self.assertEqual((copied / "dep" / HASH / "out/lib").read_text(), "policy")
+        self.assertFalse((self.dest / "debug").exists())
+
     def test_busy_source_is_refused(self):
         with self.lock.open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

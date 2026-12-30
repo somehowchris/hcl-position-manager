@@ -1368,6 +1368,116 @@ fn backfill_secondary_indexes(
     Ok(row_count)
 }
 
+#[cfg(feature = "local-journal")]
+#[derive(Deserialize)]
+struct IntentRawHeader<'a> {
+    #[serde(borrow)]
+    intent_id: std::borrow::Cow<'a, str>,
+    created_at_unix_ms: u64,
+    status: SigningIntentStatus,
+}
+
+#[cfg(feature = "local-journal")]
+#[derive(Clone, Copy)]
+struct RawIntentSlice {
+    created_at_unix_ms: u64,
+    raw_start: usize,
+    raw_len: usize,
+    id_start: usize,
+    id_len: usize,
+}
+
+#[cfg(feature = "local-journal")]
+fn validate_raw_intent_header(
+    raw_bytes: &[u8],
+) -> Result<(&str, IntentRawHeader<'_>), JournalError> {
+    let raw_str = core::str::from_utf8(raw_bytes)
+        .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+    let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
+        .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+    Ok((raw_str, header))
+}
+
+#[cfg(feature = "local-journal")]
+fn wrap_single_raw_json_array(raw_str: &str) -> String {
+    let mut out = String::with_capacity(raw_str.len().saturating_add(2));
+    out.push('[');
+    out.push_str(raw_str);
+    out.push(']');
+    out
+}
+
+#[cfg(feature = "local-journal")]
+struct RawIntentJsonCollector {
+    entries: Vec<RawIntentSlice>,
+    raw_arena: String,
+    id_arena: String,
+}
+
+#[cfg(feature = "local-journal")]
+impl RawIntentJsonCollector {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            raw_arena: String::with_capacity(cap.saturating_mul(960)),
+            id_arena: String::with_capacity(cap.saturating_mul(24)),
+        }
+    }
+
+    fn push(&mut self, raw_str: &str, created_at_unix_ms: u64, intent_id: &str) {
+        let raw_start = self.raw_arena.len();
+        self.raw_arena.push_str(raw_str);
+        let id_start = self.id_arena.len();
+        self.id_arena.push_str(intent_id);
+        self.entries.push(RawIntentSlice {
+            created_at_unix_ms,
+            raw_start,
+            raw_len: raw_str.len(),
+            id_start,
+            id_len: intent_id.len(),
+        });
+    }
+
+    fn finish_sorted_json_array(mut self) -> String {
+        if self.entries.is_empty() {
+            return String::from("[]");
+        }
+        let id_arena = &self.id_arena;
+        self.entries.sort_by(|a, b| {
+            let id_a = id_arena
+                .get(a.id_start..a.id_start.saturating_add(a.id_len))
+                .unwrap_or("");
+            let id_b = id_arena
+                .get(b.id_start..b.id_start.saturating_add(b.id_len))
+                .unwrap_or("");
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| id_a.cmp(id_b))
+        });
+
+        let total_len = self
+            .raw_arena
+            .len()
+            .saturating_add(self.entries.len())
+            .saturating_add(1);
+        let mut out = String::with_capacity(total_len);
+        out.push('[');
+        for (idx, item) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if let Some(slice) = self
+                .raw_arena
+                .get(item.raw_start..item.raw_start.saturating_add(item.raw_len))
+            {
+                out.push_str(slice);
+            }
+        }
+        out.push(']');
+        out
+    }
+}
+
 /// Durable ACID `redb` (`Durability::Immediate`) store tracking unsigned external-wallet signing
 /// intents (`NAT-004`).
 ///
@@ -1855,10 +1965,18 @@ impl SigningIntentJournal {
         let pending_idx = read_txn
             .open_table(PENDING_INDEX_TABLE)
             .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
+        let pending_len = usize::try_from(
+            redb::ReadableTableMetadata::len(&pending_idx)
+                .map_err(|e| JournalError::Storage(format!("pending_index len failed: {e}")))?,
+        )
+        .unwrap_or(0);
+        if pending_len == 0 {
+            return Ok(Vec::new());
+        }
         let iter = pending_idx
             .iter()
             .map_err(|e| JournalError::Storage(format!("pending_index iter failed: {e}")))?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(pending_len);
         for entry in iter {
             let (id_guard, _) = entry
                 .map_err(|e| JournalError::Storage(format!("pending_index entry failed: {e}")))?;
@@ -1894,10 +2012,15 @@ impl SigningIntentJournal {
         let table = read_txn
             .open_table(SIGNING_INTENTS_TABLE)
             .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let table_len = usize::try_from(
+            redb::ReadableTableMetadata::len(&table)
+                .map_err(|e| JournalError::Storage(format!("table len failed: {e}")))?,
+        )
+        .unwrap_or(0);
         let iter = table
             .iter()
             .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(table_len);
         for entry in iter {
             let (_, val) =
                 entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
@@ -1925,13 +2048,6 @@ impl SigningIntentJournal {
     ///
     /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
     pub fn get_intent_raw_json(&self, intent_id: &str) -> Result<Option<String>, JournalError> {
-        #[derive(Deserialize)]
-        struct IntentRawHeader<'a> {
-            #[serde(borrow)]
-            intent_id: std::borrow::Cow<'a, str>,
-            created_at_unix_ms: u64,
-            status: SigningIntentStatus,
-        }
         let read_txn = self
             .db
             .begin_read()
@@ -1945,23 +2061,79 @@ impl SigningIntentJournal {
         else {
             return Ok(None);
         };
-        let raw_str = core::str::from_utf8(raw.value())
-            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
-        let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
-            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+        let (raw_str, header) = validate_raw_intent_header(raw.value())?;
         let _ = (header.intent_id, header.created_at_unix_ms, header.status);
         Ok(Some(String::from(raw_str)))
     }
 
     /// Lists all pending (non-terminal) signing intents directly as a compact JSON array ordered
-    /// deterministically by `(created_at_unix_ms, intent_id)`, skipping terminal rows without
-    /// copying their JSON bytes.
+    /// deterministically by `(created_at_unix_ms, intent_id)` in `O(K_pending * log N)` via
+    /// [`PENDING_INDEX_TABLE`], never reading or parsing terminal historical rows.
     ///
     /// # Errors
     ///
     /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
     pub fn list_pending_intents_raw_json(&self) -> Result<String, JournalError> {
-        self.list_intents_raw_json_filtered::<true>()
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let pending_idx = read_txn
+            .open_table(PENDING_INDEX_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
+        let pending_len = usize::try_from(
+            redb::ReadableTableMetadata::len(&pending_idx)
+                .map_err(|e| JournalError::Storage(format!("pending_index len failed: {e}")))?,
+        )
+        .unwrap_or(0);
+        if pending_len == 0 {
+            return Ok(String::from("[]"));
+        }
+
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let mut iter = pending_idx
+            .iter()
+            .map_err(|e| JournalError::Storage(format!("pending_index iter failed: {e}")))?;
+
+        if pending_len == 1 {
+            if let Some(entry) = iter.next() {
+                let (id_guard, _) = entry.map_err(|e| {
+                    JournalError::Storage(format!("pending_index entry failed: {e}"))
+                })?;
+                if let Some(raw) = table
+                    .get(id_guard.value())
+                    .map_err(|e| JournalError::Storage(format!("get pending intent failed: {e}")))?
+                {
+                    let (raw_str, header) = validate_raw_intent_header(raw.value())?;
+                    if header.status.is_pending() {
+                        return Ok(wrap_single_raw_json_array(raw_str));
+                    }
+                }
+            }
+            return Ok(String::from("[]"));
+        }
+
+        let mut collector = RawIntentJsonCollector::with_capacity(pending_len);
+        for entry in iter {
+            let (id_guard, _) = entry
+                .map_err(|e| JournalError::Storage(format!("pending_index entry failed: {e}")))?;
+            if let Some(raw) = table
+                .get(id_guard.value())
+                .map_err(|e| JournalError::Storage(format!("get pending intent failed: {e}")))?
+            {
+                let (raw_str, header) = validate_raw_intent_header(raw.value())?;
+                if header.status.is_pending() {
+                    collector.push(
+                        raw_str,
+                        header.created_at_unix_ms,
+                        header.intent_id.as_ref(),
+                    );
+                }
+            }
+        }
+        Ok(collector.finish_sorted_json_array())
     }
 
     /// Lists every persisted signing intent directly as a compact JSON array ordered
@@ -1972,28 +2144,6 @@ impl SigningIntentJournal {
     ///
     /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
     pub fn list_all_intents_raw_json(&self) -> Result<String, JournalError> {
-        self.list_intents_raw_json_filtered::<false>()
-    }
-
-    fn list_intents_raw_json_filtered<const PENDING_ONLY: bool>(
-        &self,
-    ) -> Result<String, JournalError> {
-        #[derive(Deserialize)]
-        struct IntentRawHeader<'a> {
-            #[serde(borrow)]
-            intent_id: std::borrow::Cow<'a, str>,
-            created_at_unix_ms: u64,
-            status: SigningIntentStatus,
-        }
-        #[derive(Clone, Copy)]
-        struct RawIntentSlice {
-            created_at_unix_ms: u64,
-            raw_start: usize,
-            raw_len: usize,
-            id_start: usize,
-            id_len: usize,
-        }
-
         let read_txn = self
             .db
             .begin_read()
@@ -2010,75 +2160,31 @@ impl SigningIntentJournal {
             return Ok(String::from("[]"));
         }
 
-        let initial_cap = if PENDING_ONLY {
-            table_len.min(16)
-        } else {
-            table_len
-        };
-        let mut entries: Vec<RawIntentSlice> = Vec::with_capacity(initial_cap);
-        let mut raw_arena = String::with_capacity(initial_cap.saturating_mul(960));
-        let mut id_arena = String::with_capacity(initial_cap.saturating_mul(24));
-
-        let iter = table
+        let mut iter = table
             .iter()
             .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
-        for entry in iter {
-            let (_, val) =
-                entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
-            let raw_str = core::str::from_utf8(val.value())
-                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
-            let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
-                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
-            if PENDING_ONLY && !header.status.is_pending() {
-                continue;
+        if table_len == 1 {
+            if let Some(entry) = iter.next() {
+                let (_, val) =
+                    entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
+                let (raw_str, _) = validate_raw_intent_header(val.value())?;
+                return Ok(wrap_single_raw_json_array(raw_str));
             }
-            let raw_start = raw_arena.len();
-            raw_arena.push_str(raw_str);
-            let id_start = id_arena.len();
-            id_arena.push_str(&header.intent_id);
-            entries.push(RawIntentSlice {
-                created_at_unix_ms: header.created_at_unix_ms,
-                raw_start,
-                raw_len: raw_str.len(),
-                id_start,
-                id_len: header.intent_id.len(),
-            });
-        }
-
-        if entries.is_empty() {
             return Ok(String::from("[]"));
         }
 
-        entries.sort_by(|a, b| {
-            let id_a = id_arena
-                .get(a.id_start..a.id_start.saturating_add(a.id_len))
-                .unwrap_or("");
-            let id_b = id_arena
-                .get(b.id_start..b.id_start.saturating_add(b.id_len))
-                .unwrap_or("");
-            a.created_at_unix_ms
-                .cmp(&b.created_at_unix_ms)
-                .then_with(|| id_a.cmp(id_b))
-        });
-
-        let total_len = raw_arena
-            .len()
-            .saturating_add(entries.len())
-            .saturating_add(1);
-        let mut out = String::with_capacity(total_len);
-        out.push('[');
-        for (idx, item) in entries.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            if let Some(slice) =
-                raw_arena.get(item.raw_start..item.raw_start.saturating_add(item.raw_len))
-            {
-                out.push_str(slice);
-            }
+        let mut collector = RawIntentJsonCollector::with_capacity(table_len);
+        for entry in iter {
+            let (_, val) =
+                entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
+            let (raw_str, header) = validate_raw_intent_header(val.value())?;
+            collector.push(
+                raw_str,
+                header.created_at_unix_ms,
+                header.intent_id.as_ref(),
+            );
         }
-        out.push(']');
-        Ok(out)
+        Ok(collector.finish_sorted_json_array())
     }
 
     fn update_intent<F>(
@@ -2497,5 +2603,162 @@ mod journal_index_tests {
         // Because the migration write transaction rolled back, schema must still NOT be marked v2.
         let raw_db = Database::open(&path).expect("raw reopen");
         assert!(!is_schema_current(&raw_db).expect("still not v2"));
+    }
+
+    #[test]
+    fn list_pending_intents_raw_json_uses_pending_index_and_matches_struct_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("indexed_raw_json.redb");
+        let journal = SigningIntentJournal::open(&path).expect("open");
+        let submitter = "0x2222222222222222222222222222222222222222";
+
+        // 1. Empty journal
+        assert_eq!(
+            journal.list_pending_intents_raw_json().expect("empty"),
+            "[]"
+        );
+        assert_eq!(
+            journal.list_all_intents_raw_json().expect("empty all"),
+            "[]"
+        );
+
+        // 2. Single pending row fast path (K = 1)
+        let mut first = sample_record("intent-solo", submitter, 1, SigningIntentStatus::Prepared);
+        first.created_at_unix_ms = 1_795_876_200_100;
+        let _ = journal.record_prepared(first).expect("record solo");
+        let expected_solo =
+            serde_json::to_string(&journal.list_pending_intents().expect("struct solo"))
+                .expect("encode solo");
+        assert_eq!(
+            journal.list_pending_intents_raw_json().expect("raw solo"),
+            expected_solo
+        );
+        assert_eq!(
+            journal.list_all_intents_raw_json().expect("raw all solo"),
+            expected_solo
+        );
+
+        // 3. Expire solo -> all-terminal journal (K = 0 with N > 0)
+        let _ = journal
+            .mark_expired("intent-solo", 1_795_876_200_500, "ttl")
+            .expect("expire solo");
+        assert_eq!(
+            journal
+                .list_pending_intents_raw_json()
+                .expect("all terminal"),
+            "[]"
+        );
+
+        // 4. Bulk seed 120 terminal rows + 4 mixed pending rows with tied timestamps & escaped id
+        let base_ts = 1_795_876_300_000u64;
+        for i in 0u64..120 {
+            let id = format!("term-{i:04}");
+            let mut rec = sample_record(&id, submitter, i + 10, SigningIntentStatus::Prepared);
+            rec.created_at_unix_ms = base_ts.saturating_add(i);
+            let _ = journal.record_prepared(rec).expect("record term");
+            let _ = journal
+                .mark_expired(&id, base_ts.saturating_add(i + 500), "done")
+                .expect("expire term");
+        }
+        let pending_specs = [
+            ("pend-z", 500u64, base_ts + 200),
+            ("pend-\"quoted\"\\id", 501, base_ts + 100),
+            ("pend-a", 502, base_ts + 100),
+            ("pend-mid", 503, base_ts + 150),
+        ];
+        for (id, nonce, ts) in pending_specs {
+            let mut rec = sample_record(id, submitter, nonce, SigningIntentStatus::Prepared);
+            rec.created_at_unix_ms = ts;
+            let _ = journal.record_prepared(rec).expect("record pend");
+        }
+        let _ = journal
+            .record_handoff("pend-z", base_ts + 210)
+            .expect("handoff pend-z");
+        let _ = journal
+            .record_handoff("pend-mid", base_ts + 155)
+            .expect("handoff pend-mid");
+        let _ = journal
+            .record_wallet_rejected("pend-mid", base_ts + 160, "user_declined")
+            .expect("reject pend-mid");
+
+        let expected_pending =
+            serde_json::to_string(&journal.list_pending_intents().expect("struct pending"))
+                .expect("encode pending");
+        let got_pending = journal
+            .list_pending_intents_raw_json()
+            .expect("raw pending");
+        assert_eq!(got_pending, expected_pending);
+
+        let expected_all = serde_json::to_string(&journal.list_all_intents().expect("struct all"))
+            .expect("encode all");
+        let got_all = journal.list_all_intents_raw_json().expect("raw all");
+        assert_eq!(got_all, expected_all);
+    }
+
+    #[test]
+    fn list_pending_intents_raw_json_fails_closed_on_corrupt_pending_and_skips_stale_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pending_adversarial.redb");
+        let journal = SigningIntentJournal::open(&path).expect("open");
+        let submitter = "0x2222222222222222222222222222222222222222";
+
+        let _ = journal
+            .record_prepared(sample_record(
+                "term-row",
+                submitter,
+                1,
+                SigningIntentStatus::Prepared,
+            ))
+            .expect("record term");
+        let _ = journal
+            .mark_expired("term-row", 1_795_876_200_500, "expired")
+            .expect("expire term");
+        let _ = journal
+            .record_prepared(sample_record(
+                "live-row",
+                submitter,
+                2,
+                SigningIntentStatus::Prepared,
+            ))
+            .expect("record live");
+
+        // Inject stale pending index pointers (missing row + terminal row) without corrupting live-row
+        {
+            let wtxn = journal.db.begin_write().expect("begin write");
+            {
+                let mut pidx = wtxn
+                    .open_table(PENDING_INDEX_TABLE)
+                    .expect("open pending_index");
+                let _ = pidx.insert("ghost-missing-id", 1u64).expect("insert ghost");
+                let _ = pidx.insert("term-row", 2u64).expect("insert term stale");
+            }
+            wtxn.commit().expect("commit stale");
+        }
+
+        let expected =
+            serde_json::to_string(&journal.list_pending_intents().expect("struct pending"))
+                .expect("encode");
+        let got = journal
+            .list_pending_intents_raw_json()
+            .expect("raw pending skips stale");
+        assert_eq!(got, expected);
+
+        // Corrupt live-row JSON directly -> must fail closed with JournalError::Codec
+        {
+            let wtxn = journal.db.begin_write().expect("begin write");
+            {
+                let mut tbl = wtxn
+                    .open_table(SIGNING_INTENTS_TABLE)
+                    .expect("open intents");
+                let _ = tbl
+                    .insert("live-row", b"{corrupt json".as_slice())
+                    .expect("corrupt live");
+            }
+            wtxn.commit().expect("commit corrupt");
+        }
+        let err = journal
+            .list_pending_intents_raw_json()
+            .expect_err("corrupt pending row must fail closed");
+        assert!(matches!(err, JournalError::Codec(_)));
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Bytes};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     BlockStateDeltaHeader, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader,
@@ -32,7 +32,9 @@ use rkyv::util::AlignedVec;
 use crate::bridges::{BridgeStateIndexer, BridgeStateSnapshot};
 use crate::discovery::{InitialLiquidity, UniversalDiscoveryEngine};
 use crate::error::{ExExIndexerError, ExExIndexerWarning};
-use crate::extract::{ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, ThreeChannelExtractor};
+use crate::extract::{
+    ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, PriorOverlayProvider, ThreeChannelExtractor,
+};
 use crate::materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, PoolSnapshotMutator, SlotDecoderRegistry, build_pool_addr_index,
 };
@@ -534,7 +536,7 @@ impl ExExIndexerEngine {
             return self.process_committed_transitions_batched_immediate(transitions);
         }
 
-        let mut prior_overlay: Option<CoWStateDelta> = None;
+        let mut prior_overlay = LazyPriorOverlay::new();
         let last_idx = transitions.len().saturating_sub(1);
         for (idx, transition) in transitions.iter().enumerate() {
             if transition.frame.header.chain != self.chain {
@@ -546,19 +548,15 @@ impl ExExIndexerEngine {
                     observed_parent: transition.frame.header.parent_hash,
                 });
             }
-            let step = self.apply_committed_block_with_overlay(
+            let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                 &transition.frame,
                 &transition.diff,
-                prior_overlay.as_ref(),
+                &mut prior_overlay,
             )?;
-            // Carry forward this block's committed state diff ONLY when another block follows in
-            // the same batch (avoids a full CoWStateDelta allocation on every single-block commit).
+            // Carry forward this block's committed state diff lazily ONLY when another block
+            // follows in the same batch (avoids O(diffs) CoWStateDelta builds on Tier-A bursts).
             if idx < last_idx {
-                let block_delta = transition.diff.to_cow_state_delta();
-                match prior_overlay.as_mut() {
-                    Some(acc) => acc.merge_owned(block_delta),
-                    None => prior_overlay = Some(block_delta),
-                }
+                prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
             }
             accumulate_step_outcome(&mut combined, step);
         }
@@ -591,7 +589,7 @@ impl ExExIndexerEngine {
             .rkyv_checkpoint_cadence_blocks
             .max(1);
         let last_idx = transitions.len().saturating_sub(1);
-        let mut prior_overlay: Option<CoWStateDelta> = None;
+        let mut prior_overlay = LazyPriorOverlay::new();
 
         let mut cursor = 0usize;
         while cursor < transitions.len() {
@@ -610,17 +608,13 @@ impl ExExIndexerEngine {
                         observed_parent: transition.frame.header.parent_hash,
                     });
                 }
-                let step = self.apply_committed_block_with_overlay(
+                let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                     &transition.frame,
                     &transition.diff,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 )?;
                 if cursor < last_idx {
-                    let block_delta = transition.diff.to_cow_state_delta();
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(block_delta),
-                        None => prior_overlay = Some(block_delta),
-                    }
+                    prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
                 }
                 accumulate_step_outcome(&mut combined, step);
                 cursor = cursor.saturating_add(1);
@@ -689,12 +683,12 @@ impl ExExIndexerEngine {
                 } else {
                     None
                 };
-                let mut extracted = match self.extractor.extract_block_with_overlay(
+                let mut extracted = match self.extractor.extract_block_with_lazy_overlay(
                     frame,
                     diff,
                     &self.watch_sets,
                     ch3_reader,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 ) {
                     Ok(ext) => ext,
                     Err(err) => {
@@ -702,7 +696,7 @@ impl ExExIndexerEngine {
                         break;
                     }
                 };
-                let discovery_outcome = match self.discovery.process_block(
+                let mut discovery_outcome = match self.discovery.process_block(
                     frame,
                     diff,
                     &extracted,
@@ -715,10 +709,30 @@ impl ExExIndexerEngine {
                     }
                 };
 
-                let has_structural_amm_admission = discovery_outcome
-                    .records
-                    .iter()
-                    .any(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }));
+                let mut block_overlay: Option<CoWStateDelta> = None;
+                let has_amm_candidate = PoolSnapshotMutator::has_admissible_amm_candidate(
+                    &discovery_outcome.records,
+                    &self.pool_addr_index,
+                );
+                let has_structural_amm_admission = if has_amm_candidate {
+                    let overlay = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+                    let prior_ref = prior_overlay.ensure_materialized();
+                    hydrate_discovered_amm_records_with_reader(
+                        self.state_reader.as_ref(),
+                        prior_ref,
+                        overlay,
+                        &next_pools_arc,
+                        frame,
+                        &mut discovery_outcome.records,
+                    );
+                    PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+                        &next_pools_arc,
+                        &discovery_outcome.records,
+                        &self.pool_addr_index,
+                    )
+                } else {
+                    false
+                };
                 if has_structural_amm_admission {
                     // Revert this block's discovery mutation, flush preceding non-structural blocks
                     // atomically, then run this structural block through the full single-block path
@@ -769,7 +783,6 @@ impl ExExIndexerEngine {
                     structural_swap: None,
                 };
                 let mut touched_pool_ids = Vec::new();
-                let mut block_overlay: Option<CoWStateDelta> = None;
 
                 let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
                     let (touched_pools, touched_storage) =
@@ -782,7 +795,7 @@ impl ExExIndexerEngine {
                         if let Some(reader) = self.state_reader.as_ref() {
                             materialize_touched_pools_for_block(
                                 reader,
-                                prior_overlay.as_ref(),
+                                &mut prior_overlay,
                                 &mut block_overlay,
                                 diff,
                                 &touched_pools,
@@ -804,7 +817,7 @@ impl ExExIndexerEngine {
                             );
                             materialize_touched_pools_for_block(
                                 &fallback_base,
-                                prior_overlay.as_ref(),
+                                &mut prior_overlay,
                                 &mut block_overlay,
                                 diff,
                                 &touched_pools,
@@ -852,7 +865,6 @@ impl ExExIndexerEngine {
                             &mut watch_set_undo,
                         );
                     }
-                    self.watch_sets.rebuild_addr_flags();
                 }
                 batch_discovered_events.extend(discovery_outcome.events);
 
@@ -890,14 +902,10 @@ impl ExExIndexerEngine {
                 let block_digest = compute_fast_delta_digest(&block_delta, &aux_delta_rkyv);
                 batch_digest_hasher.update(&block_digest);
 
-                // Reuse `block_overlay` directly into `prior_overlay` when more blocks follow
-                // (avoids calling `diff.to_cow_state_delta()` twice per block!).
+                // Carry forward block state lazily into `prior_overlay` when more blocks follow
+                // (avoids full-block CoWStateDelta builds on Tier-A bursts).
                 if idx < last_idx {
-                    let owned_delta = block_overlay.unwrap_or_else(|| diff.to_cow_state_delta());
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(owned_delta),
-                        None => prior_overlay = Some(owned_delta),
-                    }
+                    prior_overlay.push_diff(diff, block_overlay, &self.pool_addr_index);
                 }
 
                 let header_record = BlockHeaderRecord {
@@ -1134,17 +1142,13 @@ impl ExExIndexerEngine {
             if let Some(struct_idx) = structural_stop_idx
                 && let Some(transition) = transitions.get(struct_idx)
             {
-                let step = self.apply_committed_block_with_overlay(
+                let (step, built_overlay) = self.apply_committed_block_with_lazy_overlay(
                     &transition.frame,
                     &transition.diff,
-                    prior_overlay.as_ref(),
+                    &mut prior_overlay,
                 )?;
                 if struct_idx < last_idx {
-                    let block_delta = transition.diff.to_cow_state_delta();
-                    match prior_overlay.as_mut() {
-                        Some(acc) => acc.merge_owned(block_delta),
-                        None => prior_overlay = Some(block_delta),
-                    }
+                    prior_overlay.push_diff(&transition.diff, built_overlay, &self.pool_addr_index);
                 }
                 accumulate_step_outcome(&mut combined, step);
                 cursor = struct_idx.saturating_add(1);
@@ -1238,7 +1242,9 @@ impl ExExIndexerEngine {
 
         if blocks.len() == 1 {
             if let Some(frame) = blocks.first() {
-                let step = self.apply_committed_block_with_overlay(frame, diff, None)?;
+                let mut empty_prior = LazyPriorOverlay::new();
+                let (step, _) =
+                    self.apply_committed_block_with_lazy_overlay(frame, diff, &mut empty_prior)?;
                 accumulate_step_outcome(&mut combined, step);
             }
             return Ok(combined);
@@ -1269,7 +1275,9 @@ impl ExExIndexerEngine {
         };
         for frame in blocks {
             plan.fill_for_block(frame.header.number, &mut scoped);
-            let step = self.apply_committed_block_with_overlay(frame, &scoped, None)?;
+            let mut empty_prior = LazyPriorOverlay::new();
+            let (step, _) =
+                self.apply_committed_block_with_lazy_overlay(frame, &scoped, &mut empty_prior)?;
             accumulate_step_outcome(&mut combined, step);
         }
         Ok(combined)
@@ -1341,14 +1349,14 @@ impl ExExIndexerEngine {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> hydrate & materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & ordered IPC"
+        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> two-stage AMM pre-filter -> hydrate & materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & ordered IPC"
     )]
-    fn apply_committed_block_with_overlay(
+    fn apply_committed_block_with_lazy_overlay<'t>(
         &mut self,
         frame: &CanonicalBlockFrame,
-        diff: &BundleDiffView,
-        prior_overlay: Option<&CoWStateDelta>,
-    ) -> Result<IndexerStepOutcome, ExExIndexerError> {
+        diff: &'t BundleDiffView,
+        prior_overlay: &mut LazyPriorOverlay<'t>,
+    ) -> Result<(IndexerStepOutcome, Option<CoWStateDelta>), ExExIndexerError> {
         let block_number = frame.header.number;
         let expected_block = self.checkpoint.block_number.checked_add(1).ok_or_else(|| {
             ExExIndexerError::WalOrCheckpointCorrupt("checkpoint block_number overflow".to_owned())
@@ -1372,7 +1380,7 @@ impl ExExIndexerEngine {
         } else {
             None
         };
-        let mut extracted = self.extractor.extract_block_with_overlay(
+        let mut extracted = self.extractor.extract_block_with_lazy_overlay(
             frame,
             diff,
             &self.watch_sets,
@@ -1406,11 +1414,35 @@ impl ExExIndexerEngine {
 
         // 3. Hybrid Tier-A / Tier-B PoolSnapshot v8 Materialization using lock-free double
         //    buffering (`working_pools` + `spare_pools`) to eliminate per-block 2.6 MiB clones!
+        //    Pre-filter AMM discovery records BEFORE incurring the 3 MiB pre-block `.rkyv`
+        //    snapshot, spare-pool invalidation, full-graph invariant validation, and ForceWrite
+        //    disk fsync so unsupported kinds (`UniV4`, `Balancer`, `CurveNg`, `Pendle`),
+        //    duplicates, and unhydrated Tier-2 heuristics stay on the O(delta) fast path.
         let prev_header = self.working_pools.header;
-        let has_structural_amm_admission = discovery_outcome
-            .records
-            .iter()
-            .any(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }));
+        let mut block_overlay: Option<CoWStateDelta> = None;
+        let has_amm_candidate = PoolSnapshotMutator::has_admissible_amm_candidate(
+            &discovery_outcome.records,
+            &self.pool_addr_index,
+        );
+        let has_structural_amm_admission = if has_amm_candidate {
+            let overlay = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+            let prior_ref = prior_overlay.ensure_materialized();
+            hydrate_discovered_amm_records_with_reader(
+                self.state_reader.as_ref(),
+                prior_ref,
+                overlay,
+                &self.working_pools,
+                frame,
+                &mut discovery_outcome.records,
+            );
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+                &self.working_pools,
+                &discovery_outcome.records,
+                &self.pool_addr_index,
+            )
+        } else {
+            false
+        };
         let pre_block_snapshot_rkyv = if has_structural_amm_admission {
             Some(self.working_pools.to_rkyv_bytes()?.into_vec())
         } else {
@@ -1461,50 +1493,11 @@ impl ExExIndexerEngine {
         };
         let mut touched_pool_ids = Vec::new();
 
-        // Defer `diff.to_cow_state_delta()` until structural admission or touched-pool
-        // materialization actually needs post-state reads.
-        let mut block_overlay = has_structural_amm_admission.then(|| diff.to_cow_state_delta());
-
-        // Hydrate real venue parameters (fee, tick_spacing, stable flag, token decimals) before
-        // admitting newly discovered AMM pools (`D1-12`), and roll back discovery/index fail-closed
-        // if admission, materialization, or invariant validation fails (`D1-13`).
+        // Admit hydrated newly discovered AMM pools (`D1-12`) and roll back discovery/index
+        // fail-closed if admission, materialization, or invariant validation fails (`D1-13`).
         let mut pool_addr_index_mutated = false;
         let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
             if has_structural_amm_admission {
-                if let Some(overlay) = block_overlay.as_ref() {
-                    if let Some(reader) = self.state_reader.as_ref() {
-                        let post_state = LayeredOverlayDb::with_layers(
-                            reader,
-                            prior_overlay,
-                            None,
-                            Some(overlay),
-                        );
-                        hydrate_discovered_amm_records(
-                            next_pools,
-                            frame,
-                            &post_state,
-                            &mut discovery_outcome.records,
-                        );
-                    } else {
-                        let fallback_base = OfflineWitnessDb::new(
-                            OfflineWitnessSnapshot::new(),
-                            WitnessMissPolicy::AllowEmptyAccountLookup,
-                        );
-                        let post_state = LayeredOverlayDb::with_layers(
-                            &fallback_base,
-                            prior_overlay,
-                            None,
-                            Some(overlay),
-                        );
-                        hydrate_discovered_amm_records(
-                            next_pools,
-                            frame,
-                            &post_state,
-                            &mut discovery_outcome.records,
-                        );
-                    }
-                }
-
                 let batch_records: Vec<(&crate::discovery::DiscoveredEntityRecord, Option<_>)> =
                     discovery_outcome
                         .records
@@ -1604,13 +1597,17 @@ impl ExExIndexerEngine {
             }
         };
 
-        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets only after
-        // admission & materialization succeeded.
+        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets in O(1) only
+        // after admission & materialization succeeded.
+        let mut watch_set_undo: Vec<(WatchSetBucket, Address)> = Vec::new();
         if !discovery_outcome.records.is_empty() {
             for (_key, rec) in &discovery_outcome.records {
-                watch_discovered_entity(&mut self.watch_sets, &rec.entity);
+                watch_discovered_entity_recorded(
+                    &mut self.watch_sets,
+                    &rec.entity,
+                    &mut watch_set_undo,
+                );
             }
-            self.watch_sets.rebuild_addr_flags();
         }
 
         // 4. Bridge & Extended Protocol Indexing.
@@ -1635,6 +1632,7 @@ impl ExExIndexerEngine {
         let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
             Ok(bytes) => bytes.into_vec(),
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1692,6 +1690,7 @@ impl ExExIndexerEngine {
         ) {
             Ok(s) => s,
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1765,6 +1764,7 @@ impl ExExIndexerEngine {
         let (committed_ckpt, barrier_opt) = match commit_res {
             Ok(pair) => pair,
             Err(err) => {
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
                     &discovery_outcome.undo,
                     &bridge_outcome.undo,
@@ -1829,17 +1829,21 @@ impl ExExIndexerEngine {
             .replace((protocol_epoch, next_protocols_arc));
         self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
 
-        Ok(IndexerStepOutcome {
-            finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
-            finished_block_to_emit: barrier_opt.map(|b| (b.block_number(), b.block_hash_b256())),
-            checkpoint: copy_checkpoint(&self.checkpoint),
-            published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
-            discovered_entities: discovery_outcome.events,
-            risk_signals,
-            warnings,
-            reorged_entity_keys: Vec::new(),
-            ch3_traces_executed,
-        })
+        Ok((
+            IndexerStepOutcome {
+                finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
+                finished_block_to_emit: barrier_opt
+                    .map(|b| (b.block_number(), b.block_hash_b256())),
+                checkpoint: copy_checkpoint(&self.checkpoint),
+                published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
+                discovered_entities: discovery_outcome.events,
+                risk_signals,
+                warnings,
+                reorged_entity_keys: Vec::new(),
+                ch3_traces_executed,
+            },
+            block_overlay,
+        ))
     }
 
     fn rollback_uncommitted_subsystems(
@@ -2305,6 +2309,29 @@ fn build_subsystem_state_snapshot(
     }
 }
 
+fn hydrate_discovered_amm_records_with_reader(
+    reader: Option<&CanonicalStateReader>,
+    prior_overlay: Option<&CoWStateDelta>,
+    block_overlay: &CoWStateDelta,
+    snapshot: &PoolSnapshot,
+    frame: &CanonicalBlockFrame,
+    records: &mut [(B256, crate::discovery::DiscoveredEntityRecord)],
+) {
+    if let Some(state_reader) = reader {
+        let post_state =
+            LayeredOverlayDb::with_layers(state_reader, prior_overlay, None, Some(block_overlay));
+        hydrate_discovered_amm_records(snapshot, frame, &post_state, records);
+    } else {
+        let fallback_base = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let post_state =
+            LayeredOverlayDb::with_layers(&fallback_base, prior_overlay, None, Some(block_overlay));
+        hydrate_discovered_amm_records(snapshot, frame, &post_state, records);
+    }
+}
+
 fn hydrate_discovered_amm_records<B: SimStateRead>(
     snapshot: &PoolSnapshot,
     frame: &CanonicalBlockFrame,
@@ -2566,35 +2593,35 @@ fn watch_discovered_entity_recorded(
             ..
         } => {
             let addr = address.to_address();
-            if watch_sets.watched_pools.insert(addr) {
+            if watch_sets.insert_watched_pool(addr) {
                 undo_log.push((WatchSetBucket::Pool, addr));
             }
-            if singleton_pool_id.is_some() && watch_sets.transient_singletons.insert(addr) {
+            if singleton_pool_id.is_some() && watch_sets.insert_transient_singleton(addr) {
                 undo_log.push((WatchSetBucket::TransientSingleton, addr));
             }
         }
         DiscoveredEntityKind::BridgeContract { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_bridges.insert(addr) {
+            if watch_sets.insert_watched_bridge(addr) {
                 undo_log.push((WatchSetBucket::Bridge, addr));
             }
         }
         DiscoveredEntityKind::LendingMarket { market_address, .. } => {
             let addr = market_address.to_address();
-            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+            if watch_sets.insert_watched_protocol_or_proxy(addr) {
                 undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
             }
         }
         DiscoveredEntityKind::VaultContract { address, .. }
         | DiscoveredEntityKind::GovernanceOrTimelock { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+            if watch_sets.insert_watched_protocol_or_proxy(addr) {
                 undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
             }
         }
         DiscoveredEntityKind::OracleFeed { address, .. } => {
             let addr = address.to_address();
-            if watch_sets.watched_oracles.insert(addr) {
+            if watch_sets.insert_watched_oracle(addr) {
                 undo_log.push((WatchSetBucket::Oracle, addr));
             }
         }
@@ -2615,23 +2642,22 @@ fn rollback_watch_set_insertions(
     for &(bucket, addr) in slice.iter().rev() {
         match bucket {
             WatchSetBucket::Pool => {
-                watch_sets.watched_pools.remove(&addr);
+                watch_sets.remove_watched_pool(addr);
             }
             WatchSetBucket::TransientSingleton => {
-                watch_sets.transient_singletons.remove(&addr);
+                watch_sets.remove_transient_singleton(addr);
             }
             WatchSetBucket::Bridge => {
-                watch_sets.watched_bridges.remove(&addr);
+                watch_sets.remove_watched_bridge(addr);
             }
             WatchSetBucket::ProtocolOrProxy => {
-                watch_sets.watched_protocols_and_proxies.remove(&addr);
+                watch_sets.remove_watched_protocol_or_proxy(addr);
             }
             WatchSetBucket::Oracle => {
-                watch_sets.watched_oracles.remove(&addr);
+                watch_sets.remove_watched_oracle(addr);
             }
         }
     }
-    watch_sets.rebuild_addr_flags();
 }
 
 fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &DiscoveredEntityKind) {
@@ -2641,33 +2667,218 @@ fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &Discov
             singleton_pool_id,
             ..
         } => {
-            watch_sets.watched_pools.insert(address.to_address());
+            let addr = address.to_address();
+            let _ = watch_sets.insert_watched_pool(addr);
             if singleton_pool_id.is_some() {
-                watch_sets.transient_singletons.insert(address.to_address());
+                let _ = watch_sets.insert_transient_singleton(addr);
             }
         }
         DiscoveredEntityKind::BridgeContract { address, .. } => {
-            watch_sets.watched_bridges.insert(address.to_address());
+            let _ = watch_sets.insert_watched_bridge(address.to_address());
         }
         DiscoveredEntityKind::LendingMarket { market_address, .. } => {
-            watch_sets
-                .watched_protocols_and_proxies
-                .insert(market_address.to_address());
+            let _ = watch_sets.insert_watched_protocol_or_proxy(market_address.to_address());
         }
         DiscoveredEntityKind::VaultContract { address, .. }
         | DiscoveredEntityKind::GovernanceOrTimelock { address, .. } => {
-            watch_sets
-                .watched_protocols_and_proxies
-                .insert(address.to_address());
+            let _ = watch_sets.insert_watched_protocol_or_proxy(address.to_address());
         }
         DiscoveredEntityKind::OracleFeed { address, .. } => {
-            watch_sets.watched_oracles.insert(address.to_address());
+            let _ = watch_sets.insert_watched_oracle(address.to_address());
         }
     }
 }
 
 type PoolIndexEntry = (PoolKindTag, u32, PoolId);
 type TouchedStorageMap = HashMap<(Address, alloy_primitives::U256), alloy_primitives::U256>;
+
+/// Cumulative multi-block prior-state overlay that avoids building/merging full-block
+/// [`CoWStateDelta`] maps across non-pool contracts on Tier-A bursts.
+///
+/// Maintains exact EIP-161 / `Destroyed*` / latest-write-wins state for addresses in
+/// `pool_addr_index` plus deployed bytecode references, and materializes the full cumulative
+/// [`CoWStateDelta`] lazily ONLY if a subsequent block triggers Channel-3 replay, Tier-B EVM
+/// materialization, or structural AMM hydration.
+struct LazyPriorOverlay<'t> {
+    materialized: Option<CoWStateDelta>,
+    pending_diffs: Vec<&'t BundleDiffView>,
+    all_diffs: Vec<&'t BundleDiffView>,
+    pool_accounts: HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
+    pool_wiped_storage: HashSet<Address>,
+    pool_storage: HashMap<Address, HashMap<alloy_primitives::U256, alloy_primitives::U256>>,
+    deployed_code_refs: Vec<(usize, usize)>,
+}
+
+impl<'t> LazyPriorOverlay<'t> {
+    fn new() -> Self {
+        Self {
+            materialized: None,
+            pending_diffs: Vec::new(),
+            all_diffs: Vec::new(),
+            pool_accounts: HashMap::new(),
+            pool_wiped_storage: HashSet::new(),
+            pool_storage: HashMap::new(),
+            deployed_code_refs: Vec::new(),
+        }
+    }
+
+    fn push_diff(
+        &mut self,
+        diff: &'t BundleDiffView,
+        already_built: Option<CoWStateDelta>,
+        pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+    ) {
+        use hpm_exex_core::AccountTransitionKind;
+        use hpm_sim::SimAccountInfo;
+
+        if let Some(acc) = self.materialized.as_mut() {
+            let owned = already_built.unwrap_or_else(|| diff.to_cow_state_delta());
+            acc.merge_owned(owned);
+            return;
+        }
+        if let Some(delta) = already_built {
+            if self.pending_diffs.is_empty() {
+                self.materialized = Some(delta);
+            } else {
+                let _ = self.ensure_materialized();
+                if let Some(acc) = self.materialized.as_mut() {
+                    acc.merge_owned(delta);
+                } else {
+                    self.materialized = Some(delta);
+                }
+            }
+            return;
+        }
+
+        let diff_idx = self.all_diffs.len();
+        self.all_diffs.push(diff);
+        self.pending_diffs.push(diff);
+
+        for code_idx in 0..diff.deployed_codes.len() {
+            self.deployed_code_refs.push((diff_idx, code_idx));
+        }
+
+        for acct in &diff.account_diffs {
+            if !pool_addr_index.contains_key(&AddressBytes::from(acct.address)) {
+                continue;
+            }
+            match acct.status {
+                AccountTransitionKind::Destroyed | AccountTransitionKind::DestroyedAgain => {
+                    self.pool_accounts.insert(acct.address, None);
+                    self.pool_wiped_storage.insert(acct.address);
+                    self.pool_storage.remove(&acct.address);
+                }
+                AccountTransitionKind::DestroyedChanged => {
+                    self.pool_wiped_storage.insert(acct.address);
+                    self.pool_storage.remove(&acct.address);
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        self.pool_accounts.insert(acct.address, None);
+                    } else {
+                        self.pool_accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+                AccountTransitionKind::Changed | AccountTransitionKind::Created => {
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        self.pool_accounts.insert(acct.address, None);
+                        self.pool_wiped_storage.insert(acct.address);
+                        self.pool_storage.remove(&acct.address);
+                    } else {
+                        self.pool_accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+
+        for slot in &diff.storage_diffs {
+            if !pool_addr_index.contains_key(&AddressBytes::from(slot.address)) {
+                continue;
+            }
+            self.pool_storage
+                .entry(slot.address)
+                .or_default()
+                .insert(slot.slot, slot.next_value);
+        }
+    }
+
+    fn ensure_materialized(&mut self) -> Option<&CoWStateDelta> {
+        if !self.pending_diffs.is_empty() {
+            for diff in self.pending_diffs.drain(..) {
+                let block_delta = diff.to_cow_state_delta();
+                match self.materialized.as_mut() {
+                    Some(acc) => acc.merge_owned(block_delta),
+                    None => self.materialized = Some(block_delta),
+                }
+            }
+            self.pool_accounts.clear();
+            self.pool_wiped_storage.clear();
+            self.pool_storage.clear();
+            self.deployed_code_refs.clear();
+            self.all_diffs.clear();
+        }
+        self.materialized.as_ref()
+    }
+
+    fn as_ref(&self) -> PriorOverlayRef<'_> {
+        self.materialized.as_ref().map_or_else(
+            || {
+                if self.pending_diffs.is_empty() {
+                    PriorOverlayRef::None
+                } else {
+                    PriorOverlayRef::PoolScoped {
+                        accounts: &self.pool_accounts,
+                        wiped_storage: &self.pool_wiped_storage,
+                        storage: &self.pool_storage,
+                        all_diffs: &self.all_diffs,
+                        deployed_code_refs: &self.deployed_code_refs,
+                    }
+                }
+            },
+            PriorOverlayRef::Full,
+        )
+    }
+}
+
+impl PriorOverlayProvider for LazyPriorOverlay<'_> {
+    fn materialize_prior_overlay(&mut self) -> Option<&CoWStateDelta> {
+        self.ensure_materialized()
+    }
+}
+
+enum PriorOverlayRef<'a> {
+    None,
+    Full(&'a CoWStateDelta),
+    PoolScoped {
+        accounts: &'a HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
+        wiped_storage: &'a HashSet<Address>,
+        storage: &'a HashMap<Address, HashMap<alloy_primitives::U256, alloy_primitives::U256>>,
+        all_diffs: &'a [&'a BundleDiffView],
+        deployed_code_refs: &'a [(usize, usize)],
+    },
+}
 
 /// Lightweight block-scoped post-state overlay covering strictly the tracked pools touched in the
 /// current block (`Tier-A` fast path).
@@ -2680,10 +2891,10 @@ type TouchedStorageMap = HashMap<(Address, alloy_primitives::U256), alloy_primit
 /// already built `block_overlay`), callers fall back cleanly to the full `CoWStateDelta`.
 struct TierATouchedOverlay<'a, B: SimStateRead> {
     base: &'a B,
-    prior_overlay: Option<&'a CoWStateDelta>,
+    prior_overlay: PriorOverlayRef<'a>,
     deployed_codes: &'a [hpm_exex_core::DeployedCodeDiff],
     accounts: HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
-    wiped_storage: hashbrown::HashSet<Address>,
+    wiped_storage: HashSet<Address>,
     storage: TouchedStorageMap,
 }
 
@@ -2719,7 +2930,7 @@ fn is_touched_pool_address(
 impl<'a, B: SimStateRead> TierATouchedOverlay<'a, B> {
     fn new(
         base: &'a B,
-        prior_overlay: Option<&'a CoWStateDelta>,
+        prior_overlay: PriorOverlayRef<'a>,
         diff: &'a BundleDiffView,
         touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
         storage: TouchedStorageMap,
@@ -2729,7 +2940,7 @@ impl<'a, B: SimStateRead> TierATouchedOverlay<'a, B> {
         use hpm_sim::SimAccountInfo;
 
         let mut accounts: HashMap<Address, Option<SimAccountInfo>> = HashMap::new();
-        let mut wiped_storage: hashbrown::HashSet<Address> = hashbrown::HashSet::new();
+        let mut wiped_storage: HashSet<Address> = HashSet::new();
 
         for acct in &diff.account_diffs {
             if !is_touched_pool_address(acct.address, touched_pools, pool_addr_index) {
@@ -2802,10 +3013,18 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
         if let Some(entry) = self.accounts.get(&address) {
             return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
         }
-        if let Some(prior) = self.prior_overlay
-            && let Some(entry) = prior.accounts.get(&address)
-        {
-            return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(entry) = prior.accounts.get(&address) {
+                    return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+                }
+            }
+            PriorOverlayRef::PoolScoped { accounts, .. } => {
+                if let Some(entry) = accounts.get(&address) {
+                    return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+                }
+            }
         }
         self.base.basic_account(address)
     }
@@ -2823,10 +3042,31 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
                 )));
             }
         }
-        if let Some(prior) = self.prior_overlay
-            && let Some(code) = prior.contracts.get(&code_hash)
-        {
-            return Ok(code.share());
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(code) = prior.contracts.get(&code_hash) {
+                    return Ok(code.share());
+                }
+            }
+            PriorOverlayRef::PoolScoped {
+                all_diffs,
+                deployed_code_refs,
+                ..
+            } => {
+                for &(diff_idx, code_idx) in deployed_code_refs.iter().rev() {
+                    if let Some(deployed) = all_diffs
+                        .get(diff_idx)
+                        .and_then(|d| d.deployed_codes.get(code_idx))
+                        && deployed.codehash == code_hash
+                        && alloy_primitives::keccak256(deployed.bytecode.as_ref()) == code_hash
+                    {
+                        return Ok(hpm_sim::SimBytecode::from_stored(Bytes::copy_from_slice(
+                            &deployed.bytecode,
+                        )));
+                    }
+                }
+            }
         }
         self.base.code_by_hash(code_hash)
     }
@@ -2845,24 +3085,46 @@ impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
         if !self.accounts.is_empty() && matches!(self.accounts.get(&address), Some(None)) {
             return Ok(alloy_primitives::U256::ZERO);
         }
-        if let Some(prior) = self.prior_overlay {
-            if let Some(acct_storage) = prior.storage.get(&address) {
-                if let Some(&value) = acct_storage.slots.get(&slot) {
-                    return Ok(value);
+        match self.prior_overlay {
+            PriorOverlayRef::None => {}
+            PriorOverlayRef::Full(prior) => {
+                if let Some(acct_storage) = prior.storage.get(&address) {
+                    if let Some(&value) = acct_storage.slots.get(&slot) {
+                        return Ok(value);
+                    }
+                    if acct_storage.wiped {
+                        return Ok(alloy_primitives::U256::ZERO);
+                    }
                 }
-                if acct_storage.wiped {
+                if !prior.accounts.is_empty() && matches!(prior.accounts.get(&address), Some(None))
+                {
                     return Ok(alloy_primitives::U256::ZERO);
                 }
             }
-            if !prior.accounts.is_empty() && matches!(prior.accounts.get(&address), Some(None)) {
-                return Ok(alloy_primitives::U256::ZERO);
+            PriorOverlayRef::PoolScoped {
+                accounts,
+                wiped_storage,
+                storage,
+                ..
+            } => {
+                if let Some(slots) = storage.get(&address)
+                    && let Some(&value) = slots.get(&slot)
+                {
+                    return Ok(value);
+                }
+                if wiped_storage.contains(&address) {
+                    return Ok(alloy_primitives::U256::ZERO);
+                }
+                if !accounts.is_empty() && matches!(accounts.get(&address), Some(None)) {
+                    return Ok(alloy_primitives::U256::ZERO);
+                }
             }
         }
         self.base.storage_at(address, slot)
     }
 
     fn block_hash(&self, number: u64) -> Result<B256, hpm_sim::SimError> {
-        if let Some(prior) = self.prior_overlay
+        if let PriorOverlayRef::Full(prior) = self.prior_overlay
             && let Some(&hash) = prior.block_hashes.get(&number)
         {
             return Ok(hash);
@@ -2902,7 +3164,7 @@ fn touched_pools_need_tier_b<B: SimStateRead>(
 )]
 fn materialize_touched_pools_for_block<B: SimStateRead>(
     base: &B,
-    prior_overlay: Option<&CoWStateDelta>,
+    prior_overlay: &mut LazyPriorOverlay<'_>,
     block_overlay: &mut Option<CoWStateDelta>,
     diff: &BundleDiffView,
     touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
@@ -2918,8 +3180,8 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
     touched_pool_ids: &mut Vec<u32>,
 ) -> Result<(), ExExIndexerError> {
     if let Some(overlay_ref) = block_overlay.as_ref() {
-        let post_state =
-            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        let prior_ref = prior_overlay.ensure_materialized();
+        let post_state = LayeredOverlayDb::with_layers(base, prior_ref, None, Some(overlay_ref));
         return materialize_touched_pools(
             decoders,
             discovery,
@@ -2936,7 +3198,7 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
 
     let tier_a_overlay = TierATouchedOverlay::new(
         base,
-        prior_overlay,
+        prior_overlay.as_ref(),
         diff,
         touched_pools,
         touched_storage,
@@ -2950,9 +3212,9 @@ fn materialize_touched_pools_for_block<B: SimStateRead>(
         frame.header.number,
     ) {
         drop(tier_a_overlay);
+        let prior_ref = prior_overlay.ensure_materialized();
         let overlay_ref = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
-        let post_state =
-            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        let post_state = LayeredOverlayDb::with_layers(base, prior_ref, None, Some(overlay_ref));
         return materialize_touched_pools(
             decoders,
             discovery,
@@ -6420,5 +6682,315 @@ mod tests {
         let flushed = engine.flush_durable().expect("flush durable");
         assert_eq!(flushed, Some(101));
         assert_eq!(engine.checkpoint().finished_height, 101);
+    }
+
+    #[test]
+    fn univ4_discovery_skips_structural_snapshot_penalty_and_keeps_watch_sets_synced() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let genesis_hash = B256::repeat_byte(0x11);
+        let initial = build_baseline_snapshot(chain, 100, genesis_hash);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::GroupCommit {
+            fsync_every_blocks: 16,
+        };
+        cfg.enable_channel3_replay = false;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 64;
+
+        let mut engine = ExExIndexerEngine::open(cfg.clone(), initial.clone(), None).expect("open");
+        // Canonical Base Uniswap v4 PoolManager is pre-registered from AMM_VENUES.
+        let v4_pm = address!("498581ff718922c3f8e6a244956af099b2652b2b");
+        engine.watch_sets_mut().watch_pool(v4_pm);
+
+        // Emit a genuine UniV4 Initialize log on block 101 under GroupCommit(16).
+        let init_topic = alloy_primitives::keccak256(
+            b"Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)",
+        );
+        let pool_id = B256::repeat_byte(0x77);
+        let mut t0_topic = [0u8; 32];
+        t0_topic[12..32].copy_from_slice(TOKEN0.as_slice());
+        let mut t1_topic = [0u8; 32];
+        t1_topic[12..32].copy_from_slice(TOKEN1.as_slice());
+        let mut init_data = vec![0u8; 160];
+        init_data
+            .get_mut(28..32)
+            .expect("fee word")
+            .copy_from_slice(&3_000u32.to_be_bytes());
+        init_data
+            .get_mut(60..64)
+            .expect("tick spacing word")
+            .copy_from_slice(&60i32.to_be_bytes());
+        *init_data.get_mut(116).expect("sqrtPrice byte") = 1;
+
+        let h101 = B256::repeat_byte(0x21);
+        let frame101 = mk_frame(chain, 101, genesis_hash, h101, 1_750_000_002);
+        let diff101 = BundleDiffView {
+            first_block: 101,
+            receipt_logs: vec![CommittedReceiptLog {
+                block_number: 101,
+                tx_index: 0,
+                tx_hash: B256::repeat_byte(0x91),
+                log_index: 0,
+                address: v4_pm,
+                topics: vec![
+                    init_topic,
+                    pool_id,
+                    B256::new(t0_topic),
+                    B256::new(t1_topic),
+                ]
+                .into(),
+                data: Bytes::from(init_data),
+            }],
+            ..BundleDiffView::default()
+        };
+        let out = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![frame101],
+                diff: Arc::new(diff101),
+            })
+            .expect("commit UniV4 discovery");
+
+        // UniV4 is NOT structurally admitted into CSR -> MUST stay on fast non-structural path:
+        // - Does NOT force an early GroupCommit barrier!
+        // - Does NOT capture a 3 MiB pre_block_snapshot_rkyv!
+        // - Still records the discovered entity & updates watch_sets incrementally in O(1)!
+        assert_eq!(out.finished_height_to_emit, None);
+        assert_eq!(out.discovered_entities.len(), 1);
+        assert_eq!(engine.discovery().entities().len(), 1);
+        assert!(engine.watch_sets().transient_singletons.contains(&v4_pm));
+        assert!(engine.watch_sets().is_any_watched(v4_pm));
+
+        let plan = engine
+            .wal()
+            .prepare_revert_blocks(chain, 100, genesis_hash)
+            .expect("plan 100");
+        assert_eq!(plan.entries_desc.len(), 1);
+        assert!(
+            plan.entries_desc
+                .first()
+                .expect("entry 101")
+                .pool_undo
+                .pre_block_snapshot_rkyv
+                .is_none(),
+            "non-admissible UniV4 discovery must not capture pre_block_snapshot_rkyv"
+        );
+
+        let expected_sub = build_subsystem_state_snapshot(
+            chain,
+            101,
+            B256Bytes::from(h101),
+            engine.discovery(),
+            engine.bridges(),
+            engine.protocols(),
+        );
+        let _ = engine.flush_durable_block().expect("flush");
+        drop(engine);
+
+        let restarted = ExExIndexerEngine::open(cfg, initial, None).expect("warm restart");
+        assert_eq!(restarted.checkpoint().block_number, 101);
+        assert_eq!(restarted.checkpoint().finished_height, 101);
+        assert_eq!(restarted.discovery().entities().len(), 1);
+        let persisted = restarted
+            .wal()
+            .load_subsystem_state(chain)
+            .expect("load")
+            .expect("some subsystem state");
+        assert_eq!(persisted.discovery, expected_sub.discovery);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end multi-block LazyPriorOverlay Tier-A and Destroyed-wipe parity test"
+    )]
+    fn lazy_prior_overlay_matches_full_cow_across_multi_block_wipe_and_tier_a() {
+        let dir_a = tempdir().expect("dir_a");
+        let chain = Chain::Base;
+        let genesis_hash = B256::repeat_byte(0x31);
+        let initial = build_baseline_snapshot(chain, 200, genesis_hash);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir_a.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+        cfg.enable_channel3_replay = false;
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 64;
+
+        let mut witness = OfflineWitnessSnapshot::new();
+        let pool_code: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+        let pool_codehash = alloy_primitives::keccak256(pool_code);
+        let _ = witness.insert_contract(UNIV2_POOL_ADDR, pool_code, U256::ZERO, 1);
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        let mut engine = ExExIndexerEngine::open(cfg, initial, Some(reader)).expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // Warm 1 block so generation > 0 (activates batched multi-block Immediate path).
+        let h201 = B256::repeat_byte(0x32);
+        let _ = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 201, genesis_hash, h201, 1_750_000_001)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 201,
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("warm 201");
+
+        let h202 = B256::repeat_byte(0x33);
+        let h203 = B256::repeat_byte(0x34);
+        let h204 = B256::repeat_byte(0x35);
+        let w202 = crate::materialize::encode_univ2_slot8(5_000_000, 6_000_000, 100);
+        let w203 = crate::materialize::encode_univ2_slot8(7_777_000, 8_888_000, 200);
+        let w204 = crate::materialize::encode_univ2_slot8(9_111_000, 9_222_000, 300);
+
+        let mut noise_slots = Vec::new();
+        for i in 0..128u32 {
+            noise_slots.push(StorageSlotDiff {
+                address: Address::from_slice(&[0xEE; 20]),
+                slot: U256::from(i),
+                prev_value: U256::ZERO,
+                next_value: U256::from(i.saturating_add(1)),
+            });
+        }
+
+        let mut d202 = BundleDiffView {
+            first_block: 202,
+            storage_diffs: noise_slots,
+            ..BundleDiffView::default()
+        };
+        d202.storage_diffs.push(StorageSlotDiff {
+            address: UNIV2_POOL_ADDR,
+            slot: U256::from(8u64),
+            prev_value: U256::ZERO,
+            next_value: w202,
+        });
+
+        let d203 = BundleDiffView {
+            first_block: 203,
+            account_diffs: vec![AccountDiff {
+                address: UNIV2_POOL_ADDR,
+                status: AccountTransitionKind::DestroyedChanged,
+                prev_balance: U256::ZERO,
+                next_balance: U256::from(1u64),
+                prev_nonce: 1,
+                next_nonce: 1,
+                prev_codehash: pool_codehash,
+                next_codehash: pool_codehash,
+            }],
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: w202,
+                next_value: w203,
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let d204 = BundleDiffView {
+            first_block: 204,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: w203,
+                next_value: w204,
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let transitions = vec![
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 202, h201, h202, 1_750_000_002),
+                diff: Arc::new(d202),
+            },
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 203, h202, h203, 1_750_000_003),
+                diff: Arc::new(d203),
+            },
+            CommittedBlockTransition {
+                frame: mk_frame(chain, 204, h203, h204, 1_750_000_004),
+                diff: Arc::new(d204),
+            },
+        ];
+
+        let out = engine
+            .process_committed_transitions(&transitions)
+            .expect("3-block burst");
+        assert_eq!(out.checkpoint.block_number, 204);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first(),
+            Some(&9_111_000)
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first(),
+            Some(&9_222_000)
+        );
+
+        // Direct unit check on LazyPriorOverlay Destroyed wipe + EIP-161 empty-account parity.
+        let mut lazy = LazyPriorOverlay::new();
+        let pool_index = build_pool_addr_index(engine.working_pools());
+        let diff_a = BundleDiffView {
+            first_block: 300,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(99u64),
+                prev_value: U256::ZERO,
+                next_value: U256::from(42u64),
+            }],
+            ..BundleDiffView::default()
+        };
+        let diff_b = BundleDiffView {
+            first_block: 301,
+            account_diffs: vec![AccountDiff {
+                address: UNIV2_POOL_ADDR,
+                status: AccountTransitionKind::Destroyed,
+                prev_balance: U256::from(1u64),
+                next_balance: U256::ZERO,
+                prev_nonce: 1,
+                next_nonce: 0,
+                prev_codehash: alloy_primitives::KECCAK256_EMPTY,
+                next_codehash: alloy_primitives::KECCAK256_EMPTY,
+            }],
+            ..BundleDiffView::default()
+        };
+        lazy.push_diff(&diff_a, None, &pool_index);
+        lazy.push_diff(&diff_b, None, &pool_index);
+
+        let empty_base = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let empty_diff = BundleDiffView::default();
+        let tier_a = TierATouchedOverlay::new(
+            &empty_base,
+            lazy.as_ref(),
+            &empty_diff,
+            &[(UNIV2_POOL_ADDR, PoolKindTag::UniV2, 0, PoolId(0))],
+            HashMap::new(),
+            &pool_index,
+        );
+        assert_eq!(
+            tier_a
+                .storage_at(UNIV2_POOL_ADDR, U256::from(99u64))
+                .expect("storage"),
+            U256::ZERO,
+            "Destroyed in block 301 must wipe block 300 slot 99 in PoolScoped LazyPriorOverlay"
+        );
+        assert!(
+            tier_a
+                .basic_account(UNIV2_POOL_ADDR)
+                .expect("acct")
+                .is_none(),
+            "Destroyed in block 301 must report None account"
+        );
     }
 }

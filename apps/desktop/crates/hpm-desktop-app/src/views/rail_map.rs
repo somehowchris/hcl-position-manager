@@ -3,16 +3,19 @@
 //! Renders the vector pan/zoom execution DAG canvas alongside zoom controls, atomic bundle chips,
 //! and a synchronized accessible Steps Table (`hpm.railmap.steps-grid`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use hpm_app_core::PrivacyMode;
+use hpm_app_core::{PrivacyMode, RailEdgeView, RailMapSlice, RailNodeView, StatusTone};
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, GlowClaimant};
 use hpm_desktop_ui::{
-    BadgeTone, RailEdgeItem, RailMapProps, RailNodeItem, font_mono, font_sans, font_sans_medium,
-    map_status_tone, rail_map_canvas, redact_monetary_tokens, status_badge, to_iced,
+    BadgeTone, RailEdgeItem, RailNodeItem, SharedRailMapGraph, font_mono, font_sans,
+    font_sans_medium, map_status_tone, rail_map_canvas_shared, redact_monetary_tokens,
+    status_badge, to_iced,
 };
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length};
+use parking_lot::Mutex;
 
 use crate::store::{
     A11Y_FULL_EMISSION_LIMIT, DEFAULT_A11Y_WINDOW_ROWS, DesktopMessage, HpmDesktopApp,
@@ -22,58 +25,115 @@ use crate::views::{
     section_rule,
 };
 
-/// Render the Rail Map route.
-#[must_use]
-pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
-    let p = &theme.palette;
-    let rm = &app.snapshot.rail_map;
-    let glow_live = app.glow_arbitrator().winner() == Some(GlowClaimant::LiveNode);
+/// Maximum per-instance cached Rail Map DAG projections retained process-wide.
+const MAX_TRACKED_RAIL_CACHES: usize = 64;
 
-    let zoom_controls = row![
-        status_badge(
-            GlacierSymbol::AtomicBundle,
-            humanize_async_strategy(&rm.async_strategy),
-            BadgeTone::Neutral,
-            theme,
-        ),
-        ghost_chip_button("Zoom −", false, DesktopMessage::ZoomRailMap(-0.15), theme),
-        ghost_chip_button(
-            format!("{:.0}%", app.rail_zoom * 100.0),
-            false,
-            DesktopMessage::ResetRailZoom,
-            theme,
-        ),
-        ghost_chip_button("Zoom +", false, DesktopMessage::ZoomRailMap(0.15), theme),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RailNodeSig {
+    id: String,
+    label: String,
+    chain: String,
+    wave: u16,
+    protocol: String,
+    bundle_id: Option<String>,
+    is_async_boundary: bool,
+    tone: StatusTone,
+}
 
-    let sub_bar = dark_sub_bar(
-        &[
-            (
-                "HCL Editor",
-                false,
-                DesktopMessage::Navigate(hpm_app_core::Route::Score),
-            ),
-            (
-                "Rail Map",
-                true,
-                DesktopMessage::Navigate(hpm_app_core::Route::RailMap),
-            ),
-        ],
-        theme,
-    );
+impl RailNodeSig {
+    fn from_node(n: &RailNodeView) -> Self {
+        Self {
+            id: n.id.clone(),
+            label: n.label.clone(),
+            chain: n.chain.clone(),
+            wave: n.wave,
+            protocol: n.protocol.clone(),
+            bundle_id: n.bundle_id.clone(),
+            is_async_boundary: n.is_async_boundary,
+            tone: n.tone,
+        }
+    }
 
-    let short_hash = rm.layout_hash.get(..12).unwrap_or(&rm.layout_hash);
-    let header = operate_hero_band(
-        "Rail Map",
-        format!(
-            "Execution legs, atomicity boundaries, and settlement checks · layout {short_hash}…"
-        ),
-        Some(zoom_controls.into()),
-        theme,
-    );
+    fn matches(&self, n: &RailNodeView) -> bool {
+        self.id == n.id
+            && self.label == n.label
+            && self.chain == n.chain
+            && self.wave == n.wave
+            && self.protocol == n.protocol
+            && self.bundle_id == n.bundle_id
+            && self.is_async_boundary == n.is_async_boundary
+            && self.tone == n.tone
+    }
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RailEdgeSig {
+    from_id: String,
+    to_id: String,
+    label: String,
+    amount_display: String,
+}
+
+impl RailEdgeSig {
+    fn from_edge(e: &RailEdgeView) -> Self {
+        Self {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label: e.label.clone(),
+            amount_display: e.amount_display.clone(),
+        }
+    }
+
+    fn matches(&self, e: &RailEdgeView) -> bool {
+        self.from_id == e.from_id
+            && self.to_id == e.to_id
+            && self.label == e.label
+            && self.amount_display == e.amount_display
+    }
+}
+
+fn node_sig_matches(sig: Option<&RailNodeSig>, node: Option<&RailNodeView>) -> bool {
+    match (sig, node) {
+        (Some(s), Some(n)) => s.matches(n),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn edge_sig_matches(sig: Option<&RailEdgeSig>, edge: Option<&RailEdgeView>) -> bool {
+    match (sig, edge) {
+        (Some(s), Some(e)) => s.matches(e),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct CachedRailMapGraph {
+    rail_map_rev: u64,
+    glow_live: bool,
+    layout_hash: String,
+    chains_ptr: usize,
+    chains: Vec<String>,
+    nodes_ptr: usize,
+    nodes_len: usize,
+    edges_ptr: usize,
+    edges_len: usize,
+    first_node: Option<RailNodeSig>,
+    mid_node: Option<RailNodeSig>,
+    last_node: Option<RailNodeSig>,
+    first_edge: Option<RailEdgeSig>,
+    mid_edge: Option<RailEdgeSig>,
+    last_edge: Option<RailEdgeSig>,
+    graph: Arc<SharedRailMapGraph>,
+}
+
+static RAIL_MAP_GRAPH_CACHES: OnceLock<Mutex<HashMap<usize, CachedRailMapGraph>>> = OnceLock::new();
+
+fn rail_map_graph_cache_store() -> &'static Mutex<HashMap<usize, CachedRailMapGraph>> {
+    RAIL_MAP_GRAPH_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_shared_rail_map_graph(rm: &RailMapSlice, glow_live: bool) -> Arc<SharedRailMapGraph> {
     let mut per_lane_col: Vec<usize> = vec![0; rm.chains.len().max(1)];
     let mut live_assigned = false;
     let nodes: Vec<RailNodeItem> = rm
@@ -106,7 +166,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             RailNodeItem {
                 id: n.id.clone(),
                 title: n.label.clone(),
-                subtitle: format!("{} · Wave {}", humanize_protocol(&n.protocol), n.wave),
+                subtitle: format!("{} · Wave {}", humanize_protocol_cow(&n.protocol), n.wave),
                 chain: humanize_chain(&n.chain),
                 lane,
                 column: col,
@@ -160,20 +220,148 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         })
         .collect();
 
-    let props = RailMapProps {
-        lanes: if rm.chains.is_empty() {
-            vec!["Ethereum".to_owned(), "Base".to_owned()]
-        } else {
-            rm.chains.iter().map(|c| humanize_chain(c)).collect()
-        },
-        layout_hash: rm.layout_hash.clone(),
-        nodes,
-        edges,
-        selected_id: rm.selected_node_id.clone(),
-        zoom: app.rail_zoom,
+    let lanes = if rm.chains.is_empty() {
+        vec!["Ethereum".to_owned(), "Base".to_owned()]
+    } else {
+        rm.chains.iter().map(|c| humanize_chain(c)).collect()
     };
 
-    let dag = rail_map_canvas(&props, theme, DesktopMessage::SelectRailNode);
+    Arc::new(SharedRailMapGraph::new(
+        lanes,
+        rm.layout_hash.clone(),
+        nodes,
+        edges,
+    ))
+}
+
+fn cached_shared_rail_map_graph(app: &HpmDesktopApp, glow_live: bool) -> Arc<SharedRailMapGraph> {
+    let rm = &app.snapshot.rail_map;
+    let rail_map_rev = app.snapshot.slice_revs.rail_map_rev;
+    let chains_ptr = rm.chains.as_ptr().addr();
+    let nodes_ptr = rm.nodes.as_ptr().addr();
+    let nodes_len = rm.nodes.len();
+    let edges_ptr = rm.edges.as_ptr().addr();
+    let edges_len = rm.edges.len();
+    let first_node = rm.nodes.first();
+    let mid_node = rm.nodes.get(nodes_len / 2);
+    let last_node = rm.nodes.last();
+    let first_edge = rm.edges.first();
+    let mid_edge = rm.edges.get(edges_len / 2);
+    let last_edge = rm.edges.last();
+    let key = Arc::as_ptr(&app.core).addr();
+
+    {
+        let map = rail_map_graph_cache_store().lock();
+        if let Some(entry) = map.get(&key)
+            && entry.rail_map_rev == rail_map_rev
+            && entry.glow_live == glow_live
+            && entry.layout_hash == rm.layout_hash
+            && entry.chains_ptr == chains_ptr
+            && entry.chains == rm.chains
+            && entry.nodes_ptr == nodes_ptr
+            && entry.nodes_len == nodes_len
+            && entry.edges_ptr == edges_ptr
+            && entry.edges_len == edges_len
+            && node_sig_matches(entry.first_node.as_ref(), first_node)
+            && node_sig_matches(entry.mid_node.as_ref(), mid_node)
+            && node_sig_matches(entry.last_node.as_ref(), last_node)
+            && edge_sig_matches(entry.first_edge.as_ref(), first_edge)
+            && edge_sig_matches(entry.mid_edge.as_ref(), mid_edge)
+            && edge_sig_matches(entry.last_edge.as_ref(), last_edge)
+        {
+            return Arc::clone(&entry.graph);
+        }
+    }
+
+    let graph = build_shared_rail_map_graph(rm, glow_live);
+    let mut map = rail_map_graph_cache_store().lock();
+    if map.len() >= MAX_TRACKED_RAIL_CACHES && !map.contains_key(&key) {
+        map.clear();
+    }
+    let _ = map.insert(
+        key,
+        CachedRailMapGraph {
+            rail_map_rev,
+            glow_live,
+            layout_hash: rm.layout_hash.clone(),
+            chains_ptr,
+            chains: rm.chains.clone(),
+            nodes_ptr,
+            nodes_len,
+            edges_ptr,
+            edges_len,
+            first_node: first_node.map(RailNodeSig::from_node),
+            mid_node: mid_node.map(RailNodeSig::from_node),
+            last_node: last_node.map(RailNodeSig::from_node),
+            first_edge: first_edge.map(RailEdgeSig::from_edge),
+            mid_edge: mid_edge.map(RailEdgeSig::from_edge),
+            last_edge: last_edge.map(RailEdgeSig::from_edge),
+            graph: Arc::clone(&graph),
+        },
+    );
+    graph
+}
+
+/// Render the Rail Map route.
+#[must_use]
+pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let rm = &app.snapshot.rail_map;
+    let glow_live = app.glow_arbitrator().winner() == Some(GlowClaimant::LiveNode);
+
+    let zoom_controls = row![
+        status_badge(
+            GlacierSymbol::AtomicBundle,
+            humanize_async_strategy(&rm.async_strategy),
+            BadgeTone::Neutral,
+            theme,
+        ),
+        ghost_chip_button("Zoom −", false, DesktopMessage::ZoomRailMap(-0.15), theme),
+        ghost_chip_button(
+            format!("{:.0}%", app.rail_zoom * 100.0),
+            false,
+            DesktopMessage::ResetRailZoom,
+            theme,
+        ),
+        ghost_chip_button("Zoom +", false, DesktopMessage::ZoomRailMap(0.15), theme),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let sub_bar = dark_sub_bar(
+        &[
+            (
+                "HCL Editor",
+                false,
+                DesktopMessage::Navigate(hpm_app_core::Route::Score),
+            ),
+            (
+                "Rail Map",
+                true,
+                DesktopMessage::Navigate(hpm_app_core::Route::RailMap),
+            ),
+        ],
+        theme,
+    );
+
+    let short_hash = rm.layout_hash.get(..12).unwrap_or(&rm.layout_hash);
+    let header = operate_hero_band(
+        "Rail Map",
+        format!(
+            "Execution legs, atomicity boundaries, and settlement checks · layout {short_hash}…"
+        ),
+        Some(zoom_controls.into()),
+        theme,
+    );
+
+    let graph = cached_shared_rail_map_graph(app, glow_live);
+    let dag = rail_map_canvas_shared(
+        graph,
+        rm.selected_node_id.clone(),
+        app.rail_zoom,
+        theme,
+        DesktopMessage::SelectRailNode,
+    );
 
     // Synchronized accessible Steps Table (`hpm.railmap.steps-grid`)
     let mut table = column![
@@ -417,6 +605,7 @@ fn humanize_protocol_cow(raw: &str) -> std::borrow::Cow<'static, str> {
     }
 }
 
+#[cfg(test)]
 fn humanize_protocol(raw: &str) -> String {
     humanize_protocol_cow(raw).into_owned()
 }
@@ -676,5 +865,54 @@ mod tests {
             "Sequential source-first"
         );
         assert_eq!(humanize_async_strategy("custom_mode"), "Custom mode");
+    }
+
+    #[test]
+    fn cached_rail_map_graph_reuses_arc_across_zoom_and_invalidates_on_mutations() {
+        let mut app = make_steps_app(80, Some("step-1"));
+        app.snapshot.rail_map.edges.push(RailEdgeView {
+            id: "edge-0".to_owned(),
+            from_id: "step-0".to_owned(),
+            to_id: "step-1".to_owned(),
+            label: "USDC".to_owned(),
+            amount_display: "10,000 USDC".to_owned(),
+        });
+
+        let g1 = cached_shared_rail_map_graph(&app, false);
+        app.rail_zoom = 1.45;
+        app.rail_a11y_window_start = 20;
+        let g2 = cached_shared_rail_map_graph(&app, false);
+        assert!(
+            Arc::ptr_eq(&g1, &g2),
+            "zoom and table paging must reuse cached Arc<SharedRailMapGraph>"
+        );
+        let expected = build_shared_rail_map_graph(&app.snapshot.rail_map, false);
+        assert_eq!(g1.as_ref(), expected.as_ref());
+
+        // Live glow toggle must invalidate immediately.
+        let g_glow = cached_shared_rail_map_graph(&app, true);
+        assert!(!Arc::ptr_eq(&g1, &g_glow));
+
+        // Direct in-place node mutation WITHOUT bumping rail_map_rev still self-validates.
+        if let Some(first) = app.snapshot.rail_map.nodes.first_mut() {
+            first.label = "Mutated Leg #0".to_owned();
+        }
+        let g_node_mut = cached_shared_rail_map_graph(&app, true);
+        assert!(!Arc::ptr_eq(&g_glow, &g_node_mut));
+        assert_eq!(
+            g_node_mut.nodes().first().map(|n| n.title.as_str()),
+            Some("Mutated Leg #0")
+        );
+
+        // Direct in-place edge mutation WITHOUT bumping rail_map_rev still self-validates.
+        if let Some(edge) = app.snapshot.rail_map.edges.first_mut() {
+            edge.amount_display = "25,000 USDC".to_owned();
+        }
+        let g_edge_mut = cached_shared_rail_map_graph(&app, true);
+        assert!(!Arc::ptr_eq(&g_node_mut, &g_edge_mut));
+        assert_eq!(
+            g_edge_mut.edges().first().map(|e| e.label.as_str()),
+            Some("25,000 USDC")
+        );
     }
 }

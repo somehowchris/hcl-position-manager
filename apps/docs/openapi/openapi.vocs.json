@@ -4286,7 +4286,14 @@
             "description": "eRPC or IndexerStore unavailable"
           },
           "504": {
-            "$ref": "#/components/responses/GatewayTimeout"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            },
+            "description": "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over."
           }
         },
         "security": [
@@ -4302,7 +4309,7 @@
     },
     "/v1/compile": {
       "post": {
-        "description": "Compiles strategy HCL via the verified `ADR-025` `ProtocolModuleRegistry` + `hpm-hcl`,\nreturning `ProgramId`, structured `miette`-compatible diagnostics with spans, positions,\nIR actions, and concrete `contract_calls`.\n\n#### Errors\n\nReturns `BadRequest` when `source` is empty or `mode` is invalid.",
+        "description": "#### Errors\n\nReturns `BadRequest` when `source` is empty or `mode` is invalid.",
         "operationId": "post_compile",
         "requestBody": {
           "content": {
@@ -4350,7 +4357,7 @@
             "HpmSessionAuth": []
           }
         ],
-        "summary": "Stage-1 HCL compilation endpoint",
+        "summary": "Compiles an HCL strategy via POST /v1/compile, returning ProgramId, structured miette-compatible diagnostics with spans, positions, IR actions, and concrete contract_calls",
         "tags": [
           "strategy"
         ]

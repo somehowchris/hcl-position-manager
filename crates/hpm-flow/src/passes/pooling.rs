@@ -379,6 +379,32 @@ impl ContractionState {
         !blocked_upstream && !blocked_downstream
     }
 
+    /// Marks full backward (`stamps`) and forward (`aux_stamps`) reachability sets for a fixed
+    /// representative `rep`, turning subsequent `can_contract_independent(rep, cand)` queries into
+    /// `O(1)` lookups until `rep`'s adjacency mutates.
+    fn mark_fixed_rep_independent(&mut self, rep: GraphIdx) -> FixedRepMarks {
+        let Ok(rep_i) = usize::try_from(rep.0) else {
+            return FixedRepMarks {
+                bwd: DirMarkState::Empty,
+                fwd: DirMarkState::Empty,
+            };
+        };
+        let bwd = if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch.mark_reachable(self.in_adj.as_slice(), rep_i);
+            DirMarkState::Marked
+        };
+        let fwd = if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch
+                .mark_reachable_aux(self.out_adj.as_slice(), rep_i);
+            DirMarkState::Marked
+        };
+        FixedRepMarks { bwd, fwd }
+    }
+
     /// Applies the edge contraction `cand -> rep` to the live adjacency lists so all subsequent
     /// candidate merges see the contracted graph immediately.
     ///
@@ -513,19 +539,86 @@ impl FixedRepCache {
     }
 }
 
-/// Bounded O(1) check whether `prev` is a 2-hop neighbor of `start` in `adj`.
-fn is_dist2_neighbor(adj: &[SmallVec<[usize; 4]>], start: usize, prev: usize) -> bool {
-    let Some(first_hop) = adj.get(start) else {
-        return false;
-    };
-    for &mid in first_hop.iter().take(4) {
-        if let Some(second_hop) = adj.get(mid)
-            && second_hop.iter().take(4).any(|&n| n == prev)
-        {
-            return true;
+/// Adaptive full-reachability counterpart to [`FixedRepCache`] for Pass 5A-3
+/// [`ContractionState::can_contract_independent`] sweeps across large causally-ordered groups.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedRepIndependentCache {
+    inner: FixedRepCache,
+}
+
+impl FixedRepIndependentCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: FixedRepCache::new(),
         }
     }
-    false
+
+    pub(crate) fn can_contract_independent(
+        &mut self,
+        state: &mut ContractionState,
+        rep: GraphIdx,
+        cand: GraphIdx,
+        remaining_after: usize,
+    ) -> bool {
+        match self.inner {
+            FixedRepCache::Cached(marks) => state.can_contract_with_marked_rep(rep, cand, marks),
+            FixedRepCache::Uncached {
+                consecutive_failures,
+            } => {
+                if state.can_contract_independent(rep, cand) {
+                    self.inner = FixedRepCache::Uncached {
+                        consecutive_failures: 0,
+                    };
+                    true
+                } else {
+                    let next_fails = consecutive_failures.saturating_add(1);
+                    if next_fails >= 2 && remaining_after > 0 {
+                        self.inner = FixedRepCache::Cached(state.mark_fixed_rep_independent(rep));
+                    } else {
+                        self.inner = FixedRepCache::Uncached {
+                            consecutive_failures: next_fails,
+                        };
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_contracted(&mut self, cand_edges: IncidentEdges) {
+        self.inner.on_contracted(cand_edges);
+    }
+}
+
+/// Bounded O(1) check whether `prev` is a 2-hop neighbor of `start` in `adj`.
+fn is_dist2_neighbor(adj: &[SmallVec<[usize; 4]>], start: usize, prev: usize) -> bool {
+    two_hop_intermediate(adj, start, prev).is_some()
+}
+
+fn two_hop_intermediate(adj: &[SmallVec<[usize; 4]>], start: usize, end: usize) -> Option<usize> {
+    for &mid in adj.get(start)?.iter().take(4) {
+        if let Some(second_hop) = adj.get(mid)
+            && second_hop.iter().take(4).any(|&n| n == end)
+        {
+            return Some(mid);
+        }
+    }
+    None
+}
+
+/// In one direction, every consecutive pair must have a non-read between them.
+/// Concatenating those paths blocks every pair in the group, so no contraction
+/// can change the proof. Excluding reads also rules out endpoint self-loops
+/// and walks through a later candidate when Pass 1 is called on cyclic input.
+fn is_blocked_read_chain(arena: &FlowDagArena, adj: &IndexedAdjacency, reads: &[GraphIdx]) -> bool {
+    reads.array_windows().all(|&[from, to]| {
+        let (Ok(start), Ok(end)) = (usize::try_from(from.0), usize::try_from(to.0)) else {
+            return false;
+        };
+        two_hop_intermediate(adj.as_slice(), start, end)
+            .and_then(|mid| arena.vertices().get(mid))
+            .is_some_and(|v| !matches!(v.payload, FlowNodePayload::OffchainRead { .. }))
+    })
 }
 
 /// Runs Pass 1 (Read Deduplication, Approval Coalescing, and Shared Gauge Claim Pooling).
@@ -618,6 +711,14 @@ fn pool_offchain_reads(
     let mut mutated = TopologyChange::Unchanged;
     for mut indices in grouped {
         indices.sort_unstable();
+        // Only larger groups can scan multiple representatives. On any missed
+        // link, keep the entire original search, including its anchor history.
+        if indices.len() > 2
+            && (is_blocked_read_chain(arena, &state.out_adj, &indices)
+                || is_blocked_read_chain(arena, &state.in_adj, &indices))
+        {
+            continue;
+        }
         let mut kept: Vec<GraphIdx> = Vec::with_capacity(indices.len());
         let mut last_upstream_anchor: Option<usize> = None;
         let mut last_downstream_anchor: Option<usize> = None;

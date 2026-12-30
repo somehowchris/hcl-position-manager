@@ -33,6 +33,7 @@ import {
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
+import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
 import { useStableLedger } from "./useStableLedger";
 import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
@@ -85,15 +86,6 @@ function rowReasons(row: FleetPositionRow): readonly string[] {
 
 function isException(row: FleetPositionRow): boolean {
   return rowReasons(row).length > 0 || row.exceptionNote !== null;
-}
-
-interface IndexedFleetRow {
-  readonly row: FleetPositionRow;
-  readonly hay: string;
-  readonly labelLower: string;
-  readonly protocolLower: string;
-  readonly chainSlug: string;
-  readonly isExc: boolean;
 }
 
 const NON_ASCII_RE = /[^\x20-\x7e]/;
@@ -293,9 +285,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   // Precompute lowercase search haystacks, chain slugs, and exception flags ONCE per snapshot.
   const { indexedRows, hasNonAsciiLabels } = useMemo(() => {
     let nonAscii = false;
-    const rows: IndexedFleetRow[] = allRows.map((row) => {
+    const rows: IndexedFleetRow[] = allRows.map((row, sourceIndex) => {
       if (!nonAscii && NON_ASCII_RE.test(row.label)) nonAscii = true;
       return {
+        sourceIndex,
         row,
         hay: `${row.positionId} ${row.label} ${row.protocol} ${row.chain} ${row.strategy}`.toLowerCase(),
         labelLower: row.label.toLowerCase(),
@@ -337,51 +330,21 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [locale],
   );
 
-  const sortedRows = useMemo(() => {
-    const matched: IndexedFleetRow[] = [];
-    for (let i = 0; i < indexedRows.length; i += 1) {
-      const entry = indexedRows[i]!;
-      const row = entry.row;
-      if (chainFilter !== "all" && row.chain !== chainFilter) continue;
-      if (protocolFilter !== "all" && row.protocol !== protocolFilter) continue;
-      if (riskFilter !== "all" && row.riskBand !== riskFilter) continue;
-      if (parsedSearch.length > 0 && !matchesIndexedRow(entry, parsedSearch)) continue;
-      matched.push(entry);
-    }
-
-    const dir = sortDir === "desc" ? -1 : 1;
-    if (sortKey === "label") {
-      if (hasNonAsciiLabels) {
-        matched.sort((a, b) => dir * labelCollator.compare(a.row.label, b.row.label));
-      } else {
-        matched.sort((a, b) => {
-          if (a.labelLower !== b.labelLower) return a.labelLower < b.labelLower ? -dir : dir;
-          if (a.row.label !== b.row.label) return a.row.label < b.row.label ? -dir : dir;
-          return 0;
-        });
-      }
-    } else {
-      matched.sort((a, b) => {
-        const aValue = a.row[sortKey];
-        const bValue = b.row[sortKey];
-        if (aValue == null || bValue == null) {
-          return Number(aValue == null) - Number(bValue == null);
-        }
-        return dir * (aValue - bValue);
-      });
-    }
-    return matched.map((m) => m.row);
-  }, [
-    indexedRows,
-    hasNonAsciiLabels,
-    chainFilter,
-    protocolFilter,
-    riskFilter,
-    parsedSearch,
-    sortKey,
-    sortDir,
-    labelCollator,
-  ]);
+  const selectRows = useMemo(
+    () => createFleetOrder(indexedRows, sortKey, sortDir, hasNonAsciiLabels ? labelCollator : null),
+    [indexedRows, sortKey, sortDir, hasNonAsciiLabels, labelCollator],
+  );
+  const sortedRows = useMemo(
+    () =>
+      selectRows(
+        (entry) =>
+          (chainFilter === "all" || entry.row.chain === chainFilter) &&
+          (protocolFilter === "all" || entry.row.protocol === protocolFilter) &&
+          (riskFilter === "all" || entry.row.riskBand === riskFilter) &&
+          (parsedSearch.length === 0 || matchesIndexedRow(entry, parsedSearch)),
+      ),
+    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch],
+  );
 
   const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(
     sortedRows,

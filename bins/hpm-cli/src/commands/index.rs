@@ -19,7 +19,7 @@ use crate::output::{
     JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs, write_stdout_json,
     write_stdout_line,
 };
-use crate::rpc_bridge::connect_chain_rpc;
+use crate::rpc_bridge::{connect_chain_rpc, validate_rpc_url_not_banned};
 use crate::workspace::{WorkspaceRegistries, chain_slug, parse_chain_arg};
 
 /// Arguments for `hpm index`.
@@ -110,6 +110,15 @@ pub async fn run(
         let store = IndexerStore::open(&indexer_dir)?;
         let report = build_status_report(&store, chain, &indexer_dir);
         return emit_report(&report, fmt, style);
+    }
+
+    // Fail fast on INV-CLI-04 banned vendors, malformed URLs, and disallowed `--erpc-url`
+    // endpoints BEFORE loading workspace registries or opening/resetting the on-disk redb store.
+    if let Some(raw_url) = args.rpc_url.as_deref() {
+        let _ = validate_rpc_url_not_banned(raw_url)?;
+    } else {
+        let _ = validate_rpc_url_not_banned(erpc_base_url)?;
+        let _ = hpm_rpc::ErpcConfig::from_base_url(erpc_base_url, &[chain])?;
     }
 
     let regs = WorkspaceRegistries::load(workspace_root)?;
@@ -939,5 +948,136 @@ mod tests {
             Some(4_242),
             "failed registry load must not reset existing chain snapshot on --full-rehydrate"
         );
+    }
+
+    #[tokio::test]
+    async fn index_fails_fast_on_banned_or_invalid_rpc_before_registry_load_or_store_reset() {
+        let broken_workspace = tempfile::TempDir::new().unwrap();
+        let style = crate::output::TerminalStyle::resolve(
+            crate::output::ColorMode::Never,
+            crate::output::CliTheme::GlacierDark,
+        );
+
+        // 1. Banned --rpc-url fails fast (exit 5) without touching workspace or creating data_dir.
+        let fresh_data = tempfile::TempDir::new().unwrap();
+        let fresh_indexer_dir = fresh_data.path().join("indexer");
+        let banned_rpc_args = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: Some(String::from("https://etherscan.example/api")),
+            status: false,
+            json: true,
+            full_rehydrate: false,
+            max_pools_per_factory: hpm_indexer::DEFAULT_MAX_POOLS_PER_FACTORY,
+            from_block: None,
+        };
+        let err = super::run(
+            &banned_rpc_args,
+            Some(broken_workspace.path()),
+            fresh_data.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            style,
+        )
+        .await
+        .expect_err("banned --rpc-url must fail fast with INV-CLI-04");
+        assert_eq!(err.exit_code_u8(), crate::error::EXIT_RPC_OR_INDEX_ERROR);
+        assert!(
+            !fresh_indexer_dir.exists(),
+            "fail-fast RPC rejection must not create data_dir/indexer"
+        );
+
+        // 2. Banned --erpc-url and non-loopback --erpc-url fail fast (exit 5) without touching workspace.
+        let erpc_default_args = IndexArgs {
+            rpc_url: None,
+            ..banned_rpc_args
+        };
+        for bad_erpc in [
+            "https://defillama.example/prices",
+            "https://mainnet.base.org",
+            "ftp://127.0.0.1:4000",
+        ] {
+            let err = super::run(
+                &erpc_default_args,
+                Some(broken_workspace.path()),
+                fresh_data.path(),
+                bad_erpc,
+                crate::output::OutputFormat::Json,
+                style,
+            )
+            .await
+            .expect_err("disallowed --erpc-url must fail fast");
+            assert_eq!(
+                err.exit_code_u8(),
+                crate::error::EXIT_RPC_OR_INDEX_ERROR,
+                "expected exit 5 for {bad_erpc}, got: {err}"
+            );
+            assert!(
+                !fresh_indexer_dir.exists(),
+                "fail-fast --erpc-url rejection must not create data_dir/indexer for {bad_erpc}"
+            );
+        }
+
+        // 3. `--full-rehydrate --rpc-url <banned>` MUST fail fast BEFORE wiping existing snapshot!
+    }
+
+    #[tokio::test]
+    async fn index_full_rehydrate_preserves_snapshot_on_banned_rpc_and_status_stays_local() {
+        use hpm_indexer::IndexerStore;
+
+        let broken_workspace = tempfile::TempDir::new().unwrap();
+        let data_tmp = tempfile::TempDir::new().unwrap();
+        let indexer_dir = data_tmp.path().join("indexer");
+        let style = crate::output::TerminalStyle::resolve(
+            crate::output::ColorMode::Never,
+            crate::output::CliTheme::GlacierDark,
+        );
+
+        seed_stale_chain_state(data_tmp.path(), Chain::Base, 9_999);
+        let rehydrate_banned = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: Some(String::from("https://etherscan.example/api")),
+            status: false,
+            json: true,
+            full_rehydrate: true,
+            max_pools_per_factory: hpm_indexer::DEFAULT_MAX_POOLS_PER_FACTORY,
+            from_block: None,
+        };
+        let err = super::run(
+            &rehydrate_banned,
+            Some(broken_workspace.path()),
+            data_tmp.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            style,
+        )
+        .await
+        .expect_err("banned --rpc-url with --full-rehydrate must fail fast");
+        assert_eq!(err.exit_code_u8(), crate::error::EXIT_RPC_OR_INDEX_ERROR);
+        let intact = IndexerStore::open(&indexer_dir).unwrap();
+        assert_eq!(
+            intact
+                .active_snapshot(Chain::Base)
+                .map(|s| s.header.block_number),
+            Some(9_999),
+            "banned --rpc-url must never wipe existing snapshot on --full-rehydrate"
+        );
+        drop(intact);
+
+        // 4. `--status` remains purely local and succeeds even if a banned --rpc-url flag is passed.
+        let status_args = IndexArgs {
+            status: true,
+            full_rehydrate: false,
+            ..rehydrate_banned
+        };
+        super::run(
+            &status_args,
+            Some(broken_workspace.path()),
+            data_tmp.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            style,
+        )
+        .await
+        .expect("index --status must remain local-only");
     }
 }

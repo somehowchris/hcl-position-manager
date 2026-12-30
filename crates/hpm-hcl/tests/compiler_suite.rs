@@ -12,6 +12,7 @@
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use alloy_primitives::U256;
 use hpm_domain::{
@@ -24,7 +25,7 @@ use hpm_hcl::{
     RenderTheme, compile_bytes, compile_source, compile_str, parse_decimal_to_u256, parse_raw_u256,
     parse_source, render_envelope,
 };
-use hpm_registry::{ContractRegistry, ProxyVerificationMode};
+use hpm_registry::{ContractRegistry, ManifestFile, ProxyVerificationMode};
 use proptest::prelude::{ProptestConfig, TestCaseError, proptest};
 use sha2::{Digest, Sha256};
 
@@ -68,9 +69,24 @@ fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
 }
 
-fn load_real_registry() -> Result<ContractRegistry, String> {
-    ContractRegistry::load_from_dir(&contracts_dir())
-        .map_err(|e| format!("failed to load contracts/manifest.toml: {e}"))
+fn load_real_registry() -> Result<&'static ContractRegistry, String> {
+    const SUITE_CONTRACT_IDS: [&str; 2] = ["weth_eth", "aerodrome_v2_pool_impl_base"];
+    static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| {
+            let dir = contracts_dir();
+            let raw = std::fs::read_to_string(dir.join("manifest.toml"))
+                .map_err(|e| format!("failed to read contracts/manifest.toml: {e}"))?;
+            let mut manifest = ManifestFile::from_toml_str(&raw)
+                .map_err(|e| format!("failed to parse contracts/manifest.toml: {e}"))?;
+            manifest
+                .contracts
+                .retain(|entry| SUITE_CONTRACT_IDS.contains(&entry.id.as_str()));
+            ContractRegistry::from_manifest(&dir, &manifest)
+                .map_err(|e| format!("failed to load filtered contracts/manifest.toml: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn make_source(name: &str, text: String) -> Result<SourceFile, String> {
@@ -627,7 +643,7 @@ fn all_three_contract_modes_abi_overload_and_proxy_verification() -> TestResult 
         contracts_dir: Some(contracts_dir()),
         ..CompileOptions::default()
     };
-    let out = compile_str("contracts_all_modes.hcl", hcl, Some(&registry), &opts);
+    let out = compile_str("contracts_all_modes.hcl", hcl, Some(registry), &opts);
     let prog = out
         .program
         .ok_or_else(|| format!("all 3 contract modes failed: {:?}", out.diagnostics))?;
@@ -1413,7 +1429,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_a = compile_str(
         "nested_a.hcl",
         build_4_layer_nested_hcl(&codehash, "# header A", 15),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_a = out_a
@@ -1435,7 +1451,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_b = compile_str(
         "nested_b.hcl",
         build_4_layer_nested_hcl(&codehash, "# totally different comment\n\n", 15),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_b = out_b
@@ -1450,7 +1466,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_c = compile_str(
         "nested_c.hcl",
         build_4_layer_nested_hcl(&codehash, "# header A", 20),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_c = out_c
@@ -2199,7 +2215,7 @@ contract "mode_a_missing_hash" {{
     let out = compile_str(
         "proxy_conflicts.hcl",
         bad_hcl,
-        Some(&registry),
+        Some(registry),
         &CompileOptions::default(),
     );
     ensure!(out.program.is_none(), "proxy conflicts must fail closed");
@@ -2250,7 +2266,7 @@ contract "aero_inherit" {{
     let out = compile_str(
         "proxy_inherit.hcl",
         hcl,
-        Some(&registry),
+        Some(registry),
         &CompileOptions::default(),
     );
     let prog = out

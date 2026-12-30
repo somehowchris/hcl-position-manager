@@ -6,6 +6,7 @@
  * - Keeps `externalCsvText` and `toleranceBps` state local so typing NEVER re-renders the
  *   parent `HistoricalAnalyticsView`, SVG timeline, or Tax Lots ledger.
  * - Pre-indexes checkpoints by date once per loaded payload (`useMemo`).
+ * - Reuses parsed rows and delta counts across tolerance edits.
  * - Reconciles immediately on paste / bulk replace / small CSVs, and debounces single-character
  *   keystrokes on large CSVs (`> 256` chars) with `startTransition` for `< 16ms` typing latency.
  * - Virtualizes large reconciliation result tables and skipped-row lists (`> 60` rows) via
@@ -21,6 +22,8 @@ import type { HistoricalCheckpoint } from "@/lib/api/types";
 import { formatBps, formatInteger, type AppLocale } from "@/lib/format/amount";
 import {
   buildCheckpointExitByDate,
+  isInBand,
+  MAX_TOLERANCE_BPS,
   reconcileExternalCsv,
   type ReconcileRow,
   type SkippedRow,
@@ -37,11 +40,13 @@ export interface HistoryReconcileDraft {
 
 const ReconcileRowCells = React.memo(function ReconcileRowCells({
   row,
+  inBand,
   locale,
   inBandLabel,
   outBandLabel,
 }: {
   readonly row: ReconcileRow;
+  readonly inBand: boolean;
   readonly locale: AppLocale;
   readonly inBandLabel: string;
   readonly outBandLabel: string;
@@ -61,8 +66,8 @@ const ReconcileRowCells = React.memo(function ReconcileRowCells({
         {formatBps(row.deltaBps, locale, { signed: true, decimals: 0 })}
       </td>
       <td className="py-2.5 text-end">
-        <StatusGlyph state={row.inBand ? "succeeded" : "caution"} decorative />
-        <span className="sr-only">{row.inBand ? inBandLabel : outBandLabel}</span>
+        <StatusGlyph state={inBand ? "succeeded" : "caution"} decorative />
+        <span className="sr-only">{inBand ? inBandLabel : outBandLabel}</span>
       </td>
     </>
   );
@@ -70,6 +75,7 @@ const ReconcileRowCells = React.memo(function ReconcileRowCells({
 
 const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable({
   rows,
+  toleranceBps,
   locale,
   ariaLabel,
   colDate,
@@ -81,6 +87,7 @@ const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable(
   outBandLabel,
 }: {
   readonly rows: readonly ReconcileRow[];
+  readonly toleranceBps: number;
   readonly locale: AppLocale;
   readonly ariaLabel: string;
   readonly colDate: string;
@@ -156,6 +163,7 @@ const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable(
               >
                 <ReconcileRowCells
                   row={row}
+                  inBand={isInBand(row, toleranceBps)}
                   locale={locale}
                   inBandLabel={inBandLabel}
                   outBandLabel={outBandLabel}
@@ -321,15 +329,46 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
     [draftRef],
   );
 
+  // Avoid rewriting a potentially multi-megabyte textarea defaultValue on tolerance edits.
+  const csvInput = useMemo(
+    () => (
+      <textarea
+        id="reconcile-csv"
+        rows={6}
+        defaultValue={draftRef.current.csvText}
+        spellCheck={false}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        wrap="off"
+        style={{ contain: "layout style" }}
+        onPaste={() => {
+          lastPasteRef.current = true;
+        }}
+        onChange={handleCsvChange}
+        onBlur={(ev) => {
+          if (committedCsvText !== ev.target.value) {
+            commitImmediately(ev.target.value);
+          }
+        }}
+        placeholder={"date,nav_usdc\n2026-11-28,69510.00"}
+        className="w-full rounded-xl border border-line-control bg-sheet p-3 type-code text-ink"
+      />
+    ),
+    [commitImmediately, committedCsvText, draftRef, handleCsvChange],
+  );
+
   const checkpointExitByDate = useMemo(
     () => buildCheckpointExitByDate(checkpoints),
     [checkpoints],
   );
 
   const reconcile = useMemo(
-    () => reconcileExternalCsv(committedCsvText, checkpointExitByDate, toleranceBps),
-    [committedCsvText, checkpointExitByDate, toleranceBps],
+    () => reconcileExternalCsv(committedCsvText, checkpointExitByDate),
+    [committedCsvText, checkpointExitByDate],
   );
+  const inBandCount = reconcile.countInBand(toleranceBps);
+  const outBandCount = reconcile.rows.length - inBandCount;
 
   const colDate = t("history.reconcile.col.date");
   const colHpm = t("history.reconcile.col.hpm");
@@ -360,7 +399,7 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
               <input
                 type="number"
                 min={1}
-                max={500}
+                max={MAX_TOLERANCE_BPS}
                 value={toleranceBps}
                 onChange={handleToleranceChange}
                 className="w-16 rounded-lg border border-line-control bg-sheet px-2 py-0.5 type-hash text-ink"
@@ -368,28 +407,7 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
               <span>bps</span>
             </label>
           </div>
-          <textarea
-            id="reconcile-csv"
-            rows={6}
-            defaultValue={draftRef.current.csvText}
-            spellCheck={false}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            wrap="off"
-            style={{ contain: "layout style" }}
-            onPaste={() => {
-              lastPasteRef.current = true;
-            }}
-            onChange={handleCsvChange}
-            onBlur={(ev) => {
-              if (committedCsvText !== ev.target.value) {
-                commitImmediately(ev.target.value);
-              }
-            }}
-            placeholder={"date,nav_usdc\n2026-11-28,69510.00"}
-            className="w-full rounded-xl border border-line-control bg-sheet p-3 type-code text-ink"
-          />
+          {csvInput}
         </div>
 
         <div className="md:col-span-7 space-y-2.5">
@@ -399,8 +417,8 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
             data-ui-number="true"
             role="status"
           >
-            {formatInteger(reconcile.inBandCount, locale)} {t("history.reconcile.withinShort")} ·{" "}
-            {formatInteger(reconcile.outBandCount, locale)} {t("history.reconcile.outsideShort")} ·{" "}
+            {formatInteger(inBandCount, locale)} {t("history.reconcile.withinShort")} ·{" "}
+            {formatInteger(outBandCount, locale)} {t("history.reconcile.outsideShort")} ·{" "}
             {formatInteger(reconcile.skipped.length, locale)}{" "}
             {t("history.reconcile.skippedShort")} (±{toleranceBps} bps)
           </div>
@@ -436,6 +454,7 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
           {reconcile.rows.length > HISTORY_VIRTUALIZE_THRESHOLD ? (
             <VirtualizedReconcileTable
               rows={reconcile.rows}
+              toleranceBps={toleranceBps}
               locale={locale}
               ariaLabel={t("history.reconcile.aria")}
               colDate={colDate}
@@ -463,6 +482,7 @@ export const HistoryReconcilePanel = React.memo(function HistoryReconcilePanel({
                     <tr key={`${r.dateLabel}-${idx}`}>
                       <ReconcileRowCells
                         row={r}
+                        inBand={isInBand(r, toleranceBps)}
                         locale={locale}
                         inBandLabel={inBandLabel}
                         outBandLabel={outBandLabel}

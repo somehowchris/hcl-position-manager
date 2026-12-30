@@ -6,6 +6,7 @@ import {
   computeChartMinMax,
   computeMaxGapBps,
   computePeriodBars,
+  isInBand,
   reconcileExternalCsv,
 } from "./historyMath";
 
@@ -91,13 +92,43 @@ test("reconcileExternalCsv matches exact tolerance bands, skipped reasons, CRLF,
   csvLines.push("");
 
   const index = buildCheckpointExitByDate(pts);
-  const res = reconcileExternalCsv(csvLines.join("\r\n"), index, 25);
+  const res = reconcileExternalCsv(csvLines.join("\r\n"), index);
 
   assert.equal(res.rows.length, 2000);
-  assert.equal(res.inBandCount, 1500);
-  assert.equal(res.outBandCount, 500);
+  assert.equal(res.countInBand(25), 1500);
+  assert.equal(res.rows.filter((row) => !isInBand(row, 25)).length, 500);
+  assert.equal(res.countInBand(50), 2000);
   assert.deepEqual(res.skipped, [
     { dateLabel: "2099-12-31", reason: "noCheckpoint" },
     { dateLabel: "2021-01-02", reason: "invalidValue" },
+  ]);
+});
+
+test("tolerance edits count signed, rounded deltas without new checkpoint lookups", (t) => {
+  const exits = new Map([
+    ["same", 10000],
+    ["up", 10025.4],
+    ["down", 9975],
+    ["limit", 10500],
+    ["beyond", 9499],
+  ]);
+  const lookup = t.mock.method(exits, "get");
+  const csv = [
+    "date,nav_usdc", "same,10000", "up,10000", "down,10000", "up,10000,ignored",
+    "limit,10000", "beyond,10000", "missing,1", "up,invalid",
+  ].join("\n");
+  const result = reconcileExternalCsv(csv, exits);
+  const initialLookups = lookup.mock.callCount();
+  const deltas = [0, 25, -25, 25, 500, -501];
+  assert.deepEqual(result.rows.map((row) => row.deltaBps), deltas);
+  for (const tolerance of [25, 24.99, 0, -1, 499.9, 500, 500.1, 501, Infinity, NaN, 25]) {
+    const expected = deltas.map((delta) => Math.abs(delta) <= tolerance);
+    assert.equal(result.countInBand(tolerance), expected.filter(Boolean).length);
+    assert.deepEqual(result.rows.map((row) => isInBand(row, tolerance)), expected);
+  }
+  assert.equal(lookup.mock.callCount(), initialLookups);
+  assert.deepEqual(result.skipped, [
+    { dateLabel: "missing", reason: "noCheckpoint" },
+    { dateLabel: "up", reason: "invalidValue" },
   ]);
 });

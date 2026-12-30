@@ -9,9 +9,9 @@ use hpm_domain::{
     HealthBand, MandateV2, MandateV2Parts, SourceSpan,
 };
 
-use super::account::{eval_bps, eval_const, single_label};
+use super::account::{StrategyEnv, eval_bps, eval_const, single_label};
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprId};
-use crate::eval::{ConstValue, EvalEnv};
+use crate::eval::ConstValue;
 
 const DEFAULT_TWAP_WINDOW_SECS: u32 = 1800;
 
@@ -40,7 +40,7 @@ const ALLOWED_HEALTH_ATTRS: &[&str] = &[
 /// with a related span at every `risk_mandate` block).
 pub(super) fn compile_mandates(
     arena: &AstArena,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     workspace_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeMap<String, MandateV2> {
@@ -96,7 +96,7 @@ fn validate_mandate_structure(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> (bool, Option<HealthBand>) {
     let mut had_error = false;
@@ -176,7 +176,7 @@ fn validate_mandate_structure(
 fn compile_one_mandate(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(String, MandateV2)> {
     let (name, _) = single_label(arena, block)?;
@@ -262,7 +262,7 @@ fn parse_mandate_chains(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<BTreeSet<Chain>> {
     let Some(attr) = arena.find_attr(block, "chains") else {
@@ -323,7 +323,7 @@ fn parse_mandate_protocols(
     arena: &AstArena,
     block: &BlockNode,
     name: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<BTreeSet<String>> {
     let Some(attr) = arena.find_attr(block, "protocols") else {
@@ -385,7 +385,7 @@ fn parse_required_bps(
     block: &BlockNode,
     mandate_name: &str,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Bps> {
     let Some(attr) = arena.find_attr(block, field) else {
@@ -404,7 +404,7 @@ fn parse_required_bps(
 fn parse_twap_window(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<u32> {
     let Some(attr) = arena.find_attr(block, "twap_window_secs") else {
@@ -444,7 +444,7 @@ fn parse_optional_bool(
     arena: &AstArena,
     block: &BlockNode,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<bool> {
     let Some(attr) = arena.find_attr(block, field) else {
@@ -464,7 +464,7 @@ fn parse_optional_bool(
 fn validate_optional_mode(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> bool {
     let Some(attr) = arena.find_attr(block, "mode") else {
@@ -489,7 +489,7 @@ fn validate_optional_mode(
 fn compile_health(
     arena: &AstArena,
     block: &BlockNode,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<HealthBand> {
     for &attr_id in arena.child_attrs(block.attrs) {
@@ -550,7 +550,7 @@ fn parse_health_u32(
     arena: &AstArena,
     block: &BlockNode,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<u32> {
     let Some(attr) = arena.find_attr(block, field) else {
