@@ -3362,7 +3362,11 @@ impl ErpcClient {
                 Err(error) => error,
             };
             let detail = format_error_chain(&error);
-            if is_terminal_code_failure(error.as_error_resp(), &detail) {
+            if error
+                .as_error_resp()
+                .is_some_and(code_batch::is_invalid_params)
+                || is_terminal_code_failure(error.as_error_resp(), &detail)
+            {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: METHOD,
@@ -8610,6 +8614,25 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains("execution reverted"))
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn code_batch_single_does_not_retry_an_invalid_block_tag_as_header_lag() {
+        let chain = Chain::EthereumMainnet;
+        let (url, count) = spawn_unit_erpc(chain, |id, _, _| async move {
+            unit_rpc_error(&id, -32602, "invalid argument 1: unknown block tag")
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let err = client
+            .read_code_batch_single(&header, Address::ZERO, &super::CodeBatchBudget::new(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains("unknown block tag"))
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }

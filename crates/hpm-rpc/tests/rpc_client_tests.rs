@@ -5542,6 +5542,21 @@ async fn scripted_code_pair(
 // HTTP status, gateway body and expected diagnostic for the final pair.
 const CODE_BATCH_FAILURES: &[(u16, &str, &str)] = &[
     (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32005,"message":"batch too large"}},{"id":SECOND,"error":{"code":-32602,"message":"invalid argument 1: unknown block tag"}}]"#,
+        "unknown block tag",
+    ),
+    (
+        200,
+        r#"{"id":null,"error":{"code":-32602,"message":"unknown block parameter: requireCanonical"}}"#,
+        "unknown block parameter",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32602,"message":"unknown block field"}},{"id":SECOND,"error":{"code":-32000,"message":"block is not canonical"}}]"#,
+        "reorg",
+    ),
+    (
         400,
         "unsupported batch parameter",
         "unsupported batch parameter",
@@ -5740,6 +5755,16 @@ async fn get_codes_pinned_batch_matches_exact_ids_and_retries_only_missing_bytes
         ),
         (
             r#"{"id":null,"error":{"code":-32600,"message":"batch unsupported"}}"#,
+            2,
+            false,
+        ),
+        (
+            r#"{"id":null,"error":{"code":-32602,"message":"batch too large"}}"#,
+            2,
+            true,
+        ),
+        (
+            r#"{"id":null,"error":{"code":-32602,"message":"batch requests are not supported"}}"#,
             2,
             false,
         ),

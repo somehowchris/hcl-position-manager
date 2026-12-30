@@ -119,12 +119,19 @@ fn record_error(
         || (payload.code == -32601 && payload.message.eq_ignore_ascii_case("method not found"))
     {
         outcome.get_or_insert(BatchChunkError::BatchUnsupported);
-    } else if !error.can_retry_pinned_read()
-        && classify_transient_transport_detail(RpcFailureLayer::Protocol, detail).is_none()
+    } else if is_invalid_params(payload)
+        || (!error.can_retry_pinned_read()
+            && classify_transient_transport_detail(RpcFailureLayer::Protocol, detail).is_none())
     {
         *outcome = Some(BatchChunkError::Rpc(error));
     }
     Ok(())
+}
+
+// After explicit array rejections, Invalid params takes precedence over
+// retry hints. For example, "unknown block tag" need not mean header lag.
+pub(super) const fn is_invalid_params(payload: &ErrorPayload) -> bool {
+    payload.code == -32602
 }
 
 // Match rejection of the array itself. "Unsupported block parameter in
