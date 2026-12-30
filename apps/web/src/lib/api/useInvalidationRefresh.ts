@@ -15,13 +15,14 @@ const QUIET_MS = 75;
 const MAX_WAIT_MS = 750;
 const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
-export type CanDisplay = (result: ApiResult<unknown>) => boolean;
+export type CanDisplay = (result: ApiResult<unknown>, hasQueuedInvalidation?: () => boolean) => boolean;
 type Read = (signal: AbortSignal, canDisplay: CanDisplay, version: number) => Promise<void>;
 type ReadOwner = "view" | { invalidate: () => void };
 
 interface ActiveRead {
   readonly version: number;
   readonly controller: AbortController;
+  resumed: boolean;
   pending: { version: number; sustained: boolean; longestGap: number } | null;
 }
 
@@ -55,22 +56,24 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }
   }
 
-  async function start() {
+  async function start(resumed = false) {
     clearTimeout(timer);
     timer = undefined;
     lastStart = performance.now();
     const version = getVersion();
-    const request: ActiveRead = { version, controller: new AbortController(), pending: null };
+    const request: ActiveRead = { version, resumed, controller: new AbortController(), pending: null };
     current = request;
     let offline = false;
-    const canDisplay: CanDisplay = (result) => {
+    const canDisplay: CanDisplay = (result, hasQueuedInvalidation) => {
       if (current !== request || request.controller.signal.aborted) return false;
       if (hidden) {
         checkHiddenWork();
         if (current !== request) return false;
       }
       const latest = getVersion();
-      if (version === latest) return true;
+      // A frame can still be pending when a resumed fetch settles. Let that
+      // frame drive the replacement while preserving ordinary burst progress.
+      if (version === latest) return !request.resumed || !result.ok || !hasQueuedInvalidation?.();
       if (!burst || request.pending?.version !== latest || performance.now() >= due) return false;
       // Don't leave an old snapshot on screen indefinitely if the session is
       // rejected or the API stays offline. Tolerate one dropped interim read.
@@ -184,13 +187,16 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       if (timer !== undefined) invalidate();
       return;
     }
-    if (hidden) checkHiddenWork();
+    if (hidden) {
+      checkHiddenWork();
+      if (current) current.resumed = true;
+    }
     const retry = hidden?.retry;
     hidden = null;
     // Don't wait for a throttled timer to fire after the page is visible.
     if (retry || (timer !== undefined && performance.now() >= due)) {
       reset(true);
-      void start();
+      void start(true);
     }
   }
 

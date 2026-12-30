@@ -24,6 +24,7 @@
  */
 
 import {
+  hasPendingWorkbenchTopic,
   hasWorkbenchSseDisconnected,
   onWorkbenchDisconnect,
   onWorkbenchEvent,
@@ -79,6 +80,9 @@ const REVIEW_INVALIDATION_TOPICS: readonly WorkbenchSseTopic[] = [
   "block_head",
   "stream.resync_required",
 ];
+
+export const hasQueuedPortfolioInvalidation = () => hasPendingWorkbenchTopic(PORTFOLIO_INVALIDATION_TOPICS);
+export const hasQueuedReviewInvalidation = () => hasPendingWorkbenchTopic(REVIEW_INVALIDATION_TOPICS);
 
 function isBrowser(): boolean {
   return typeof window !== "undefined";
@@ -291,7 +295,8 @@ class WorkbenchCacheStore {
       }
       if (this.portfolioVersion === version && isLiveResult(fresh)) {
         this.portfolioHasSeeded = true;
-        if (!this.sseDegraded) {
+        // This promise fills the shared cache before the view can check the response.
+        if (!this.sseDegraded && !hasQueuedPortfolioInvalidation()) {
           this.portfolio = fresh;
         }
       }

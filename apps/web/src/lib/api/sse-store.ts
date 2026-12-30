@@ -90,6 +90,10 @@ class GlacierSseStore {
 
   public hasDisconnected = (): boolean => this.hadDisconnect;
 
+  // Inspect the queue without draining it. The frame still delivers each topic once.
+  public hasPendingTopic = (topics: readonly WorkbenchSseTopic[]): boolean =>
+    this.pendingEvents.some((event) => topics.some((topic) => event.topic === topic));
+
   // Reuse the shell stream. A burst should trigger at most one query per
   // topic per frame and never open an extra connection for a view.
   public onTopic = (topic: WorkbenchSseTopic, callback: () => void) => {
@@ -302,6 +306,7 @@ class GlacierSseStore {
 const singletonStore = new GlacierSseStore();
 export const subscribeWorkbenchSse = singletonStore.subscribe;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
+export const hasPendingWorkbenchTopic = singletonStore.hasPendingTopic;
 export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
 export const onWorkbenchReconnect = singletonStore.onReconnect;

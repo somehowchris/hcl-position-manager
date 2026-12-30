@@ -38,6 +38,7 @@ import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
   fetchPortfolioCached,
   getPortfolioCacheVersion,
+  hasQueuedPortfolioInvalidation,
   invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
@@ -258,7 +259,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
   const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
     const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
-    if (!canDisplay(fresh)) return;
+    if (!canDisplay(fresh, hasQueuedPortfolioInvalidation)) return;
     setResult(fresh);
     if (fresh.ok) {
       if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
