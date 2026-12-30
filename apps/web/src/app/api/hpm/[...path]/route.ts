@@ -44,6 +44,7 @@ import {
   scopedSessionHeader,
   verifySignedSessionCookie,
 } from "@/lib/api/session";
+import { SCORE_PLAN_ACCEPT, SCORE_PLAN_TYPE, scorePlanSummary } from "@/lib/api/scorePlan";
 import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
@@ -606,10 +607,10 @@ async function handleProxy(
       });
     }
 
-    // Body read stays under the same deadline. Forward 2xx/4xx/5xx verbatim — never swallow errors.
+    // Body read stays under the same deadline. Always forward errors verbatim.
     const rawBody = await upstream.arrayBuffer();
-    const contentType =
-      upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
+    const upstreamType = upstream.headers.get("content-type");
+    const contentType = upstreamType ?? "application/json; charset=utf-8";
     // A redirect may have swapped in another endpoint's body, so the requested path proves nothing.
     const mayCompress =
       COMPRESSIBLE_PATHS.has(joinedPath) &&
@@ -622,6 +623,29 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    // Score shows the plan ID and counts. Rail Map obtains its own live
+    // evidence. Other callers and unrecognized responses keep the full plan.
+    if (
+      method === "POST" &&
+      joinedPath === "/v1/plan" &&
+      !req.nextUrl.search &&
+      req.headers.get("accept") === SCORE_PLAN_ACCEPT &&
+      session.kind === "cookie" &&
+      !isDemoMode() &&
+      upstream.status === 200 &&
+      !upstream.redirected &&
+      responseSource === "live" &&
+      /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(upstreamType ?? "") &&
+      !/\bno-transform\b/i.test(req.headers.get("cache-control") ?? "") &&
+      !/\bno-transform\b/i.test(upstream.headers.get("cache-control") ?? "")
+    ) {
+      const summary = scorePlanSummary(rawBody);
+      if (summary !== null) {
+        responseHeaders.set("Content-Type", SCORE_PLAN_TYPE);
+        responseHeaders.set("Vary", "Accept");
+        return new Response(summary, { headers: responseHeaders });
+      }
+    }
     // Revalidate only opted-in workbench reads after the complete live
     // body arrives. Bind the tag to the verified session and upstream. Use a
     // weak tag because the same decoded bytes can also be sent with gzip.
