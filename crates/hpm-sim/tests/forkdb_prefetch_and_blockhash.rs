@@ -1009,6 +1009,38 @@ fn unsupported_access_list_batches_adjacent_storage_reads() {
 }
 
 #[test]
+fn repeated_storage_scans_do_not_reissue_an_unused_tail() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    for (length, first, posts) in [(5_u64, 8, 5), (17, 32, 7), (33, 48, 8), (65, 88, 10)] {
+        fork.clear_cache();
+        for start in [0_u64, 512, 1024] {
+            let before = state.http_requests.load(Ordering::Relaxed);
+            let calls = state.rpc_calls.load(Ordering::Relaxed);
+            for i in start..start + length {
+                fork.storage_at(ROUTER, U256::from(i)).expect("pinned read");
+            }
+            assert_eq!(state.http_requests.load(Ordering::Relaxed) - before, posts);
+            let expected = if start == 0 { first } else { length };
+            assert_eq!(
+                state.rpc_calls.load(Ordering::Relaxed) - calls,
+                usize::try_from(expected).expect("small test window"),
+                "length {length}, start {start}"
+            );
+        }
+    }
+    // If a subsequently longer run asks for the deferred neighbour, the
+    // next request still ends at the original boundary.
+    let before = state.http_requests.load(Ordering::Relaxed);
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    for i in 65_u64..88 {
+        fork.storage_at(ROUTER, U256::from(1024 + i))
+            .expect("continued scan");
+    }
+    assert_eq!(state.http_requests.load(Ordering::Relaxed) - before, 1);
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 23);
+}
+
+#[test]
 fn storage_read_ahead_shrinks_after_413_without_fanning_out_singles() {
     let (_rt, state, fork) = fork_without_access_lists();
     state.behavior.batch_limit.store(4, Ordering::Release);

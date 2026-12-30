@@ -1869,6 +1869,8 @@ struct ForkDbL1Slot {
     epoch: u64,
     accounts: FastL1Map<Address, Option<SimAccountInfo>>,
     storage: FastL1Map<(Address, U256), U256>,
+    /// First predicted neighbour, preceding run length and demand count at the previous scan.
+    storage_prediction: Option<(Address, U256, u8, usize)>,
     code_by_hash: FastL1Map<B256, SimBytecode>,
     block_hashes: FastL1Map<u64, B256>,
 }
@@ -1880,6 +1882,7 @@ impl ForkDbL1Slot {
             epoch: UNSYNCED_L1_EPOCH,
             accounts: FastL1Map::with_hasher(FastL1BuildHasher),
             storage: FastL1Map::with_hasher(FastL1BuildHasher),
+            storage_prediction: None,
             code_by_hash: FastL1Map::with_hasher(FastL1BuildHasher),
             block_hashes: FastL1Map::with_hasher(FastL1BuildHasher),
         }
@@ -1890,6 +1893,7 @@ impl ForkDbL1Slot {
         if self.epoch != epoch {
             self.accounts.clear();
             self.storage.clear();
+            self.storage_prediction = None;
             self.block_hashes.clear();
             // Retain verified content-addressed `code_by_hash` across `clear_cache()` epochs for
             // the same `db_id`, matching `ForkStateCache::clear`.
@@ -1900,6 +1904,7 @@ impl ForkDbL1Slot {
     fn reset_for_db(&mut self, db_id: u64, epoch: u64) {
         self.accounts.clear();
         self.storage.clear();
+        self.storage_prediction = None;
         self.code_by_hash.clear();
         self.block_hashes.clear();
         self.db_id = db_id;
@@ -2024,6 +2029,7 @@ fn l1_insert_storage(db_id: u64, epoch: u64, address: Address, key: U256, val: U
             let slot = l1.slot_for_mut(db_id, epoch);
             if slot.storage.len() >= FORK_L1_MAX_STORAGE {
                 slot.storage.clear();
+                slot.storage_prediction = None;
             }
             slot.storage.insert((address, key), val);
         }
@@ -2677,23 +2683,59 @@ const MAX_STORAGE_BATCH: u8 = 24;
 
 /// Count adjacent words this worker actually read at the same pin and epoch. An unused
 /// speculative word lives only in the shared cache and cannot widen this window.
-fn storage_scan_width(db_id: u64, epoch: u64, address: Address, slot: U256) -> u8 {
-    let mut width = 1;
-    for offset in 1_u8..=64 {
+fn storage_scan_width(cache: &ForkStateCache, epoch: u64, address: Address, slot: U256) -> u8 {
+    let mut prior = 0;
+    for offset in 1_u8..=65 {
         let Some(previous) = slot.checked_sub(U256::from(offset)) else {
             break;
         };
-        if l1_get_storage(db_id, epoch, address, previous).is_none() {
+        if l1_get_storage(cache.id, epoch, address, previous).is_none() {
             break;
         }
-        // Keep short scans small. Reserve the widest window for sustained reads.
-        match offset {
-            4 | 8 | 16 => width = offset,
-            64 => width = MAX_STORAGE_BATCH,
-            _ => {}
-        }
+        prior = offset;
     }
-    width
+    let width = match prior {
+        0..=3 => return 1,
+        4..=7 => 4,
+        8..=15 => 8,
+        16..=63 => 16,
+        _ => MAX_STORAGE_BATCH,
+    };
+    if cache.storage_batch_limit.load(AtomicOrdering::Relaxed) < MAX_STORAGE_BATCH {
+        return width;
+    }
+    let Some(next) = slot.checked_add(U256::ONE) else {
+        return 1;
+    };
+    FORK_DB_L1.with(|cell| {
+        let Ok(mut l1) = cell.try_borrow_mut() else {
+            return width;
+        };
+        let local = l1.slot_for_mut(cache.id, epoch);
+        let mut requested = width;
+        if let Some((addr, predicted, length, count)) = local.storage_prediction
+            && addr == address
+            && !local.storage.contains_key(&(addr, predicted))
+        {
+            // The run continued after we held back a prediction. End at the original boundary.
+            if slot == predicted && prior == length.saturating_add(1) {
+                local.storage_prediction = None;
+                return width.saturating_sub(1);
+            }
+            if prior < length {
+                return width;
+            }
+            // Only defer on a fresh run at the same offset, after the first extra
+            // word went unused. Interleaved scans can still use their original windows.
+            if prior == length && local.storage.len().saturating_sub(count) > usize::from(prior) {
+                requested = 1;
+            }
+        }
+        // Beyond 64 neighbours the precise run length is unknown.
+        local.storage_prediction =
+            (prior <= 64).then_some((address, next, prior, local.storage.len()));
+        requested
+    })
 }
 
 /// For gateways without access lists, fetch a small contiguous run using the same
@@ -3418,7 +3460,7 @@ impl SimStateRead for ErpcForkDb {
             .send(BridgeRequest::Storage {
                 address,
                 slot,
-                width: storage_scan_width(db_id, epoch, address, slot),
+                width: storage_scan_width(&self.inner.cache, epoch, address, slot),
                 epoch,
                 reply: reply_tx,
             })
