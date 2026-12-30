@@ -4434,7 +4434,7 @@ impl ErpcClient {
         chain: Chain,
         waiter: PrefetchWaiter,
         collected: &mut PrefetchChunkResults,
-    ) -> Option<(RpcError, bool)> {
+    ) -> Option<(bool, RpcError)> {
         let (method, err) = match waiter {
             PrefetchWaiter::Balance(addr, w) => match w.await {
                 Ok(bal) => {
@@ -4480,12 +4480,12 @@ impl ErpcClient {
                     .is_some())
         });
         Some((
+            rate_limited,
             RpcError::RpcCallFailed {
                 chain,
                 method,
                 detail,
             },
-            rate_limited,
         ))
     }
 
@@ -4544,7 +4544,7 @@ impl ErpcClient {
             let mut terminal = None;
             let mut only_rate_limits = attempt == first_attempt;
             for (waiter, &item) in waiters.into_iter().zip(&pending) {
-                let Some((err, rate_limited)) = self
+                let Some((rate_limited, err)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
