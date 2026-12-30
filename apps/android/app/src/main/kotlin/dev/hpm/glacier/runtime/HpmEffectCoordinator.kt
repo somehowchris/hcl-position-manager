@@ -108,12 +108,19 @@ class HpmEffectCoordinator(
         // 0. Dedicated coalesced SSE refresh consumer (UNDISPATCHED so channel receiver is armed
         // synchronously before start() returns; resumes on ioDispatcher on first signal).
         sseRefreshConsumerJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var previousStartMs: Long? = null
             for (ignored in sseRefreshSignals) {
                 if (sseRefreshCoalesceMs > 0L) {
-                    delay(sseRefreshCoalesceMs)
+                    // Batch frames delivered together, then pace consecutive reads from their start.
+                    // Time spent idle or waiting on HTTP already counts toward the interval.
+                    val elapsedMs = previousStartMs?.let { SystemClock.elapsedRealtime() - it }
+                        ?: sseRefreshCoalesceMs
+                    val batchMs = minOf(SSE_BURST_WINDOW_MS, sseRefreshCoalesceMs)
+                    delay(maxOf(batchMs, sseRefreshCoalesceMs - elapsedMs))
                 }
                 // Drain any signal coalesced during the window so a burst collapses into one fetch.
                 sseRefreshSignals.tryReceive()
+                previousStartMs = SystemClock.elapsedRealtime()
                 executeRefreshPortfolioSnapshot()
             }
         }
@@ -1002,6 +1009,7 @@ class HpmEffectCoordinator(
         const val LONG_OPERATION_READ_TIMEOUT_MS: Int = 120_000
         const val SSE_READ_TIMEOUT_MS: Int = 20_000
         const val DEFAULT_SSE_READ_TIMEOUT_MS: Long = 20_000L
+        private const val SSE_BURST_WINDOW_MS: Long = 8L
         const val DEFAULT_SSE_REFRESH_COALESCE_MS: Long = 250L
         const val DEFAULT_SSE_RECONNECT_INITIAL_BACKOFF_MS: Long = 2_000L
         const val MAX_SSE_RECONNECT_BACKOFF_MS: Long = 30_000L

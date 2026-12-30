@@ -65,6 +65,53 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun idleStreamRefreshesPromptlyAndRetainsTheNextSignal() {
+        val firstSent = CountDownLatch(1)
+        val firstRead = CountDownLatch(1)
+        val secondRead = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fetches = AtomicInteger()
+        val server = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    out.write("id: 1\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    firstSent.countDown()
+                    firstRead.await(5, TimeUnit.SECONDS)
+                    out.write("id: 2\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    val fetch = fetches.incrementAndGet()
+                    if (fetch == 1) firstRead.countDown() else secondRead.countDown()
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(blockNumber = 100L + fetch))
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", "{}")
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg, sseRefreshCoalesceMs = 2_000L)
+        try {
+            // Connect before subscribing so only stream events initiate reads.
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+            coordinator.start()
+            coordinator.startSseStream(null)
+            assertTrue(firstSent.await(5, TimeUnit.SECONDS))
+            assertTrue("Idle refresh waited a full interval", firstRead.await(1, TimeUnit.SECONDS))
+            assertTrue("Consecutive reads must be paced", !secondRead.await(500, TimeUnit.MILLISECONDS))
+            assertTrue("Second signal was lost", secondRead.await(5, TimeUnit.SECONDS))
+            assertEquals(2, fetches.get())
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
     fun sseBurstOfFiftyEventsCoalescesRefreshAndTracksLastEventIdAcrossReconnect() {
         val positionsFetches = AtomicInteger(0)
         val sseConnections = AtomicInteger(0)
