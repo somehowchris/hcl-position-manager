@@ -345,6 +345,7 @@ pub(crate) fn events_response(
         pending.push_back(hb.sse_frame_bytes());
     }
 
+    reset_workbench_cursor(&state, headers, &query, &mut pending, &mut last_sent_seq);
     let mut heartbeat =
         tokio::time::interval_at(TokioInstant::now() + heartbeat_dur, heartbeat_dur);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -380,6 +381,35 @@ pub(crate) fn events_response(
     resp.headers_mut()
         .insert(X_ACCEL_BUFFERING_HEADER, HeaderValue::from_static("no"));
     resp
+}
+
+fn reset_workbench_cursor(
+    state: &ApiState,
+    headers: &HeaderMap,
+    query: &EventsQuery,
+    pending: &mut VecDeque<Bytes>,
+    last_sent_seq: &mut u64,
+) {
+    // The workbench can reconnect after a daemon restart. Tell it to
+    // re-read the snapshot immediately instead of suppressing all new
+    // events through the old cursor. The live receiver is already attached.
+    if pending.is_empty()
+        && query.max_events.is_none()
+        && query.topic.is_none()
+        && query.plan_id.is_none()
+        && query.run_id.is_none()
+        && !headers.contains_key(&LAST_EVENT_ID_HEADER)
+        && headers
+            .get("x-hpm-resync-if-ahead")
+            .is_some_and(|value| value == "1")
+    {
+        let latest = state.events().latest_seq();
+        if *last_sent_seq > latest {
+            *last_sent_seq = latest;
+            let reset = crate::events::reset_cursor_event(latest, now_unix_ms());
+            pending.push_back(reset.sse_frame_bytes());
+        }
+    }
 }
 
 fn matches_query(ev: &StreamEventEnvelope, q: &EventsQuery) -> bool {
@@ -785,6 +815,80 @@ async fn send_ws_json(
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workbench_resets_a_cursor_beyond_the_head_and_follows_the_new_sequence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let subscribe = |headers: &HeaderMap, max_events, topic| {
+        events_response(
+            State(state.share()),
+            None,
+            headers,
+            Query(EventsQuery {
+                last_event_id: Some(4),
+                max_events,
+                topic,
+                ..EventsQuery::default()
+            }),
+            None,
+        )
+        .into_body()
+        .into_data_stream()
+    };
+
+    let mut headers = HeaderMap::new();
+    assert!(
+        subscribe(&headers, None, None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    headers.insert("x-hpm-resync-if-ahead", HeaderValue::from_static("1"));
+    assert!(
+        subscribe(&headers, Some(1), None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    assert!(
+        subscribe(&headers, None, Some(String::from("progress")))
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+    let mut stream = subscribe(&headers, None, None);
+    headers.insert(&LAST_EVENT_ID_HEADER, HeaderValue::from_static("8"));
+    assert!(
+        subscribe(&headers, None, None)
+            .next()
+            .now_or_never()
+            .is_none()
+    );
+
+    let first = stream
+        .next()
+        .now_or_never()
+        .expect("immediate")
+        .expect("frame")
+        .expect("SSE");
+    assert!(first.starts_with(b"id: 0\nevent: stream.resync_required\n"));
+    assert!(String::from_utf8_lossy(&first).contains("last_event_id_ahead_of_head"));
+    let _ = state.publish_session_event("other", "progress", None, None, serde_json::Value::Null);
+    let _ = state.publish_event("progress", None, None, serde_json::Value::Null);
+    let second = stream
+        .next()
+        .now_or_never()
+        .expect("ready")
+        .expect("frame")
+        .expect("SSE");
+    assert!(second.starts_with(b"id: 2\nevent: progress\n"));
+    assert!(stream.next().now_or_never().is_none());
 }
 
 #[cfg(test)]
