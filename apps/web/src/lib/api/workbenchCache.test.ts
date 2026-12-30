@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   SSE_INITIAL_RECONNECT_MS,
+  flushPendingWorkbenchSse,
+  onWorkbenchEvent,
   resetWorkbenchSseForTest,
   subscribeWorkbenchSse,
 } from "./sse-store";
@@ -93,6 +95,12 @@ class MockEventSource {
 
   public emitOpen(): void {
     this.onopen?.();
+  }
+
+  public emitMessage(data: string, lastEventId = "", topic = "message"): void {
+    const event = new MessageEvent(topic, { data, lastEventId });
+    if (topic === "message") this.onmessage?.(event);
+    else this.listeners.get(topic)?.forEach((listener) => listener(event));
   }
 
   public emitError(): void {
@@ -193,13 +201,17 @@ test("foregrounding consumes a frozen SSE frame once before reading the new gene
     );
     const unsubscribe = subscribePortfolioInvalidation(scheduler.invalidate);
     scheduler.visibilityChanged(true);
-    stream.onmessage?.(new MessageEvent("message", { data: '{"event":"portfolio.updated"}' }));
+    stream.emitMessage('{"event":"portfolio.updated"}');
     assert.equal(frames.length, 1);
     assert.deepEqual(versions, []);
     scheduler.visibilityChanged(false);
     assert.deepEqual(versions, [1]);
+    // The delayed callback belongs to the batch drained on resume.
+    stream.emitMessage('{"event":"portfolio.updated"}');
     frames[0]!(0);
     assert.equal(getPortfolioCacheVersion(), 1);
+    frames[1]!(0);
+    assert.equal(getPortfolioCacheVersion(), 2);
     unsubscribe();
     scheduler.reset();
     stop();
@@ -275,6 +287,105 @@ test("workbenchCache caches live snapshots only, notifies subscribers, and rejec
     assert.equal(getCachedLatestReviewEntry(), null);
     assert.equal(reviewInvalidations, 1);
     unsubReview();
+  });
+});
+
+test("two reconnects before the first frame replay from each received ID and publish once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    let updates = 0;
+    const unsubscribe = onWorkbenchEvent("portfolio.updated", () => { updates++; });
+    const first = MockEventSource.instances[0]!;
+    first.emitOpen();
+    first.emitMessage("{}", "0", "heartbeat");
+    first.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    const second = MockEventSource.instances[1]!;
+    assert.equal(second.url, "/api/hpm/v1/events?last_event_id=0");
+    second.emitOpen();
+    second.emitMessage('{"seq":9007199254740993}', "9007199254740993", "portfolio.updated");
+    first.emitMessage("{}", "42", "heartbeat");
+    second.emitError();
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances[2]!.url, "/api/hpm/v1/events?last_event_id=9007199254740993");
+    assert.equal(updates, 0);
+    flushPendingWorkbenchSse();
+    flushPendingWorkbenchSse();
+    assert.equal(updates, 1);
+    unsubscribe();
+    stop();
+  });
+});
+
+test("a warm reconnect keeps the queued sequence through unnumbered and malformed events", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    stream.emitOpen();
+    stream.emitMessage('{"seq":500}');
+    flushPendingWorkbenchSse();
+    stream.emitMessage('{"seq":548}');
+    stream.emitMessage("{}");
+    stream.emitMessage("invalid", "999");
+    stream.emitMessage('{"seq":9007199254740993}');
+    stream.emitMessage("{}", "18446744073709551616");
+    stream.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances[1]!.url, "/api/hpm/v1/events?last_event_id=548");
+    stop();
+  });
+});
+
+test("teardown invalidates the old cache and starts the next subscription without a cursor", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const old = MockEventSource.instances[0]!;
+    old.emitOpen();
+    old.emitMessage("{}", "50");
+    flushPendingWorkbenchSse();
+    hydratePortfolioCache({ ok: true, source: "live", data: makePortfolio("100") });
+    old.emitMessage("{}", "51", "portfolio.updated");
+    stop();
+    assert.equal(getCachedPortfolio(), null);
+    const restart = subscribeWorkbenchSse(() => {});
+    const current = MockEventSource.instances[1]!;
+    assert.equal(current.url, "/api/hpm/v1/events");
+    const unsubscribe = onWorkbenchEvent("portfolio.updated", () => assert.fail("obsolete event"));
+    current.emitOpen();
+    old.emitMessage("{}", "52", "portfolio.updated");
+    current.emitMessage("{}");
+    flushPendingWorkbenchSse();
+    current.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances[2]!.url, "/api/hpm/v1/events");
+    unsubscribe();
+    restart();
+  });
+});
+
+test("a lower heartbeat after server restart releases a stream pinned to the old cursor", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const first = MockEventSource.instances[0]!;
+    first.emitOpen();
+    first.emitMessage("{}", "548", "portfolio.updated");
+    first.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    const resumed = MockEventSource.instances[1]!;
+    assert.equal(resumed.url, "/api/hpm/v1/events?last_event_id=548");
+    resumed.emitOpen();
+    resumed.emitMessage("{}", "0", "heartbeat");
+    assert.equal(resumed.closed, true);
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances[2]!.url, "/api/hpm/v1/events?last_event_id=0");
+    const unsubscribe = onWorkbenchEvent("portfolio.updated", () => assert.fail("pre-restart batch"));
+    flushPendingWorkbenchSse();
+    unsubscribe();
+    stop();
   });
 });
 
