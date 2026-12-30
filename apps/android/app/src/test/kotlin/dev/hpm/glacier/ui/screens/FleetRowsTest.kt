@@ -67,4 +67,34 @@ class FleetRowsTest {
         assertEquals(listOf(named, last), visibleFleetRows(slice.copy(searchQuery = "aave")))
         assertEquals(emptyList<FleetPositionRow>(), visibleFleetRows(slice.copy(searchQuery = "Ethereum")))
     }
+
+    @Test
+    fun matchingTextAndChainKeepTheNativeOrderWithoutCopying() {
+        for (q in listOf(" vauLT ", "aavE", "BASE", "")) {
+            assertSame(fleet.rows, visibleFleetRows(fleet.copy(searchQuery = q, selectedChainFilter = "base")))
+        }
+    }
+
+    @Test
+    fun idOnlyHitsAndWrongChainsAreRemovedEvenAfterRepeatedMatches() {
+        val idOnly = second.copy(positionId = "aave", protocol = "Lido")
+        val other = second.copy(chainLabel = "Ethereum")
+        val slice = fleet.copy(
+            rows = listOf(first, second, idOnly, other, last),
+            searchQuery = "aave",
+            selectedChainFilter = "Base",
+        )
+        assertEquals(fleet.rows, visibleFleetRows(slice))
+        assertEquals(listOf(idOnly), visibleFleetRows(slice.copy(searchQuery = "lido")))
+    }
+
+    @Test
+    fun caseFoldingStillUsesLowercaseSubstrings() {
+        val kelvin = first.copy(label = "\u212Aelvin")
+        val dotted = second.copy(label = "\u0130stanbul")
+        val slice = fleet.copy(rows = listOf(kelvin, dotted, last))
+        assertEquals(listOf(kelvin), visibleFleetRows(slice.copy(searchQuery = "KELVIN")))
+        assertEquals(listOf(dotted), visibleFleetRows(slice.copy(searchQuery = "i\u0307stan")))
+        assertEquals(emptyList<FleetPositionRow>(), visibleFleetRows(slice.copy(searchQuery = "istan")))
+    }
 }
