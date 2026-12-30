@@ -120,6 +120,27 @@ fn json_bytes_ok_response(bytes: Bytes) -> Response {
     resp
 }
 
+/// A successful compiler result already carries the complete sorted diagnostic envelope.
+/// A failed compile or an entry without its program still needs the ordinary compile path.
+fn render_cached_compile(
+    state: &ApiState,
+    key: &CompileCacheKey,
+    path: &str,
+    source: &str,
+) -> Option<Bytes> {
+    let cached = state.get_cached_compile(key)?;
+    if let Some(bytes) = cached.miette_json_bytes() {
+        return Some(bytes);
+    }
+    let program = cached.program.as_deref()?;
+    let rendered = SourceFile::new(FileId(0), path, source)
+        .ok()
+        .map(|sf| render_envelope(&program.diagnostics, &sf, RenderTheme::UnicodeNoColor));
+    let response =
+        CompileResponse::from_compile_parts(Some(program), &program.diagnostics, source, rendered);
+    Some(state.attach_compile_miette_json(key, CachedCompileArtifact::miette_bytes(&response)))
+}
+
 fn compile_and_cache_json(
     state: &ApiState,
     cache_key: Option<CompileCacheKey>,
@@ -127,6 +148,12 @@ fn compile_and_cache_json(
     mode: CompileMode,
 ) -> Bytes {
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
+    if req.render_miette
+        && let Some(key) = cache_key.as_ref()
+        && let Some(body) = render_cached_compile(state, key, path, &req.source)
+    {
+        return body;
+    }
     let render_mode = if req.render_miette {
         MietteRenderMode::UnicodeNoColor
     } else {
@@ -6641,6 +6668,17 @@ withdraw "w{i}" {{
         assert!(parsed_no_m.rendered_diagnostics.is_none());
         assert!(parsed_m.rendered_diagnostics.is_some());
         assert!(parsed_m.diagnostics.warning_count >= 1);
+
+        let fresh = crate::build_router(build_compile_cache_test_state(token));
+        let (status, direct) = post_authed_raw(
+            fresh,
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes_miette, direct);
 
         // Same source in mode="plan" fails closed on unbound input (E2006) -> distinct entry (3).
         let (sp, bytes_plan_mode) = post_authed_raw(
