@@ -1188,14 +1188,23 @@ impl CachedCompileArtifact {
             .or_else(|| self.compact()?.program.lock().upgrade())
     }
 
-    /// Called only with fresh, diagnostic-free compiler output for this exact key.
-    pub(crate) fn remember_plan_program(&self, program: &Arc<CompiledProgram>) {
+    /// Only for fresh, diagnostic-free compiler output for this exact key.
+    /// Another planner may have published its program while we were compiling.
+    pub(crate) fn reuse_or_remember_plan_program(
+        &self,
+        program: Arc<CompiledProgram>,
+    ) -> Arc<CompiledProgram> {
         if let Some(diff) = &self.diff_response
             && diff.program_id == program.program_id
             && let Some(compact) = &diff.compact
         {
-            *compact.program.lock() = Arc::downgrade(program);
+            let mut slot = compact.program.lock();
+            if let Some(live) = slot.upgrade() {
+                return live;
+            }
+            *slot = Arc::downgrade(&program);
         }
+        program
     }
 
     /// Returns cached JSON bytes for `render_miette: true` if already rendered (O(1) `Bytes::clone`).
