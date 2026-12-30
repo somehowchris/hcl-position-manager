@@ -83,8 +83,8 @@ const fn apply_hub_log2_bonus(base_score: u64) -> u64 {
     }
 }
 
-/// Stride per Stage-1 pass for the 3-state generation-stamped backward table (`disconnected`,
-/// `connected_unrated`, `connected_rated`).
+/// Stride per Stage-1 pass for the generation-stamped backward table (`disconnected`,
+/// `connected_unrated`, `connected_rated`, `unresolved_neighbor`).
 const DST_GEN_STRIDE: u32 = 4;
 
 /// Optional trade-size and gas context for Stage-1 direct-pool gas-adjusted net-rate pre-screening.
@@ -2479,10 +2479,48 @@ struct LazyDstTable<'a, 'b, 'g> {
 }
 
 impl LazyDstTable<'_, '_, '_> {
+    /// For a long hub scan, mark possible predecessors of dst from raw CSR,
+    /// including zero-depth and wide pools. Never overwrite a resolved state.
+    /// The fourth stamp still takes the normal lazy path in `resolve`.
+    fn mark_neighbors(&mut self, snapshot: &PoolSnapshot, scan_len: usize) -> bool {
+        if self.is_complete {
+            return true;
+        }
+        let Some(pools) = snapshot.pools_for_token(self.dst) else {
+            return false;
+        };
+        if pools.len().saturating_mul(8) >= scan_len {
+            return false;
+        }
+        for &pid in pools {
+            let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
+                return false;
+            };
+            for &token in tokens {
+                if let Ok(idx) = usize::try_from(token.0)
+                    && let Some(stamp) = self.dst_gen.get_mut(idx)
+                    && *stamp < self.gen_disc
+                {
+                    *stamp = self.gen_disc.saturating_add(3);
+                }
+            }
+        }
+        true
+    }
+
+    /// Only call after marking. The multi-token sentinel is out of bounds,
+    /// so those pools still go through the full per-token walk.
+    fn excludes(&self, token: TokenId) -> bool {
+        usize::try_from(token.0)
+            .ok()
+            .and_then(|idx| self.dst_gen.get(idx))
+            .is_some_and(|&stamp| stamp <= self.gen_disc)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "lazy 3-state (mid -> dst) Top-3 + fee-adjusted rate promotion over pair index"
+        reason = "lazy (mid -> dst) Top-3 + fee-adjusted rate promotion over pair index"
     )]
     fn resolve<'s>(
         &mut self,
@@ -3424,7 +3462,23 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
 
         for (is_non_hub_pass, slice) in [(false, hub_edges), (true, non_hub_edges)] {
             let mut eligible_non_hub_seen = 0usize;
+            let mut marked = false;
             for edge in slice {
+                // The scan cap only takes effect after the first candidate.
+                // Beyond it we can skip impossible two-token edges without
+                // affecting the eligible count, live scores or scan telemetry.
+                if eligible_non_hub_seen >= MAX_HUB_NON_HUB_SCAN {
+                    if !candidates.is_empty() {
+                        break;
+                    }
+                    if marked
+                        && dst_filter
+                            .as_deref()
+                            .is_some_and(|dt| dt.excludes(edge.other_token))
+                    {
+                        continue;
+                    }
+                }
                 if allow_depth_early_exit {
                     let cand_done =
                         candidates.len() >= total_cap && edge.hub_score <= min_cand_score;
@@ -3445,10 +3499,12 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
                 }
 
                 if is_non_hub_pass && prefer_hubs && has_dst_filter {
-                    if !candidates.is_empty() && eligible_non_hub_seen >= MAX_HUB_NON_HUB_SCAN {
-                        break;
-                    }
                     eligible_non_hub_seen = eligible_non_hub_seen.saturating_add(1);
+                    if eligible_non_hub_seen == MAX_HUB_NON_HUB_SCAN && candidates.is_empty() {
+                        marked = dst_filter
+                            .as_deref_mut()
+                            .is_some_and(|dt| dt.mark_neighbors(snapshot, slice.len()));
+                    }
                 }
 
                 let (base_score, score) = if mutated_pools.is_empty() {
@@ -6277,6 +6333,100 @@ mod tests {
             v.as_limbs()[0].wrapping_shl(shift) & 0x000F_FFFF_FFFF_FFFF
         };
         (bit_len << 52) | top_word
+    }
+
+    #[test]
+    fn lazy_hub_scan_keeps_the_first_live_exit_past_the_limit() {
+        let (src, hub, dst, mid, other) =
+            (TokenId(0), TokenId(1), TokenId(2), TokenId(3), TokenId(4));
+        let tokens = (0..320)
+            .map(|i| TokenMeta {
+                address: AddressBytes::from(test_synth_addr(i + 1)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let mut pairs = vec![[src, hub], [mid, dst], [other, dst]];
+        pairs.extend((5..320).map(|i| [hub, TokenId(i)]));
+        pairs.extend([[hub, mid], [hub, other]]);
+        let slices: Vec<_> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let locators = (0..320)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(320, &slices, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x44),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for i in 0..320 {
+            snap.uni_v2.pool_ids.push(PoolId(i));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(500 + i)));
+            snap.uni_v2.reserve0.push(1_000_000_000_000_000_000);
+            snap.uni_v2.reserve1.push(1_000_000_000_000_000_000);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+        snap.validate_invariants().unwrap();
+        let graph = GraphRoutingIndex::build(&snap);
+        // The first 315 eligible edges are dead ends. Both exits are
+        // deeper in the row than the 256-edge cap, which takes effect
+        // only after finding a live candidate.
+        let first = PoolId(318);
+        let second = PoolId(319);
+        let mut eligible: RoaringBitmap = (0..320).collect();
+        let extract = |score, allowed: &RoaringBitmap| {
+            let mut scratch = RoutingScratchpad::new();
+            let result = extract_candidate_subgraph_with_graph(
+                SnapshotView::base(&snap),
+                Some(&graph),
+                &[(first, score)],
+                allowed,
+                PathFamilies::Mixed,
+                PathQuery {
+                    src,
+                    dst,
+                    max_hops: 3,
+                    screen: None,
+                    depth: DepthMode::Hydrated,
+                },
+                &mut scratch,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            if allowed.len() == 320 {
+                // A late dead end was excluded without a lazy pair lookup.
+                assert_eq!(scratch.dst_gen.get(310), Some(&0));
+            }
+            result
+        };
+        let depth = graph.base_score_of(first);
+        let sub = extract(depth, &eligible);
+        assert_eq!(sub.pools_scanned, 3);
+        assert_eq!(sub.pools.as_slice(), &[PoolId(0), PoolId(1), first]);
+        assert_eq!(
+            extract(0, &eligible).pools.as_slice(),
+            &[PoolId(0), PoolId(2), second]
+        );
+        eligible.remove_range(3..80);
+        assert_eq!(extract(depth, &eligible).paths.len(), 2);
     }
 
     #[test]
