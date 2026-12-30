@@ -897,6 +897,49 @@ fn mark_lhs_flags(nodes: &[GraphIdx], flags: &mut [u8]) {
     }
 }
 
+/// When a single withdrawal or borrow has dependencies, classify its
+/// relationships to the whole set of deposits and repayments at once.
+fn wire_lending_pairs(
+    g: &mut GraphMut<'_>,
+    lhs_nodes: &[GraphIdx],
+    rhs_nodes: &[GraphIdx],
+    policy: InversionPolicy,
+    acc: &mut OptimizationAccumulator,
+) -> Result<TopologyChange, FlowGraphError> {
+    if let &[rhs] = rhs_nodes
+        && lhs_nodes.len() > 1
+        // Bound both traversals by the size of this bucket. A small bucket
+        // can otherwise explore a large unrelated part of the graph.
+        && lhs_nodes.len().saturating_mul(4) >= g.arena.node_count().saturating_add(g.arena.edge_count())
+        && let Ok(rhs_i) = usize::try_from(rhs.0)
+        && g.in_adj.get(rhs_i).is_some_and(|preds| !preds.is_empty())
+    {
+        let mut mutated = TopologyChange::Unchanged;
+        // Incoming edges cannot change the target's descendants. Its ancestors
+        // grow only by each newly linked source and that source's ancestors.
+        // Keep source order, including inversion diagnostics and self skips.
+        g.scratch.mark_reachable_aux(g.out_adj, rhs_i);
+        g.scratch.mark_reachable(g.in_adj, rhs_i);
+        for &lhs in lhs_nodes {
+            if lhs == rhs {
+                continue;
+            }
+            let Ok(lhs_i) = usize::try_from(lhs.0) else {
+                continue;
+            };
+            if g.scratch.is_aux_marked(lhs_i) {
+                emit_inversion_diagnostic(policy, lhs, rhs, Some(acc));
+            } else if !g.scratch.is_marked(lhs_i) {
+                g.push_resource_order_edge(lhs, lhs_i, rhs, rhs_i)?;
+                g.scratch.extend_reachable(g.in_adj, lhs_i);
+                mutated = TopologyChange::Mutated;
+            }
+        }
+        return Ok(mutated);
+    }
+    wire_bucket_pairwise(g, lhs_nodes, rhs_nodes, policy, Some(acc))
+}
+
 fn serialize_lending_health_order(
     arena: &mut FlowDagArena,
     out_adj: &mut [SmallVec<[usize; 4]>],
@@ -940,12 +983,12 @@ fn serialize_lending_health_order(
         for (protocol, imp_nodes, red_nodes) in &buckets {
             mutated = merge_change(
                 mutated,
-                wire_bucket_pairwise(
+                wire_lending_pairs(
                     &mut g,
                     imp_nodes,
                     red_nodes,
                     InversionPolicy::EmitLendingE5001(*protocol),
-                    Some(acc),
+                    acc,
                 )?,
             );
         }
@@ -979,7 +1022,7 @@ fn serialize_lending_health_order(
         if imp_nodes.len() < 2 || red_nodes.len() < 2 {
             mutated = merge_change(
                 mutated,
-                wire_bucket_pairwise(&mut g, imp_nodes, red_nodes, policy, Some(acc))?,
+                wire_lending_pairs(&mut g, imp_nodes, red_nodes, policy, acc)?,
             );
             continue;
         }
@@ -1737,6 +1780,55 @@ mod tests {
         assert!(
             total_e5001_checked > 50,
             "differential fuzz suite must exercise many E5001 inversions (got {total_e5001_checked})"
+        );
+    }
+
+    #[test]
+    fn pass4_connected_target_reuses_ancestors_and_detects_inversions() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4, 5, 6].map(GraphIdx);
+        let [first, deep, parent, child, target, inverted, other] = nodes;
+        for idx in nodes {
+            let kind = if idx == target {
+                FlowNodeKind::Withdraw
+            } else {
+                FlowNodeKind::Deposit
+            };
+            let v = make_test_vertex(format!("n_{}", idx.0), kind, FlowNodePayload::Generic);
+            assert_eq!(arena.push_vertex(v), Ok(idx), "dense vertex IDs");
+        }
+        push_edge_ok(&mut arena, first, deep, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, deep, target, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, parent, child, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, target, inverted, DependencyKind::TokenFlow);
+
+        let mut expected = arena.clone();
+        // Linking child also orders parent. The other source still needs its own edge.
+        push_edge_ok(&mut expected, child, target, DependencyKind::ResourceOrder);
+        push_edge_ok(&mut expected, other, target, DependencyKind::ResourceOrder);
+        let mut acc = OptimizationAccumulator::default();
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let change = wire_lending_pairs(
+            &mut g,
+            &[first, child, parent, target, inverted, other],
+            &[target],
+            InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3),
+            &mut acc,
+        );
+        assert_eq!(change, Ok(TopologyChange::Mutated), "report added edges");
+        assert_eq!(
+            arena.edges(),
+            expected.edges(),
+            "exact edges before deduplication"
+        );
+        assert!(
+            matches!(acc.diagnostics.as_slice(), [d] if d.code == DiagCode::E5001 && d.severity == Severity::Error),
+            "only the inverted dependency emits E5001"
         );
     }
 
