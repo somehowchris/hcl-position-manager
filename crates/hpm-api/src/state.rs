@@ -1639,7 +1639,19 @@ struct ApiStateInner {
         Arc<PortfolioSnapshotDto>,
         Arc<ObservedPositionIndex>,
         PortfolioClaimGraph,
+        ActivePortfolioJson,
     )>,
+}
+
+type ActivePortfolioJson = Weak<Bytes>;
+
+/// Keep serialized JSON alive for the lifetime of the response and its slices only.
+struct PortfolioBody(Arc<Bytes>);
+
+impl AsRef<[u8]> for PortfolioBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -1738,6 +1750,7 @@ impl ApiState {
                     default_portfolio,
                     default_observed_index,
                     PortfolioClaimGraph::Absent,
+                    Weak::new(),
                 )),
             }),
         }
@@ -1769,6 +1782,7 @@ impl ApiState {
             Arc::new(snapshot),
             observed_index,
             PortfolioClaimGraph::Absent,
+            Weak::new(),
         );
         let prev = {
             let mut guard = self.inner.portfolio.write();
@@ -1790,7 +1804,7 @@ impl ApiState {
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
             });
-        let next = (Arc::new(snapshot), observed_index, graph);
+        let next = (Arc::new(snapshot), observed_index, graph, Weak::new());
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1850,6 +1864,41 @@ impl ApiState {
     pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
         let guard = self.inner.portfolio.read();
         Arc::clone(&guard.0)
+    }
+
+    /// A weak handle in the same publication as the snapshot prevents stale body reuse.
+    pub(crate) fn portfolio_for_response(&self) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>) {
+        let (snapshot, body) = {
+            let guard = self.inner.portfolio.read();
+            (Arc::clone(&guard.0), guard.3.upgrade())
+        };
+        (
+            snapshot,
+            body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
+        )
+    }
+
+    /// Encoding runs outside the lock. A concurrent update or another reader may
+    /// have won the race, so check the publication again before sharing its JSON.
+    pub(crate) fn share_portfolio_json(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let body = Arc::new(Bytes::from(json));
+        let existing = {
+            let mut guard = self.inner.portfolio.write();
+            if Arc::ptr_eq(snapshot, &guard.0) {
+                let existing = guard.3.upgrade();
+                if existing.is_none() {
+                    guard.3 = Arc::downgrade(&body);
+                }
+                existing
+            } else {
+                None
+            }
+        };
+        Bytes::from_owner(PortfolioBody(existing.unwrap_or(body)))
     }
 
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
@@ -2895,6 +2944,41 @@ mod tests {
             PathValidationMode::AllowLocalForkPath,
         )
         .expect("loopback erpc config")
+    }
+
+    #[test]
+    fn unfiltered_json_lives_only_while_a_reader_holds_that_publication() {
+        let state = test_api_state();
+        let (snapshot, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let first = state.share_portfolio_json(&snapshot, vec![1, 2, 3]);
+        let slice = first.slice(..2);
+        drop(first);
+        let (_, active) = state.portfolio_for_response();
+        let active = active.expect("a slice retains the complete body");
+        assert_eq!(active.as_ptr(), slice.as_ptr());
+        assert_eq!(active.as_ref(), &[1, 2, 3]);
+        drop(active);
+        drop(slice);
+        assert!(state.portfolio_for_response().1.is_none());
+
+        let old = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        state.set_portfolio((*snapshot).clone());
+        let (current, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let fresh = state.share_portfolio_json(&current, vec![6]);
+        let late = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        assert_eq!(late, old);
+        let other = state.share_portfolio_json(&current, vec![6]);
+        assert_eq!(fresh.as_ptr(), other.as_ptr());
+        assert_eq!(
+            state
+                .portfolio_for_response()
+                .1
+                .expect("fresh body")
+                .as_ptr(),
+            fresh.as_ptr()
+        );
     }
 
     fn mk_header(
