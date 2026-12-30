@@ -514,8 +514,9 @@ async fn handle_relay_connection_with_config(
                     let code = resp.status().as_u16();
                     let bytes = resp.bytes().await.unwrap_or_default();
                     let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
-                    let retryable_body =
-                        !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
+                    let retryable_body = !is_broadcast
+                        && body_looks_like_rate_limit(&bytes)
+                        && !(code == 200 && is_oversized_code_batch(&body, &bytes));
                     if (retryable_status || retryable_body) && attempt < max_attempts {
                         let backoff = relay_retry_backoff(retry_backoff_base, attempt);
                         if !backoff.is_zero() {
@@ -743,6 +744,68 @@ fn names_throttling(lower: &str) -> bool {
     ["rate limit", "too many requests", "request limit reached"]
         .iter()
         .any(|phrase| lower.contains(phrase))
+}
+
+/// Let `hpm_rpc` split a wholly rejected code batch immediately. Keep the normal
+/// backoff for single reads, mixed replies, or extra fields such as retry hints.
+/// Only inspect the request after the response has tripped the throttle check.
+#[cold]
+fn is_oversized_code_batch(request: &[u8], response: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        id: u64,
+        method: &'a str,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection<Id> {
+        jsonrpc: Option<String>,
+        id: Id,
+        error: BatchError,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BatchError {
+        code: i64,
+        message: String,
+    }
+
+    impl<Id> Rejection<Id> {
+        fn is_size_limit(&self) -> bool {
+            self.jsonrpc
+                .as_deref()
+                .is_none_or(|version| version == "2.0")
+                && self.error.code == -32005
+                && ["batch too large", "max batch size exceeded"]
+                    .iter()
+                    .any(|text| self.error.message.trim().eq_ignore_ascii_case(text))
+        }
+    }
+
+    let Ok(calls) = serde_json::from_slice::<Vec<Call<'_>>>(request) else {
+        return false;
+    };
+    if calls.len() < 2 || calls.iter().any(|call| call.method != "eth_getCode") {
+        return false;
+    }
+    let mut ids: std::collections::BTreeSet<_> = calls.iter().map(|call| call.id).collect();
+    if ids.len() != calls.len() {
+        return false;
+    }
+    // A gateway can reject the entire array with one id:null error, or
+    // return a rejection for every request ID in arbitrary order.
+    if response.trim_ascii_start().first() == Some(&b'{') {
+        return serde_json::from_slice::<Rejection<()>>(response)
+            .is_ok_and(|reply| reply.is_size_limit());
+    }
+    serde_json::from_slice::<Vec<Rejection<u64>>>(response).is_ok_and(|replies| {
+        replies.len() == ids.len()
+            && replies
+                .iter()
+                .all(|reply| reply.is_size_limit() && ids.remove(&reply.id))
+    })
 }
 
 /// Whether a JSON-RPC error means throttling. `None` if it has no code or message.
@@ -1447,6 +1510,63 @@ mod tests {
             super::relay_retry_backoff(std::time::Duration::ZERO, 5),
             std::time::Duration::ZERO
         );
+    }
+
+    #[tokio::test]
+    async fn relay_passes_only_wholly_oversized_code_batches_to_splitter() -> Result<(), String> {
+        let pair = r#"[{"id":1,"method":"eth_getCode"},{"id":2,"method":"eth_getCode"}]"#;
+        let first = reply_with_error(-32005, "batch too large");
+        let second = r#"{"id":2,"error":{"code":-32005,"message":"Max batch size exceeded"}}"#;
+        let whole = r#"{"id":null,"error":{"code":-32005,"message":"batch too large"}}"#;
+        let throttle = r#"{"id":2,"error":{"code":-32005,"message":"Limit exceeded"}}"#;
+        let success = r#"{"id":2,"result":"0x1234"}"#;
+        for (request, reply, status, attempts) in [
+            (pair, format!("[{second},{first}]"), 200, 1),
+            (pair, whole.to_owned(), 200, 1),
+            (pair, whole.to_owned(), 429, 6),
+            (pair, format!("[{first},{throttle}]"), 200, 6),
+            (pair, format!("[{first},{success}]"), 200, 6),
+            (pair, format!("[{first},{first}]"), 200, 6),
+            (pair, format!("[{first}]"), 200, 6),
+            (pair, whole.replace("large", "large, retry later"), 200, 6),
+            (pair, whole.replace("large", "large: rate limit"), 200, 6),
+            (
+                pair,
+                whole.replace("-32005", r#"-32005,"data":"retry""#),
+                200,
+                6,
+            ),
+            (
+                r#"{"id":1,"method":"eth_getCode"}"#,
+                whole.to_owned(),
+                200,
+                6,
+            ),
+            (
+                r#"[{"id":1,"method":"eth_getCode"}]"#,
+                whole.to_owned(),
+                200,
+                6,
+            ),
+            (
+                r#"[{"id":1,"method":"eth_getCode"},{"id":2,"method":"eth_call"}]"#,
+                whole.to_owned(),
+                200,
+                6,
+            ),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let (body, hits) = relay_to_fixed_upstream(request, wire).await?;
+            if body != reply || hits != attempts {
+                return Err(format!(
+                    "{request} answered {status} {reply}: got {body} x{hits}, want {attempts} attempts"
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
