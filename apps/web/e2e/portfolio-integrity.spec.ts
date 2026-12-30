@@ -806,6 +806,7 @@ test("Fleet cancels its download when the tab is hidden and refetches when it is
   });
 
   await setHidden(page, true);
+  await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
   await setHidden(page, false);
   await expect.poll(() => requests).toBe(1);
   const cancelled = page.waitForEvent("requestfailed", request => request.url().endsWith("/v1/positions"));
