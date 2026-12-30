@@ -157,7 +157,8 @@ async fn read_post(reader: &mut BufReader<tokio::net::TcpStream>) -> Option<(boo
     Some((skips_recent, serde_json::from_slice(&body).ok()?))
 }
 
-/// Starts a gateway that answers each call with `handler`.
+/// Starts a gateway that answers each call with `handler`. An error of `null` makes it close the
+/// connection instead of replying.
 async fn gateway<F>(handler: F) -> Result<Gateway, String>
 where
     F: Fn(Call) -> Result<(), Value> + Send + Sync + 'static,
@@ -208,6 +209,12 @@ where
                             answer(item.get("id"), call, handler(call))
                         })
                         .collect();
+                    if replies
+                        .iter()
+                        .any(|reply| reply.get("error") == Some(&Value::Null))
+                    {
+                        return;
+                    }
                     let reply = if is_batch {
                         Value::Array(replies)
                     } else {
@@ -376,6 +383,32 @@ async fn a_mixed_batch_repeats_only_its_refused_old_windows() -> Check {
         return Err(format!("a window went out more than twice: {sent:?}"));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_batch_whose_reply_is_lost_is_sent_again() -> Check {
+    let lost = AtomicUsize::new(usize::MAX);
+    let gateway = gateway(move |call| {
+        // The first batch with the header repeats one that was refused.
+        if call.is_batch
+            && call.skips_recent
+            && lost.fetch_min(call.post, Ordering::SeqCst) >= call.post
+        {
+            Err(Value::Null)
+        } else if call.is_batch {
+            picks_a_pruned_voter(call)
+        } else {
+            Ok(())
+        }
+    })
+    .await?;
+    let from = HEAD - 60_049;
+    let logs = gateway
+        .scan(from, HEAD, 1_000)
+        .await
+        .map_err(|e| e.to_string())?;
+    let want: Vec<u64> = (0..61).map(|i| from + i * 1_000).collect();
+    expect("logs", &logs, &want)
 }
 
 #[tokio::test]
