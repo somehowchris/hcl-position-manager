@@ -1,4 +1,6 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
+import { RAIL_HEADER, RAIL_REUSED_TYPE } from "../src/lib/api/reviewRail";
 import { buildReviewLatestFixture, buildUnsignedExecuteFixture, FROZEN_ISO, FROZEN_UNIX_SECS, installFixtureRoutes } from "./fixtures/scenarios";
 
 type Wire = Record<string, unknown>;
@@ -99,6 +101,49 @@ test("native ETH does not trigger the high value tier and overlong pasted suffix
   await expect(input).toHaveValue("");
   await expect(input).toHaveAttribute("aria-invalid", "true");
   await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+});
+
+test("a cached download with a reused Rail graph keeps exact bytes and still expires", async ({ page }) => {
+  await page.clock.setFixedTime(new Date(FROZEN_ISO));
+  await installFixtureRoutes(page);
+  const tag = "a".repeat(43);
+  const validators: (string | null)[] = [];
+  let executions = 0;
+  let downloads = 0;
+  page.on("download", () => downloads++);
+  await page.route("**/api/hpm/v1/execute", route => {
+    executions++;
+    return route.fulfill({ json: buildUnsignedExecuteFixture() });
+  });
+  await page.route("**/api/hpm/v1/review/latest", async route => {
+    const validator = await route.request().headerValue(RAIL_HEADER);
+    validators.push(validator);
+    const latest = buildReviewLatestFixture("clean");
+    if (validator === tag) {
+      delete (latest.plan as Wire).dag;
+      latest.server_unix_secs = FROZEN_UNIX_SECS + (validators.length === 2 ? 1 : 120);
+    }
+    return route.fulfill({
+      headers: { "X-HPM-Source": "live", [RAIL_HEADER]: tag },
+      contentType: validator === tag ? RAIL_REUSED_TYPE : "application/json",
+      json: latest,
+    });
+  });
+  await page.goto("/");
+  const download = page.getByTestId("download-unsigned-btn");
+  const save = async () => {
+    const [file] = await Promise.all([page.waitForEvent("download"), download.click()]);
+    return { name: file.suggestedFilename(), bytes: await readFile(await file.path()) };
+  };
+  const first = await save();
+  await expect(page.getByTestId("sealed-confirmation")).toBeVisible();
+  expect(await save()).toEqual(first);
+  await download.click();
+  await expect(download).toBeDisabled();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  expect(validators).toEqual(["1", tag, tag]);
+  expect(executions).toBe(1);
+  expect(downloads).toBe(2);
 });
 
 test("a cached download is withdrawn when the server clock advances ahead of the browser", async ({ page }) => {

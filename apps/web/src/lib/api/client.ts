@@ -27,7 +27,9 @@ import type {
   LatestReviewPayload,
   PortfolioData,
   ProtocolModuleEntry,
+  RailDagData,
 } from "@/lib/api/types";
+import { hasRailInputs, isRailTag, RAIL_HEADER, RAIL_REUSED_TYPE } from "@/lib/api/reviewRail";
 
 export interface CompileApiResult {
   readonly ok: boolean;
@@ -99,9 +101,22 @@ function networkOfflineResult(): ApiResult<never> {
   };
 }
 
+// The current view may still own the graph after invalidation. Keep no
+// strong reference, clock, certificate or signability decision here.
+let previousRail: { tag: string; graph: WeakRef<RailDagData> } | undefined;
+let railRequest = 0;
+
 export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult<LatestReviewPayload>> {
   try {
-    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store", signal });
+    const canReuse = typeof window !== "undefined" && typeof WeakRef !== "undefined";
+    // Keep this request's graph alive across the fetch. A newer read may
+    // already have replaced the validator by the time this one completes.
+    const request = canReuse ? ++railRequest : 0;
+    const validator = canReuse ? previousRail : undefined;
+    const graph = validator?.graph.deref();
+    const headers = new Headers();
+    if (canReuse) headers.set(RAIL_HEADER, validator && graph ? validator.tag : "1");
+    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store", signal, headers });
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
@@ -111,6 +126,21 @@ export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult
       source: headerSource !== null && headerSource !== "live" ? headerSource :
         Object.hasOwn(body, "source") ? body.source : source,
     });
+    const tag = res.headers.get(RAIL_HEADER);
+    const live = res.status === 200 && !res.redirected && source === "live" && headerSource === "live";
+    const mediaType = res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mediaType === RAIL_REUSED_TYPE) {
+      if (!live || !graph || !tag || tag !== validator?.tag || !hasRailInputs(body) || "dag" in body.plan) {
+        return networkOfflineResult();
+      }
+      return { ok: true, source, data: { ...data, railDag: graph } };
+    }
+    if (
+      canReuse && request === railRequest && !signal?.aborted && live &&
+      mediaType === "application/json" && isRailTag(tag) && hasRailInputs(body) && data.railDag
+    ) {
+      previousRail = { tag, graph: new WeakRef(data.railDag) };
+    }
     return { ok: true, source, data };
   } catch {
     return networkOfflineResult();
