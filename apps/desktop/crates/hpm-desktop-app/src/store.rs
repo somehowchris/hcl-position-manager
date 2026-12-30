@@ -809,8 +809,8 @@ pub struct HpmDesktopApp {
     fleet_source_generation: FleetSourceGeneration,
     /// Latest completed positions request, including failures, on this connection.
     fleet_last_reply_seq: Option<u64>,
-    /// Latest start of an accepted transfer read on this connection.
-    last_saga_read_start: Option<Instant>,
+    /// Bounds on the latest complete transfer observation on this connection.
+    last_saga_read: Option<std::ops::Range<Instant>>,
     /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
     /// A backend can change portfolios without changing the connection generation.
@@ -998,7 +998,7 @@ impl HpmDesktopApp {
             fleet_row_source: FleetRowSource::Live,
             fleet_source_generation: FleetSourceGeneration::default(),
             fleet_last_reply_seq: None,
-            last_saga_read_start: None,
+            last_saga_read: None,
             fleet_owner: None,
             saga_source_generation: 0,
             bridge_unavailable: false,
@@ -3035,26 +3035,10 @@ impl HpmDesktopApp {
                         mut payload,
                     }) => {
                         self.accept_fleet_owner(owner);
-                        // A higher request sequence can still carry an earlier transfer
-                        // read while its positions are delayed. Only disjoint intervals
-                        // establish an ordering. Keep the normal rule for overlaps.
-                        let older_read = saga_read
-                            .as_ref()
-                            .zip(self.last_saga_read_start)
-                            .is_some_and(|(read, last)| read.end < last);
-                        if crossed_owner || older_read {
+                        if crossed_owner {
                             payload.sagas.clear();
                         } else if let Some(read) = saga_read {
-                            self.last_saga_read_start =
-                                self.last_saga_read_start.max(Some(read.start));
-                            // Core treats an empty vector as a partial snapshot. Retire
-                            // receipts only on a confirmed empty list.
-                            if payload.sagas.is_empty() {
-                                if !self.snapshot.saga.sagas.is_empty() {
-                                    self.reset_saga_source(false);
-                                }
-                                self.bridge_unavailable = false;
-                            }
+                            self.apply_saga_read(read, &mut payload.sagas);
                         } else {
                             self.bridge_unavailable = self.snapshot.saga.sagas.is_empty();
                         }
@@ -3975,7 +3959,7 @@ impl HpmDesktopApp {
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
         self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
-        self.last_saga_read_start = None;
+        self.last_saga_read = None;
         self.fleet_owner = None;
         // Even an empty live slice can have a previously selected row held by a freeze.
         self.reset_fleet_view(if fleet_replaced {
@@ -4020,6 +4004,48 @@ impl HpmDesktopApp {
         self.fleet_window_start = 0;
         self.all_known_chains.clear();
         self.fleet_row_source = source;
+    }
+
+    fn apply_saga_read(
+        &mut self,
+        read: std::ops::Range<Instant>,
+        sagas: &mut Vec<hpm_app_core::BridgeSagaRecord>,
+    ) {
+        if let Some(last) = &mut self.last_saga_read {
+            // Request sequence orders positions, but its transfer read can be older.
+            if read.end < last.start {
+                sagas.clear();
+                return;
+            }
+            if read.start <= last.end {
+                // Either observation could be newer. Keep both bounds through a
+                // chain of overlaps until a read starts after every prior status.
+                last.start = last.start.max(read.start);
+                last.end = last.end.max(read.end);
+                let current = &self.snapshot.saga.sagas;
+                let incoming = std::mem::take(sagas);
+                let agree = incoming.len() == current.len()
+                    && incoming.into_iter().zip(current).all(|(mut new, old)| {
+                        // The adapter assigns these timestamps at decode time.
+                        new.started_at_unix_ms = old.started_at_unix_ms;
+                        new.updated_at_unix_ms = old.updated_at_unix_ms;
+                        new == *old
+                    });
+                // Core retains the current list on a partial snapshot. Retire
+                // conflicting records and receipts without asserting settlement.
+                if !agree {
+                    self.reset_saga_source(false);
+                }
+                return;
+            }
+        }
+        self.last_saga_read = Some(read);
+        if sagas.is_empty() {
+            if !self.snapshot.saga.sagas.is_empty() {
+                self.reset_saga_source(false);
+            }
+            self.bridge_unavailable = false;
+        }
     }
 
     fn reset_saga_source(&mut self, replaced: bool) {
@@ -7117,7 +7143,7 @@ mod fleet_freeze_tests {
                     assert_eq!(app.snapshot.saga.sagas, []);
                 }
 
-                // Intersecting intervals supply no proof of stale data.
+                // An intersecting empty read cannot prove settlement.
                 let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
                     source_generation: app.fleet_source_generation,
                     request_seq: 4,
@@ -7127,9 +7153,71 @@ mod fleet_freeze_tests {
                         payload: replacement(),
                     }),
                 });
+                assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                let later = fresh + Duration::from_secs(1);
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 5,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner,
+                        saga_read: Some(later..later),
+                        payload: replacement(),
+                    }),
+                });
                 assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
             }
         }
+    }
+
+    #[test]
+    fn conflicting_transfer_reads_wait_for_a_disjoint_read_to_restore_amounts() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, id) = settled_bridge();
+        let owner = Some([1; 20]);
+        let mut app = live();
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let source_generation = app.fleet_source_generation;
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(at(start)..at(end)),
+                payload,
+            }),
+        };
+
+        let _ = app.update(reply(2, reserved.clone(), 2, 4));
+        let generation = app.saga_source_generation;
+        // Equal data can be decoded at different times.
+        let mut same = reserved.clone();
+        let transfer = same.sagas.first_mut().expect("transfer");
+        transfer.started_at_unix_ms += 1;
+        transfer.updated_at_unix_ms += 1;
+        let _ = app.update(reply(3, same, 1, 6));
+        assert_eq!(app.saga_source_generation, generation);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+
+        let mut other = reserved.clone();
+        other
+            .sagas
+            .first_mut()
+            .expect("transfer")
+            .actual_delivered_amount_raw = Some(99_000_000);
+        let _ = app.update(reply(4, other, 5, 7));
+        assert_bridge_unavailable(&app);
+        // Neither a partial result nor another overlap restores disputed data.
+        complete(&mut app, 5, owner, replacement());
+        let _ = app.update(reply(6, reserved.clone(), 7, 8));
+        assert_bridge_unavailable(&app);
+        let _ = app.update(reply(7, reserved, 9, 10));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        let revision = app.snapshot.revision;
+        let _ = app.update(receipt(&id, generation));
+        assert_eq!(app.snapshot.revision, revision);
     }
 
     #[test]
