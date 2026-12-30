@@ -492,6 +492,11 @@ test("Fleet updates values in place during inspection and releases rank after 80
   await openPortfolio(page, "/fleet");
   const ledger = page.getByTestId("fleet-virtual-list");
   const first = ledger.getByRole("row").nth(1);
+  const position = ledger.getByRole("button", { name: "Position" });
+  const exit = ledger.getByRole("button", { name: "Realizable exit" });
+  await expect(first).toContainText("Pendle");
+  await position.click();
+  await exit.click();
   await expect(first).toContainText("Pendle");
   await ledger.focus();
   await ledger.press("End");
@@ -503,6 +508,13 @@ test("Fleet updates values in place during inspection and releases rank after 80
   await page.mouse.move(1, 1);
   await page.getByTestId("fleet-search-input").focus();
   await page.clock.fastForward(850);
+  await expect(first).toContainText("Aave");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+
+  // Revisiting either column must use the updated values and ranks.
+  await position.click();
+  await expect(ledger.getByRole("row", { selected: true })).toContainText("70,000.00");
+  await exit.click();
   await expect(first).toContainText("Aave");
   await expect(first).toHaveAttribute("aria-selected", "true");
 });

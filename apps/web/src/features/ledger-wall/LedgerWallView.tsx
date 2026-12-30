@@ -35,7 +35,7 @@ import {
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
-import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
+import { createFleetColumnOrders, fleetRowIndex, type IndexedFleetRow } from "./fleetOrder";
 import { useStableLedger } from "./useStableLedger";
 import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
@@ -245,13 +245,13 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [locale],
   );
 
-  const selectRows = useMemo(
-    () => createFleetOrder(indexedRows, sortKey, "desc", hasNonAsciiLabels ? labelCollator : null),
-    [indexedRows, sortKey, hasNonAsciiLabels, labelCollator],
+  const columnOrder = useMemo(
+    () => createFleetColumnOrders(indexedRows, hasNonAsciiLabels ? labelCollator : null),
+    [indexedRows, hasNonAsciiLabels, labelCollator],
   );
   const sortedRows = useMemo(
     () =>
-      selectRows(
+      columnOrder(sortKey)(
         (entry) =>
           (chainFilter === "all" || entry.row.chain === chainFilter) &&
           (protocolFilter === "all" || entry.row.protocol === protocolFilter) &&
@@ -259,7 +259,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           (parsedSearch.length === 0 || matchesIndexedRow(entry, parsedSearch)),
         sortDir,
       ),
-    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch, sortDir],
+    [columnOrder, sortKey, chainFilter, protocolFilter, riskFilter, parsedSearch, sortDir],
   );
 
   const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(
@@ -267,13 +267,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     `${search}\0${chainFilter}\0${protocolFilter}\0${riskFilter}\0${locale}\0${sortKey}\0${sortDir}`,
   );
 
-  const rowIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    for (let i = 0; i < filteredRows.length; i += 1) {
-      map.set(filteredRows[i]!.positionId, i);
-    }
-    return map;
-  }, [filteredRows]);
+  const rowIndexById = useMemo(() => fleetRowIndex(filteredRows), [filteredRows]);
 
   const rowIndexByIdRef = useRef(rowIndexById);
   rowIndexByIdRef.current = rowIndexById;
