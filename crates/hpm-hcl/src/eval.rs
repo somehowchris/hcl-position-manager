@@ -933,11 +933,14 @@ enum MapCacheProbe {
 #[derive(Debug, Default)]
 struct MapCacheInner {
     row_index: Option<Box<RowIndex>>,
+    parameter_row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
 }
 
-/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
+/// Lazy indices for large borrowed maps and lists of records (`len() >= 16`).
+/// Literal and parameter filters each get one list so a template cannot displace
+/// a literal lookup on a different table.
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -979,6 +982,7 @@ impl ConstMapIndexCache {
             && let Some(inner) = guard.as_mut()
         {
             inner.row_index = None;
+            inner.parameter_row_index = None;
             inner.maps.clear();
         }
     }
@@ -10023,12 +10027,18 @@ fn row_field<'a>(row: &'a ConstValue, field: &str) -> Option<&'a ConstValue> {
     map_entry(entries, field)
 }
 
+#[derive(Clone, Copy)]
+enum RowNeedle<'a> {
+    Literal(&'a str),
+    Parameter(&'a str),
+}
+
 impl ConstMapIndexCache {
     fn unique_row<'a>(
         &self,
         items: &'a [ConstValue],
         field: &str,
-        needle: &str,
+        needle: RowNeedle<'_>,
     ) -> Option<&'a ConstValue> {
         let list = (items.as_ptr().addr(), items.len());
         let key = |i: usize| match row_field(items.get(i)?, field)? {
@@ -10037,7 +10047,11 @@ impl ConstMapIndexCache {
         };
         let mut guard = self.inner.try_borrow_mut().ok()?;
         let inner = guard.get_or_insert_with(MapCacheInner::default);
-        let index = inner.row_index.get_or_insert_with(|| {
+        let (slot, needle) = match needle {
+            RowNeedle::Literal(name) => (&mut inner.row_index, name),
+            RowNeedle::Parameter(name) => (&mut inner.parameter_row_index, name),
+        };
+        let index = slot.get_or_insert_with(|| {
             let mut order: Vec<_> = (0..items.len()).collect();
             order.sort_by_cached_key(|&i| key(i));
             if order.first().and_then(|&i| key(i)).is_none()
@@ -10067,20 +10081,8 @@ impl ConstMapIndexCache {
 /// Recognize only a single dotted access whose receiver is the loop
 /// variable. Reserved namespaces take precedence over loop bindings.
 fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a str> {
-    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
-        return None;
-    };
-    let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
-        return None;
-    };
-    let [step] = arena.traversal_ops(ops) else {
-        return None;
-    };
-    let TraversalOpKind::GetAttr(field) = step.kind else {
-        return None;
-    };
-    let field = arena.resolve(field)?;
-    if arena.resolve(sym)? != var
+    let (receiver, field) = single_field(arena, expr)?;
+    if receiver != var
         || matches!(var, "local" | "locals" | "input" | "param" | "var")
         || is_non_binding_dotted(var, &[field])
     {
@@ -10089,7 +10091,8 @@ fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a st
     Some(field)
 }
 
-/// A lookup of the form `[for r in local.rows : r.amount if r.id == "desk"]`.
+/// A lookup like `[for r in local.rows : r.amount if r.id == param.desk]`
+/// or its string literal equivalent.
 /// Return to normal evaluation for incomplete or ambiguous tables, misses,
 /// other projections, or insufficient budget so diagnostics retain their spans.
 fn indexed_for_expr(
@@ -10110,22 +10113,42 @@ fn indexed_for_expr(
     else {
         return None;
     };
-    let ExprKind::String(literal) = arena.get_expr(rhs)?.kind else {
-        return None;
-    };
     let var = arena.resolve(args.value_var)?;
     let key = loop_field(arena, lhs, var)?;
+    let needle = match arena.get_expr(rhs)?.kind {
+        ExprKind::String(literal) => RowNeedle::Literal(arena.resolve(literal)?),
+        ExprKind::Traversal { .. } => {
+            let ("param" | "var" | "input", name) = single_field(arena, rhs)? else {
+                return None;
+            };
+            // The loop binding takes precedence even for qualified names
+            // such as `param.r`. The iteration scope does not exist yet.
+            if name == var {
+                return None;
+            }
+            let (BoundValue::Typed(value), _) = scope.lookup_binding(name)? else {
+                return None;
+            };
+            let (Stage::Const, IrType::Bytes, Some(ConstValue::String(text))) =
+                (value.stage, value.ty, value.as_const())
+            else {
+                return None;
+            };
+            RowNeedle::Parameter(text)
+        }
+        _ => return None,
+    };
     let projection = match arena.get_expr(args.value_expr)?.kind {
         ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
         _ => Some(loop_field(arena, args.value_expr, var)?),
     };
-    // Each iteration charges the loop, equality, field, and literal.
+    // Each iteration charges the loop, equality, field and one-step lookup key.
     // The unique match adds one step for the projected field or variable.
     let budget = scope.budget?;
     let remaining = budget
         .get()
         .checked_sub(items.len().checked_mul(4)?.checked_add(1)?)?;
-    let row = cache.unique_row(items, key, arena.resolve(literal)?)?;
+    let row = cache.unique_row(items, key, needle)?;
     let value = match projection {
         Some(name) => row_field(row, name)?,
         None => row,
@@ -11144,6 +11167,7 @@ mod compound_sweep_differential_tests {
 #[cfg(test)]
 mod filtered_rows_tests {
     use super::*;
+    use RowNeedle::{Literal, Parameter};
 
     #[test]
     fn filtered_row_index_keeps_only_unique_string_keys_and_follows_clear() {
@@ -11168,24 +11192,32 @@ mod filtered_rows_tests {
         let table = rows(&["z", "é", "", "aa"]);
         for (i, name) in [(2, ""), (0, "z"), (1, "é"), (3, "aa")] {
             let row = table.get(i).expect("test row");
-            assert_eq!(cache.unique_row(&table, "id", name), Some(row));
+            assert_eq!(cache.unique_row(&table, "id", Literal(name)), Some(row));
         }
-        assert_eq!(cache.unique_row(&table, "id", "ignored"), None);
-        assert_eq!(cache.unique_row(&table, "other", "z"), None);
+        assert_eq!(cache.unique_row(&table, "id", Literal("ignored")), None);
+        assert_eq!(cache.unique_row(&table, "other", Literal("z")), None);
         let replacement = rows(&["first", "z"]);
-        assert_eq!(cache.unique_row(&replacement, "id", "z"), None);
+        assert_eq!(cache.unique_row(&replacement, "id", Literal("z")), None);
+        assert_eq!(
+            cache.unique_row(&replacement, "id", Parameter("z")),
+            replacement.last()
+        );
         cache.clear();
         assert_eq!(
-            cache.unique_row(&replacement, "id", "z"),
+            cache.unique_row(&table, "id", Parameter("z")),
+            table.first()
+        );
+        assert_eq!(
+            cache.unique_row(&replacement, "id", Literal("z")),
             replacement.last()
         );
         let duplicate = rows(&["z", "é", "z"]);
         cache.clear();
-        assert_eq!(cache.unique_row(&duplicate, "id", "z"), None);
+        assert_eq!(cache.unique_row(&duplicate, "id", Literal("z")), None);
         let mut malformed = rows(&["z", "é"]);
         malformed.push(ConstValue::Map(Vec::new()));
         cache.clear();
-        assert_eq!(cache.unique_row(&malformed, "id", "z"), None);
+        assert_eq!(cache.unique_row(&malformed, "id", Literal("z")), None);
     }
 
     #[test]
@@ -11201,6 +11233,14 @@ mod filtered_rows_tests {
                 row = [for r in local.rows : r if r.id == "desk15"]
                 missing = [for r in local.rows : r.amount if r.id == "desk20"]
                 absent = [for r in local.rows : r.other if r.id == "desk0"]
+                by_name = [for r in local.rows : r.amount if r.id == param.desk]
+                whole = [for r in local.rows : r if r.id == input.desk]
+                other = [for r in local.rows : r.amount if r.id == var.other]
+                shadowed = [for r in local.rows : r if r.id == param.r]
+                outer = [for desk in ["desk2"] : [for r in local.rows : r if r.id == param.desk]]
+                unresolved = [for r in local.rows : r if r.id == var.unknown]
+                wrong_type = [for r in local.rows : r if r.id == param.number]
+                bad_projection = [for r in local.rows : r.other if r.id == param.desk]
             }
         "#,
         )
@@ -11228,29 +11268,44 @@ mod filtered_rows_tests {
             "rows".into(),
             TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
         );
+        let string = |key: &str| {
+            TypedValue::constant(ConstValue::String(key.into()), IrType::Bytes, block.span)
+        };
+        env.inputs.insert("desk".into(), string("desk0"));
+        let params = BTreeMap::from([
+            ("desk".into(), string("desk3")),
+            ("other".into(), string("desk11")),
+            ("r".into(), string("desk5")),
+            (
+                "number".into(),
+                TypedValue::constant(ConstValue::Uint256(U256::ONE), IrType::Uint256, block.span),
+            ),
+        ]);
+        let param_cache = ConstMapIndexCache::new();
+        let root = EvalScope::from_env(&env);
+        let template = root.with_map(&params, &param_cache);
         let indexed = ConstMapIndexCache::new();
         let scan = ConstMapIndexCache::new();
         // Hold a borrow so the second cache must always use the ordinary scan.
         let _borrow = scan.inner.borrow();
-        for name in ["amount", "row", "missing", "absent"] {
-            let expr = arena.find_attr(block, name).expect("expression").value;
-            for steps in 0..=70 {
+        for &id in arena.child_attrs(block.attrs) {
+            let attr = arena.get_attr(id).expect("expression");
+            let name = arena.resolve(attr.key).expect("name");
+            for steps in 0..=75 {
                 let evaluate = |cache: &ConstMapIndexCache| {
                     let budget = core::cell::Cell::new(steps);
-                    let scope = EvalScope::from_env(&env).with_call_state(&budget, cache, cache);
+                    let scope = template.with_call_state(&budget, cache, cache);
                     let mut diags = DiagnosticEnvelope::new();
-                    let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                    let value = eval_expr_in_scope(arena, attr.value, scope, &mut diags);
                     (value, diags, budget.get())
                 };
                 assert_eq!(evaluate(&indexed), evaluate(&scan), "{name}, {steps} steps");
             }
         }
         assert!(
-            indexed
-                .inner
-                .borrow()
-                .as_ref()
-                .is_some_and(|inner| inner.row_index.is_some())
+            indexed.inner.borrow().as_ref().is_some_and(
+                |inner| inner.row_index.is_some() && inner.parameter_row_index.is_some()
+            )
         );
     }
 }
