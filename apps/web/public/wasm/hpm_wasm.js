@@ -201,6 +201,28 @@ export function init_catalog_bytes(catalog_bytes) {
         wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
     }
 }
+
+/**
+ * Queries the current analyzed document without retransmitting its source. Returns the
+ * same JSON as [`complete`], [`hover`], or [`definition`], or `undefined` on a cache miss.
+ * @param {string} kind
+ * @param {number} client_doc_version
+ * @param {number} cursor_utf16
+ * @returns {string | undefined}
+ */
+export function query_cached(kind, client_doc_version, cursor_utf16) {
+    const val2 = +client_doc_version;
+    const val3 = +cursor_utf16;
+    const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.query_cached(ptr0, len0, val2, val3);
+    let v4;
+    if (ret[0] !== 0) {
+        v4 = getStringFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    }
+    return v4;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,

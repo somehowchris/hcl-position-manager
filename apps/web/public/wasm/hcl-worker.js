@@ -15,10 +15,14 @@
 
 let initPromise = null;
 let wasmModule = null;
+let queryCached = null;
 let initResult = null;
 let cachedDocVersion = 0;
 let cachedFullResponse = null;
+let cachedSource = null;
 
+// Reject obviously oversized strings before retaining a reference. Rust enforces the byte limit.
+const MAX_SOURCE_CODE_UNITS = 2 * 1024 * 1024;
 const MAX_CATALOG_BYTES = 16 * 1024 * 1024;
 
 async function decompressCatalogBytes(buffer) {
@@ -71,8 +75,7 @@ async function instantiateWasmModule(mod, wasmGzPromise, wasmUrl) {
           status: 200,
           headers: { "Content-Type": "application/wasm" },
         });
-        await mod.default({ module_or_path: streamingResp });
-        return;
+        return await mod.default({ module_or_path: streamingResp });
       }
     } catch {
       // Fall back cleanly to raw uncompressed .wasm below.
@@ -86,14 +89,13 @@ async function instantiateWasmModule(mod, wasmGzPromise, wasmUrl) {
   const contentType = (rawResp.headers.get("content-type") || "").toLowerCase();
   if (contentType.includes("application/wasm") && typeof WebAssembly.instantiateStreaming === "function") {
     try {
-      await mod.default({ module_or_path: rawResp.clone() });
-      return;
+      return await mod.default({ module_or_path: rawResp.clone() });
     } catch {
       // Fall back to arrayBuffer instantiation if streaming fails.
     }
   }
   const wasmBytes = await rawResp.arrayBuffer();
-  await mod.default({ module_or_path: wasmBytes });
+  return mod.default({ module_or_path: wasmBytes });
 }
 
 async function ensureInitialized() {
@@ -124,7 +126,7 @@ async function ensureInitialized() {
         throw new Error("Invalid hpm_wasm.js module export");
       }
 
-      const [, catalogBuf] = await Promise.all([
+      const [exports, catalogBuf] = await Promise.all([
         instantiateWasmModule(mod, wasmGzPromise, wasmUrl),
         catalogResp.arrayBuffer(),
       ]);
@@ -144,16 +146,21 @@ async function ensureInitialized() {
       }
 
       wasmModule = mod;
+      // The wrapper and binary can be cached independently during a deploy.
+      queryCached = typeof exports?.query_cached === "function" ? mod.query_cached : null;
       initResult = parsedInit;
       cachedDocVersion = 0;
       cachedFullResponse = null;
+      cachedSource = null;
       return parsedInit;
     })().catch((err) => {
       initPromise = null;
       wasmModule = null;
+      queryCached = null;
       initResult = null;
       cachedDocVersion = 0;
       cachedFullResponse = null;
+      cachedSource = null;
       throw err;
     });
   }
@@ -286,7 +293,21 @@ self.onmessage = async (event) => {
     }
 
     if (type === "analyze") {
+      // Never pair a new source with an old version if analysis or JSON decoding throws.
+      cachedSource = null;
       const data = handleAnalyzeMessage(msg.payload);
+      const source = msg.payload?.source;
+      // TextEncoder replaces lone surrogates during analysis. The JSON API rejects them.
+      if (
+        typeof queryCached === "function" &&
+        cachedDocVersion !== 0 &&
+        data?.doc_version === cachedDocVersion &&
+        typeof source === "string" &&
+        source.length <= MAX_SOURCE_CODE_UNITS &&
+        source.isWellFormed?.()
+      ) {
+        cachedSource = source;
+      }
       self.postMessage({ id, ok: true, data });
       return;
     }
@@ -302,8 +323,18 @@ self.onmessage = async (event) => {
       return;
     }
 
-    const reqJson = JSON.stringify(msg.payload ?? {});
-    const rawRes = fn(reqJson);
+    // Only accelerate the two-field Score request. Preserve JSON validation for other shapes.
+    const req = msg.payload ?? {};
+    const cursor = req.cursor_utf16;
+    const matches =
+      cachedSource !== null &&
+      req.source === cachedSource &&
+      Number.isInteger(cursor) &&
+      cursor >= 0 &&
+      cursor <= 0xffffffff &&
+      Object.keys(req).length === 2;
+    const cached = matches ? queryCached(type, cachedDocVersion, cursor) : undefined;
+    const rawRes = cached ?? fn(JSON.stringify(req));
     const data = JSON.parse(rawRes);
     self.postMessage({ id, ok: true, data });
   } catch (err) {
