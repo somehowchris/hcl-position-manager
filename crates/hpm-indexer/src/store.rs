@@ -6311,12 +6311,16 @@ impl StagedSnapshot {
     // Repeated crashes with the same PID can occupy a whole run of low
     // sequence numbers. Scatter retries across restarts while keeping the
     // same private filename format. Exclusive creation still decides ownership.
-    fn retry_sequence(seq: u64) -> u64 {
+    fn retry_mask() -> u64 {
         use std::hash::{BuildHasher, RandomState};
         use std::sync::LazyLock;
 
         static MASK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(()) | (1 << 63));
-        seq ^ *MASK
+        *MASK
+    }
+
+    fn retry_sequence(seq: u64) -> u64 {
+        seq ^ Self::retry_mask()
     }
 
     // A crash can leave a private name occupied when a restarted writer
@@ -6404,7 +6408,9 @@ impl StagedSnapshot {
         // A crash can leave just the link name behind. Try one more exclusive
         // link before streaming another archive under the publication lock.
         let retried = link.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) && {
-            self.tmp_latest.add_extension("retry");
+            // A second crash can strand the retry too. Vary its suffix across restarts.
+            self.tmp_latest
+                .add_extension(Self::retry_mask().to_string());
             fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
         };
         if let Err(err) = fs::rename(&self.tmp_versioned, versioned_path) {
@@ -7535,8 +7541,11 @@ mod cursor_tests {
         for block_retry in [false, true] {
             let (versioned, latest, staged) = store.prepare_snapshot_write(chain, active).unwrap();
             let foreign = staged.tmp_latest.clone();
-            let retry = foreign.with_added_extension("retry");
+            let prior_retry = foreign.with_added_extension("retry");
+            let retry =
+                foreign.with_added_extension(super::StagedSnapshot::retry_mask().to_string());
             std::fs::write(&foreign, b"unrelated").unwrap();
+            std::fs::write(&prior_retry, b"earlier retry").unwrap();
             if block_retry {
                 std::fs::write(&retry, b"also unrelated").unwrap();
             }
@@ -7547,6 +7556,7 @@ mod cursor_tests {
                 .unwrap();
             drop(guard);
             assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
+            assert_eq!(std::fs::read(&prior_retry).unwrap(), b"earlier retry");
             if block_retry {
                 assert_eq!(std::fs::read(&retry).unwrap(), b"also unrelated");
             } else {
