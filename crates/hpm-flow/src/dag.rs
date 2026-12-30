@@ -122,26 +122,59 @@ pub struct ReconciliationReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Reconciles desired HCL positions against observed onchain [`ObservedPositionState`] snapshots.
+/// Keep the last observation for each requested ID. A small strategy can share a
+/// wallet with many unrelated positions, or receive many updates for just one ID.
+fn index_observations<'a>(
+    desired: &'a [DesiredPositionSpec],
+    observed: &'a [ObservedPositionState],
+) -> BTreeMap<&'a str, Option<&'a ObservedPositionState>> {
+    let mut obs_by_id = BTreeMap::new();
+    if desired.is_empty() {
+        return obs_by_id;
+    }
+
+    let mut entries = observed.iter();
+    while let Some(entry) = entries.next() {
+        obs_by_id.insert(entry.position_id.as_str(), Some(entry));
+        // Switch to requested IDs only once they would make a smaller index.
+        // Leave at least two more observations per request to amortize the rebuild.
+        if obs_by_id.len() > desired.len() && entries.len() >= desired.len().saturating_mul(2) {
+            obs_by_id = desired
+                .iter()
+                .map(|spec| {
+                    let id = spec.position_id.as_str();
+                    (id, obs_by_id.get(id).copied().flatten())
+                })
+                .collect();
+            break;
+        }
+    }
+    // Only the switch leaves entries here. Fill even previously unseen slots.
+    for entry in entries {
+        if let Some(slot) = obs_by_id.get_mut(entry.position_id.as_str()) {
+            *slot = Some(entry);
+        }
+    }
+
+    obs_by_id
+}
+
+/// Reconciles positions in desired order using the last observation for each position ID.
 ///
-/// Enforces the zero-fallback rule: missing/unavailable/stale observations emit `E6001` diagnostics
-/// and never default to zero.
+/// An absent ID yields `Create` or `NoOp`. An unusable observation (including one older than
+/// `max_stale_blocks`) emits an `E6001` diagnostic and never defaults to zero.
 #[must_use]
 pub fn reconcile_positions(
     desired: &[DesiredPositionSpec],
     observed: &[ObservedPositionState],
     max_stale_blocks: u64,
 ) -> ReconciliationReport {
-    let mut obs_by_id: BTreeMap<&str, &ObservedPositionState> = BTreeMap::new();
-    for entry in observed {
-        obs_by_id.insert(entry.position_id.as_str(), entry);
-    }
-
+    let obs_by_id = index_observations(desired, observed);
     let mut diffs = Vec::with_capacity(desired.len());
     let mut diagnostics = Vec::new();
 
     for spec in desired {
-        let Some(obs) = obs_by_id.get(spec.position_id.as_str()) else {
+        let Some(Some(obs)) = obs_by_id.get(spec.position_id.as_str()) else {
             // No prior onchain position entry exists: classify Create vs NoOp.
             let change = if spec.target_amount.is_zero() {
                 PositionChangeKind::NoOp
@@ -3261,6 +3294,72 @@ fn lift_ir_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_reconciliation_uses_the_last_observation_in_desired_order() {
+        let want = |id: &str, target: u64| DesiredPositionSpec {
+            position_id: PositionId::new(id).expect("position"),
+            chain: Chain::Base,
+            protocol: ProtocolId::Weth,
+            asset: AssetId::native(Chain::Base),
+            target_amount: U256::from(target),
+            hysteresis_amount: U256::ZERO,
+            params_hash: B256::ZERO,
+        };
+        let seen = |id: &str, amount| ObservedPositionState {
+            position_id: PositionId::new(id).expect("position"),
+            observed_amount: amount,
+            params_hash: B256::ZERO,
+        };
+        let desired = [
+            want("held", 5),
+            want("missing", 1),
+            want("early", 7),
+            want("blocked", 1),
+            want("held", 9),
+            want("late", 0),
+        ];
+        let balance = Known::Known(U256::from(7));
+        let unavailable = Known::Unavailable(hpm_domain::UnavailableReason::RpcTimeout);
+        let latest = [
+            seen("early", balance.clone()),
+            seen("held", balance.clone()),
+            seen("blocked", unavailable.clone()),
+            seen("late", balance.clone()),
+        ];
+        let expected = reconcile_positions(&desired, &latest, 0);
+        assert_eq!(
+            expected.diffs.iter().map(|d| d.change).collect::<Vec<_>>(),
+            [
+                PositionChangeKind::Decrease,
+                PositionChangeKind::Create,
+                PositionChangeKind::NoOp,
+                PositionChangeKind::Increase,
+                PositionChangeKind::Destroy,
+            ]
+        );
+        assert_eq!(expected.diagnostics.len(), 1);
+
+        // Many updates for one ID should still need just one index entry.
+        let repeated = vec![seen("held", balance.clone()); 64];
+        assert_eq!(index_observations(&desired, &repeated).len(), 1);
+
+        // Vary the gap across the switch. Preserve an early match, replace
+        // matches in both directions, and accept a late first observation.
+        for gap in [0, 12, 13, 64] {
+            let mut observed = vec![
+                seen("early", balance.clone()),
+                seen("held", unavailable.clone()),
+                seen("blocked", balance.clone()),
+            ];
+            observed.extend((0..gap).map(|i| seen(&format!("other_{i}"), Known::Known(U256::MAX))));
+            observed.extend(latest.iter().skip(1).cloned());
+            assert_eq!(reconcile_positions(&desired, &observed, 0), expected);
+            if gap == 64 {
+                assert!(index_observations(&desired, &observed).len() <= desired.len());
+            }
+        }
+    }
 
     #[test]
     fn lifting_preserves_normalized_receipt_union_and_primary_boundary() {
