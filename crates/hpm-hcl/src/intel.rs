@@ -1728,6 +1728,10 @@ pub fn build_diagnostics(
     let mut top_blocks_order: Option<TopBlocksOrder> = None;
     let mut out = Vec::with_capacity(envelope.diagnostics.len());
 
+    // Repeated calls to an imported template can report the same error
+    // at the same source location. Reuse only its root span. Severity,
+    // identity, remediations and quick fixes belong to each diagnostic.
+    let mut previous_import = None;
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
         let raw_span = diag
             .primary_span
@@ -1736,11 +1740,19 @@ pub fn build_diagnostics(
 
         let remapped_span = if raw_span.file_id == FileId(0) {
             raw_span
+        } else if let Some((span, message, mapped)) = previous_import
+            && span == raw_span
+            && message == diag.message.as_str()
+        {
+            mapped
         } else {
             let s = syms.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
             remap_diagnostic_span(raw_span, &diag.message, s)
         };
         let span_dto = mapper.span_to_dto(remapped_span);
+        if raw_span.file_id != FileId(0) {
+            previous_import = Some((raw_span, diag.message.as_str(), remapped_span));
+        }
 
         let severity = match diag.severity {
             Severity::Error => DiagnosticSeverityDto::Error,
@@ -7349,6 +7361,53 @@ call "wrap" {
             Some(("abxx", 2)),
             "equal-distance d=2 must preserve first-winner tie-breaking"
         );
+    }
+
+    #[test]
+    fn repeated_import_errors_reuse_only_the_matching_root_span() {
+        let source = r#"use "east" { template = "vault.allocate" } # 📈
+use "west" { template = "vault.allocate" }"#;
+        let mapper = Utf16Mapper::new(source);
+        let arena = parse_best_effort(source, None);
+        let remote = SourceSpan::new(FileId(1), 3, 12);
+        let local = SourceSpan::new(FileId(0), 5, 9);
+        let mut envelope = DiagnosticEnvelope::new();
+        envelope.push(Diagnostic::new(DiagCode::E2002, "missing west").with_span(remote));
+        envelope.push(
+            Diagnostic::new(DiagCode::W2005, "missing west")
+                .with_span(remote)
+                .with_help("second report")
+                .with_remediation(hpm_domain::Remediation {
+                    message: String::from("Rename"),
+                    edits: vec![hpm_domain::TextEdit {
+                        span: local,
+                        replacement: String::from("west"),
+                    }],
+                    applicability: FixApplicability::MaybeIncorrect,
+                }),
+        );
+        envelope.push(Diagnostic::new(DiagCode::E2002, "missing west").with_span(local));
+        envelope.push(Diagnostic::new(DiagCode::E2002, "missing east").with_span(remote));
+
+        let results = build_diagnostics(source, &mapper, &arena, &envelope, None, None);
+        let [east, root, first, second]: [_; 4] = results
+            .try_into()
+            .expect("each diagnostic must be preserved");
+        assert_eq!(east.span.line, 1);
+        assert_eq!(root.span, mapper.span_to_dto(local));
+        let west_start = source.find("use \"west\"").unwrap();
+        assert_eq!(
+            first.span,
+            mapper.byte_range_to_dto(west_start, source.len())
+        );
+        assert_eq!(second.span, first.span);
+        assert_eq!(first.id, "E2002:2:1:0");
+        assert_eq!(second.id, "W2005:2:1:1");
+        assert_eq!(second.severity, DiagnosticSeverityDto::Warning);
+        assert_eq!(second.help.as_deref(), Some("second report"));
+        assert_eq!(first.quick_fixes, []);
+        let fix = second.quick_fixes.first().expect("second report's fix");
+        assert_eq!(fix.edits.first().unwrap().span, root.span);
     }
 
     #[test]
