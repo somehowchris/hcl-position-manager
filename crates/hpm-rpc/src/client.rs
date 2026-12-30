@@ -4983,6 +4983,140 @@ impl ErpcClient {
             .await
     }
 
+    /// Tries one JSON-RPC array of identical small `Multicall3` reads, one per
+    /// EIP-1898 pin. The returned slots are in header order, including errors.
+    /// Returns `None` if the request cannot be batched or the gateway rejects
+    /// the whole array. The caller can then use [`Self::multicall3_pinned`].
+    pub async fn try_multicall3_pinned_batch(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
+        const METHOD: &str = "eth_call";
+        let chain = headers.first()?.chain;
+        if headers.len() < 2
+            || headers.len() > MAX_JSON_RPC_BATCH_ITEMS
+            || headers.iter().any(|h| h.chain != chain)
+            || !self.is_json_rpc_batch_supported(chain)
+            || calls.is_empty()
+            || calls.len().saturating_mul(headers.len())
+                > crate::multicall::MAX_MULTICALL_BATCH_SIZE
+            || crate::multicall::estimated_aggregate3_calldata_bytes(calls)
+                .saturating_mul(headers.len())
+                > crate::multicall::MAX_MULTICALL_CALLDATA_BYTES
+        {
+            return None;
+        }
+
+        let client = self.client_for(chain).ok()?;
+        let tx = call_transaction(MULTICALL3_ADDRESS, encode_with_suffix(calls, &[]));
+        let mut attempt = 0;
+        let waiters = loop {
+            let mut batch = client.new_batch();
+            let mut waiters = Vec::with_capacity(headers.len());
+            for header in headers {
+                waiters.push(
+                    batch
+                        .add_call::<_, AlloyBytes>(METHOD, &(&tx, header.eip1898_block_id()))
+                        .ok()?,
+                );
+            }
+            let sent = {
+                let _permit = self.rpc_semaphore.acquire().await.ok()?;
+                batch.send().await
+            };
+            let Err(error) = sent else { break waiters };
+            let detail = format_error_chain(&error);
+            let layer = RpcFailureLayer::from_alloy_error(&error);
+            let mapped = RpcError::RpcCallFailed {
+                chain,
+                method: METHOD,
+                detail,
+            }
+            .map_pinned_canonicality(chain, headers.first()?.block_hash);
+            let RpcError::RpcCallFailed { ref detail, .. } = mapped else {
+                // An unassigned whole-array canonicality failure invalidates
+                // every observation; never retry it as a batching failure.
+                return Some(
+                    headers
+                        .iter()
+                        .map(|h| {
+                            Err(RpcError::ReorgDetected {
+                                chain,
+                                expected: h.block_hash,
+                                observed: B256::ZERO,
+                            })
+                        })
+                        .collect(),
+                );
+            };
+            let delay = self.read_retry_delay(chain, METHOD, attempt, layer, detail)?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            attempt += 1;
+        };
+
+        self.collect_pinned_multicalls(headers, calls, waiters)
+            .await
+    }
+
+    async fn collect_pinned_multicalls(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+        waiters: Vec<Waiter<AlloyBytes>>,
+    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
+        let mut results = Vec::with_capacity(headers.len());
+        let mut retry = Vec::new();
+        let mut all_rejected = true;
+        for (header, waiter) in headers.iter().zip(waiters) {
+            self.telemetry.inc_multicall_chunks();
+            let result = match waiter.await {
+                Ok(raw) => {
+                    all_rejected = false;
+                    decode_aggregate3_output_bytes(&raw.0, calls.len()).inspect(|_| {
+                        self.telemetry.add_multicall_calls(calls.len());
+                    })
+                }
+                Err(error) => {
+                    let mapped = RpcError::RpcCallFailed {
+                        chain: header.chain,
+                        method: "eth_call",
+                        detail: format_error_chain(&error),
+                    }
+                    .map_pinned_canonicality(header.chain, header.block_hash);
+                    all_rejected &= is_batch_fallback_error(&mapped);
+                    if let RpcError::RpcCallFailed { ref detail, .. } = mapped
+                        && (detail
+                            .to_ascii_lowercase()
+                            .contains("missing response for request")
+                            || mapped.can_retry_pinned_read()
+                            || mapped.is_multicall_splittable()
+                            || classify_transient_transport_detail(
+                                RpcFailureLayer::from_alloy_error(&error),
+                                detail,
+                            )
+                            .is_some())
+                    {
+                        retry.push((results.len(), header));
+                    }
+                    Err(mapped)
+                }
+            };
+            results.push(result);
+        }
+        if all_rejected {
+            return None;
+        }
+        for (idx, header) in retry {
+            if let Some(slot) = results.get_mut(idx) {
+                *slot = self.multicall3_pinned(header, calls).await;
+            }
+        }
+        Some(results)
+    }
+
     /// Executes partitioned `Multicall3.aggregate3` sub-batches pinned to `header`'s EIP-1898
     /// block hash with bounded chunk concurrency (`max_concurrency.clamp(1, MAX_MULTICALL_CONCURRENCY)`),
     /// preserving exact 1:1 result ordering with `calls` and iterative halving on upstream gas or
@@ -8044,6 +8178,90 @@ mod tests {
         out.clear();
         push_balanced_multicall_splits(5, 3, 0, &mut out);
         assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
+    }
+
+    #[tokio::test]
+    async fn pinned_multicall_batch_orders_replies_and_retains_reorgs_after_a_drop() {
+        let chain = Chain::Base;
+        let dropped = AtomicBool::new(false);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let first = !dropped.swap(true, Ordering::SeqCst);
+            async move {
+                let batch = request.as_array().unwrap();
+                assert_eq!(batch.len(), 4);
+                if first {
+                    return PostResponse::DropSocket;
+                }
+                let replies = batch.iter().rev().map(|q| {
+                    assert_eq!(q.get("method"), Some(&json!("eth_call")));
+                    assert_eq!(q.pointer("/params/1/requireCanonical"), Some(&json!(true)));
+                    let block = parse_hex_block(q.pointer("/params/1/blockHash")).unwrap();
+                    let id = q.get("id").unwrap();
+                    match block {
+                        2 => unit_rpc_error(id, 3, "execution reverted"),
+                        3 => unit_rpc_error(id, -32000, "block is not canonical"),
+                        _ => {
+                            let mut encoded = String::from("0x");
+                            for value in [32, 1, 32, 1, 64, 32, block] {
+                                use core::fmt::Write as _;
+                                write!(encoded, "{value:064x}").unwrap();
+                            }
+                            unit_rpc_result(id, &Value::String(encoded))
+                        }
+                    }
+                });
+                PostResponse::Json(Value::Array(replies.collect()))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = (1_u64..=4)
+            .map(|height| super::SnapshotHeader {
+                block_hash: B256::left_padding_from(&height.to_be_bytes()),
+                block_number: height,
+                ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+            })
+            .collect::<Vec<_>>();
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let batch = client
+            .try_multicall3_pinned_batch(&headers, &calls)
+            .await
+            .unwrap();
+        let mut results = batch.into_iter();
+        assert_eq!(
+            results
+                .next()
+                .unwrap()
+                .unwrap()
+                .first()
+                .unwrap()
+                .return_data
+                .as_ref(),
+            B256::left_padding_from(&1_u64.to_be_bytes()).as_slice()
+        );
+        assert!(
+            matches!(results.next(), Some(Err(RpcError::RpcCallFailed { .. }))),
+            "revert is isolated"
+        );
+        assert!(
+            matches!(results.next(), Some(Err(RpcError::ReorgDetected { expected, .. })) if expected == B256::left_padding_from(&3_u64.to_be_bytes())),
+            "reorg belongs to its own pin"
+        );
+        assert_eq!(
+            results
+                .next()
+                .unwrap()
+                .unwrap()
+                .first()
+                .unwrap()
+                .return_data
+                .as_ref(),
+            B256::left_padding_from(&4_u64.to_be_bytes()).as_slice()
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
