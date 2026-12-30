@@ -4064,6 +4064,42 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
 }
 
 #[tokio::test]
+async fn nonce_http_413_splits_once_without_disabling_smaller_batches() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // Both halves fit, one half fits, neither fits, then a normal smaller batch.
+    for (len, limit, posts) in [(100, 50, 3), (99, 49, 53), (4, 1, 7), (48, 50, 1)] {
+        state.reset_counters();
+        state.max_batch_items.store(limit, Ordering::SeqCst);
+        let addresses: Vec<_> = (1..=len).map(numbered_address).collect();
+        let got = client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), addresses.len());
+        assert!(addresses.iter().all(|addr| got.get(addr) == Some(&42)));
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), addresses.len());
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let addresses: Vec<_> = (1..=100).map(numbered_address).collect();
+    assert!(matches!(
+        client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+}
+
+#[tokio::test]
 async fn prefetch_http_413_keeps_later_nonce_reads_batched() {
     let chain = Chain::EthereumMainnet;
     let state = Arc::new(BatchFaultServerState::new());
