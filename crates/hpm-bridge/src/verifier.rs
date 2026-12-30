@@ -1247,6 +1247,7 @@ mod arrival_verify_concurrent_tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = socket.set_nodelay(true);
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     let Some(body) = read_http_body(&mut socket).await else {
@@ -4704,6 +4705,29 @@ struct RelayTxSolverLogs {
     logs: Vec<(u64, usize, Log)>,
 }
 
+impl RelayTxSolverLogs {
+    fn refund_logs(&self, kind: AssetKind, transfer_idx: u64) -> &[(u64, usize, Log)] {
+        // Only the first solver index at or after an ERC-20 transfer could
+        // close its window. The matcher still checks both strict bounds.
+        // Equal lengths prove uniqueness after deduplication. RPC order can
+        // differ, so only use the indexed log when its rank agrees.
+        if matches!(kind, AssetKind::Erc20(_))
+            && self.logs.len() > 1
+            && self.logs.len() == self.sorted_indices.len()
+        {
+            let rank = self
+                .sorted_indices
+                .partition_point(|&idx| idx < transfer_idx);
+            if let Some(log) = self.logs.get(rank)
+                && self.sorted_indices.get(rank) == Some(&log.0)
+            {
+                return std::slice::from_ref(log);
+            }
+        }
+        &self.logs
+    }
+}
+
 type RelaySpanIndex = BTreeMap<(B256, B256, u64), RelayTxSolverLogs>;
 type RelaySpanWave = (
     [(usize, (u64, u64)); MAX_RELAY_REFUND_CONCURRENT_SPANS],
@@ -4969,7 +4993,7 @@ fn relay_tx_matches_strict_fulfillment(
         B256::ZERO
     };
     tx_logs
-        .logs
+        .refund_logs(asset.kind, transfer_log_index)
         .iter()
         .any(|(solver_idx, _, l)| match asset.kind {
             AssetKind::Native => match_relay_native_solver_call_prehashed(
@@ -6091,6 +6115,7 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = sock.set_nodelay(true);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     while let Some(body) = read_http_body(&mut sock).await {
@@ -6110,9 +6135,11 @@ mod tests {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                             resp_body.len()
                         );
-                        if sock.write_all(resp_hdr.as_bytes()).await.is_err()
-                            || sock.write_all(&resp_body).await.is_err()
-                        {
+                        let mut resp =
+                            Vec::with_capacity(resp_hdr.len().saturating_add(resp_body.len()));
+                        resp.extend_from_slice(resp_hdr.as_bytes());
+                        resp.extend_from_slice(&resp_body);
+                        if sock.write_all(&resp).await.is_err() {
                             return;
                         }
                     }
@@ -6934,6 +6961,48 @@ mod tests {
 
         srv.abort();
         Ok(())
+    }
+
+    #[test]
+    fn relay_refund_matches_unique_and_reordered_solver_windows() {
+        let amount = U256::from(23);
+        let request = det_hash(1, 1);
+        let other = det_hash(1, 2);
+        let row = |idx, seq, id| {
+            let data = make_relay_solver_log(TEST_USDC, TEST_RECIPIENT, amount, id);
+            let log = super::Log {
+                inner: alloy_primitives::Log {
+                    address: TEST_RELAY_ROUTER,
+                    data,
+                },
+                ..super::Log::default()
+            };
+            (idx, seq, log)
+        };
+        let asset = AssetId::erc20(Chain::Base, TEST_USDC);
+        let mut tx = super::RelayTxSolverLogs {
+            sorted_indices: vec![2, 5],
+            logs: vec![row(2, 0, other), row(5, 1, request)],
+        };
+        let matches = |tx: &super::RelayTxSolverLogs, idx| {
+            super::relay_tx_matches_strict_fulfillment(
+                tx,
+                idx,
+                asset,
+                TEST_RECIPIENT,
+                amount,
+                request,
+            )
+        };
+        assert_eq!(tx.refund_logs(asset.kind, 3).len(), 1);
+        for idx in 0..=6 {
+            assert_eq!(matches(&tx, idx), (3..=4).contains(&idx));
+        }
+        tx.logs.reverse();
+        assert!(matches(&tx, 3));
+        tx.logs.insert(0, row(5, 2, other));
+        assert!(matches(&tx, 3));
+        assert!(!matches(&tx, 2));
     }
 
     fn make_relay_refund_req(

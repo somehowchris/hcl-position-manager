@@ -3,9 +3,12 @@
 //! Length-prefixes every variable-width field so distinct structured inputs can never collide
 //! across boundary concatenation.
 
+use core::cell::RefCell;
 use core::fmt::{self, Write as _};
+use core::mem;
 
 use alloy_primitives::{Address, B256, U256};
+use blake3::hazmat::{ContextKey, HasherExt as _, hash_derive_key_context};
 
 /// Stack-backed `fmt::Write` scratch buffer avoiding heap allocations for short formatted values.
 struct StackFmtBuf {
@@ -41,34 +44,196 @@ impl fmt::Write for StackFmtBuf {
     }
 }
 
-/// Stack write buffer size in bytes (`512 B` = 8 BLAKE3 internal blocks) coalescing tiny
-/// canonical primitive writes before feeding [`blake3::Hasher::update`].
-const CANONICAL_BUF_CAP: usize = 512;
+/// Inline stack staging buffer size in bytes (`256 B` = 4 BLAKE3 blocks) for small structs so
+/// tiny digests avoid both large stack zero-init and thread-local pool touches.
+const INLINE_BUF_CAP: usize = 256;
+
+/// SIMD-aligned staging buffer size in bytes (`16 KiB` = 16 BLAKE3 chunks = exact 16-way AVX-512
+/// / 2× 8-way AVX2 subtree multiple), enabling full multi-chunk SIMD throughput in `blake3`.
+const LARGE_BUF_CAP: usize = 16 * 1024;
+
+/// Maximum number of `16 KiB` staging buffers retained per thread (covers concurrent multi-writer
+/// paths such as `seal.rs::compute_seal_digests` while bounding per-thread memory to 128 KiB).
+const MAX_POOLED_BUFS: usize = 8;
+
+/// Direct-mapped thread-local `ContextKey` cache slots (power of two).
+const CONTEXT_CACHE_SLOTS: usize = 64;
+const CONTEXT_CACHE_MASK: u8 = 63;
+const CONTEXT_CACHE_MAX_LEN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ContextCacheEntry {
+    hash: u64,
+    key: ContextKey,
+    bytes: [u8; CONTEXT_CACHE_MAX_LEN],
+    len: u8,
+    occupied: bool,
+}
+
+impl ContextCacheEntry {
+    const EMPTY: Self = Self {
+        hash: 0,
+        key: [0u8; 32],
+        bytes: [0u8; CONTEXT_CACHE_MAX_LEN],
+        len: 0,
+        occupied: false,
+    };
+}
+
+thread_local! {
+    static LARGE_BUF_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
+    static CONTEXT_KEY_CACHE: RefCell<Option<Box<[ContextCacheEntry]>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn hash_context_bytes(bytes: &[u8]) -> u64 {
+    let len = u64::try_from(bytes.len()).unwrap_or(0);
+    let head = bytes
+        .split_first_chunk::<8>()
+        .map_or(0u64, |(c, _)| u64::from_le_bytes(*c));
+    let tail = bytes
+        .split_last_chunk::<8>()
+        .map_or(0u64, |(_, c)| u64::from_le_bytes(*c));
+    let mid = bytes
+        .get(bytes.len() / 2..)
+        .and_then(|s| s.split_first_chunk::<4>())
+        .map_or(0u64, |(c, _)| u64::from(u32::from_le_bytes(*c)));
+    (head ^ tail.rotate_left(17) ^ mid.rotate_left(33) ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+fn resolve_context_key(context: &str) -> ContextKey {
+    let bytes = context.as_bytes();
+    if bytes.len() > CONTEXT_CACHE_MAX_LEN {
+        return hash_derive_key_context(context);
+    }
+    let hash = hash_context_bytes(bytes);
+    let [.., top] = hash.to_le_bytes();
+    let slot_idx = usize::from(top & CONTEXT_CACHE_MASK);
+
+    CONTEXT_KEY_CACHE
+        .try_with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return hash_derive_key_context(context);
+            };
+            let table = guard.get_or_insert_with(|| {
+                vec![ContextCacheEntry::EMPTY; CONTEXT_CACHE_SLOTS].into_boxed_slice()
+            });
+            if let Some(entry) = table.get_mut(slot_idx) {
+                if entry.occupied
+                    && entry.hash == hash
+                    && usize::from(entry.len) == bytes.len()
+                    && entry.bytes.get(..bytes.len()) == Some(bytes)
+                {
+                    return entry.key;
+                }
+                let key = hash_derive_key_context(context);
+                if let Some(dst) = entry.bytes.get_mut(..bytes.len()) {
+                    dst.copy_from_slice(bytes);
+                    entry.hash = hash;
+                    entry.key = key;
+                    entry.len = u8::try_from(bytes.len()).unwrap_or(0);
+                    entry.occupied = true;
+                }
+                return key;
+            }
+            hash_derive_key_context(context)
+        })
+        .unwrap_or_else(|_| hash_derive_key_context(context))
+}
+
+#[inline]
+fn acquire_large_buf() -> Box<[u8]> {
+    LARGE_BUF_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![0u8; LARGE_BUF_CAP].into_boxed_slice())
+}
+
+#[inline]
+fn release_large_buf(buf: Box<[u8]>) {
+    if buf.len() != LARGE_BUF_CAP {
+        return;
+    }
+    let _ = LARGE_BUF_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut()
+            && pool.len() < MAX_POOLED_BUFS
+        {
+            pool.push(buf);
+        }
+    });
+}
+
+#[derive(Debug)]
+struct PooledLargeBuf(Box<[u8]>);
+
+impl Drop for PooledLargeBuf {
+    #[inline]
+    fn drop(&mut self) {
+        let taken = mem::replace(&mut self.0, Box::new([]));
+        release_large_buf(taken);
+    }
+}
+
+impl Clone for PooledLargeBuf {
+    fn clone(&self) -> Self {
+        let mut copy = acquire_large_buf();
+        if let Some(dst) = copy.get_mut(..self.0.len()) {
+            dst.copy_from_slice(&self.0);
+        }
+        Self(copy)
+    }
+}
 
 /// Streaming domain-separated BLAKE3 canonical digest builder.
 #[derive(Clone, Debug)]
 pub struct CanonicalWriter {
     hasher: blake3::Hasher,
-    buf: [u8; CANONICAL_BUF_CAP],
+    inline: [u8; INLINE_BUF_CAP],
+    large: Option<PooledLargeBuf>,
     len: usize,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CanonicalWriter>();
+};
 
 impl CanonicalWriter {
     /// Creates a new domain-separated writer keyed by a unique context string
     /// (e.g. `"hpm.dev/v1/compiled-program"`).
     #[must_use]
     pub fn new(context: &str) -> Self {
+        let key = resolve_context_key(context);
         Self {
-            hasher: blake3::Hasher::new_derive_key(context),
-            buf: [0u8; CANONICAL_BUF_CAP],
+            hasher: blake3::Hasher::new_from_context_key(&key),
+            inline: [0u8; INLINE_BUF_CAP],
+            large: None,
             len: 0,
+        }
+    }
+
+    #[inline]
+    fn active_buf_mut(&mut self) -> &mut [u8] {
+        if let Some(large) = &mut self.large {
+            &mut large.0
+        } else {
+            &mut self.inline
         }
     }
 
     #[inline]
     fn flush(&mut self) {
         if self.len > 0 {
-            if let Some(filled) = self.buf.get(..self.len) {
+            let len = self.len;
+            let buf: &[u8] = if let Some(large) = &self.large {
+                &large.0
+            } else {
+                &self.inline
+            };
+            if let Some(filled) = buf.get(..len) {
                 self.hasher.update(filled);
             }
             self.len = 0;
@@ -76,9 +241,22 @@ impl CanonicalWriter {
     }
 
     #[inline]
+    fn push_array<const N: usize>(&mut self, bytes: &[u8; N]) {
+        let len = self.len;
+        let end = len.saturating_add(N);
+        if let Some(dst) = self.active_buf_mut().get_mut(len..end) {
+            dst.copy_from_slice(bytes);
+            self.len = end;
+            return;
+        }
+        self.push_raw_slow(bytes);
+    }
+
+    #[inline]
     fn push_raw(&mut self, bytes: &[u8]) {
-        if let Some(end) = self.len.checked_add(bytes.len())
-            && let Some(dst) = self.buf.get_mut(self.len..end)
+        let len = self.len;
+        if let Some(end) = len.checked_add(bytes.len())
+            && let Some(dst) = self.active_buf_mut().get_mut(len..end)
         {
             dst.copy_from_slice(bytes);
             self.len = end;
@@ -90,56 +268,96 @@ impl CanonicalWriter {
     #[cold]
     #[inline(never)]
     fn push_raw_slow(&mut self, mut bytes: &[u8]) {
-        // Fill the current 512-byte buffer to an exact 64-byte BLAKE3 block multiple whenever
-        // partially populated so `blake3::Hasher::update` avoids internal unaligned staging copies.
-        if self.len > 0 {
-            let space = CANONICAL_BUF_CAP.saturating_sub(self.len);
-            if let Some((head, tail)) = bytes.split_at_checked(space)
-                && let Some(dst) = self.buf.get_mut(self.len..CANONICAL_BUF_CAP)
-            {
-                dst.copy_from_slice(head);
-                self.hasher.update(&self.buf);
-                self.len = 0;
-                bytes = tail;
-            } else {
-                self.flush();
+        if self.large.is_none() {
+            let cur_len = self.len;
+            if cur_len == 0 && bytes.len() >= LARGE_BUF_CAP {
+                let aligned = bytes.len() & !(LARGE_BUF_CAP - 1);
+                if let Some((head, tail)) = bytes.split_at_checked(aligned) {
+                    self.hasher.update(head);
+                    bytes = tail;
+                    if let Some(dst) = self.inline.get_mut(..bytes.len()) {
+                        dst.copy_from_slice(bytes);
+                        self.len = bytes.len();
+                        return;
+                    }
+                }
             }
+            let mut large = acquire_large_buf();
+            if cur_len > 0
+                && let Some(src) = self.inline.get(..cur_len)
+                && let Some(dst) = large.get_mut(..cur_len)
+            {
+                dst.copy_from_slice(src);
+            }
+            self.large = Some(PooledLargeBuf(large));
         }
-        if bytes.len() >= CANONICAL_BUF_CAP {
-            self.hasher.update(bytes);
-        } else if let Some(dst) = self.buf.get_mut(..bytes.len()) {
-            dst.copy_from_slice(bytes);
-            self.len = bytes.len();
-        } else {
-            self.hasher.update(bytes);
+
+        if let Some(large) = &mut self.large {
+            if self.len > 0 {
+                let space = LARGE_BUF_CAP.saturating_sub(self.len);
+                if let Some((head, tail)) = bytes.split_at_checked(space)
+                    && let Some(dst) = large.0.get_mut(self.len..LARGE_BUF_CAP)
+                {
+                    dst.copy_from_slice(head);
+                    self.hasher.update(&large.0);
+                    self.len = 0;
+                    bytes = tail;
+                } else if let Some(end) = self.len.checked_add(bytes.len())
+                    && let Some(dst) = large.0.get_mut(self.len..end)
+                {
+                    dst.copy_from_slice(bytes);
+                    self.len = end;
+                    return;
+                } else {
+                    if let Some(filled) = large.0.get(..self.len) {
+                        self.hasher.update(filled);
+                    }
+                    self.len = 0;
+                }
+            }
+            if bytes.len() >= LARGE_BUF_CAP {
+                let aligned = bytes.len() & !(LARGE_BUF_CAP - 1);
+                if let Some((head, tail)) = bytes.split_at_checked(aligned) {
+                    self.hasher.update(head);
+                    bytes = tail;
+                }
+            }
+            if !bytes.is_empty() {
+                if let Some(dst) = large.0.get_mut(..bytes.len()) {
+                    dst.copy_from_slice(bytes);
+                    self.len = bytes.len();
+                } else {
+                    self.hasher.update(bytes);
+                }
+            }
         }
     }
 
     /// Writes a single byte tag.
     #[inline]
     pub fn write_u8(&mut self, v: u8) -> &mut Self {
-        self.push_raw(&[v]);
+        self.push_array(&[v]);
         self
     }
 
     /// Writes a little-endian `u16`.
     #[inline]
     pub fn write_u16(&mut self, v: u16) -> &mut Self {
-        self.push_raw(&v.to_le_bytes());
+        self.push_array(&v.to_le_bytes());
         self
     }
 
     /// Writes a little-endian `u32`.
     #[inline]
     pub fn write_u32(&mut self, v: u32) -> &mut Self {
-        self.push_raw(&v.to_le_bytes());
+        self.push_array(&v.to_le_bytes());
         self
     }
 
     /// Writes a little-endian `u64`.
     #[inline]
     pub fn write_u64(&mut self, v: u64) -> &mut Self {
-        self.push_raw(&v.to_le_bytes());
+        self.push_array(&v.to_le_bytes());
         self
     }
 
@@ -158,15 +376,26 @@ impl CanonicalWriter {
     /// Writes a little-endian `u128`.
     #[inline]
     pub fn write_u128(&mut self, v: u128) -> &mut Self {
-        self.push_raw(&v.to_le_bytes());
+        self.push_array(&v.to_le_bytes());
         self
     }
 
     /// Writes a `u64`-length-prefixed byte slice.
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> &mut Self {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        self.push_raw(&len.to_le_bytes());
+        let len_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes();
+        let len = self.len;
+        if let Some(total) = 8usize.checked_add(bytes.len())
+            && let Some(end) = len.checked_add(total)
+            && let Some(dst) = self.active_buf_mut().get_mut(len..end)
+            && let Some((head, tail)) = dst.split_at_mut_checked(8)
+        {
+            head.copy_from_slice(&len_bytes);
+            tail.copy_from_slice(bytes);
+            self.len = end;
+            return self;
+        }
+        self.push_raw(&len_bytes);
         self.push_raw(bytes);
         self
     }
@@ -209,21 +438,21 @@ impl CanonicalWriter {
     /// Writes a fixed 32-byte digest.
     #[inline]
     pub fn write_b256(&mut self, v: B256) -> &mut Self {
-        self.push_raw(v.as_slice());
+        self.push_array(&v.0);
         self
     }
 
     /// Writes a fixed 20-byte EVM address.
     #[inline]
     pub fn write_address(&mut self, v: Address) -> &mut Self {
-        self.push_raw(v.as_slice());
+        self.push_array(&v.0.0);
         self
     }
 
     /// Writes a fixed 32-byte big-endian `U256`.
     #[inline]
     pub fn write_u256(&mut self, v: U256) -> &mut Self {
-        self.push_raw(&v.to_be_bytes::<32>());
+        self.push_array(&v.to_be_bytes::<32>());
         self
     }
 
@@ -239,7 +468,7 @@ impl CanonicalWriter {
 mod tests {
     use alloy_primitives::{Address, B256, U256, address};
 
-    use super::{CANONICAL_BUF_CAP, CanonicalWriter};
+    use super::{CanonicalWriter, INLINE_BUF_CAP, LARGE_BUF_CAP};
     use crate::{AssetId, Chain};
 
     #[test]
@@ -325,18 +554,45 @@ mod tests {
             "empty CanonicalWriter must match direct blake3"
         );
 
-        // 2. Exact 512B buffer boundaries across prefix fills and large slices (>= 512B).
-        for prefix_len in [0usize, 1, 7, 63, 64, 503, 504, 510, 511, 512, 513] {
-            for payload_len in [0usize, 1, 8, 64, 503, 511, 512, 513, 1024, 1537] {
+        // 2. Exact inline (256 B) and SIMD-aligned (16 KiB) buffer boundaries across prefix fills
+        //    and large slices.
+        for prefix_len in [
+            0usize,
+            1,
+            7,
+            63,
+            64,
+            INLINE_BUF_CAP - 9,
+            INLINE_BUF_CAP - 8,
+            INLINE_BUF_CAP - 1,
+            INLINE_BUF_CAP,
+            INLINE_BUF_CAP + 1,
+            512,
+            LARGE_BUF_CAP - 8,
+            LARGE_BUF_CAP,
+            LARGE_BUF_CAP + 17,
+        ] {
+            for payload_len in [
+                0usize,
+                1,
+                8,
+                64,
+                INLINE_BUF_CAP - 1,
+                INLINE_BUF_CAP,
+                INLINE_BUF_CAP + 1,
+                1024,
+                LARGE_BUF_CAP - 1,
+                LARGE_BUF_CAP,
+                LARGE_BUF_CAP + 37,
+                LARGE_BUF_CAP * 2 + 13,
+            ] {
                 let prefix = vec![0xA5u8; prefix_len];
                 let payload = (0..payload_len)
                     .map(|i| u8::try_from(i % 251).expect("mod 251 fits u8"))
                     .collect::<Vec<u8>>();
 
                 let mut writer = CanonicalWriter::new(ctx);
-                for &b in &prefix {
-                    writer.write_u8(b);
-                }
+                writer.push_raw(&prefix);
                 writer.write_bytes(&payload);
                 writer.write_u64(0x0123_4567_89AB_CDEF);
 
@@ -350,13 +606,23 @@ mod tests {
                 assert_eq!(
                     writer.finalize(),
                     B256::from(*direct.finalize().as_bytes()),
-                    "boundary mismatch for prefix_len={prefix_len}, payload_len={payload_len} (cap={CANONICAL_BUF_CAP})"
+                    "boundary mismatch for prefix_len={prefix_len}, payload_len={payload_len}"
                 );
             }
         }
 
-        // 3. Mid-stream Clone preserves buffered bytes independently across diverging writes.
-        for pre_bytes in [0usize, 37, 511, 512, 520] {
+        // 3. Mid-stream Clone preserves buffered bytes independently across both Inline and Large
+        //    staging states and across the 256 B / 16 KiB transitions.
+        for pre_bytes in [
+            0usize,
+            37,
+            INLINE_BUF_CAP - 1,
+            INLINE_BUF_CAP,
+            INLINE_BUF_CAP + 17,
+            LARGE_BUF_CAP - 1,
+            LARGE_BUF_CAP,
+            LARGE_BUF_CAP + 33,
+        ] {
             let mut base = CanonicalWriter::new(ctx);
             let mut direct_a = blake3::Hasher::new_derive_key(ctx);
             let mut direct_b = blake3::Hasher::new_derive_key(ctx);
@@ -384,6 +650,40 @@ mod tests {
                 B256::from(*direct_b.finalize().as_bytes()),
                 "cloned writer after mid-stream clone mismatch (pre_bytes={pre_bytes})"
             );
+        }
+    }
+
+    #[test]
+    fn pooled_staging_handles_long_context_and_concurrent_writers() {
+        // Long context strings (> 64 B) bypass the TLS context cache and match direct blake3.
+        let long_ctx =
+            "hpm.dev/v2/extra-long-domain-separation-context-string-exceeding-sixty-four-bytes";
+        assert!(long_ctx.len() > super::CONTEXT_CACHE_MAX_LEN);
+        let mut long_w = CanonicalWriter::new(long_ctx);
+        long_w.write_str("payload");
+        let mut long_direct = blake3::Hasher::new_derive_key(long_ctx);
+        long_direct.update(&7u64.to_le_bytes());
+        long_direct.update(b"payload");
+        assert_eq!(
+            long_w.finalize(),
+            B256::from(*long_direct.finalize().as_bytes())
+        );
+
+        // Concurrent simultaneous writers (> MAX_POOLED_BUFS) work cleanly without aliasing.
+        let mut writers: Vec<(CanonicalWriter, blake3::Hasher)> = (0..12u32)
+            .map(|idx| {
+                let c = format!("hpm.dev/test/concurrent/{idx}");
+                (CanonicalWriter::new(&c), blake3::Hasher::new_derive_key(&c))
+            })
+            .collect();
+        for (idx, (w, d)) in writers.iter_mut().enumerate() {
+            let chunk = vec![u8::try_from(idx + 1).expect("fits u8"); 20_000];
+            w.write_bytes(&chunk);
+            d.update(&20_000u64.to_le_bytes());
+            d.update(&chunk);
+        }
+        for (w, d) in writers {
+            assert_eq!(w.finalize(), B256::from(*d.finalize().as_bytes()));
         }
     }
 

@@ -3476,6 +3476,41 @@ impl ResolvedTokenEntry {
     }
 }
 
+/// Non-indexed gas-pool choices for the portfolio's base currency. All prefixes
+/// price gas against the same immutable snapshot, independently of their swaps.
+/// Only the chosen pool IDs (including misses) are shared, never quotes.
+#[derive(Debug)]
+pub(super) struct PortfolioGasPools<'a> {
+    snapshot: &'a PoolSnapshot,
+    selection: std::sync::OnceLock<BasePoolSelection>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BasePoolSelection {
+    token: TokenId,
+    native: Option<(TokenId, PoolId)>,
+    wrapped: Option<(TokenId, PoolId)>,
+}
+
+impl<'a> PortfolioGasPools<'a> {
+    pub(super) const fn new(snapshot: &'a PoolSnapshot) -> Self {
+        Self {
+            snapshot,
+            selection: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) const fn snapshot(&self) -> &'a PoolSnapshot {
+        self.snapshot
+    }
+
+    pub(super) fn pricer(&self) -> ResolvedGasPricer<'_> {
+        let mut pricer = ResolvedGasPricer::new(self.snapshot);
+        pricer.portfolio = Some(self);
+        pricer
+    }
+}
+
 /// Per-trade gas conversion cache (zero cross-request state; stack-resident for <= 16 distinct
 /// tokens with compact zero-eviction hash overflow for wide multi-hop Stage-1 screening).
 ///
@@ -3484,6 +3519,7 @@ impl ResolvedTokenEntry {
 /// native/WETH-incident pools on every Stage-1 edge and Stage-3 candidate.
 #[derive(Debug)]
 pub(crate) struct ResolvedGasPricer<'a> {
+    portfolio: Option<&'a PortfolioGasPools<'a>>,
     snapshot: &'a PoolSnapshot,
     native_tid: Option<TokenId>,
     /// Native token ID only when it has at least one incident pool in `snapshot`.
@@ -3525,6 +3561,7 @@ impl<'a> ResolvedGasPricer<'a> {
         });
         Self {
             snapshot,
+            portfolio: None,
             native_tid,
             native_pool_source,
             wrapped_pool_source,
@@ -3787,7 +3824,7 @@ impl<'a> ResolvedGasPricer<'a> {
         if self.wrapped_addr == Some(meta.address.to_address()) && meta.decimals == 18 {
             return (CompactGasRate::Identity, Ok(total_wei));
         }
-        let native_pool = self.native_pool_source.and_then(|source| {
+        let select = |source| {
             select_deepest_verified_gas_pool_with_index(
                 self.snapshot,
                 graph_index,
@@ -3795,17 +3832,25 @@ impl<'a> ResolvedGasPricer<'a> {
                 target_token,
             )
             .map(|pool| (source, pool))
-        });
-        let wrapped_pool = self.wrapped_pool_source.and_then(|source| {
-            select_deepest_verified_gas_pool_with_index(
-                self.snapshot,
-                graph_index,
-                source,
-                target_token,
-            )
-            .map(|pool| (source, pool))
-        });
-        match (native_pool, wrapped_pool) {
+        };
+        let resolve = || BasePoolSelection {
+            token: target_token,
+            native: self.native_pool_source.and_then(select),
+            wrapped: self.wrapped_pool_source.and_then(select),
+        };
+        let choice = if graph_index.is_none()
+            && self
+                .base_token_cache
+                .is_some_and(|(_, id)| id == Some(target_token))
+            && let Some(portfolio) = self.portfolio
+            && let cached = portfolio.selection.get_or_init(resolve)
+            && cached.token == target_token
+        {
+            *cached
+        } else {
+            resolve()
+        };
+        match (choice.native, choice.wrapped) {
             (None, None) => (
                 CompactGasRate::HintOnly,
                 wei_to_token_via_hints(
@@ -4448,6 +4493,48 @@ mod gas_pool_stack_bitset_tests {
             snapshot.uni_v2.fee_bps.push(30);
         }
         snapshot
+    }
+
+    #[test]
+    fn portfolio_base_pool_matches_independent_trades_including_misses() {
+        let native = TokenId(0);
+        let base = TokenId(1);
+        let output = TokenId(2);
+        for available in [true, false] {
+            let mut snap = make_gas_test_snapshot(
+                &[
+                    (native, base, 2_000_000_000_000_000_000, available, true),
+                    (native, base, 5_000_000_000_000_000_000, false, true),
+                    (native, output, 9_000_000_000_000_000_000, true, true),
+                ],
+                3,
+            );
+            snap.tokens.first_mut().expect("native token").custody_kind = CustodyKind::Native;
+            let currency = AssetId::erc20(
+                Chain::Base,
+                snap.token_meta(base)
+                    .expect("base token")
+                    .address
+                    .to_address(),
+            );
+            let ctx = GasContext::new(10, None, currency, output);
+            let pools = PortfolioGasPools::new(&snap);
+            assert!(pools.selection.get().is_none());
+            for fee in [1, 1_000_000_000_000_000_u64, u64::MAX] {
+                let wei = U256::from(fee);
+                let expected = ResolvedGasPricer::new(&snap)
+                    .price_fee(ctx, wei)
+                    .expect("independent quote");
+                assert_eq!(
+                    pools.pricer().price_fee(ctx, wei).expect("portfolio quote"),
+                    expected
+                );
+                let cached = pools.selection.get().expect("cached base selection");
+                assert_eq!(cached.token, base);
+                assert_eq!(cached.native, available.then_some((native, PoolId(0))));
+                assert_eq!(cached.wrapped, None);
+            }
+        }
     }
 
     #[test]

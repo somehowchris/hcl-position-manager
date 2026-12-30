@@ -79,7 +79,9 @@ struct WindowedSync<'s> {
     working: PoolSnapshot,
     lookup: PoolAddressLookup,
     refresh_meta: HashMap<super::Address, PoolRefreshMeta>,
+    /// Logs of the blocks that are still to be applied.
     logs_by_block: BTreeMap<u64, Vec<Log>>,
+    logs_processed: usize,
 }
 
 impl DeltaSyncEngine<'_> {
@@ -158,6 +160,7 @@ impl DeltaSyncEngine<'_> {
             lookup,
             refresh_meta,
             logs_by_block,
+            logs_processed: 0,
         };
         let plan = self.window_plan();
         let cadence = plan.blocks;
@@ -218,11 +221,6 @@ impl DeltaSyncEngine<'_> {
         }
 
         self.save_lost_pendle_routers(chain, &sync.working, &sync.refresh_meta)?;
-        let logs_processed = headers
-            .iter()
-            .filter_map(|header| sync.logs_by_block.get(&header.block_number))
-            .map(Vec::len)
-            .sum();
         let snapshot = self
             .store
             .set_active_snapshot_in_memory(chain, sync.working)?;
@@ -231,7 +229,7 @@ impl DeltaSyncEngine<'_> {
             synced_from_block,
             synced_to_block: snapshot.header.block_number,
             blocks_applied,
-            logs_processed,
+            logs_processed: sync.logs_processed,
             uni_v2_updates: counts.uni_v2,
             clmm_updates: counts.clmm,
             auxiliary_pool_updates: counts.auxiliary,
@@ -451,15 +449,15 @@ impl DeltaSyncEngine<'_> {
             .iter()
             .map(|watch| watch.address)
             .collect();
-        let (floors, creations) = self
+        let scan = self
             .store
-            .load_watermarks_and_creations_after_min(sync.chain, &factories)?;
-        let mut seed_index = SnapshotSeedIndex::with_query_hint(creations.len());
-        let creations = group_creations_by_factory(&creations);
+            .load_factory_watermark_scan(sync.chain, &factories)?;
+        let mut seed_index = SnapshotSeedIndex::with_query_hint(scan.scanned_rows);
+        let creations = group_creations_by_factory(&scan.creations);
         let end_block = sync.working.header.block_number;
         let mut updates = Vec::with_capacity(factories.len());
         for factory in factories {
-            let floor = floors.get(&factory).copied().unwrap_or(0);
+            let floor = scan.watermarks.get(&factory).copied().unwrap_or(0);
             let events = creations.get(&factory).map_or(&[][..], Vec::as_slice);
             let mut reached = floor;
             let mut advance = |block: u64| -> Result<(), IndexerError> {
@@ -549,6 +547,10 @@ fn apply_window_block(
     let working = &mut sync.working;
     let (delta, mut aux, mut creations) = build_block_delta(working, &sync.lookup, header, logs)?;
     let counts = apply_block(working, header, &delta, &mut aux, refreshed)?;
+    // No later step reads the logs of an applied block: hydration adds logs to later blocks only.
+    if let Some(logs) = sync.logs_by_block.remove(&header.block_number) {
+        sync.logs_processed = sync.logs_processed.saturating_add(logs.len());
+    }
 
     pending.creations.append(&mut creations);
     pending.entries.push((

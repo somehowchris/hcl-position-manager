@@ -322,7 +322,9 @@ async function isClientRscNavigation(): Promise<boolean> {
   }
 }
 
-export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewPayload> | null> {
+export async function loadInitialLatestReview(
+  mode: "full" | "desk-preview" = "full",
+): Promise<ApiResult<LatestReviewPayload> | null> {
   if (await isClientRscNavigation()) {
     return null;
   }
@@ -351,7 +353,7 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
     return {
       ok: true,
       source: "live",
-      data: normalizeLatestReviewResponse({ ...res.body, source: "live" }),
+      data: normalizeLatestReviewResponse({ ...res.body, source: "live" }, mode),
     };
   }
 
@@ -360,7 +362,7 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
     return {
       ok: true,
       source: "demo",
-      data: demoReview,
+      data: mode === "full" ? demoReview : { ...demoReview, railDag: null },
     };
   }
 

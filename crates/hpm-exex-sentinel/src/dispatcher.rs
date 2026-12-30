@@ -2072,6 +2072,159 @@ pub struct Tier0UnsignedWebhookPayload {
     pub expires_at_unix_secs: u64,
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const DEC_PAIRS: [[u8; 2]; 100] = [
+    *b"00", *b"01", *b"02", *b"03", *b"04", *b"05", *b"06", *b"07", *b"08", *b"09", *b"10", *b"11",
+    *b"12", *b"13", *b"14", *b"15", *b"16", *b"17", *b"18", *b"19", *b"20", *b"21", *b"22", *b"23",
+    *b"24", *b"25", *b"26", *b"27", *b"28", *b"29", *b"30", *b"31", *b"32", *b"33", *b"34", *b"35",
+    *b"36", *b"37", *b"38", *b"39", *b"40", *b"41", *b"42", *b"43", *b"44", *b"45", *b"46", *b"47",
+    *b"48", *b"49", *b"50", *b"51", *b"52", *b"53", *b"54", *b"55", *b"56", *b"57", *b"58", *b"59",
+    *b"60", *b"61", *b"62", *b"63", *b"64", *b"65", *b"66", *b"67", *b"68", *b"69", *b"70", *b"71",
+    *b"72", *b"73", *b"74", *b"75", *b"76", *b"77", *b"78", *b"79", *b"80", *b"81", *b"82", *b"83",
+    *b"84", *b"85", *b"86", *b"87", *b"88", *b"89", *b"90", *b"91", *b"92", *b"93", *b"94", *b"95",
+    *b"96", *b"97", *b"98", *b"99",
+];
+
+#[inline]
+fn push_u64_decimal(out: &mut String, mut value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while value >= 100 {
+        let rem = usize::try_from(value % 100).unwrap_or(0);
+        value /= 100;
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(pair)) =
+            (buf.get_mut(pos..pos.saturating_add(2)), DEC_PAIRS.get(rem))
+        {
+            dst.copy_from_slice(pair);
+        }
+    }
+    if value >= 10 {
+        let rem = usize::try_from(value).unwrap_or(0);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(pair)) =
+            (buf.get_mut(pos..pos.saturating_add(2)), DEC_PAIRS.get(rem))
+        {
+            dst.copy_from_slice(pair);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(u8::try_from(value).unwrap_or(0));
+        }
+    }
+    if let Some(slice) = buf.get(pos..)
+        && let Ok(digits) = core::str::from_utf8(slice)
+    {
+        out.push_str(digits);
+    }
+}
+
+#[inline]
+const fn json_word_needs_escape(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SPACE: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+    let has_ctrl = word.wrapping_sub(SPACE) & !word & HI;
+    let xq = word ^ QUOTE;
+    let has_quote = xq.wrapping_sub(LO) & !xq & HI;
+    let xb = word ^ BACKSLASH;
+    let has_backslash = xb.wrapping_sub(LO) & !xb & HI;
+    (has_ctrl | has_quote | has_backslash) != 0
+}
+
+#[inline]
+const fn json_byte_needs_escape(byte: u8) -> bool {
+    byte < 0x20 || byte == b'"' || byte == b'\\'
+}
+
+#[inline]
+fn first_json_escape_offset(bytes: &[u8]) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        if json_word_needs_escape(u64::from_ne_bytes(*chunk)) {
+            for (lane, &byte) in chunk.iter().enumerate() {
+                if json_byte_needs_escape(byte) {
+                    return Some(chunk_idx.saturating_mul(8).saturating_add(lane));
+                }
+            }
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    for (lane, &byte) in tail.iter().enumerate() {
+        if json_byte_needs_escape(byte) {
+            return Some(base.saturating_add(lane));
+        }
+    }
+    None
+}
+
+fn push_json_escaped_byte(out: &mut String, byte: u8) {
+    match byte {
+        b'"' => out.push_str("\\\""),
+        b'\\' => out.push_str("\\\\"),
+        0x08 => out.push_str("\\b"),
+        0x09 => out.push_str("\\t"),
+        0x0a => out.push_str("\\n"),
+        0x0c => out.push_str("\\f"),
+        0x0d => out.push_str("\\r"),
+        _ => {
+            out.push('\\');
+            out.push('u');
+            out.push('0');
+            out.push('0');
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0f);
+            if let (Some(&h), Some(&l)) = (HEX_LOWER.get(hi), HEX_LOWER.get(lo)) {
+                out.push(char::from(h));
+                out.push(char::from(l));
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let Some(first_esc) = first_json_escape_offset(bytes) else {
+        out.push_str(s);
+        out.push('"');
+        return;
+    };
+    let mut cursor = 0usize;
+    let mut esc_pos = first_esc;
+    loop {
+        if let Some(clean) = s.get(cursor..esc_pos) {
+            out.push_str(clean);
+        }
+        if let Some(&byte) = bytes.get(esc_pos) {
+            push_json_escaped_byte(out, byte);
+        }
+        cursor = esc_pos.saturating_add(1);
+        let Some(rest) = bytes.get(cursor..) else {
+            break;
+        };
+        if let Some(rel) = first_json_escape_offset(rest) {
+            esc_pos = cursor.saturating_add(rel);
+        } else {
+            if let Some(tail) = s.get(cursor..) {
+                out.push_str(tail);
+            }
+            break;
+        }
+    }
+    out.push('"');
+}
+
 impl Tier0UnsignedWebhookPayload {
     /// Builds a deterministic zero-custody unsigned Tier-0 payload from trigger parameters.
     #[must_use]
@@ -2098,15 +2251,75 @@ impl Tier0UnsignedWebhookPayload {
         }
     }
 
+    fn release_heap_buffers(&mut self) {
+        self.canonical_block_hash = String::new();
+        self.policy_label = String::new();
+        self.policy_id = String::new();
+        self.holder = String::new();
+        self.position_key = String::new();
+        self.exit_plan_digest = String::new();
+        self.trigger_evidence_blake3 = String::new();
+        self.threat_tx_hash = None;
+        self.c_bribe_max_wei = String::new();
+    }
+
     /// Serializes this payload to deterministic canonical JSON bytes.
     ///
     /// # Errors
     ///
     /// Returns [`SentinelError::WalOrCheckpoint`] if JSON serialization fails.
     pub fn to_json_string(&self) -> Result<String, SentinelError> {
-        serde_json::to_string(self).map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("serialize Tier-0 payload: {err}"))
-        })
+        // 258 static JSON key/punctuation bytes + 16 mandatory quote bytes + up to 85 decimal
+        // digits across the five integer fields (4 * u64 + u16).
+        const BASE_CAPACITY: usize = 359;
+        let threat_len = self
+            .threat_tx_hash
+            .as_ref()
+            .map_or(4, |tx| tx.len().saturating_add(2));
+        let cap = BASE_CAPACITY
+            .saturating_add(self.canonical_block_hash.len())
+            .saturating_add(self.policy_label.len())
+            .saturating_add(self.policy_id.len())
+            .saturating_add(self.holder.len())
+            .saturating_add(self.position_key.len())
+            .saturating_add(self.exit_plan_digest.len())
+            .saturating_add(self.trigger_evidence_blake3.len())
+            .saturating_add(threat_len)
+            .saturating_add(self.c_bribe_max_wei.len());
+        let mut out = String::with_capacity(cap);
+        out.push_str("{\"intent_seq\":");
+        push_u64_decimal(&mut out, self.intent_seq);
+        out.push_str(",\"chain_id\":");
+        push_u64_decimal(&mut out, self.chain_id);
+        out.push_str(",\"canonical_block_number\":");
+        push_u64_decimal(&mut out, self.canonical_block_number);
+        out.push_str(",\"canonical_block_hash\":");
+        push_json_string(&mut out, &self.canonical_block_hash);
+        out.push_str(",\"policy_label\":");
+        push_json_string(&mut out, &self.policy_label);
+        out.push_str(",\"policy_id\":");
+        push_json_string(&mut out, &self.policy_id);
+        out.push_str(",\"holder\":");
+        push_json_string(&mut out, &self.holder);
+        out.push_str(",\"position_key\":");
+        push_json_string(&mut out, &self.position_key);
+        out.push_str(",\"exit_plan_digest\":");
+        push_json_string(&mut out, &self.exit_plan_digest);
+        out.push_str(",\"trigger_evidence_blake3\":");
+        push_json_string(&mut out, &self.trigger_evidence_blake3);
+        out.push_str(",\"threat_tx_hash\":");
+        match &self.threat_tx_hash {
+            Some(tx_hash) => push_json_string(&mut out, tx_hash),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"unwind_pct_bps\":");
+        push_u64_decimal(&mut out, u64::from(self.unwind_pct_bps));
+        out.push_str(",\"c_bribe_max_wei\":");
+        push_json_string(&mut out, &self.c_bribe_max_wei);
+        out.push_str(",\"expires_at_unix_secs\":");
+        push_u64_decimal(&mut out, self.expires_at_unix_secs);
+        out.push('}');
+        Ok(out)
     }
 }
 
@@ -2118,6 +2331,7 @@ pub const DEFAULT_MAX_RETAINED_TIER0_INTENTS: usize = 1_024;
 #[derive(Clone, Debug)]
 pub struct Tier0IntentSink {
     emitted: Vec<Tier0UnsignedWebhookPayload>,
+    head: usize,
     max_retained: usize,
     evicted_count: u64,
 }
@@ -2141,6 +2355,7 @@ impl Tier0IntentSink {
     pub const fn with_max_retained(max_retained: usize) -> Self {
         Self {
             emitted: Vec::new(),
+            head: 0,
             max_retained: if max_retained == 0 { 1 } else { max_retained },
             evicted_count: 0,
         }
@@ -2161,12 +2376,23 @@ impl Tier0IntentSink {
     /// Records an unsigned Tier-0 webhook payload, evicting the oldest retained entry if full.
     pub fn emit(&mut self, payload: Tier0UnsignedWebhookPayload) {
         let cap = self.max_retained.max(1);
-        if self.emitted.len() >= cap {
-            let drop_count = self.emitted.len().saturating_add(1).saturating_sub(cap);
-            let _ = self.emitted.drain(..drop_count);
+        let retained = self.emitted.len().saturating_sub(self.head);
+        if retained >= cap {
+            let drop_count = retained.saturating_add(1).saturating_sub(cap);
+            let new_head = self.head.saturating_add(drop_count).min(self.emitted.len());
+            if let Some(evicted_slice) = self.emitted.get_mut(self.head..new_head) {
+                for stale in evicted_slice {
+                    stale.release_heap_buffers();
+                }
+            }
+            self.head = new_head;
             self.evicted_count = self
                 .evicted_count
                 .saturating_add(u64::try_from(drop_count).unwrap_or(u64::MAX));
+            if self.head >= cap {
+                let _ = self.emitted.drain(..self.head);
+                self.head = 0;
+            }
         }
         self.emitted.push(payload);
     }
@@ -2174,12 +2400,23 @@ impl Tier0IntentSink {
     /// Returns all retained emitted unsigned payloads in chronological order.
     #[must_use]
     pub fn emitted(&self) -> &[Tier0UnsignedWebhookPayload] {
-        &self.emitted
+        self.emitted.get(self.head..).unwrap_or(&[])
     }
 
     /// Drains all buffered unsigned payloads.
     pub fn drain(&mut self) -> Vec<Tier0UnsignedWebhookPayload> {
-        core::mem::take(&mut self.emitted)
+        let head = self.head;
+        self.head = 0;
+        if head == 0 {
+            return core::mem::take(&mut self.emitted);
+        }
+        if head >= self.emitted.len() {
+            self.emitted.clear();
+            return Vec::new();
+        }
+        let retained = self.emitted.split_off(head);
+        self.emitted.clear();
+        retained
     }
 }
 
@@ -3397,5 +3634,203 @@ mod tests {
         let drained = sink.drain();
         assert_eq!(drained.len(), 4);
         assert_eq!(sink.emitted().len(), 0);
+    }
+
+    #[test]
+    fn tier0_payload_json_and_from_params_match_serde_reference_byte_for_byte() {
+        let pin = sample_pin();
+        let bribe_cases = [
+            0u128,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000_000_000_000_000_000,
+            u128::MAX,
+        ];
+        for (idx, &bribe) in bribe_cases.iter().enumerate() {
+            let params = TriggerIntentBuildParams {
+                intent_seq: if idx == 0 {
+                    0
+                } else if idx == 1 {
+                    u64::MAX
+                } else {
+                    u64::try_from(idx).unwrap_or(0).saturating_mul(9_876_543)
+                },
+                overlay_pin: pin,
+                policy_id: B256::repeat_byte(u8::try_from(idx.wrapping_mul(17)).unwrap_or(0)),
+                holder: address!("0x1111111111111111111111111111111111111111"),
+                position_key: B256::repeat_byte(0xab),
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+                trigger_evidence_blake3: B256::repeat_byte(0x0f),
+                threat_tx_hash: idx.is_multiple_of(2).then_some(B256::repeat_byte(0xf0)),
+                exit_plan_digest: B256::repeat_byte(0x5a),
+                unwind_pct_bps: if idx == 0 {
+                    0
+                } else if idx == 1 {
+                    u16::MAX
+                } else {
+                    10_000
+                },
+                c_bribe_max_wei: bribe,
+                bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+                replacement_uuid: None,
+                now_unix_secs: if idx == 1 { u64::MAX } else { 1_793_901_700 },
+            };
+            let payload = Tier0UnsignedWebhookPayload::from_params("prod-policy", &params, 30);
+            assert_eq!(
+                payload.canonical_block_hash,
+                format!("{:#x}", params.overlay_pin.canonical_block_hash)
+            );
+            assert_eq!(payload.policy_id, format!("{:#x}", params.policy_id));
+            assert_eq!(payload.position_key, format!("{:#x}", params.position_key));
+            assert_eq!(
+                payload.exit_plan_digest,
+                format!("{:#x}", params.exit_plan_digest)
+            );
+            assert_eq!(
+                payload.trigger_evidence_blake3,
+                format!("{:#x}", params.trigger_evidence_blake3)
+            );
+            assert_eq!(
+                payload.threat_tx_hash,
+                params.threat_tx_hash.map(|h| format!("{h:#x}"))
+            );
+            assert_eq!(payload.c_bribe_max_wei, bribe.to_string());
+
+            let fast = payload.to_json_string().expect("fast json");
+            let expected = serde_json::to_string(&payload).expect("serde reference");
+            assert_eq!(fast, expected);
+        }
+    }
+
+    #[test]
+    fn tier0_payload_json_escapes_control_bytes_utf8_and_swar_boundaries() {
+        let pin = sample_pin();
+        // Exhaustive RFC 8259 control bytes (0x00..=0x1f), DEL (0x7f), quotes, backslashes,
+        // multi-byte UTF-8, and SWAR 8-byte lane boundaries (0..=24).
+        let mut all_ctrl = String::new();
+        for code in 0u8..=0x25 {
+            all_ctrl.push(char::from(code));
+        }
+        all_ctrl.push('\\');
+        all_ctrl.push(char::from(0x7f));
+        all_ctrl.push_str("café-λ-🚀-\u{2028}-\u{2029}");
+
+        let base_params = TriggerIntentBuildParams {
+            intent_seq: 42,
+            overlay_pin: pin,
+            policy_id: B256::repeat_byte(0x12),
+            holder: address!("0x1111111111111111111111111111111111111111"),
+            position_key: B256::repeat_byte(0x34),
+            confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+            custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+            trigger_evidence_blake3: B256::repeat_byte(0x56),
+            threat_tx_hash: Some(B256::repeat_byte(0x78)),
+            exit_plan_digest: B256::repeat_byte(0x9a),
+            unwind_pct_bps: 7_500,
+            c_bribe_max_wei: 123_456_789,
+            bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+            replacement_uuid: None,
+            now_unix_secs: 1_793_901_700,
+        };
+        let mut special = Tier0UnsignedWebhookPayload::from_params(&all_ctrl, &base_params, 15);
+        special.threat_tx_hash = Some(format!("\"quoted\\{all_ctrl}\""));
+        assert_eq!(
+            special.to_json_string().expect("special fast json"),
+            serde_json::to_string(&special).expect("special serde reference")
+        );
+
+        for pad_len in 0usize..=24 {
+            for esc_char in [
+                '"',
+                '\\',
+                '\n',
+                '\r',
+                '\t',
+                char::from(0x00),
+                char::from(0x08),
+                char::from(0x0c),
+                char::from(0x1f),
+            ] {
+                let mut label = "a".repeat(pad_len);
+                label.push(esc_char);
+                label.push_str("tail0123456789");
+                let p = Tier0UnsignedWebhookPayload::from_params(&label, &base_params, 15);
+                assert_eq!(
+                    p.to_json_string().expect("boundary fast json"),
+                    serde_json::to_string(&p).expect("boundary serde reference")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier0_intent_sink_sliding_window_compaction_clone_and_drain_parity() {
+        let pin = sample_pin();
+        let make_payload = |seq: u64| {
+            let params = TriggerIntentBuildParams {
+                intent_seq: seq,
+                overlay_pin: pin,
+                policy_id: B256::repeat_byte(0xaa),
+                holder: address!("0x1111111111111111111111111111111111111111"),
+                position_key: B256::repeat_byte(0xbb),
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+                trigger_evidence_blake3: B256::repeat_byte(0xcc),
+                threat_tx_hash: seq.is_multiple_of(2).then_some(B256::repeat_byte(0xee)),
+                exit_plan_digest: B256::repeat_byte(0xdd),
+                unwind_pct_bps: 10_000,
+                c_bribe_max_wei: u128::from(seq),
+                bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+                replacement_uuid: None,
+                now_unix_secs: 1_793_901_700u64.saturating_add(seq),
+            };
+            Tier0UnsignedWebhookPayload::from_params("ring_test", &params, 30)
+        };
+
+        for raw_cap in [0usize, 1, 4, 64] {
+            let eff_cap = raw_cap.max(1);
+            let mut sink = Tier0IntentSink::with_max_retained(raw_cap);
+            assert_eq!(sink.max_retained(), eff_cap);
+
+            let total_emits = eff_cap.saturating_mul(3).saturating_add(3);
+            for seq_idx in 1..=total_emits {
+                let seq = u64::try_from(seq_idx).unwrap_or(0);
+                sink.emit(make_payload(seq));
+                let expected_len = seq_idx.min(eff_cap);
+                let expected_evicted = u64::try_from(seq_idx.saturating_sub(eff_cap)).unwrap_or(0);
+                assert_eq!(sink.evicted_count(), expected_evicted);
+                assert_eq!(sink.emitted().len(), expected_len);
+                let first_seq =
+                    u64::try_from(seq_idx.saturating_add(1).saturating_sub(expected_len))
+                        .unwrap_or(0);
+                let last_seq = seq;
+                assert_eq!(
+                    sink.emitted().first().map(|p| p.intent_seq),
+                    Some(first_seq)
+                );
+                assert_eq!(sink.emitted().last().map(|p| p.intent_seq), Some(last_seq));
+            }
+
+            // Clone while head > 0 (uncompacted prefix) must preserve exact visible window.
+            let mut cloned = sink.clone();
+            assert_eq!(cloned.emitted(), sink.emitted());
+            assert_eq!(cloned.evicted_count(), sink.evicted_count());
+            let drained_clone = cloned.drain();
+            assert_eq!(drained_clone, sink.emitted());
+            assert_eq!(cloned.emitted(), []);
+
+            // Drain original, then emit again after reset.
+            let drained = sink.drain();
+            assert_eq!(drained.len(), eff_cap);
+            assert_eq!(sink.emitted(), []);
+            sink.emit(make_payload(999_999));
+            assert_eq!(sink.emitted().len(), 1);
+            assert_eq!(sink.emitted().first().map(|p| p.intent_seq), Some(999_999));
+        }
     }
 }

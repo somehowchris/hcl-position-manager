@@ -3594,6 +3594,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tracing",
  "url",
 ]
@@ -3644,6 +3645,7 @@ dependencies = [
  "alloy-eips",
  "alloy-evm",
  "alloy-hardforks",
+ "alloy-json-abi",
  "alloy-primitives",
  "alloy-rpc-types-eth",
  "alloy-sol-types",

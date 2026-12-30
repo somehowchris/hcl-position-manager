@@ -1104,22 +1104,23 @@ impl ExecutionJournal {
                 ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
             })?;
             let mut inserted = false;
+            let mut scratch = JournalEncodeScratch::new();
             for req in reqs {
                 let journal_key = encode_journal_key(req.execution_id, req.tx_index);
                 let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
                 match check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, &req)? {
                     ReserveDecision::ResumeExistingPending => {}
                     ReserveDecision::InsertNew => {
-                        let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
+                        encode_initial_reserve_records_into(req, &mut scratch);
                         leases
-                            .insert(&lease_key, lease_bytes.as_slice())
+                            .insert(&lease_key, scratch.lease_buf.as_slice())
                             .map_err(|e| {
                                 ExecError::JournalStorage(format!(
                                     "nonce_leases insert failed: {e}"
                                 ))
                             })?;
                         journal
-                            .insert(&journal_key, entry_bytes.as_slice())
+                            .insert(&journal_key, scratch.entry_buf.as_slice())
                             .map_err(|e| {
                                 ExecError::JournalStorage(format!(
                                     "execution_journal insert failed: {e}"
@@ -1219,6 +1220,7 @@ impl ExecutionJournal {
 
             let mut out = Vec::with_capacity(broadcasted.len());
             let mut any_mutated = false;
+            let mut entry_buf = Vec::new();
 
             for &(tx_index, tx_hash) in broadcasted {
                 let journal_key = encode_journal_key(execution_id, tx_index);
@@ -1237,11 +1239,9 @@ impl ExecutionJournal {
                     &mut entry,
                 )?;
                 if changed {
-                    let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
-                        ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-                    })?;
+                    fast_json::encode_journal_entry_into(&entry, &mut entry_buf);
                     journal
-                        .insert(&journal_key, new_entry_bytes.as_slice())
+                        .insert(&journal_key, entry_buf.as_slice())
                         .map_err(|e| {
                             ExecError::JournalStorage(format!(
                                 "execution_journal insert failed: {e}"
@@ -1350,6 +1350,7 @@ impl ExecutionJournal {
 
             let mut out = Vec::with_capacity(confirmations.len());
             let mut mutated_any = false;
+            let mut scratch = JournalEncodeScratch::new();
 
             for (execution_id, tx_index, confirmation) in confirmations {
                 let journal_key = encode_journal_key(execution_id, tx_index);
@@ -1369,12 +1370,11 @@ impl ExecutionJournal {
                     &mut lease,
                 )?;
                 if changed {
-                    persist_entry_and_lease_in_txn(
+                    scratch.persist_entry_and_lease(
                         &mut journal,
                         &mut leases,
                         &mut pending_idx,
-                        &journal_key,
-                        &lease_key,
+                        (&journal_key, &lease_key),
                         &entry,
                         &lease,
                     )?;
@@ -1432,6 +1432,7 @@ impl ExecutionJournal {
             })?;
 
             let mut out = Vec::with_capacity(reorgs.len());
+            let mut scratch = JournalEncodeScratch::new();
             for (execution_id, tx_index, evicted_block_hash, now_unix_secs) in reorgs {
                 let journal_key = encode_journal_key(execution_id, tx_index);
                 let (mut entry, lease_key, mut lease) = load_owned_entry_and_lease_in_txn(
@@ -1466,12 +1467,11 @@ impl ExecutionJournal {
                     }
                 }
 
-                persist_entry_and_lease_in_txn(
+                scratch.persist_entry_and_lease(
                     &mut journal,
                     &mut leases,
                     &mut pending_idx,
-                    &journal_key,
-                    &lease_key,
+                    (&journal_key, &lease_key),
                     &entry,
                     &lease,
                 )?;
@@ -1588,6 +1588,7 @@ impl ExecutionJournal {
         })?;
 
         let mut updated_entries = Vec::with_capacity(updates.len());
+        let mut scratch = JournalEncodeScratch::new();
         for upd in updates {
             if upd.replacement_tx_hash.is_zero() {
                 return Err(ExecError::JournalTransitionError {
@@ -1597,46 +1598,13 @@ impl ExecutionJournal {
                 });
             }
             let journal_key = encode_journal_key(upd.execution_id, upd.tx_index);
-            let mut entry: JournalEntry = {
-                let Some(guard) = journal
-                    .get(&journal_key)
-                    .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
-                else {
-                    return Err(ExecError::JournalTransitionError {
-                        execution_id: upd.execution_id,
-                        tx_index: upd.tx_index,
-                        detail: Cow::Borrowed("journal entry not found"),
-                    });
-                };
-                fast_json::decode_journal_entry(guard.value())
-                    .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
-            };
-
-            let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
-            let mut lease: NonceLeaseRecord = {
-                let Some(guard) = leases.get(&lease_key).map_err(|e| {
-                    ExecError::JournalStorage(format!("nonce_leases get failed: {e}"))
-                })?
-                else {
-                    return Err(ExecError::JournalTransitionError {
-                        execution_id: upd.execution_id,
-                        tx_index: upd.tx_index,
-                        detail: Cow::Borrowed("matching nonce lease record missing"),
-                    });
-                };
-                fast_json::decode_nonce_lease(guard.value())
-                    .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
-            };
-
-            if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id: upd.execution_id,
-                    tx_index: upd.tx_index,
-                    detail: Cow::Borrowed(
-                        "nonce lease is owned by a superseding execution entry; refusing to mutate stale lease",
-                    ),
-                });
-            }
+            let (mut entry, lease_key, mut lease) = load_owned_entry_and_lease_in_txn(
+                &journal,
+                &leases,
+                &journal_key,
+                upd.execution_id,
+                upd.tx_index,
+            )?;
 
             apply_replaced_transition(
                 upd.execution_id,
@@ -1649,23 +1617,14 @@ impl ExecutionJournal {
                 &mut lease,
             )?;
 
-            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-            })?;
-            let new_lease_bytes = serde_json::to_vec(&lease).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize nonce lease failed: {e}"))
-            })?;
-            journal
-                .insert(&journal_key, new_entry_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
-                })?;
-            leases
-                .insert(&lease_key, new_lease_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
-                })?;
-            sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
+            scratch.persist_entry_and_lease(
+                &mut journal,
+                &mut leases,
+                &mut pending_idx,
+                (&journal_key, &lease_key),
+                &entry,
+                &lease,
+            )?;
             updated_entries.push(entry);
         }
 
@@ -2069,9 +2028,7 @@ impl ExecutionJournal {
             }
             entry.updated_at_unix_secs = req.now_unix_secs;
 
-            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-            })?;
+            let new_entry_bytes = fast_json::encode_journal_entry(&entry);
             journal
                 .insert(&journal_key, new_entry_bytes.as_slice())
                 .map_err(|e| ExecError::JournalStorage(format!("journal insert failed: {e}")))?;
@@ -2202,12 +2159,8 @@ impl ExecutionJournal {
 
             mutate(&mut entry, &mut lease)?;
 
-            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-            })?;
-            let new_lease_bytes = serde_json::to_vec(&lease).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize nonce lease failed: {e}"))
-            })?;
+            let new_entry_bytes = fast_json::encode_journal_entry(&entry);
+            let new_lease_bytes = fast_json::encode_nonce_lease(&lease);
 
             journal
                 .insert(&journal_key, new_entry_bytes.as_slice())
@@ -2388,27 +2341,42 @@ fn load_owned_entry_and_lease_in_txn(
     Ok((entry, lease_key, lease))
 }
 
-fn persist_entry_and_lease_in_txn(
-    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
-    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
-    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
-    journal_key: &[u8; 36],
-    lease_key: &[u8; 36],
-    entry: &JournalEntry,
-    lease: &NonceLeaseRecord,
-) -> Result<(), ExecError> {
-    let new_entry_bytes = serde_json::to_vec(entry)
-        .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
-    let new_lease_bytes = serde_json::to_vec(lease)
-        .map_err(|e| ExecError::JournalStorage(format!("serialize nonce lease failed: {e}")))?;
-    journal
-        .insert(journal_key, new_entry_bytes.as_slice())
-        .map_err(|e| ExecError::JournalStorage(format!("execution_journal insert failed: {e}")))?;
-    leases
-        .insert(lease_key, new_lease_bytes.as_slice())
-        .map_err(|e| ExecError::JournalStorage(format!("nonce_leases insert failed: {e}")))?;
-    sync_pending_index_entry(pending_idx, journal_key, &entry.state)?;
-    Ok(())
+struct JournalEncodeScratch {
+    entry_buf: Vec<u8>,
+    lease_buf: Vec<u8>,
+}
+
+impl JournalEncodeScratch {
+    const fn new() -> Self {
+        Self {
+            entry_buf: Vec::new(),
+            lease_buf: Vec::new(),
+        }
+    }
+
+    fn persist_entry_and_lease(
+        &mut self,
+        journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+        leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+        pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+        keys: (&[u8; 36], &[u8; 36]),
+        entry: &JournalEntry,
+        lease: &NonceLeaseRecord,
+    ) -> Result<(), ExecError> {
+        let (journal_key, lease_key) = keys;
+        fast_json::encode_journal_entry_into(entry, &mut self.entry_buf);
+        fast_json::encode_nonce_lease_into(lease, &mut self.lease_buf);
+        journal
+            .insert(journal_key, self.entry_buf.as_slice())
+            .map_err(|e| {
+                ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
+            })?;
+        leases
+            .insert(lease_key, self.lease_buf.as_slice())
+            .map_err(|e| ExecError::JournalStorage(format!("nonce_leases insert failed: {e}")))?;
+        sync_pending_index_entry(pending_idx, journal_key, &entry.state)?;
+        Ok(())
+    }
 }
 
 fn apply_confirmed_transition(
@@ -2489,9 +2457,7 @@ fn validate_reserve_tx_request(req: &ReserveTxRequest) -> Result<(), ExecError> 
     Ok(())
 }
 
-fn serialize_initial_reserve_records(
-    req: ReserveTxRequest,
-) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
+fn encode_initial_reserve_records_into(req: ReserveTxRequest, scratch: &mut JournalEncodeScratch) {
     let lease_record = NonceLeaseRecord {
         chain: req.chain,
         sender: req.sender,
@@ -2502,8 +2468,7 @@ fn serialize_initial_reserve_records(
         status: LeaseStatus::Active,
         leased_at_unix_secs: req.now_unix_secs,
     };
-    let lease_bytes = serde_json::to_vec(&lease_record)
-        .map_err(|e| ExecError::JournalStorage(format!("serialize nonce lease failed: {e}")))?;
+    fast_json::encode_nonce_lease_into(&lease_record, &mut scratch.lease_buf);
 
     let entry = JournalEntry {
         schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
@@ -2531,9 +2496,7 @@ fn serialize_initial_reserve_records(
         superseded_attempts: Vec::new(),
         submission_rail: req.submission_rail,
     };
-    let entry_bytes = serde_json::to_vec(&entry)
-        .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
-    Ok((lease_bytes, entry_bytes))
+    fast_json::encode_journal_entry_into(&entry, &mut scratch.entry_buf);
 }
 
 /// The reservation request of the first attempt at an executable's nonce: one row
@@ -2702,9 +2665,7 @@ fn migrate_v2_rows_and_backfill_pending_index(
         }
         if entry.schema_version == MIGRATED_JOURNAL_SCHEMA_VERSION {
             entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
-            let bytes = serde_json::to_vec(&entry).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-            })?;
+            let bytes = fast_json::encode_journal_entry(&entry);
             migrated.push((*key.value(), bytes));
         }
     }
@@ -3195,9 +3156,15 @@ fn encode_nonce_key(chain: Chain, sender: Address, nonce: u64) -> [u8; 36] {
     key
 }
 
-/// Zero-DOM single-pass parser for canonical compact `serde_json::to_vec` encodings of
-/// [`JournalEntry`] and [`NonceLeaseRecord`], falling back seamlessly to `serde_json::from_slice`
-/// on any legacy v1/v2, pretty-printed, non-canonical, `PrivatePbsBundle`, or corrupt row.
+/// Zero-DOM single-pass codec for canonical compact `serde_json::to_vec` encodings of
+/// [`JournalEntry`] and [`NonceLeaseRecord`]:
+/// - Encoders write exact byte-for-byte identical canonical compact JSON directly into a single
+///   pre-sized (or scratch-reused) `Vec<u8>` via SIMD `alloy_primitives::hex` and a 2-digit
+///   decimal lookup table, eliminating intermediate `String` allocations and `serde_json` escape
+///   scanning across every journal write.
+/// - Decoders parse canonical rows (including `SubmissionRail::PrivatePbsBundle`) in one pass and
+///   fall back seamlessly to `serde_json::from_slice` on any legacy v1/v2, pretty-printed,
+///   non-canonical, or corrupt row.
 mod fast_json {
     use alloy_primitives::{Address, B256, Bytes, U256};
     use hpm_domain::{BoundaryId, Chain, ExecutionId, IntentId};
@@ -3205,9 +3172,539 @@ mod fast_json {
 
     use super::{
         AttemptKind, ExecutableRecord, JournalEntry, LeaseStatus, NonceLeaseRecord,
-        PersistedBoundaryClaimRef, ReceiptExecutionStatus, ReceiptLog, SubmissionRail,
-        SupersededAttempt, TxJournalState,
+        PbsBundleConditioning, PersistedBoundaryClaimRef, ReceiptExecutionStatus, ReceiptLog,
+        SubmissionRail, SupersededAttempt, TxJournalState,
     };
+
+    const NONCE_LEASE_JSON_CAPACITY: usize = 336;
+    const DEC_PAIRS: &[[u8; 2]] = concat!(
+        "0001020304050607080910111213141516171819",
+        "2021222324252627282930313233343536373839",
+        "4041424344454647484950515253545556575859",
+        "6061626364656667686970717273747576777879",
+        "8081828384858687888990919293949596979899",
+    )
+    .as_bytes()
+    .as_chunks::<2>()
+    .0;
+
+    pub(super) fn encode_nonce_lease(lease: &NonceLeaseRecord) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NONCE_LEASE_JSON_CAPACITY);
+        encode_nonce_lease_into(lease, &mut out);
+        out
+    }
+
+    pub(super) fn encode_nonce_lease_into(lease: &NonceLeaseRecord, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(NONCE_LEASE_JSON_CAPACITY);
+        out.extend_from_slice(b"{\"chain\":");
+        out.extend_from_slice(chain_json(lease.chain));
+        out.extend_from_slice(b",\"sender\":");
+        push_address(out, lease.sender);
+        out.extend_from_slice(b",\"nonce\":");
+        push_u64(out, lease.nonce);
+        out.extend_from_slice(b",\"execution_id\":");
+        push_b256(out, lease.execution_id.0);
+        out.extend_from_slice(b",\"tx_index\":");
+        push_u64(out, u64::from(lease.tx_index));
+        out.extend_from_slice(b",\"tx_envelope_hash\":");
+        push_b256(out, lease.tx_envelope_hash);
+        out.extend_from_slice(b",\"status\":");
+        out.extend_from_slice(lease_status_json(lease.status));
+        out.extend_from_slice(b",\"leased_at_unix_secs\":");
+        push_u64(out, lease.leased_at_unix_secs);
+        out.push(b'}');
+    }
+
+    pub(super) fn encode_journal_entry(entry: &JournalEntry) -> Vec<u8> {
+        let mut out = Vec::with_capacity(estimate_journal_entry_json_len(entry));
+        encode_journal_entry_into(entry, &mut out);
+        out
+    }
+
+    pub(super) fn encode_journal_entry_into(entry: &JournalEntry, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(estimate_journal_entry_json_len(entry));
+        out.extend_from_slice(b"{\"schema_version\":");
+        push_u64(out, u64::from(entry.schema_version));
+        out.extend_from_slice(b",\"execution_id\":");
+        push_b256(out, entry.execution_id.0);
+        out.extend_from_slice(b",\"tx_index\":");
+        push_u64(out, u64::from(entry.tx_index));
+        out.extend_from_slice(b",\"total_bundle_txs\":");
+        push_u64(out, u64::from(entry.total_bundle_txs));
+        out.extend_from_slice(b",\"chain\":");
+        out.extend_from_slice(chain_json(entry.chain));
+        out.extend_from_slice(b",\"sender\":");
+        push_address(out, entry.sender);
+        out.extend_from_slice(b",\"nonce\":");
+        push_u64(out, entry.nonce);
+        out.extend_from_slice(b",\"tx_envelope_hash\":");
+        push_b256(out, entry.tx_envelope_hash);
+        out.extend_from_slice(b",\"raw_tx_digest\":");
+        push_b256(out, entry.raw_tx_digest);
+        out.extend_from_slice(b",\"raw_eip2718\":");
+        push_hex_bytes(out, &entry.raw_eip2718);
+        out.extend_from_slice(b",\"bundle_expires_at_unix_secs\":");
+        push_u64(out, entry.bundle_expires_at_unix_secs);
+        out.extend_from_slice(b",\"approval_expires_at_unix_secs\":");
+        push_u64(out, entry.approval_expires_at_unix_secs);
+        out.extend_from_slice(b",\"wave\":");
+        push_u64(out, u64::from(entry.wave));
+        out.extend_from_slice(b",\"required_boundaries\":");
+        push_boundary_ids(out, &entry.required_boundaries);
+        out.extend_from_slice(b",\"boundary_claim_refs\":");
+        push_boundary_claim_refs(out, &entry.boundary_claim_refs);
+        out.extend_from_slice(b",\"max_fee_per_gas\":");
+        push_u128(out, entry.max_fee_per_gas);
+        out.extend_from_slice(b",\"max_priority_fee_per_gas\":");
+        push_u128(out, entry.max_priority_fee_per_gas);
+        out.extend_from_slice(b",\"approved_fee_ceiling\":");
+        match entry.approved_fee_ceiling {
+            None => out.extend_from_slice(b"null"),
+            Some(ceiling) => push_fee_ceiling(out, ceiling),
+        }
+        out.extend_from_slice(b",\"created_at_unix_secs\":");
+        push_u64(out, entry.created_at_unix_secs);
+        out.extend_from_slice(b",\"updated_at_unix_secs\":");
+        push_u64(out, entry.updated_at_unix_secs);
+        out.extend_from_slice(b",\"state\":");
+        push_state(out, &entry.state);
+        out.extend_from_slice(b",\"executable\":");
+        match &entry.executable {
+            None => out.extend_from_slice(b"null"),
+            Some(exec) => push_executable(out, exec),
+        }
+        out.extend_from_slice(b",\"superseded_attempts\":");
+        push_superseded_attempts(out, &entry.superseded_attempts);
+        out.extend_from_slice(b",\"submission_rail\":");
+        push_submission_rail(out, &entry.submission_rail);
+        out.push(b'}');
+    }
+
+    fn estimate_journal_entry_json_len(entry: &JournalEntry) -> usize {
+        let mut cap = 840usize
+            .saturating_add(entry.raw_eip2718.len().saturating_mul(2))
+            .saturating_add(entry.required_boundaries.len().saturating_mul(11))
+            .saturating_add(entry.boundary_claim_refs.len().saturating_mul(320))
+            .saturating_add(entry.superseded_attempts.len().saturating_mul(176));
+        if entry.approved_fee_ceiling.is_some() {
+            cap = cap.saturating_add(120);
+        }
+        cap = cap.saturating_add(match &entry.state {
+            TxJournalState::ReservedPendingBroadcast => 32,
+            TxJournalState::Broadcasted { .. } => 96,
+            TxJournalState::Reorged { .. } => 192,
+            TxJournalState::Replaced { .. } => 240,
+            TxJournalState::Confirmed { logs, .. } => {
+                let mut logs_cap = 240usize;
+                for log in logs {
+                    logs_cap = logs_cap
+                        .saturating_add(112)
+                        .saturating_add(log.topics.len().saturating_mul(68))
+                        .saturating_add(log.data.len().saturating_mul(2));
+                }
+                logs_cap
+            }
+        });
+        if let Some(exec) = &entry.executable {
+            cap = cap
+                .saturating_add(144)
+                .saturating_add(exec.superseded.len().saturating_mul(176));
+        }
+        if let SubmissionRail::PrivatePbsBundle { threat_tx_raw, .. } = &entry.submission_rail {
+            cap = cap.saturating_add(240).saturating_add(
+                threat_tx_raw
+                    .as_ref()
+                    .map_or(0, |raw| raw.len().saturating_mul(2)),
+            );
+        }
+        cap
+    }
+
+    #[inline]
+    const fn chain_json(chain: Chain) -> &'static [u8] {
+        match chain {
+            Chain::EthereumMainnet => b"\"mainnet\"",
+            Chain::Base => b"\"base\"",
+            Chain::Optimism => b"\"optimism\"",
+            Chain::ArbitrumOne => b"\"arbitrum\"",
+        }
+    }
+
+    #[inline]
+    const fn lease_status_json(status: LeaseStatus) -> &'static [u8] {
+        match status {
+            LeaseStatus::Active => b"\"active\"",
+            LeaseStatus::ReleasedConfirmed => b"\"released_confirmed\"",
+            LeaseStatus::ReleasedReplaced => b"\"released_replaced\"",
+        }
+    }
+
+    #[inline]
+    const fn attempt_kind_json(kind: AttemptKind) -> &'static [u8] {
+        match kind {
+            AttemptKind::Submit => b"\"submit\"",
+            AttemptKind::Reprice => b"\"reprice\"",
+            AttemptKind::Cancel => b"\"cancel\"",
+        }
+    }
+
+    #[inline]
+    const fn receipt_status_json(status: ReceiptExecutionStatus) -> &'static [u8] {
+        match status {
+            ReceiptExecutionStatus::Succeeded => b"\"succeeded\"",
+            ReceiptExecutionStatus::Reverted => b"\"reverted\"",
+        }
+    }
+
+    #[inline]
+    const fn pbs_conditioning_json(conditioning: PbsBundleConditioning) -> &'static [u8] {
+        match conditioning {
+            PbsBundleConditioning::AtomicBackrun => b"\"atomic_backrun\"",
+            PbsBundleConditioning::AtomicFrontrunIfPreserving => {
+                b"\"atomic_frontrun_if_preserving\""
+            }
+            PbsBundleConditioning::PrivateStandaloneCredible => b"\"private_standalone_credible\"",
+        }
+    }
+
+    #[inline]
+    fn push_u64(out: &mut Vec<u8>, mut val: u64) {
+        if val < 10 {
+            out.push(u8::try_from(val).unwrap_or(0).wrapping_add(b'0'));
+            return;
+        }
+        if val < 100 {
+            if let Some(pair) = DEC_PAIRS.get(usize::try_from(val).unwrap_or(0)) {
+                out.extend_from_slice(pair);
+            }
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut rem = buf.as_mut_slice();
+        while val >= 100 {
+            let pair_idx = usize::try_from(val % 100).unwrap_or(0);
+            val /= 100;
+            if let Some((init, last2)) = std::mem::take(&mut rem).split_last_chunk_mut::<2>() {
+                if let Some(&digits) = DEC_PAIRS.get(pair_idx) {
+                    *last2 = digits;
+                }
+                rem = init;
+            } else {
+                break;
+            }
+        }
+        let start = if val >= 10 {
+            if let Some((init, last2)) = rem.split_last_chunk_mut::<2>() {
+                if let Some(&digits) = DEC_PAIRS.get(usize::try_from(val).unwrap_or(0)) {
+                    *last2 = digits;
+                }
+                init.len()
+            } else {
+                buf.len()
+            }
+        } else if let Some((last, init)) = rem.split_last_mut() {
+            *last = u8::try_from(val).unwrap_or(0).wrapping_add(b'0');
+            init.len()
+        } else {
+            buf.len()
+        };
+        if let Some(written) = buf.get(start..) {
+            out.extend_from_slice(written);
+        }
+    }
+
+    #[inline]
+    fn push_u64_fixed_18(out: &mut Vec<u8>, mut val: u64) {
+        let mut buf = [b'0'; 18];
+        let mut rem = buf.as_mut_slice();
+        while let Some((init, last2)) = std::mem::take(&mut rem).split_last_chunk_mut::<2>() {
+            let pair_idx = usize::try_from(val % 100).unwrap_or(0);
+            val /= 100;
+            if let Some(&digits) = DEC_PAIRS.get(pair_idx) {
+                *last2 = digits;
+            }
+            rem = init;
+        }
+        out.extend_from_slice(&buf);
+    }
+
+    #[inline]
+    fn push_u128(out: &mut Vec<u8>, val: u128) {
+        const P18: u128 = 1_000_000_000_000_000_000;
+        if let Ok(small) = u64::try_from(val) {
+            push_u64(out, small);
+            return;
+        }
+        let q1 = val / P18;
+        let r0 = u64::try_from(val % P18).unwrap_or(0);
+        if let Ok(q1_u64) = u64::try_from(q1) {
+            push_u64(out, q1_u64);
+        } else {
+            let q2 = u64::try_from(q1 / P18).unwrap_or(0);
+            let r1 = u64::try_from(q1 % P18).unwrap_or(0);
+            push_u64(out, q2);
+            push_u64_fixed_18(out, r1);
+        }
+        push_u64_fixed_18(out, r0);
+    }
+
+    #[inline]
+    fn push_b256(out: &mut Vec<u8>, value: B256) {
+        let mut buf = [b'"'; 68];
+        if let Some((prefix, rest)) = buf.split_at_mut_checked(3)
+            && let Some((hex_dst, _quote)) = rest.split_at_mut_checked(64)
+        {
+            prefix.copy_from_slice(b"\"0x");
+            let _ = alloy_primitives::hex::encode_to_slice(value.as_slice(), hex_dst);
+        }
+        out.extend_from_slice(&buf);
+    }
+
+    #[inline]
+    fn push_address(out: &mut Vec<u8>, value: Address) {
+        let mut buf = [b'"'; 44];
+        if let Some((prefix, rest)) = buf.split_at_mut_checked(3)
+            && let Some((hex_dst, _quote)) = rest.split_at_mut_checked(40)
+        {
+            prefix.copy_from_slice(b"\"0x");
+            let _ = alloy_primitives::hex::encode_to_slice(value.as_slice(), hex_dst);
+        }
+        out.extend_from_slice(&buf);
+    }
+
+    #[inline]
+    fn push_hex_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            out.extend_from_slice(b"\"0x\"");
+            return;
+        }
+        out.extend_from_slice(b"\"0x");
+        let mut chunk_hex = [0u8; 512];
+        for chunk in bytes.chunks(256) {
+            let hex_len = chunk.len().saturating_mul(2);
+            if let Some(dst) = chunk_hex.get_mut(..hex_len) {
+                let _ = alloy_primitives::hex::encode_to_slice(chunk, dst);
+                out.extend_from_slice(dst);
+            }
+        }
+        out.push(b'"');
+    }
+
+    #[inline]
+    fn push_hex_quantity_be(out: &mut Vec<u8>, be: &[u8]) {
+        let Some(first_nz) = be.iter().position(|&b| b != 0) else {
+            out.extend_from_slice(b"\"0x0\"");
+            return;
+        };
+        let Some(tail) = be.get(first_nz..) else {
+            out.extend_from_slice(b"\"0x0\"");
+            return;
+        };
+        let hex_len = tail.len().saturating_mul(2);
+        let mut hex = [0u8; 64];
+        if let Some(dst) = hex.get_mut(..hex_len) {
+            let _ = alloy_primitives::hex::encode_to_slice(tail, dst);
+            let trimmed = dst.strip_prefix(b"0").unwrap_or(dst);
+            out.extend_from_slice(b"\"0x");
+            out.extend_from_slice(trimmed);
+            out.push(b'"');
+        }
+    }
+
+    fn push_boundary_ids(out: &mut Vec<u8>, boundaries: &[BoundaryId]) {
+        out.push(b'[');
+        for (idx, boundary) in boundaries.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            push_u64(out, u64::from(boundary.0));
+        }
+        out.push(b']');
+    }
+
+    fn push_boundary_claim_refs(out: &mut Vec<u8>, claims: &[PersistedBoundaryClaimRef]) {
+        out.push(b'[');
+        for (idx, claim) in claims.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"boundary_id\":");
+            push_u64(out, u64::from(claim.boundary_id.0));
+            out.extend_from_slice(b",\"saga_id\":");
+            push_b256(out, claim.saga_id);
+            out.extend_from_slice(b",\"claim_id\":");
+            push_b256(out, claim.claim_id);
+            out.extend_from_slice(b",\"approval_expires_at_unix_secs\":");
+            push_u64(out, claim.approval_expires_at_unix_secs);
+            out.extend_from_slice(b",\"approved_spend_amount\":");
+            let be = claim.approved_spend_amount.to_be_bytes::<32>();
+            push_hex_quantity_be(out, &be);
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+
+    fn push_fee_ceiling(out: &mut Vec<u8>, ceiling: FeeCeiling) {
+        out.extend_from_slice(b"{\"max_fee_per_gas\":");
+        push_hex_quantity_be(out, &ceiling.max_fee_per_gas.to_be_bytes());
+        out.extend_from_slice(b",\"max_priority_fee_per_gas\":");
+        push_hex_quantity_be(out, &ceiling.max_priority_fee_per_gas.to_be_bytes());
+        out.push(b'}');
+    }
+
+    fn push_superseded_attempts(out: &mut Vec<u8>, attempts: &[SupersededAttempt]) {
+        out.push(b'[');
+        for (idx, attempt) in attempts.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"tx_hash\":");
+            push_b256(out, attempt.tx_hash);
+            out.extend_from_slice(b",\"kind\":");
+            out.extend_from_slice(attempt_kind_json(attempt.kind));
+            out.extend_from_slice(b",\"max_fee_per_gas\":");
+            push_u128(out, attempt.max_fee_per_gas);
+            out.extend_from_slice(b",\"max_priority_fee_per_gas\":");
+            push_u128(out, attempt.max_priority_fee_per_gas);
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+
+    fn push_receipt_logs(out: &mut Vec<u8>, logs: &[ReceiptLog]) {
+        out.push(b'[');
+        for (idx, log) in logs.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"log_index\":");
+            push_u64(out, log.log_index);
+            out.extend_from_slice(b",\"address\":");
+            push_address(out, log.address);
+            out.extend_from_slice(b",\"topics\":[");
+            for (t_idx, &topic) in log.topics.iter().enumerate() {
+                if t_idx > 0 {
+                    out.push(b',');
+                }
+                push_b256(out, topic);
+            }
+            out.extend_from_slice(b"],\"data\":");
+            push_hex_bytes(out, log.data.as_ref());
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+
+    fn push_state(out: &mut Vec<u8>, state: &TxJournalState) {
+        match state {
+            TxJournalState::ReservedPendingBroadcast => {
+                out.extend_from_slice(b"\"reserved_pending_broadcast\"");
+            }
+            TxJournalState::Broadcasted { tx_hash } => {
+                out.extend_from_slice(b"{\"broadcasted\":{\"tx_hash\":");
+                push_b256(out, *tx_hash);
+                out.extend_from_slice(b"}}");
+            }
+            TxJournalState::Confirmed {
+                tx_hash,
+                block_hash,
+                block_number,
+                execution_status,
+                logs,
+            } => {
+                out.extend_from_slice(b"{\"confirmed\":{\"tx_hash\":");
+                push_b256(out, *tx_hash);
+                out.extend_from_slice(b",\"block_hash\":");
+                push_b256(out, *block_hash);
+                out.extend_from_slice(b",\"block_number\":");
+                push_u64(out, *block_number);
+                out.extend_from_slice(b",\"execution_status\":");
+                out.extend_from_slice(receipt_status_json(*execution_status));
+                out.extend_from_slice(b",\"logs\":");
+                push_receipt_logs(out, logs);
+                out.extend_from_slice(b"}}");
+            }
+            TxJournalState::Reorged {
+                tx_hash,
+                evicted_block_hash,
+            } => {
+                out.extend_from_slice(b"{\"reorged\":{\"tx_hash\":");
+                push_b256(out, *tx_hash);
+                out.extend_from_slice(b",\"evicted_block_hash\":");
+                push_b256(out, *evicted_block_hash);
+                out.extend_from_slice(b"}}");
+            }
+            TxJournalState::Replaced {
+                original_tx_hash,
+                replacement_tx_hash,
+                replacement_max_fee_per_gas,
+            } => {
+                out.extend_from_slice(b"{\"replaced\":{\"original_tx_hash\":");
+                push_b256(out, *original_tx_hash);
+                out.extend_from_slice(b",\"replacement_tx_hash\":");
+                push_b256(out, *replacement_tx_hash);
+                out.extend_from_slice(b",\"replacement_max_fee_per_gas\":");
+                push_u128(out, *replacement_max_fee_per_gas);
+                out.extend_from_slice(b"}}");
+            }
+        }
+    }
+
+    fn push_executable(out: &mut Vec<u8>, exec: &ExecutableRecord) {
+        out.extend_from_slice(b"{\"intent_id\":");
+        push_b256(out, exec.intent_id.0);
+        out.extend_from_slice(b",\"step\":");
+        push_u64(out, u64::from(exec.step));
+        out.extend_from_slice(b",\"attempt\":");
+        out.extend_from_slice(attempt_kind_json(exec.attempt));
+        out.extend_from_slice(b",\"superseded\":");
+        push_superseded_attempts(out, &exec.superseded);
+        out.push(b'}');
+    }
+
+    fn push_submission_rail(out: &mut Vec<u8>, rail: &SubmissionRail) {
+        match rail {
+            SubmissionRail::PublicRpc => {
+                out.extend_from_slice(b"{\"kind\":\"public_rpc\"}");
+            }
+            SubmissionRail::PrivatePbsBundle {
+                conditioning,
+                threat_tx_raw,
+                target_block,
+                replacement_uuid,
+                intent_expires_at_unix,
+            } => {
+                out.extend_from_slice(b"{\"kind\":\"private_pbs_bundle\",\"conditioning\":");
+                out.extend_from_slice(pbs_conditioning_json(*conditioning));
+                out.extend_from_slice(b",\"threat_tx_raw\":");
+                match threat_tx_raw {
+                    None => out.extend_from_slice(b"null"),
+                    Some(raw) => push_hex_bytes(out, raw),
+                }
+                out.extend_from_slice(b",\"target_block\":");
+                push_u64(out, *target_block);
+                out.extend_from_slice(b",\"replacement_uuid\":");
+                match replacement_uuid {
+                    None => out.extend_from_slice(b"null"),
+                    Some(uuid) => {
+                        out.push(b'[');
+                        for (idx, &byte) in uuid.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(b',');
+                            }
+                            push_u64(out, u64::from(byte));
+                        }
+                        out.push(b']');
+                    }
+                }
+                out.extend_from_slice(b",\"intent_expires_at_unix\":");
+                push_u64(out, *intent_expires_at_unix);
+                out.push(b'}');
+            }
+        }
+    }
 
     pub(super) fn decode_journal_entry(bytes: &[u8]) -> Result<JournalEntry, serde_json::Error> {
         if let Some(entry) = try_decode_journal_entry(bytes) {
@@ -3563,6 +4060,97 @@ mod fast_json {
                 superseded,
             })
         }
+
+        #[inline]
+        fn read_pbs_conditioning(&mut self) -> Option<PbsBundleConditioning> {
+            self.read_enum(&[
+                (b"\"atomic_backrun\"", PbsBundleConditioning::AtomicBackrun),
+                (
+                    b"\"atomic_frontrun_if_preserving\"",
+                    PbsBundleConditioning::AtomicFrontrunIfPreserving,
+                ),
+                (
+                    b"\"private_standalone_credible\"",
+                    PbsBundleConditioning::PrivateStandaloneCredible,
+                ),
+            ])
+        }
+
+        #[inline]
+        fn read_u8(&mut self) -> Option<u8> {
+            let (&first, mut rest) = self.0.split_first()?;
+            if first == b'0' {
+                if rest.first().is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                self.0 = rest;
+                return Some(0);
+            }
+            if !matches!(first, b'1'..=b'9') {
+                return None;
+            }
+            let mut acc = u16::from(first.wrapping_sub(b'0'));
+            while let Some((&digit, tail)) = rest.split_first() {
+                if digit.is_ascii_digit() {
+                    acc = acc
+                        .checked_mul(10)?
+                        .checked_add(u16::from(digit.wrapping_sub(b'0')))?;
+                    if acc > u16::from(u8::MAX) {
+                        return None;
+                    }
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            self.0 = rest;
+            u8::try_from(acc).ok()
+        }
+
+        fn read_uuid_bytes(&mut self) -> Option<[u8; 16]> {
+            self.eat_byte(b'[')?;
+            let mut out = [0u8; 16];
+            for (idx, slot) in out.iter_mut().enumerate() {
+                if idx > 0 {
+                    self.eat_byte(b',')?;
+                }
+                *slot = self.read_u8()?;
+            }
+            self.eat_byte(b']')?;
+            Some(out)
+        }
+
+        fn read_submission_rail(&mut self) -> Option<SubmissionRail> {
+            if self.eat(b"{\"kind\":\"public_rpc\"}").is_some() {
+                return Some(SubmissionRail::PublicRpc);
+            }
+            self.eat(b"{\"kind\":\"private_pbs_bundle\",\"conditioning\":")?;
+            let conditioning = self.read_pbs_conditioning()?;
+            self.eat(b",\"threat_tx_raw\":")?;
+            let threat_tx_raw = if self.eat(b"null").is_some() {
+                None
+            } else {
+                Some(self.read_hex_vec()?)
+            };
+            self.eat(b",\"target_block\":")?;
+            let target_block = self.read_u64()?;
+            self.eat(b",\"replacement_uuid\":")?;
+            let replacement_uuid = if self.eat(b"null").is_some() {
+                None
+            } else {
+                Some(self.read_uuid_bytes()?)
+            };
+            self.eat(b",\"intent_expires_at_unix\":")?;
+            let intent_expires_at_unix = self.read_u64()?;
+            self.eat_byte(b'}')?;
+            Some(SubmissionRail::PrivatePbsBundle {
+                conditioning,
+                threat_tx_raw,
+                target_block,
+                replacement_uuid,
+                intent_expires_at_unix,
+            })
+        }
     }
 
     pub(super) fn try_decode_nonce_lease(bytes: &[u8]) -> Option<NonceLeaseRecord> {
@@ -3655,7 +4243,9 @@ mod fast_json {
         };
         cur.eat(b",\"superseded_attempts\":")?;
         let superseded_attempts = cur.read_array(Cursor::read_superseded_attempt)?;
-        cur.eat(b",\"submission_rail\":{\"kind\":\"public_rpc\"}}")?;
+        cur.eat(b",\"submission_rail\":")?;
+        let submission_rail = cur.read_submission_rail()?;
+        cur.eat_byte(b'}')?;
         if !cur.0.is_empty() {
             return None;
         }
@@ -3683,7 +4273,7 @@ mod fast_json {
             state,
             executable,
             superseded_attempts,
-            submission_rail: SubmissionRail::PublicRpc,
+            submission_rail,
         })
     }
 }
@@ -4504,6 +5094,11 @@ pub(crate) mod tests {
                 };
                 let raw = serde_json::to_vec(&lease).expect("serialize lease");
                 assert_eq!(
+                    fast_json::encode_nonce_lease(&lease),
+                    raw,
+                    "fast encoder must match serde_json::to_vec byte-for-byte ({chain:?}, {status:?})"
+                );
+                assert_eq!(
                     fast_json::try_decode_nonce_lease(&raw),
                     Some(lease),
                     "fast path must handle canonical NonceLeaseRecord ({chain:?}, {status:?})"
@@ -4671,6 +5266,11 @@ pub(crate) mod tests {
             };
             let raw = serde_json::to_vec(&entry).expect("serialize canonical entry");
             assert_eq!(
+                fast_json::encode_journal_entry(&entry),
+                raw,
+                "fast encoder must match serde_json::to_vec byte-for-byte on variant {i}"
+            );
+            assert_eq!(
                 fast_json::try_decode_journal_entry(&raw),
                 Some(entry.clone()),
                 "fast path must handle canonical JournalEntry variant {i}"
@@ -4687,19 +5287,129 @@ pub(crate) mod tests {
                 entry
             );
 
-            let mut pbs = entry;
-            pbs.submission_rail = SubmissionRail::PrivatePbsBundle {
+            assert_fast_json_pbs_rails(&entry, i);
+        }
+    }
+
+    fn assert_fast_json_pbs_rails(base_entry: &JournalEntry, variant_idx: usize) {
+        let pbs_rails = [
+            SubmissionRail::PrivatePbsBundle {
                 conditioning: PbsBundleConditioning::AtomicBackrun,
                 threat_tx_raw: Some(vec![0x02, 0xaa]),
                 target_block: 25_000_001,
                 replacement_uuid: Some([0x33u8; 16]),
                 intent_expires_at_unix: 1_796_400_500,
-            };
+            },
+            SubmissionRail::PrivatePbsBundle {
+                conditioning: PbsBundleConditioning::AtomicFrontrunIfPreserving,
+                threat_tx_raw: None,
+                target_block: 0,
+                replacement_uuid: None,
+                intent_expires_at_unix: u64::MAX,
+            },
+            SubmissionRail::PrivatePbsBundle {
+                conditioning: PbsBundleConditioning::PrivateStandaloneCredible,
+                threat_tx_raw: Some(Vec::new()),
+                target_block: 99,
+                replacement_uuid: Some([
+                    0, 1, 9, 10, 99, 100, 199, 200, 250, 255, 7, 42, 88, 128, 177, 244,
+                ]),
+                intent_expires_at_unix: 10,
+            },
+        ];
+        for (rail_idx, rail) in pbs_rails.into_iter().enumerate() {
+            let mut pbs = base_entry.clone();
+            pbs.submission_rail = rail;
             let pbs_raw = serde_json::to_vec(&pbs).expect("serialize pbs");
-            assert!(fast_json::try_decode_journal_entry(&pbs_raw).is_none());
+            assert_eq!(
+                fast_json::encode_journal_entry(&pbs),
+                pbs_raw,
+                "fast encoder must match serde_json::to_vec on PBS rail {rail_idx} variant {variant_idx}"
+            );
+            assert_eq!(
+                fast_json::try_decode_journal_entry(&pbs_raw),
+                Some(pbs.clone()),
+                "fast decoder must handle canonical PrivatePbsBundle rail {rail_idx} variant {variant_idx}"
+            );
             assert_eq!(
                 fast_json::decode_journal_entry(&pbs_raw).expect("decode pbs"),
                 pbs
+            );
+            let pbs_pretty = serde_json::to_vec_pretty(&pbs).expect("pretty pbs");
+            assert!(
+                fast_json::try_decode_journal_entry(&pbs_pretty).is_none(),
+                "pretty PBS must fall back to serde_json"
+            );
+            assert_eq!(
+                fast_json::decode_journal_entry(&pbs_pretty).expect("decode pretty pbs"),
+                pbs
+            );
+        }
+    }
+
+    #[test]
+    fn fast_json_encode_boundary_integers_and_scratch_reuse_parity() {
+        let edge_u128s: [u128; 10] = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            1_000_000_000_000_000_000_000_000_000_000_000_000,
+            u128::MAX,
+        ];
+        let mut entry_buf = Vec::new();
+        let mut lease_buf = Vec::new();
+        for (idx, &fee) in edge_u128s.iter().enumerate() {
+            let mut entry = executable_entry();
+            entry.sender = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+            entry.nonce = u64::try_from(idx).unwrap_or(0);
+            entry.max_fee_per_gas = fee;
+            entry.max_priority_fee_per_gas = fee / 2;
+            entry.approved_fee_ceiling = Some(FeeCeiling {
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: fee.saturating_sub(1),
+            });
+            entry.raw_eip2718 = vec![0xab; idx.saturating_mul(137)];
+            fast_json::encode_journal_entry_into(&entry, &mut entry_buf);
+            assert_eq!(
+                entry_buf,
+                serde_json::to_vec(&entry).expect("serde entry"),
+                "scratch-reused journal entry encoding diverged on edge fee {fee}"
+            );
+            assert_eq!(
+                fast_json::try_decode_journal_entry(&entry_buf),
+                Some(entry.clone()),
+                "roundtrip decode diverged on edge fee {fee}"
+            );
+
+            let lease = NonceLeaseRecord {
+                chain: Chain::EthereumMainnet,
+                sender: entry.sender,
+                nonce: if idx == 0 {
+                    0
+                } else {
+                    u64::MAX.saturating_sub(entry.nonce)
+                },
+                execution_id: entry.execution_id,
+                tx_index: u32::try_from(idx).unwrap_or(0),
+                tx_envelope_hash: entry.tx_envelope_hash,
+                status: LeaseStatus::Active,
+                leased_at_unix_secs: 999_999_999_999,
+            };
+            fast_json::encode_nonce_lease_into(&lease, &mut lease_buf);
+            assert_eq!(
+                lease_buf,
+                serde_json::to_vec(&lease).expect("serde lease"),
+                "scratch-reused lease encoding diverged on idx {idx}"
+            );
+            assert_eq!(
+                fast_json::try_decode_nonce_lease(&lease_buf),
+                Some(lease),
+                "roundtrip lease decode diverged on idx {idx}"
             );
         }
     }

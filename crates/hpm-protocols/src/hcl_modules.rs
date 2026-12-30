@@ -154,7 +154,7 @@ pub struct ProtocolModuleEntry {
 }
 
 /// Raw TOML representation of `protocols/manifest.toml`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct RawProtocolsManifest {
     schema_version: String,
     hash_algorithm: String,
@@ -313,13 +313,12 @@ impl LazyProtocolModule {
                 Ok(text) => text,
                 Err(err) => return Err(CachedProtocolError::from_protocol_error(err)),
             };
-            let actual_sha = sha256_hex(source_text.as_bytes());
-            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-                return Err(CachedProtocolError::HashMismatch {
-                    module_id: Box::from(entry.id.as_str()),
-                    expected: Box::from(entry.sha256.as_str()),
-                    actual: actual_sha.into_boxed_str(),
-                });
+            if let Err(err) = verify_sha256_hex(
+                source_text.as_bytes(),
+                entry.sha256.as_str(),
+                entry.id.as_str(),
+            ) {
+                return Err(CachedProtocolError::from_protocol_error(err));
             }
             if let Err(err) = validate_import_edges_fast_or_ast(
                 entry,
@@ -358,12 +357,24 @@ impl LazyProtocolModule {
 pub struct ProtocolModuleRegistry {
     workspace_root: Option<PathBuf>,
     entries: BTreeMap<String, ProtocolModuleEntry>,
-    module_cells: BTreeMap<String, LazyProtocolModule>,
+    module_cells: OnceLock<BTreeMap<String, LazyProtocolModule>>,
     shared_sources_cache: OnceLock<Arc<BTreeMap<String, String>>>,
     contracts_dir: Option<PathBuf>,
 }
 
 impl ProtocolModuleRegistry {
+    fn get_or_init_module_cells(&self) -> &BTreeMap<String, LazyProtocolModule> {
+        self.module_cells.get_or_init(|| {
+            let mut cells = BTreeMap::new();
+            for path_key in self.entries.keys() {
+                cells.insert(
+                    String::from(path_key.as_str()),
+                    LazyProtocolModule::new_lazy(),
+                );
+            }
+            cells
+        })
+    }
     /// Loads `<workspace_root>/protocols/manifest.toml`, eagerly validates its confinement,
     /// schema, canonical paths, uniqueness, and strictly acyclic `depends_on` DAG, and defers
     /// per-module `O_NOFOLLOW` file reads, SHA-256 verification, and AST import-edge validation
@@ -386,19 +397,11 @@ impl ProtocolModuleRegistry {
         let entries = parse_manifest_entries(workspace_root)?;
         validate_dependency_dag(&entries)?;
 
-        let mut module_cells: BTreeMap<String, LazyProtocolModule> = BTreeMap::new();
-        for path_key in entries.keys() {
-            module_cells.insert(
-                String::from(path_key.as_str()),
-                LazyProtocolModule::new_lazy(),
-            );
-        }
-
         let contracts_dir = workspace_root.join("contracts");
         Ok(Self {
             workspace_root: Some(PathBuf::from(workspace_root)),
             entries,
-            module_cells,
+            module_cells: OnceLock::new(),
             shared_sources_cache: OnceLock::new(),
             contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
         })
@@ -511,10 +514,25 @@ impl ProtocolModuleRegistry {
             depends_on,
             protocols: Vec::new(),
         };
-        self.module_cells.insert(
-            String::from(path),
-            LazyProtocolModule::new_preloaded(source),
-        );
+        if let Some(cells) = self.module_cells.get_mut() {
+            cells.insert(
+                String::from(path),
+                LazyProtocolModule::new_preloaded(source),
+            );
+        } else {
+            let mut cells = BTreeMap::new();
+            for path_key in self.entries.keys() {
+                cells.insert(
+                    String::from(path_key.as_str()),
+                    LazyProtocolModule::new_lazy(),
+                );
+            }
+            cells.insert(
+                String::from(path),
+                LazyProtocolModule::new_preloaded(source),
+            );
+            let _ = self.module_cells.set(cells);
+        }
         self.entries.insert(String::from(path), entry);
         // Reset cached shared map so prior `Arc` snapshots remain immutable and the next
         // `build_compile_options` call reflects the newly registered module.
@@ -561,12 +579,11 @@ impl ProtocolModuleRegistry {
                 .ok_or_else(|| ProtocolError::ProtocolModuleNotFound {
                     path: String::from(path),
                 })?;
-        let cell =
-            self.module_cells
-                .get(path)
-                .ok_or_else(|| ProtocolError::ProtocolModuleNotFound {
-                    path: String::from(path),
-                })?;
+        let cell = self.get_or_init_module_cells().get(path).ok_or_else(|| {
+            ProtocolError::ProtocolModuleNotFound {
+                path: String::from(path),
+            }
+        })?;
         cell.get_or_verify_strict(self.workspace_root.as_deref(), entry)
     }
 
@@ -586,9 +603,10 @@ impl ProtocolModuleRegistry {
 
     fn get_or_build_shared_sources(&self) -> &Arc<BTreeMap<String, String>> {
         self.shared_sources_cache.get_or_init(|| {
+            let cells = self.get_or_init_module_cells();
             let mut map: BTreeMap<String, String> = BTreeMap::new();
             for (path, entry) in &self.entries {
-                if let Some(cell) = self.module_cells.get(path.as_str())
+                if let Some(cell) = cells.get(path.as_str())
                     && let Ok(src) = cell.get_or_verify_fast(self.workspace_root.as_deref(), entry)
                 {
                     map.insert(String::from(path.as_str()), String::from(src));
@@ -767,14 +785,7 @@ impl ProtocolModuleRegistry {
         registry: &ContractRegistry,
     ) -> Result<ModuleVerificationOutcome, ProtocolError> {
         let src = self.try_module_source(path)?;
-        let actual_sha = sha256_hex(src.as_bytes());
-        if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-            return Err(ProtocolError::ProtocolModuleHashMismatch {
-                module_id: String::from(entry.id.as_str()),
-                expected: String::from(entry.sha256.as_str()),
-                actual: actual_sha,
-            });
-        }
+        verify_sha256_hex(src.as_bytes(), entry.sha256.as_str(), entry.id.as_str())?;
         validate_ast_import_edges_match_manifest(entry, src)?;
 
         if entry.kind == ProtocolModuleKind::Provider {
@@ -899,6 +910,27 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
+/// Verifies `sha256(bytes)` against `expected_hex` (case-insensitive) without heap-allocating a
+/// hex `String` on the matching path.
+fn verify_sha256_hex(
+    bytes: &[u8],
+    expected_hex: &str,
+    module_id: &str,
+) -> Result<(), ProtocolError> {
+    let digest = Sha256::digest(bytes);
+    let mut expected_bytes = [0u8; 32];
+    if hex::decode_to_slice(expected_hex, &mut expected_bytes).is_ok()
+        && digest.as_slice() == expected_bytes.as_slice()
+    {
+        return Ok(());
+    }
+    Err(ProtocolError::ProtocolModuleHashMismatch {
+        module_id: String::from(module_id),
+        expected: String::from(expected_hex),
+        actual: hex::encode(digest),
+    })
+}
+
 /// Reads a workspace-relative UTF-8 regular file without following symlinks (`O_NOFOLLOW`).
 ///
 /// # Errors
@@ -909,16 +941,12 @@ pub fn read_confined_regular_file_utf8(
     workspace_root: &Path,
     rel: &str,
 ) -> Result<String, ProtocolError> {
-    let segments = validate_canonical_rel_module_path(rel)?;
-    read_confined_segments_utf8(workspace_root, rel, &segments)
+    validate_rel_module_path(rel)?;
+    read_confined_rel_utf8(workspace_root, rel)
 }
 
 #[cfg(unix)]
-fn read_confined_segments_utf8(
-    workspace_root: &Path,
-    rel: &str,
-    segments: &[&str],
-) -> Result<String, ProtocolError> {
+fn read_confined_rel_utf8(workspace_root: &Path, rel: &str) -> Result<String, ProtocolError> {
     use std::fs::File;
     use std::io::Read as _;
 
@@ -934,13 +962,14 @@ fn read_confined_segments_utf8(
         }
     })?;
 
-    let Some((leaf, parents)) = segments.split_last() else {
-        return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("empty relative module path '{rel}'"),
-        });
-    };
-    for seg in parents {
-        dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
+    let mut parts = rel.split('/').peekable();
+    let mut leaf: Option<&str> = None;
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            leaf = Some(seg);
+            break;
+        }
+        dir_fd = openat(&dir_fd, seg, dir_flags, Mode::empty()).map_err(|err| {
             ProtocolError::ProtocolModuleIo {
                 detail: format!(
                     "confined directory open rejected component '{seg}' while resolving '{rel}': {err}"
@@ -948,9 +977,14 @@ fn read_confined_segments_utf8(
             }
         })?;
     }
+    let Some(leaf) = leaf else {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("empty relative module path '{rel}'"),
+        });
+    };
 
     let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty()).map_err(|err| {
+    let file_fd = openat(&dir_fd, leaf, leaf_flags, Mode::empty()).map_err(|err| {
         ProtocolError::ProtocolModuleIo {
             detail: format!("confined file open rejected '{rel}': {err}"),
         }
@@ -965,7 +999,8 @@ fn read_confined_segments_utf8(
     }
 
     let mut file = File::from(file_fd);
-    let initial_cap = usize::try_from(stat.st_size).unwrap_or(0);
+    // Reserve `+ 1` so `read_to_string`'s trailing EOF probe avoids a second realloc.
+    let initial_cap = usize::try_from(stat.st_size).unwrap_or(0).saturating_add(1);
     let mut text = String::with_capacity(initial_cap);
     file.read_to_string(&mut text)
         .map_err(|err| ProtocolError::ProtocolModuleIo {
@@ -975,11 +1010,7 @@ fn read_confined_segments_utf8(
 }
 
 #[cfg(not(unix))]
-fn read_confined_segments_utf8(
-    _workspace_root: &Path,
-    rel: &str,
-    _segments: &[&str],
-) -> Result<String, ProtocolError> {
+fn read_confined_rel_utf8(_workspace_root: &Path, rel: &str) -> Result<String, ProtocolError> {
     Err(ProtocolError::ProtocolModuleIo {
         detail: format!(
             "cannot read '{rel}': TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
@@ -1314,60 +1345,75 @@ fn validate_ast_import_edges_match_manifest(
     Ok(())
 }
 
-fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, ProtocolError> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.ends_with('/')
-        || rel.contains('\\')
-        || rel.contains('\0')
-    {
-        return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("non-canonical relative module path '{rel}'"),
-        });
-    }
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("absolute module path '{rel}' rejected"),
-        });
-    }
-    for comp in rel_path.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err(ProtocolError::ProtocolModuleIo {
-                detail: format!("non-canonical component rejected in module path '{rel}'"),
-            });
-        }
-    }
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(ProtocolError::ProtocolModuleIo {
-                detail: format!("non-canonical segment '{seg}' rejected in module path '{rel}'"),
-            });
-        }
-        segments.push(seg);
-    }
-    if segments.is_empty() {
-        return Err(ProtocolError::ProtocolModuleIo {
-            detail: format!("empty relative module path '{rel}'"),
-        });
-    }
-    Ok(segments)
-}
-
 /// Validates that `rel` is a canonical forward-slash workspace-relative path without traversal
-/// segments, backslashes, or null bytes.
+/// segments, backslashes, or null bytes (single-pass, zero heap allocations).
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::ProtocolModuleIo`] if `rel` is malformed.
 pub fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
-    let _ = validate_canonical_rel_module_path(rel)?;
+    let bytes = rel.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("non-canonical relative module path '{rel}'"),
+        });
+    };
+    if first == b'/' || last == b'/' {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("non-canonical relative module path '{rel}'"),
+        });
+    }
+    let mut seg_start = 0usize;
+    let mut has_colon = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\\' || b == b'\0' {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("non-canonical relative module path '{rel}'"),
+            });
+        }
+        if b == b':' {
+            has_colon = true;
+        }
+        if b == b'/' {
+            let seg = rel.get(seg_start..idx).unwrap_or("");
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(ProtocolError::ProtocolModuleIo {
+                    detail: format!(
+                        "non-canonical segment '{seg}' rejected in module path '{rel}'"
+                    ),
+                });
+            }
+            seg_start = idx.saturating_add(1);
+        }
+    }
+    let last_seg = rel.get(seg_start..).unwrap_or("");
+    if last_seg.is_empty() || last_seg == "." || last_seg == ".." {
+        return Err(ProtocolError::ProtocolModuleIo {
+            detail: format!("non-canonical segment '{last_seg}' rejected in module path '{rel}'"),
+        });
+    }
+    // On non-Unix targets (or if a Windows drive prefix `:` appeared), double-check `Path::components`.
+    if has_colon || !cfg!(unix) {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute() {
+            return Err(ProtocolError::ProtocolModuleIo {
+                detail: format!("absolute module path '{rel}' rejected"),
+            });
+        }
+        for comp in rel_path.components() {
+            if !matches!(comp, Component::Normal(_)) {
+                return Err(ProtocolError::ProtocolModuleIo {
+                    detail: format!("non-canonical component rejected in module path '{rel}'"),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitMark {
+    Unvisited,
     InProgress,
     Done,
 }
@@ -1375,55 +1421,323 @@ enum VisitMark {
 fn validate_dependency_dag(
     entries: &BTreeMap<String, ProtocolModuleEntry>,
 ) -> Result<(), ProtocolError> {
-    let mut marks: BTreeMap<&str, VisitMark> = BTreeMap::new();
-    for path in entries.keys() {
-        if !marks.contains_key(path.as_str()) {
-            dfs_dag(path.as_str(), entries, &mut marks)?;
+    let nodes: Vec<(&str, &ProtocolModuleEntry)> = entries
+        .iter()
+        .map(|(path, entry)| (path.as_str(), entry))
+        .collect();
+    let mut marks: Vec<VisitMark> = vec![VisitMark::Unvisited; nodes.len()];
+    for idx in 0..nodes.len() {
+        if marks.get(idx).copied() == Some(VisitMark::Unvisited) {
+            dfs_dag_indexed(idx, &nodes, &mut marks)?;
         }
     }
     Ok(())
 }
 
-fn dfs_dag<'a>(
-    node: &'a str,
-    entries: &'a BTreeMap<String, ProtocolModuleEntry>,
-    marks: &mut BTreeMap<&'a str, VisitMark>,
+fn dfs_dag_indexed(
+    idx: usize,
+    nodes: &[(&str, &ProtocolModuleEntry)],
+    marks: &mut [VisitMark],
 ) -> Result<(), ProtocolError> {
-    marks.insert(node, VisitMark::InProgress);
-    let Some(entry) = entries.get(node) else {
-        return Err(ProtocolError::ProtocolModuleNotFound {
-            path: String::from(node),
-        });
+    if let Some(slot) = marks.get_mut(idx) {
+        *slot = VisitMark::InProgress;
+    }
+    let Some(&(_, entry)) = nodes.get(idx) else {
+        return Ok(());
     };
     for dep in &entry.depends_on {
-        if !entries.contains_key(dep.as_str()) {
+        let Ok(dep_idx) = nodes.binary_search_by_key(&dep.as_str(), |&(k, _)| k) else {
             return Err(ProtocolError::ProtocolModuleNotFound {
                 path: String::from(dep.as_str()),
             });
-        }
-        match marks.get(dep.as_str()).copied() {
+        };
+        match marks.get(dep_idx).copied() {
             Some(VisitMark::InProgress) => {
                 return Err(ProtocolError::ProtocolModuleCycle {
                     module_path: String::from(dep.as_str()),
                 });
             }
             Some(VisitMark::Done) => {}
-            None => dfs_dag(dep.as_str(), entries, marks)?,
+            Some(VisitMark::Unvisited) | None => dfs_dag_indexed(dep_idx, nodes, marks)?,
         }
     }
-    marks.insert(node, VisitMark::Done);
+    if let Some(slot) = marks.get_mut(idx) {
+        *slot = VisitMark::Done;
+    }
     Ok(())
 }
 
-fn parse_manifest_entries(
-    workspace_root: &Path,
-) -> Result<BTreeMap<String, ProtocolModuleEntry>, ProtocolError> {
-    let manifest_raw = read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
+#[derive(Clone, Copy)]
+enum FastManifestSection {
+    Root,
+    Module,
+}
 
-    let parsed: RawProtocolsManifest =
-        toml::from_str(&manifest_raw).map_err(|err| ProtocolError::ProtocolManifestParse {
+#[derive(Default)]
+struct FastModuleBuilder {
+    id: Option<String>,
+    kind: Option<ProtocolModuleKind>,
+    path: Option<String>,
+    version: Option<String>,
+    sha256: Option<String>,
+    depends_on: Option<Vec<String>>,
+    protocols: Option<Vec<String>>,
+}
+
+impl FastModuleBuilder {
+    fn build(self) -> Option<ProtocolModuleEntry> {
+        Some(ProtocolModuleEntry {
+            id: self.id?,
+            kind: self.kind?,
+            path: self.path?,
+            version: self.version?,
+            sha256: self.sha256?,
+            depends_on: self.depends_on.unwrap_or_default(),
+            protocols: self.protocols.unwrap_or_default(),
+        })
+    }
+}
+
+#[inline]
+fn trim_toml_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return "";
+    };
+    if first != b' ' && first != b'\t' && last != b' ' && last != b'\t' {
+        return s;
+    }
+    let Some(start) = bytes.iter().position(|&b| b != b' ' && b != b'\t') else {
+        return "";
+    };
+    let Some(end) = bytes.iter().rposition(|&b| b != b' ' && b != b'\t') else {
+        return "";
+    };
+    s.get(start..=end).unwrap_or("")
+}
+
+#[inline]
+fn is_valid_toml_comment(comment: &str) -> bool {
+    comment
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+#[inline]
+fn is_valid_toml_trailing(trailing: &str) -> bool {
+    let trimmed = trim_toml_ws(trailing);
+    trimmed.is_empty() || (trimmed.starts_with('#') && is_valid_toml_comment(trimmed))
+}
+
+/// Single-pass scanner for a plain TOML basic string (no escapes, no control bytes, not `"""`),
+/// returning `(inner, next_byte_offset)` in one pass over the string bytes.
+#[inline]
+fn scan_plain_toml_str(raw: &str) -> Option<(&str, usize)> {
+    let bytes = raw.as_bytes();
+    if bytes.first().copied() != Some(b'"') {
+        return None;
+    }
+    if bytes.get(1).copied() == Some(b'"') && bytes.get(2).copied() == Some(b'"') {
+        return None;
+    }
+    let mut idx = 1usize;
+    while let Some(&b) = bytes.get(idx) {
+        if b == b'"' {
+            let inner = raw.get(1..idx)?;
+            return Some((inner, idx.saturating_add(1)));
+        }
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return None;
+        }
+        idx = idx.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn parse_toml_basic_str(raw: &str) -> Option<&str> {
+    let (inner, after) = scan_plain_toml_str(raw)?;
+    let trailing = raw.get(after..)?;
+    if trailing.is_empty() || is_valid_toml_trailing(trailing) {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+fn parse_toml_str_array(raw: &str) -> Option<Vec<String>> {
+    let mut rest = trim_toml_ws(raw.strip_prefix('[')?);
+    if let Some(after_close) = rest.strip_prefix(']') {
+        return is_valid_toml_trailing(after_close).then(Vec::new);
+    }
+    // Pre-size exact upper bound from comma count so even multi-dozen arrays allocate once.
+    let comma_count = rest.bytes().filter(|&b| b == b',').count();
+    let mut items = Vec::with_capacity(comma_count.saturating_add(1));
+    loop {
+        let (inner, after) = scan_plain_toml_str(rest)?;
+        items.push(String::from(inner));
+        rest = trim_toml_ws(rest.get(after..)?);
+        if let Some(after_close) = rest.strip_prefix(']') {
+            return is_valid_toml_trailing(after_close).then_some(items);
+        }
+        let after_comma = rest.strip_prefix(',')?;
+        rest = trim_toml_ws(after_comma);
+        if let Some(after_close) = rest.strip_prefix(']') {
+            return is_valid_toml_trailing(after_close).then_some(items);
+        }
+    }
+}
+
+#[inline]
+fn set_once<T>(slot: &mut Option<T>, val: T) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(val);
+    Some(())
+}
+
+#[inline]
+fn parse_module_kind(raw: &str) -> Option<ProtocolModuleKind> {
+    match raw {
+        "archetype" => Some(ProtocolModuleKind::Archetype),
+        "protocol" => Some(ProtocolModuleKind::Protocol),
+        "catalog" => Some(ProtocolModuleKind::Catalog),
+        "provider" => Some(ProtocolModuleKind::Provider),
+        _ => None,
+    }
+}
+
+fn assign_module_field(cur: &mut FastModuleBuilder, key: &str, val: &str) -> Option<()> {
+    match key {
+        "id" => set_once(&mut cur.id, String::from(parse_toml_basic_str(val)?)),
+        "kind" => set_once(
+            &mut cur.kind,
+            parse_module_kind(parse_toml_basic_str(val)?)?,
+        ),
+        "path" => set_once(&mut cur.path, String::from(parse_toml_basic_str(val)?)),
+        "version" => set_once(&mut cur.version, String::from(parse_toml_basic_str(val)?)),
+        "sha256" => set_once(&mut cur.sha256, String::from(parse_toml_basic_str(val)?)),
+        "depends_on" => set_once(&mut cur.depends_on, parse_toml_str_array(val)?),
+        "protocols" => set_once(&mut cur.protocols, parse_toml_str_array(val)?),
+        _ => None,
+    }
+}
+
+/// Strict single-pass parser for canonical `protocols/manifest.toml` layouts.
+///
+/// Returns `None` on any non-canonical TOML construct (escapes, literal/multiline strings,
+/// multiline arrays, comments inside arrays, unknown/duplicate/missing keys, or syntax errors)
+/// so [`parse_protocols_manifest_str`] falls back cleanly to `toml::from_str` with 100%
+/// identical parsing and error diagnostics.
+fn parse_protocols_manifest_fast(src: &str) -> Option<RawProtocolsManifest> {
+    let has_cr = src.as_bytes().contains(&b'\r');
+    let mut section = FastManifestSection::Root;
+    let mut schema_version: Option<String> = None;
+    let mut hash_algorithm: Option<String> = None;
+    let mut modules: Vec<ProtocolModuleEntry> = Vec::with_capacity(48);
+    let mut cur_module: Option<FastModuleBuilder> = None;
+
+    for raw_line in src.split('\n') {
+        let line = if has_cr {
+            let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if stripped.as_bytes().contains(&b'\r') {
+                return None;
+            }
+            stripped
+        } else {
+            raw_line
+        };
+        let trimmed = trim_toml_ws(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !is_valid_toml_comment(trimmed) {
+                return None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let after_header = trimmed.strip_prefix("[[modules]]")?;
+            if !is_valid_toml_trailing(after_header) {
+                return None;
+            }
+            if let Some(prev) = cur_module.take() {
+                modules.push(prev.build()?);
+            }
+            cur_module = Some(FastModuleBuilder::default());
+            section = FastManifestSection::Module;
+            continue;
+        }
+        let (raw_key, raw_val) = trimmed.split_once('=')?;
+        let key = trim_toml_ws(raw_key);
+        let val = trim_toml_ws(raw_val);
+        match section {
+            FastManifestSection::Root => match key {
+                "schema_version" => {
+                    set_once(
+                        &mut schema_version,
+                        String::from(parse_toml_basic_str(val)?),
+                    )?;
+                }
+                "hash_algorithm" => {
+                    set_once(
+                        &mut hash_algorithm,
+                        String::from(parse_toml_basic_str(val)?),
+                    )?;
+                }
+                _ => return None,
+            },
+            FastManifestSection::Module => {
+                assign_module_field(cur_module.as_mut()?, key, val)?;
+            }
+        }
+    }
+
+    if let Some(prev) = cur_module.take() {
+        modules.push(prev.build()?);
+    }
+
+    Some(RawProtocolsManifest {
+        schema_version: schema_version?,
+        hash_algorithm: hash_algorithm?,
+        modules,
+    })
+}
+
+fn find_first_duplicate_str<'a>(items: &mut [(&'a str, usize)]) -> Option<(&'a str, usize)> {
+    if items.len() < 2 {
+        return None;
+    }
+    items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut first_dup: Option<(&'a str, usize)> = None;
+    for pair in items.windows(2) {
+        if let [prev, cur] = pair
+            && prev.0 == cur.0
+            && first_dup.is_none_or(|(_, best_idx)| cur.1 < best_idx)
+        {
+            first_dup = Some(*cur);
+        }
+    }
+    first_dup
+}
+
+fn parse_protocols_manifest_str(src: &str) -> Result<RawProtocolsManifest, toml::de::Error> {
+    if let Some(parsed) = parse_protocols_manifest_fast(src) {
+        return Ok(parsed);
+    }
+    toml::from_str(src)
+}
+
+fn parse_manifest_entries_from_str(
+    manifest_raw: &str,
+) -> Result<BTreeMap<String, ProtocolModuleEntry>, ProtocolError> {
+    let parsed = parse_protocols_manifest_str(manifest_raw).map_err(|err| {
+        ProtocolError::ProtocolManifestParse {
             detail: format!("failed to parse protocols/manifest.toml: {err}"),
-        })?;
+        }
+    })?;
 
     if parsed.schema_version != PROTOCOLS_MANIFEST_SCHEMA_VERSION {
         return Err(ProtocolError::ProtocolManifestParse {
@@ -1442,36 +1756,63 @@ fn parse_manifest_entries(
         });
     }
 
-    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    // Validate paths and check duplicate `id` / `path` in exact manifest order without per-entry
+    // `String` clones, B-tree node allocations, or `HashSet` `getrandom` syscalls.
+    {
+        let mut id_refs: Vec<(&str, usize)> = Vec::with_capacity(parsed.modules.len());
+        let mut path_refs: Vec<(&str, usize)> = Vec::with_capacity(parsed.modules.len());
+        let mut first_path_err: Option<(usize, ProtocolError)> = None;
+        for (idx, entry) in parsed.modules.iter().enumerate() {
+            if first_path_err.is_none() {
+                if let Err(err) = validate_rel_module_path(&entry.path) {
+                    first_path_err = Some((idx, err));
+                } else {
+                    for dep in &entry.depends_on {
+                        if let Err(err) = validate_rel_module_path(dep) {
+                            first_path_err = Some((idx, err));
+                            break;
+                        }
+                    }
+                }
+            }
+            if first_path_err.is_none() {
+                id_refs.push((entry.id.as_str(), idx));
+                path_refs.push((entry.path.as_str(), idx));
+            }
+        }
+        let dup_id = find_first_duplicate_str(&mut id_refs);
+        let dup_path = find_first_duplicate_str(&mut path_refs);
+        if let Some((id, id_idx)) = dup_id
+            && dup_path.is_none_or(|(_, path_idx)| id_idx <= path_idx)
+        {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!("duplicate module id '{id}' in protocols/manifest.toml"),
+            });
+        }
+        if let Some((path, _)) = dup_path {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!("duplicate module path '{path}' in protocols/manifest.toml"),
+            });
+        }
+        if let Some((_, err)) = first_path_err {
+            return Err(err);
+        }
+    }
+
     let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
-
     for entry in parsed.modules {
-        validate_rel_module_path(&entry.path)?;
-        for dep in &entry.depends_on {
-            validate_rel_module_path(dep)?;
-        }
-        if !seen_ids.insert(String::from(entry.id.as_str())) {
-            return Err(ProtocolError::ProtocolManifestParse {
-                detail: format!(
-                    "duplicate module id '{}' in protocols/manifest.toml",
-                    entry.id
-                ),
-            });
-        }
-        if entries.contains_key(entry.path.as_str()) {
-            return Err(ProtocolError::ProtocolManifestParse {
-                detail: format!(
-                    "duplicate module path '{}' in protocols/manifest.toml",
-                    entry.path
-                ),
-            });
-        }
-
         let path_key = String::from(entry.path.as_str());
         entries.insert(path_key, entry);
     }
 
     Ok(entries)
+}
+
+fn parse_manifest_entries(
+    workspace_root: &Path,
+) -> Result<BTreeMap<String, ProtocolModuleEntry>, ProtocolError> {
+    let manifest_raw = read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
+    parse_manifest_entries_from_str(&manifest_raw)
 }
 
 fn collect_transitive_manifest_closure(
@@ -1505,31 +1846,31 @@ fn load_entries_from_workspace(
     entries: BTreeMap<String, ProtocolModuleEntry>,
 ) -> Result<ProtocolModuleRegistry, ProtocolError> {
     let entry_refs: Vec<&ProtocolModuleEntry> = entries.values().collect();
-    let loaded_sources = run_scoped_ordered(&entry_refs, |entry| {
-        let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
-        let actual_sha = sha256_hex(source_text.as_bytes());
-        if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-            return Err(ProtocolError::ProtocolModuleHashMismatch {
-                module_id: String::from(entry.id.as_str()),
-                expected: String::from(entry.sha256.as_str()),
-                actual: actual_sha,
-            });
-        }
-        validate_ast_import_edges_match_manifest(entry, source_text.as_str())?;
-        Ok(source_text)
-    });
+    let loaded_sources =
+        run_scoped_ordered(&entry_refs, |entry| -> Result<String, ProtocolError> {
+            let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
+            verify_sha256_hex(
+                source_text.as_bytes(),
+                entry.sha256.as_str(),
+                entry.id.as_str(),
+            )?;
+            validate_ast_import_edges_match_manifest(entry, source_text.as_str())?;
+            Ok(source_text)
+        });
 
-    let mut module_cells: BTreeMap<String, LazyProtocolModule> = BTreeMap::new();
+    let mut cells: BTreeMap<String, LazyProtocolModule> = BTreeMap::new();
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     for (path_key, loaded) in entries.keys().zip(loaded_sources) {
         let source_text = loaded?;
-        module_cells.insert(
+        cells.insert(
             String::from(path_key.as_str()),
             LazyProtocolModule::new_preloaded(source_text.as_str()),
         );
         sources.insert(String::from(path_key.as_str()), source_text);
     }
 
+    let module_cells = OnceLock::new();
+    let _ = module_cells.set(cells);
     let shared_sources_cache = OnceLock::new();
     let _ = shared_sources_cache.set(Arc::new(sources));
     let contracts_dir = workspace_root.join("contracts");
@@ -2348,5 +2689,149 @@ protocols = []
         ));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fast_protocols_manifest_parser_matches_toml_reference_and_fallbacks() {
+        use super::{
+            RawProtocolsManifest, parse_protocols_manifest_fast, parse_protocols_manifest_str,
+        };
+
+        let root = test_workspace_root();
+        let manifest_raw =
+            std::fs::read_to_string(root.join("protocols/manifest.toml")).expect("read manifest");
+
+        // 1. Canonical workspace protocols/manifest.toml MUST hit the fast path and match
+        //    `toml::from_str` bit-for-bit.
+        let fast = parse_protocols_manifest_fast(&manifest_raw)
+            .expect("canonical protocols/manifest.toml must hit fast parser");
+        let reference: RawProtocolsManifest =
+            toml::from_str(&manifest_raw).expect("toml reference parse");
+        assert_eq!(fast, reference);
+        assert_eq!(
+            parse_protocols_manifest_str(&manifest_raw).expect("fast wrapper"),
+            reference
+        );
+
+        // 2. Trailing commas, inline comments, CRLF, and omitted default arrays work cleanly.
+        let canonical_variants = [
+            manifest_raw.replace('\n', "\r\n"),
+            String::from(concat!(
+                "schema_version = \"1.0.0\" # comment\n",
+                "hash_algorithm = \"sha256\"\n\n",
+                "[[modules]] # entry\n",
+                "id = \"m1\"\nkind = \"protocol\"\npath = \"protocols/m1.hcl\"\n",
+                "version = \"1.0.0\"\nsha256 = \"00\"\n",
+                "depends_on = [\"protocols/a.hcl\",]\n",
+                "protocols = [\"p1\",] # trailing\n",
+            )),
+            String::from(concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"archetype\"\npath = \"protocols/m1.hcl\"\n",
+                "version = \"1.0.0\"\nsha256 = \"00\"\n",
+            )),
+            String::from("schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n"),
+        ];
+        for sample in &canonical_variants {
+            let want: RawProtocolsManifest = toml::from_str(sample).expect("reference valid");
+            assert!(
+                parse_protocols_manifest_fast(sample).is_some(),
+                "expected fast path hit on canonical sample"
+            );
+            assert_eq!(parse_protocols_manifest_str(sample).expect("parsed"), want);
+        }
+
+        // 3. Non-canonical valid TOML MUST return None from fast path and fall back seamlessly.
+        let valid_fallbacks = [
+            "schema_version = '1.0.0'\nhash_algorithm = 'sha256'\n",
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\nextra_key = 1\n",
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m\\t1\"\nkind = \"catalog\"\npath = \"protocols/m1.hcl\"\n",
+                "version = \"1.0.0\"\nsha256 = \"00\"\n",
+                "depends_on = [\n  \"protocols/a.hcl\",\n]\n",
+                "protocols = [\"p1\" # inline comment\n]\n",
+            ),
+            "schema_version = \"\"\"1.0.0\"\"\"\nhash_algorithm = \"sha256\"\n",
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"provider\"\npath = \"protocols/m1.hcl\"\n",
+                "version = \"1.0.0\"\nsha256 = \"00\"\nextra = true\n",
+            ),
+        ];
+        for sample in valid_fallbacks {
+            assert!(
+                parse_protocols_manifest_fast(sample).is_none(),
+                "non-canonical sample must fall back to toml::from_str"
+            );
+            let want: RawProtocolsManifest = toml::from_str(sample).expect("reference valid");
+            assert_eq!(
+                parse_protocols_manifest_str(sample).expect("fallback parsed"),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn fast_protocols_manifest_parser_rejects_adversarial_toml_identically() {
+        use super::{
+            RawProtocolsManifest, parse_protocols_manifest_fast, parse_protocols_manifest_str,
+        };
+
+        // Invalid / adversarial TOML MUST return None from fast path and reject with the
+        // EXACT error message of `toml::from_str`.
+        let invalid_cases = [
+            "schema_version = \"1.0.0\"\rhash_algorithm = \"sha256\"\n",
+            "schema_version = \"1.0.0\"\nschema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n",
+            "schema_version = \"1.0.0\"\n# bad\x07comment\nhash_algorithm = \"sha256\"\n",
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\x0b\n",
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"unknown_kind\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nid = \"m2\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+                "depends_on = []\ndepends_on = []\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]] junk\nid = \"m1\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+                "depends_on = [\"a\" \"b\"]\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+                "depends_on = [\"a\"] trailing\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"m1\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\n",
+            ),
+            concat!(
+                "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\n",
+                "[[modules]]\nid = \"bad\x7f\"\nkind = \"protocol\"\npath = \"a\"\nversion = \"1\"\nsha256 = \"0\"\n",
+            ),
+            "schema_version = \"1.0.0\"\n\n[[modules]]\nhash_algorithm = \"sha256\"\n",
+        ];
+        for bad in invalid_cases {
+            assert!(
+                parse_protocols_manifest_fast(bad).is_none(),
+                "invalid sample must not be accepted by fast parser: {bad:?}"
+            );
+            let want_err = toml::from_str::<RawProtocolsManifest>(bad)
+                .unwrap_err()
+                .to_string();
+            let got_err = parse_protocols_manifest_str(bad).unwrap_err().to_string();
+            assert_eq!(got_err, want_err);
+        }
     }
 }

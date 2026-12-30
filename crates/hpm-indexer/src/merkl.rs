@@ -455,15 +455,16 @@ async fn verify_merkl_proxy(
 
 #[cfg(test)]
 mod tests {
-    use core::fmt::Write as _;
     use std::collections::{BTreeMap, HashMap};
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     use alloy_eips::BlockNumberOrTag;
-    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, keccak256};
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, hex, keccak256};
     use alloy_sol_types::{SolCall, SolValue};
     use hpm_domain::merkle::hash_sorted_pair;
     use hpm_domain::{Chain, ContractId};
@@ -477,6 +478,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
     use url::Url;
 
     use super::campaign::{distributorCall, getLatestCampaignParamsCall};
@@ -519,8 +521,11 @@ mod tests {
         code_by_addr: HashMap<Address, Vec<u8>>,
         storage: HashMap<(B256, Address, U256), B256>,
         calls: HashMap<CallKey, CallOutcome>,
-        proxy_delay_ms: u64,
-        call_delay_ms: u64,
+        overlap_gate_target: AtomicUsize,
+        overlap_gate_notify: Arc<Notify>,
+        hold_proxy_until_eth_calls: AtomicUsize,
+        eth_calls_completed: AtomicUsize,
+        eth_calls_completed_notify: Arc<Notify>,
         force_multicall_subcall_fail: bool,
         reorg_on_eth_call: Option<B256>,
         total_rpcs: AtomicUsize,
@@ -537,12 +542,15 @@ mod tests {
             self.multicall_rpcs.store(0, Ordering::SeqCst);
             self.in_flight.store(0, Ordering::SeqCst);
             self.peak_in_flight.store(0, Ordering::SeqCst);
+            self.eth_calls_completed.store(0, Ordering::SeqCst);
             self.saw_state_read_after_canonical_check
                 .store(false, Ordering::SeqCst);
             self.canonical_check_count.store(0, Ordering::SeqCst);
         }
 
         fn block_json(&self, hash: B256) -> Value {
+            static ZERO_BLOOM: OnceLock<String> = OnceLock::new();
+            let bloom = ZERO_BLOOM.get_or_init(|| format!("0x{}", "00".repeat(256)));
             json!({
                 "number": format!("{:#x}", self.block_number),
                 "hash": format!("{hash:#x}"),
@@ -553,7 +561,7 @@ mod tests {
                 "mixHash": format!("{:#x}", B256::repeat_byte(0xaa)),
                 "nonce": "0x0000000000000000",
                 "sha3Uncles": format!("{:#x}", B256::ZERO),
-                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "logsBloom": bloom,
                 "transactionsRoot": format!("{:#x}", B256::ZERO),
                 "receiptsRoot": format!("{:#x}", B256::ZERO),
                 "miner": format!("{:#x}", Address::ZERO),
@@ -567,27 +575,11 @@ mod tests {
     }
 
     fn hex_encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-        for &b in bytes {
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
+        hex::encode(bytes)
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {
-        let clean = s.trim_start_matches("0x");
-        let mut out = Vec::with_capacity(clean.len() / 2);
-        let bytes = clean.as_bytes();
-        let mut idx = 0usize;
-        while idx.saturating_add(1) < bytes.len() {
-            let pair = bytes
-                .get(idx..idx.saturating_add(2))
-                .and_then(|sl| core::str::from_utf8(sl).ok())
-                .unwrap_or("00");
-            out.push(u8::from_str_radix(pair, 16).unwrap_or(0));
-            idx = idx.saturating_add(2);
-        }
-        out
+        hex::decode(s.trim_start_matches("0x")).unwrap_or_default()
     }
 
     fn handle_eth_call(guard: &MockMerklRpc, id: &Value, params: &[Value]) -> Value {
@@ -755,6 +747,40 @@ mod tests {
         }
     }
 
+    async fn wait_mock_gates(st: &Arc<RwLock<MockMerklRpc>>, method: &str) {
+        let (prev_max, active, overlap_target, overlap_notify, hold_target, eth_done_notify) = {
+            let guard = st.read();
+            let active = guard.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let prev_max = guard.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+            (
+                prev_max,
+                active,
+                guard.overlap_gate_target.load(Ordering::SeqCst),
+                Arc::clone(&guard.overlap_gate_notify),
+                guard.hold_proxy_until_eth_calls.load(Ordering::SeqCst),
+                Arc::clone(&guard.eth_calls_completed_notify),
+            )
+        };
+        if overlap_target > 0 && matches!(method, "eth_getCode" | "eth_getStorageAt" | "eth_call") {
+            if prev_max.max(active) >= overlap_target {
+                overlap_notify.notify_waiters();
+            } else {
+                let mut notified = pin!(overlap_notify.notified());
+                notified.as_mut().enable();
+                if st.read().peak_in_flight.load(Ordering::SeqCst) < overlap_target {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), notified).await;
+                }
+            }
+        }
+        if hold_target > 0 && matches!(method, "eth_getCode" | "eth_getStorageAt") {
+            let mut notified = pin!(eth_done_notify.notified());
+            notified.as_mut().enable();
+            if st.read().eth_calls_completed.load(Ordering::SeqCst) < hold_target {
+                let _ = tokio::time::timeout(Duration::from_millis(200), notified).await;
+            }
+        }
+    }
+
     async fn spawn_mock_merkl_erpc(state: Arc<RwLock<MockMerklRpc>>) -> Result<ErpcClient, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -765,7 +791,9 @@ mod tests {
                 let _ = stream.set_nodelay(true);
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut body_buf = Vec::with_capacity(2048);
+                    let mut resp_buf = Vec::with_capacity(2560);
                     let mut tmp = [0u8; 8192];
                     loop {
                         let header_end = loop {
@@ -800,25 +828,13 @@ mod tests {
                             }
                             buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
                         }
-                        let req_body = buf.get(header_end..total_len).unwrap_or(&[]).to_vec();
+                        let req_json: Value =
+                            serde_json::from_slice(buf.get(header_end..total_len).unwrap_or(&[]))
+                                .unwrap_or_else(|_| json!({}));
                         buf.drain(..total_len);
 
-                        let req_json: Value =
-                            serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                         let method = req_json.get("method").and_then(Value::as_str).unwrap_or("");
-                        let delay_ms = {
-                            let guard = st.read();
-                            let active = guard.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                            guard.peak_in_flight.fetch_max(active, Ordering::SeqCst);
-                            match method {
-                                "eth_getCode" | "eth_getStorageAt" => guard.proxy_delay_ms,
-                                "eth_call" => guard.call_delay_ms,
-                                _ => 0,
-                            }
-                        };
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
+                        wait_mock_gates(&st, method).await;
                         let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
                         let params = req_json
                             .get("params")
@@ -827,17 +843,27 @@ mod tests {
                         let resp_json = handle_rpc_request(&st, &id, method, params);
                         st.read().in_flight.fetch_sub(1, Ordering::SeqCst);
 
-                        let Ok(body) = serde_json::to_vec(&resp_json) else {
+                        body_buf.clear();
+                        if serde_json::to_writer(&mut body_buf, &resp_json).is_err() {
                             return;
-                        };
-                        let resp = format!(
+                        }
+                        resp_buf.clear();
+                        let _ = write!(
+                            &mut resp_buf,
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                            body.len()
+                            body_buf.len()
                         );
-                        if stream.write_all(resp.as_bytes()).await.is_err()
-                            || stream.write_all(&body).await.is_err()
-                        {
+                        resp_buf.extend_from_slice(&body_buf);
+                        if stream.write_all(&resp_buf).await.is_err() {
                             return;
+                        }
+                        if method == "eth_call" {
+                            let guard = st.read();
+                            let done = guard.eth_calls_completed.fetch_add(1, Ordering::SeqCst) + 1;
+                            let target = guard.hold_proxy_until_eth_calls.load(Ordering::SeqCst);
+                            if target > 0 && done >= target {
+                                guard.eth_calls_completed_notify.notify_waiters();
+                            }
                         }
                     }
                 });
@@ -868,18 +894,105 @@ mod tests {
         creator_impl: Address,
     }
 
-    async fn build_harness(contract_ids: &[&str]) -> Result<MerklHarness, String> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("contracts");
-        let manifest_text =
-            std::fs::read_to_string(dir.join("manifest.toml")).map_err(|e| e.to_string())?;
-        let mut manifest =
-            ManifestFile::from_toml_str(&manifest_text).map_err(|e| e.to_string())?;
+    fn cached_base_manifest() -> Result<&'static (PathBuf, ManifestFile), String> {
+        static CACHE: OnceLock<Result<(PathBuf, ManifestFile), String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("contracts");
+                let manifest_text = std::fs::read_to_string(dir.join("manifest.toml"))
+                    .map_err(|e| e.to_string())?;
+                let mut manifest =
+                    ManifestFile::from_toml_str(&manifest_text).map_err(|e| e.to_string())?;
+                manifest.contracts.retain(|entry| {
+                    matches!(
+                        entry.id.as_str(),
+                        "merkl_distributor_base" | "merkl_creator_base"
+                    )
+                });
+                Ok((dir, manifest))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    struct CachedMerklRegistry {
+        registry: ContractRegistry,
+        proxy_entries: Vec<(Address, Address)>,
+        distributor: Address,
+        distributor_impl: Address,
+        creator: Address,
+        creator_impl: Address,
+    }
+
+    fn build_cached_registry(
+        dir: &Path,
+        base_manifest: &ManifestFile,
+        contract_ids: &[&str],
+    ) -> Result<CachedMerklRegistry, String> {
+        let mut manifest = base_manifest.clone();
         manifest
             .contracts
             .retain(|entry| contract_ids.contains(&entry.id.as_str()));
+        let mut proxy_entries = Vec::with_capacity(manifest.contracts.len());
+        let pcode = [0x60u8, 0x01, 0x00];
+        let icode = [0x60u8, 0x02, 0x00];
+        let pcode_hash = format!("{:#x}", keccak256(pcode));
+        let icode_hash = format!("{:#x}", keccak256(icode));
+        for entry in &mut manifest.contracts {
+            let proxy: Address = entry.address.parse().map_err(|e| format!("{e}"))?;
+            let imp: Address = entry
+                .implementation
+                .as_deref()
+                .ok_or_else(|| "missing implementation".to_owned())?
+                .parse()
+                .map_err(|e| format!("{e}"))?;
+            entry.codehash.clone_from(&pcode_hash);
+            entry.implementation_codehash = Some(icode_hash.clone());
+            proxy_entries.push((proxy, imp));
+        }
+        let registry =
+            ContractRegistry::from_manifest(dir, &manifest).map_err(|e| e.to_string())?;
+        let dist_contract = registry
+            .get_by_id(&ContractId::new("merkl_distributor_base").map_err(|e| e.to_string())?);
+        let creator_contract =
+            registry.get_by_id(&ContractId::new("merkl_creator_base").map_err(|e| e.to_string())?);
+        Ok(CachedMerklRegistry {
+            distributor: dist_contract.map_or(Address::ZERO, |c| c.address),
+            distributor_impl: dist_contract
+                .and_then(|c| c.implementation)
+                .unwrap_or(Address::ZERO),
+            creator: creator_contract.map_or(Address::ZERO, |c| c.address),
+            creator_impl: creator_contract
+                .and_then(|c| c.implementation)
+                .unwrap_or(Address::ZERO),
+            registry,
+            proxy_entries,
+        })
+    }
+
+    fn cached_registry(contract_ids: &[&str]) -> Result<&'static CachedMerklRegistry, String> {
+        static EMPTY: OnceLock<Result<CachedMerklRegistry, String>> = OnceLock::new();
+        static DIST_ONLY: OnceLock<Result<CachedMerklRegistry, String>> = OnceLock::new();
+        static BOTH: OnceLock<Result<CachedMerklRegistry, String>> = OnceLock::new();
+        let slot = match contract_ids {
+            [] => &EMPTY,
+            ["merkl_distributor_base"] => &DIST_ONLY,
+            ["merkl_distributor_base", "merkl_creator_base"] => &BOTH,
+            _ => return Err(format!("unexpected contract_ids: {contract_ids:?}")),
+        };
+        slot.get_or_init(|| {
+            let (dir, base_manifest) = cached_base_manifest()?;
+            build_cached_registry(dir, base_manifest, contract_ids)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    async fn build_harness(contract_ids: &[&str]) -> Result<MerklHarness, String> {
+        let cached = cached_registry(contract_ids)?;
 
         let pinned_hash = B256::repeat_byte(0x72);
         let mut mock = MockMerklRpc {
@@ -892,8 +1005,11 @@ mod tests {
             code_by_addr: HashMap::new(),
             storage: HashMap::new(),
             calls: HashMap::new(),
-            proxy_delay_ms: 0,
-            call_delay_ms: 0,
+            overlap_gate_target: AtomicUsize::new(0),
+            overlap_gate_notify: Arc::new(Notify::new()),
+            hold_proxy_until_eth_calls: AtomicUsize::new(0),
+            eth_calls_completed: AtomicUsize::new(0),
+            eth_calls_completed_notify: Arc::new(Notify::new()),
             force_multicall_subcall_fail: false,
             reorg_on_eth_call: None,
             total_rpcs: AtomicUsize::new(0),
@@ -904,37 +1020,12 @@ mod tests {
             canonical_check_count: AtomicUsize::new(0),
         };
         let slot = U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0);
-        for entry in &mut manifest.contracts {
-            let proxy: Address = entry.address.parse().map_err(|e| format!("{e}"))?;
-            let imp: Address = entry
-                .implementation
-                .as_deref()
-                .ok_or_else(|| "missing implementation".to_owned())?
-                .parse()
-                .map_err(|e| format!("{e}"))?;
-            let pcode = vec![0x60, 0x01, 0x00];
-            let icode = vec![0x60, 0x02, 0x00];
-            entry.codehash = format!("{:#x}", keccak256(&pcode));
-            entry.implementation_codehash = Some(format!("{:#x}", keccak256(&icode)));
-            mock.code_by_addr.insert(proxy, pcode);
-            mock.code_by_addr.insert(imp, icode);
+        for &(proxy, imp) in &cached.proxy_entries {
+            mock.code_by_addr.insert(proxy, vec![0x60, 0x01, 0x00]);
+            mock.code_by_addr.insert(imp, vec![0x60, 0x02, 0x00]);
             mock.storage
                 .insert((pinned_hash, proxy, slot), imp.into_word());
         }
-        let registry =
-            ContractRegistry::from_manifest(&dir, &manifest).map_err(|e| e.to_string())?;
-        let dist_contract = registry
-            .get_by_id(&ContractId::new("merkl_distributor_base").map_err(|e| e.to_string())?);
-        let creator_contract =
-            registry.get_by_id(&ContractId::new("merkl_creator_base").map_err(|e| e.to_string())?);
-        let distributor = dist_contract.map_or(Address::ZERO, |c| c.address);
-        let distributor_impl = dist_contract
-            .and_then(|c| c.implementation)
-            .unwrap_or(Address::ZERO);
-        let creator = creator_contract.map_or(Address::ZERO, |c| c.address);
-        let creator_impl = creator_contract
-            .and_then(|c| c.implementation)
-            .unwrap_or(Address::ZERO);
 
         let state = Arc::new(RwLock::new(mock));
         let client = spawn_mock_merkl_erpc(Arc::clone(&state)).await?;
@@ -945,14 +1036,14 @@ mod tests {
         state.read().reset_metrics();
 
         Ok(MerklHarness {
-            registry,
+            registry: cached.registry.clone(),
             state,
             client,
             header,
-            distributor,
-            distributor_impl,
-            creator,
-            creator_impl,
+            distributor: cached.distributor,
+            distributor_impl: cached.distributor_impl,
+            creator: cached.creator,
+            creator_impl: cached.creator_impl,
         })
     }
 
@@ -1178,11 +1269,11 @@ mod tests {
         let harness = build_harness(&["merkl_distributor_base", "merkl_creator_base"]).await?;
         let fixture = seed_entitlements(&harness, 1)?;
         let campaign_ids = seed_campaigns(&harness, 1)?;
-        {
-            let mut guard = harness.state.write();
-            guard.proxy_delay_ms = 20;
-            guard.call_delay_ms = 20;
-        }
+        harness
+            .state
+            .read()
+            .overlap_gate_target
+            .store(4, Ordering::SeqCst);
 
         let proofs = make_proofs(&fixture);
         let proof = proofs.first().ok_or_else(|| "missing proof".to_owned())?;
@@ -1262,11 +1353,10 @@ mod tests {
             .first()
             .ok_or_else(|| "missing campaign id".to_owned())?;
 
-        // Delay proxy RPCs while eth_call reverts immediately: proxy error MUST still win.
+        // Hold proxy RPCs until both eth_calls have written their reverts: proxy error MUST win.
         {
             let mut guard = harness.state.write();
-            guard.proxy_delay_ms = 20;
-            guard.call_delay_ms = 0;
+            guard.hold_proxy_until_eth_calls.store(2, Ordering::SeqCst);
             guard.calls.clear();
             guard.storage.insert(
                 (harness.header.block_hash, harness.distributor, slot),
@@ -1277,6 +1367,7 @@ mod tests {
                 Address::repeat_byte(0x99).into_word(),
             );
         }
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 verify_merkl_entitlement(
@@ -1290,6 +1381,7 @@ mod tests {
             ),
             "single entitlement must prioritize ImplementationMismatch over fast eth_call revert",
         );
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 observe_merkl_campaign(&harness.client, &harness.registry, &harness.header, cid)
@@ -1315,6 +1407,7 @@ mod tests {
                 .insert(harness.distributor_impl, vec![0xff]);
             guard.code_by_addr.insert(harness.creator_impl, vec![0xff]);
         }
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 verify_merkl_entitlement(
@@ -1328,6 +1421,7 @@ mod tests {
             ),
             "single entitlement must prioritize Registry error over fast eth_call revert",
         );
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 observe_merkl_campaign(&harness.client, &harness.registry, &harness.header, cid)
@@ -1515,34 +1609,39 @@ mod tests {
             "N=0 campaign batch must issue 0 RPCs",
         )?;
 
-        for count in [1usize, 10, 32] {
-            let ids = seed_campaigns(&harness, count)?;
-            let mut expected = Vec::with_capacity(count);
-            for &cid in &ids {
-                expected.push(
-                    observe_merkl_campaign(
-                        &harness.client,
-                        &harness.registry,
-                        &harness.header,
-                        cid,
-                    )
+        let ids_32 = seed_campaigns(&harness, 32)?;
+        let mut expected_32 = Vec::with_capacity(32);
+        for &cid in &ids_32 {
+            expected_32.push(
+                observe_merkl_campaign(&harness.client, &harness.registry, &harness.header, cid)
                     .await
                     .map_err(|e| e.to_string())?,
-                );
-            }
+            );
+        }
+        for count in [1usize, 10, 32] {
+            let ids = ids_32
+                .get(..count)
+                .ok_or_else(|| "missing ids".to_owned())?;
+            let expected = expected_32
+                .get(..count)
+                .ok_or_else(|| "missing expected".to_owned())?;
             harness.state.read().reset_metrics();
             let actual = observe_merkl_campaigns_batch(
                 &harness.client,
                 &harness.registry,
                 &harness.header,
-                &ids,
+                ids,
             )
             .await
             .map_err(|e| e.to_string())?;
-            ensure_eq(&actual, &expected, "campaigns batch must match single-call")?;
+            ensure_eq(
+                &actual.as_slice(),
+                &expected,
+                "campaigns batch must match single-call",
+            )?;
             ensure_eq(
                 &digest_campaigns(&actual),
-                &digest_campaigns(&expected),
+                &digest_campaigns(expected),
                 "campaigns batch BLAKE3 digest must match single-call",
             )?;
             let guard = harness.state.read();
@@ -1738,8 +1837,7 @@ mod tests {
 
         {
             let mut guard = harness.state.write();
-            guard.proxy_delay_ms = 20;
-            guard.call_delay_ms = 0;
+            guard.hold_proxy_until_eth_calls.store(1, Ordering::SeqCst);
             guard.calls.clear();
             guard.storage.insert(
                 (harness.header.block_hash, harness.distributor, slot),
@@ -1750,6 +1848,7 @@ mod tests {
                 Address::repeat_byte(0x88).into_word(),
             );
         }
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 verify_merkl_entitlements_batch(
@@ -1763,6 +1862,7 @@ mod tests {
             ),
             "entitlement batch must prioritize ImplementationMismatch over fast Multicall3 revert",
         );
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 observe_merkl_campaigns_batch(
@@ -1792,6 +1892,7 @@ mod tests {
                 .insert(harness.distributor_impl, vec![0xff]);
             guard.code_by_addr.insert(harness.creator_impl, vec![0xff]);
         }
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 verify_merkl_entitlements_batch(
@@ -1805,6 +1906,7 @@ mod tests {
             ),
             "entitlement batch must prioritize Registry error over fast Multicall3 revert",
         );
+        harness.state.read().reset_metrics();
         check_cond!(
             matches!(
                 observe_merkl_campaigns_batch(
