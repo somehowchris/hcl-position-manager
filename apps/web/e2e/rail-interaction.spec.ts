@@ -276,6 +276,35 @@ test.describe("touch Rails", () => {
     await expect(selected.getByRole("button")).toContainText("Wave 0");
   });
 
+  test("a Steps schedule preview carries its new dependency and placement into Canvas", async ({ page }) => {
+    await keepPlanStationary(page);
+    await openRails(page);
+
+    const grid = page.getByRole("grid");
+    const claim = grid.locator("tbody tr").filter({ hasText: "Claim AERO" });
+    const dependencies = claim.locator("td").nth(4);
+    await expect(dependencies).toHaveText("Root (wave 0)");
+    await page.getByTestId("async-mode-sequential").click();
+    await expect(dependencies).toHaveText("Cross-chain async boundary");
+    await grid.getByRole("button", { pressed: true }).press("ArrowDown");
+    await expect(claim.getByRole("button")).toBeFocused();
+    await expect(page.locator("#rail-selected-step")).toContainText("Claim AERO");
+    await expect(page.getByTestId("rail-node-inspector")).toContainText("Wave 1");
+
+    await page.getByTestId("rails-view-canvas").click();
+    const canvas = page.getByTestId("rail-map-canvas");
+    const selected = canvas.getByRole("button", { pressed: true });
+    await expect(selected).toHaveAccessibleName(/Claim AERO/);
+    await expect(canvas.locator('g[data-rail-direction="inbound"][data-kind="order"]')).toHaveCount(1);
+    const previewLeft = await selected.evaluate((button) => button.parentElement!.offsetLeft);
+    await page.getByTestId("async-mode-parallel").click();
+    await expect(canvas.locator('g[data-rail-direction="inbound"]')).toHaveCount(0);
+    expect(await selected.evaluate((button) => button.parentElement!.offsetLeft)).toBeLessThan(previewLeft);
+    await page.getByTestId("rails-view-steps").click();
+    await expect(dependencies).toHaveText("Root (wave 0)");
+    await expect(claim.getByRole("button")).toContainText("Wave 0");
+  });
+
   test("steps fit the screen and the selected inspector keeps a return path", async ({ page }) => {
     await openRails(page);
     const steps = page.getByRole("grid", { name: /execution steps/i });

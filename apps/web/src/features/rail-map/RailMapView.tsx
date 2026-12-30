@@ -2635,6 +2635,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       }
     }
 
+    // Steps reads the preview waves and dependencies, but no canvas coordinates.
+    // Keep the unchanged rows intact. Entering Canvas computes the full layout.
+    if (viewMode === "steps") {
+      return {
+        nodes: updatedNodes,
+        edges: derivedEdges,
+        bundles: [],
+        boundaries: [],
+        worldWidth: dag.worldWidth,
+      };
+    }
+
     // Recompute non-overlapping X coordinates per lane consistently from derived edges & waves
     const chainIndexByName = new Map<string, number>();
     for (let i = 0; i < dag.chains.length; i++) {
@@ -2790,7 +2802,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       boundaries: derivedBoundaries,
       worldWidth: maxNodeX + 40,
     };
-  }, [dag, strategy, certifiedStrategy, t]);
+  }, [dag, strategy, certifiedStrategy, t, viewMode]);
 
   const activeNodes = derivedGraph.nodes;
 
@@ -2861,13 +2873,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const nodeW = tier === "metro" ? METRO_NODE : RAIL_NODE_W;
   const nodeH = tier === "metro" ? METRO_NODE : tier === "compact" ? compactH : RAIL_NODE_H;
 
+  // Preview changes placement, wave and dependencies only. Labels are from the plan.
   const nodeDisplayMap = useMemo(() => {
     const map = new Map<string, NodeDisplayData>();
-    const total = activeNodes.length;
+    if (!dag) return map;
+    const total = dag.nodes.length;
     const stepWord = t("rails.step");
     const ofWord = t("rails.of");
     const onWord = t("rails.on");
-    for (const node of activeNodes) {
+    for (const node of dag.nodes) {
       const formattedValue = formatNodeValue(node, locale);
       const tokenIn = formatTokenIn(node, t);
       const tokenOut = formatTokenOut(node, t);
@@ -2882,7 +2896,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       });
     }
     return map;
-  }, [activeNodes, locale, t]);
+  }, [dag, locale, t]);
 
   const crossDrops = useMemo(
     () => buildCrossDrops(derivedGraph.edges, nodeMap, nodeW),
@@ -2963,13 +2977,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     [activeNodes, selectStep],
   );
 
+  // Grid navigation only needs IDs in plan order. Canvas also needs preview coordinates.
+  const navigationNodes = viewMode === "steps" && dag ? dag.nodes : activeNodes;
   const onStepKeys = useCallback(
     (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
       let nextIndex: number;
       switch (ev.key) {
         case "ArrowRight":
         case "ArrowDown":
-          nextIndex = Math.min(activeNodes.length - 1, index + 1);
+          nextIndex = Math.min(navigationNodes.length - 1, index + 1);
           break;
         case "ArrowLeft":
         case "ArrowUp":
@@ -2979,19 +2995,19 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           nextIndex = 0;
           break;
         case "End":
-          nextIndex = activeNodes.length - 1;
+          nextIndex = navigationNodes.length - 1;
           break;
         default:
           return;
       }
       ev.preventDefault();
       ev.stopPropagation();
-      const node = activeNodes[nextIndex];
+      const node = navigationNodes[nextIndex];
       if (!node) return;
       selectStep(node);
       document.getElementById(stepControlId(node.id))?.focus({ preventScroll: viewMode === "canvas" });
     },
-    [activeNodes, selectStep, viewMode],
+    [navigationNodes, selectStep, viewMode],
   );
 
   const inspectorRows = useMemo<HairlineRow[]>(() => {
