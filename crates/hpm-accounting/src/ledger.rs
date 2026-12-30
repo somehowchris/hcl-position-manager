@@ -597,7 +597,15 @@ struct LotQueue {
     /// Transfer-in rejoins into lots participating in `pending_spread`.
     post_spread_rejoins: HashMap<AcquisitionSeq, PostSpreadRejoin>,
     /// Lazy materialized view of `TaxLot`s in relief order when `pending_spread.is_some()`.
-    materialized: OnceLock<Vec<TaxLot>>,
+    materialized: OnceLock<SpreadView>,
+}
+
+/// A single weighted-average lookup can stop at the requested lot. Listing all lots
+/// or reading a second distinct lot fills the full view once for this queue state.
+#[derive(Clone, Debug, Default)]
+struct SpreadView {
+    first: Option<Box<TaxLot>>,
+    all: OnceLock<Vec<TaxLot>>,
 }
 
 impl LotQueue {
@@ -923,35 +931,38 @@ impl LotQueue {
 
     /// Materializes `pending_spread` into `self.materialized` at most once per dirty state.
     fn materialize_cached(&self, ps: PendingSpread) -> &[TaxLot] {
-        self.materialized.get_or_init(|| {
-            let mut out = Vec::with_capacity(self.len());
-            let mut cumulative_quantity = U256::ZERO;
-            let mut spread = U256::ZERO;
-            for entry in self.iter() {
-                let mut lot = entry.lot.clone();
-                if entry.cost_epoch < ps.epoch {
-                    let (added_qty, added_cost) = self
-                        .post_spread_rejoins
-                        .get(&lot.acquisition_seq)
-                        .filter(|r| r.spread_epoch == ps.epoch)
-                        .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
-                    let relief_qty = lot.remaining_quantity.saturating_sub(added_qty);
-                    cumulative_quantity = cumulative_quantity.saturating_add(relief_qty);
-                    let through = checked_mul_div_u256_val(
-                        ps.pool_cost,
-                        cumulative_quantity,
-                        ps.pool_quantity,
-                        Rounding::Down,
-                    )
-                    .unwrap_or(ps.pool_cost);
-                    let share = through.saturating_sub(spread);
-                    spread = through;
-                    lot.remaining_cost_base = share.saturating_add(added_cost);
+        self.materialized
+            .get_or_init(SpreadView::default)
+            .all
+            .get_or_init(|| {
+                let mut out = Vec::with_capacity(self.len());
+                let mut cumulative_quantity = U256::ZERO;
+                let mut spread = U256::ZERO;
+                for entry in self.iter() {
+                    let mut lot = entry.lot.clone();
+                    if entry.cost_epoch < ps.epoch {
+                        let (added_qty, added_cost) = self
+                            .post_spread_rejoins
+                            .get(&lot.acquisition_seq)
+                            .filter(|r| r.spread_epoch == ps.epoch)
+                            .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
+                        let relief_qty = lot.remaining_quantity.saturating_sub(added_qty);
+                        cumulative_quantity = cumulative_quantity.saturating_add(relief_qty);
+                        let through = checked_mul_div_u256_val(
+                            ps.pool_cost,
+                            cumulative_quantity,
+                            ps.pool_quantity,
+                            Rounding::Down,
+                        )
+                        .unwrap_or(ps.pool_cost);
+                        let share = through.saturating_sub(spread);
+                        spread = through;
+                        lot.remaining_cost_base = share.saturating_add(added_cost);
+                    }
+                    out.push(lot);
                 }
-                out.push(lot);
-            }
-            out
-        })
+                out
+            })
     }
 
     /// Flushes any pending `WeightedAverage` spread directly into stored entries in place.
@@ -1001,6 +1012,44 @@ impl LotQueue {
         self.post_spread_rejoins.clear();
     }
 
+    /// The target's share is the difference between the two cumulative floors
+    /// on either side of it. Earlier lots contribute quantity only. New lots and
+    /// quantities rejoined since this relief do not participate in its spread.
+    fn materialize_one(&self, ps: PendingSpread, target: &TaxLot) -> Option<Box<TaxLot>> {
+        let mut before = U256::ZERO;
+        for entry in self.iter() {
+            if entry.cost_epoch >= ps.epoch {
+                continue;
+            }
+            let (added_qty, added_cost) = self
+                .post_spread_rejoins
+                .get(&entry.lot.acquisition_seq)
+                .filter(|r| r.spread_epoch == ps.epoch)
+                .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
+            let qty = entry.lot.remaining_quantity.saturating_sub(added_qty);
+            let through = before.saturating_add(qty);
+            if entry.lot.acquisition_seq == target.acquisition_seq {
+                let floor = |quantity| {
+                    checked_mul_div_u256_val(
+                        ps.pool_cost,
+                        quantity,
+                        ps.pool_quantity,
+                        Rounding::Down,
+                    )
+                    .unwrap_or(ps.pool_cost)
+                };
+                let mut lot = target.clone();
+                lot.remaining_cost_base = floor(through)
+                    .saturating_sub(floor(before))
+                    .saturating_add(added_cost);
+                return Some(Box::new(lot));
+            }
+            before = through;
+        }
+        // A valid target is always present in the same immutable queue.
+        None
+    }
+
     /// Returns the open lot for `acquisition_seq` with its exact materialized cost basis.
     fn open_lot_by_seq(&self, acquisition_seq: AcquisitionSeq) -> Option<&TaxLot> {
         if self.len() == 0 {
@@ -1010,6 +1059,15 @@ impl LotQueue {
         if let Some(ps) = self.pending_spread
             && entry.cost_epoch < ps.epoch
         {
+            let view = self.materialized.get_or_init(|| SpreadView {
+                first: self.materialize_one(ps, &entry.lot),
+                ..SpreadView::default()
+            });
+            if let Some(first) = view.first.as_deref()
+                && first.acquisition_seq == acquisition_seq
+            {
+                return Some(first);
+            }
             let mat = self.materialize_cached(ps);
             let order = entry.lot.relief_order();
             let idx = mat
@@ -2772,6 +2830,53 @@ mod tests {
         assert!(queue(&ledger).seq_index_lazy.get().is_none());
         assert!(ledger.open_lot_of(&position(), ASSET, last).is_none());
         assert_lazy_index(&ledger);
+    }
+
+    #[test]
+    fn weighted_average_lookup_defers_listing_until_a_second_lot_and_refreshes_after_sale() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for (id, time) in [("a", 10), ("c", 32), ("b", 20)] {
+            ledger.record_acquisition(buy(id, time)).expect("acquire");
+        }
+        ledger.record_disposal(&sell("a", 4)).expect("partial sale");
+
+        // 54 basis over 26 units. In relief order b gets floor(54*16/26) - floor(54*6/26)
+        // = 21, including one unit that rounding its ten units alone would lose.
+        let b = AcquisitionSeq(2);
+        let middle = ledger.open_lot_of(&position(), ASSET, b).expect("b");
+        assert_eq!(middle.remaining_cost_base, U256::from(21));
+        assert_eq!(ledger.open_lot_of(&position(), ASSET, b), Some(middle));
+        let view = queue(&ledger).materialized.get().expect("cached spread");
+        assert!(view.all.get().is_none());
+
+        let last = ledger
+            .open_lot_of(&position(), ASSET, AcquisitionSeq(1))
+            .expect("c");
+        assert!(view.all.get().is_some());
+        let listed = ledger.open_lots();
+        let ids: Vec<_> = listed.iter().map(|lot| lot.lot_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(listed.get(1), Some(&middle));
+        assert_eq!(listed.last(), Some(&last));
+
+        // Close a and sell two units of b. Both the single lookup and the listing must refresh.
+        ledger.record_disposal(&sell("a", 8)).expect("second sale");
+        assert!(
+            ledger
+                .open_lot_of(&position(), ASSET, AcquisitionSeq::FIRST)
+                .is_none()
+        );
+        let remaining = ledger
+            .open_lot_of(&position(), ASSET, b)
+            .expect("remaining b");
+        assert_eq!(remaining.remaining_quantity, U256::from(8));
+        assert_eq!(remaining.remaining_cost_base, U256::from(16));
+        let listed = ledger.open_lots();
+        assert_eq!(listed.first(), Some(&remaining));
+        assert_eq!(
+            listed.last().expect("c").remaining_cost_base,
+            U256::from(22)
+        );
     }
 
     #[test]
