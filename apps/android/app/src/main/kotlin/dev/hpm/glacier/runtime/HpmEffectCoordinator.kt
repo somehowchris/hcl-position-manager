@@ -85,7 +85,7 @@ class HpmEffectCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val started = AtomicBoolean(false)
     private val inFlightRequests = ConcurrentHashMap<Long, Job>()
-    private val sseRefreshSignals = Channel<Unit>(Channel.CONFLATED)
+    private val sseRefreshSignals = Channel<Long>(Channel.CONFLATED)
     private val lastSseEventIdByBackend = ConcurrentHashMap<String, String>()
     private val etagCache = ConcurrentHashMap<String, String>()
     @Volatile
@@ -108,19 +108,12 @@ class HpmEffectCoordinator(
         // 0. Dedicated coalesced SSE refresh consumer (UNDISPATCHED so channel receiver is armed
         // synchronously before start() returns; resumes on ioDispatcher on first signal).
         sseRefreshConsumerJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            var previousStartMs: Long? = null
-            for (ignored in sseRefreshSignals) {
-                if (sseRefreshCoalesceMs > 0L) {
-                    // Batch frames delivered together, then pace consecutive reads from their start.
-                    // Time spent idle or waiting on HTTP already counts toward the interval.
-                    val elapsedMs = previousStartMs?.let { SystemClock.elapsedRealtime() - it }
-                        ?: sseRefreshCoalesceMs
-                    val batchMs = minOf(SSE_BURST_WINDOW_MS, sseRefreshCoalesceMs)
-                    delay(maxOf(batchMs, sseRefreshCoalesceMs - elapsedMs))
-                }
-                // Drain any signal coalesced during the window so a burst collapses into one fetch.
-                sseRefreshSignals.tryReceive()
-                previousStartMs = SystemClock.elapsedRealtime()
+            val pacer = SseRefreshPacer(sseRefreshCoalesceMs)
+            for (signalMs in sseRefreshSignals) {
+                delay(pacer.delayMs(signalMs, SystemClock.elapsedRealtime()))
+                // Only drain before starting a read. A later signal may refer to newer state.
+                val lastSignalMs = sseRefreshSignals.tryReceive().getOrNull() ?: signalMs
+                pacer.started(signalMs, lastSignalMs, SystemClock.elapsedRealtime())
                 executeRefreshPortfolioSnapshot()
             }
         }
@@ -155,6 +148,37 @@ class HpmEffectCoordinator(
                 }
             }
         }
+    }
+
+    /** Monotonic arrival and start times, owned only by the serial refresh consumer. */
+    internal class SseRefreshPacer(private val intervalMs: Long) {
+        private var previousStartMs: Long? = null
+        private var previousSignalMs: Long? = null
+        private var groupSpanMs = 0L
+
+        fun delayMs(signalMs: Long, nowMs: Long): Long {
+            if (intervalMs <= 0L) return 0L
+            val elapsedMs = previousStartMs?.let { nowMs - it } ?: intervalMs
+            // Give a repeated pair time to arrive together. Discard the hint after a quiet
+            // stream and count time already spent queued behind an in-flight read.
+            val extraMs = if (gapMs(signalMs) in intervalMs..SSE_GROUP_EXPIRY_MS) {
+                (groupSpanMs - (nowMs - signalMs)).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val batchMs = minOf(SSE_BURST_WINDOW_MS + extraMs, intervalMs)
+            return maxOf(batchMs, intervalMs - elapsedMs)
+        }
+
+        fun started(firstSignalMs: Long, lastSignalMs: Long, startMs: Long) {
+            // The previous pair may have required two reads or fit in a single batch.
+            val gap = gapMs(firstSignalMs)
+            groupSpanMs = if (gap in 0L until intervalMs) gap else (lastSignalMs - firstSignalMs).coerceAtLeast(0L)
+            previousSignalMs = lastSignalMs
+            previousStartMs = startMs
+        }
+
+        private fun gapMs(signalMs: Long): Long = previousSignalMs?.let { signalMs - it } ?: Long.MAX_VALUE
     }
 
     fun stop() {
@@ -808,7 +832,7 @@ class HpmEffectCoordinator(
             "boundary.resim_ready",
             -> {
                 // Conflated non-blocking signal so high-cadence SSE streams never block reader.readLine().
-                sseRefreshSignals.trySend(Unit)
+                sseRefreshSignals.trySend(SystemClock.elapsedRealtime())
             }
         }
     }
@@ -1010,6 +1034,7 @@ class HpmEffectCoordinator(
         const val SSE_READ_TIMEOUT_MS: Int = 20_000
         const val DEFAULT_SSE_READ_TIMEOUT_MS: Long = 20_000L
         private const val SSE_BURST_WINDOW_MS: Long = 8L
+        private const val SSE_GROUP_EXPIRY_MS: Long = 1_500L
         const val DEFAULT_SSE_REFRESH_COALESCE_MS: Long = 250L
         const val DEFAULT_SSE_RECONNECT_INITIAL_BACKOFF_MS: Long = 2_000L
         const val MAX_SSE_RECONNECT_BACKOFF_MS: Long = 30_000L

@@ -65,6 +65,24 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun repeatPairsBatchWithoutHoldingQueuedSignalsOrSlowingIdleReads() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        assertEquals(8L, pacer.delayMs(signalMs = 0L, nowMs = 0L))
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        // A second event arrived during a 320 ms read. It still needs a follow-up request.
+        assertEquals(8L, pacer.delayMs(signalMs = 150L, nowMs = 328L))
+        pacer.started(firstSignalMs = 150L, lastSignalMs = 150L, startMs = 336L)
+        // The next pair can share a request, including its 150 ms gap and a short burst window.
+        assertEquals(158L, pacer.delayMs(signalMs = 1_200L, nowMs = 1_200L))
+        pacer.started(firstSignalMs = 1_200L, lastSignalMs = 1_350L, startMs = 1_358L)
+        assertEquals(158L, pacer.delayMs(signalMs = 2_400L, nowMs = 2_400L))
+        assertEquals(8L, pacer.delayMs(signalMs = 1_650L, nowMs = 1_950L))
+        assertEquals(8L, pacer.delayMs(signalMs = 3_000L, nowMs = 3_000L))
+        assertEquals(8L, HpmEffectCoordinator.SseRefreshPacer(8L).delayMs(0L, 0L))
+        assertEquals(0L, HpmEffectCoordinator.SseRefreshPacer(0L).delayMs(0L, 0L))
+    }
+
+    @Test
     fun idleStreamRefreshesPromptlyAndRetainsTheNextSignal() {
         val firstSent = CountDownLatch(1)
         val firstRead = CountDownLatch(1)
