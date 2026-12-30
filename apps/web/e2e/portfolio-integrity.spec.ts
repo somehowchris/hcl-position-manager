@@ -823,12 +823,16 @@ test("Fleet cancels its download when the tab is hidden and refetches when it is
 test("hiding the tab closes its stream and download at the API, but cancels no simulation", async ({ page }) => {
   const open = new Map<string, number>();
   let holdPositions = false;
+  let holdEvents = false;
+  let answerEvents = () => {};
   const upstream = http.createServer((req, res) => {
     const route = `${req.method} ${req.url}`;
     open.set(route, (open.get(route) ?? 0) + 1);
     res.on("close", () => open.set(route, open.get(route)! - 1));
-    if (route === "GET /v1/events") res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": open\n\n");
-    else if (route === "GET /v1/positions" && !holdPositions) res.end(JSON.stringify(buildStrataPositionsFixture()));
+    if (route === "GET /v1/events") {
+      answerEvents = () => { res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": open\n\n"); };
+      if (!holdEvents) answerEvents();
+    } else if (route === "GET /v1/positions" && !holdPositions) res.end(JSON.stringify(buildStrataPositionsFixture()));
     else if (route === "GET /v1/positions" || route === "POST /v1/simulate") req.resume();
     else res.writeHead(404).end();
   });
@@ -862,6 +866,15 @@ test("hiding the tab closes its stream and download at the API, but cancels no s
     await expect.poll(() => [open.get("GET /v1/events"), open.get("GET /v1/positions")]).toEqual([1, 1]);
     await setHidden(page, true);
     await expect.poll(() => [open.get("GET /v1/events"), open.get("GET /v1/positions")], soon).toEqual([0, 0]);
+
+    // The user flips past the tab: its stream is dropped before the API has answered.
+    holdEvents = true;
+    await setHidden(page, false);
+    await expect.poll(() => open.get("GET /v1/events")).toBe(1);
+    await setHidden(page, true);
+    await page.waitForTimeout(200);
+    answerEvents();
+    await expect.poll(() => open.get("GET /v1/events"), soon).toBe(0);
 
     // Score drops its request when the user moves on to Review, which then shows the result.
     await page.evaluate(() => {
