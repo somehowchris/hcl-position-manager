@@ -17,7 +17,7 @@ const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
 export type CanDisplay = (result: ApiResult<unknown>) => boolean;
 type Read = (signal: AbortSignal, canDisplay: CanDisplay, version: number) => Promise<void>;
-type ReadOwner = "view" | { invalidate: () => void };
+type ReadOwner = "view" | { invalidate: () => void; quietMs?: number };
 
 interface ActiveRead {
   readonly version: number;
@@ -120,6 +120,8 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       return;
     }
     const now = performance.now();
+    // A longer burst window should not delay the first notification after mount.
+    const quietMs = owner === "view" || lastEvent === -Infinity ? QUIET_MS : owner.quietMs ?? QUIET_MS;
     const gap = now - lastEvent;
     lastEvent = now;
     if (current && burst) {
@@ -145,9 +147,9 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     // Fold topics in one SSE frame into a single task. Once due, keep that
     // task and sample the newest generation when the read actually starts.
     if (timer !== undefined && due <= now) return;
-    schedule(timer === undefined && now - lastStart >= QUIET_MS
+    schedule(timer === undefined && now - lastStart >= quietMs
       ? now
-      : Math.min(now + QUIET_MS, lastStart + MAX_WAIT_MS));
+      : Math.min(now + quietMs, lastStart + MAX_WAIT_MS));
   }
 
   function connectionChanged(state: "offline" | "online" | "resync") {
