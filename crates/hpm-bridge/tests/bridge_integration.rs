@@ -3342,12 +3342,17 @@ async fn r3_b2_post_expiry_bound_claim_blocks_hold_reapproval_reacquire_and_stil
     )
     .await
     .expect("setup approved saga");
+    let list_epoch = store.active_list_epoch();
+    let epoch = store.write_epoch();
     let claim = store
         .acquire_submission_claim(BoundaryId(71), &wave.attestation, 1_120)
         .expect("acquire claim");
     store
         .bind_submission_claim_envelopes(&claim, &wave.bundle, &wave.signed_raw_txs, 1_125)
         .expect("bind authenticated envelope before expiry");
+
+    assert_eq!(store.active_list_epoch(), list_epoch);
+    assert_eq!(store.write_epoch(), epoch.saturating_add(2));
 
     // Wall-clock advances strictly PAST approval_expires_at (1_500) before tx mines/settles!
     let post_expiry = 1_600u64;
@@ -3373,6 +3378,8 @@ async fn r3_b2_post_expiry_bound_claim_blocks_hold_reapproval_reacquire_and_stil
         store.acquire_submission_claim(BoundaryId(71), &wave.attestation, 1_499),
         Err(BridgeError::IllegalSagaTransition { .. })
     ));
+    assert_eq!(store.active_list_epoch(), list_epoch);
+    assert_eq!(store.write_epoch(), epoch.saturating_add(2));
 
     // Bound tx mines/confirms on-chain after expiry -> settles cleanly using persisted claim!
     rpc.register_dest_receipt(
@@ -3387,6 +3394,7 @@ async fn r3_b2_post_expiry_bound_claim_blocks_hold_reapproval_reacquire_and_stil
         .verify_and_commit_post_async_settled(saga_id, claim.claim_id(), &rpc.erpc, post_expiry)
         .await
         .expect("bound tx still settles cleanly post-expiry");
+    assert!(store.active_list_epoch() > list_epoch);
     assert_eq!(settled.state, SagaState::Settled);
     assert_eq!(settled.post_async_spent, spend);
     assert_eq!(settled.post_async_block_number, Some(arrival_block + 12));
@@ -5178,6 +5186,8 @@ async fn r5_m2_legacy_unauthenticated_bound_claim_fails_settlement_until_reauthe
     // Simulate an fb7f43a-era claim persisted with hash-only `bound_tx_hashes` and NO `envelopes_authenticated`!
     strip_claim_envelopes_authenticated_in_redb(&db_path, saga_id).expect("strip auth bit");
     let store = CrossChainSagaStore::open(&db_path).expect("reopen legacy claim store");
+    let list_epoch = store.active_list_epoch();
+    let epoch = store.write_epoch();
     let loaded = store
         .load_active_submission_claim(saga_id)
         .expect("load claim")
@@ -5225,6 +5235,8 @@ async fn r5_m2_legacy_unauthenticated_bound_claim_fails_settlement_until_reauthe
             &wave.signed_raw_txs,
         )
         .expect("reauthenticate legacy claim envelopes");
+    assert_eq!(store.active_list_epoch(), list_epoch);
+    assert_eq!(store.write_epoch(), epoch.saturating_add(1));
     assert!(
         store
             .load_active_submission_claim(saga_id)
@@ -6317,6 +6329,7 @@ async fn w3_saga_reconcile_failed_bound_claim_unblocks_reverted_and_superseded_t
         .bind_submission_claim_envelopes(&claim, &wave.bundle, &wave.signed_raw_txs, now + 7)
         .expect("bind");
 
+    let list_epoch = store.active_list_epoch();
     // 2. While bound tx is still pending (no receipt & finalized nonce 5 <= 5), recovery MUST fail closed!
     rpc.state
         .lock()
@@ -6336,6 +6349,7 @@ async fn w3_saga_reconcile_failed_bound_claim_unblocks_reverted_and_superseded_t
             .is_err(),
         "pending bound tx must NOT be released to hold"
     );
+    assert_eq!(store.active_list_epoch(), list_epoch);
 
     // 3. Once bound tx canonically REVERTS (`status == 0x0`), recovery transitions to RecoverableCustodyHold!
     rpc.register_dest_receipt(
@@ -6356,6 +6370,7 @@ async fn w3_saga_reconcile_failed_bound_claim_unblocks_reverted_and_superseded_t
         )
         .await
         .expect("reverted bound tx transitions to RecoverableCustodyHold");
+    assert!(store.active_list_epoch() > list_epoch);
     assert_eq!(held.state, SagaState::RecoverableCustodyHold);
     assert!(
         store
@@ -8354,6 +8369,7 @@ async fn assert_saga_manual_relay_and_reserve_index_sync(
     );
     store.verify_store_invariants().map_err(|e| e.to_string())?;
 
+    let before_reservation = store.active_list_epoch();
     let arrival = rpc
         .mint_arrival(
             default_corr_for(BridgeProtocol::AcrossV3, 10),
@@ -8373,6 +8389,10 @@ async fn assert_saga_manual_relay_and_reserve_index_sync(
             ReservationCasOutcome::Reserved(_)
         ),
         "NeedsManualRelay saga must reserve credit on finalized arrival"
+    );
+    assert!(
+        store.active_list_epoch() > before_reservation,
+        "reserving credit restores the saga to the active list"
     );
     assert_eq!(
         store.list_active_sagas().map_err(|e| e.to_string())?.len(),
@@ -8404,9 +8424,15 @@ async fn assert_saga_hold_reapprove_and_settle_index_sync(
         .verify_live_post_async_boundary(BoundaryId(10), exec_id, spend, 1_115)
         .map_err(|e| e.to_string())?;
 
+    let before_hold = store.active_list_epoch();
     let _ = store
         .enter_recoverable_custody_hold(saga_id, "hold before re-approve", 1_120)
         .map_err(|e| e.to_string())?;
+    let before_reapproval = store.active_list_epoch();
+    assert!(
+        before_reapproval > before_hold,
+        "a custody hold removes the saga from the active list"
+    );
     assert_eq!(
         store.list_active_sagas().map_err(|e| e.to_string())?.len(),
         0,
@@ -8429,6 +8455,10 @@ async fn assert_saga_hold_reapprove_and_settle_index_sync(
             now_unix_secs: 1_130,
         })
         .map_err(|e| e.to_string())?;
+    assert!(
+        store.active_list_epoch() > before_reapproval,
+        "reapproval restores the saga to the active list"
+    );
     let claim = store
         .acquire_submission_claim(BoundaryId(10), &wave.attestation, 1_135)
         .map_err(|e| e.to_string())?;
@@ -8944,6 +8974,8 @@ async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_o
         saga_ids.push(saga_id);
     }
 
+    let list_epoch = store.active_list_epoch();
+    let active = store.list_active_sagas().expect("initial active sagas");
     // 1. Empty batch succeeds with zero mutations and does not bump write_epoch.
     let epoch_before_empty = store.write_epoch();
     let empty = store
@@ -9030,6 +9062,7 @@ async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_o
     store
         .release_submission_claim(pre_claimed_last)
         .expect("release pre-acquired boundary 4 claim");
+    assert_eq!(store.write_epoch(), epoch_before_conflict.saturating_add(1));
 
     // 4. Clean 4-boundary atomic batch succeeds in one transaction, bumps write_epoch by 1,
     //    and preserves exact input order.
@@ -9070,4 +9103,9 @@ async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_o
     store
         .verify_store_invariants()
         .expect("store invariants pass after atomic batch acquisition");
+    assert_eq!(store.active_list_epoch(), list_epoch);
+    assert_eq!(
+        store.list_active_sagas().expect("active after claims"),
+        active
+    );
 }

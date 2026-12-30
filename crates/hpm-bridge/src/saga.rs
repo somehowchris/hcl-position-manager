@@ -939,6 +939,13 @@ pub struct ApprovePostAsyncRequest {
 pub struct CrossChainSagaStore {
     db: Database,
     write_epoch: AtomicU64,
+    active_list_epoch: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+enum WriteScope {
+    Sagas,
+    ClaimsOnly,
 }
 
 impl fmt::Debug for CrossChainSagaStore {
@@ -985,6 +992,7 @@ impl CrossChainSagaStore {
         Ok(Self {
             db,
             write_epoch: AtomicU64::new(1),
+            active_list_epoch: AtomicU64::new(1),
         })
     }
 
@@ -993,13 +1001,23 @@ impl CrossChainSagaStore {
     ///
     /// Because `redb::Database::create` acquires an exclusive OS file lock for the lifetime of
     /// [`CrossChainSagaStore`], no external `redb` handle can mutate the underlying file while
-    /// this store is open; every write method commits through `commit_write`, advancing
+    /// this store is open; every write method commits through `commit_scoped`, advancing
     /// this counter with `AcqRel` ordering AFTER `redb::WriteTransaction::commit` so readers
     /// observing an epoch with `Acquire` are guaranteed to see the committed MVCC snapshot in
     /// subsequent read transactions.
     #[must_use]
     pub fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Generation for cached [`Self::list_active_sagas`] results on this store.
+    ///
+    /// Advances after every commit attempt except a successful write confined to submission
+    /// claims and their count. Use [`Self::write_epoch`] for reads that also depend on claims,
+    /// including invariant checks.
+    #[must_use]
+    pub fn active_list_epoch(&self) -> u64 {
+        self.active_list_epoch.load(Ordering::Acquire)
     }
 
     /// Creates a new durable saga in [`SagaState::Created`].
@@ -2173,7 +2191,7 @@ impl CrossChainSagaStore {
             sync_indexed_claim_count_in_txn(&write_txn, &claims)?;
             out
         };
-        self.commit_write(write_txn)?;
+        self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         Ok(acquired)
     }
 
@@ -2292,7 +2310,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if pending_writes {
-            self.commit_write(write_txn)?;
+            self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         }
         Ok(())
     }
@@ -2422,7 +2440,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if has_writes {
-            self.commit_write(write_txn)?;
+            self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         }
         Ok(())
     }
@@ -2570,7 +2588,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if has_writes {
-            self.commit_write(write_txn)?;
+            self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         }
         Ok(replacement_tx_hash)
     }
@@ -2679,7 +2697,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if pending_writes {
-            self.commit_write(write_txn)?;
+            self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         }
         Ok(())
     }
@@ -2746,7 +2764,7 @@ impl CrossChainSagaStore {
             }
         };
         if should_commit {
-            self.commit_write(write_txn)?;
+            self.commit_scoped(write_txn, WriteScope::ClaimsOnly)?;
         }
         Ok(())
     }
@@ -2930,7 +2948,7 @@ impl CrossChainSagaStore {
                     })?;
             }
         }
-        self.commit_write(write_txn)
+        self.commit_scoped(write_txn, WriteScope::ClaimsOnly)
     }
 
     /// Loads the currently persisted [`ActiveSubmissionClaimRecord`] for `saga_id`, if any.
@@ -3564,9 +3582,21 @@ impl CrossChainSagaStore {
     }
 
     fn commit_write(&self, txn: redb::WriteTransaction) -> Result<(), BridgeError> {
+        self.commit_scoped(txn, WriteScope::Sagas)
+    }
+
+    fn commit_scoped(
+        &self,
+        txn: redb::WriteTransaction,
+        scope: WriteScope,
+    ) -> Result<(), BridgeError> {
         let res = txn
             .commit()
             .map_err(|e| BridgeError::Storage(format!("redb commit failed: {e}")));
+        // A failed commit can have an uncertain outcome. Invalidate both caches in that case.
+        if matches!(scope, WriteScope::Sagas) || res.is_err() {
+            let _ = self.active_list_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let _ = self.write_epoch.fetch_add(1, Ordering::AcqRel);
         res
     }
@@ -6447,6 +6477,7 @@ impl CrossChainSagaStore {
         Ok(Self {
             db,
             write_epoch: AtomicU64::new(1),
+            active_list_epoch: AtomicU64::new(1),
         })
     }
 }
@@ -6572,6 +6603,7 @@ mod write_epoch_tests {
         let tmp = TempDir::new().expect("temp dir");
         let store = CrossChainSagaStore::open(tmp.path().join("epoch.redb")).expect("open store");
         let e0 = store.write_epoch();
+        let list_before_create = store.active_list_epoch();
         assert!(e0 >= 1, "initial write_epoch must be non-zero");
 
         assert!(
@@ -6587,12 +6619,15 @@ mod write_epoch_tests {
             e0,
             "read-only operations must leave write_epoch unchanged"
         );
+        assert_eq!(store.active_list_epoch(), list_before_create);
 
         let saga_id = B256::repeat_byte(0xAA);
         let _ = store
             .create_saga(sample_create_req(saga_id))
             .expect("create saga");
         let e1 = store.write_epoch();
+        let list_before_broadcast = store.active_list_epoch();
+        assert!(list_before_broadcast > list_before_create);
         assert!(e1 > e0, "create_saga must bump write_epoch");
 
         assert!(
@@ -6604,6 +6639,7 @@ mod write_epoch_tests {
             e1,
             "aborted write transaction must not advance write_epoch"
         );
+        assert_eq!(store.active_list_epoch(), list_before_broadcast);
 
         let _ = store
             .record_source_broadcasted(
@@ -6618,12 +6654,15 @@ mod write_epoch_tests {
             )
             .expect("record broadcast");
         let e2 = store.write_epoch();
+        let list_before_failure = store.active_list_epoch();
+        assert!(list_before_failure > list_before_broadcast);
         assert!(e2 > e1, "record_source_broadcasted must bump write_epoch");
 
         let _ = store
             .record_source_failed(saga_id, "reverted onchain", 1_795_000_200)
             .expect("record failed");
         let e3 = store.write_epoch();
+        assert!(store.active_list_epoch() > list_before_failure);
         assert!(e3 > e2, "record_source_failed must bump write_epoch");
         assert!(
             store
