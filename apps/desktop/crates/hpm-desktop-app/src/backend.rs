@@ -609,6 +609,48 @@ fn http_request_with_timeout(
     extra_headers: &[(&str, &str)],
     read_timeout: Duration,
 ) -> Result<HttpResponse, BackendError> {
+    http_request_interruptible(
+        url,
+        method,
+        path_suffix,
+        body_json,
+        extra_headers,
+        read_timeout,
+        None,
+    )
+}
+
+// Each History worker owns its own registration. Clear it before returning any
+// connection to the pool so a late abort cannot disrupt a subsequent request.
+#[derive(Default)]
+enum HistorySocket {
+    #[default]
+    Idle,
+    Reading(TcpStream),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct CancelHistory(Arc<Mutex<HistorySocket>>);
+
+impl Drop for CancelHistory {
+    fn drop(&mut self) {
+        let old = std::mem::replace(&mut *self.0.lock(), HistorySocket::Cancelled);
+        if let HistorySocket::Reading(socket) = old {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn http_request_interruptible(
+    url: &ParsedHttpUrl,
+    method: &str,
+    path_suffix: &str,
+    body_json: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    read_timeout: Duration,
+    history: Option<&Mutex<HistorySocket>>,
+) -> Result<HttpResponse, BackendError> {
     let full_path = url.full_path(path_suffix);
 
     let mut req = String::with_capacity(256);
@@ -629,17 +671,46 @@ fn http_request_with_timeout(
     }
     req.push_str("\r\n");
 
-    // 1. Try reusing a warm keep-alive socket from the per-host pool (transparently retrying once
-    //    on a fresh connection if the idle socket was closed by the peer before status line).
-    if let Some(mut pooled_reader) = checkout_pooled_conn(url) {
-        match send_http_once(
-            &mut pooled_reader,
+    let cancelled = || BackendError::Transport {
+        endpoint: url.endpoint_display(),
+        detail: "history request cancelled".to_owned(),
+    };
+    let send = |reader: &mut BufReader<TcpStream>| {
+        if let Some(slot) = history {
+            let mut socket = slot.lock();
+            if matches!(*socket, HistorySocket::Cancelled) {
+                return Err(HttpAttemptError::Fatal(cancelled()));
+            }
+            // Cloning only duplicates the OS handle. If unavailable, keep the
+            // existing read timeout and still discard the cancelled result.
+            if let Ok(handle) = reader.get_ref().try_clone() {
+                *socket = HistorySocket::Reading(handle);
+            }
+        }
+        let response = send_http_once(
+            reader,
             url,
             req.as_bytes(),
             body_json,
             &full_path,
             read_timeout,
-        ) {
+        );
+        if let Some(slot) = history {
+            let mut socket = slot.lock();
+            if matches!(*socket, HistorySocket::Cancelled) {
+                // A local shutdown is neither a complete response nor a stale
+                // keep-alive socket to retry.
+                return Err(HttpAttemptError::Fatal(cancelled()));
+            }
+            *socket = HistorySocket::Idle;
+        }
+        response
+    };
+
+    // 1. Try reusing a warm keep-alive socket from the per-host pool (transparently retrying once
+    //    on a fresh connection if the idle socket was closed by the peer before status line).
+    if let Some(mut pooled_reader) = checkout_pooled_conn(url) {
+        match send(&mut pooled_reader) {
             Ok((resp, can_reuse)) => {
                 if can_reuse {
                     checkin_pooled_conn(url, pooled_reader);
@@ -654,16 +725,12 @@ fn http_request_with_timeout(
     }
 
     // 2. Open a fresh TCP connection and return it to the pool when response framing allows reuse.
+    if history.is_some_and(|slot| matches!(*slot.lock(), HistorySocket::Cancelled)) {
+        return Err(cancelled());
+    }
     let stream = connect_stream(url, read_timeout)?;
     let mut reader = BufReader::new(stream);
-    match send_http_once(
-        &mut reader,
-        url,
-        req.as_bytes(),
-        body_json,
-        &full_path,
-        read_timeout,
-    ) {
+    match send(&mut reader) {
         Ok((resp, can_reuse)) => {
             if can_reuse {
                 checkin_pooled_conn(url, reader);
@@ -1453,12 +1520,39 @@ fn convert_simulate_response(
 }
 
 /// Fetch arbitrary-wallet RPC-only historical analytics via `POST /v1/analyze` (`ADR-010`, `P0-02`).
-pub fn fetch_history_analytics(
+pub async fn query_history(
+    base: String,
+    request_seq: u64,
+    address: String,
+    window_days: u16,
+    now_unix_ms: u64,
+) -> Result<FetchedHistoryBundle, String> {
+    // Aborting an Iced task drops its future. A running spawn_blocking job
+    // otherwise outlives the future, including the full HTTP read timeout.
+    let stop = CancelHistory::default();
+    let socket = Arc::clone(&stop.0);
+    tokio::task::spawn_blocking(move || {
+        fetch_history_analytics(
+            &base,
+            request_seq,
+            &address,
+            window_days,
+            now_unix_ms,
+            &socket,
+        )
+    })
+    .await
+    .map_err(|err| format!("history query failed: {err}"))?
+    .map_err(|err| err.to_string())
+}
+
+fn fetch_history_analytics(
     api_base_url: &str,
     request_seq: u64,
     address: &str,
     window_days: u16,
     now_unix_ms: u64,
+    socket: &Mutex<HistorySocket>,
 ) -> Result<FetchedHistoryBundle, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let to_unix_secs = (now_unix_ms / 1_000).max(86_400);
@@ -1476,13 +1570,14 @@ pub fn fetch_history_analytics(
         path: "/v1/analyze".to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request_with_timeout(
+    let resp = http_request_interruptible(
         &url,
         "POST",
         "/v1/analyze",
         Some(&req_body),
         &[],
         LONG_READ_TIMEOUT,
+        Some(socket),
     )?;
     ensure_success(&resp, "/v1/analyze")?;
     let parsed: AnalyzeRespWire =
@@ -2826,6 +2921,59 @@ mod tests {
         String::from_utf8_lossy(&received).into_owned()
     }
 
+    #[test]
+    fn cancelling_history_interrupts_only_the_active_read_on_a_reused_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let query = |seq| {
+            runtime.spawn(query_history(
+                base.clone(),
+                seq,
+                DEMO_HOLDER_ADDRESS.to_owned(),
+                30,
+                1_795_876_200_000,
+            ))
+        };
+        let first = query(1);
+        let (mut socket, _) = listener.accept().expect("first request");
+        drop(listener);
+        assert!(read_full_http_request(&mut socket).starts_with("POST /v1/analyze "));
+        let body = format!(r#"{{"address":"{DEMO_HOLDER_ADDRESS}"}}"#);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send first report");
+        let report = runtime
+            .block_on(first)
+            .expect("join first")
+            .expect("first report");
+        assert_eq!(report.payload.request_seq, 1);
+
+        // The successful future has been dropped. Its socket must still be usable.
+        let second = query(2);
+        assert!(read_full_http_request(&mut socket).starts_with("POST /v1/analyze "));
+        second.abort();
+        assert!(
+            runtime
+                .block_on(second)
+                .is_err_and(|err| err.is_cancelled())
+        );
+        // read_full_http_request set a bounded read timeout. The worker must
+        // close without waiting for any response from this server.
+        let closed = socket.read(&mut [0; 1]);
+        drop(socket);
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+    }
+
     fn spawn_one_shot_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, thread::JoinHandle<()>) {
@@ -3083,9 +3231,15 @@ mod tests {
         assert_eq!(unsigned.nonce, 77);
         assert!(unsigned.is_complete_and_valid());
 
-        let hist =
-            fetch_history_analytics(&base_url, 10, DEMO_HOLDER_ADDRESS, 90, 1_795_876_200_000)
-                .expect("analyze");
+        let hist = fetch_history_analytics(
+            &base_url,
+            10,
+            DEMO_HOLDER_ADDRESS,
+            90,
+            1_795_876_200_000,
+            &Mutex::default(),
+        )
+        .expect("analyze");
         assert_eq!(hist.payload.address, DEMO_HOLDER_ADDRESS);
         assert_eq!(hist.payload.twr_bps, 842);
         assert_eq!(hist.payload.points.len(), 1);
