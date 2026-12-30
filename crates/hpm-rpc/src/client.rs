@@ -407,6 +407,9 @@ impl Drop for AtomicFlagGuard<'_> {
 
 const MAX_FOREIGN_RUNTIME_CLIENTS: usize = 16;
 
+mod probes;
+pub use probes::HeaderProbes;
+
 enum ResolvedRpcClient<'a> {
     Primary(&'a RpcClient),
     Foreign(Arc<RpcClient>),

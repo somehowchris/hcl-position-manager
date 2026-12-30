@@ -1738,6 +1738,128 @@ async fn resolve_block_by_timestamp_with_cache(
     })
 }
 
+/// Project the *last* block before the next second, including on chains with repeated
+/// timestamps. The result is only a probe. The normal resolver still needs adjacent headers.
+fn projected_probes(
+    cache: &RunHeaderCache,
+    targets: &[u64],
+    mut low: u64,
+    high: u64,
+) -> BTreeMap<u64, u64> {
+    let mut probes = BTreeMap::new();
+    for &ts in targets {
+        let (Some(lower), Some(upper)) = cache.tightest_bracket(ts, low, high) else {
+            continue;
+        };
+        // Targets are sorted. Resume at this anchor rather than rescanning earlier headers.
+        low = lower.header.block_number;
+        let right = upper.header.block_number;
+        let width = right - low;
+        if width <= 1 {
+            continue;
+        }
+        // lower.ts <= ts < upper.ts, so 1 <= delta <= duration. The product fits u128,
+        // even at u64::MAX, and the projected pair lies inside the closed bracket.
+        let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
+        let delta = u128::from(ts - lower.header.timestamp) + 1;
+        let offset = (delta * u128::from(width)).div_ceil(duration) - 1;
+        let Ok(offset) = u64::try_from(offset) else {
+            continue;
+        };
+        let candidate = low + offset;
+        for block in [candidate, candidate + 1] {
+            if block > low && block < right {
+                // Charge shared reads once, to the first target requesting the height.
+                probes.entry(block).or_insert(ts);
+            }
+        }
+    }
+    probes
+}
+
+/// Seed an empty range with bounded archive probes. Never replace a persisted anchor
+/// (including one whose successor is missing) without the usual live verification.
+async fn prefetch_cold_probes(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    targets: &[u64],
+    low: u64,
+    high: u64,
+    cache: &RunHeaderCache,
+) -> Result<BTreeMap<u64, usize>, IndexerError> {
+    let mut calls = BTreeMap::new();
+    let (Some(lo), Some(hi)) = (cache.get(low), cache.get(high)) else {
+        return Ok(calls);
+    };
+    if lo.timestamp >= hi.timestamp
+        || targets.first().is_none_or(|&ts| ts < lo.timestamp)
+        || targets.last().is_none_or(|&ts| ts > hi.timestamp)
+    {
+        return Ok(calls);
+    }
+
+    // Sample two pairs before widening. Keep the density estimate local to
+    // this schedule and carry it across interpolation rounds.
+    let reader = client.header_probes(chain)?;
+    let mut width = 4;
+    let mut budget = targets.len() * 4;
+    for _ in 0..4 {
+        let probes = projected_probes(cache, targets, low, high);
+        if probes.len() < HISTORY_RPC_CONCURRENCY || probes.len() > budget {
+            break;
+        }
+        budget -= probes.len();
+        let heights = probes.keys().copied().collect::<Vec<_>>();
+        let mut pending = heights.as_slice();
+        while !pending.is_empty() {
+            if !client.is_json_rpc_batch_supported(chain) {
+                return Ok(calls);
+            }
+            // Keep a final pair together instead of introducing a singleton POST.
+            let take = if pending.len() == width + 1 {
+                width - 1
+            } else {
+                width.min(pending.len())
+            };
+            let (chunk, rest) = pending.split_at(take);
+            let mut crossed_target = false;
+            let progress = reader
+                .visit(chunk, |header| {
+                    let block = header.block_number;
+                    if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
+                        store
+                            .invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    cache.record_pending_header(header);
+                    if let Some(&ts) = probes.get(&block) {
+                        *calls.entry(ts).or_default() += 1;
+                        // A clock jump can put many targets in the same gap. Stop speculating
+                        // if a prediction crosses another target, but check the whole reply first.
+                        let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
+                        crossed_target |= targets
+                            .get(next)
+                            .is_some_and(|&t| t < ts.max(header.timestamp));
+                    }
+                    Ok(())
+                })
+                .await?;
+            let core::ops::ControlFlow::Continue(next_width) = progress else {
+                return Ok(calls);
+            };
+            if crossed_target {
+                return Ok(calls);
+            }
+            // Shrink immediately, but don't jump from a small sparse sample
+            // straight to a full array of potentially dense blocks.
+            width = next_width.min(width * 2).min(HISTORY_RPC_CONCURRENCY);
+            pending = rest;
+        }
+    }
+    Ok(calls)
+}
+
 /// Resolves a deterministic checkpoint schedule across `[from_ts, to_ts]` into ascending unique
 /// canonical block headers, backed by `redb` caching and concurrent secant interpolation.
 ///
@@ -1832,6 +1954,12 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
+    // Amortize the extra planning only on long, entirely cold schedules.
+    let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
+        && cached_to_verify.is_empty()
+        && low_block < high_block
+        && client.is_json_rpc_batch_supported(chain)
+        && !store.has_cached_header_in_range(chain, low_block, high_block)?;
     if !cached_to_verify.is_empty() {
         if cached_to_verify.len() > 2 * HISTORY_RPC_CONCURRENCY
             && client.is_json_rpc_batch_supported(chain)
@@ -1892,9 +2020,18 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
+    let projected_calls = if project_cold {
+        prefetch_cold_probes(
+            client, store, chain, &targets, low_block, high_block, run_cache,
+        )
+        .await?
+    } else {
+        BTreeMap::new()
+    };
+
     // 3. Resolve all target timestamps concurrently (warm targets hit `run_cache` with 0 RPCs;
     //    cold targets converge via hybrid secant+bisection sharing verified anchors in `run_cache`).
-    let all_resolutions = run_bounded_indexed(
+    let mut all_resolutions = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         targets.into_iter().map(|ts| {
             let rc = run_cache.share();
@@ -1907,6 +2044,28 @@ async fn resolve_checkpoint_schedule_with_cache(
         }),
     )
     .await?;
+
+    // Several timestamps can land in the same gap. Attribute their reads to the
+    // retained checkpoint before deduplication, excluding the usual shared preflight.
+    if !projected_calls.is_empty() {
+        for group in
+            all_resolutions.chunk_by_mut(|a, b| a.header.block_number == b.header.block_number)
+        {
+            let calls = group
+                .iter()
+                .map(|res| {
+                    res.rpc_calls_used
+                        + projected_calls
+                            .get(&res.target_unix_secs)
+                            .copied()
+                            .unwrap_or_default()
+                })
+                .sum();
+            if let Some(first) = group.first_mut() {
+                first.rpc_calls_used = calls;
+            }
+        }
+    }
 
     let mut resolved = Vec::with_capacity(all_resolutions.len());
     let mut last_block: Option<u64> = None;
