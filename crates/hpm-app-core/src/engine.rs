@@ -2902,6 +2902,19 @@ impl AppCore {
                 exit_gap_bps: p.exit_gap_bps,
             })
             .collect();
+        // Locale and privacy changes rebuild every display. Only reuse the current
+        // wallet's live views, never a previous wallet or a demo projection.
+        let history = &mut self.snapshot.history;
+        let points = if !history.is_fixture_data
+            && history
+                .completed_address
+                .as_deref()
+                .is_some_and(|addr| addr.eq_ignore_ascii_case(&payload.address))
+        {
+            std::mem::take(&mut history.points)
+        } else {
+            Vec::new()
+        };
         self.snapshot.history = project_history_slice(
             &payload.address,
             Some(&payload.address),
@@ -2912,6 +2925,7 @@ impl AppCore {
             &payload.snapshot_pin_label,
             None,
             &self.raw_history,
+            points,
             self.snapshot.shell.locale,
             self.snapshot.shell.privacy,
         );
@@ -3060,6 +3074,7 @@ impl AppCore {
             &hist_pin,
             hist_sel,
             &self.raw_history,
+            Vec::new(),
             locale,
             privacy,
         );
