@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HclAnalyzeResponse, LiveGraphDto } from "../lsp/types";
 import {
+  COL_GAP,
+  NODE_WIDTH,
   computeGraphLayout,
   computeNodeRelations,
   findActiveNodeForCursor,
@@ -168,7 +170,7 @@ const MULTI_CHAIN_GRAPH: LiveGraphDto = {
 };
 
 test("computeGraphLayout creates deterministic chain swimlanes, wave columns, bundle brackets, and cross-lane bridges", () => {
-  const layout = computeGraphLayout(MULTI_CHAIN_GRAPH);
+  const layout = assertReferenceRanks(MULTI_CHAIN_GRAPH);
 
   assert.equal(layout.lanes.length, 2);
   assert.equal(layout.lanes[0]?.chain, "base");
@@ -439,6 +441,55 @@ function makeSyntheticNode(
   };
 }
 
+test("same-row routes clear only intervening nodes and their bundles, in input edge order", () => {
+  const graph: LiveGraphDto = {
+    ...MULTI_CHAIN_GRAPH,
+    nodes: [
+      makeSyntheticNode("start", "base", 0),
+      makeSyntheticNode("other", "arbitrum", 1),
+      makeSyntheticNode("first", "base", 2),
+      makeSyntheticNode("near", "base", 3),
+      makeSyntheticNode("last", "base", 4),
+      makeSyntheticNode("far", "base", 5),
+    ],
+    edges: ["far", "first", "near", "other"].map((to) => ({
+      ...MULTI_CHAIN_GRAPH.edges[0]!, id: to, from: "start", to,
+    })),
+    bundles: [],
+    boundaries: [],
+  };
+  const plain = computeGraphLayout(graph);
+  const [far, first, near, other] = plain.edges;
+  assert.ok(far && first && near && other);
+  assert.deepEqual(plain.edges.map((e) => e.edge.id), ["far", "first", "near", "other"]);
+  // The source already reaches the lane maximum, even on the unobstructed edge.
+  assert.match(first.path, / C /);
+  assert.ok(other.crossLane);
+  assert.match(near.path, / Q /);
+  assert.match(far.path, / Q /);
+  assert.equal(far.labelY, near.labelY);
+
+  // A later bracket can lower the far route after the first hit. The near
+  // route must not inherit that bracket's height from the lane maximum.
+  const bundled = computeGraphLayout({
+    ...graph,
+    bundles: [{ ...MULTI_CHAIN_GRAPH.bundles[0]!, wave: 4, node_ids: ["last"] }],
+  });
+  assert.deepEqual(bundled.edges.slice(1), plain.edges.slice(1));
+  const bracket = bundled.bundles[0]!;
+  assert.equal(bundled.edges[0]!.labelY, bracket.y + bracket.height + 14 + 13);
+
+  // Centering the single nodes against a two-node stack makes both rows
+  // overlap the route. The lower row must count even without a bundle.
+  const stacked = computeGraphLayout({
+    ...graph,
+    nodes: [...graph.nodes, makeSyntheticNode("lower", "base", 4)],
+  });
+  const lower = stacked.nodes.find((p) => p.node.id === "lower")!;
+  assert.equal(stacked.edges[0]!.labelY, lower.y + lower.height + 14 + 13);
+  assert.ok(stacked.edges[0]!.labelY > stacked.edges[2]!.labelY);
+});
+
 function referenceBellmanFordRanks(graph: LiveGraphDto): Map<string, number> {
   const waves = Array.from(new Set(graph.nodes.map((n) => n.wave))).sort((a, b) => a - b);
   const subCol = new Map<string, number>();
@@ -462,6 +513,19 @@ function referenceBellmanFordRanks(graph: LiveGraphDto): Map<string, number> {
     for (const n of waveNodes) subCol.set(n.id, rank.get(n.id) ?? 0);
   }
   return subCol;
+}
+
+function assertReferenceRanks(graph: LiveGraphDto) {
+  const layout = computeGraphLayout(graph);
+  const ranks = referenceBellmanFordRanks(graph);
+  const waveX = new Map(layout.waves.map((w) => [w.wave, w.x]));
+  const order = graph.edges.map((e) => e.id).join(", ");
+  assert.equal(layout.nodes.length, graph.nodes.length);
+  for (const { node, x } of layout.nodes) {
+    const expectedX = waveX.get(node.wave)! + 16 + ranks.get(node.id)! * (NODE_WIDTH + COL_GAP);
+    assert.equal(x, expectedX, `x mismatch for ${node.id} with edges ${order}`);
+  }
+  return layout;
 }
 
 test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference Bellman-Ford ranks on acyclic and cyclic graphs", () => {
@@ -492,14 +556,7 @@ test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference 
     boundaries: [],
   };
 
-  const acyclicLayout = computeGraphLayout(acyclic);
-  const acyclicRef = referenceBellmanFordRanks(acyclic);
-  const wave0X = acyclicLayout.waves[0]!.x;
-  for (const pn of acyclicLayout.nodes) {
-    const expectedSubCol = acyclicRef.get(pn.node.id)!;
-    const expectedX = wave0X + 16 + expectedSubCol * (212 + 76);
-    assert.equal(pn.x, expectedX, `acyclic x mismatch for ${pn.node.id}`);
-  }
+  const acyclicLayout = assertReferenceRanks(acyclic);
   const skipEdge = acyclicLayout.edges.find((e) => e.edge.id === "e4");
   assert.ok(skipEdge && skipEdge.path.includes("Q "), "skip edge across b/c/d must take lower bypass");
 
@@ -515,14 +572,43 @@ test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference 
     ],
   };
 
-  const cyclicLayout = computeGraphLayout(cyclic);
-  const cyclicRef = referenceBellmanFordRanks(cyclic);
-  const cyclicWave0X = cyclicLayout.waves[0]!.x;
-  for (const pn of cyclicLayout.nodes) {
-    const expectedSubCol = cyclicRef.get(pn.node.id)!;
-    const expectedX = cyclicWave0X + 16 + expectedSubCol * (212 + 76);
-    assert.equal(pn.x, expectedX, `cyclic x mismatch for ${pn.node.id}`);
+  assertReferenceRanks(cyclic);
+});
+
+test("mixed waves preserve Bellman-Ford timing for every ordering of a feeder, cycle and tail", () => {
+  const nodes = Array.from("abcdef", (id) => makeSyntheticNode(id, "base", 0));
+  const edge = (from: string, to: string) => ({
+    ...MULTI_CHAIN_GRAPH.edges[0]!, id: `${from}->${to}`, from, to,
+  });
+  const check = (edges: LiveGraphDto["edges"]) => assertReferenceRanks({
+    ...MULTI_CHAIN_GRAPH, chains: ["base"], nodes, edges, bundles: [], boundaries: [],
+  });
+
+  const chain = [edge("a", "b"), edge("b", "c"), edge("c", "d"), edge("d", "e"), edge("e", "f")];
+  check(chain);
+  check([...chain, edge("f", "a")]); // Fully cyclic, no Kahn-resolved nodes.
+  check([edge("b", "b"), edge("b", "c"), edge("a", "b"), edge("c", "d"), edge("d", "c")]);
+
+  // Reverse-ordered feeders can take several passes to settle. The order of
+  // the remaining edges also determines how far the cycle advances per pass.
+  function permute(prefix: LiveGraphDto["edges"], rest: LiveGraphDto["edges"]) {
+    if (rest.length === 0) {
+      check(prefix);
+      return;
+    }
+    rest.forEach((e, i) => permute([...prefix, e], rest.filter((_, j) => i !== j)));
   }
+  permute([], [...chain, edge("e", "d")]);
+
+  // One reciprocal pair beside an independent DAG. Pin the original reading
+  // order and both coordinates, including the vertically stacked DAG nodes.
+  const layout = check([
+    edge("a", "b"), edge("b", "a"), edge("c", "d"), edge("e", "f"), edge("c", "f"), edge("e", "d"),
+  ]);
+  assert.deepEqual(layout.nodes.map(({ node, x, y }) => [node.id, x, y]), [
+    ["c", 160, 68], ["e", 160, 182], ["d", 448, 68], ["f", 448, 182],
+    ["b", 3328, 125], ["a", 3616, 125],
+  ]);
 });
 
 test("computeGraphLayout and computeNodeRelations scale cleanly to 1,000 nodes with exact topological ordering", () => {
@@ -570,4 +656,215 @@ test("computeGraphLayout and computeNodeRelations scale cleanly to 1,000 nodes w
   assert.equal(rel.nodeRelations.get("n:0"), "inbound");
   assert.equal(rel.nodeRelations.get("n:496"), "outbound");
   assert.equal(rel.nodeRelations.get("n:1"), "remote");
+});
+
+/** Independent O(E*V) reference router verifying exact obstruction & maxBottom parity. */
+function assertEdgeRoutingMatchesReference(graph: LiveGraphDto, label: string): void {
+  const layout = computeGraphLayout(graph);
+  const posById = new Map(layout.nodes.map((pn) => [pn.node.id, pn]));
+  const maxBundleBottom = new Map<string, number>();
+  for (const pb of layout.bundles) {
+    const bottom = pb.y + pb.height;
+    for (const id of pb.bundle.node_ids) {
+      const prev = maxBundleBottom.get(id);
+      if (prev === undefined || bottom > prev) maxBundleBottom.set(id, bottom);
+    }
+  }
+
+  let edgeIdx = 0;
+  for (const edge of graph.edges) {
+    const src = posById.get(edge.from);
+    const dst = posById.get(edge.to);
+    if (!src || !dst) continue;
+    const routed = layout.edges[edgeIdx++]!;
+    assert.equal(routed.edge.id, edge.id, `${label}: edge order mismatch`);
+
+    const sx = src.x + src.width;
+    const sy = src.y + src.height / 2;
+    const tx = dst.x;
+    const ty = dst.y + dst.height / 2;
+    const crossLane = src.laneIndex !== dst.laneIndex;
+    if (crossLane || edge.kind === "async_bridge" || tx < sx + 8 || Math.abs(src.y - dst.y) >= 1) {
+      continue;
+    }
+
+    let expectedObs = false;
+    let expectedMaxBottom = src.y + src.height;
+    const yUpper = src.y + src.height + 4;
+    const yLower = src.y - 4;
+    for (const mid of layout.nodes) {
+      if (
+        mid.laneIndex === src.laneIndex &&
+        mid.node.id !== src.node.id &&
+        mid.node.id !== dst.node.id &&
+        mid.x + mid.width > sx + 2 &&
+        mid.x < tx - 2 &&
+        mid.y < yUpper &&
+        mid.y + mid.height > yLower
+      ) {
+        expectedObs = true;
+        expectedMaxBottom = Math.max(
+          expectedMaxBottom,
+          mid.y + mid.height,
+          maxBundleBottom.get(mid.node.id) ?? 0,
+        );
+      }
+    }
+
+    if (expectedObs) {
+      const bypassY = expectedMaxBottom + 14;
+      const bx1 = Math.round(src.x + src.width * 0.72);
+      const by1 = src.y + src.height;
+      const bx2 = Math.round(dst.x + dst.width * 0.28);
+      const by2 = dst.y + dst.height;
+      const r = Math.min(8, Math.max(2, (bypassY - by1) / 2), Math.max(2, (bx2 - bx1) / 4));
+      const expectedPath = `M ${bx1} ${by1} L ${bx1} ${bypassY - r} Q ${bx1} ${bypassY} ${bx1 + r} ${bypassY} L ${bx2 - r} ${bypassY} Q ${bx2} ${bypassY} ${bx2} ${bypassY - r} L ${bx2} ${by2}`;
+      assert.equal(routed.path, expectedPath, `${label}: bypass path mismatch on ${edge.id}`);
+      assert.equal(routed.labelY, bypassY + 13, `${label}: bypass labelY mismatch on ${edge.id}`);
+    } else {
+      const dx = Math.max(24, (tx - sx) * 0.45);
+      const expectedPath = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+      assert.equal(routed.path, expectedPath, `${label}: direct bezier mismatch on ${edge.id}`);
+      assert.equal(routed.labelY, Math.round((sy + ty) / 2) - 7, `${label}: direct labelY mismatch on ${edge.id}`);
+    }
+  }
+}
+
+test("per-y-band RMQ routing matches reference on sparse multi-row bundles, half-row overlaps, and duplicate node IDs", () => {
+  // 1. Wide 40-col x 4-row lane with sparse non-uniform multi-row bundles (exercises both inline probe & segtree RMQ)
+  const cols = 40;
+  const rows = 4;
+  const cats: LiveGraphDto["nodes"][number]["category"][] = ["position", "read", "action", "assert"];
+  const nodes: LiveGraphDto["nodes"][number][] = [];
+  const edges: LiveGraphDto["edges"][number][] = [];
+  const bundles: LiveGraphDto["bundles"][number][] = [];
+  const grid: string[][] = [];
+  let eid = 0;
+
+  for (let c = 0; c < cols; c++) {
+    grid[c] = [];
+    // Vary column stack height (1, 2, 3, or 4 rows) to force half-row (57px) overlapping bands
+    const colRows = c % 9 === 3 ? 1 : c % 9 === 6 ? 2 : c % 9 === 8 ? 3 : rows;
+    for (let r = 0; r < colRows; r++) {
+      const id = `c${c}_r${r}`;
+      nodes.push(makeSyntheticNode(id, "base", 0, cats[r % cats.length]!));
+      grid[c]![r] = id;
+    }
+    if (c > 0) {
+      for (let r = 0; r < Math.min(grid[c - 1]!.length, grid[c]!.length); r++) {
+        edges.push({
+          ...MULTI_CHAIN_GRAPH.edges[0]!,
+          id: `step_${eid++}`,
+          from: grid[c - 1]![r]!,
+          to: grid[c]![r]!,
+        });
+      }
+    }
+  }
+  // Place non-uniform bundles at cols 11, 23, 34 (beyond the 6-entry inline probe window)
+  bundles.push(
+    { ...MULTI_CHAIN_GRAPH.bundles[0]!, bundle_id: 10, wave: 0, chain: "base", node_ids: [grid[11]![0]!, grid[11]![1]!] },
+    { ...MULTI_CHAIN_GRAPH.bundles[0]!, bundle_id: 11, wave: 0, chain: "base", node_ids: [grid[23]![0]!, grid[23]![1]!, grid[23]![2]!] },
+    { ...MULTI_CHAIN_GRAPH.bundles[0]!, bundle_id: 12, wave: 0, chain: "base", node_ids: [grid[34]![0]!] },
+  );
+  // Long skip edges spanning across all combinations of bundle windows & half-row stacks
+  for (let c = 2; c < cols; c++) {
+    for (let r = 0; r < grid[c]!.length; r++) {
+      if (grid[0]![r]) {
+        edges.push({
+          ...MULTI_CHAIN_GRAPH.edges[0]!,
+          id: `skip_0_${c}_${r}_${eid++}`,
+          from: grid[0]![r]!,
+          to: grid[c]![r]!,
+        });
+      }
+      if (c >= 14 && grid[12]![r]) {
+        edges.push({
+          ...MULTI_CHAIN_GRAPH.edges[0]!,
+          id: `skip_12_${c}_${r}_${eid++}`,
+          from: grid[12]![r]!,
+          to: grid[c]![r]!,
+        });
+      }
+    }
+  }
+  assertEdgeRoutingMatchesReference(
+    { ...MULTI_CHAIN_GRAPH, chains: ["base"], nodes, edges, bundles, boundaries: [] },
+    "multi-row-mixed-stacks-and-bundles",
+  );
+
+  // 2. Duplicate node IDs (forces fallback path parity)
+  const dupGraph: LiveGraphDto = {
+    ...MULTI_CHAIN_GRAPH,
+    chains: ["base"],
+    nodes: [
+      makeSyntheticNode("dup", "base", 0),
+      makeSyntheticNode("mid", "base", 1),
+      makeSyntheticNode("dup", "base", 2),
+      makeSyntheticNode("dst", "base", 3),
+    ],
+    edges: [
+      { ...MULTI_CHAIN_GRAPH.edges[0]!, id: "e_dup_dst", from: "dup", to: "dst" },
+      { ...MULTI_CHAIN_GRAPH.edges[0]!, id: "e_mid_dst", from: "mid", to: "dst" },
+    ],
+    bundles: [{ ...MULTI_CHAIN_GRAPH.bundles[0]!, bundle_id: 1, wave: 1, chain: "base", node_ids: ["mid"] }],
+    boundaries: [],
+  };
+  assertEdgeRoutingMatchesReference(dupGraph, "duplicate-node-ids");
+
+  // 3. Deterministic 60-graph seeded randomized parity check
+  let state = 0x51a7b00d;
+  const nextRand = () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const chainPool = ["base", "mainnet", "arbitrum"];
+  for (let trial = 0; trial < 60; trial++) {
+    const nNodes = 4 + Math.floor(nextRand() * 30);
+    const nWaves = 1 + Math.floor(nextRand() * 4);
+    const rNodes: LiveGraphDto["nodes"][number][] = [];
+    for (let i = 0; i < nNodes; i++) {
+      rNodes.push(
+        makeSyntheticNode(
+          `r${trial}_n${i}`,
+          chainPool[Math.floor(nextRand() * chainPool.length)]!,
+          Math.floor(nextRand() * nWaves),
+          cats[Math.floor(nextRand() * cats.length)]!,
+        ),
+      );
+    }
+    const rEdges: LiveGraphDto["edges"][number][] = [];
+    const nEdges = Math.floor(nextRand() * nNodes * 2.5);
+    for (let e = 0; e < nEdges; e++) {
+      const from = rNodes[Math.floor(nextRand() * nNodes)]!.id;
+      const to = rNodes[Math.floor(nextRand() * nNodes)]!.id;
+      rEdges.push({
+        ...MULTI_CHAIN_GRAPH.edges[0]!,
+        id: `r${trial}_e${e}`,
+        from,
+        to,
+        kind: nextRand() < 0.1 ? "async_bridge" : "asset_flow",
+      });
+    }
+    const rBundles: LiveGraphDto["bundles"][number][] = [];
+    const nBundles = Math.floor(nextRand() * 6);
+    for (let b = 0; b < nBundles; b++) {
+      const memberCount = 1 + Math.floor(nextRand() * Math.min(5, nNodes));
+      const ids: string[] = [];
+      for (let k = 0; k < memberCount; k++) {
+        ids.push(rNodes[Math.floor(nextRand() * nNodes)]!.id);
+      }
+      rBundles.push({
+        ...MULTI_CHAIN_GRAPH.bundles[0]!,
+        bundle_id: b,
+        wave: 0,
+        chain: "base",
+        node_ids: ids,
+      });
+    }
+    assertEdgeRoutingMatchesReference(
+      { ...MULTI_CHAIN_GRAPH, chains: chainPool, nodes: rNodes, edges: rEdges, bundles: rBundles, boundaries: [] },
+      `fuzz-${trial}`,
+    );
+  }
 });

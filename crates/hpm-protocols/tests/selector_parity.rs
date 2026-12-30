@@ -1,7 +1,10 @@
 //! Byte-for-byte selector and event `topic0` parity verification against the 80 SHA-256-verified
 //! JSON ABIs in `contracts/abis/` loaded through `hpm_registry::ContractRegistry`.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::B256;
@@ -13,20 +16,37 @@ use hpm_protocols::abi::{
     weth,
 };
 use hpm_protocols::{ALL_PROTOCOLS, ProtocolAdapter, resolve_manifest_contracts};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 
 #[expect(
     clippy::unwrap_used,
     reason = "integration test registry fixture loader"
 )]
-fn load_registry() -> ContractRegistry {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let contracts_dir = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap()
-        .join("contracts");
-    ContractRegistry::load_from_dir(&contracts_dir).unwrap()
+fn load_registry() -> Arc<ContractRegistry> {
+    static REGISTRY: OnceLock<Arc<ContractRegistry>> = OnceLock::new();
+    Arc::clone(REGISTRY.get_or_init(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let contracts_dir = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("contracts");
+        let manifest_json = fs::read_to_string(contracts_dir.join("manifest.json")).unwrap();
+        let manifest = ManifestFile::from_json_str(&manifest_json).unwrap();
+        let mut abis = BTreeMap::new();
+        for path in manifest
+            .standards
+            .iter()
+            .map(|s| s.abi_path.as_str())
+            .chain(manifest.contracts.iter().map(|c| c.abi_path.as_str()))
+        {
+            if !abis.contains_key(path) {
+                let raw = fs::read_to_string(contracts_dir.join(path)).unwrap();
+                abis.insert(path.to_owned(), raw);
+            }
+        }
+        Arc::new(ContractRegistry::from_in_memory_lazy(&manifest_json, abis).unwrap())
+    }))
 }
 
 fn assert_fn_selector(registry: &ContractRegistry, abi_path: &str, selector: [u8; 4], name: &str) {

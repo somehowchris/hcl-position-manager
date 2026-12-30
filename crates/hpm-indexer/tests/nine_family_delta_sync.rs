@@ -270,6 +270,25 @@ fn block_json(b: &MockBlock) -> Value {
     })
 }
 
+fn respond_jsonrpc_item(rpc: &MockRpc, call: &Value) -> Value {
+    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+    let Some(method) = call.get("method").and_then(Value::as_str) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": "invalid request" }
+        });
+    };
+    let params = call
+        .get("params")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    rpc.respond(method, params).map_or_else(
+        || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
+        |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+    )
+}
+
 async fn serve_mock(rpc: Arc<RwLock<MockRpc>>) -> ErpcClient {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -277,50 +296,64 @@ async fn serve_mock(rpc: Arc<RwLock<MockRpc>>) -> ErpcClient {
         while let Ok((mut stream, _)) = listener.accept().await {
             let rpc = Arc::clone(&rpc);
             tokio::spawn(async move {
-                let mut req = Vec::new();
+                let _ = stream.set_nodelay(true);
+                let mut req = Vec::with_capacity(4096);
                 let mut buf = [0u8; 8192];
-                let body = loop {
-                    let read = stream.read(&mut buf).await.unwrap();
-                    if read == 0 {
+                loop {
+                    let (body_start, body_end) = loop {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head_end = pos.saturating_add(4);
+                            let head = std::str::from_utf8(&req[..pos]).unwrap_or_default();
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let total = head_end.saturating_add(len);
+                            if req.len() >= total {
+                                break (head_end, total);
+                            }
+                        }
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..read]);
+                    };
+                    let Ok(call) = serde_json::from_slice::<Value>(&req[body_start..body_end])
+                    else {
+                        return;
+                    };
+                    req.drain(..body_end);
+                    let reply = {
+                        let guard = rpc.read();
+                        match &call {
+                            Value::Array(items) => Value::Array(
+                                items
+                                    .iter()
+                                    .map(|item| respond_jsonrpc_item(&guard, item))
+                                    .collect(),
+                            ),
+                            _ => respond_jsonrpc_item(&guard, &call),
+                        }
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
                         return;
                     }
-                    req.extend_from_slice(&buf[..read]);
-                    let txt = String::from_utf8_lossy(&req).into_owned();
-                    if let Some((head, body)) = txt.split_once("\r\n\r\n") {
-                        let len: usize = head
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|v| v.trim().parse().ok())
-                            })
-                            .unwrap_or(0);
-                        if body.len() >= len {
-                            break body[..len].to_owned();
-                        }
-                    }
-                };
-                let call: Value = serde_json::from_str(&body).unwrap();
-                let method = call.get("method").and_then(Value::as_str).unwrap();
-                let params = call
-                    .get("params")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
-                let reply = rpc
-                    .read()
-                    .respond(method, &params)
-                    .map_or_else(
-                        || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
-                        |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    )
-                    .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                }
             });
         }
     });

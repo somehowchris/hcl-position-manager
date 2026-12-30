@@ -239,8 +239,20 @@ export function formatCategoryCode(category: LiveGraphNodeDto["category"]): stri
  * atomic bundle corner-tick bounds, async boundary diamond positions, and SVG edge paths.
  */
 export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
+  return prepareGraphLayout(graph).getGraphLayout();
+}
+
+/**
+ * Both views navigate the same positioned nodes. Defer shapes and routing until
+ * Graph is shown, then reuse them across toggles for this graph snapshot.
+ */
+export function prepareGraphLayout(graph: LiveGraphDto): {
+  readonly nodes: readonly PositionedNode[];
+  readonly getGraphLayout: () => GraphLayoutResult;
+} {
+  let layout: ReturnType<typeof positionGraphNodes> | GraphLayoutResult;
   if (graph.nodes.length === 0) {
-    return {
+    layout = {
       lanes: [],
       waves: [],
       nodes: [],
@@ -250,8 +262,21 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       worldWidth: 640,
       worldHeight: 200,
     };
+  } else {
+    layout = positionGraphNodes(graph);
   }
 
+  return {
+    nodes: layout.nodes,
+    getGraphLayout() {
+      // Replace the intermediate result so the routing maps can be collected.
+      if (!("edges" in layout)) layout = finishGraphLayout(graph, layout);
+      return layout;
+    },
+  };
+}
+
+function positionGraphNodes(graph: LiveGraphDto) {
   // 1. Canonical chain swimlane order
   const chainSet = new Set<string>([
     ...graph.chains,
@@ -360,8 +385,12 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       }
     }
 
-    // Cycle fallback: preserve exact deterministic Bellman-Ford longest-path ranks on cyclic graphs
+    // Restart from zero: seeding a cycle with Kahn's ranks can advance it too early.
     if (head < nCount) {
+      // FIFO Kahn visits nodes in nondecreasing rank. After D full passes even
+      // reverse-ordered paths to its deepest resolved node (rank D) have settled.
+      // Pass D + 1 propagates the final values through all their outgoing edges.
+      const resolvedDepth = head === 0 ? -1 : ranks[queue[head - 1]!]!;
       ranks.fill(0);
       for (let iter = 0; iter < nCount; iter++) {
         let changed = false;
@@ -375,6 +404,23 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
           }
         }
         if (!changed) break;
+
+        if (iter === resolvedDepth) {
+          // Compact once in place. Keep the original order and full wave pass
+          // count for cycles and their tails. If Int32 ranks could wrap, keep
+          // inputs to the unresolved region too, since ranks there may decrease.
+          const mayWrap = nCount * validEdges > 0x7fff_ffff;
+          let kept = 0;
+          for (let i = 0; i < validEdges; i++) {
+            const u = edgeFrom[i]!;
+            const v = edgeTo[i]!;
+            if (inDegree[u] === 0 && (!mayWrap || inDegree[v] === 0)) continue;
+            edgeFrom[kept] = u;
+            edgeTo[kept] = v;
+            kept++;
+          }
+          validEdges = kept;
+        }
       }
     }
 
@@ -405,31 +451,57 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   }
 
   // 5. Compute lane heights based on max vertical stack in any (chain, wave, subCol) cell
-  const cellNodes = new Map<string, LiveGraphNodeDto[]>();
-  const maxRowsByChain = new Map<string, number>();
-  for (const n of graph.nodes) {
+  const waveCount = waveNumbers.length;
+  const waveIndexMap = new Map<number, number>();
+  for (let i = 0; i < waveCount; i++) {
+    waveIndexMap.set(waveNumbers[i]!, i);
+  }
+  interface CellBucket {
+    readonly laneIndex: number;
+    readonly wave: number;
+    readonly subCol: number;
+    readonly nodes: LiveGraphNodeDto[];
+  }
+  const bucketsByLaneWave = Array.from<Map<number, CellBucket> | undefined>({
+    length: chains.length * waveCount,
+  });
+  const allBuckets: CellBucket[] = [];
+  const maxRowsByLane = new Int32Array(chains.length);
+  for (let i = 0; i < graph.nodes.length; i++) {
+    const n = graph.nodes[i]!;
+    const laneIndex = chainIndexMap.get(n.chain);
+    const waveIndex = waveIndexMap.get(n.wave);
+    if (laneIndex === undefined || waveIndex === undefined) continue;
     const subCol = subColByNode.get(n.id) ?? 0;
-    const key = `${n.chain}|${n.wave}|${subCol}`;
-    let bucket = cellNodes.get(key);
-    if (!bucket) {
-      bucket = [];
-      cellNodes.set(key, bucket);
+    const slot = laneIndex * waveCount + waveIndex;
+    let bySubCol = bucketsByLaneWave[slot];
+    if (!bySubCol) {
+      bySubCol = new Map<number, CellBucket>();
+      bucketsByLaneWave[slot] = bySubCol;
     }
-    bucket.push(n);
-    const prevMax = maxRowsByChain.get(n.chain) ?? 1;
-    if (bucket.length > prevMax) {
-      maxRowsByChain.set(n.chain, bucket.length);
+    let bucket = bySubCol.get(subCol);
+    if (!bucket) {
+      bucket = { laneIndex, wave: n.wave, subCol, nodes: [] };
+      bySubCol.set(subCol, bucket);
+      allBuckets.push(bucket);
+    }
+    bucket.nodes.push(n);
+    if (bucket.nodes.length > maxRowsByLane[laneIndex]!) {
+      maxRowsByLane[laneIndex] = bucket.nodes.length;
     }
   }
 
   // Sort nodes deterministically within each cell
-  for (const bucket of cellNodes.values()) {
-    bucket.sort((a, b) => {
-      const ca = CATEGORY_ORDER[a.category];
-      const cb = CATEGORY_ORDER[b.category];
-      if (ca !== cb) return ca - cb;
-      return a.label.localeCompare(b.label);
-    });
+  for (let i = 0; i < allBuckets.length; i++) {
+    const nodes = allBuckets[i]!.nodes;
+    if (nodes.length > 1) {
+      nodes.sort((a, b) => {
+        const ca = CATEGORY_ORDER[a.category];
+        const cb = CATEGORY_ORDER[b.category];
+        if (ca !== cb) return ca - cb;
+        return a.label.localeCompare(b.label);
+      });
+    }
   }
 
   const positionedLanes: PositionedLane[] = [];
@@ -437,7 +509,7 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
 
   for (let laneIdx = 0; laneIdx < chains.length; laneIdx++) {
     const chain = chains[laneIdx] ?? "unknown";
-    const maxRows = maxRowsByChain.get(chain) ?? 1;
+    const maxRows = maxRowsByLane[laneIdx]! || 1;
     const laneHeight =
       LANE_PAD_TOP + maxRows * NODE_HEIGHT + Math.max(0, maxRows - 1) * ROW_GAP + LANE_PAD_BOTTOM;
     positionedLanes.push({
@@ -456,22 +528,20 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   const positionedNodes: PositionedNode[] = [];
   const positionedNodeById = new Map<string, PositionedNode>();
 
-  for (const [key, bucket] of cellNodes.entries()) {
-    const parts = key.split("|");
-    const chain = parts[0] ?? "unknown";
-    const wave = Number.parseInt(parts[1] ?? "0", 10);
-    const subCol = Number.parseInt(parts[2] ?? "0", 10);
-    const lane = laneMap.get(chain);
-    const waveX = waveXMap.get(wave) ?? LANE_HEADER_WIDTH + 20;
+  for (let bIdx = 0; bIdx < allBuckets.length; bIdx++) {
+    const bucket = allBuckets[bIdx]!;
+    const lane = positionedLanes[bucket.laneIndex];
     if (!lane) continue;
-
-    const x = waveX + 16 + subCol * (NODE_WIDTH + COL_GAP);
-    const totalStackHeight = bucket.length * NODE_HEIGHT + Math.max(0, bucket.length - 1) * ROW_GAP;
+    const waveX = waveXMap.get(bucket.wave) ?? LANE_HEADER_WIDTH + 20;
+    const x = waveX + 16 + bucket.subCol * (NODE_WIDTH + COL_GAP);
+    const nodes = bucket.nodes;
+    const totalStackHeight = nodes.length * NODE_HEIGHT + Math.max(0, nodes.length - 1) * ROW_GAP;
     const innerHeight = lane.height - LANE_PAD_TOP - LANE_PAD_BOTTOM;
-    const startY = lane.y + LANE_PAD_TOP + Math.max(0, Math.floor((innerHeight - totalStackHeight) / 2));
+    const startY =
+      lane.y + LANE_PAD_TOP + Math.max(0, Math.floor((innerHeight - totalStackHeight) / 2));
 
-    for (let rowIdx = 0; rowIdx < bucket.length; rowIdx++) {
-      const node = bucket[rowIdx];
+    for (let rowIdx = 0; rowIdx < nodes.length; rowIdx++) {
+      const node = nodes[rowIdx];
       if (!node) continue;
       const y = startY + rowIdx * (NODE_HEIGHT + ROW_GAP);
       const pn: PositionedNode = {
@@ -480,8 +550,8 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
         y,
         width: NODE_WIDTH,
         height: NODE_HEIGHT,
-        laneIndex: chainIndexMap.get(chain) ?? 0,
-        wave,
+        laneIndex: bucket.laneIndex,
+        wave: bucket.wave,
       };
       positionedNodes.push(pn);
       positionedNodeById.set(node.id, pn);
@@ -495,6 +565,35 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     if (a.laneIndex !== b.laneIndex) return a.laneIndex - b.laneIndex;
     return a.y - b.y;
   });
+
+  return {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth: Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT),
+    worldHeight: Math.max(190, cursorY + STAGE_PAD_BOTTOM),
+  };
+}
+
+function finishGraphLayout(
+  graph: LiveGraphDto,
+  positions: ReturnType<typeof positionGraphNodes>,
+): GraphLayoutResult {
+  const {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth,
+    worldHeight,
+  } = positions;
 
   // 7. Compute atomic bundle corner-tick brackets + per-node max bundle bottom index
   const positionedBundles: PositionedBundle[] = [];
@@ -559,13 +658,136 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     positionedBoundaries.push({ boundary, x, y });
   }
 
-  // Pre-index positioned nodes per lane in ascending `x` order (already guaranteed by visual sort above)
-  // so horizontal skip-node obstruction checks run in O(log N + k) via binary search instead of O(N).
-  const nodesByLane: PositionedNode[][] = Array.from({ length: positionedLanes.length }, () => []);
-  for (let i = 0; i < positionedNodes.length; i++) {
-    const pn = positionedNodes[i]!;
-    nodesByLane[pn.laneIndex]?.push(pn);
+  // Lazy per-lane, per-y-band routing index for O(log C) same-row obstruction & RMQ maxBottom.
+  // Built only when at least one intra-lane horizontal same-row edge is routed.
+  interface LaneRowBand {
+    readonly y: number;
+    readonly xs: readonly number[];
+    readonly bottoms: readonly number[] | null;
+    readonly maxBottom: number;
+    segTree: Float64Array | null;
   }
+
+  interface FallbackLaneNodes {
+    readonly nodes: PositionedNode[];
+    maxBottom: number;
+  }
+
+  const hasUniqueNodeIds = positionedNodeById.size === positionedNodes.length;
+  let bandsByLane: LaneRowBand[][] | null = null;
+  let fallbackByLane: FallbackLaneNodes[] | null = null;
+
+  const ensureBandsByLane = (): LaneRowBand[][] => {
+    if (bandsByLane) return bandsByLane;
+    const laneMaps = Array.from(
+      { length: positionedLanes.length },
+      () =>
+        new Map<
+          number,
+          { xs: number[]; bottoms: number[]; minBottom: number; maxBottom: number }
+        >(),
+    );
+    const hasBundles = maxBundleBottomByNodeId.size > 0;
+    for (let i = 0; i < positionedNodes.length; i++) {
+      const pn = positionedNodes[i]!;
+      const byY = laneMaps[pn.laneIndex]!;
+      const nodeBottom = pn.y + pn.height;
+      const bundleBottom = hasBundles ? maxBundleBottomByNodeId.get(pn.node.id) : undefined;
+      const effBottom =
+        bundleBottom !== undefined && bundleBottom > nodeBottom ? bundleBottom : nodeBottom;
+      let acc = byY.get(pn.y);
+      if (!acc) {
+        acc = { xs: [pn.x], bottoms: [effBottom], minBottom: effBottom, maxBottom: effBottom };
+        byY.set(pn.y, acc);
+      } else {
+        acc.xs.push(pn.x);
+        acc.bottoms.push(effBottom);
+        if (effBottom < acc.minBottom) acc.minBottom = effBottom;
+        if (effBottom > acc.maxBottom) acc.maxBottom = effBottom;
+      }
+    }
+    bandsByLane = laneMaps.map((byY) => {
+      const bands: LaneRowBand[] = [];
+      for (const [y, acc] of byY) {
+        const uniform = acc.minBottom === acc.maxBottom;
+        bands.push({
+          y,
+          xs: acc.xs,
+          bottoms: uniform ? null : acc.bottoms,
+          maxBottom: acc.maxBottom,
+          segTree: null,
+        });
+      }
+      if (bands.length > 1) {
+        bands.sort((a, b) => a.y - b.y);
+      }
+      return bands;
+    });
+    return bandsByLane;
+  };
+
+  const ensureFallbackByLane = (): FallbackLaneNodes[] => {
+    if (fallbackByLane) return fallbackByLane;
+    const lanes = positionedLanes.map(() => ({
+      nodes: new Array<PositionedNode>(),
+      maxBottom: 0,
+    }));
+    for (let i = 0; i < positionedNodes.length; i++) {
+      const pn = positionedNodes[i]!;
+      const lane = lanes[pn.laneIndex]!;
+      lane.nodes.push(pn);
+      lane.maxBottom = Math.max(
+        lane.maxBottom,
+        pn.y + pn.height,
+        maxBundleBottomByNodeId.get(pn.node.id) ?? 0,
+      );
+    }
+    fallbackByLane = lanes;
+    return lanes;
+  };
+
+  const queryBandMaxBottom = (band: LaneRowBand, lo: number, hi: number): number => {
+    const bottoms = band.bottoms;
+    if (!bottoms) return band.maxBottom;
+    if (hi - lo <= 8) {
+      let best = bottoms[lo]!;
+      for (let i = lo + 1; i < hi; i++) {
+        const v = bottoms[i]!;
+        if (v > best) best = v;
+      }
+      return best;
+    }
+    let tree = band.segTree;
+    const m = bottoms.length;
+    if (!tree) {
+      tree = new Float64Array(m * 2);
+      for (let i = 0; i < m; i++) {
+        tree[m + i] = bottoms[i]!;
+      }
+      for (let i = m - 1; i > 0; i--) {
+        const a = tree[i << 1]!;
+        const b = tree[(i << 1) | 1]!;
+        tree[i] = a >= b ? a : b;
+      }
+      band.segTree = tree;
+    }
+    let res = Number.NEGATIVE_INFINITY;
+    let left = lo + m;
+    let right = hi + m;
+    while (left < right) {
+      if ((left & 1) !== 0) {
+        const v = tree[left++]!;
+        if (v > res) res = v;
+      }
+      if ((right & 1) !== 0) {
+        const v = tree[--right]!;
+        if (v > res) res = v;
+      }
+      left >>>= 1;
+      right >>>= 1;
+    }
+    return res;
+  };
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
   const routedEdges: RoutedEdge[] = [];
@@ -600,43 +822,130 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       labelX = midX;
       labelY = Math.round((sy + ty) / 2) - 8;
     } else if (tx >= sx + 8) {
-      // Binary-search intermediate nodes sitting on the same horizontal row between `src` and `dst`
+      // Query only the <= 3 vertical bands overlapping `[src.y - 4, src.y + height + 4]`
+      // in O(log C) per edge via binary search + uniform/short-probe fast paths / bottom-up RMQ segtree.
       let hasObstruction = false;
       let maxBottom = src.y + src.height;
 
       if (Math.abs(src.y - dst.y) < 1) {
-        const laneNodes = nodesByLane[src.laneIndex];
-        if (laneNodes && laneNodes.length > 0) {
-          // Uniform NODE_WIDTH lets us binary search for the first candidate with mid.x + NODE_WIDTH > sx + 2
-          const minCandidateX = sx + 2 - NODE_WIDTH;
-          let lo = 0;
-          let hi = laneNodes.length;
-          while (lo < hi) {
-            const midIdx = (lo + hi) >>> 1;
-            if (laneNodes[midIdx]!.x <= minCandidateX) {
-              lo = midIdx + 1;
+        const yUpper = src.y + src.height + 4;
+        const yLower = src.y - 4;
+        if (hasUniqueNodeIds) {
+          const bands = ensureBandsByLane()[src.laneIndex];
+          if (bands && bands.length > 0) {
+            const bandCount = bands.length;
+            const sxPlus2 = sx + 2;
+            const txMinus2 = tx - 2;
+            let bIdx = 0;
+            if (bandCount > 8) {
+              let bLo = 0;
+              let bHi = bandCount;
+              while (bLo < bHi) {
+                const bMid = (bLo + bHi) >>> 1;
+                if (bands[bMid]!.y + NODE_HEIGHT <= yLower) {
+                  bLo = bMid + 1;
+                } else {
+                  bHi = bMid;
+                }
+              }
+              bIdx = bLo;
             } else {
-              hi = midIdx;
+              while (bIdx < bandCount && bands[bIdx]!.y + NODE_HEIGHT <= yLower) {
+                bIdx++;
+              }
+            }
+            for (; bIdx < bandCount; bIdx++) {
+              const band = bands[bIdx]!;
+              if (band.y >= yUpper) break;
+              const xs = band.xs;
+              const xLen = xs.length;
+              let lo = 0;
+              let hi = xLen;
+              while (lo < hi) {
+                const midIdx = (lo + hi) >>> 1;
+                if (xs[midIdx]! + NODE_WIDTH <= sxPlus2) {
+                  lo = midIdx + 1;
+                } else {
+                  hi = midIdx;
+                }
+              }
+              if (lo >= xLen || xs[lo]! >= txMinus2) continue;
+              hasObstruction = true;
+              const bandMaxBottom = band.maxBottom;
+              if (bandMaxBottom <= maxBottom) continue;
+              const bottoms = band.bottoms;
+              if (!bottoms) {
+                maxBottom = bandMaxBottom;
+              } else {
+                // Probe up to 6 entries inline: resolves short spans and frequent max-height
+                // bundle brackets in O(1) without a second binary search or segtree build.
+                const probeEnd = lo + 6 < xLen ? lo + 6 : xLen;
+                let probeIdx = lo;
+                let finished = false;
+                for (; probeIdx < probeEnd; probeIdx++) {
+                  if (xs[probeIdx]! >= txMinus2) {
+                    finished = true;
+                    break;
+                  }
+                  const b = bottoms[probeIdx]!;
+                  if (b > maxBottom) {
+                    maxBottom = b;
+                    if (maxBottom >= bandMaxBottom) {
+                      finished = true;
+                      break;
+                    }
+                  }
+                }
+                if (!finished && probeIdx < xLen && xs[probeIdx]! < txMinus2) {
+                  let uLo = probeIdx + 1;
+                  let uHi = xLen;
+                  while (uLo < uHi) {
+                    const midIdx = (uLo + uHi) >>> 1;
+                    if (xs[midIdx]! < txMinus2) {
+                      uLo = midIdx + 1;
+                    } else {
+                      uHi = midIdx;
+                    }
+                  }
+                  const bandMax = queryBandMaxBottom(band, probeIdx, uLo);
+                  if (bandMax > maxBottom) maxBottom = bandMax;
+                }
+              }
             }
           }
-          const yUpper = src.y + src.height + 4;
-          const yLower = src.y - 4;
-          for (let i = lo; i < laneNodes.length; i++) {
-            const mid = laneNodes[i]!;
-            if (mid.x >= tx - 2) break;
-            if (
-              mid.node.id !== src.node.id &&
-              mid.node.id !== dst.node.id &&
-              mid.x + mid.width > sx + 2 &&
-              mid.y < yUpper &&
-              mid.y + mid.height > yLower
-            ) {
-              hasObstruction = true;
-              const nodeBottom = mid.y + mid.height;
-              if (nodeBottom > maxBottom) maxBottom = nodeBottom;
-              const bundleBottom = maxBundleBottomByNodeId.get(mid.node.id);
-              if (bundleBottom !== undefined && bundleBottom > maxBottom) {
-                maxBottom = bundleBottom;
+        } else {
+          const lane = ensureFallbackByLane()[src.laneIndex];
+          if (lane) {
+            const laneNodes = lane.nodes;
+            const minCandidateX = sx + 2 - NODE_WIDTH;
+            let lo = 0;
+            let hi = laneNodes.length;
+            while (lo < hi) {
+              const midIdx = (lo + hi) >>> 1;
+              if (laneNodes[midIdx]!.x <= minCandidateX) {
+                lo = midIdx + 1;
+              } else {
+                hi = midIdx;
+              }
+            }
+            for (let i = lo; i < laneNodes.length; i++) {
+              const mid = laneNodes[i]!;
+              if (mid.x >= tx - 2) break;
+              if (
+                mid.node.id !== src.node.id &&
+                mid.node.id !== dst.node.id &&
+                mid.x + mid.width > sx + 2 &&
+                mid.y < yUpper &&
+                mid.y + mid.height > yLower
+              ) {
+                hasObstruction = true;
+                const nodeBottom = mid.y + mid.height;
+                if (nodeBottom > maxBottom) maxBottom = nodeBottom;
+                const bundleBottom = maxBundleBottomByNodeId.get(mid.node.id);
+                if (bundleBottom !== undefined && bundleBottom > maxBottom) {
+                  maxBottom = bundleBottom;
+                }
+                if (maxBottom === lane.maxBottom) break;
               }
             }
           }
@@ -678,9 +987,6 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       crossLane,
     });
   }
-
-  const worldWidth = Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT);
-  const worldHeight = Math.max(190, cursorY + STAGE_PAD_BOTTOM);
 
   return {
     lanes: positionedLanes,

@@ -12,6 +12,7 @@
 
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import type {
+  HclAnalyzeIncrementalFullResponse,
   HclAnalyzeRequest,
   HclAnalyzeResponse,
   HclCompletionsResponse,
@@ -22,6 +23,7 @@ import type {
   HclWorkerCursorRequest,
   HclWorkerCursorWireResponse,
   InitCatalogResponse,
+  LiveGraphDto,
   LspEngineMode,
   LspWorkerRequestType,
   LspWorkerResponse,
@@ -66,9 +68,45 @@ function isDeltaHit(
   return "unchanged" in res && res.unchanged === true;
 }
 
+// The worker sends plain JSON with bounded nesting. Compare all fields, including
+// source spans and diagnostic markers that can change without changing the plan ID.
+function sameGraphValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameGraphValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in left) {
+    if (!Object.hasOwn(left, key)) continue;
+    if (!Object.hasOwn(right, key) || !sameGraphValue(left[key], right[key])) return false;
+    count += 1;
+  }
+  return count === Object.keys(right).length;
+}
+
 function normalizeFullAnalyzeResponse(
-  wire: HclAnalyzeResponse & { readonly unchanged?: false; readonly doc_version?: number },
+  wire: HclAnalyzeIncrementalFullResponse,
+  previousGraph?: LiveGraphDto,
 ): HclAnalyzeResponse {
+  const graph = wire.graph;
+  const reuseGraph =
+    previousGraph &&
+    previousGraph.mode === graph.mode &&
+    previousGraph.plan_id === graph.plan_id &&
+    previousGraph.nodes.length === graph.nodes.length &&
+    previousGraph.edges.length === graph.edges.length &&
+    // Late insertions can shift only the final declaration without changing the plan.
+    previousGraph.nodes.at(-1)?.span?.end_utf16 === graph.nodes.at(-1)?.span?.end_utf16 &&
+    sameGraphValue(previousGraph, graph);
   return {
     schema_version: wire.schema_version,
     version: wire.version,
@@ -76,7 +114,7 @@ function normalizeFullAnalyzeResponse(
     program_id: wire.program_id,
     schema_generation: wire.schema_generation,
     diagnostics: wire.diagnostics,
-    graph: wire.graph,
+    graph: reuseGraph ? previousGraph : graph,
     active_node_id: wire.active_node_id,
   };
 }
@@ -341,7 +379,7 @@ export class HclLspWorkerClient {
           return normalized;
         }
 
-        const normalized = normalizeFullAnalyzeResponse(wireRes);
+        const normalized = normalizeFullAnalyzeResponse(wireRes, this.lastFullResponse?.graph);
         this.lastAnalyzeSource = req.source;
         this.lastAnalyzePath = req.path;
         this.lastAnalyzeBindingsKey = bindingsKey;

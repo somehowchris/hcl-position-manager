@@ -42,7 +42,6 @@ import type {
   LspEngineMode,
 } from "../lsp/types";
 import {
-  computeGraphLayout,
   computeSparseNodeRelations,
   EDGE_REL_INBOUND,
   EDGE_REL_OUTBOUND,
@@ -54,6 +53,7 @@ import {
   NODE_REL_REMOTE,
   NODE_REL_SELECTED,
   nodeRelationFromCode,
+  prepareGraphLayout,
   type EdgeRelation,
   type GraphLayoutResult,
   type PositionedBundle,
@@ -812,19 +812,20 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     return () => mq.removeEventListener("change", apply);
   }, [initialViewMode]);
 
-  const layout = useMemo(
-    () => (graph ? computeGraphLayout(graph) : null),
+  const nodeLayout = useMemo(
+    () => (graph ? prepareGraphLayout(graph) : null),
     [graph],
   );
+  const layout = viewMode === "graph" && nodeLayout ? nodeLayout.getGraphLayout() : null;
 
   const nodeIndexById = useMemo(() => {
     const map = new Map<string, number>();
-    if (!layout) return map;
-    for (let i = 0; i < layout.nodes.length; i += 1) {
-      map.set(layout.nodes[i]!.node.id, i);
+    if (!nodeLayout) return map;
+    for (let i = 0; i < nodeLayout.nodes.length; i += 1) {
+      map.set(nodeLayout.nodes[i]!.node.id, i);
     }
     return map;
-  }, [layout]);
+  }, [nodeLayout]);
 
   const graphNodeToLayoutIdx = useMemo(() => {
     if (!graph || !layout) return null;
@@ -856,12 +857,12 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   }, [graph, requestedSelectedId, activeNodeId]);
 
   const focusedIndex = useMemo(() => {
-    if (!layout || layout.nodes.length === 0) return 0;
+    if (!nodeLayout || nodeLayout.nodes.length === 0) return 0;
     if (useLocal && localSelection.focusIdx !== null) {
-      const clamped = Math.max(0, Math.min(layout.nodes.length - 1, localSelection.focusIdx));
+      const clamped = Math.max(0, Math.min(nodeLayout.nodes.length - 1, localSelection.focusIdx));
       if (
         localSelection.nodeId === null ||
-        layout.nodes[clamped]?.node.id === localSelection.nodeId
+        nodeLayout.nodes[clamped]?.node.id === localSelection.nodeId
       ) {
         return clamped;
       }
@@ -871,7 +872,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
       if (idx !== undefined) return idx;
     }
     return 0;
-  }, [layout, useLocal, localSelection, effectiveSelectedId, nodeIndexById]);
+  }, [nodeLayout, useLocal, localSelection, effectiveSelectedId, nodeIndexById]);
 
   const sparseRelations = useMemo(
     () => (graph ? computeSparseNodeRelations(graph, effectiveSelectedId) : null),
@@ -936,8 +937,8 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, viewMode, fitBounds, reset, viewport.containerRef]);
 
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
+  const layoutRef = useRef(nodeLayout);
+  layoutRef.current = nodeLayout;
   const activeNodeIdRef = useRef(activeNodeId);
   activeNodeIdRef.current = activeNodeId;
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -989,9 +990,9 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   const listWindow = useMemo(
     () =>
-      layout
+      viewMode === "list" && nodeLayout
         ? computeListVirtualWindow(
-            layout.nodes,
+            nodeLayout.nodes,
             listScrollTop,
             listViewportHeight,
             focusedIndex,
@@ -999,7 +1000,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
             pendingFocusIndex,
           )
         : null,
-    [layout, listScrollTop, listViewportHeight, focusedIndex, rowMetrics, pendingFocusIndex],
+    [viewMode, nodeLayout, listScrollTop, listViewportHeight, focusedIndex, rowMetrics, pendingFocusIndex],
   );
 
   const handleListScroll = useCallback((ev: React.UIEvent<HTMLDivElement>) => {
@@ -1643,12 +1644,12 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
         </div>
       )}
 
-      {!graph || !layout || layout.nodes.length === 0 ? (
+      {!graph || !nodeLayout || nodeLayout.nodes.length === 0 ? (
         <div data-testid="score-graph-empty" className="score-graph-empty type-body-sm">
           <StatusGlyph state="queued" size={14} decorative />
           <span>{t("score.graph.empty")}</span>
         </div>
-      ) : viewMode === "list" ? (
+      ) : !layout ? (
         <div
           ref={listWindow?.virtualized ? listScrollRef : undefined}
           onScroll={listWindow?.virtualized ? handleListScroll : undefined}
@@ -1681,7 +1682,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                   key={node.id}
                   data-list-index={index}
                   className="score-graph-list-item"
-                  aria-setsize={listWindow?.virtualized ? layout.nodes.length : undefined}
+                  aria-setsize={listWindow?.virtualized ? nodeLayout.nodes.length : undefined}
                   aria-posinset={listWindow?.virtualized ? index + 1 : undefined}
                 >
                   <button

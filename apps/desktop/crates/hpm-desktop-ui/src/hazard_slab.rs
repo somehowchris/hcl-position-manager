@@ -13,9 +13,12 @@
 //! - Decoded call / selector & counterfactual `"If signed, you lose:"` readout
 //! - Single `"Open step in Score"` action deep-linking directly to the offending HCL line.
 
+use std::cell::Cell;
+use std::sync::OnceLock;
+
 use hpm_desktop_theme::{DesktopTheme, radius, spacing};
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke};
+use iced::widget::canvas::{self, Canvas, Geometry, LineCap, Path, Stroke};
 use iced::widget::{button, column, container, row, text};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme,
@@ -233,58 +236,101 @@ pub fn hazard_slab<'a, Message: Clone + 'a>(
     .into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TwoColorKey {
+    a: [u32; 4],
+    b: [u32; 4],
+}
+
+#[derive(Default)]
+struct CachedHazardState {
+    cache: canvas::Cache,
+    last_key: Cell<Option<TwoColorKey>>,
+}
+
+#[inline]
+const fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+fn octagon_unit_vertices() -> &'static [(f32, f32); 8] {
+    static LUT: OnceLock<[(f32, f32); 8]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let i = u8::try_from(idx).unwrap_or(0);
+            let angle =
+                (f32::from(i) * (std::f32::consts::PI / 4.0)) + (std::f32::consts::PI / 8.0);
+            (angle.cos(), angle.sin())
+        })
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FilledOctagonProgram {
     garnet_ink: Color,
     surface: Color,
 }
 
+impl FilledOctagonProgram {
+    #[inline]
+    const fn cache_key(&self) -> TwoColorKey {
+        TwoColorKey {
+            a: color_bits(self.garnet_ink),
+            b: color_bits(self.surface),
+        }
+    }
+}
+
 impl<Message> canvas::Program<Message> for FilledOctagonProgram {
-    type State = ();
+    type State = CachedHazardState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let side = bounds.width.min(bounds.height);
-        let s = side / 24.0;
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let r = 10.2 * s;
-        let oct = Path::new(|b| {
-            for i in 0..8_u8 {
-                let angle =
-                    (f32::from(i) * (std::f32::consts::PI / 4.0)) + (std::f32::consts::PI / 8.0);
-                let v = Point::new(cx + r * angle.cos(), cy + r * angle.sin());
-                if i == 0 {
-                    b.move_to(v);
-                } else {
-                    b.line_to(v);
+        let key = self.cache_key();
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
+        }
+        let size = bounds.size();
+        vec![state.cache.draw(renderer, size, |frame| {
+            let side = size.width.min(size.height);
+            let s = side / 24.0;
+            let cx = size.width * 0.5;
+            let cy = size.height * 0.5;
+            let r = 10.2 * s;
+            let oct = Path::new(|b| {
+                for (i, &(c, sn)) in octagon_unit_vertices().iter().enumerate() {
+                    let v = Point::new(cx + r * c, cy + r * sn);
+                    if i == 0 {
+                        b.move_to(v);
+                    } else {
+                        b.line_to(v);
+                    }
                 }
-            }
-            b.close();
-        });
-        frame.fill(&oct, self.garnet_ink);
-        let knockout = self.surface;
-        frame.stroke(
-            &Path::line(Point::new(cx, cy - 5.4 * s), Point::new(cx, cy + 1.4 * s)),
-            Stroke {
-                width: 2.3 * s,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            }
-            .with_color(knockout),
-        );
-        frame.fill(
-            &Path::circle(Point::new(cx, cy + 4.9 * s), 1.35 * s),
-            knockout,
-        );
-        vec![frame.into_geometry()]
+                b.close();
+            });
+            frame.fill(&oct, self.garnet_ink);
+            let knockout = self.surface;
+            frame.stroke(
+                &Path::line(Point::new(cx, cy - 5.4 * s), Point::new(cx, cy + 1.4 * s)),
+                Stroke {
+                    width: 2.3 * s,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                }
+                .with_color(knockout),
+            );
+            frame.fill(
+                &Path::circle(Point::new(cx, cy + 4.9 * s), 1.35 * s),
+                knockout,
+            );
+        })]
     }
 }
 
@@ -292,6 +338,16 @@ impl<Message> canvas::Program<Message> for FilledOctagonProgram {
 struct HazardBandProgram {
     garnet_wash: Color,
     garnet_mark: Color,
+}
+
+impl HazardBandProgram {
+    #[inline]
+    const fn cache_key(&self) -> TwoColorKey {
+        TwoColorKey {
+            a: color_bits(self.garnet_wash),
+            b: color_bits(self.garnet_mark),
+        }
+    }
 }
 
 /// Build a single batched [`Path`] containing all `45°` diagonal hazard hatch stripes across a
@@ -309,26 +365,32 @@ fn build_hazard_hatch_path(width: f32, height: f32) -> Path {
 }
 
 impl<Message> canvas::Program<Message> for HazardBandProgram {
-    type State = ();
+    type State = CachedHazardState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), self.garnet_wash);
+        let key = self.cache_key();
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
+        }
+        let size = bounds.size();
+        vec![state.cache.draw(renderer, size, |frame| {
+            let w = size.width;
+            let h = size.height;
+            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), self.garnet_wash);
 
-        let stripe = Stroke::default()
-            .with_color(self.garnet_mark)
-            .with_width(6.0);
-        frame.stroke(&build_hazard_hatch_path(w, h), stripe);
-        vec![frame.into_geometry()]
+            let stripe = Stroke::default()
+                .with_color(self.garnet_mark)
+                .with_width(6.0);
+            frame.stroke(&build_hazard_hatch_path(w, h), stripe);
+        })]
     }
 }
 
@@ -450,5 +512,57 @@ mod tests {
             assert_eq!(move_tos, expected_segments);
             assert_eq!(line_tos, expected_segments);
         }
+
+        // Verify octagon unit LUT is 0-ULP bit-exact against direct sin/cos.
+        for (idx, &(c, sn)) in super::octagon_unit_vertices().iter().enumerate() {
+            let angle = (f32::from(u8::try_from(idx).unwrap_or(0)) * (std::f32::consts::PI / 4.0))
+                + (std::f32::consts::PI / 8.0);
+            assert_eq!(c.to_bits(), angle.cos().to_bits());
+            assert_eq!(sn.to_bits(), angle.sin().to_bits());
+        }
+
+        // Verify cache keys invalidate on Light vs Dark theme transitions.
+        let light = DesktopTheme::resolve(
+            ThemeConfig {
+                appearance: GlacierAppearance::Light,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                transparency: TransparencyPreference::Allow,
+            },
+            DesktopPlatform::Linux,
+            true,
+            TypeScalePreset::Default,
+            MotionPolicy::frozen_settled(),
+        );
+        let dark = DesktopTheme::resolve(
+            ThemeConfig {
+                appearance: GlacierAppearance::Dark,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                transparency: TransparencyPreference::Allow,
+            },
+            DesktopPlatform::Linux,
+            true,
+            TypeScalePreset::Default,
+            MotionPolicy::frozen_settled(),
+        );
+        let oct_light = FilledOctagonProgram {
+            garnet_ink: to_iced(light.palette.garnet_ink),
+            surface: to_iced(light.palette.surface),
+        };
+        let oct_dark = FilledOctagonProgram {
+            garnet_ink: to_iced(dark.palette.garnet_ink),
+            surface: to_iced(dark.palette.surface),
+        };
+        assert_ne!(oct_light.cache_key(), oct_dark.cache_key());
+        let band_light = HazardBandProgram {
+            garnet_wash: to_iced(light.palette.garnet_wash),
+            garnet_mark: to_iced(light.palette.garnet_mark),
+        };
+        let band_dark = HazardBandProgram {
+            garnet_wash: to_iced(dark.palette.garnet_wash),
+            garnet_mark: to_iced(dark.palette.garnet_mark),
+        };
+        assert_ne!(band_light.cache_key(), band_dark.cache_key());
     }
 }

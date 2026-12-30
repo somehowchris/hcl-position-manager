@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
-import { completeFallback, definitionFallback } from "./fallbackAnalyzer";
+import { completeFallback, definitionFallback, hoverFallback } from "./fallbackAnalyzer";
+import { spanFromUtf16 } from "./utf16";
 
 const TEST_CATALOG: readonly ProtocolModuleEntry[] = [
   {
@@ -201,4 +202,48 @@ test("exact-string document cache invalidates immediately on any edit and preser
     TEST_CATALOG,
   );
   assert.ok(commentRes.items.some((i) => i.label === "module"));
+});
+
+test("hoverFallback follows the first declaration across equal-length edits and undo", () => {
+  const source = `asset "dup" { decimals = 6 }
+asset "dup" { decimals = 18 }
+position "p" { receipt_asset = asset.dup }`;
+  const cursor_utf16 = source.indexOf("asset.dup") + 7;
+  const hover = (text: string) => hoverFallback({ source: text, cursor_utf16 }).hover;
+  const first = hover(source);
+  assert.deepEqual(first?.facts, [{ key: "decimals", value: "6" }]);
+  assert.deepEqual(hover(source), first);
+
+  const renamed = source.replace('"dup"', '"usd"');
+  assert.deepEqual(hover(renamed)?.facts, [{ key: "decimals", value: "18" }]);
+  assert.equal(hover(renamed.replace('"dup"', '"eth"')), null);
+  assert.deepEqual(hover(source), first);
+});
+
+test("hoverFallback spans cover the hovered reference after Unicode and CRLF", () => {
+  const source = '# 🧊…\r\nvariable "fee" {}\r\nlocals { x = var.fee + var.fee }';
+  for (const start of [source.indexOf("var.fee"), source.lastIndexOf("var.fee")]) {
+    const { hover } = hoverFallback({ source, cursor_utf16: start + 5 });
+    assert.equal(hover?.kind, "variable");
+    assert.equal(hover?.title, "var.fee");
+    assert.deepEqual(hover?.span, spanFromUtf16(source, start, start + "var.fee".length));
+  }
+});
+
+test("hoverFallback retains empty labels and numeric block header context", () => {
+  const source = `asset "" { decimals = 6 }
+use "1500000" { template = "usdc.supply" }
+position "p" { receipt_asset = asset. }`;
+  const at = (text: string) => hoverFallback({ source, cursor_utf16: source.indexOf(text) }).hover;
+  assert.deepEqual(at("asset.")?.facts, [{ key: "decimals", value: "6" }]);
+  assert.equal(at("1500000")?.title, "1.5 (6 dec)");
+});
+
+test("hoverFallback resolves quoted names before tokens and skips plain attributes and decimals", () => {
+  const at = (text: string) =>
+    hoverFallback({ source: BASE_DOC, cursor_utf16: BASE_DOC.indexOf(text) }, TEST_CATALOG).hover;
+  assert.equal(at("weth.wrap_base")?.kind, "template");
+  assert.equal(at("protocols/weth")?.kind, "module");
+  assert.equal(at("base_currency"), null);
+  assert.equal(at("1.0.0"), null);
 });

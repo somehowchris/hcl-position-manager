@@ -559,7 +559,7 @@ fn wire_bucket_pairwise(
         g.scratch.mark_reachable_aux(g.in_adj, lhs_i);
         g.scratch.mark_reachable(g.out_adj, lhs_i);
 
-        for &rhs in rhs_nodes {
+        for (pos, &rhs) in rhs_nodes.iter().enumerate() {
             if lhs == rhs {
                 continue;
             }
@@ -572,7 +572,10 @@ fn wire_bucket_pairwise(
             }
             if !g.scratch.is_marked(rhs_i) {
                 g.push_resource_order_edge(lhs, lhs_i, rhs, rhs_i)?;
-                g.scratch.extend_reachable(g.out_adj, rhs_i);
+                // Only later targets need these marks. The next source starts a fresh epoch.
+                if pos + 1 < rhs_nodes.len() {
+                    g.scratch.extend_reachable(g.out_adj, rhs_i);
+                }
                 mutated = TopologyChange::Mutated;
             }
         }
@@ -1675,6 +1678,57 @@ mod tests {
         assert!(
             total_e5001_checked > 50,
             "differential fuzz suite must exercise many E5001 inversions (got {total_e5001_checked})"
+        );
+    }
+
+    #[test]
+    fn pass4_pairwise_repeated_last_target() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4].map(GraphIdx);
+        let [source, first, indirect, other, inverted] = nodes;
+        for idx in nodes {
+            let kind = if idx == source {
+                FlowNodeKind::Deposit
+            } else {
+                FlowNodeKind::Borrow
+            };
+            let v = make_test_vertex(format!("n_{}", idx.0), kind, FlowNodePayload::Generic);
+            assert_eq!(arena.push_vertex(v), Ok(idx), "expected dense vertex IDs");
+        }
+        push_edge_ok(&mut arena, first, indirect, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, inverted, source, DependencyKind::TokenFlow);
+
+        // The first occurrence must mark both itself and its descendant before the repeat.
+        let mut expected = arena.clone();
+        push_edge_ok(&mut expected, source, first, DependencyKind::ResourceOrder);
+        push_edge_ok(&mut expected, source, other, DependencyKind::ResourceOrder);
+
+        let mut acc = OptimizationAccumulator::default();
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let change = wire_bucket_pairwise(
+            &mut g,
+            &[source],
+            &[first, indirect, inverted, other, first],
+            InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3),
+            Some(&mut acc),
+        );
+        assert_eq!(change, Ok(TopologyChange::Mutated), "must report new edges");
+        assert_eq!(
+            arena.edges(),
+            expected.edges(),
+            "exact edges before deduplication"
+        );
+        assert!(
+            matches!(
+                acc.diagnostics.as_slice(),
+                [d] if d.code == DiagCode::E5001 && d.severity == Severity::Error
+            ),
+            "only the inverted dependency should emit E5001"
         );
     }
 

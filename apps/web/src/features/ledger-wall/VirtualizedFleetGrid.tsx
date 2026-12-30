@@ -216,10 +216,15 @@ export const VirtualizedFleetGrid = React.memo(function VirtualizedFleetGrid({
   const fixedDesktopRowHeight = isWideLedger && !isCoarsePointer;
 
   const rowId = (positionId: string) => `${gridId}-${encodeURIComponent(positionId)}`;
+  // TanStack rebuilds measurements for every row when this callback changes.
+  const getItemKey = useCallback(
+    (index: number) => filteredRows[index]?.positionId ?? index,
+    [filteredRows],
+  );
   const rowVirtualizer = useVirtualizer({
     count: filteredRows.length,
     getScrollElement: () => scrollParentRef.current,
-    getItemKey: (index) => filteredRows[index]?.positionId ?? index,
+    getItemKey,
     estimateSize: () => (isWideLedger ? 40 : 134),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);

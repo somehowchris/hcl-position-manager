@@ -3049,7 +3049,9 @@ where
             blocks: extract_op_block_frames_filtered(new, |_, _, sender, to, receipt| {
                 should_encode(sender, to, receipt)
             }),
-            diff: Arc::new(extract_op_chain_bundle_diff(new)),
+            // SentinelEngine::on_chain_event consumes `blocks` only and ignores `diff`, matching
+            // `hpm-reth-mainnet` (`translate_notification_for_sentinel`).
+            diff: Arc::new(BundleDiffView::default()),
         },
         ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
             chain: Chain::Optimism,
@@ -3057,7 +3059,7 @@ where
             committed_blocks: extract_op_block_frames_filtered(new, |_, _, sender, to, receipt| {
                 should_encode(sender, to, receipt)
             }),
-            new_diff: Arc::new(extract_op_chain_bundle_diff(new)),
+            new_diff: Arc::new(BundleDiffView::default()),
         },
         ExExNotification::ChainReverted { .. } => translate_op_notification(notification, provider),
     }
@@ -3467,12 +3469,14 @@ where
         (!eval_cfg.monitored_positions.is_empty()).then(|| engine.watchlist());
     let feed_event =
         translate_op_notification_for_sentinel(notification, ctx.provider(), monitored_watchlist);
-    match &feed_event {
-        ChainFeedEvent::CanonicalCommitted { blocks, .. } => recent_txs.insert_frames(blocks),
-        ChainFeedEvent::CanonicalReorged {
-            committed_blocks, ..
-        } => recent_txs.insert_frames(committed_blocks),
-        _ => {}
+    if !eval_cfg.monitored_positions.is_empty() {
+        match &feed_event {
+            ChainFeedEvent::CanonicalCommitted { blocks, .. } => recent_txs.insert_frames(blocks),
+            ChainFeedEvent::CanonicalReorged {
+                committed_blocks, ..
+            } => recent_txs.insert_frames(committed_blocks),
+            _ => {}
+        }
     }
 
     let outcome = engine
@@ -4510,5 +4514,152 @@ mod flashblock_screening_tests {
             assert_eq!(meta.decimals, expected_dec);
         }
         Ok(())
+    }
+
+    fn mk_op_chain_with_bundle(
+        number: u64,
+        parent_hash: B256,
+        sender: Address,
+        to: Address,
+        bundle_accounts: u8,
+    ) -> Arc<RethChain<OpPrimitives>> {
+        use alloy_consensus::{Header, Receipt, TxLegacy};
+        use alloy_primitives::KECCAK256_EMPTY;
+        use op_alloy_consensus::{OpReceipt, OpTxEnvelope};
+        use reth_execution_types::ExecutionOutcome;
+        use reth_optimism_primitives::{OpBlock, OpBlockBody};
+        use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+        use revm::database::states::{AccountStatus, BundleAccount, StorageSlot};
+        use revm::primitives::HashMap as RevmHashMap;
+        use revm::state::AccountInfo;
+
+        let legacy = TxLegacy {
+            chain_id: Some(10),
+            nonce: number,
+            gas_price: 1_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(to),
+            value: U256::from(100u64),
+            input: Bytes::new(),
+        };
+        let tx = OpTxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
+            legacy,
+            Signature::test_signature(),
+        ));
+        let header = Header {
+            number,
+            parent_hash,
+            timestamp: 1_794_000_000 + number,
+            base_fee_per_gas: Some(1_000_000),
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            ..Default::default()
+        };
+        let block = OpBlock {
+            header,
+            body: OpBlockBody {
+                transactions: vec![tx],
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        };
+        let recovered = RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), vec![sender]);
+        let receipt = OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: 21_000,
+            logs: Vec::new(),
+        });
+        let mut bundle = BundleState::default();
+        for i in 1u8..=bundle_accounts {
+            let mut slots = RevmHashMap::default();
+            slots.insert(
+                U256::from(u64::from(i)),
+                StorageSlot::new_changed(U256::ZERO, U256::from(u64::from(i))),
+            );
+            bundle.state.insert(
+                Address::repeat_byte(0x40_u8.wrapping_add(i)),
+                BundleAccount {
+                    info: Some(AccountInfo::new(
+                        U256::from(1_000u64),
+                        1,
+                        KECCAK256_EMPTY,
+                        revm::bytecode::Bytecode::default(),
+                    )),
+                    original_info: None,
+                    storage: slots,
+                    status: AccountStatus::Changed,
+                },
+            );
+        }
+        Arc::new(RethChain::new(
+            vec![recovered],
+            ExecutionOutcome::new(bundle, vec![vec![receipt]], number, Vec::new()),
+            std::collections::BTreeMap::new(),
+        ))
+    }
+
+    #[test]
+    fn sentinel_notification_translation_skips_bundle_diff_and_preserves_blocks() {
+        use reth_provider::test_utils::MockEthProvider;
+
+        let sender = Address::repeat_byte(0x11);
+        let watched = Address::repeat_byte(0x22);
+        let unwatched = Address::repeat_byte(0x33);
+
+        let old_chain = mk_op_chain_with_bundle(100, B256::repeat_byte(0x01), sender, watched, 8);
+        let new_chain = mk_op_chain_with_bundle(101, B256::repeat_byte(0x02), sender, watched, 8);
+        let provider = MockEthProvider::default();
+
+        let mut watchlist = WatchlistRegistry::new(Chain::Optimism);
+        watchlist.watch_pool(watched);
+
+        let committed_notif = ExExNotification::ChainCommitted {
+            new: Arc::clone(&new_chain),
+        };
+        let committed_event =
+            translate_op_notification_for_sentinel(&committed_notif, &provider, Some(&watchlist));
+        assert!(matches!(
+            committed_event,
+            ChainFeedEvent::CanonicalCommitted {
+                chain: Chain::Optimism,
+                ref blocks,
+                ref diff,
+            } if blocks.len() == 1
+                && blocks.first().is_some_and(|b| {
+                    b.header.number == 101
+                        && b.transactions.len() == 1
+                        && b.transactions.first().is_some_and(|t| !t.raw_eip2718.is_empty())
+                })
+                && diff.account_diffs.is_empty()
+                && diff.storage_diffs.is_empty()
+                && diff.receipt_logs.is_empty()
+        ));
+
+        let reorg_notif = ExExNotification::ChainReorged {
+            old: old_chain,
+            new: new_chain,
+        };
+        let mut unwatched_list = WatchlistRegistry::new(Chain::Optimism);
+        unwatched_list.watch_pool(unwatched);
+        let reorg_event =
+            translate_op_notification_for_sentinel(&reorg_notif, &provider, Some(&unwatched_list));
+        assert!(matches!(
+            reorg_event,
+            ChainFeedEvent::CanonicalReorged {
+                chain: Chain::Optimism,
+                ref reverted_blocks,
+                ref committed_blocks,
+                ref new_diff,
+            } if reverted_blocks.len() == 1
+                && reverted_blocks.first().is_some_and(|b| b.number == 100)
+                && committed_blocks.len() == 1
+                && committed_blocks.first().is_some_and(|b| {
+                    b.header.number == 101
+                        && b.transactions.first().is_some_and(|t| t.raw_eip2718.is_empty())
+                })
+                && new_diff.account_diffs.is_empty()
+                && new_diff.storage_diffs.is_empty()
+                && new_diff.receipt_logs.is_empty()
+        ));
     }
 }

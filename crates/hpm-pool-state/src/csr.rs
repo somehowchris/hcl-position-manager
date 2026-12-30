@@ -9,6 +9,63 @@ use crate::ids::{PoolId, PoolLocator, PoolStateError, TokenId};
 /// allocations (covers `<= 16` two-token pools inline).
 const INLINE_APPEND_EDGE_CAP: usize = 32;
 
+/// Validates every token ID in `tokens` against `deg_slice.len()` and increments per-token
+/// incidence counts using wrapping arithmetic (proven overflow-free once total incidences fit
+/// in `u32`).
+#[inline]
+fn count_pool_tokens(tokens: &[TokenId], deg_slice: &mut [u32]) -> Result<(), PoolStateError> {
+    if let &[t0, t1] = tokens {
+        let i0 = usize::try_from(t0.0).map_err(|_| PoolStateError::CapacityExceeded)?;
+        let i1 = usize::try_from(t1.0).map_err(|_| PoolStateError::CapacityExceeded)?;
+        let d0 = deg_slice
+            .get_mut(i0)
+            .ok_or(PoolStateError::InvalidGraph("token_id >= num_tokens"))?;
+        *d0 = d0.wrapping_add(1);
+        let d1 = deg_slice
+            .get_mut(i1)
+            .ok_or(PoolStateError::InvalidGraph("token_id >= num_tokens"))?;
+        *d1 = d1.wrapping_add(1);
+    } else {
+        for &tok in tokens {
+            let t_idx = usize::try_from(tok.0).map_err(|_| PoolStateError::CapacityExceeded)?;
+            let deg = deg_slice
+                .get_mut(t_idx)
+                .ok_or(PoolStateError::InvalidGraph("token_id >= num_tokens"))?;
+            *deg = deg.wrapping_add(1);
+        }
+    }
+    Ok(())
+}
+
+/// Scatters a single validated `(tok, pid)` incidence into `tpi` at `cursors[tok]` and advances
+/// the cursor in place.
+#[inline]
+fn scatter_token_pool(tok: TokenId, pid: PoolId, cursors: &mut [u32], tpi: &mut [PoolId]) {
+    if let Ok(t_idx) = usize::try_from(tok.0)
+        && let Some(cur) = cursors.get_mut(t_idx)
+    {
+        if let Ok(pos) = usize::try_from(*cur)
+            && let Some(dst) = tpi.get_mut(pos)
+        {
+            *dst = pid;
+        }
+        *cur = cur.wrapping_add(1);
+    }
+}
+
+/// Scatters all token incidences for `pid` into `tpi` with a fast path for 2-token pools.
+#[inline]
+fn scatter_pool_tokens(tokens: &[TokenId], pid: PoolId, cursors: &mut [u32], tpi: &mut [PoolId]) {
+    if let &[t0, t1] = tokens {
+        scatter_token_pool(t0, pid, cursors, tpi);
+        scatter_token_pool(t1, pid, cursors, tpi);
+    } else {
+        for &tok in tokens {
+            scatter_token_pool(tok, pid, cursors, tpi);
+        }
+    }
+}
+
 /// Immutable flat CSR token-pool hypergraph (`SPEC-06 §3.2`).
 ///
 /// Zero `Vec<Vec<_>>` pointer chasing:
@@ -68,67 +125,62 @@ impl PoolGraphCsr {
         let num_tokens_us =
             usize::try_from(num_tokens).map_err(|_| PoolStateError::CapacityExceeded)?;
 
-        // Pass 1: count token degrees and build pool CSR arrays directly.
-        let mut token_degrees = vec![0u32; num_tokens_us];
-        let mut pool_offsets = Vec::with_capacity(pool_tokens.len().saturating_add(1));
         let mut total_incidences: usize = 0;
-        for tokens in pool_tokens {
+        for &tokens in pool_tokens {
             total_incidences = total_incidences
                 .checked_add(tokens.len())
                 .ok_or(PoolStateError::CapacityExceeded)?;
         }
+        let total_incidences_u32 =
+            u32::try_from(total_incidences).map_err(|_| PoolStateError::CapacityExceeded)?;
+
+        // Pass 1: count token degrees and build pool CSR arrays directly.
+        // Per-token `u32` degrees cannot overflow once `total_incidences <= u32::MAX`.
+        let mut cursors = vec![0_u32; num_tokens_us];
+        let deg_slice = cursors.as_mut_slice();
+        let mut pool_offsets = Vec::with_capacity(pool_tokens.len().saturating_add(1));
         let mut pool_token_indices = Vec::with_capacity(total_incidences);
         pool_offsets.push(0);
+        let mut pool_tok_off: u32 = 0;
 
-        for tokens in pool_tokens {
-            for &tok in *tokens {
-                let t_idx = usize::try_from(tok.0).map_err(|_| PoolStateError::CapacityExceeded)?;
-                let deg = token_degrees
-                    .get_mut(t_idx)
-                    .ok_or(PoolStateError::InvalidGraph("token_id >= num_tokens"))?;
-                *deg = deg.checked_add(1).ok_or(PoolStateError::CapacityExceeded)?;
-                pool_token_indices.push(tok);
+        for &tokens in pool_tokens {
+            count_pool_tokens(tokens, deg_slice)?;
+            if let &[t0, t1] = tokens {
+                pool_token_indices.push(t0);
+                pool_token_indices.push(t1);
+                pool_tok_off = pool_tok_off.wrapping_add(2);
+            } else {
+                pool_token_indices.extend_from_slice(tokens);
+                let len_u32 = u32::try_from(tokens.len()).unwrap_or(0);
+                pool_tok_off = pool_tok_off.wrapping_add(len_u32);
             }
-            let off = u32::try_from(pool_token_indices.len())
-                .map_err(|_| PoolStateError::CapacityExceeded)?;
-            pool_offsets.push(off);
+            pool_offsets.push(pool_tok_off);
         }
 
-        // Prefix sum for token_offsets.
+        // Prefix sum for `token_offsets`, reusing `cursors` in place (zero second cursor Vec).
         let mut token_offsets = Vec::with_capacity(num_tokens_us.saturating_add(1));
         let mut running: u32 = 0;
         token_offsets.push(0);
-        for &deg in &token_degrees {
-            running = running
-                .checked_add(deg)
-                .ok_or(PoolStateError::CapacityExceeded)?;
+        for slot in &mut cursors {
+            let deg = *slot;
+            *slot = running;
+            running = running.wrapping_add(deg);
             token_offsets.push(running);
         }
+        debug_assert_eq!(
+            running, total_incidences_u32,
+            "CSR token_offsets tail must match total_incidences"
+        );
 
-        // Pass 2: scatter PoolIds into flat token_pool_indices using cursor offsets.
-        let total_u32_us =
-            usize::try_from(running).map_err(|_| PoolStateError::CapacityExceeded)?;
-        let mut token_pool_indices = vec![PoolId(0); total_u32_us];
-        let mut cursors = token_offsets
-            .get(0..num_tokens_us)
-            .ok_or(PoolStateError::InvalidGraph("invalid token_offsets"))?
-            .to_vec();
-
-        for (pool_idx, tokens) in pool_tokens.iter().enumerate() {
-            let pid =
-                PoolId(u32::try_from(pool_idx).map_err(|_| PoolStateError::CapacityExceeded)?);
-            for &tok in *tokens {
-                let t_idx = usize::try_from(tok.0).map_err(|_| PoolStateError::CapacityExceeded)?;
-                let cur = cursors
-                    .get_mut(t_idx)
-                    .ok_or(PoolStateError::InvalidGraph("token cursor out of bounds"))?;
-                let pos = usize::try_from(*cur).map_err(|_| PoolStateError::CapacityExceeded)?;
-                let slot = token_pool_indices
-                    .get_mut(pos)
-                    .ok_or(PoolStateError::InvalidGraph("CSR scatter out of bounds"))?;
-                *slot = pid;
-                *cur = cur.checked_add(1).ok_or(PoolStateError::CapacityExceeded)?;
-            }
+        // Pass 2: scatter `PoolId`s into flat `token_pool_indices` using in-place `cursors`.
+        let mut token_pool_indices = vec![PoolId(0); total_incidences];
+        let tpi = token_pool_indices.as_mut_slice();
+        let cur_slice = cursors.as_mut_slice();
+        let mut pid_u32: u32 = 0;
+        for &tokens in pool_tokens {
+            let pid = PoolId(pid_u32);
+            pid_u32 = pid_u32.wrapping_add(1);
+            scatter_pool_tokens(tokens, pid, cur_slice, tpi);
         }
 
         Ok(Self {
@@ -217,6 +269,22 @@ impl PoolGraphCsr {
             return Err(PoolStateError::InvalidGraph(
                 "existing CSR offset tail does not match incidence length",
             ));
+        }
+
+        // For large dense batch appends, skip the standalone pre-count scan and run the O(E + T)
+        // counting-scatter path directly (computes exact `added_incidences` in Pass 1).
+        if new_pool_tokens.len() > INLINE_APPEND_EDGE_CAP / 2
+            && new_pool_tokens.len().saturating_mul(8) >= new_num_tokens_us
+        {
+            return self.append_pools_counting(
+                new_num_tokens,
+                new_num_tokens_us,
+                next_num_pools,
+                old_incidences,
+                old_incidences_u32,
+                new_pool_tokens,
+                new_locators,
+            );
         }
 
         let mut added_incidences: usize = 0;
@@ -413,6 +481,165 @@ impl PoolGraphCsr {
         Ok(())
     }
 
+    /// Linear-time `O(E + T)` batch append path: counts added incidences per token into a single
+    /// `u32` cursor array, shifts existing `token_pool_indices` directly to their final positions
+    /// back-to-front leaving exact gaps, and scatters ascending [`PoolId`]s directly into place
+    /// with zero intermediate `(TokenId, PoolId)` edge or bucket buffers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper receives pre-validated CSR dimensions from append_pools"
+    )]
+    fn append_pools_counting(
+        &mut self,
+        new_num_tokens: u32,
+        new_num_tokens_us: usize,
+        next_num_pools: u32,
+        old_incidences: usize,
+        old_incidences_u32: u32,
+        new_pool_tokens: &[&[TokenId]],
+        new_locators: &[PoolLocator],
+    ) -> Result<(), PoolStateError> {
+        let old_num_tokens_us =
+            usize::try_from(self.num_tokens).map_err(|_| PoolStateError::CapacityExceeded)?;
+
+        // Pre-validate monotonic existing `token_offsets` before any mutation.
+        for pair in self.token_offsets.windows(2) {
+            if let [a, b] = pair
+                && a > b
+            {
+                return Err(PoolStateError::InvalidGraph(
+                    "non-monotonic existing token_offsets",
+                ));
+            }
+        }
+
+        // Pass 1: count `added_incidences`, validate every new token ID, and tally per-token
+        // added degrees. Overflow of per-token `u32` degrees is impossible once `total_incidences`
+        // fits in `u32` (checked immediately after this loop before any mutation).
+        let mut added_deg = vec![0_u32; new_num_tokens_us];
+        let deg_slice = added_deg.as_mut_slice();
+        let mut added_incidences: usize = 0;
+        for &tokens in new_pool_tokens {
+            added_incidences = added_incidences
+                .checked_add(tokens.len())
+                .ok_or(PoolStateError::CapacityExceeded)?;
+            count_pool_tokens(tokens, deg_slice)?;
+        }
+
+        let total_incidences = old_incidences
+            .checked_add(added_incidences)
+            .ok_or(PoolStateError::CapacityExceeded)?;
+        let _total_incidences_u32 =
+            u32::try_from(total_incidences).map_err(|_| PoolStateError::CapacityExceeded)?;
+
+        // All preconditions validated — perform atomic in-place CSR update.
+        self.pool_locator.extend_from_slice(new_locators);
+        self.token_offsets
+            .resize(new_num_tokens_us.saturating_add(1), old_incidences_u32);
+        self.token_pool_indices.resize(total_incidences, PoolId(0));
+
+        if added_incidences > 0 {
+            self.shift_existing_and_prepare_cursors(
+                old_num_tokens_us,
+                new_num_tokens_us,
+                old_incidences,
+                old_incidences_u32,
+                added_incidences,
+                &mut added_deg,
+            );
+        }
+
+        // Pass 2 (fused): populate `pool_token_indices`, `pool_offsets`, and scatter ascending
+        // `PoolId`s directly into `token_pool_indices` in a single pass over `new_pool_tokens`.
+        // Every index and `u32` bound was validated in Pass 1 so this phase is infallible.
+        self.pool_offsets.reserve(new_pool_tokens.len());
+        self.pool_token_indices.reserve(added_incidences);
+        let cursors = added_deg.as_mut_slice();
+        let tpi = self.token_pool_indices.as_mut_slice();
+        let mut pid_u32 = self.num_pools;
+        let mut pool_tok_off = old_incidences_u32;
+        for &tokens in new_pool_tokens {
+            let pid = PoolId(pid_u32);
+            pid_u32 = pid_u32.wrapping_add(1);
+            if let &[t0, t1] = tokens {
+                self.pool_token_indices.push(t0);
+                self.pool_token_indices.push(t1);
+                pool_tok_off = pool_tok_off.wrapping_add(2);
+            } else {
+                self.pool_token_indices.extend_from_slice(tokens);
+                let len_u32 = u32::try_from(tokens.len()).unwrap_or(0);
+                pool_tok_off = pool_tok_off.wrapping_add(len_u32);
+            }
+            self.pool_offsets.push(pool_tok_off);
+            scatter_pool_tokens(tokens, pid, cursors, tpi);
+        }
+
+        self.num_tokens = new_num_tokens;
+        self.num_pools = next_num_pools;
+        Ok(())
+    }
+
+    /// Transforms `added_deg` in place into per-token write cursors (`new_start + old_len`) while
+    /// shifting existing `token_pool_indices` back-to-front into their final slots and updating
+    /// `self.token_offsets`.
+    fn shift_existing_and_prepare_cursors(
+        &mut self,
+        old_num_tokens_us: usize,
+        new_num_tokens_us: usize,
+        old_incidences: usize,
+        old_incidences_u32: u32,
+        added_incidences: usize,
+        added_deg: &mut [u32],
+    ) {
+        if old_incidences == 0 {
+            let mut running: u32 = 0;
+            for tok in 0..new_num_tokens_us {
+                let deg = added_deg.get(tok).copied().unwrap_or(0);
+                if let Some(slot) = added_deg.get_mut(tok) {
+                    *slot = running;
+                }
+                running = running.wrapping_add(deg);
+                if let Some(off) = self.token_offsets.get_mut(tok.saturating_add(1)) {
+                    *off = running;
+                }
+            }
+            return;
+        }
+
+        let mut remaining_shift = u32::try_from(added_incidences).unwrap_or(u32::MAX);
+        let mut prev_src_end = old_incidences;
+        for tok in (0..new_num_tokens_us).rev() {
+            if remaining_shift == 0 {
+                break;
+            }
+            let deg = added_deg.get(tok).copied().unwrap_or(0);
+            let old_end_u32 = self
+                .token_offsets
+                .get(tok.saturating_add(1))
+                .copied()
+                .unwrap_or(old_incidences_u32);
+            let new_end_u32 = old_end_u32.wrapping_add(remaining_shift);
+            if let Some(off) = self.token_offsets.get_mut(tok.saturating_add(1)) {
+                *off = new_end_u32;
+            }
+            if deg == 0 {
+                continue;
+            }
+            let old_end = usize::try_from(old_end_u32).unwrap_or(old_incidences);
+            let shift_us = usize::try_from(remaining_shift).unwrap_or(0);
+            if tok < old_num_tokens_us && old_end < prev_src_end {
+                self.token_pool_indices
+                    .copy_within(old_end..prev_src_end, old_end.wrapping_add(shift_us));
+            }
+            if let Some(slot) = added_deg.get_mut(tok) {
+                *slot = new_end_u32.wrapping_sub(deg);
+            }
+            remaining_shift = remaining_shift.wrapping_sub(deg);
+            if tok < old_num_tokens_us {
+                prev_src_end = old_end;
+            }
+        }
+    }
     /// Returns the contiguous slice of [`PoolId`]s touching `token` in O(1) without allocation.
     #[must_use]
     pub fn pools_for_token(&self, token: TokenId) -> Option<&[PoolId]> {
@@ -576,5 +803,147 @@ mod tests {
         let bad = [TokenId(0), TokenId(2)];
         assert!(csr.append_pools(2, &[&bad], &[loc0]).is_err());
         assert_eq!(csr, snapshot);
+    }
+
+    #[test]
+    fn append_pools_counting_matches_build_bit_for_bit_across_edge_cases() {
+        // 1. Non-empty base CSR -> large dense batch touching interior + new tokens while leaving
+        //    prefix tokens 0..2 untouched, mixing 0/1/2/3-token pools and duplicate tokens.
+        let mut all_pools: Vec<Vec<TokenId>> = Vec::new();
+        let mut all_locs: Vec<PoolLocator> = Vec::new();
+        for i in 0_u32..32 {
+            all_pools.push(vec![TokenId(i % 12), TokenId((i + 5) % 12)]);
+            all_locs.push(loc(PoolKindTag::UniV2, i));
+        }
+        let base_slices: Vec<&[TokenId]> = all_pools.iter().map(Vec::as_slice).collect();
+        let mut csr = PoolGraphCsr::build(12, &base_slices, all_locs.clone()).expect("base csr");
+
+        let mut batch_pools: Vec<Vec<TokenId>> = Vec::new();
+        let mut batch_locs: Vec<PoolLocator> = Vec::new();
+        for i in 0_u32..128 {
+            let entry = match i % 5 {
+                0 => Vec::new(),
+                1 => vec![TokenId(2 + (i % 10))],
+                2 => vec![TokenId(2 + (i % 10)), TokenId(12 + (i % 12))],
+                3 => {
+                    let dup = TokenId(3 + (i % 9));
+                    vec![dup, dup]
+                }
+                _ => vec![TokenId(2 + (i % 10)), TokenId(12 + (i % 12)), TokenId(23)],
+            };
+            batch_pools.push(entry);
+            batch_locs.push(loc(PoolKindTag::UniV3, i));
+        }
+        let batch_slices: Vec<&[TokenId]> = batch_pools.iter().map(Vec::as_slice).collect();
+        csr.append_pools(24, &batch_slices, &batch_locs)
+            .expect("dense counting append");
+        all_pools.extend(batch_pools);
+        all_locs.extend_from_slice(&batch_locs);
+        let ref_slices: Vec<&[TokenId]> = all_pools.iter().map(Vec::as_slice).collect();
+        let expected = PoolGraphCsr::build(24, &ref_slices, all_locs.clone()).expect("ref build");
+        assert_eq!(csr, expected);
+
+        // 2. Large dense batch touching ONLY newly added tokens (0 shift on all old tokens).
+        let mut new_only_pools: Vec<Vec<TokenId>> = Vec::new();
+        let mut new_only_locs: Vec<PoolLocator> = Vec::new();
+        for i in 0_u32..48 {
+            new_only_pools.push(vec![TokenId(24 + (i % 6)), TokenId(24 + ((i + 3) % 6))]);
+            new_only_locs.push(loc(PoolKindTag::AeroCl, i));
+        }
+        let new_only_slices: Vec<&[TokenId]> = new_only_pools.iter().map(Vec::as_slice).collect();
+        csr.append_pools(30, &new_only_slices, &new_only_locs)
+            .expect("new-tokens-only append");
+        all_pools.extend(new_only_pools);
+        all_locs.extend_from_slice(&new_only_locs);
+        let ref_slices2: Vec<&[TokenId]> = all_pools.iter().map(Vec::as_slice).collect();
+        let expected2 = PoolGraphCsr::build(30, &ref_slices2, all_locs.clone()).expect("ref2");
+        assert_eq!(csr, expected2);
+
+        // 3. Large batch of 0-token pools through the counting path (added_incidences == 0).
+        let empty_pools: Vec<&[TokenId]> = vec![&[]; 40];
+        let empty_locs: Vec<PoolLocator> =
+            (0_u32..40).map(|i| loc(PoolKindTag::CurveNg, i)).collect();
+        csr.append_pools(34, &empty_pools, &empty_locs)
+            .expect("empty-batch counting append");
+        all_pools.extend(std::iter::repeat_n(Vec::new(), 40));
+        all_locs.extend_from_slice(&empty_locs);
+        let ref_slices3: Vec<&[TokenId]> = all_pools.iter().map(Vec::as_slice).collect();
+        let expected3 = PoolGraphCsr::build(34, &ref_slices3, all_locs).expect("ref3");
+        assert_eq!(csr, expected3);
+
+        // 4. Empty CSR -> large dense batch (hits `old_incidences == 0` fast path).
+        let mut empty_csr = PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr");
+        let init_pools: Vec<[TokenId; 2]> = (0_u32..64)
+            .map(|i| [TokenId(i % 10), TokenId((i + 3) % 10)])
+            .collect();
+        let init_slices: Vec<&[TokenId]> =
+            init_pools.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let init_locs: Vec<PoolLocator> = (0_u32..64).map(|i| loc(PoolKindTag::UniV2, i)).collect();
+        empty_csr
+            .append_pools(10, &init_slices, &init_locs)
+            .expect("empty -> dense append");
+        let expected_empty = PoolGraphCsr::build(10, &init_slices, init_locs).expect("ref empty");
+        assert_eq!(empty_csr, expected_empty);
+
+        // 5. Sparse large batch (many tokens, 20 pools -> falls back to heap sort path).
+        let sparse_pools: Vec<[TokenId; 2]> = (0_u32..20)
+            .map(|i| [TokenId(i * 10), TokenId(i * 10 + 1)])
+            .collect();
+        let sparse_slices: Vec<&[TokenId]> =
+            sparse_pools.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let sparse_locs: Vec<PoolLocator> =
+            (0_u32..20).map(|i| loc(PoolKindTag::AeroV2, i)).collect();
+        let mut sparse_csr = PoolGraphCsr::build(10, &[], Vec::new()).expect("sparse base");
+        sparse_csr
+            .append_pools(500, &sparse_slices, &sparse_locs)
+            .expect("sparse heap append");
+        let expected_sparse =
+            PoolGraphCsr::build(500, &sparse_slices, sparse_locs).expect("ref sparse");
+        assert_eq!(sparse_csr, expected_sparse);
+    }
+
+    #[test]
+    fn append_pools_counting_errors_leave_csr_unchanged() {
+        let base_pools: Vec<[TokenId; 2]> = (0_u32..16)
+            .map(|i| [TokenId(i % 6), TokenId((i + 1) % 6)])
+            .collect();
+        let base_slices: Vec<&[TokenId]> =
+            base_pools.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let base_locs: Vec<PoolLocator> = (0_u32..16).map(|i| loc(PoolKindTag::UniV2, i)).collect();
+        let mut csr = PoolGraphCsr::build(6, &base_slices, base_locs).expect("base csr");
+        let snapshot = csr.clone();
+
+        // Late out-of-bounds token inside a large dense batch (> 16 pools).
+        let mut bad_pools: Vec<[TokenId; 2]> = (0_u32..40)
+            .map(|i| [TokenId(i % 6), TokenId((i + 2) % 6)])
+            .collect();
+        if let Some(last) = bad_pools.last_mut() {
+            last[1] = TokenId(6);
+        }
+        let bad_slices: Vec<&[TokenId]> = bad_pools.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let bad_locs: Vec<PoolLocator> = (0_u32..40).map(|i| loc(PoolKindTag::UniV3, i)).collect();
+        assert!(matches!(
+            csr.append_pools(6, &bad_slices, &bad_locs),
+            Err(PoolStateError::InvalidGraph(_))
+        ));
+        assert_eq!(csr, snapshot);
+
+        // Non-monotonic existing token_offsets rejected atomically before mutation.
+        let mut corrupt = snapshot;
+        let next_off = corrupt.token_offsets.get(3).copied().unwrap_or(0);
+        if let Some(slot) = corrupt.token_offsets.get_mut(2) {
+            *slot = next_off.saturating_add(1);
+        }
+        let corrupt_snap = corrupt.clone();
+        let good_pools: Vec<[TokenId; 2]> = (0_u32..40)
+            .map(|i| [TokenId(i % 6), TokenId((i + 1) % 6)])
+            .collect();
+        let good_slices: Vec<&[TokenId]> =
+            good_pools.iter().map(<[TokenId; 2]>::as_slice).collect();
+        assert!(matches!(
+            corrupt.append_pools(6, &good_slices, &bad_locs),
+            Err(PoolStateError::InvalidGraph(_))
+        ));
+        assert_eq!(corrupt, corrupt_snap);
     }
 }

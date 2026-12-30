@@ -26,8 +26,9 @@ export interface ReconcileRow {
   readonly hpmExit: number;
   readonly externalVal: number;
   readonly deltaBps: number;
-  readonly inBand: boolean;
 }
+
+export const MAX_TOLERANCE_BPS = 500;
 
 export interface SkippedRow {
   readonly dateLabel: string;
@@ -37,8 +38,7 @@ export interface SkippedRow {
 export interface ReconcileResult {
   readonly rows: readonly ReconcileRow[];
   readonly skipped: readonly SkippedRow[];
-  readonly inBandCount: number;
-  readonly outBandCount: number;
+  countInBand(toleranceBps: number): number;
 }
 
 /**
@@ -130,30 +130,29 @@ export function buildCheckpointExitByDate(
   return byDate;
 }
 
-/**
- * Reconciles browser-local external CSV rows (`date,nav_usdc`) against pre-indexed HPM checkpoints.
- */
+export function isInBand(row: ReconcileRow, toleranceBps: number): boolean {
+  return Math.abs(row.deltaBps) <= toleranceBps;
+}
+
+/** Reconciles browser-local external CSV rows (`date,nav_usdc`) against pre-indexed HPM checkpoints. */
 export function reconcileExternalCsv(
   csvText: string,
   checkpointExitByDate: ReadonlyMap<string, number>,
-  toleranceBps: number,
 ): ReconcileResult {
   const rows: ReconcileRow[] = [];
   const skipped: SkippedRow[] = [];
-  let inBandCount = 0;
-
   const trimmed = csvText.trim();
-  if (!trimmed) {
-    return { rows, skipped, inBandCount: 0, outBandCount: 0 };
-  }
 
   // Skip the header line without allocating an intermediate full-line array for empty/trailing lines.
   let pos = trimmed.indexOf("\n");
   if (pos === -1) {
-    return { rows, skipped, inBandCount: 0, outBandCount: 0 };
+    return { rows, skipped, countInBand: () => 0 };
   }
   pos += 1;
 
+  // Deltas are rounded to whole bps. A bounded histogram keeps tolerance edits
+  // independent of CSV length without sorting or reordering the display rows.
+  const counts = new Uint32Array(MAX_TOLERANCE_BPS + 1);
   const len = trimmed.length;
   while (pos <= len) {
     let nextNl = trimmed.indexOf("\n", pos);
@@ -188,21 +187,30 @@ export function reconcileExternalCsv(
       continue;
     }
     const deltaBps = Math.round(((hpm - ext) / Math.max(1, ext)) * 10000);
-    const inBand = Math.abs(deltaBps) <= toleranceBps;
-    if (inBand) inBandCount++;
+    const magnitude = Math.abs(deltaBps);
+    if (magnitude <= MAX_TOLERANCE_BPS) counts[magnitude] = (counts[magnitude] ?? 0) + 1;
     rows.push({
       dateLabel,
       hpmExit: hpm,
       externalVal: ext,
       deltaBps,
-      inBand,
     });
   }
 
   return {
     rows,
     skipped,
-    inBandCount,
-    outBandCount: rows.length - inBandCount,
+    countInBand(toleranceBps) {
+      let count = 0;
+      if (toleranceBps > MAX_TOLERANCE_BPS) {
+        // The number input's max does not prevent typing larger values.
+        for (const row of rows) {
+          if (isInBand(row, toleranceBps)) count++;
+        }
+      } else {
+        for (let bps = 0; bps <= toleranceBps; bps++) count += counts[bps] ?? 0;
+      }
+      return count;
+    },
   };
 }

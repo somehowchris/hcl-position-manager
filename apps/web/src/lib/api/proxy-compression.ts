@@ -27,9 +27,7 @@ export const MIN_GZIP_BYTES = 1_400;
 export const MAX_CONCURRENT_GZIP = 2;
 /** Half the CPU time of the default level 6, for about 14% more bytes. */
 const GZIP_LEVEL = 3;
-const LOOPBACK_ADDRESS = /^(?:::ffff:)?127\.|^::1$/;
-/** A reverse proxy on this machine also connects over loopback, but its client may be far away. */
-const FORWARDING_HEADERS = ["x-forwarded-for", "forwarded", "via"] as const;
+const UNICODE_WS_RE = /\s/;
 
 const gzipAsync = promisify(gzip);
 
@@ -44,14 +42,113 @@ const STATE_KEY = Symbol.for("hpm.proxyCompression");
 const shared = globalThis as typeof globalThis & { [STATE_KEY]?: CompressionState };
 const state = (shared[STATE_KEY] ??= { responses: new Map(), active: 0, installed: false });
 
-export function acceptsGzip(acceptEncoding: string | undefined): boolean {
-  let wildcard = false;
-  for (const entry of (acceptEncoding ?? "").toLowerCase().split(",")) {
-    const [coding = "", ...params] = entry.split(";").map((part) => part.trim());
-    const accepted = !params.some((param) => /^q\s*=\s*0(?:\.0*)?$/.test(param));
-    if (coding === "gzip" || coding === "x-gzip") return accepted;
-    if (coding === "*") wildcard = accepted;
+function isTrimWs(code: number): boolean {
+  if (code <= 32) {
+    return code === 32 || (code >= 9 && code <= 13);
   }
+  if (code < 128) return false;
+  return UNICODE_WS_RE.test(String.fromCharCode(code));
+}
+
+function isZeroQualityParam(s: string, start: number, end: number): boolean {
+  let lo = start;
+  let hi = end;
+  while (lo < hi && isTrimWs(s.charCodeAt(lo))) lo += 1;
+  while (hi > lo && isTrimWs(s.charCodeAt(hi - 1))) hi -= 1;
+  if (lo >= hi || (s.charCodeAt(lo) | 32) !== 113 /* 'q' */) return false;
+  let k = lo + 1;
+  while (k < hi && isTrimWs(s.charCodeAt(k))) k += 1;
+  if (k >= hi || s.charCodeAt(k) !== 61 /* '=' */) return false;
+  k += 1;
+  while (k < hi && isTrimWs(s.charCodeAt(k))) k += 1;
+  if (k >= hi || s.charCodeAt(k) !== 48 /* '0' */) return false;
+  k += 1;
+  if (k === hi) return true;
+  if (s.charCodeAt(k) !== 46 /* '.' */) return false;
+  k += 1;
+  while (k < hi) {
+    if (s.charCodeAt(k) !== 48 /* '0' */) return false;
+    k += 1;
+  }
+  return true;
+}
+
+export function acceptsGzip(acceptEncoding: string | undefined): boolean {
+  if (!acceptEncoding) return false;
+  const len = acceptEncoding.length;
+  let wildcard = false;
+  let i = 0;
+
+  while (i < len) {
+    // Trim leading whitespace before coding token
+    while (i < len && isTrimWs(acceptEncoding.charCodeAt(i))) i += 1;
+    const cStart = i;
+    let cEnd = i;
+    while (i < len) {
+      const ch = acceptEncoding.charCodeAt(i);
+      if (ch === 44 /* ',' */ || ch === 59 /* ';' */) break;
+      if (!isTrimWs(ch)) cEnd = i + 1;
+      i += 1;
+    }
+
+    const cLen = cEnd - cStart;
+    let kind = 0; // 1 = gzip/x-gzip, 2 = wildcard
+    if (cLen === 4) {
+      if (
+        (acceptEncoding.charCodeAt(cStart) | 32) === 103 /* 'g' */ &&
+        (acceptEncoding.charCodeAt(cStart + 1) | 32) === 122 /* 'z' */ &&
+        (acceptEncoding.charCodeAt(cStart + 2) | 32) === 105 /* 'i' */ &&
+        (acceptEncoding.charCodeAt(cStart + 3) | 32) === 112 /* 'p' */
+      ) {
+        kind = 1;
+      }
+    } else if (cLen === 6) {
+      if (
+        (acceptEncoding.charCodeAt(cStart) | 32) === 120 /* 'x' */ &&
+        acceptEncoding.charCodeAt(cStart + 1) === 45 /* '-' */ &&
+        (acceptEncoding.charCodeAt(cStart + 2) | 32) === 103 /* 'g' */ &&
+        (acceptEncoding.charCodeAt(cStart + 3) | 32) === 122 /* 'z' */ &&
+        (acceptEncoding.charCodeAt(cStart + 4) | 32) === 105 /* 'i' */ &&
+        (acceptEncoding.charCodeAt(cStart + 5) | 32) === 112 /* 'p' */
+      ) {
+        kind = 1;
+      }
+    } else if (cLen === 1 && acceptEncoding.charCodeAt(cStart) === 42 /* '*' */) {
+      kind = 2;
+    }
+
+    if (kind === 0) {
+      // Skip directly to next comma without scanning parameters
+      if (i < len && acceptEncoding.charCodeAt(i) !== 44 /* ',' */) {
+        const nextComma = acceptEncoding.indexOf(",", i + 1);
+        if (nextComma === -1) break;
+        i = nextComma + 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Parse `;`-separated parameters up to `,` or end of header
+    let accepted = true;
+    while (i < len && acceptEncoding.charCodeAt(i) === 59 /* ';' */) {
+      i += 1;
+      const pStart = i;
+      while (i < len) {
+        const ch = acceptEncoding.charCodeAt(i);
+        if (ch === 44 /* ',' */ || ch === 59 /* ';' */) break;
+        i += 1;
+      }
+      if (accepted && isZeroQualityParam(acceptEncoding, pStart, i)) {
+        accepted = false;
+      }
+    }
+
+    if (kind === 1) return accepted;
+    wildcard = accepted;
+    if (i < len && acceptEncoding.charCodeAt(i) === 44 /* ',' */) i += 1;
+  }
+
   return wildcard;
 }
 
@@ -61,9 +158,17 @@ export function acceptsGzip(acceptEncoding: string | undefined): boolean {
  * changes the encoding of the sender's own response.
  */
 export function isDirectLoopbackClient(request: IncomingMessage): boolean {
+  const addr = request.socket.remoteAddress;
+  if (!addr) return false;
+  const isLoopback =
+    addr === "::1" || addr.startsWith("127.") || addr.startsWith("::ffff:127.");
+  if (!isLoopback) return false;
+  // A reverse proxy on this machine also connects over loopback, but its client may be far away.
+  const { headers } = request;
   return (
-    LOOPBACK_ADDRESS.test(request.socket.remoteAddress ?? "") &&
-    !FORWARDING_HEADERS.some((name) => request.headers[name] !== undefined)
+    headers["x-forwarded-for"] === undefined &&
+    headers.forwarded === undefined &&
+    headers.via === undefined
   );
 }
 

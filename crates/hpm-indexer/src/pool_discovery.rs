@@ -16,6 +16,7 @@
 //!   Bancor/Carbon/Kyber — paginating newest-first (tail window) when a factory exceeds cap.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Signed, U256, Uint, address, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
@@ -43,6 +44,7 @@ use hpm_rpc::{
     DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MAX_MULTICALL_CONCURRENCY,
     MulticallFailurePolicy, MulticallRequest, MulticallResult, SnapshotHeader,
 };
+use parking_lot::Mutex;
 
 use crate::abi_ext::singleton_ext;
 use crate::abi_ext::{
@@ -57,7 +59,7 @@ use crate::hydration::{
 };
 use crate::store::{
     ArchivedPoolSeedPayload, IndexerStore, PersistedDiscoveredPool, PersistedDiscoveredToken,
-    PersistedFactoryCreation,
+    PersistedFactoryCreation, RouteSeedScan,
 };
 
 /// Default maximum pools enumerated per factory when not overridden by caller or CLI flags.
@@ -680,16 +682,62 @@ const fn canonical_hubs_for_chain(chain: Chain) -> &'static [CanonicalHubMeta] {
 /// # Errors
 ///
 /// Returns [`IndexerError`] on chain mismatch, RPC transport failure, or store failure.
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates canonical hub-pair expansion and 2-pass concurrent Multicall3 pair-directed discovery across all 29 AMM venues"
-)]
 pub async fn discover_pools_for_pair(
     client: &ErpcClient,
     header: &SnapshotHeader,
     registry: &ContractRegistry,
     store: Option<&IndexerStore>,
     request: &PairDiscoveryRequest,
+) -> Result<PoolDiscoveryReport, IndexerError> {
+    discover_pair(client, header, registry, store, request, None).await
+}
+
+/// Internal bridge to the runtime's ordered, bounded poller. All requests
+/// share one store and pin. No reads or RPCs run until the futures are polled.
+#[doc(hidden)]
+pub fn route_pair_discoveries<'a>(
+    client: &'a ErpcClient,
+    header: &'a SnapshotHeader,
+    registry: &'a ContractRegistry,
+    store: Option<&'a IndexerStore>,
+    pairs: Vec<(Address, Address)>,
+) -> impl Iterator<Item = impl Future<Output = Result<PoolDiscoveryReport, IndexerError>> + 'a> + 'a
+{
+    let scan = store.map(|_| {
+        Arc::new(Mutex::new(RouteSeedScan::new(pairs.iter().map(
+            |&(src, dst)| pair_tokens(&PairDiscoveryRequest::new(header.chain, src, dst)),
+        ))))
+    });
+    pairs.into_iter().map(move |(src, dst)| {
+        let scan = scan.clone();
+        async move {
+            let request = PairDiscoveryRequest::new(header.chain, src, dst);
+            discover_pair(client, header, registry, store, &request, scan.as_deref()).await
+        }
+    })
+}
+
+fn pair_tokens(request: &PairDiscoveryRequest) -> BTreeSet<Address> {
+    canonical_hubs_for_chain(request.chain)
+        .iter()
+        .map(|h| h.address)
+        .chain(request.hubs.iter().copied())
+        .chain([request.src, request.dst])
+        .filter(|token| !token.is_zero())
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates canonical hub-pair expansion and 2-pass concurrent Multicall3 pair-directed discovery across all 29 AMM venues"
+)]
+async fn discover_pair(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    registry: &ContractRegistry,
+    store: Option<&IndexerStore>,
+    request: &PairDiscoveryRequest,
+    scan: Option<&Mutex<RouteSeedScan>>,
 ) -> Result<PoolDiscoveryReport, IndexerError> {
     enum PairProbeKind {
         SingleAddrPool {
@@ -734,25 +782,7 @@ pub async fn discover_pools_for_pair(
     let bin_window = request.discrete_bin_window;
 
     // 1. Include every unordered pair among the endpoints and routing hubs.
-    let mut hub_set: BTreeSet<Address> = BTreeSet::new();
-    for h in canonical_hubs_for_chain(chain) {
-        if !h.address.is_zero() {
-            hub_set.insert(h.address);
-        }
-    }
-    for &h in &request.hubs {
-        if !h.is_zero() {
-            hub_set.insert(h);
-        }
-    }
-    let mut target_tokens: BTreeSet<Address> = hub_set.iter().copied().collect();
-    if !request.src.is_zero() {
-        target_tokens.insert(request.src);
-    }
-    if !request.dst.is_zero() {
-        target_tokens.insert(request.dst);
-    }
-
+    let target_tokens = pair_tokens(request);
     let pair_list = unordered_token_pairs(&target_tokens);
     let scope = PairScope {
         tokens: &target_tokens,
@@ -1412,7 +1442,7 @@ pub async fn discover_pools_for_pair(
     let mut cached_pools_loaded: usize = 0;
     if let Some(st) = store {
         let matched_cached: Vec<PersistedDiscoveredPool> = st
-            .load_discovered_pools_for_tokens(chain, header.block_number, &target_tokens)?
+            .load_discovered_pools_for_tokens(chain, header.block_number, &target_tokens, scan)?
             .into_iter()
             .filter(|rec| {
                 cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
@@ -1420,25 +1450,25 @@ pub async fn discover_pools_for_pair(
             })
             .collect();
         if !matched_cached.is_empty() {
-            let cached_metas = st.load_discovered_venue_meta(chain)?;
-            for mut rec in matched_cached {
+            let addresses = matched_cached
+                .iter()
+                .map(|rec| reconstruct_seed_ref(&rec.seed).fee_cap_address());
+            let cached_metas = st.load_pair_venue_meta(chain, addresses)?;
+            for (mut rec, cached_meta) in matched_cached.into_iter().zip(cached_metas) {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
                     ensure_clmm_tick_window(&mut rec.seed, tick_window);
-                    let seed_val = reconstruct_seed_ref(&rec.seed);
-                    let meta = seed_val
-                        .fee_cap_address()
-                        .and_then(|a| cached_metas.get(&a).copied())
-                        .or_else(|| {
-                            venues_for_pool_kind(chain, seed_val.kind_tag())
-                                .find(|venue| {
-                                    venue.factory_or_vault == rec.factory_address.to_address()
-                                })
-                                .map(AmmVenueDescriptor::to_pool_venue_meta)
-                        })
-                        .or_else(|| {
-                            crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
-                        });
+                    let meta = cached_meta.or_else(|| {
+                        let seed_val = reconstruct_seed_ref(&rec.seed);
+                        venues_for_pool_kind(chain, seed_val.kind_tag())
+                            .find(|venue| {
+                                venue.factory_or_vault == rec.factory_address.to_address()
+                            })
+                            .map(AmmVenueDescriptor::to_pool_venue_meta)
+                            .or_else(|| {
+                                crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
+                            })
+                    });
                     slot.insert((rec, meta));
                     cached_pools_loaded = cached_pools_loaded.saturating_add(1);
                 }
@@ -1714,67 +1744,15 @@ pub async fn discover_chain_pools(
         .find(|v| v.discovery_adapter == DiscoveryAdapterKind::CurveMetaRegistry)
         .map(|v| v.factory_or_vault);
 
-    let mut factories_scanned: usize = 0;
-    let mut factories_resumed: usize = 0;
     let mut newly_persisted: Vec<PersistedDiscoveredPool> = Vec::new();
     let mut watermarks_to_save = Vec::new();
 
     // 3. Collect active venue scan plans and coalesce creation `eth_getLogs` across factories
     //    sharing `(scan_from, topic0)` (and singleton topics sharing `scan_from`) into multi-address
     //    `LogScanRequest`s, routing returned logs strictly by `(log.address(), topic0)`!
-    let mut venue_plans: Vec<ActiveVenuePlan<'_>> = Vec::with_capacity(venues.len());
-    for venue in &venues {
-        if matches!(
-            venue.discovery_adapter,
-            DiscoveryAdapterKind::SolidlyFactoryRegistry
-                | DiscoveryAdapterKind::CurveAddressProvider
-                | DiscoveryAdapterKind::Erc4626OrLst
-        ) {
-            continue;
-        }
-        factories_scanned = factories_scanned.saturating_add(1);
-
-        let persisted_wm = if config.full_rescan {
-            None
-        } else if let Some(st) = store {
-            st.get_factory_watermark(chain, venue.factory_or_vault)?
-        } else {
-            None
-        };
-        if persisted_wm.is_some() && config.from_block.is_none() {
-            factories_resumed = factories_resumed.saturating_add(1);
-        }
-
-        let scan_from = config.from_block.unwrap_or_else(|| {
-            persisted_wm.map_or_else(
-                || {
-                    header
-                        .block_number
-                        .saturating_sub(config.default_log_lookback_blocks)
-                },
-                |wm| wm.saturating_add(1),
-            )
-        });
-
-        let index_start = if config.full_rescan {
-            None
-        } else {
-            store
-                .map(|st| st.get_factory_index_cursor(chain, venue.factory_or_vault))
-                .transpose()?
-                .flatten()
-                .filter(|(block, _)| *block <= header.block_number)
-                .map(|(_, next)| next)
-        };
-        let effective_state_view = venue.lens_or_quoter.or(state_view_addr);
-        venue_plans.push(ActiveVenuePlan {
-            venue,
-            persisted_wm,
-            scan_from,
-            index_start,
-            effective_state_view,
-        });
-    }
+    let (venue_plans, factories_resumed) =
+        plan_active_venues(&venues, store, config, header.block_number, state_view_addr)?;
+    let factories_scanned = venue_plans.len();
 
     // Overlap coalesced creation-log pre-scan + venue probing with manifest direct pool discovery.
     let (venue_results, manifest_seeds) = tokio::try_join!(
@@ -1905,8 +1883,6 @@ pub async fn discover_chain_pools(
     if let Some(st) = store {
         if !newly_persisted.is_empty() {
             st.upsert_discovered_pools(chain, &newly_persisted)?;
-        }
-        if !venue_meta.is_empty() {
             st.upsert_discovered_venue_meta(chain, &venue_meta)?;
         }
         let mut event_watermarks = BTreeMap::new();
@@ -2278,6 +2254,65 @@ struct ActiveVenuePlan<'a> {
     effective_state_view: Option<Address>,
 }
 
+fn plan_active_venues<'a>(
+    venues: &'a [ComposedDiscoveryVenue],
+    store: Option<&IndexerStore>,
+    config: &PoolDiscoveryConfig,
+    block_number: u64,
+    state_view_addr: Option<Address>,
+) -> Result<(Vec<ActiveVenuePlan<'a>>, usize), IndexerError> {
+    let active = venues.iter().filter(|venue| {
+        !matches!(
+            venue.discovery_adapter,
+            DiscoveryAdapterKind::SolidlyFactoryRegistry
+                | DiscoveryAdapterKind::CurveAddressProvider
+                | DiscoveryAdapterKind::Erc4626OrLst
+        )
+    });
+    let states = store
+        .filter(|_| !config.full_rescan)
+        .map(|store| {
+            store.load_factory_resume_states(
+                config.chain,
+                active.clone().map(|v| v.factory_or_vault),
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut plans = Vec::with_capacity(venues.len());
+    let mut resumed = 0;
+    for venue in active {
+        let state = states
+            .get(&venue.factory_or_vault)
+            .copied()
+            .unwrap_or_default();
+        let persisted_wm = state.watermark;
+        if persisted_wm.is_some() && config.from_block.is_none() {
+            resumed += 1;
+        }
+        let scan_from = config.from_block.unwrap_or_else(|| {
+            persisted_wm.map_or_else(
+                || block_number.saturating_sub(config.default_log_lookback_blocks),
+                |wm| wm.saturating_add(1),
+            )
+        });
+        // Discard a future cursor outright, even if an older one exists at this pin.
+        let index_start = state
+            .cursor
+            .filter(|(block, _)| *block <= block_number)
+            .map(|(_, next)| next);
+        plans.push(ActiveVenuePlan {
+            venue,
+            persisted_wm,
+            scan_from,
+            index_start,
+            effective_state_view: venue.lens_or_quoter.or(state_view_addr),
+        });
+    }
+    Ok((plans, resumed))
+}
+
 /// Returns the creation event `topic0`(s) scanned via `eth_getLogs` for `venue` (stack-allocated,
 /// zero heap allocation).
 fn venue_creation_log_topics(
@@ -2457,15 +2492,22 @@ async fn prefetch_coalesced_factory_logs(
                     }
                     Ok(routed)
                 }
-                Err(hpm_rpc::RpcError::RpcCallFailed { .. }) => {
+                Err(
+                    err @ (hpm_rpc::RpcError::RpcCallFailed { .. }
+                    | hpm_rpc::RpcError::ChunkLimitExhausted { .. }),
+                ) => {
                     if group.members.len() == 1 {
+                        if matches!(err, hpm_rpc::RpcError::ChunkLimitExhausted { .. }) {
+                            return Err(IndexerError::Rpc(err));
+                        }
                         if let Some(&member) = group.members.first() {
                             let _ = routed.insert(member, Err(()));
                         }
                         return Ok(routed);
                     }
                     // Multi-factory fallback: scan each member individually so a single failing
-                    // factory never taints healthy factories in the coalesced group.
+                    // factory or combined multi-factory log/payload limit exhaustion never breaks
+                    // or taints healthy factories that fit individually.
                     let singles = crate::discovery::run_bounded_indexed(
                         COALESCED_LOG_SCAN_CONCURRENCY,
                         group
@@ -7668,6 +7710,95 @@ mod tests {
     const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
     const BASE_USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 
+    #[test]
+    fn factory_resume_plans_match_scalar_reads_for_each_active_venue() {
+        use super::{ComposedDiscoveryVenue, DiscoveryAdapterKind, plan_active_venues};
+
+        let dir = TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let zero = Address::repeat_byte(1);
+        let future = Address::repeat_byte(2);
+        let missing = Address::repeat_byte(3);
+        store
+            .advance_factory_watermarks_and_cursors_batch(
+                chain,
+                50_000,
+                &[(zero, 0), (future, 45_000)],
+                &[(zero, 0), (future, 7)],
+            )
+            .unwrap();
+        store
+            .set_factory_index_cursor(chain, future, 50_001, 8)
+            .unwrap();
+        store
+            .set_factory_watermark(Chain::Optimism, missing, 1)
+            .unwrap();
+
+        let descriptor = super::venues_for_chain(chain).next().unwrap();
+        let venue = |factory_or_vault, discovery_adapter| ComposedDiscoveryVenue {
+            discovery_adapter,
+            factory_or_vault,
+            ..ComposedDiscoveryVenue::from_amm_descriptor(descriptor, false)
+        };
+        let active = [
+            venue(zero, DiscoveryAdapterKind::UniV2Factory),
+            venue(missing, DiscoveryAdapterKind::UniV2Factory),
+            venue(future, DiscoveryAdapterKind::UniV2Factory),
+            venue(zero, DiscoveryAdapterKind::UniV3Factory),
+        ];
+        let skipped = [
+            venue(zero, DiscoveryAdapterKind::SolidlyFactoryRegistry),
+            venue(zero, DiscoveryAdapterKind::CurveAddressProvider),
+            venue(zero, DiscoveryAdapterKind::Erc4626OrLst),
+        ];
+        let venues = [skipped.as_slice(), active.as_slice()].concat();
+        let mut config = PoolDiscoveryConfig::new(chain);
+        config.default_log_lookback_blocks = 20_000;
+        let (plans, resumed) =
+            plan_active_venues(&skipped, Some(&store), &config, 50_000, None).unwrap();
+        assert_eq!((plans.len(), resumed), (0, 0));
+        for from_block in [None, Some(42)] {
+            config.from_block = from_block;
+            let (plans, resumed) =
+                plan_active_venues(&venues, Some(&store), &config, 50_000, None).unwrap();
+            assert_eq!(resumed, if from_block.is_some() { 0 } else { 3 });
+            assert_eq!(plans.len(), active.len());
+            for (plan, expected) in plans.iter().zip(active) {
+                let factory = expected.factory_or_vault;
+                let watermark = store.get_factory_watermark(chain, factory).unwrap();
+                let cursor = store.get_factory_index_cursor(chain, factory).unwrap();
+                assert_eq!(*plan.venue, expected);
+                assert_eq!(plan.persisted_wm, watermark);
+                assert_eq!(
+                    plan.scan_from,
+                    from_block.unwrap_or_else(|| watermark.map_or(30_000, |wm| wm + 1))
+                );
+                assert_eq!(
+                    plan.index_start,
+                    cursor
+                        .filter(|(block, _)| *block <= 50_000)
+                        .map(|(_, next)| next)
+                );
+            }
+        }
+
+        config.from_block = None;
+        for source in [None, Some(&store)] {
+            config.full_rescan = source.is_some();
+            let (plans, resumed) =
+                plan_active_venues(&venues, source, &config, 50_000, None).unwrap();
+            assert_eq!(resumed, 0);
+            assert_eq!(plans.len(), active.len());
+            for plan in plans {
+                assert_eq!(
+                    (plan.persisted_wm, plan.index_start, plan.scan_from),
+                    (None, None, 30_000)
+                );
+            }
+        }
+    }
+
     #[derive(Default)]
     struct MockDiscoveryRpc {
         code: BTreeMap<Address, Vec<u8>>,
@@ -8580,6 +8711,8 @@ mod tests {
         assert_eq!(disc1.pools.len(), 9, "discovered pools: {:?}", disc1.pools);
         assert_eq!(disc1.newly_discovered_pools, 9);
         assert_eq!(disc1.cached_pools_loaded, 0);
+        let persisted_meta = store.load_discovered_venue_meta(Chain::Base).unwrap();
+        assert!(!persisted_meta.is_empty());
         // Every CLMM pool MUST have non-zero active tick window!
         for seed in &disc1.pools {
             match seed {
@@ -8616,6 +8749,10 @@ mod tests {
         assert_eq!(disc2.newly_discovered_pools, 0);
         assert!(disc2.factories_resumed > 0);
         assert_eq!(disc2.pools.len(), 9);
+        assert_eq!(
+            store.load_discovered_venue_meta(Chain::Base).unwrap(),
+            persisted_meta
+        );
 
         // Pass 3: Hand off directly to FailClosed hydration with HydrateActiveWindow!
         let hyd_cfg = HydrationConfig {
@@ -8660,6 +8797,89 @@ mod tests {
         for (tag, count) in families {
             assert_eq!(count, 1, "expected 1 hydrated pool for {tag:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn route_pair_discoveries_read_live_tokens_and_venues_after_seed_lookup() {
+        use crate::{ArchivedPoolSeedPayload, IndexerError, PersistedDiscoveredPool};
+
+        let chain = Chain::Base;
+        let hdr = SnapshotHeader {
+            chain,
+            block_number: 30_000_000,
+            block_hash: B256::repeat_byte(0x42),
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_750_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let registry = ContractRegistry::load_from_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts"),
+        )
+        .unwrap();
+        let store = IndexerStore::open_in_memory().unwrap();
+        let [a, b, c, d] = [0xa1, 0xb2, 0xc3, 0xd4].map(Address::repeat_byte);
+        let mut rpc = MockDiscoveryRpc::default();
+        rpc.answer(
+            a,
+            erc20_ext::decimalsCall {}.abi_encode(),
+            erc20_ext::decimalsCall::abi_encode_returns(&18u8),
+        );
+        let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), hdr.block_hash).await;
+        let mut pairs = super::route_pair_discoveries(
+            &client,
+            &hdr,
+            &registry,
+            Some(&store),
+            vec![(b, c), (a, b), (a, c), (c, d), (a, d)],
+        );
+        assert_eq!(pairs.next().unwrap().await.unwrap().cached_pools_loaded, 0);
+        // A later pair must see new seeds even though the first scanned an empty table.
+        let pool = PersistedDiscoveredPool {
+            discovered_block: hdr.block_number,
+            factory_address: Address::repeat_byte(0xf1).into(),
+            fee_cap_ppm: 3000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: Address::repeat_byte(0xe1).into(),
+                token0: a.into(),
+                token1: BASE_WETH.into(),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store.upsert_discovered_pools(chain, &[pool]).unwrap();
+        let first = pairs.next().unwrap().await.unwrap();
+        assert_eq!(first.cached_pools_loaded, 1);
+        let mut token = store
+            .load_discovered_tokens(chain)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.address.to_address() == a)
+            .unwrap();
+        assert_eq!(token.decimals, 18);
+        token.decimals = 6;
+        store.upsert_discovered_tokens(chain, &[token]).unwrap();
+        let next = pairs.next().unwrap().await.unwrap();
+        assert_eq!(next.cached_pools_loaded, 1);
+        assert_eq!(
+            next.tokens
+                .iter()
+                .find(|t| t.address == a)
+                .unwrap()
+                .decimals,
+            6
+        );
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, d, &[1])
+            .unwrap();
+        assert_eq!(pairs.next().unwrap().await.unwrap().cached_pools_loaded, 0);
+        assert!(
+            matches!(pairs.next().unwrap().await, Err(IndexerError::Archive(_))),
+            "a later hit must still validate all venue rows"
+        );
     }
 
     #[tokio::test]
@@ -8710,9 +8930,7 @@ mod tests {
         let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), bh).await;
         let req = PairDiscoveryRequest::new(chain, tok_a, tok_b);
 
-        // 1. Store contains an unrelated cached pool AND a deliberately corrupt venue-meta row.
-        //    Because 0 cached pools touch (tok_a, tok_b), `discover_pools_for_pair` MUST skip
-        //    `load_discovered_venue_meta` and succeed cleanly.
+        // 1. No cached pool touches (tok_a, tok_b), so skip venue metadata entirely.
         let dir = TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
         let unrelated = PersistedDiscoveredPool {
@@ -8736,7 +8954,7 @@ mod tests {
 
         let miss_report = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
             .await
-            .expect("0 matching cached pools must skip load_discovered_venue_meta");
+            .expect("0 matching cached pools must skip the venue scan");
         assert_eq!(miss_report.cached_pools_loaded, 0);
         assert!(
             !miss_report
@@ -8745,14 +8963,16 @@ mod tests {
                 .any(|p| p.fee_cap_address() == Some(unrelated_pool_addr))
         );
 
-        // 2. Adding a cached pool matching (tok_a, tok_b) MUST trigger `load_discovered_venue_meta`
-        //    and therefore fail closed on the corrupt venue-meta row.
-        let matching = PersistedDiscoveredPool {
+        // 2. The requested metadata is valid, but a later, unrelated row is corrupt.
+        let venue = super::venues_for_pool_kind(chain, PoolKindTag::UniV2)
+            .next()
+            .unwrap();
+        let matching_pool = |address: Address| PersistedDiscoveredPool {
             discovered_block: 29_999_950,
-            factory_address: AddressBytes::from(Address::repeat_byte(0xF2)),
+            factory_address: AddressBytes::from(venue.factory_or_vault),
             fee_cap_ppm: 2_500,
             seed: ArchivedPoolSeedPayload::UniV2 {
-                address: AddressBytes::from(cached_pool_addr),
+                address: AddressBytes::from(address),
                 token0: AddressBytes::from(tok_a),
                 token1: AddressBytes::from(tok_b),
                 fee_bps: 25,
@@ -8760,21 +8980,10 @@ mod tests {
                 expected_codehash: None,
             },
         };
+        let matching = matching_pool(cached_pool_addr);
         store
             .upsert_discovered_pools(chain, std::slice::from_ref(&matching))
             .unwrap();
-        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(hit_corrupt_err, IndexerError::Archive(_)),
-            "matching cached pool must invoke load_discovered_venue_meta and fail closed: {hit_corrupt_err:?}"
-        );
-
-        // 3. On a clean store with valid cached venue metadata + matching cached pool,
-        //    `discover_pools_for_pair` loads and attaches the exact cached `PoolVenueMeta`.
-        let clean_dir = TempDir::new().unwrap();
-        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
         let expected_meta = PoolVenueMeta {
             protocol_id: ProtocolId::SushiSwapV2,
             version: ProtocolVersion::V2,
@@ -8784,21 +8993,38 @@ mod tests {
             per_step_gas_units: 0,
             singleton_group: 0,
         };
+        let metadata = BTreeMap::from([(cached_pool_addr, expected_meta)]);
+        store
+            .upsert_discovered_venue_meta(chain, &metadata)
+            .unwrap();
+        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(hit_corrupt_err, IndexerError::Archive(_)),
+            "matching cached pool must validate even later rows: {hit_corrupt_err:?}"
+        );
+
+        // 3. The cached override and a second pool's factory fallback must stay paired.
+        let clean_dir = TempDir::new().unwrap();
+        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
+        let fallback_addr = Address::repeat_byte(0xE4);
         clean_store
-            .upsert_discovered_pools(chain, &[matching])
+            .upsert_discovered_pools(chain, &[matching, matching_pool(fallback_addr)])
             .unwrap();
         clean_store
-            .upsert_discovered_venue_meta(
-                chain,
-                &BTreeMap::from([(cached_pool_addr, expected_meta)]),
-            )
+            .upsert_discovered_venue_meta(chain, &metadata)
             .unwrap();
 
         let hit_report =
             discover_pools_for_pair(&client, &hdr, &registry, Some(&clean_store), &req)
                 .await
                 .unwrap();
-        assert_eq!(hit_report.cached_pools_loaded, 1);
+        assert_eq!(hit_report.cached_pools_loaded, 2);
+        assert_eq!(
+            hit_report.venue_meta.get(&fallback_addr),
+            Some(&venue.to_pool_venue_meta())
+        );
         assert!(
             hit_report
                 .pools
@@ -10012,12 +10238,35 @@ mod tests {
 
         // 2. Partial failure path: when `f_bad` triggers `RpcCallFailed` in the coalesced request,
         //    per-factory fallback isolates `f_bad` (`Err(())`) while `f1` and `f2` still succeed!
+        // Seven groups and seven members in the failing group force both six-slot
+        // windows to refill. Each distinct scan start creates another group.
+        let extra: Vec<_> = (1..=10)
+            .map(|id| mk_venue(Address::repeat_byte(id)))
+            .collect();
+        let starts = std::iter::repeat_n(49_500, 4).chain(49_501..=49_506);
+        let mut plans = plans;
+        for (venue, scan_from) in extra.iter().zip(starts) {
+            plans.push(ActiveVenuePlan {
+                venue,
+                persisted_wm: None,
+                scan_from,
+                index_start: None,
+                effective_state_view: None,
+            });
+        }
         log_calls.store(0, Ordering::SeqCst);
         reject_bad.store(true, Ordering::SeqCst);
         let routed_fb =
             prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
                 .await
                 .unwrap();
+        assert_eq!(routed_fb.len(), plans.len());
+        for venue in &extra {
+            assert!(
+                matches!(routed_fb.get(&(venue.factory_or_vault, topic)), Some(Ok(rows)) if rows.is_empty()),
+                "healthy factories without events must still receive an empty result"
+            );
+        }
         assert_eq!(
             routed_fb.get(&(f1, topic)).unwrap().as_ref().unwrap().len(),
             1
@@ -10029,6 +10278,256 @@ mod tests {
         assert!(
             routed_fb.get(&(f_bad, topic)).unwrap().is_err(),
             "failing factory must remain isolated as Err(()) without poisoning healthy siblings"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC regression test proving multi-factory ChunkLimitExhausted falls back to per-factory scans while single-factory exhaustion fails closed"
+    )]
+    async fn coalesced_factory_log_scan_falls_back_to_per_factory_on_chunk_limit_exhausted() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::{ActiveVenuePlan, prefetch_coalesced_factory_logs};
+        use crate::IndexerError;
+
+        let f1 = address!("000000000000000000000000000000000000F201");
+        let f2 = address!("000000000000000000000000000000000000F202");
+        let pair1 = address!("000000000000000000000000000000000000A201");
+        let pair2 = address!("000000000000000000000000000000000000A202");
+        let topic = uni_v2_abi::PairCreated::SIGNATURE_HASH;
+        let bh = B256::repeat_byte(0x88);
+
+        let multi_addr_calls = Arc::new(AtomicUsize::new(0));
+        let single_addr_calls = Arc::new(AtomicUsize::new(0));
+        let exhaust_f2_single = Arc::new(AtomicBool::new(false));
+
+        let ev1 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair1,
+            _3: U256::from(1u64),
+        }
+        .encode_log_data();
+        let ev2 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair2,
+            _3: U256::from(2u64),
+        }
+        .encode_log_data();
+
+        let seeded = Arc::new(vec![
+            (50_000u64, f1, ev1.topics().to_vec(), ev1.data.to_vec()),
+            (50_000u64, f2, ev2.topics().to_vec(), ev2.data.to_vec()),
+        ]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let multi_srv = Arc::clone(&multi_addr_calls);
+        let single_srv = Arc::clone(&single_addr_calls);
+        let exhaust_f2_srv = Arc::clone(&exhaust_f2_single);
+        let seeded_srv = Arc::clone(&seeded);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mc = Arc::clone(&multi_srv);
+                let sc = Arc::clone(&single_srv);
+                let ef2 = Arc::clone(&exhaust_f2_srv);
+                let logs = Arc::clone(&seeded_srv);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or(&[]));
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, b)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if b.len() >= len {
+                                break b.get(..len).unwrap_or("").to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let flt = params.first().cloned().unwrap_or_else(|| json!({}));
+                    let addrs: Vec<Address> = match flt.get("address") {
+                        Some(Value::String(s)) => s.parse().ok().into_iter().collect(),
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let is_multi = addrs.len() > 1;
+                    if is_multi {
+                        mc.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let over_limit =
+                        is_multi || (ef2.load(Ordering::SeqCst) && addrs.contains(&f2));
+                    let reply = if over_limit {
+                        // Upstream log-result limit error that forces `get_logs_adaptive` to halve
+                        // down to 1 block and return `RpcError::ChunkLimitExhausted`.
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32005,
+                                "message": "query returned more than 10000 results"
+                            }
+                        })
+                    } else {
+                        let matched: Vec<Value> = logs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, addr, _, _))| addrs.is_empty() || addrs.contains(addr))
+                            .map(|(idx, (blk, addr, topics, data))| {
+                                json!({
+                                    "address": format!("{addr:#x}"),
+                                    "topics": topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                                    "data": format!("{}", AlloyBytes::from(data.clone())),
+                                    "blockNumber": format!("{blk:#x}"),
+                                    "blockHash": format!("{bh:#x}"),
+                                    "transactionHash": format!("{:#x}", B256::repeat_byte(0xCC)),
+                                    "transactionIndex": "0x0",
+                                    "logIndex": format!("{idx:#x}"),
+                                    "removed": false
+                                })
+                            })
+                            .collect();
+                        json!({ "jsonrpc": "2.0", "id": id, "result": matched })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let client = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::Base, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mk_venue = |factory: Address| super::ComposedDiscoveryVenue {
+            protocol_id: hpm_domain::ProtocolId::UniswapV2,
+            version: hpm_domain::ProtocolVersion::V2,
+            chain: Chain::Base,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: hpm_domain::SwapWireAbi::UniV2,
+            discovery_adapter: hpm_protocols::amm_registry::DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: factory,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let v1 = mk_venue(f1);
+        let v2 = mk_venue(f2);
+        let plans = vec![
+            ActiveVenuePlan {
+                venue: &v1,
+                persisted_wm: None,
+                scan_from: 50_000,
+                index_start: None,
+                effective_state_view: None,
+            },
+            ActiveVenuePlan {
+                venue: &v2,
+                persisted_wm: None,
+                scan_from: 50_000,
+                index_start: None,
+                effective_state_view: None,
+            },
+        ];
+
+        // 1. Combined 2-factory filter hits `RpcError::ChunkLimitExhausted` even for a 1-block
+        //    range, while each individual factory fits under the limit: must fall back to
+        //    per-factory scans and succeed with every factory's logs intact!
+        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
+            .await
+            .expect("multi-factory ChunkLimitExhausted must fall back to per-factory scans");
+        assert!(
+            multi_addr_calls.load(Ordering::SeqCst) >= 1,
+            "coalesced multi-factory probe must have been attempted first"
+        );
+        assert_eq!(
+            single_addr_calls.load(Ordering::SeqCst),
+            2,
+            "per-factory fallback must scan both factories individually"
+        );
+        assert_eq!(routed.get(&(f1, topic)).unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(routed.get(&(f2, topic)).unwrap().as_ref().unwrap().len(), 1);
+
+        // 2. When a single factory itself exhausts 1-block chunk limits, both single-member and
+        //    multi-member fallback paths must still fail closed with `ChunkLimitExhausted`.
+        exhaust_f2_single.store(true, Ordering::SeqCst);
+        let single_plan = vec![ActiveVenuePlan {
+            venue: &v2,
+            persisted_wm: None,
+            scan_from: 50_000,
+            index_start: None,
+            effective_state_view: None,
+        }];
+        let err_single =
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &single_plan)
+                .await
+                .expect_err("single-factory ChunkLimitExhausted must fail closed");
+        assert!(
+            matches!(
+                err_single,
+                IndexerError::Rpc(hpm_rpc::RpcError::ChunkLimitExhausted { .. })
+            ),
+            "expected ChunkLimitExhausted, got {err_single:?}"
+        );
+        let err_multi = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
+            .await
+            .expect_err("individual factory ChunkLimitExhausted during fallback must fail closed");
+        assert!(
+            matches!(
+                err_multi,
+                IndexerError::Rpc(hpm_rpc::RpcError::ChunkLimitExhausted { .. })
+            ),
+            "expected ChunkLimitExhausted, got {err_multi:?}"
         );
     }
 }

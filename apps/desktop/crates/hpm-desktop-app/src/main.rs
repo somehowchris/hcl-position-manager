@@ -302,8 +302,8 @@ fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
 /// Subscription identity key for the persistent `GET /v1/events` SSE stream.
 ///
 /// Intentionally hashes ONLY `(api_base_url, generation)` so advancing `last_event_id` never
-/// tears down the active streaming TCP connection, while still sharing the live cursor across
-/// reconnects and explicit resyncs.
+/// tears down the active streaming TCP connection. Reconnects share the cursor within a
+/// generation. An explicit resync gets a new cursor seeded with the last processed ID.
 struct SseSubscriptionKey {
     api_base_url: String,
     generation: u64,
@@ -321,6 +321,7 @@ fn sse_subscription_stream(
     key: &SseSubscriptionKey,
 ) -> impl iced_runtime::futures::futures::Stream<Item = DesktopMessage> + use<> {
     let base_url = key.api_base_url.clone();
+    let generation = key.generation;
     let cursor = Arc::clone(&key.last_event_id);
     iced_runtime::futures::stream::channel(64, async move |mut sender| {
         let (mut rx, _stop_guard) = backend::spawn_sse_stream_channel(
@@ -332,7 +333,7 @@ fn sse_subscription_stream(
         while let Some(signal) = rx.recv().await {
             if iced_runtime::futures::futures::SinkExt::send(
                 &mut sender,
-                DesktopMessage::SseSignal(signal),
+                DesktopMessage::SseSignal { generation, signal },
             )
             .await
             .is_err()
@@ -899,6 +900,45 @@ mod tests {
     }
 
     #[test]
+    fn handoff_borrows_verified_json_and_rechecks_export_permission() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        certify_live_app(&mut app, 116_000, false);
+        send(&mut app, DesktopMessage::OpenCertificateInspect);
+        for expanded in [false, true] {
+            app.handoff_show_raw_payload = expanded;
+            let props = app.handoff_sheet_props();
+            assert_eq!(props.show_raw_payload, expanded);
+            let verified = app
+                .snapshot
+                .review
+                .unsigned_execution
+                .as_ref()
+                .expect("certified simulation");
+            assert!(std::ptr::eq(
+                props.unsigned_payload_json.expect("authorized preview"),
+                verified.unsigned_payload_json.as_str(),
+            ));
+        }
+
+        // A retained execution alone must never authorize the drawer or clipboard.
+        app.snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json = false;
+        assert!(app.handoff_sheet_props().unsigned_payload_json.is_none());
+        let copy = app.update(DesktopMessage::CopyUnsignedJson);
+        assert!(iced_runtime::task::into_stream(copy).is_none());
+        assert!(!app.unsigned_json_copied);
+    }
+
+    #[test]
     fn palette_keyboard_navigation_offline_a11y_and_handoff_humanization() {
         let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
 
@@ -927,6 +967,8 @@ mod tests {
         assert_eq!(props.sas_code.len(), 7);
         assert_eq!(props.sas_code.get(3..4), Some("-"));
         assert!(!props.show_raw_payload);
+        assert!(props.show_pairing_qr && !props.qr_payload.is_empty());
+        assert!(std::ptr::eq(props.qr_payload, app.link_qr_payload.as_str()));
         assert!(
             props.unsigned_payload_json.is_none(),
             "DemoLocked must NEVER expose unsigned JSON"
@@ -1724,6 +1766,72 @@ mod tests {
     }
 
     #[test]
+    fn fleet_gap_labels_follow_critical_order_without_losing_selection_or_accessibility() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        send(&mut app, DesktopMessage::Navigate(Route::Fleet));
+        let template = app.visible_fleet_rows().first().expect("demo row").clone();
+        app.snapshot.fleet.rows = (0..1_024)
+            .map(|i| hpm_app_core::FleetRowView {
+                id: format!("p{i}"),
+                label: format!("Position {i}"),
+                exit_gap_bps: match i {
+                    501 => 250,
+                    1_023 => 900,
+                    _ => 249,
+                },
+                tone: if i == 300 {
+                    StatusTone::Garnet
+                } else {
+                    StatusTone::Lagoon
+                },
+                needs_attention: matches!(i, 1 | 300 | 501 | 1_023),
+                ..template.clone()
+            })
+            .collect();
+        app.refresh_fleet_gap_dots_cache();
+        send(&mut app, DesktopMessage::SelectFleetRow("p1023".to_owned()));
+        let proj = app.cached_fleet_gap_projection().expect("cached dots");
+        assert_eq!(proj.dots.len(), 1_024);
+        assert_eq!(proj.counts.critical, 3);
+        assert_eq!(proj.counts.caution, 1);
+        assert_eq!(proj.counts.nominal, 1_020);
+        assert_eq!(proj.selected_idx, Some(1_023));
+        assert!(
+            proj.dots
+                .last()
+                .is_some_and(|d| d.is_selected && d.is_critical)
+        );
+        for (i, dot) in proj.dots.iter().enumerate() {
+            assert_eq!(
+                dot.label,
+                match i {
+                    300 => "Position 300",
+                    501 => "Position 501",
+                    _ => "",
+                }
+            );
+        }
+        let (tree, _) = app.build_a11y_snapshot("fleet", 1280.0, 800.0);
+        assert!(tree.nodes.iter().any(|node| {
+            node.role == "row" && node.state.focused && node.label.starts_with("Position 1023 (")
+        }));
+
+        // A formerly unlabeled critical dot becomes the first callout after a reorder.
+        app.snapshot.fleet.rows.reverse();
+        app.refresh_fleet_gap_dots_cache();
+        let proj = app.cached_fleet_gap_projection().expect("refreshed dots");
+        assert_eq!(proj.selected_idx, Some(0));
+        assert_eq!(
+            proj.dots
+                .iter()
+                .filter(|d| !d.label.is_empty())
+                .map(|d| d.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Position 1023", "Position 501"]
+        );
+    }
+
+    #[test]
     fn production_scroll_keyboard_selection_and_accesskit_actions_advance_a11y_windows() {
         use crate::store::{
             DEFAULT_A11Y_WINDOW_ROWS, compute_scroll_window_start, slide_window_to_include,
@@ -2010,13 +2118,17 @@ mod tests {
 
         // Persistent SSE signal persists Last-Event-ID and triggers RefreshPortfolioSnapshot on `portfolio.updated`!
         live_app.recorded_effects.clear();
+        let generation = live_app.sse_stream_generation;
         send(
             &mut live_app,
-            DesktopMessage::SseSignal(backend::SseStreamSignal::Event(backend::SseParsedEvent {
-                id: Some("evt-9001".to_owned()),
-                event: "portfolio.updated".to_owned(),
-                data: r#"{"chain_id":8453}"#.to_owned(),
-            })),
+            DesktopMessage::SseSignal {
+                generation,
+                signal: backend::SseStreamSignal::Event(backend::SseParsedEvent {
+                    id: Some("evt-9001".to_owned()),
+                    event: "portfolio.updated".to_owned(),
+                    data: r#"{"chain_id":8453}"#.to_owned(),
+                }),
+            },
         );
         assert_eq!(
             live_app.snapshot.shell.last_event_id.as_deref(),

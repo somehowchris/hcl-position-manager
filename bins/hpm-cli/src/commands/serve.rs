@@ -17,7 +17,7 @@ use hpm_runtime::{HpmRuntime, RuntimeConfig};
 
 use crate::error::CliError;
 use crate::output::{TerminalStyle, glyphs, write_stdout_line};
-use crate::rpc_bridge::connect_multi_chain_rpc;
+use crate::rpc_bridge::{connect_multi_chain_rpc, validate_rpc_url_not_banned};
 use crate::workspace::{WorkspaceRegistries, resolve_base_currency};
 
 /// Arguments for `hpm serve`.
@@ -51,7 +51,27 @@ pub async fn run(
     base_currency_raw: &str,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    // 1. Validate & connect strictly RPC-only multi-chain ErpcClient (relays stay alive until exit).
+    // 1. Validate strictly RPC-only URL syntax & `INV-CLI-04` banned-vendor deny-list BEFORE any
+    //    socket bind, relay spawn, or workspace registry I/O (preserves exit-5 `INV-CLI-04`
+    //    precedence over `--base-currency` usage errors).
+    let _ = validate_rpc_url_not_banned(erpc_base_url)?;
+    if let Some(raw) = args.rpc_mainnet.as_deref() {
+        let _ = validate_rpc_url_not_banned(raw)?;
+    }
+    if let Some(raw) = args.rpc_base.as_deref() {
+        let _ = validate_rpc_url_not_banned(raw)?;
+    }
+
+    // 2. Fail fast on `--base-currency` and runtime defaults BEFORE spawning loopback RPC relays,
+    //    initializing TLS clients, or loading/SHA-256-verifying workspace registries.
+    //    (Per-request endpoints in `hpm-api` always select chain-specific canonical USDC when
+    //    `base_currency` is omitted, never forcing Base USDC onto Mainnet requests.)
+    let default_chain =
+        default_runtime_chain_for_serve(args.rpc_mainnet.as_deref(), args.rpc_base.as_deref());
+    let resolved_base = resolve_base_currency(base_currency_raw, default_chain)?;
+    let rt_cfg = RuntimeConfig::strict_defaults(resolved_base.asset_id)?;
+
+    // 3. Connect strictly RPC-only multi-chain ErpcClient (relays stay alive until exit).
     let managed_rpc = connect_multi_chain_rpc(
         args.rpc_mainnet.as_deref(),
         args.rpc_base.as_deref(),
@@ -59,17 +79,11 @@ pub async fn run(
     )
     .await?;
 
-    // 2. Load verified workspace contract & ADR-025 protocol registries.
+    // 4. Load verified workspace contract & ADR-025 protocol registries.
     let regs = WorkspaceRegistries::load(workspace_root)?;
     let contract_count = regs.contracts.iter_contracts().count();
 
-    // 3. Configure runtime with zero-custody strict defaults + chain-appropriate base denomination
-    //    (per-request endpoints in `hpm-api` always select chain-specific canonical USDC when
-    //    `base_currency` is omitted, never forcing Base USDC onto Mainnet requests).
-    let default_chain =
-        default_runtime_chain_for_serve(args.rpc_mainnet.as_deref(), args.rpc_base.as_deref());
-    let resolved_base = resolve_base_currency(base_currency_raw, default_chain)?;
-    let rt_cfg = RuntimeConfig::strict_defaults(resolved_base.asset_id)?;
+    // 5. Wire runtime with zero-custody strict defaults and durable stores.
     let mut runtime =
         HpmRuntime::new(rt_cfg, Arc::clone(&regs.contracts)).with_erpc(managed_rpc.client());
 
@@ -141,9 +155,13 @@ const fn default_runtime_chain_for_serve(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use hpm_domain::{AssetId, Chain};
 
-    use super::default_runtime_chain_for_serve;
+    use super::{ServeArgs, default_runtime_chain_for_serve, run};
+    use crate::error::CliError;
+    use crate::output::{CliTheme, ColorMode, TerminalStyle};
     use crate::workspace::{BASE_USDC, MAINNET_USDC, resolve_base_currency};
 
     #[test]
@@ -171,6 +189,99 @@ mod tests {
             return Err(format!(
                 "base serve must default to Base USDC, got {:?}",
                 base_usdc.asset_id
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_fails_fast_on_invalid_base_currency_without_loading_workspace()
+    -> Result<(), String> {
+        let empty_root = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let data_dir = empty_root.path().join("data");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+
+        // 1. Default eRPC + invalid base currency fails with Usage before reading workspace manifests
+        //    or creating durable stores.
+        let args = ServeArgs {
+            bind,
+            rpc_mainnet: None,
+            rpc_base: None,
+            cors_origins: Vec::new(),
+        };
+        let err = run(
+            &args,
+            Some(empty_root.path()),
+            &data_dir,
+            "http://127.0.0.1:4000",
+            "BOGUS",
+            style,
+        )
+        .await
+        .err()
+        .ok_or_else(|| String::from("expected Usage error for BOGUS base currency"))?;
+        if !matches!(err, CliError::Usage { ref detail } if detail.contains("unsupported base currency"))
+        {
+            return Err(format!(
+                "expected CliError::Usage mentioning unsupported base currency, got {err:?}"
+            ));
+        }
+        if data_dir.exists() {
+            return Err(String::from(
+                "fail-fast invalid --base-currency must not create data_dir or redb files",
+            ));
+        }
+
+        // 2. Public RPC + invalid base currency fails fast with Usage without spawning relays or
+        //    loading workspace manifests.
+        let pub_args = ServeArgs {
+            bind,
+            rpc_mainnet: Some(String::from("https://ethereum-rpc.publicnode.com")),
+            rpc_base: None,
+            cors_origins: Vec::new(),
+        };
+        let pub_err = run(
+            &pub_args,
+            Some(empty_root.path()),
+            &data_dir,
+            "http://127.0.0.1:4000",
+            "BOGUS",
+            style,
+        )
+        .await
+        .err()
+        .ok_or_else(|| String::from("expected Usage error for public RPC + BOGUS base currency"))?;
+        if !matches!(pub_err, CliError::Usage { ref detail } if detail.contains("unsupported base currency"))
+        {
+            return Err(format!(
+                "expected CliError::Usage mentioning unsupported base currency, got {pub_err:?}"
+            ));
+        }
+
+        // 3. INV-CLI-04 banned RPC vendor still takes precedence (exit 5 RpcOrIndex) even when
+        //    --base-currency is also invalid.
+        let banned_args = ServeArgs {
+            bind,
+            rpc_mainnet: Some(String::from("https://etherscan.example/api")),
+            rpc_base: None,
+            cors_origins: Vec::new(),
+        };
+        let banned_err = run(
+            &banned_args,
+            Some(empty_root.path()),
+            &data_dir,
+            "http://127.0.0.1:4000",
+            "BOGUS",
+            style,
+        )
+        .await
+        .err()
+        .ok_or_else(|| String::from("expected RpcOrIndex error for banned vendor"))?;
+        if !matches!(banned_err, CliError::RpcOrIndex { ref detail } if detail.contains("INV-CLI-04"))
+        {
+            return Err(format!(
+                "expected INV-CLI-04 RpcOrIndex precedence, got {banned_err:?}"
             ));
         }
         Ok(())

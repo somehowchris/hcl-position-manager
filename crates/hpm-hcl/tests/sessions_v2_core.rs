@@ -83,15 +83,36 @@ fn registry() -> &'static ContractRegistry {
     REG.get_or_init(|| {
         const USED_IDS: &[&str] = &["aave_v3_pool_eth", "aave_v3_pool_base"];
         let contracts = repo_root().join("contracts");
-        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
-            .expect("read contracts/manifest.toml");
-        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        let raw = std::fs::read_to_string(contracts.join("manifest.json"))
+            .expect("read contracts/manifest.json");
+        let mut manifest = ManifestFile::from_json_str(&raw).expect("parse manifest.json");
         manifest
             .contracts
             .retain(|c| USED_IDS.contains(&c.id.as_str()));
         ContractRegistry::from_manifest(&contracts, &manifest)
             .expect("filtered canonical contracts registry")
     })
+}
+
+fn cached_abi_meta(rel_path: &str) -> (String, usize) {
+    let raw = std::fs::read_to_string(repo_root().join("contracts").join(rel_path))
+        .expect("read canonical ABI file");
+    let sha = hex::encode(Sha256::digest(raw.as_bytes()));
+    let entries = serde_json::from_str::<serde_json::Value>(&raw)
+        .expect("parse canonical ABI JSON")
+        .as_array()
+        .map_or(0, Vec::len);
+    (sha, entries)
+}
+
+fn erc20_abi_meta() -> &'static (String, usize) {
+    static META: OnceLock<(String, usize)> = OnceLock::new();
+    META.get_or_init(|| cached_abi_meta("abis/standards/ERC20.json"))
+}
+
+fn aave_pool_abi_meta() -> &'static (String, usize) {
+    static META: OnceLock<(String, usize)> = OnceLock::new();
+    META.get_or_init(|| cached_abi_meta("abis/aave/AaveV3Pool.json"))
 }
 
 fn sha_pin(text: &str) -> String {
@@ -218,32 +239,12 @@ fn offline_aave_fixture() -> &'static OfflineAaveFixture {
     static FIXTURE: OnceLock<OfflineAaveFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let root = repo_root();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let aave_abi = std::fs::read_to_string(root.join("contracts/abis/aave/AaveV3Pool.json"))
-            .expect("AaveV3Pool abi");
-        let erc20_abi = std::fs::read_to_string(root.join("contracts/abis/standards/ERC20.json"))
-            .expect("ERC20 abi");
-        std::fs::create_dir_all(tmp.path().join("abis/aave")).expect("mkdir aave");
-        std::fs::create_dir_all(tmp.path().join("abis/standards")).expect("mkdir standards");
-        std::fs::write(tmp.path().join("abis/aave/AaveV3Pool.json"), &aave_abi)
-            .expect("write aave abi");
-        std::fs::write(tmp.path().join("abis/standards/ERC20.json"), &erc20_abi)
-            .expect("write erc20 abi");
-
-        let aave_abi_sha = hex::encode(Sha256::digest(aave_abi.as_bytes()));
-        let aave_abi_entries = serde_json::from_str::<serde_json::Value>(&aave_abi)
-            .expect("parse aave abi")
-            .as_array()
-            .map_or(0, Vec::len);
-        let erc20_abi_sha = hex::encode(Sha256::digest(erc20_abi.as_bytes()));
-        let erc20_abi_entries = serde_json::from_str::<serde_json::Value>(&erc20_abi)
-            .expect("parse erc20 abi")
-            .as_array()
-            .map_or(0, Vec::len);
+        let (aave_abi_sha, aave_abi_entries) = aave_pool_abi_meta();
+        let (erc20_abi_sha, erc20_abi_entries) = erc20_abi_meta();
 
         let proxy_hash = keccak256(AAVE_POOL_PROXY_CODE);
         let impl_hash = keccak256(AAVE_POOL_IMPL_CODE);
-        let manifest = format!(
+        let manifest_toml = format!(
             r#"
 schema_version = "1.0.0"
 hash_algorithm = "sha256"
@@ -303,8 +304,10 @@ verified_rpc = "http://127.0.0.1:8545"
 source_repo = "aave/aave-v3-core"
 "#
         );
-        std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
-        let registry = ContractRegistry::load_from_dir(tmp.path()).expect("offline aave registry");
+        let manifest =
+            ManifestFile::from_toml_str(&manifest_toml).expect("parse offline aave manifest");
+        let registry = ContractRegistry::from_manifest(&root.join("contracts"), &manifest)
+            .expect("offline aave registry");
 
         let shipped_provider = std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl"))
             .expect("aave provider");
@@ -327,22 +330,26 @@ source_repo = "aave/aave-v3-core"
     })
 }
 
-fn compile_aave_example01() -> CompiledStrategy {
-    let fixture = offline_aave_fixture();
-    let root = repo_root();
-    let shipped_provider =
-        std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl")).expect("aave");
-    let shipped_pin = sha_pin(&shipped_provider);
-    let strategy_src =
-        std::fs::read_to_string(root.join("crates/hpm-hcl/tests/fixtures/v2/01-aave-supply.hcl"))
-            .expect("01-aave-supply")
-            .replace(&shipped_pin, &fixture.provider_pin);
-    let mut modules = BTreeMap::new();
-    modules.insert(
-        "protocols/aave_v3/provider.hcl".to_owned(),
-        fixture.provider_src.clone(),
-    );
-    compile_v2_strategy(&strategy_src, modules, &fixture.registry)
+fn compile_aave_example01() -> &'static CompiledStrategy {
+    static STRATEGY: OnceLock<CompiledStrategy> = OnceLock::new();
+    STRATEGY.get_or_init(|| {
+        let fixture = offline_aave_fixture();
+        let root = repo_root();
+        let shipped_provider =
+            std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl")).expect("aave");
+        let shipped_pin = sha_pin(&shipped_provider);
+        let strategy_src = std::fs::read_to_string(
+            root.join("crates/hpm-hcl/tests/fixtures/v2/01-aave-supply.hcl"),
+        )
+        .expect("01-aave-supply")
+        .replace(&shipped_pin, &fixture.provider_pin);
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            "protocols/aave_v3/provider.hcl".to_owned(),
+            fixture.provider_src.clone(),
+        );
+        compile_v2_strategy(&strategy_src, modules, &fixture.registry)
+    })
 }
 
 fn compile_shipped_aave_example01() -> CompiledStrategy {
@@ -561,7 +568,7 @@ fn drive_aave_observe(
 fn aave_v3_observation_session_follows_dag_pins_and_tail_balances() {
     let strategy = compile_aave_example01();
     let (parts, batch_count) = drive_aave_observe(
-        &strategy,
+        strategy,
         U256::from(10_000_000_000_u64),
         U256::ZERO,
         CLEAN_RUNTIME_CODE,
@@ -622,7 +629,7 @@ fn failed_code_pin_propagates_codepin_and_changes_observed_digest() {
 
     // 1. Empty code at aTokenAddress fails `attested_by` code pin -> Unavailable(CodePin).
     let (pin_failed_parts, _) =
-        drive_aave_observe(&strategy, U256::from(10_000_000_000_u64), U256::ZERO, &[]);
+        drive_aave_observe(strategy, U256::from(10_000_000_000_u64), U256::ZERO, &[]);
     let res = pin_failed_parts.resources.get(&addr).expect("res");
     assert_eq!(
         res.present,
@@ -637,7 +644,7 @@ fn failed_code_pin_propagates_codepin_and_changes_observed_digest() {
     let blocks = BTreeMap::from([(Chain::Base, base_block())]);
     let snapshot = StateSnapshot::default();
     let mut revert_session =
-        ObservationSession::new(&strategy, &snapshot, &blocks).expect("session");
+        ObservationSession::new(strategy, &snapshot, &blocks).expect("session");
     while let Some(batch) = revert_session.next_batch() {
         let results = batch
             .calls
@@ -679,26 +686,15 @@ fn failed_code_pin_propagates_codepin_and_changes_observed_digest() {
 
 #[test]
 fn clone_of_pin_fetches_both_target_and_impl_code_in_same_layer_and_checks_impl_manifest() {
-    // Use real `weth_base` from contracts/manifest.toml? No, we need the exact preimage bytes for
-    // the manifest codehash in our offline test, so build a tiny temporary contracts dir containing
-    // one manifest contract whose `codehash = keccak256(CLEAN_RUNTIME_CODE)`!
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let abi_src = std::fs::read_to_string(repo_root().join("contracts/abis/standards/ERC20.json"))
-        .expect("ERC20 abi");
-    let abis_dir = tmp.path().join("abis/standards");
-    std::fs::create_dir_all(&abis_dir).expect("mkdir");
-    std::fs::write(abis_dir.join("ERC20.json"), &abi_src).expect("write abi");
-    let abi_sha = hex::encode(Sha256::digest(abi_src.as_bytes()));
-    let abi_entries = serde_json::from_str::<serde_json::Value>(&abi_src)
-        .expect("parse abi json")
-        .as_array()
-        .map_or(0, Vec::len);
+    // Build an in-memory manifest referencing canonical `ERC20.json` whose
+    // `codehash = keccak256(CLEAN_RUNTIME_CODE)` directly against `contracts/`.
+    let (abi_sha, abi_entries) = erc20_abi_meta();
     let impl_code = CLEAN_RUNTIME_CODE;
     let impl_codehash = keccak256(impl_code);
     let impl_addr = address!("0x6666666666666666666666666666666666666666");
     let clone_addr = address!("0x7777777777777777777777777777777777777777");
 
-    let manifest = format!(
+    let manifest_toml = format!(
         r#"
 schema_version = "1.0.0"
 hash_algorithm = "sha256"
@@ -734,8 +730,9 @@ verified_rpc = "http://127.0.0.1:8545"
 source_repo = "test/clone-fixture"
 "#
     );
-    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
-    let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load temp registry");
+    let manifest = ManifestFile::from_toml_str(&manifest_toml).expect("parse clone manifest");
+    let reg = ContractRegistry::from_manifest(&repo_root().join("contracts"), &manifest)
+        .expect("load clone registry");
 
     let provider_src = format!(
         r#"
@@ -999,7 +996,7 @@ fn erc721_custody_probes_scan_logs_and_recheck_operators() {
         ..StateSnapshot::default()
     };
     let blocks = BTreeMap::from([(Chain::Base, base_block())]);
-    let mut sess = ObservationSession::new(&strategy, &snapshot, &blocks).expect("session");
+    let mut sess = ObservationSession::new(strategy, &snapshot, &blocks).expect("session");
 
     while let Some(batch) = sess.next_batch() {
         let results = batch
@@ -1069,7 +1066,7 @@ fn aave_v3_resolve_no_debt_bucket_and_bind_exact_calldata() {
 
     // 1. Debt > 0 blocks `decrease` via early precondition `no_debt`.
     let (parts_debt, _) = drive_aave_observe(
-        &strategy,
+        strategy,
         U256::from(10_000_000_000_u64),
         U256::from(500_u64),
         CLEAN_RUNTIME_CODE,
@@ -1098,7 +1095,7 @@ fn aave_v3_resolve_no_debt_bucket_and_bind_exact_calldata() {
             quantity: RequestQuantity::Bucket(bucket_id),
         },
     ];
-    let mut debt_resolver = TransitionResolver::new(&strategy, &obs_debt, reqs, 1_750_000_600);
+    let mut debt_resolver = TransitionResolver::new(strategy, &obs_debt, reqs, 1_750_000_600);
     assert!(debt_resolver.next_batch().is_none());
     let resolved = debt_resolver.finish();
     assert_eq!(resolved.len(), 2);
@@ -1125,7 +1122,7 @@ fn aave_v3_resolve_no_debt_bucket_and_bind_exact_calldata() {
 
     // 2. Zero debt: resolve & bind `create` (`supply`), `decrease` (`withdraw`), and `destroy` (`withdraw(max)`).
     let (parts_ok, _) = drive_aave_observe(
-        &strategy,
+        strategy,
         U256::from(10_000_000_000_u64),
         U256::ZERO,
         CLEAN_RUNTIME_CODE,
@@ -1153,7 +1150,7 @@ fn aave_v3_resolve_no_debt_bucket_and_bind_exact_calldata() {
             quantity: RequestQuantity::None,
         },
     ];
-    let mut ok_resolver = TransitionResolver::new(&strategy, &obs_ok, reqs_ok, 1_750_000_600);
+    let mut ok_resolver = TransitionResolver::new(strategy, &obs_ok, reqs_ok, 1_750_000_600);
     assert!(ok_resolver.next_batch().is_none());
     let mut resolved_ok: Vec<_> = ok_resolver
         .finish()
@@ -1222,7 +1219,7 @@ fn aave_v3_resolve_no_debt_bucket_and_bind_exact_calldata() {
         swap_groups: Vec::new(),
     };
 
-    let mut binder = CallBinder::new(&strategy, &obs_ok, &set, &round, 1_750_000_600);
+    let mut binder = CallBinder::new(strategy, &obs_ok, &set, &round, 1_750_000_600);
     assert!(binder.next_batch().is_none());
     let bound = binder.finish().expect("bind ok");
     assert_eq!(bound.blocked, Vec::new());
@@ -1733,7 +1730,7 @@ position "p" {{
 
 #[test]
 fn missing_mandate_fails_closed_with_e5050_across_all_sessions() {
-    let mut strategy = compile_aave_example01();
+    let mut strategy = compile_aave_example01().clone();
     strategy.desired.mandates.clear();
 
     let blocks = BTreeMap::from([(Chain::Base, base_block())]);
@@ -1984,17 +1981,21 @@ proptest! {
         seed in any::<u64>(),
         dup_mask in any::<u8>(),
     ) {
+        static CANONICAL: OnceLock<ObservationParts> = OnceLock::new();
         let strategy = compile_aave_example01();
-        let (canonical, _) = drive_aave_observe(
-            &strategy,
-            U256::from(12_345_678_u64),
-            U256::ZERO,
-            CLEAN_RUNTIME_CODE,
-        );
+        let canonical = CANONICAL.get_or_init(|| {
+            drive_aave_observe(
+                strategy,
+                U256::from(12_345_678_u64),
+                U256::ZERO,
+                CLEAN_RUNTIME_CODE,
+            )
+            .0
+        });
 
         let blocks = BTreeMap::from([(Chain::Base, base_block())]);
         let snap = StateSnapshot::default();
-        let mut sess = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+        let mut sess = ObservationSession::new(strategy, &snap, &blocks).expect("session");
         let mut state = seed;
 
         while let Some(batch) = sess.next_batch() {
@@ -2033,7 +2034,7 @@ proptest! {
         }
 
         let observed = sess.finish().expect("finish");
-        prop_assert_eq!(observed, canonical);
+        prop_assert_eq!(&observed, canonical);
     }
 }
 
@@ -2042,7 +2043,7 @@ fn conflicting_duplicate_read_results_fail_closed_with_e6100() {
     let strategy = compile_aave_example01();
     let blocks = BTreeMap::from([(Chain::Base, base_block())]);
     let snap = StateSnapshot::default();
-    let mut sess = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut sess = ObservationSession::new(strategy, &snap, &blocks).expect("session");
     let batch = sess.next_batch().expect("batch 1");
     let first_id: ReadCallId = batch.calls[0].id;
     let mut results: Vec<ReadResult> = batch
@@ -2073,19 +2074,9 @@ fn build_single_erc20_registry(
     addr: Address,
     impl_code: &[u8],
 ) -> ContractRegistry {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let abi_src = std::fs::read_to_string(repo_root().join("contracts/abis/standards/ERC20.json"))
-        .expect("ERC20 abi");
-    let abis_dir = tmp.path().join("abis/standards");
-    std::fs::create_dir_all(&abis_dir).expect("mkdir");
-    std::fs::write(abis_dir.join("ERC20.json"), &abi_src).expect("write abi");
-    let abi_sha = hex::encode(Sha256::digest(abi_src.as_bytes()));
-    let abi_entries = serde_json::from_str::<serde_json::Value>(&abi_src)
-        .expect("parse abi")
-        .as_array()
-        .map_or(0, Vec::len);
+    let (abi_sha, abi_entries) = erc20_abi_meta();
     let codehash = keccak256(impl_code);
-    let manifest = format!(
+    let manifest_toml = format!(
         r#"
 schema_version = "1.0.0"
 hash_algorithm = "sha256"
@@ -2121,8 +2112,9 @@ verified_rpc = "http://127.0.0.1:8545"
 source_repo = "test/w5-fixture"
 "#
     );
-    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
-    ContractRegistry::load_from_dir(tmp.path()).expect("load w5 temp registry")
+    let manifest = ManifestFile::from_toml_str(&manifest_toml).expect("parse w5 manifest");
+    ContractRegistry::from_manifest(&repo_root().join("contracts"), &manifest)
+        .expect("load w5 registry")
 }
 
 #[test]
@@ -2505,7 +2497,7 @@ fn static_provider_read_verifies_live_code_and_proxy_impl_before_attestation() {
     // 1. Mutated EIP-1967 proxy implementation: proxy bytecode & slot look valid and pool
     //    returns an attacker aToken, BUT impl bytecode disagrees with manifest -> MUST fail
     //    attestation and NEVER treat pool return as PinnedRead or call attacker_atoken!
-    let mut sess_bad_impl = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut sess_bad_impl = ObservationSession::new(strategy, &snap, &blocks).expect("session");
     let mut queried_attacker = false;
     while let Some(batch) = sess_bad_impl.next_batch() {
         let results = batch
@@ -2573,7 +2565,7 @@ fn static_provider_read_verifies_live_code_and_proxy_impl_before_attestation() {
 
     // 2. Mutated proxy bytecode at AAVE_POOL_BASE -> fails immediately in Layer 1 without
     //    fetching impl code or attesting aToken.
-    let mut sess_bad_proxy = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut sess_bad_proxy = ObservationSession::new(strategy, &snap, &blocks).expect("session");
     let mut fetched_impl_code = false;
     while let Some(batch) = sess_bad_proxy.next_batch() {
         let results = batch
@@ -2618,7 +2610,7 @@ fn static_provider_read_verifies_live_code_and_proxy_impl_before_attestation() {
     );
 
     // 3. Zero EIP-1967 implementation storage slot -> fails closed with Unavailable(CodePin).
-    let mut sess_zero_slot = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut sess_zero_slot = ObservationSession::new(strategy, &snap, &blocks).expect("session");
     while let Some(batch) = sess_zero_slot.next_batch() {
         let results = batch
             .calls
@@ -3320,15 +3312,7 @@ fn build_beacon_registry_and_strategy(
     impl_code: &[u8],
 ) -> CompiledStrategy {
     let root = repo_root();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let abis_dir = tmp.path().join("abis/standards");
-    std::fs::create_dir_all(&abis_dir).expect("mkdir abis");
-    let erc20_src = std::fs::read(root.join("contracts/abis/standards/ERC20.json")).expect("erc20");
-    std::fs::write(abis_dir.join("ERC20.json"), &erc20_src).expect("write erc20");
-    let erc20_sha = hex::encode(Sha256::digest(&erc20_src));
-    let erc20_entries = serde_json::from_slice::<Vec<serde_json::Value>>(&erc20_src)
-        .expect("json")
-        .len();
+    let (erc20_sha, erc20_entries) = erc20_abi_meta();
 
     let proxy_hash = keccak256(proxy_code);
     let impl_hash = keccak256(impl_code);
@@ -3339,7 +3323,7 @@ fn build_beacon_registry_and_strategy(
         ),
         None => String::new(),
     };
-    let manifest = format!(
+    let manifest_toml = format!(
         r#"schema_version = "1.0.0"
 hash_algorithm = "sha256"
 codehash_algorithm = "keccak256"
@@ -3376,8 +3360,9 @@ verified_rpc = "http://127.0.0.1:8545"
 source_repo = "test/beacon"
 "#
     );
-    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
-    let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load beacon registry");
+    let manifest = ManifestFile::from_toml_str(&manifest_toml).expect("parse beacon manifest");
+    let reg = ContractRegistry::from_manifest(&root.join("contracts"), &manifest)
+        .expect("load beacon registry");
 
     let provider_src = format!(
         r#"protocol "w6_beacon" {{
@@ -3587,8 +3572,7 @@ fn p0_2_beacon_proxy_pin_rejects_rogue_tampered_and_unpinned_beacons() {
 fn p0_3_deserialized_legacy_manifest_identity_lacking_proxy_evidence_fails_closed() {
     // Part 1: EIP-1967 proxy (`aave_v3_pool_base`)
     let strategy = compile_aave_example01();
-    let (fresh_parts, _) =
-        drive_aave_observe(&strategy, U256::ZERO, U256::ZERO, CLEAN_RUNTIME_CODE);
+    let (fresh_parts, _) = drive_aave_observe(strategy, U256::ZERO, U256::ZERO, CLEAN_RUNTIME_CODE);
     let fresh_obs = parts_to_observed_state(fresh_parts, base_block());
 
     // Fresh observation records full SingleImpl proxy verification evidence.
@@ -3636,7 +3620,7 @@ fn p0_3_deserialized_legacy_manifest_identity_lacking_proxy_evidence_fails_close
         reason: ChangeReason::Create,
         quantity: RequestQuantity::Delta(U256::from(5_000_000_000_u64)),
     };
-    let mut resolver = TransitionResolver::new(&strategy, &legacy_obs, vec![req], 1_750_000_600);
+    let mut resolver = TransitionResolver::new(strategy, &legacy_obs, vec![req], 1_750_000_600);
     assert!(resolver.next_batch().is_none());
     let tr = resolver.finish().pop().expect("one").expect("resolved");
     let set = IntentSet {
@@ -3657,7 +3641,7 @@ fn p0_3_deserialized_legacy_manifest_identity_lacking_proxy_evidence_fails_close
     };
 
     // CallBinder MUST reject the legacy `proxy: None` entry and demand live proxy verification!
-    let mut binder_tampered = CallBinder::new(&strategy, &legacy_obs, &set, &round, 1_750_000_600);
+    let mut binder_tampered = CallBinder::new(strategy, &legacy_obs, &set, &round, 1_750_000_600);
     let batch1 = binder_tampered
         .next_batch()
         .expect("legacy Manifest without proxy evidence must trigger live proxy verification");

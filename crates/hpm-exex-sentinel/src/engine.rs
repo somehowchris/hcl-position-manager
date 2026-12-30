@@ -51,13 +51,15 @@ use crate::optimizer::{
 };
 use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, ProtectPolicySpec};
 use crate::prefilter::{
-    CandidateTxSummary, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
+    CandidateTxSummary, DirectHitReason, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT,
+    WatchlistRegistry, WrapperEscalationReason,
 };
 use crate::simulator::{
-    CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
-    SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
+    CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, CowDeltaDigestAcc,
+    FiredTrigger, MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
+    SharedMempoolOverlay, SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
     clear_warm_tls_session_for_engine, evaluate_risk_signal, simulate_counterfactual_tx_warm_tls,
+    tx_hashes_fingerprint,
 };
 
 static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -365,6 +367,8 @@ pub struct SentinelEngine {
     overlay: StateOverlayStack,
     warm_canonical_arc: Arc<CanonicalStateReader>,
     warm_overlay_reader: Arc<SharedOverlayReader>,
+    overlay_swap_sentinel: Arc<SharedOverlayReader>,
+    mempool_digest_acc: Option<CowDeltaDigestAcc>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -439,6 +443,11 @@ impl SentinelEngine {
             &overlay,
             Arc::clone(&warm_canonical_arc),
         ));
+        let overlay_swap_sentinel = Arc::new(SharedOverlayReader::canonical_only(
+            pin,
+            Arc::clone(&warm_canonical_arc),
+        ));
+        let mempool_digest_acc = overlay.mempool.as_ref().map(CowDeltaDigestAcc::from_delta);
         let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
@@ -447,6 +456,8 @@ impl SentinelEngine {
             overlay,
             warm_canonical_arc,
             warm_overlay_reader,
+            overlay_swap_sentinel,
+            mempool_digest_acc,
             state_store,
             policy,
             policy_id,
@@ -514,30 +525,110 @@ impl SentinelEngine {
     }
 
     /// Merges a pre-computed Layer-2 pending mempool [`CoWStateDelta`] onto the active overlay
-    /// stack and atomically refreshes the shared overlay reader and warm simulation caches.
+    /// stack and atomically refreshes the shared overlay reader and warm simulation caches in
+    /// `O(|delta|)` without cloning or re-hashing Layer-1 `preconf` or prior cumulative Layer-2
+    /// state.
     pub fn apply_pending_mempool_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
+        // 1. Update additive L2 content digest accumulator against pre-merge state in `O(|delta|)`.
+        match (
+            self.overlay.mempool.as_ref(),
+            self.mempool_digest_acc.as_mut(),
+        ) {
+            (Some(existing), Some(acc)) => acc.apply_incoming(existing, &delta),
+            (Some(existing), None) => {
+                let mut acc = CowDeltaDigestAcc::from_delta(existing);
+                acc.apply_incoming(existing, &delta);
+                self.mempool_digest_acc = Some(acc);
+            }
+            (None, _) => {
+                self.mempool_digest_acc = Some(CowDeltaDigestAcc::from_delta(&delta));
+            }
+        }
+
+        // 2. Reuse L1 `preconf` in `O(1)` and advance L2 mempool storage in `O(|delta|)` BEFORE
+        //    moving `delta` into `self.overlay`. Temporarily swap the private sentinel into
+        //    `self.warm_overlay_reader` with zero allocation so `Arc::try_unwrap` succeeds
+        //    whenever no external worker holds an older snapshot.
+        let prev_reader = core::mem::replace(
+            &mut self.warm_overlay_reader,
+            Arc::clone(&self.overlay_swap_sentinel),
+        );
+        let prev_identity = prev_reader.identity();
+        let (preconf_arc, mempool_step) =
+            SharedOverlayReader::advance_mempool_layer(prev_reader, &delta);
+
+        // 3. Move `delta` into `self.overlay` (`O(|delta|)` `merge_owned`).
         self.overlay.apply_pending_delta(tx_hash, delta);
-        self.refresh_overlay_state();
+
+        // 4. Finalize exact bit-identical 3-layer identity and publish a fresh `Arc` revision so
+        //    `WARM_TLS_SIM_SESSION` and off-reactor workers immediately observe the new snapshot.
+        let mempool_digest = self
+            .overlay
+            .mempool
+            .as_ref()
+            .zip(self.mempool_digest_acc)
+            .map(|(merged, acc)| acc.finalize(merged));
+        let next_mempool = mempool_step.finish(self.overlay.mempool.as_ref());
+        let identity = OverlayStateIdentity {
+            pin: self.overlay.pin(),
+            preconf_payload_id: self.overlay.active_preconf_payload_id(),
+            preconf_digest: prev_identity.preconf_digest,
+            mempool_txs_digest: tx_hashes_fingerprint(self.overlay.pending_tx_hashes()),
+            mempool_digest,
+        };
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+            &identity,
+            Arc::clone(&self.warm_canonical_arc),
+            preconf_arc,
+            next_mempool,
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     /// Evicts Layer-2 speculative pending mempool overlay state and atomically refreshes the
-    /// shared overlay reader and warm simulation caches.
+    /// shared overlay reader and warm simulation caches in `O(1)` (reusing unchanged Layer-1
+    /// `preconf` via `Arc::clone`).
     pub fn evict_pending_mempool(&mut self) {
         self.overlay.evict_pending_mempool();
-        self.refresh_overlay_state();
+        self.mempool_digest_acc = None;
+        let prev_identity = self.warm_overlay_reader.identity();
+        let preconf_arc = self.warm_overlay_reader.clone_preconf_arc();
+        let identity = OverlayStateIdentity {
+            pin: self.overlay.pin(),
+            preconf_payload_id: self.overlay.active_preconf_payload_id(),
+            preconf_digest: prev_identity.preconf_digest,
+            mempool_txs_digest: None,
+            mempool_digest: None,
+        };
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+            &identity,
+            Arc::clone(&self.warm_canonical_arc),
+            preconf_arc,
+            SharedMempoolOverlay::Empty,
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     /// Clears Layer-1 preconfirmation overlay state, evicts any dependent Layer-2 pending mempool
     /// overlay state derived atop that preconfirmation, and atomically refreshes the shared
-    /// overlay reader and warm simulation caches.
+    /// overlay reader and warm simulation caches in `O(1)`.
     pub fn clear_preconf_overlay(&mut self) {
         self.overlay.clear_preconf();
         self.overlay.evict_pending_mempool();
-        self.refresh_overlay_state();
+        self.mempool_digest_acc = None;
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::canonical_only(
+            self.overlay.pin(),
+            Arc::clone(&self.warm_canonical_arc),
+        ));
+        self.clear_overlay_dependent_caches();
     }
 
     fn refresh_canonical_and_overlay_state(&mut self) {
         self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
+        self.overlay_swap_sentinel = Arc::new(SharedOverlayReader::canonical_only(
+            self.overlay.pin(),
+            Arc::clone(&self.warm_canonical_arc),
+        ));
         self.refresh_overlay_state();
     }
 
@@ -546,6 +637,15 @@ impl SentinelEngine {
             &self.overlay,
             Arc::clone(&self.warm_canonical_arc),
         ));
+        self.mempool_digest_acc = self
+            .overlay
+            .mempool
+            .as_ref()
+            .map(CowDeltaDigestAcc::from_delta);
+        self.clear_overlay_dependent_caches();
+    }
+
+    fn clear_overlay_dependent_caches(&mut self) {
         self.pre_probe_cache.clear();
         self.multi_pos_tx_cache.clear();
         self.mempool_account_meta_cache.clear_accounts(
@@ -1068,7 +1168,37 @@ impl SentinelEngine {
             subblock,
             self.sim_config.memory_limit_bytes,
         )?;
-        self.refresh_overlay_state();
+        // When a contiguous non-initial Flashblock carries 0 txs, Layer-1 `preconf` state is
+        // unchanged and Layer-2 mempool was evicted: reuse `preconf` `Arc` + digest in `O(1)`.
+        if matches!(
+            outcome,
+            PreconfApplyOutcome::Applied {
+                preconf_index,
+                tx_count: 0,
+                ..
+            } if preconf_index > 0
+        ) && self.warm_overlay_reader.has_preconf() == self.overlay.preconf.is_some()
+        {
+            self.mempool_digest_acc = None;
+            let prev_identity = self.warm_overlay_reader.identity();
+            let preconf_arc = self.warm_overlay_reader.clone_preconf_arc();
+            let identity = OverlayStateIdentity {
+                pin: self.overlay.pin(),
+                preconf_payload_id: self.overlay.active_preconf_payload_id(),
+                preconf_digest: prev_identity.preconf_digest,
+                mempool_txs_digest: None,
+                mempool_digest: None,
+            };
+            self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
+                &identity,
+                Arc::clone(&self.warm_canonical_arc),
+                preconf_arc,
+                SharedMempoolOverlay::Empty,
+            ));
+            self.clear_overlay_dependent_caches();
+        } else {
+            self.refresh_overlay_state();
+        }
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -1136,6 +1266,61 @@ impl SentinelEngine {
         meta
     }
 
+    fn screen_unwatched_pending_tx(
+        &mut self,
+        raw: &[u8],
+        from: Address,
+        to: Option<Address>,
+        gas_limit: u64,
+    ) -> PrefilterDecision {
+        // Streaming zero-allocation RLP scan for EIP-2930/1559/4844/7702 access lists & EIP-7702
+        // authorizations. Legacy (`>= 0xc0`), OP deposit (`0x7e`), and empty/unknown bytes carry
+        // neither an access list nor EIP-7702 authorizations, so they skip RLP parsing entirely.
+        let mut has_eip7702_authorizations = false;
+        if let Some(&first) = raw.first()
+            && matches!(first, 0x01..=0x04)
+            && let Some(parsed) = scan_typed_rlp_prefilter_slices(first, raw)
+        {
+            has_eip7702_authorizations = parsed.has_eip7702_authorizations;
+            if !parsed.access_list.is_empty()
+                && let Some(hit) =
+                    match_streaming_access_list(&self.watchlist, parsed.access_list, parsed.input)
+            {
+                return hit;
+            }
+        }
+
+        // Step 5: Unknown-Wrapper Bypass Defense (`SPEC-14 §3.2`, `SENT-004`).
+        if gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
+            return PrefilterDecision::Skip;
+        }
+        let Some(target) = to else {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::ContractCreation,
+            };
+        };
+        if has_eip7702_authorizations {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::Eip7702DelegatedTarget,
+            };
+        }
+        let (target_code_len, target_eip7702) = self.inspect_account_overlay_cached(target);
+        if target_eip7702 || self.inspect_account_overlay_cached(from).1 {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::Eip7702DelegatedTarget,
+            };
+        }
+        if target_code_len > 0
+            && self.fresh_contracts.contains(&target)
+            && !self.watchlist.is_manifest_pinned(target)
+        {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::FreshUnverifiedWrapper,
+            };
+        }
+        PrefilterDecision::Skip
+    }
+
     fn handle_pending_mempool_tx(
         &mut self,
         tx_hash: B256,
@@ -1145,83 +1330,32 @@ impl SentinelEngine {
         to: Option<Address>,
         gas_limit: u64,
     ) -> ChainEventOutcome {
-        // Fast-path zero-alloc, zero-IPC skip for low-gas transactions whose type cannot carry an
-        // EIP-2930 access list (legacy >= 0xc0, OP deposit 0x7e, empty/unknown) when neither `to`
-        // nor `from` is watched. Strictly equivalent to full `WatchlistRegistry::filter_tx`.
-        let to_watched = to.is_some_and(|t| self.watchlist.is_watched_address(t));
-        let from_watched = self.watchlist.is_watched_address(from);
-        if !to_watched
-            && !from_watched
-            && gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT
-            && !raw_eip2718
-                .first()
-                .is_some_and(|&b| matches!(b, 0x01..=0x04))
+        // Steps 1 & 2: Direct watched target / sender checks evaluated ONCE before any RLP
+        // parsing or overlay lookups. Only extract the calldata slice when `to` or `from` hits.
+        let decision = if let Some(target) = to
+            && self.watchlist.is_watched_address(target)
         {
-            return ChainEventOutcome::PendingMempoolScreened {
-                tx_hash,
-                decision: PrefilterDecision::Skip,
-                warning: None,
+            let input = extract_rlp_input_only(raw_eip2718.as_ref());
+            let selector_hit = self.watchlist.matched_critical_selector(input);
+            let reason = if selector_hit.is_some() {
+                DirectHitReason::CriticalSelectorOnWatchedTarget
+            } else {
+                DirectHitReason::WatchedTargetAddress
             };
-        }
-
-        // D2-12: Extract calldata, access list, and EIP-7702 authorization presence on stack.
-        let parsed = extract_mempool_prefilter_features(raw_eip2718.as_ref());
-
-        // Phase 1: Evaluate Steps 1–4 (direct watched target/sender/access-list/slot matches)
-        // BEFORE performing any overlay/MDBX account or bytecode reads.
-        let stage1_summary = CandidateTxSummary {
-            tx_hash,
-            from,
-            to,
-            input: parsed.input,
-            gas_limit: 0,
-            access_list_addresses: &parsed.access_list_addresses,
-            access_list_slots: &parsed.access_list_slots,
-            target_code_len: 0,
-            target_age_blocks: u64::MAX,
-            is_eip7702_delegated: false,
-        };
-        let direct_decision = self.watchlist.filter_tx(&stage1_summary);
-
-        let decision = if !matches!(direct_decision, PrefilterDecision::Skip) {
-            direct_decision
-        } else if gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
-            PrefilterDecision::Skip
+            PrefilterDecision::AdmitDirect {
+                reason,
+                matched_address: Some(target),
+                matched_selector: selector_hit,
+            }
+        } else if self.watchlist.is_watched_address(from) {
+            let input = extract_rlp_input_only(raw_eip2718.as_ref());
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedSenderAddress,
+                matched_address: Some(from),
+                matched_selector: self.watchlist.matched_critical_selector(input),
+            }
         } else {
-            // Phase 2: Step 5 unknown-wrapper / EIP-7702 bypass defense (`gas_limit >= 150_000`).
-            // Skip overlay reads entirely for contract creation (`to.is_none()`) or explicit
-            // EIP-7702 authorization lists, and short-circuit `from` if `to` is already EIP-7702.
-            let (target_code_len, target_eip7702) = if parsed.has_eip7702_authorizations {
-                (0, false)
-            } else {
-                to.map_or((0, false), |addr| self.inspect_account_overlay_cached(addr))
-            };
-            let from_eip7702 =
-                if to.is_none() || parsed.has_eip7702_authorizations || target_eip7702 {
-                    false
-                } else {
-                    self.inspect_account_overlay_cached(from).1
-                };
-            let is_eip7702_delegated =
-                target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
-            let target_age_blocks = if to.is_some_and(|t| self.fresh_contracts.contains(&t)) {
-                0
-            } else {
-                u64::MAX
-            };
-            let summary = CandidateTxSummary {
-                tx_hash,
-                from,
-                to,
-                input: parsed.input,
-                gas_limit,
-                access_list_addresses: &parsed.access_list_addresses,
-                access_list_slots: &parsed.access_list_slots,
-                target_code_len,
-                target_age_blocks,
-                is_eip7702_delegated,
-            };
-            self.watchlist.filter_tx(&summary)
+            self.screen_unwatched_pending_tx(raw_eip2718.as_ref(), from, to, gas_limit)
         };
 
         let warning = match decision {
@@ -1480,8 +1614,13 @@ impl SentinelEngine {
         eval: &CandidateEvalContext<'_>,
     ) -> Box<hpm_exex_core::TierAInferenceRequest> {
         let tx_feats = extract_tx_features_from_input(&eval.tx_input);
-        let (overlay_code, target_eip7702, target_codehash) =
-            load_target_code_from_overlay(&self.overlay, eval.tx_summary.to);
+        let (overlay_code, target_eip7702, target_codehash) = if eval.target_code.is_empty() {
+            load_target_code_from_overlay(&self.overlay, eval.tx_summary.to)
+        } else {
+            let (is_7702, codehash) =
+                inspect_target_eip7702_and_hash(&self.overlay, eval.tx_summary.to);
+            (Vec::new(), is_7702, codehash)
+        };
         let (_, from_eip7702) =
             inspect_target_account_overlay(&self.overlay, Some(eval.tx_summary.from));
 
@@ -2231,11 +2370,10 @@ struct ExtractedTxFeatures<'a> {
     has_eip7702_authorizations: bool,
 }
 
-#[derive(Default)]
-struct MempoolPrefilterFeatures<'a> {
+#[derive(Clone, Copy)]
+struct TypedRlpPrefilterSlices<'a> {
     input: &'a [u8],
-    access_list_addresses: SmallAccessListAddrs,
-    access_list_slots: SmallAccessListSlots,
+    access_list: &'a [u8],
     has_eip7702_authorizations: bool,
 }
 
@@ -2303,66 +2441,182 @@ enum RlpItem<'a> {
     List(&'a [u8]),
 }
 
-fn extract_mempool_prefilter_features(raw: &[u8]) -> MempoolPrefilterFeatures<'_> {
+#[inline]
+fn skip_rlp_item(buf: &[u8]) -> Option<&[u8]> {
+    let (&prefix, rest) = buf.split_first()?;
+    if prefix <= 0x7f {
+        return Some(rest);
+    }
+    if prefix <= 0xb7 {
+        let len = usize::from(prefix.saturating_sub(0x80));
+        return rest.get(len..);
+    }
+    if prefix <= 0xbf {
+        let len_bytes = usize::from(prefix.saturating_sub(0xb7));
+        let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+        let end = len_bytes.checked_add(len)?;
+        return rest.get(end..);
+    }
+    if prefix <= 0xf7 {
+        let len = usize::from(prefix.saturating_sub(0xc0));
+        return rest.get(len..);
+    }
+    let len_bytes = usize::from(prefix.saturating_sub(0xf7));
+    let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+    let end = len_bytes.checked_add(len)?;
+    rest.get(end..)
+}
+
+#[inline]
+fn skip_rlp_items(mut buf: &[u8], count: usize) -> Option<&[u8]> {
+    for _ in 0..count {
+        buf = skip_rlp_item(buf)?;
+    }
+    Some(buf)
+}
+
+fn extract_rlp_input_only(raw: &[u8]) -> &[u8] {
     let Some(&first) = raw.first() else {
-        return MempoolPrefilterFeatures::default();
+        return &[];
     };
-    if first >= 0xc0 {
+    let (payload, skip_count) = if first >= 0xc0 {
         let Some((RlpItem::List(payload), _)) = decode_rlp_item(raw) else {
-            return MempoolPrefilterFeatures::default();
+            return &[];
         };
-        let items = decode_rlp_list_items(payload, 6);
-        return MempoolPrefilterFeatures {
-            input: items.get(5).and_then(rlp_item_bytes).unwrap_or(&[]),
-            ..MempoolPrefilterFeatures::default()
+        (payload, 5usize)
+    } else {
+        let skip_count = match first {
+            0x01 => 6usize,
+            0x02..=0x04 | 0x7e => 7usize,
+            _ => return &[],
         };
+        let Some(body) = raw.get(1..) else {
+            return &[];
+        };
+        let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
+            return &[];
+        };
+        (payload, skip_count)
+    };
+    let Some(at_input) = skip_rlp_items(payload, skip_count) else {
+        return &[];
+    };
+    decode_rlp_item(at_input)
+        .and_then(|(item, _)| rlp_item_bytes(&item))
+        .unwrap_or(&[])
+}
+
+fn scan_typed_rlp_prefilter_slices(first: u8, raw: &[u8]) -> Option<TypedRlpPrefilterSlices<'_>> {
+    let body = raw.get(1..)?;
+    let (RlpItem::List(payload), _) = decode_rlp_item(body)? else {
+        return None;
+    };
+    let skip_before_input = if first == 0x01 { 6usize } else { 7usize };
+    let at_input = skip_rlp_items(payload, skip_before_input)?;
+    let (input_item, after_input) = decode_rlp_item(at_input)?;
+    let input = rlp_item_bytes(&input_item).unwrap_or(&[]);
+    let Some((al_item, after_al)) = decode_rlp_item(after_input) else {
+        return Some(TypedRlpPrefilterSlices {
+            input,
+            access_list: &[],
+            has_eip7702_authorizations: false,
+        });
+    };
+    let access_list = match al_item {
+        RlpItem::List(entries) => entries,
+        RlpItem::Bytes(_) => &[],
+    };
+    let has_eip7702_authorizations = first == 0x04
+        && matches!(
+            decode_rlp_item(after_al),
+            Some((RlpItem::List(auth), _)) if !auth.is_empty()
+        );
+    Some(TypedRlpPrefilterSlices {
+        input,
+        access_list,
+        has_eip7702_authorizations,
+    })
+}
+
+fn match_streaming_access_list(
+    watchlist: &WatchlistRegistry,
+    access_list_entries: &[u8],
+    input: &[u8],
+) -> Option<PrefilterDecision> {
+    // Pass 1 (Step 3): Check access-list addresses in O(1) per entry (skipping each slot list
+    // without decoding any storage keys), preserving strict Step-3-before-Step-4 precedence and
+    // `MAX_EXTRACTED_ACCESS_LIST_ADDRS` truncation semantics.
+    if watchlist.has_watched_addresses() {
+        let mut entries = access_list_entries;
+        let mut addr_count = 0usize;
+        while !entries.is_empty() && addr_count < MAX_EXTRACTED_ACCESS_LIST_ADDRS {
+            let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
+                break;
+            };
+            entries = tail;
+            let Some((RlpItem::Bytes(addr_bytes), _)) = decode_rlp_item(entry_buf) else {
+                continue;
+            };
+            let Ok(addr_arr) = <[u8; 20]>::try_from(addr_bytes) else {
+                continue;
+            };
+            let addr = Address::from(addr_arr);
+            addr_count = addr_count.saturating_add(1);
+            if watchlist.is_watched_address(addr) {
+                return Some(PrefilterDecision::AdmitDirect {
+                    reason: DirectHitReason::WatchedAccessListAddress,
+                    matched_address: Some(addr),
+                    matched_selector: watchlist.matched_critical_selector(input),
+                });
+            }
+        }
     }
 
-    let Some(body) = raw.get(1..) else {
-        return MempoolPrefilterFeatures::default();
-    };
-    let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
-        return MempoolPrefilterFeatures::default();
-    };
-    match first {
-        0x01 => {
-            let items = decode_rlp_list_items(payload, 8);
-            let (addrs, slots) = items.get(7).map_or_else(
-                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
-                decode_rlp_access_list,
-            );
-            MempoolPrefilterFeatures {
-                input: items.get(6).and_then(rlp_item_bytes).unwrap_or(&[]),
-                access_list_addresses: addrs,
-                access_list_slots: slots,
-                has_eip7702_authorizations: false,
+    // Pass 2 (Step 4): Only decode storage slots when the watchlist actively watches storage slots.
+    if watchlist.has_watched_storage_slots() {
+        let mut entries = access_list_entries;
+        let mut addr_count = 0usize;
+        let mut slot_count = 0usize;
+        while !entries.is_empty()
+            && addr_count < MAX_EXTRACTED_ACCESS_LIST_ADDRS
+            && slot_count < MAX_EXTRACTED_ACCESS_LIST_SLOTS
+        {
+            let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
+                break;
+            };
+            entries = tail;
+            let Some((RlpItem::Bytes(addr_bytes), after_addr)) = decode_rlp_item(entry_buf) else {
+                continue;
+            };
+            let Ok(addr_arr) = <[u8; 20]>::try_from(addr_bytes) else {
+                continue;
+            };
+            let addr = Address::from(addr_arr);
+            addr_count = addr_count.saturating_add(1);
+            if let Some((RlpItem::List(mut slot_list), _)) = decode_rlp_item(after_addr) {
+                while !slot_list.is_empty() && slot_count < MAX_EXTRACTED_ACCESS_LIST_SLOTS {
+                    let Some((RlpItem::Bytes(slot_bytes), slot_tail)) = decode_rlp_item(slot_list)
+                    else {
+                        break;
+                    };
+                    slot_list = slot_tail;
+                    if let Ok(slot_arr) = <[u8; 32]>::try_from(slot_bytes) {
+                        slot_count = slot_count.saturating_add(1);
+                        let slot = B256::from(slot_arr);
+                        if watchlist.is_watched_storage_slot(addr, slot) {
+                            return Some(PrefilterDecision::AdmitDirect {
+                                reason: DirectHitReason::WatchedStorageSlot,
+                                matched_address: Some(addr),
+                                matched_selector: watchlist.matched_critical_selector(input),
+                            });
+                        }
+                    }
+                }
             }
         }
-        0x02..=0x04 => {
-            let max_items = if first == 0x04 { 10 } else { 9 };
-            let items = decode_rlp_list_items(payload, max_items);
-            let (addrs, slots) = items.get(8).map_or_else(
-                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
-                decode_rlp_access_list,
-            );
-            let has_eip7702_authorizations = first == 0x04
-                && matches!(items.get(9), Some(RlpItem::List(auth)) if !auth.is_empty());
-            MempoolPrefilterFeatures {
-                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
-                access_list_addresses: addrs,
-                access_list_slots: slots,
-                has_eip7702_authorizations,
-            }
-        }
-        0x7e => {
-            let items = decode_rlp_list_items(payload, 8);
-            MempoolPrefilterFeatures {
-                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
-                ..MempoolPrefilterFeatures::default()
-            }
-        }
-        _ => MempoolPrefilterFeatures::default(),
     }
+
+    None
 }
 
 fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
@@ -2590,6 +2844,29 @@ fn inspect_target_account_overlay(
     let is_eip7702 =
         code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
     (raw.len(), is_eip7702)
+}
+
+fn inspect_target_eip7702_and_hash(
+    overlay: &StateOverlayStack,
+    target: Option<Address>,
+) -> (bool, Option<B256>) {
+    let Some(addr) = target else {
+        return (false, None);
+    };
+    let Ok(Some(acc)) = overlay.basic_account(addr) else {
+        return (false, None);
+    };
+    let code_hash = acc.normalized_code_hash();
+    if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        return (false, None);
+    }
+    let Ok(code) = overlay.code_by_hash(code_hash) else {
+        return (false, Some(code_hash));
+    };
+    let raw = code.original_byte_slice();
+    let is_eip7702 =
+        code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+    (is_eip7702, Some(code_hash))
 }
 
 fn load_target_code_from_overlay(
@@ -3407,17 +3684,30 @@ policy "protect" "onnx_e2e_shield" {{
         let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
         let listener = SecureUdsListener::bind(&onnx_sock, allowlist.clone()).expect("bind onnx");
 
+        // Release the stalled mock sidecar immediately once the engine returns its W9151
+        // degradation instead of burning a fixed 60ms wall-clock sleep.
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_slow_srv = Arc::clone(&release_slow);
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept_verified().await.expect("accept tier b");
-            let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::select! {
+                accepted = listener.accept_verified() => {
+                    let (mut stream, _) = accepted.expect("accept tier b");
+                    let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        release_slow_srv.notified(),
+                    )
+                    .await;
+                }
+                () = release_slow_srv.notified() => {}
+            }
         });
 
         let onnx_client =
             crate::onnx_client::OnnxSidecarClient::new(crate::onnx_client::OnnxClientConfig {
                 socket_path: onnx_sock,
-                tier_a_timeout: Duration::from_millis(15),
-                tier_b_timeout: Duration::from_millis(15),
+                tier_a_timeout: Duration::from_millis(3),
+                tier_b_timeout: Duration::from_millis(3),
                 health_timeout: Duration::from_millis(50),
                 allowed_peer_uids: Some(allowlist),
                 expected_tier_a_sha256: Some([0x11; 32]),
@@ -3448,6 +3738,7 @@ policy "protect" "onnx_e2e_shield" {{
             .evaluate_candidate_tx(&ctx)
             .await
             .expect("degrades safely and dispatches");
+        release_slow.notify_one();
         let warnings = match out {
             CandidateEvalOutcome::DispatchedTier0Webhook { warnings, .. } => Some(warnings),
             _ => None,
@@ -4600,81 +4891,85 @@ policy "protect" "onnx_e2e_shield" {{
         }
     }
 
+    async fn run_reorg_cancel_batch_uds_ipc_case(count: u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x51u8; 32];
+        let now_secs = 1_793_902_100u64;
+
+        let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
+        let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
+        let tip = blocks.last().copied().expect("non-empty");
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_secs(2),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let engine = build_reorg_test_engine(
+            store,
+            tip,
+            "tier2_safe_presigned",
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        );
+
+        let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
+        let server = tokio::spawn(async move {
+            for expected_seq in 1..=count {
+                let (mut stream, _) = listener.accept_verified().await.expect("accept");
+                let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
+                    .await
+                    .expect("read cancel");
+                let cancel: ProtectionIntentCancel = frame.deserialize_payload().expect("decode");
+                assert_eq!(cancel.intent_seq, expected_seq);
+                assert_eq!(cancel.replacement_uuids.len(), 2);
+                let ack = ProtectionIntentAck {
+                    intent_seq: cancel.intent_seq,
+                    chain_id: cancel.chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: "cancelled".to_owned(),
+                };
+                write_hpmx_rkyv(
+                    &mut stream,
+                    GUARDIAN_LANE_INTENT_ACK,
+                    HPMX_FLAG_RESPONSE,
+                    &ack,
+                    MAX_GUARDIAN_FRAME_BYTES,
+                )
+                .await
+                .expect("write ack");
+            }
+        });
+
+        let (cancels, acks) = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs)
+            .await
+            .expect("ipc batch cancel");
+        assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
+        assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
+        for blk in &blocks {
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(blk.hash)
+                    .expect("ipc cleared")
+                    .len(),
+                0
+            );
+        }
+        server.await.expect("server clean");
+    }
+
     #[tokio::test]
     async fn reorg_cancel_batch_uds_ipc_r8_and_r64_preserve_order_and_clear_store() {
-        for count in [8u64, 64u64] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
-            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
-            let secret = vec![0x51u8; 32];
-            let now_secs = 1_793_902_100u64;
-
-            let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
-            let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
-            let tip = blocks.last().copied().expect("non-empty");
-            let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
-                socket_path: sock_path.clone(),
-                hmac_secret: Zeroizing::new(secret),
-                allowed_peer_uids: Some(allowlist.clone()),
-                request_timeout: Duration::from_secs(2),
-                intent_ttl_secs: 10,
-            })
-            .expect("dispatcher");
-            let engine = build_reorg_test_engine(
-                store,
-                tip,
-                "tier2_safe_presigned",
-                GuardianDispatchTransport::AuthenticatedUds(dispatcher),
-            );
-
-            let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
-            let server = tokio::spawn(async move {
-                for expected_seq in 1..=count {
-                    let (mut stream, _) = listener.accept_verified().await.expect("accept");
-                    let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
-                        .await
-                        .expect("read cancel");
-                    let cancel: ProtectionIntentCancel =
-                        frame.deserialize_payload().expect("decode");
-                    assert_eq!(cancel.intent_seq, expected_seq);
-                    assert_eq!(cancel.replacement_uuids.len(), 2);
-                    let ack = ProtectionIntentAck {
-                        intent_seq: cancel.intent_seq,
-                        chain_id: cancel.chain_id,
-                        status: GuardianIntentStatus::Cancelled,
-                        diag_code: None,
-                        tx_hash: None,
-                        detail: "cancelled".to_owned(),
-                    };
-                    write_hpmx_rkyv(
-                        &mut stream,
-                        GUARDIAN_LANE_INTENT_ACK,
-                        HPMX_FLAG_RESPONSE,
-                        &ack,
-                        MAX_GUARDIAN_FRAME_BYTES,
-                    )
-                    .await
-                    .expect("write ack");
-                }
-            });
-
-            let (cancels, acks) = engine
-                .retry_pending_reorg_cancellations(&blocks, now_secs)
-                .await
-                .expect("ipc batch cancel");
-            assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
-            assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
-            for blk in &blocks {
-                assert_eq!(
-                    engine
-                        .pending_reorg_cancellation_uuids(blk.hash)
-                        .expect("ipc cleared")
-                        .len(),
-                    0
-                );
-            }
-            server.await.expect("server clean");
-        }
+        tokio::join!(
+            run_reorg_cancel_batch_uds_ipc_case(8),
+            run_reorg_cancel_batch_uds_ipc_case(64),
+        );
     }
 
     async fn serve_cancel_statuses(
@@ -5582,7 +5877,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_mempool_7702,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -5642,7 +5937,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_b1,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -5704,7 +5999,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_preconf,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -6176,6 +6471,586 @@ policy "protect" "onnx_e2e_shield" {{
                     if payload.unwind_pct_bps == 10_000
             ),
             "expected DispatchedTier0Webhook restoring canonical verdict, got {outcome_canonical:?}"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized 240-step differential parity & snapshot immutability audit across Flat, Layered, Compaction, and Evict paths"
+    )]
+    #[test]
+    fn incremental_overlay_digest_and_reader_randomized_differential_parity() {
+        use hpm_sim::{AccountStorageOverlay, SimAccountInfo, SimBytecode};
+
+        struct SnapshotCheck {
+            reader: Arc<SharedOverlayReader>,
+            identity: OverlayStateIdentity,
+            accounts: Vec<Option<SimAccountInfo>>,
+            storage: Vec<U256>,
+            block_hashes: Vec<B256>,
+        }
+
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1337;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let addrs: Vec<Address> = (0u8..10)
+            .map(|i| Address::repeat_byte(0x10u8.wrapping_add(i)))
+            .collect();
+        let slots: Vec<U256> = (0u64..5).map(U256::from).collect();
+        let codes: Vec<(B256, SimBytecode)> = (0u8..4)
+            .map(|i| {
+                let raw = vec![0x60u8, i.wrapping_add(1), 0x00, 0xfe];
+                let hash = alloy_primitives::keccak256(&raw);
+                let bc = SimBytecode::from_raw_checked(raw.into()).expect("valid bytecode");
+                (hash, bc)
+            })
+            .collect();
+        let block_nums: [u64; 4] = [100, 101, 102, 103];
+
+        let now_secs = 1_793_901_800;
+        let hdr = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 25_000_000,
+            block_hash: B256::repeat_byte(0x71),
+            parent_hash: B256::repeat_byte(0x70),
+            state_root: B256::repeat_byte(0x72),
+            timestamp: now_secs,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x73)),
+        };
+
+        // Seed L0 canonical witness with accounts, storage, contracts, and block hashes.
+        let mut witness = OfflineWitnessSnapshot::pinned_to(hdr);
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            witness.insert_eoa(addr, U256::from(10_000u64.saturating_add(idx_u64)), idx_u64);
+            for (s_idx, &slot) in slots.iter().enumerate() {
+                let s_u64 = u64::try_from(s_idx).unwrap_or(0);
+                witness.insert_storage(
+                    addr,
+                    slot,
+                    U256::from(1_000u64.saturating_add(idx_u64 * 10 + s_u64)),
+                );
+            }
+        }
+        for &bn in &block_nums {
+            witness.insert_block_hash(bn, B256::repeat_byte(u8::try_from(bn & 0xff).unwrap_or(1)));
+        }
+
+        let canonical = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let mut stack = StateOverlayStack::new(
+            OverlayPin::from_block_ref(
+                hdr.to_block_ref(),
+                hdr.base_fee_per_gas,
+                hdr.prevrandao.unwrap_or(B256::ZERO),
+                0,
+            ),
+            canonical,
+        );
+
+        // Seed non-trivial L1 preconf overlay on top of L0.
+        let mut preconf = CoWStateDelta::new();
+        for (idx, &addr) in addrs.iter().take(6).enumerate() {
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            preconf.insert_account(
+                addr,
+                SimAccountInfo::new(
+                    U256::from(50_000u64.saturating_add(idx_u64)),
+                    idx_u64.saturating_add(10),
+                    KECCAK256_EMPTY,
+                    None,
+                ),
+            );
+            for &slot in slots.iter().take(3) {
+                preconf.insert_storage(addr, slot, U256::from(777u64.saturating_add(idx_u64)));
+            }
+        }
+        preconf.insert_block_hash(100, B256::repeat_byte(0xaa));
+        stack.preconf = Some(preconf);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("sentinel.redb")).expect("store");
+        let mut engine = SentinelEngine::new(
+            stack,
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        let capture_state = |reader: &Arc<SharedOverlayReader>| -> SnapshotCheck {
+            let mut accounts = Vec::with_capacity(addrs.len());
+            let mut storage = Vec::with_capacity(addrs.len() * slots.len());
+            for &addr in &addrs {
+                accounts.push(reader.basic_account(addr).expect("basic_account"));
+                for &slot in &slots {
+                    storage.push(reader.storage_at(addr, slot).expect("storage_at"));
+                }
+            }
+            let block_hashes = block_nums
+                .iter()
+                .map(|&bn| reader.block_hash(bn).expect("block_hash"))
+                .collect();
+            SnapshotCheck {
+                identity: reader.identity(),
+                reader: Arc::clone(reader),
+                accounts,
+                storage,
+                block_hashes,
+            }
+        };
+
+        let verify_reader_matches_stack = |engine: &SentinelEngine, step: usize| {
+            let expected_id = OverlayStateIdentity::from_overlay_stack(&engine.overlay);
+            assert_eq!(
+                engine.overlay_identity(),
+                expected_id,
+                "step {step}: incremental OverlayStateIdentity drifted from full scan"
+            );
+            let reader = engine.shared_overlay_reader();
+            assert_eq!(
+                reader.is_canonical_only(),
+                engine.overlay.preconf.is_none() && engine.overlay.mempool.is_none(),
+                "step {step}: is_canonical_only drifted"
+            );
+            for &addr in &addrs {
+                assert_eq!(
+                    reader.basic_account(addr).expect("reader basic_account"),
+                    engine
+                        .overlay
+                        .basic_account(addr)
+                        .expect("stack basic_account"),
+                    "step {step}: basic_account mismatch for {addr}"
+                );
+                for &slot in &slots {
+                    assert_eq!(
+                        reader.storage_at(addr, slot).expect("reader storage_at"),
+                        engine
+                            .overlay
+                            .storage_at(addr, slot)
+                            .expect("stack storage_at"),
+                        "step {step}: storage_at mismatch for ({addr}, {slot})"
+                    );
+                }
+            }
+            for (hash, _) in &codes {
+                assert_eq!(
+                    reader.code_by_hash(*hash).ok().map(|c| c.original_bytes()),
+                    engine
+                        .overlay
+                        .code_by_hash(*hash)
+                        .ok()
+                        .map(|c| c.original_bytes()),
+                    "step {step}: code_by_hash mismatch for {hash}"
+                );
+            }
+            assert_eq!(
+                reader
+                    .code_by_hash(KECCAK256_EMPTY)
+                    .expect("empty code")
+                    .len(),
+                0
+            );
+            assert_eq!(reader.code_by_hash(B256::ZERO).expect("zero code").len(), 0);
+            for &bn in &block_nums {
+                assert_eq!(
+                    reader.block_hash(bn).expect("reader block_hash"),
+                    engine.overlay.block_hash(bn).expect("stack block_hash"),
+                    "step {step}: block_hash mismatch for {bn}"
+                );
+            }
+        };
+
+        let mut retained: Vec<SnapshotCheck> = Vec::new();
+
+        // Explicit adversarial edge sequence first:
+        // 1) Empty delta as first mempool delta (`is_canonical_only` must become false).
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x01), CoWStateDelta::new());
+        verify_reader_matches_stack(&engine, 0);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        // 2) Manual `accounts.insert(addr, None)` WITHOUT `storage[addr].wiped = true`, followed
+        //    by recreating `Some(info)` on the same address while `retained` forces `Layered`!
+        let first_target = *addrs.first().expect("first_target");
+        let second_slot = *slots.get(1).expect("second_slot");
+        let mut del_only = CoWStateDelta::new();
+        del_only.accounts.insert(first_target, None);
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x02), del_only);
+        verify_reader_matches_stack(&engine, 1);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        let mut recreate = CoWStateDelta::new();
+        recreate.insert_account(
+            first_target,
+            SimAccountInfo::new(U256::from(42u64), 9, KECCAK256_EMPTY, None),
+        );
+        recreate.insert_storage(first_target, second_slot, U256::from(999u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0x03), recreate);
+        verify_reader_matches_stack(&engine, 2);
+        retained.push(capture_state(&engine.shared_overlay_reader()));
+
+        // 3) 240 pseudo-random operations covering wipes, empty storage overlays, overwrites,
+        //    multi-compaction retained snapshots (> 16 layers), snapshot drops (fold-back to Flat),
+        //    evict_pending_mempool, and clear_preconf_overlay.
+        for step in 3usize..243 {
+            let op = next_u64() % 100;
+            match op.cmp(&5) {
+                core::cmp::Ordering::Less => {
+                    engine.evict_pending_mempool();
+                }
+                core::cmp::Ordering::Equal => {
+                    engine.clear_preconf_overlay();
+                }
+                core::cmp::Ordering::Greater => {
+                    let mut delta = CoWStateDelta::new();
+                    if op < 12 {
+                        // Explicitly exercise empty delta on Flat & Layered paths.
+                    } else {
+                        let num_mutations = usize::try_from((next_u64() % 5) + 1).unwrap_or(1);
+                        for _ in 0..num_mutations {
+                            let a_idx = usize::try_from(next_u64() % 10).unwrap_or(0);
+                            let addr = *addrs.get(a_idx).expect("addr");
+                            match next_u64() % 9 {
+                                0 => {
+                                    delta.insert_account(
+                                        addr,
+                                        SimAccountInfo::new(
+                                            U256::from(next_u64() % 1_000_000),
+                                            next_u64() % 50,
+                                            KECCAK256_EMPTY,
+                                            None,
+                                        ),
+                                    );
+                                }
+                                1 => {
+                                    delta.delete_account(addr);
+                                }
+                                2 => {
+                                    // Manual account-only deletion without storage wipe.
+                                    delta.accounts.insert(addr, None);
+                                }
+                                3 => {
+                                    let s_idx = usize::try_from(next_u64() % 5).unwrap_or(0);
+                                    let slot = *slots.get(s_idx).expect("slot");
+                                    delta.insert_storage(addr, slot, U256::from(next_u64() % 100));
+                                }
+                                4 => {
+                                    delta.wipe_storage(addr);
+                                }
+                                5 => {
+                                    delta.wipe_storage(addr);
+                                    let s_idx = usize::try_from(next_u64() % 5).unwrap_or(0);
+                                    let slot = *slots.get(s_idx).expect("slot");
+                                    delta.insert_storage(addr, slot, U256::from(next_u64() % 100));
+                                }
+                                6 => {
+                                    // Empty AccountStorageOverlay (`wiped=false, slots={}`).
+                                    let _: &mut AccountStorageOverlay =
+                                        delta.storage.entry(addr).or_default();
+                                }
+                                7 => {
+                                    let c_idx = usize::try_from(next_u64() % 4).unwrap_or(0);
+                                    let (ch, ref bc) = *codes.get(c_idx).expect("code");
+                                    delta.insert_contract(ch, bc.share());
+                                }
+                                _ => {
+                                    let b_idx = usize::try_from(next_u64() % 4).unwrap_or(0);
+                                    let bn = *block_nums.get(b_idx).expect("block_num");
+                                    delta.insert_block_hash(
+                                        bn,
+                                        B256::repeat_byte(
+                                            u8::try_from((next_u64() & 0xfe) | 1).unwrap_or(1),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut tx_bytes = [0u8; 32];
+                    let step_u64 = u64::try_from(step).unwrap_or(0);
+                    tx_bytes[..8].copy_from_slice(&step_u64.to_le_bytes());
+                    engine.apply_pending_mempool_delta(B256::from(tx_bytes), delta);
+                }
+            }
+
+            verify_reader_matches_stack(&engine, step);
+
+            // Retain snapshots heavily between steps 10..70 (crossing 16-entry compaction multiple
+            // times), then release them around step 70 and 150 to exercise sole-owner fold-back.
+            if (10..70).contains(&step) && step % 2 == 0 {
+                retained.push(capture_state(&engine.shared_overlay_reader()));
+            } else if step == 72 || step == 150 {
+                retained.clear();
+            } else if step > 150 && step % 15 == 0 {
+                retained.push(capture_state(&engine.shared_overlay_reader()));
+            }
+
+            // Assert ALL retained historical snapshots remained 100% immutable!
+            for (snap_idx, snap) in retained.iter().enumerate() {
+                assert_eq!(
+                    snap.reader.identity(),
+                    snap.identity,
+                    "step {step} snap {snap_idx}: historical identity mutated"
+                );
+                for (a_i, &addr) in addrs.iter().enumerate() {
+                    assert_eq!(
+                        snap.reader.basic_account(addr).expect("snap basic_account"),
+                        *snap.accounts.get(a_i).expect("snap account"),
+                        "step {step} snap {snap_idx}: historical account mutated for {addr}"
+                    );
+                    for (s_i, &slot) in slots.iter().enumerate() {
+                        assert_eq!(
+                            snap.reader.storage_at(addr, slot).expect("snap storage_at"),
+                            *snap
+                                .storage
+                                .get(a_i * slots.len() + s_i)
+                                .expect("snap storage"),
+                            "step {step} snap {snap_idx}: historical storage mutated"
+                        );
+                    }
+                }
+                for (b_i, &bn) in block_nums.iter().enumerate() {
+                    assert_eq!(
+                        snap.reader.block_hash(bn).expect("snap block_hash"),
+                        *snap.block_hashes.get(b_i).expect("snap block_hash"),
+                        "step {step} snap {snap_idx}: historical block_hash mutated"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies WARM_TLS_SIM_SESSION invalidation across 3 sole-owner in-place mempool advances plus 0-tx Flashblock L1 reuse"
+    )]
+    async fn sole_owner_in_place_mempool_advance_invalidates_warm_tls_and_preconf_zero_tx() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // Apply L1 preconf subblock 0, then verify contiguous empty subblock 1 reuses L1 cleanly.
+        let _ = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x66),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("preconf 0");
+        assert_eq!(
+            engine.overlay_identity(),
+            OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+        );
+
+        // Apply 3 consecutive sole-owner pending mempool deltas (NO external Arc clones held!)
+        // oscillating slot 0 between 750B (NoTrigger) -> 1_100B (Fire) -> 720B (NoTrigger),
+        // verifying WARM_TLS_SIM_SESSION invalidates on EVERY in-place update!
+        let cases = [
+            (0x01u8, 750_000_000_000u64, false),
+            (0x02u8, 1_100_000_000_000u64, true),
+            (0x03u8, 720_000_000_000u64, false),
+        ];
+        for (tag, pre_slot_val, should_fire) in cases {
+            let mut d = CoWStateDelta::new();
+            d.insert_storage(harness.token, U256::ZERO, U256::from(pre_slot_val));
+            engine.apply_pending_mempool_delta(B256::repeat_byte(tag), d);
+            assert_eq!(
+                engine.overlay_identity(),
+                OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+            );
+            let eval = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+            let out = engine
+                .evaluate_candidate_tx(&eval)
+                .await
+                .expect("warm eval");
+            if should_fire {
+                assert!(
+                    matches!(out, CandidateEvalOutcome::DispatchedTier0Webhook { .. }),
+                    "tag {tag}: expected fire, got {out:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        out,
+                        CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                            if sim_result.v_pre_base == U256::from(pre_slot_val / 2)
+                    ),
+                    "tag {tag}: expected NoTriggerFired with exact pre_base, got {out:?}"
+                );
+            }
+        }
+
+        // Contiguous empty Flashblock subblock 1 (`tx_count == 0`): evicts L2, preserves L1.
+        let out_sub1 = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x66),
+                    preconf_index: 1,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(400),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("preconf 1");
+        assert!(matches!(
+            out_sub1,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 1,
+                    tx_count: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+        assert_eq!(
+            engine.overlay_identity(),
+            OverlayStateIdentity::from_overlay_stack(&engine.overlay)
+        );
+        assert!(engine.overlay_identity().mempool_digest.is_none());
+        assert!(engine.overlay_identity().preconf_digest.is_some());
+    }
+
+    #[test]
+    fn streaming_rlp_mempool_prefilter_matches_filter_tx_precedence_across_eip2718_types() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip2930};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_primitives::Signature;
+
+        const CRITICAL_SEL: [u8; 4] = [0x36, 0x59, 0xcf, 0xe6];
+
+        let mut watchlist = WatchlistRegistry::new(Chain::EthereumMainnet);
+        let watched_al_addr = Address::repeat_byte(0x41);
+        let watched_slot_addr = Address::repeat_byte(0x42);
+        let watched_slot_key = B256::repeat_byte(0x77);
+        let watched_target = Address::repeat_byte(0x43);
+        watchlist.watch_pool(watched_al_addr);
+        watchlist.watch_protocol_or_proxy(watched_target);
+        watchlist.watch_storage_slot(watched_slot_addr, watched_slot_key);
+
+        let dummy_sig = Signature::test_signature();
+
+        // 1. Large EIP-1559 tx (>16 slots, spilling SmallVec on legacy path) with slot hit BEFORE
+        //    address hit: Step 3 (WatchedAccessListAddress) MUST win over Step 4 (WatchedStorageSlot)!
+        let mut al_items: Vec<AccessListItem> = vec![AccessListItem {
+            address: watched_slot_addr,
+            storage_keys: (0u8..12)
+                .map(|i| {
+                    if i == 10 {
+                        watched_slot_key
+                    } else {
+                        B256::repeat_byte(i)
+                    }
+                })
+                .collect(),
+        }];
+        al_items.push(AccessListItem {
+            address: watched_al_addr,
+            storage_keys: vec![B256::repeat_byte(0xaa); 6],
+        });
+        let tx_both = TxEip1559 {
+            chain_id: 1,
+            nonce: 1,
+            gas_limit: 210_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x99)),
+            value: U256::ZERO,
+            input: Bytes::from_static(&CRITICAL_SEL),
+            access_list: AccessList(al_items),
+        };
+        let raw_both = Signed::new_unchecked(tx_both, dummy_sig, B256::ZERO).encoded_2718();
+        let slices = scan_typed_rlp_prefilter_slices(0x02, &raw_both).expect("valid eip1559");
+        let decision = match_streaming_access_list(&watchlist, slices.access_list, slices.input)
+            .expect("must match access list");
+        assert_eq!(
+            decision,
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedAccessListAddress,
+                matched_address: Some(watched_al_addr),
+                matched_selector: Some(CRITICAL_SEL),
+            },
+            "Step 3 address hit must strictly precede Step 4 storage-slot hit"
+        );
+
+        // 2. EIP-2930 tx matching ONLY storage slot (no watched address in access list).
+        let tx_slot_only = TxEip2930 {
+            chain_id: 1,
+            nonce: 2,
+            gas_limit: 100_000,
+            gas_price: 2_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x98)),
+            value: U256::ZERO,
+            input: Bytes::from_static(&CRITICAL_SEL),
+            access_list: AccessList(vec![AccessListItem {
+                address: watched_slot_addr,
+                storage_keys: vec![B256::repeat_byte(0x01), watched_slot_key],
+            }]),
+        };
+        let raw_slot = Signed::new_unchecked(tx_slot_only, dummy_sig, B256::ZERO).encoded_2718();
+        let slices_slot = scan_typed_rlp_prefilter_slices(0x01, &raw_slot).expect("valid eip2930");
+        assert_eq!(
+            match_streaming_access_list(&watchlist, slices_slot.access_list, slices_slot.input),
+            Some(PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedStorageSlot,
+                matched_address: Some(watched_slot_addr),
+                matched_selector: Some(CRITICAL_SEL),
+            }),
+            "Step 4 storage slot match must preserve exact address and critical selector"
+        );
+
+        // 3. Direct input extraction parity for EIP-1559 & EIP-2930.
+        assert_eq!(
+            extract_rlp_input_only(&raw_both),
+            &CRITICAL_SEL,
+            "EIP-1559 direct input extraction must match calldata"
+        );
+        assert_eq!(
+            extract_rlp_input_only(&raw_slot),
+            &CRITICAL_SEL,
+            "EIP-2930 direct input extraction must match calldata"
         );
     }
 }

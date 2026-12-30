@@ -4,11 +4,13 @@ Run with: python3 -I scripts/base-anvil/test_verify.py
 """
 
 import base64
+import concurrent.futures as cf
 import contextlib
 import http.server
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import socket
 import socketserver
@@ -23,6 +25,28 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFY_SH = REPO_ROOT / "scripts" / "base-anvil" / "verify.sh"
 TLS_CLIENT_HELLO_PREFIX = bytes([0x16, 0x03])
+_SERVER_POLL_INTERVAL = 0.005
+_PORT_LOCK = threading.Lock()
+_NEXT_PORT = 18762
+_PORT_RANGE_END = 29999
+
+
+def reserve_loopback_port():
+    """Pick an unused non-ephemeral loopback TCP port (18762..29999) so parallel subtests
+    never collide with verify.sh's default port (18760), e2e_fork.sh (18761), or Linux's
+    outbound client ephemeral port range (32768..60999)."""
+    global _NEXT_PORT
+    with _PORT_LOCK:
+        for _ in range(512):
+            candidate = _NEXT_PORT
+            _NEXT_PORT = 18762 if candidate >= _PORT_RANGE_END else candidate + 1
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", candidate))
+                except OSError:
+                    continue
+                return candidate
+    raise RuntimeError("unable to allocate unique non-ephemeral loopback port")
 
 PROXY_ENV_KEYS = (
     "HTTP_PROXY",
@@ -98,6 +122,7 @@ def mock_call_result(to_addr, calldata, fault_mode="ok"):
 class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 class MockRpcServer:
@@ -163,12 +188,19 @@ class MockRpcServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         self._server = ReusableThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            args=(_SERVER_POLL_INTERVAL,),
+            daemon=True,
+        )
 
     def _handle_one(self, req):
         req_id = req.get("id")
@@ -204,32 +236,41 @@ class RawProxyTrap:
         self._sock.bind(("127.0.0.1", 0))
         self.port = self._sock.getsockname()[1]
         self._sock.listen(16)
-        self._sock.settimeout(0.1)
+        self._sock.setblocking(False)
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
         self._stop = threading.Event()
         self.connections = []
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def _loop(self):
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            try:
-                conn.settimeout(1.5)
-                data = conn.recv(4096)
-            except OSError:
-                data = b""
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            with self._lock:
-                self.connections.append(data)
+        sel = selectors.DefaultSelector()
+        sel.register(self._sock, selectors.EVENT_READ, data="accept")
+        sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        try:
+            while not self._stop.is_set():
+                for key, _ in sel.select():
+                    if key.data == "wake":
+                        return
+                    try:
+                        conn, _ = self._sock.accept()
+                    except OSError:
+                        continue
+                    try:
+                        conn.settimeout(1.5)
+                        data = conn.recv(4096)
+                    except OSError:
+                        data = b""
+                    finally:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    with self._lock:
+                        self.connections.append(data)
+        finally:
+            sel.close()
 
     def __enter__(self):
         self._thread.start()
@@ -238,10 +279,15 @@ class RawProxyTrap:
     def __exit__(self, *_exc):
         self._stop.set()
         try:
-            self._sock.close()
+            self._wake_w.sendall(b"x")
         except OSError:
             pass
         self._thread.join(timeout=5)
+        for sock in (self._sock, self._wake_r, self._wake_w):
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def extract_keepalive_pool_class():
@@ -332,6 +378,7 @@ def eval_call(to_addr, data):
 class Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -377,43 +424,52 @@ finally:
         os.symlink(real_cast, cast_path)
     else:
         log_path = str(cast_log) if cast_log else ""
-        cast_script = f"""#!{sys.executable} -I
-import json, sys
+        # Zero-fork pure-bash stub avoids spawning 51 Python interpreters per fallback subtest
+        # while logging exact JSON argument arrays and emitting bit-identical responses and exit codes.
+        escaped_log = log_path.replace("'", "'\\''")
+        cast_script = f"""#!/usr/bin/env bash
+LOG_PATH='{escaped_log}'
+if [ -n "$LOG_PATH" ]; then
+  line="["
+  first=1
+  for a in "$@"; do
+    esc=${{a//\\\\/\\\\\\\\}}
+    esc=${{esc//\\"/\\\\\\"}}
+    if [ "$first" -eq 1 ]; then
+      line="$line\\"$esc\\""
+      first=0
+    else
+      line="$line, \\"$esc\\""
+    fi
+  done
+  printf '%s]\\n' "$line" >> "$LOG_PATH"
+fi
 
-LOG_PATH = {log_path!r}
-args = sys.argv[1:]
-if LOG_PATH:
-    with open(LOG_PATH, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(args) + "\\n")
-
-if not args:
-    sys.exit(2)
-if args[0] == "block-number":
-    print("1000")
-    sys.exit(0)
-if args[0] == "call":
-    addr = args[1]
-    sig = args[2]
-    tag = addr[-4:].lower()
-    if sig == "symbol()(string)":
-        print(json.dumps(f"SYM_{{tag}}"))
-    elif sig == "name()(string)":
-        print(json.dumps(f"Token {{tag}}"))
-    elif sig == "decimals()(uint8)":
-        print("18")
-    elif sig == "totalSupply()(uint256)":
-        print(str(10**18))
-    elif sig == "balanceOf(address)(uint256)":
-        print("42000000")
-    elif sig == "allowance(address,address)(uint256)":
-        print("777")
-    elif sig == "convertToShares(uint256)(uint256)":
-        print("99999999")
-    else:
-        print(f"unknown sig {{sig}}", file=sys.stderr)
-        sys.exit(1)
-    sys.exit(0)
-sys.exit(2)
+[ "$#" -gt 0 ] || exit 2
+case "$1" in
+  block-number)
+    printf '1000\\n'
+    exit 0
+    ;;
+  call)
+    addr=$2
+    sig=$3
+    tag=${{addr: -4}}
+    tag=${{tag,,}}
+    case "$sig" in
+      'symbol()(string)') printf '"SYM_%s"\\n' "$tag" ;;
+      'name()(string)') printf '"Token %s"\\n' "$tag" ;;
+      'decimals()(uint8)') printf '18\\n' ;;
+      'totalSupply()(uint256)') printf '1000000000000000000\\n' ;;
+      'balanceOf(address)(uint256)') printf '42000000\\n' ;;
+      'allowance(address,address)(uint256)') printf '777\\n' ;;
+      'convertToShares(uint256)(uint256)') printf '99999999\\n' ;;
+      *) printf 'unknown sig %s\\n' "$sig" >&2; exit 1 ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 2
 """
         write_executable(cast_path, cast_script)
 
@@ -421,10 +477,12 @@ sys.exit(2)
 
 
 class VerifyProxyAndParityTests(unittest.TestCase):
-    def run_verify_reads(self, bin_dir, rpc_url, extra_env=None):
+    def run_verify_reads(self, bin_dir, rpc_url, extra_env=None, read_port=None):
         env = clean_proxy_env()
         env["BASE_ANVIL_BIN_DIR"] = str(bin_dir)
         env["BASE_RPC_URL"] = rpc_url
+        if read_port is not None:
+            env["READ_PORT"] = str(read_port)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -445,34 +503,44 @@ class VerifyProxyAndParityTests(unittest.TestCase):
             ("HTTP_PROXY_http_rpc", "http://rpc.example.invalid:8545", "HTTP_PROXY"),
         ]
         b64_creds = base64.b64encode(b"proxyuser:pw12")
-        for label, rpc_url, env_key in cases:
+
+        def run_case(case):
+            label, rpc_url, env_key = case
+            port = reserve_loopback_port()
+            with tempfile.TemporaryDirectory() as tmp, RawProxyTrap() as trap:
+                bin_dir = build_stub_bin_dir(tmp, cast_mode="real")
+                proxy_url = f"https://proxyuser:pw12@127.0.0.1:{trap.port}"
+                proc = self.run_verify_reads(
+                    bin_dir,
+                    rpc_url,
+                    extra_env={env_key: proxy_url, "READ_TIMEOUT": "10"},
+                    read_port=port,
+                )
+                return label, proc, list(trap.connections)
+
+        with cf.ThreadPoolExecutor(max_workers=len(cases)) as ex:
+            results = list(ex.map(run_case, cases))
+
+        for label, proc, connections in results:
             with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmp, RawProxyTrap() as trap:
-                    bin_dir = build_stub_bin_dir(tmp, cast_mode="real")
-                    proxy_url = f"https://proxyuser:pw12@127.0.0.1:{trap.port}"
-                    proc = self.run_verify_reads(
-                        bin_dir,
-                        rpc_url,
-                        extra_env={env_key: proxy_url, "READ_TIMEOUT": "10"},
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("could not read the chain head", proc.stderr)
+                self.assertGreaterEqual(
+                    len(connections),
+                    1,
+                    f"{label}: expected cast to contact HTTPS proxy via TLS",
+                )
+                for payload in connections:
+                    self.assertEqual(
+                        payload[:2],
+                        TLS_CLIENT_HELLO_PREFIX,
+                        f"{label}: expected TLS ClientHello (0x16 0x03), got {payload[:48]!r}",
                     )
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("could not read the chain head", proc.stderr)
-                    self.assertGreaterEqual(
-                        len(trap.connections),
-                        1,
-                        f"{label}: expected cast to contact HTTPS proxy via TLS",
-                    )
-                    for payload in trap.connections:
-                        self.assertEqual(
-                            payload[:2],
-                            TLS_CLIENT_HELLO_PREFIX,
-                            f"{label}: expected TLS ClientHello (0x16 0x03), got {payload[:48]!r}",
-                        )
-                        self.assertNotIn(b"CONNECT", payload)
-                        self.assertNotIn(b"Proxy-Authorization", payload)
-                        self.assertNotIn(b"proxyuser", payload)
-                        self.assertNotIn(b"pw12", payload)
-                        self.assertNotIn(b64_creds, payload)
+                    self.assertNotIn(b"CONNECT", payload)
+                    self.assertNotIn(b"Proxy-Authorization", payload)
+                    self.assertNotIn(b"proxyuser", payload)
+                    self.assertNotIn(b"pw12", payload)
+                    self.assertNotIn(b64_creds, payload)
 
     def test_non_http_proxy_variants_fallback_to_cast_without_plaintext_socket(self):
         cases = [
@@ -483,27 +551,36 @@ class VerifyProxyAndParityTests(unittest.TestCase):
             ("HTTP_PROXY_https", "http://rpc.example.invalid:8545", {"HTTP_PROXY": "https://proxyuser:pw12@127.0.0.1:{port}"}),
             ("ALL_PROXY_socks5", "https://rpc.example.invalid", {"ALL_PROXY": "socks5://127.0.0.1:{port}"}),
         ]
-        for label, rpc_url, env_tmpl in cases:
+
+        def run_case(case):
+            label, rpc_url, env_tmpl = case
+            port = reserve_loopback_port()
+            with tempfile.TemporaryDirectory() as tmp, RawProxyTrap() as trap:
+                cast_log = Path(tmp) / "cast.log"
+                bin_dir = build_stub_bin_dir(tmp, cast_mode="stub", cast_log=cast_log)
+                extra_env = {k: v.format(port=trap.port) for k, v in env_tmpl.items()}
+                proc = self.run_verify_reads(bin_dir, rpc_url, extra_env=extra_env, read_port=port)
+                logged = [json.loads(line) for line in cast_log.read_text(encoding="utf-8").splitlines()]
+                return label, rpc_url, proc, list(trap.connections), logged
+
+        with cf.ThreadPoolExecutor(max_workers=len(cases)) as ex:
+            results = list(ex.map(run_case, cases))
+
+        for label, rpc_url, proc, connections, logged in results:
             with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmp, RawProxyTrap() as trap:
-                    cast_log = Path(tmp) / "cast.log"
-                    bin_dir = build_stub_bin_dir(tmp, cast_mode="stub", cast_log=cast_log)
-                    extra_env = {k: v.format(port=trap.port) for k, v in env_tmpl.items()}
-                    proc = self.run_verify_reads(bin_dir, rpc_url, extra_env=extra_env)
-                    self.assertEqual(
-                        proc.returncode,
-                        0,
-                        f"{label} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
-                    )
-                    self.assertEqual(
-                        trap.connections,
-                        [],
-                        f"{label}: Python must never contact non-http proxy socket in plaintext",
-                    )
-                    self.assertIn("ALL CHECKS PASSED", proc.stdout)
-                    logged = [json.loads(line) for line in cast_log.read_text(encoding="utf-8").splitlines()]
-                    self.assertEqual(logged[0], ["block-number", "--rpc-url", rpc_url])
-                    self.assertEqual(len(logged), 51)  # 1 block-number + 50 eth_call queries
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"{label} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+                )
+                self.assertEqual(
+                    connections,
+                    [],
+                    f"{label}: Python must never contact non-http proxy socket in plaintext",
+                )
+                self.assertIn("ALL CHECKS PASSED", proc.stdout)
+                self.assertEqual(logged[0], ["block-number", "--rpc-url", rpc_url])
+                self.assertEqual(len(logged), 51)  # 1 block-number + 50 eth_call queries
 
     def test_keepalive_pool_defense_in_depth_proxy_matrix(self):
         pool_cls = extract_keepalive_pool_class()
@@ -578,7 +655,11 @@ class VerifyProxyAndParityTests(unittest.TestCase):
 
         proxy_srv = ReusableThreadingHTTPServer(("127.0.0.1", 0), ForwardProxyHandler)
         proxy_port = proxy_srv.server_address[1]
-        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread = threading.Thread(
+            target=proxy_srv.serve_forever,
+            args=(_SERVER_POLL_INTERVAL,),
+            daemon=True,
+        )
         proxy_thread.start()
         try:
             with make_pool({"HTTP_PROXY": f"http://proxyuser:pw12@127.0.0.1:{proxy_port}"}) as pool:
@@ -615,26 +696,33 @@ class VerifyProxyAndParityTests(unittest.TestCase):
             self.assertFalse(cast_log.exists(), "expected zero cast spawns when NO_PROXY bypasses HTTPS proxy")
 
     def test_hermetic_read_parity_batched_and_batch_fallback(self):
-        for reject_batch in (False, True):
+        def run_case(reject_batch):
+            port = reserve_loopback_port()
+            with tempfile.TemporaryDirectory() as tmp, MockRpcServer(reject_batch=reject_batch) as chain:
+                cast_log = Path(tmp) / "cast.log"
+                bin_dir = build_stub_bin_dir(tmp, cast_mode="stub", cast_log=cast_log)
+                proc = self.run_verify_reads(bin_dir, chain.url, read_port=port)
+                return reject_batch, proc, cast_log.exists(), chain.request_count, chain.batch_request_count
+
+        with cf.ThreadPoolExecutor(max_workers=2) as ex:
+            results = list(ex.map(run_case, (False, True)))
+
+        for reject_batch, proc, cast_called, req_count, batch_count in results:
             with self.subTest(reject_batch=reject_batch):
-                with tempfile.TemporaryDirectory() as tmp, MockRpcServer(reject_batch=reject_batch) as chain:
-                    cast_log = Path(tmp) / "cast.log"
-                    bin_dir = build_stub_bin_dir(tmp, cast_mode="stub", cast_log=cast_log)
-                    proc = self.run_verify_reads(bin_dir, chain.url)
-                    self.assertEqual(
-                        proc.returncode,
-                        0,
-                        f"parity failed (reject_batch={reject_batch}):\n{proc.stdout}\n{proc.stderr}",
-                    )
-                    self.assertIn("ALL CHECKS PASSED", proc.stdout)
-                    ok_lines = [line for line in proc.stdout.splitlines() if line.startswith("   ok   ")]
-                    self.assertEqual(len(ok_lines), 50)
-                    self.assertFalse(cast_log.exists(), "expected zero cast spawns on direct HTTP RPC")
-                    if not reject_batch:
-                        self.assertLessEqual(chain.request_count, 10)
-                        self.assertGreaterEqual(chain.batch_request_count, 5)
-                    else:
-                        self.assertGreaterEqual(chain.request_count, 51)
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"parity failed (reject_batch={reject_batch}):\n{proc.stdout}\n{proc.stderr}",
+                )
+                self.assertIn("ALL CHECKS PASSED", proc.stdout)
+                ok_lines = [line for line in proc.stdout.splitlines() if line.startswith("   ok   ")]
+                self.assertEqual(len(ok_lines), 50)
+                self.assertFalse(cast_called, "expected zero cast spawns on direct HTTP RPC")
+                if not reject_batch:
+                    self.assertLessEqual(req_count, 10)
+                    self.assertGreaterEqual(batch_count, 5)
+                else:
+                    self.assertGreaterEqual(req_count, 51)
 
     def test_seven_fail_closed_fault_modes(self):
         fault_cases = [
@@ -646,14 +734,32 @@ class VerifyProxyAndParityTests(unittest.TestCase):
             ("uint8_overflow", "ok", "uint8_overflow", "FAIL "),
             ("early_node_crash", "ok", "early_crash", "local fork node exited before becoming ready"),
         ]
-        for label, chain_fault, node_fault, expected_marker in fault_cases:
+
+        def run_case(case):
+            label, chain_fault, node_fault, expected_marker = case
+            port = reserve_loopback_port()
+            with tempfile.TemporaryDirectory() as tmp, MockRpcServer(fault_mode=chain_fault) as chain:
+                bin_dir = build_stub_bin_dir(tmp, node_fault=node_fault, cast_mode="stub")
+                proc = self.run_verify_reads(bin_dir, chain.url, read_port=port)
+                return label, expected_marker, proc
+
+        with cf.ThreadPoolExecutor(max_workers=len(fault_cases)) as ex:
+            results = list(ex.map(run_case, fault_cases))
+
+        for label, expected_marker, proc in results:
             with self.subTest(fault=label):
-                with tempfile.TemporaryDirectory() as tmp, MockRpcServer(fault_mode=chain_fault) as chain:
-                    bin_dir = build_stub_bin_dir(tmp, node_fault=node_fault, cast_mode="stub")
-                    proc = self.run_verify_reads(bin_dir, chain.url)
-                    self.assertNotEqual(proc.returncode, 0, f"{label} must fail closed")
-                    combined = proc.stdout + "\n" + proc.stderr
-                    self.assertIn(expected_marker, combined, f"{label} missing expected marker {expected_marker!r}")
+                self.assertNotEqual(proc.returncode, 0, f"{label} must fail closed")
+                combined = proc.stdout + "\n" + proc.stderr
+                self.assertIn(expected_marker, combined, f"{label} missing expected marker {expected_marker!r}")
+
+    def test_invalid_read_port_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = build_stub_bin_dir(tmp, cast_mode="stub")
+            for bad_port in ("0", "65536", "abc", "-1"):
+                with self.subTest(read_port=bad_port):
+                    proc = self.run_verify_reads(bin_dir, "http://127.0.0.1:1", read_port=bad_port)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("invalid READ_PORT", proc.stderr)
 
 
 if __name__ == "__main__":

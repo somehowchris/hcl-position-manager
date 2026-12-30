@@ -1991,15 +1991,78 @@ mod tests {
         }
     }
 
-    fn group_charges(
-        iter: impl Iterator<Item = GriefingCostCharge>,
-    ) -> std::collections::BTreeMap<B256, Vec<GriefingCostCharge>> {
-        let mut grouped: std::collections::BTreeMap<B256, Vec<GriefingCostCharge>> =
-            std::collections::BTreeMap::new();
-        for charge in iter {
-            grouped.entry(charge.position_key).or_default().push(charge);
+    fn assert_sentinel_errors_equal(actual: &SentinelError, expected: &SentinelError) {
+        assert_eq!(actual.diag_code(), expected.diag_code());
+        match (actual, expected) {
+            (
+                SentinelError::AntiBaitCredibilityFailed(a),
+                SentinelError::AntiBaitCredibilityFailed(e),
+            )
+            | (
+                SentinelError::ProtectPolicyInvalidThresholdBps(a),
+                SentinelError::ProtectPolicyInvalidThresholdBps(e),
+            ) => assert_eq!(a, e),
+            (
+                SentinelError::GriefingBudgetExhausted {
+                    position_key: ap,
+                    spent_24h_base: asp,
+                    next_cost_base: an,
+                    max_bps: am,
+                },
+                SentinelError::GriefingBudgetExhausted {
+                    position_key: ep,
+                    spent_24h_base: esp,
+                    next_cost_base: en,
+                    max_bps: em,
+                },
+            ) => {
+                assert_eq!(ap, ep);
+                assert_eq!(asp, esp);
+                assert_eq!(an, en);
+                assert_eq!(am, em);
+            }
+            _ => assert_eq!(actual.to_string(), expected.to_string()),
         }
-        grouped
+    }
+
+    fn assert_all_charges_match(actual: &AntiGriefingLedger, expected: &NaiveAntiGriefingLedger) {
+        let mut expected_total = 0usize;
+        for entries in expected.charges_by_position.values() {
+            expected_total = expected_total.saturating_add(entries.len());
+        }
+        // Track per-position sequence cursors with zero BTreeMap/Vec-per-position clones;
+        // `all_charges()` yields buckets in hash order while preserving exact per-position order.
+        let mut cursors: Vec<(B256, usize)> =
+            Vec::with_capacity(expected.charges_by_position.len());
+        let mut actual_total = 0usize;
+        for charge in actual.all_charges() {
+            actual_total = actual_total.saturating_add(1);
+            let exp_entries = expected
+                .charges_by_position
+                .get(&charge.position_key)
+                .expect("actual charge position must exist in reference");
+            let cursor =
+                if let Some((_, c)) = cursors.iter_mut().find(|(k, _)| *k == charge.position_key) {
+                    c
+                } else {
+                    cursors.push((charge.position_key, 0));
+                    &mut cursors.last_mut().expect("cursor entry just pushed").1
+                };
+            assert_eq!(
+                exp_entries.get(*cursor),
+                Some(charge),
+                "charge sequence mismatch for position {} at index {}",
+                charge.position_key,
+                *cursor
+            );
+            *cursor = cursor.saturating_add(1);
+        }
+        assert_eq!(actual_total, expected_total);
+        assert_eq!(cursors.len(), expected.charges_by_position.len());
+        for (pos, seen) in cursors {
+            let exp_len = expected.charges_by_position.get(&pos).map_or(0, Vec::len);
+            assert_eq!(seen, exp_len, "charge count mismatch for position {pos}");
+        }
     }
 
     fn assert_ledgers_identical(
@@ -2009,9 +2072,7 @@ mod tests {
         probe_timestamps: &[u64],
     ) {
         assert_bucket_invariants(actual);
-        let actual_grouped = group_charges(actual.all_charges().copied());
-        let expected_grouped = group_charges(expected.all_charges().copied());
-        assert_eq!(actual_grouped, expected_grouped);
+        assert_all_charges_match(actual, expected);
 
         let cooldowns = [0u64, 1, 60, 600, GRIEFING_BUDGET_WINDOW_SECS];
         let v_pre = U256::from(1_000_000u64);
@@ -2028,10 +2089,7 @@ mod tests {
                     let e_cd = expected.check_cooldown(pos, ts, cd);
                     match (a_cd, e_cd) {
                         (Ok(()), Ok(())) => {}
-                        (Err(ae), Err(ee)) => {
-                            assert_eq!(ae.diag_code(), ee.diag_code());
-                            assert_eq!(ae.to_string(), ee.to_string());
-                        }
+                        (Err(ae), Err(ee)) => assert_sentinel_errors_equal(&ae, &ee),
                         (a, e) => {
                             assert_eq!(
                                 a.is_ok(),
@@ -2045,10 +2103,7 @@ mod tests {
                 let e_bud = expected.check_24h_griefing_budget(pos, ts, v_pre, next_cost, 300);
                 match (a_bud, e_bud) {
                     (Ok(av), Ok(ev)) => assert_eq!(av, ev),
-                    (Err(ae), Err(ee)) => {
-                        assert_eq!(ae.diag_code(), ee.diag_code());
-                        assert_eq!(ae.to_string(), ee.to_string());
-                    }
+                    (Err(ae), Err(ee)) => assert_sentinel_errors_equal(&ae, &ee),
                     (a, e) => assert_eq!(a.is_ok(), e.is_ok(), "budget mismatch at ts={ts}"),
                 }
             }
@@ -2634,8 +2689,7 @@ mod tests {
                     let e_cd = expected.check_cooldown(pos, ts, cd);
                     assert_eq!(a_cd.is_ok(), e_cd.is_ok());
                     if let (Err(ae), Err(ee)) = (a_cd, e_cd) {
-                        assert_eq!(ae.diag_code(), ee.diag_code());
-                        assert_eq!(ae.to_string(), ee.to_string());
+                        assert_sentinel_errors_equal(&ae, &ee);
                     }
                 }
                 for (v_pre, next_cost, max_bps) in budget_cases {
@@ -2645,10 +2699,7 @@ mod tests {
                         expected.check_24h_griefing_budget(pos, ts, v_pre, next_cost, max_bps);
                     match (a_bud, e_bud) {
                         (Ok(av), Ok(ev)) => assert_eq!(av, ev),
-                        (Err(ae), Err(ee)) => {
-                            assert_eq!(ae.diag_code(), ee.diag_code());
-                            assert_eq!(ae.to_string(), ee.to_string());
-                        }
+                        (Err(ae), Err(ee)) => assert_sentinel_errors_equal(&ae, &ee),
                         (a, e) => assert_eq!(a.is_ok(), e.is_ok()),
                     }
                 }
@@ -2910,20 +2961,38 @@ mod tests {
         }
     }
 
+    fn run_differential_regimes_parallel(cases: &[(u64, FuzzRegime, usize)]) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|&(seed, regime, steps)| {
+                    scope.spawn(move || run_differential_regime(seed, regime, steps))
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("differential regime worker panicked");
+            }
+        });
+    }
+
     #[test]
     fn ledger_randomized_differential_against_naive_reference() {
-        run_differential_regime(0x10a5_0001, FuzzRegime::Monotonic, 220);
-        run_differential_regime(0x10a5_0002, FuzzRegime::OutOfOrderChaos, 220);
-        run_differential_regime(0x10a5_0003, FuzzRegime::SaturationStress, 220);
-        run_differential_regime(0x10a5_0004, FuzzRegime::WrapAroundChurn, 220);
+        run_differential_regimes_parallel(&[
+            (0x10a5_0001, FuzzRegime::Monotonic, 220),
+            (0x10a5_0002, FuzzRegime::OutOfOrderChaos, 220),
+            (0x10a5_0003, FuzzRegime::SaturationStress, 220),
+            (0x10a5_0004, FuzzRegime::WrapAroundChurn, 220),
+        ]);
     }
 
     #[test]
     fn ledger_adversarial_state_machine_fuzz_2500_steps_bit_exact_parity() {
-        run_differential_regime(0x96a5_0001, FuzzRegime::Monotonic, 500);
-        run_differential_regime(0x96a5_0002, FuzzRegime::OutOfOrderChaos, 500);
-        run_differential_regime(0x96a5_0003, FuzzRegime::SaturationStress, 500);
-        run_differential_regime(0x96a5_0004, FuzzRegime::WrapAroundChurn, 500);
-        run_differential_regime(0x96a5_0005, FuzzRegime::BoundaryAndOverflowChaos, 500);
+        run_differential_regimes_parallel(&[
+            (0x96a5_0001, FuzzRegime::Monotonic, 500),
+            (0x96a5_0002, FuzzRegime::OutOfOrderChaos, 500),
+            (0x96a5_0003, FuzzRegime::SaturationStress, 500),
+            (0x96a5_0004, FuzzRegime::WrapAroundChurn, 500),
+            (0x96a5_0005, FuzzRegime::BoundaryAndOverflowChaos, 500),
+        ]);
     }
 }

@@ -56,15 +56,9 @@ use hpm_flow::{
 use hpm_hcl::{CompileOptions, CompileOutcome, CompiledProgram, compile_str};
 use hpm_indexer::{
     CashflowDirection, DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
-<<<<<<< HEAD
-    DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, WalletDiscoveryReport,
-    WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
-    hydrate_candidate_pages_for_snapshot,
-=======
     DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, NonLogRefreshMode,
     WalletDiscoveryReport, WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
-    discover_wallet_positions, hydrate_candidate_pages_for_snapshot, reconstruct_wallet_history,
->>>>>>> origin/main
+    hydrate_candidate_pages_for_snapshot,
 };
 use hpm_lowering::{
     CANONICAL_PERMIT2_ADDRESS, CurveLiquidityAbi, CurveSelectorKind, LoweringPolicy,

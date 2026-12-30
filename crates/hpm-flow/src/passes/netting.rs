@@ -904,6 +904,7 @@ fn net_compatible_bucket(
     let mut last_marked_sup: Option<(usize, u64)> = None;
     let mut last_marked_single_pred: Option<(usize, u64)> = None;
     let mut last_marked_exact_preds: Option<(usize, u64)> = None;
+    let mut marked_cursor = 0;
 
     for &s_idx in sup_list {
         while dem_remaining.get(d_cursor).copied() == Some(0) {
@@ -962,6 +963,7 @@ fn net_compatible_bucket(
                     graph
                         .anc_reach
                         .extend_pruned(&graph.in_adj, s_i, &graph.scratch);
+                    marked_cursor = d_cursor;
                     last_marked_sup = Some((s_i, dem_out_edge_epoch));
                     last_marked_single_pred = (dem_pred_count == 1 && first_dem_pred == prev_s)
                         .then_some((first_dem_pred, dem_out_edge_epoch));
@@ -971,6 +973,7 @@ fn net_compatible_bucket(
                     graph
                         .anc_reach
                         .mark_pruned(&graph.in_adj, s_i, &graph.scratch);
+                    marked_cursor = d_cursor;
                     last_marked_sup = Some((s_i, dem_out_edge_epoch));
                     last_marked_single_pred =
                         (dem_pred_count == 1).then_some((first_dem_pred, dem_out_edge_epoch));
@@ -979,7 +982,26 @@ fn net_compatible_bucket(
                 }
             };
 
-        for j in d_cursor..dem_list.len() {
+        // Only the two same-epoch mark reuse paths can inherit a blocked prefix. Stop at
+        // the first live candidate even if its rewrite fails or leaves a partial demand.
+        // Full FC-06 checks can emit diagnostics even for path-blocked pairs.
+        let scan_start =
+            if fc06_mode == Fc06Mode::Trivial && anc_set == AncestorSet::MarkedInAncReach {
+                marked_cursor = marked_cursor.max(d_cursor);
+                while let Some(&idx) = dem_list.get(marked_cursor) {
+                    if dem_remaining.get(marked_cursor) != Some(&0)
+                        && !usize::try_from(idx.0).is_ok_and(|i| graph.anc_reach.is_marked(i))
+                    {
+                        break;
+                    }
+                    marked_cursor = marked_cursor.saturating_add(1);
+                }
+                marked_cursor
+            } else {
+                d_cursor
+            };
+
+        for j in scan_start..dem_list.len() {
             if dem_remaining.get(j).copied().unwrap_or(0) == 0 {
                 continue;
             }
@@ -2171,15 +2193,8 @@ mod pass2_reachability_tests {
         link(&mut arena, chk2, s2);
         link(&mut arena, chk2, d2);
 
-        let mut oracle_arena = arena.clone();
-        let mut acc = OptimizationAccumulator::default();
-        assert!(run_pass2_netting(&mut arena, &cfg, &mut acc).is_ok());
-        assert!(arena.topo_order_verified().is_ok());
+        let acc = assert_pass2_parity(arena, &cfg);
         assert_eq!(acc.netted_flows.len(), 3);
-
-        let mut oracle_acc = OptimizationAccumulator::default();
-        reference_bruteforce_pass2(&mut oracle_arena, &cfg, &mut oracle_acc);
-        assert_pass2_parity(&arena, &acc, &oracle_arena, &oracle_acc);
     }
 
     fn bf_reaches(arena: &FlowDagArena, src: GraphIdx, dst: GraphIdx) -> bool {
@@ -2441,38 +2456,165 @@ mod pass2_reachability_tests {
         }
     }
 
+    #[track_caller]
     fn assert_pass2_parity(
-        opt_arena: &FlowDagArena,
-        opt_acc: &OptimizationAccumulator,
-        ref_arena: &FlowDagArena,
-        ref_acc: &OptimizationAccumulator,
-    ) {
-        assert_eq!(opt_arena.edges().len(), ref_arena.edges().len());
-        for (o_edge, r_edge) in opt_arena.edges().iter().zip(ref_arena.edges().iter()) {
-            assert_eq!(
-                (o_edge.from, o_edge.to, o_edge.amount_raw),
-                (r_edge.from, r_edge.to, r_edge.amount_raw)
-            );
+        mut arena: FlowDagArena,
+        cfg: &FlowPlannerConfig,
+    ) -> OptimizationAccumulator {
+        let mut reference = arena.clone();
+        let mut expected = OptimizationAccumulator::default();
+        reference_bruteforce_pass2(&mut reference, cfg, &mut expected);
+
+        let mut acc = OptimizationAccumulator::default();
+        let change = super::run_pass2_netting_tracked(&mut arena, cfg, &mut acc).expect("pass 2");
+        assert_eq!(
+            change == super::TopologyChange::Mutated,
+            !expected.netted_flows.is_empty()
+        );
+        assert!(arena.topo_order_verified().is_ok());
+        assert_eq!(arena, reference);
+        assert_eq!(acc, expected);
+        acc
+    }
+
+    #[test]
+    fn shared_barrier_retries_failed_and_partial_pairs_and_preserves_fc06_notes() {
+        let asset = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(asset);
+        let mut arena = FlowDagArena::new();
+        let mut add = |name: &str, dir, amount, min| {
+            arena
+                .push_vertex(mk_obligation(
+                    name,
+                    asset,
+                    dir,
+                    amount,
+                    min,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("obligation")
+        };
+        let blocked = add("blocked", FlowDirection::Demand, 5, 0);
+        let partial = add("partial", FlowDirection::Demand, 7, 0);
+        let tail = add("tail", FlowDirection::Demand, 5, 0);
+        let rejected = add("rejected", FlowDirection::Supply, 2, 3);
+        let small = add("small", FlowDirection::Supply, 3, 0);
+        let large = add("large", FlowDirection::Supply, 9, 0);
+        let stranded = add("stranded", FlowDirection::Supply, 1, 0);
+        let free = add("free", FlowDirection::Supply, 5, 0);
+        for supplier in [rejected, small, large, stranded] {
+            link(&mut arena, blocked, supplier);
         }
-        assert_eq!(opt_arena.vertices().len(), ref_arena.vertices().len());
-        for (o_v, r_v) in opt_arena.vertices().iter().zip(ref_arena.vertices().iter()) {
-            assert_eq!(o_v.state, r_v.state);
-            assert_eq!(o_v.payload, r_v.payload);
-        }
-        assert_eq!(opt_acc.netted_flows, ref_acc.netted_flows);
-        assert_eq!(opt_acc.rewrite_witnesses, ref_acc.rewrite_witnesses);
-        assert_eq!(opt_acc.diagnostics.len(), ref_acc.diagnostics.len());
-        for (o_diag, r_diag) in opt_acc.diagnostics.iter().zip(ref_acc.diagnostics.iter()) {
-            assert_eq!(o_diag.message, r_diag.message);
+
+        // Identical multi-predecessor barriers can exhaust the scan without any rewrite.
+        let mut all_blocked = arena.clone();
+        link(&mut all_blocked, blocked, free);
+        for supplier in [rejected, small, large, stranded, free] {
+            link(&mut all_blocked, partial, supplier);
+            link(&mut all_blocked, tail, supplier);
         }
         assert_eq!(
-            opt_acc.estimated_gas_saved_units,
-            ref_acc.estimated_gas_saved_units
+            assert_pass2_parity(all_blocked, &cfg),
+            OptimizationAccumulator::default()
         );
+
+        // The rejected supplier fails its child floor. The free supplier must still see
+        // the blocked demand even after the marked suppliers reach the end of the list.
+        let acc = assert_pass2_parity(arena.clone(), &cfg);
+        let pairs: Vec<_> = acc
+            .rewrite_witnesses
+            .iter()
+            .map(|w| (w.supplier_node, w.consumer_node, w.netted_amount))
+            .collect();
         assert_eq!(
-            opt_acc.estimated_slippage_saved_base,
-            ref_acc.estimated_slippage_saved_base
+            pairs,
+            [
+                (small, partial, 3),
+                (large, partial, 4),
+                (large, tail, 5),
+                (free, blocked, 5)
+            ]
         );
+
+        // In Full mode each supplier must emit its own note before the path check.
+        if let FlowNodePayload::TokenObligation { checkpoint, .. } =
+            &mut arena.get_mut(blocked).expect("blocked").payload
+        {
+            *checkpoint = CheckpointSensitivity::RequiresOnchainCheckpoint {
+                checkpoint_tag: alloy_primitives::B256::repeat_byte(1),
+            };
+        }
+        let acc = assert_pass2_parity(arena, &cfg);
+        assert_eq!(acc.diagnostics.len(), 5);
+    }
+
+    fn test_rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        }
+    }
+
+    #[test]
+    fn randomized_shared_and_changing_barriers_match_bruteforce() {
+        let asset = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(asset);
+        for seed in 1..=100 {
+            let mut next = test_rng(seed);
+            let mut arena = FlowDagArena::new();
+            let [left, right] = ["left", "right"].map(|name| {
+                arena
+                    .push_vertex(mk_node(
+                        name,
+                        FlowNodeKind::Update,
+                        None,
+                        FlowNodePayload::Generic,
+                    ))
+                    .expect("hub")
+            });
+            for i in 0..20 {
+                let dir = if i < 8 {
+                    FlowDirection::Demand
+                } else {
+                    FlowDirection::Supply
+                };
+                let amount = u128::from(next() % 9 + 1);
+                let idx = arena
+                    .push_vertex(mk_obligation(
+                        &format!("o{i}"),
+                        asset,
+                        dir,
+                        amount,
+                        amount / 2,
+                        EntitlementClass::FungibleWallet,
+                        CheckpointSensitivity::Insensitive,
+                    ))
+                    .expect("obligation");
+                if i < 8 {
+                    // Netting into a demand feeding the other hub can create a new
+                    // transitive barrier, invalidating the previously marked prefix.
+                    match next() % 4 {
+                        0 => link(&mut arena, idx, left),
+                        1 => link(&mut arena, idx, right),
+                        _ => {}
+                    }
+                } else {
+                    // Runs of identical single and multiple predecessors, then a
+                    // changed barrier and finally suppliers with no ancestors.
+                    if i < 14 {
+                        link(&mut arena, left, idx);
+                    }
+                    if (11..17).contains(&i) {
+                        link(&mut arena, right, idx);
+                    }
+                }
+            }
+            assert_pass2_parity(arena, &cfg);
+        }
     }
 
     #[expect(
@@ -2480,14 +2622,7 @@ mod pass2_reachability_tests {
         reason = "builds randomized multi-bucket DAG with hubs, cross-bucket links, and multi-checkpoint proofs"
     )]
     fn build_random_multi_bucket_dag(seed: u64) -> FlowDagArena {
-        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
-        let mut next = || -> u64 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-
+        let mut next = test_rng(seed);
         let usdc = AssetId::erc20(Chain::Base, USDC);
         let weth = AssetId::erc20(Chain::Base, WETH);
         let mut arena = FlowDagArena::with_capacity(40, 80);
@@ -2579,12 +2714,12 @@ mod pass2_reachability_tests {
 
         for idx in 0_u32..24 {
             let bucket_kind = next() % 4;
-            let dir = if next() % 2 == 0 {
+            let dir = if next().is_multiple_of(2) {
                 FlowDirection::Supply
             } else {
                 FlowDirection::Demand
             };
-            let amt = if next() % 11 == 0 {
+            let amt = if next().is_multiple_of(11) {
                 0
             } else {
                 u128::from((next() % 5).saturating_add(1)).saturating_mul(100)
@@ -2603,7 +2738,7 @@ mod pass2_reachability_tests {
                 2 => (
                     usdc,
                     ent_alpha,
-                    if next() % 2 == 0 {
+                    if next().is_multiple_of(2) {
                         proof_alpha
                     } else {
                         proof_beta
@@ -2628,7 +2763,7 @@ mod pass2_reachability_tests {
         // Add strictly forward DAG edges (`u < v`) including hub fan-in/fan-out and cross-bucket links.
         for j in 0..nodes.len() {
             for k in j.saturating_add(1)..nodes.len() {
-                if next() % 6 == 0
+                if next().is_multiple_of(6)
                     && let (Some(&u), Some(&v)) = (nodes.get(j), nodes.get(k))
                 {
                     link(&mut arena, u, v);
@@ -2643,18 +2778,7 @@ mod pass2_reachability_tests {
         let usdc = AssetId::erc20(Chain::Base, USDC);
         let cfg = FlowPlannerConfig::new(usdc);
         for seed in 1_u64..=40 {
-            let mut opt_arena = build_random_multi_bucket_dag(seed);
-            let mut ref_arena = opt_arena.clone();
-            let mut opt_acc = OptimizationAccumulator::default();
-            let mut ref_acc = OptimizationAccumulator::default();
-
-            assert!(run_pass2_netting(&mut opt_arena, &cfg, &mut opt_acc).is_ok());
-            assert!(
-                opt_arena.topo_order_verified().is_ok(),
-                "seed {seed} introduced a cycle"
-            );
-            reference_bruteforce_pass2(&mut ref_arena, &cfg, &mut ref_acc);
-            assert_pass2_parity(&opt_arena, &opt_acc, &ref_arena, &ref_acc);
+            assert_pass2_parity(build_random_multi_bucket_dag(seed), &cfg);
         }
     }
 }

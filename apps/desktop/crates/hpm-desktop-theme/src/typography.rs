@@ -85,10 +85,15 @@ impl TypeScalePreset {
     /// Parse `HPM_TEST_DYNAMIC_TYPE` string tokens.
     #[must_use]
     pub fn from_env_token(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "xsmall" | "xs" => Self::XSmall,
-            "ax3" | "large" | "accessibilitylarge" => Self::Ax3,
-            "ax5" | "accessibilityextraextralarge" => Self::Ax5,
+        let trimmed = raw.trim();
+        match trimmed.len() {
+            2 if trimmed.eq_ignore_ascii_case("xs") => Self::XSmall,
+            3 if trimmed.eq_ignore_ascii_case("ax3") => Self::Ax3,
+            3 if trimmed.eq_ignore_ascii_case("ax5") => Self::Ax5,
+            5 if trimmed.eq_ignore_ascii_case("large") => Self::Ax3,
+            6 if trimmed.eq_ignore_ascii_case("xsmall") => Self::XSmall,
+            18 if trimmed.eq_ignore_ascii_case("accessibilitylarge") => Self::Ax3,
+            28 if trimmed.eq_ignore_ascii_case("accessibilityextraextralarge") => Self::Ax5,
             _ => Self::Default,
         }
     }
@@ -121,23 +126,55 @@ pub struct TypeScale {
     pub axis_tick_px: f32,
 }
 
+const fn clamp_finite_f32(value: f32, min: f32, max: f32) -> f32 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+const fn max_finite_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+const fn build_type_scale(preset: TypeScalePreset) -> TypeScale {
+    let m = preset.multiplier();
+    TypeScale {
+        preset,
+        verdict_px: clamp_finite_f32(scale::VERDICT.size_px * m, 36.0, 74.0),
+        page_title_px: clamp_finite_f32(scale::PAGE_TITLE.size_px * m, 24.0, 52.0),
+        figure_px: clamp_finite_f32(scale::FIGURE.size_px * m, 20.0, 44.0),
+        title_px: clamp_finite_f32(scale::TITLE.size_px * m, 14.0, 28.0),
+        body_lg_px: clamp_finite_f32(scale::BODY_LG.size_px * m, 13.0, 26.0),
+        body_px: clamp_finite_f32(scale::BODY.size_px * m, 12.0, 24.0),
+        label_px: clamp_finite_f32(scale::LABEL.size_px * m, 11.0, 22.0),
+        code_px: clamp_finite_f32(scale::CODE.size_px * m, 11.5, 22.0),
+        hash_px: clamp_finite_f32(scale::HASH.size_px * m, 11.0, 20.0),
+        axis_tick_px: max_finite_f32(scale::AXIS_TICK.size_px * m, 11.0),
+    }
+}
+
+const TYPE_SCALE_XSMALL: TypeScale = build_type_scale(TypeScalePreset::XSmall);
+const TYPE_SCALE_DEFAULT: TypeScale = build_type_scale(TypeScalePreset::Default);
+const TYPE_SCALE_AX3: TypeScale = build_type_scale(TypeScalePreset::Ax3);
+const TYPE_SCALE_AX5: TypeScale = build_type_scale(TypeScalePreset::Ax5);
+
 impl TypeScale {
     /// Build a desktop typography scale for the requested [`TypeScalePreset`].
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "keep non-const signature so callers in sibling modules are unaffected by missing_const_for_fn"
+    )]
     #[must_use]
     pub fn for_preset(preset: TypeScalePreset) -> Self {
-        let m = preset.multiplier();
-        Self {
-            preset,
-            verdict_px: (scale::VERDICT.size_px * m).clamp(36.0, 74.0),
-            page_title_px: (scale::PAGE_TITLE.size_px * m).clamp(24.0, 52.0),
-            figure_px: (scale::FIGURE.size_px * m).clamp(20.0, 44.0),
-            title_px: (scale::TITLE.size_px * m).clamp(14.0, 28.0),
-            body_lg_px: (scale::BODY_LG.size_px * m).clamp(13.0, 26.0),
-            body_px: (scale::BODY.size_px * m).clamp(12.0, 24.0),
-            label_px: (scale::LABEL.size_px * m).clamp(11.0, 22.0),
-            code_px: (scale::CODE.size_px * m).clamp(11.5, 22.0),
-            hash_px: (scale::HASH.size_px * m).clamp(11.0, 20.0),
-            axis_tick_px: (scale::AXIS_TICK.size_px * m).max(11.0),
+        match preset {
+            TypeScalePreset::XSmall => TYPE_SCALE_XSMALL,
+            TypeScalePreset::Default => TYPE_SCALE_DEFAULT,
+            TypeScalePreset::Ax3 => TYPE_SCALE_AX3,
+            TypeScalePreset::Ax5 => TYPE_SCALE_AX5,
         }
     }
 }
@@ -146,10 +183,29 @@ impl TypeScale {
 /// and normalize ASCII hyphen-minus leading signs to true Unicode minus `−` (`U+2212`).
 #[must_use]
 pub fn format_tabular_isolated(raw: &str) -> String {
-    let normalized = raw
-        .strip_prefix('-')
-        .map_or_else(|| raw.to_owned(), |rest| format!("{UNICODE_MINUS}{rest}"));
-    format!("{LRI}{normalized}{PDI}")
+    if let Some(rest) = raw.strip_prefix('-') {
+        let cap = LRI
+            .len_utf8()
+            .saturating_add(UNICODE_MINUS.len_utf8())
+            .saturating_add(rest.len())
+            .saturating_add(PDI.len_utf8());
+        let mut out = String::with_capacity(cap);
+        out.push(LRI);
+        out.push(UNICODE_MINUS);
+        out.push_str(rest);
+        out.push(PDI);
+        out
+    } else {
+        let cap = LRI
+            .len_utf8()
+            .saturating_add(raw.len())
+            .saturating_add(PDI.len_utf8());
+        let mut out = String::with_capacity(cap);
+        out.push(LRI);
+        out.push_str(raw);
+        out.push(PDI);
+        out
+    }
 }
 
 /// Normalize leading ASCII hyphen-minus to true Unicode minus `−` (`U+2212`) without adding
@@ -157,8 +213,14 @@ pub fn format_tabular_isolated(raw: &str) -> String {
 /// width is uniform).
 #[must_use]
 pub fn normalize_unicode_minus(raw: &str) -> String {
-    raw.strip_prefix('-')
-        .map_or_else(|| raw.to_owned(), |rest| format!("{UNICODE_MINUS}{rest}"))
+    if let Some(rest) = raw.strip_prefix('-') {
+        let mut out = String::with_capacity(UNICODE_MINUS.len_utf8().saturating_add(rest.len()));
+        out.push(UNICODE_MINUS);
+        out.push_str(rest);
+        out
+    } else {
+        String::from(raw)
+    }
 }
 
 /// Return the semantic font-bytes slices to register at desktop application startup.
@@ -170,4 +232,133 @@ pub const fn bundled_font_blobs() -> [&'static [u8]; 4] {
         GEIST_SANS_MEDIUM_BYTES,
         GEIST_MONO_REGULAR_BYTES,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_env_token_matches_ascii_lowercase_for_all_aliases_and_noise() {
+        let reference = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
+            "xsmall" | "xs" => TypeScalePreset::XSmall,
+            "ax3" | "large" | "accessibilitylarge" => TypeScalePreset::Ax3,
+            "ax5" | "accessibilityextraextralarge" => TypeScalePreset::Ax5,
+            _ => TypeScalePreset::Default,
+        };
+        let cases = [
+            "",
+            "   ",
+            "xs",
+            "XS",
+            "  xSmAlL \t\n",
+            "default",
+            "DEFAULT",
+            "ax3",
+            "AX3",
+            "Large",
+            "  AccessibilityLarge  ",
+            "ax5",
+            "Ax5",
+            "AccessibilityExtraExtraLarge",
+            "ACCESSIBILITYEXTRAEXTRALARGE",
+            "ax4",
+            "xl",
+            "accessibilityextraextralarge!",
+            "€xsmall",
+        ];
+        for raw in cases {
+            assert_eq!(
+                TypeScalePreset::from_env_token(raw),
+                reference(raw),
+                "preset mismatch for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn const_type_scale_matches_runtime_clamp_bit_for_bit() {
+        for preset in [
+            TypeScalePreset::XSmall,
+            TypeScalePreset::Default,
+            TypeScalePreset::Ax3,
+            TypeScalePreset::Ax5,
+        ] {
+            let m = preset.multiplier();
+            let got = TypeScale::for_preset(preset);
+            assert_eq!(got.preset, preset);
+            assert_eq!(
+                got.verdict_px.to_bits(),
+                (scale::VERDICT.size_px * m).clamp(36.0, 74.0).to_bits()
+            );
+            assert_eq!(
+                got.page_title_px.to_bits(),
+                (scale::PAGE_TITLE.size_px * m).clamp(24.0, 52.0).to_bits()
+            );
+            assert_eq!(
+                got.figure_px.to_bits(),
+                (scale::FIGURE.size_px * m).clamp(20.0, 44.0).to_bits()
+            );
+            assert_eq!(
+                got.title_px.to_bits(),
+                (scale::TITLE.size_px * m).clamp(14.0, 28.0).to_bits()
+            );
+            assert_eq!(
+                got.body_lg_px.to_bits(),
+                (scale::BODY_LG.size_px * m).clamp(13.0, 26.0).to_bits()
+            );
+            assert_eq!(
+                got.body_px.to_bits(),
+                (scale::BODY.size_px * m).clamp(12.0, 24.0).to_bits()
+            );
+            assert_eq!(
+                got.label_px.to_bits(),
+                (scale::LABEL.size_px * m).clamp(11.0, 22.0).to_bits()
+            );
+            assert_eq!(
+                got.code_px.to_bits(),
+                (scale::CODE.size_px * m).clamp(11.5, 22.0).to_bits()
+            );
+            assert_eq!(
+                got.hash_px.to_bits(),
+                (scale::HASH.size_px * m).clamp(11.0, 20.0).to_bits()
+            );
+            assert_eq!(
+                got.axis_tick_px.to_bits(),
+                (scale::AXIS_TICK.size_px * m).max(11.0).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn tabular_isolation_and_unicode_minus_match_reference_format() {
+        let cases = [
+            "",
+            "-",
+            "--1.00",
+            "-0.00 USDC",
+            "-12,450.92 USDC",
+            "-1’234’567.89 CHF",
+            "+4,810.00 USDC",
+            "0.00 ETH",
+            "••••",
+            "−42.00",
+        ];
+        for raw in cases {
+            let ref_norm = raw
+                .strip_prefix('-')
+                .map_or_else(|| raw.to_owned(), |rest| format!("{UNICODE_MINUS}{rest}"));
+            let ref_iso = format!("{LRI}{ref_norm}{PDI}");
+            assert_eq!(
+                normalize_unicode_minus(raw),
+                ref_norm,
+                "normalize_unicode_minus mismatch for {raw:?}"
+            );
+            assert_eq!(
+                format_tabular_isolated(raw),
+                ref_iso,
+                "format_tabular_isolated mismatch for {raw:?}"
+            );
+        }
+    }
 }

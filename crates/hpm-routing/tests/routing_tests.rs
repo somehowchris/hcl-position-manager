@@ -2775,6 +2775,136 @@ fn route_v2_trade_without_a_path_is_unroutable_and_the_rest_still_routes() {
 }
 
 #[test]
+fn route_v2_isolated_endpoints_preserve_merged_buckets_deficits_and_absent_demands() {
+    let (snap, block, [a, b, _, _, isolated]) = v2_network().expect("network");
+    let absent = AssetId::erc20(Chain::Base, synth_addr(0xEE));
+    let bucket = |src, dst| TokenDemand::simple(src, dst, U256::from(WAD), U256::ONE);
+    let demands = [
+        bucket(absent, a),
+        bucket(isolated, b),
+        TokenDemand::cover_deficit(a, isolated, U256::from(WAD), U256::ONE, U256::ZERO),
+        bucket(isolated, b),
+    ];
+    let mut request = v2_request(block, a, &demands).expect("request");
+    request.max_hops = 2;
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("route");
+    assert_eq!(result.snapshot_block_hash, block.hash);
+    assert_eq!(result.finalists, []);
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+    let [cover, spend, missing]: [TradeOutcome; 3] =
+        result.trades.try_into().expect("three outcomes");
+    for (outcome, indices, src, dst) in [
+        (&cover, [2].as_slice(), a, isolated),
+        (&spend, [1, 3].as_slice(), isolated, b),
+    ] {
+        let (contributors, reason) = unroutable(outcome).expect("isolated endpoint");
+        assert_eq!(contributors, indices);
+        assert_eq!(reason.diag_code(), DiagCode::E6010);
+        assert!(matches!(reason, RoutingError::Infeasible(message)
+            if message == &format!("no eligible paths between {src:?} and {dst:?} within 2 hops")));
+    }
+    assert!(matches!(
+        unroutable(&missing),
+        Some(([0], RoutingError::TokenAbsent { demand_index: 0 }))
+    ));
+}
+
+#[test]
+fn route_v2_empty_eligibility_preserves_errors_and_a_later_multi_hop_route() {
+    let (mut snap, block, [a, b, _, d, isolated]) = v2_network().expect("network");
+    let bucket = |src, dst| TokenDemand::simple(src, dst, U256::from(WAD), U256::ZERO);
+    let mut request = v2_request(block, a, &[bucket(a, d)]).expect("request");
+    let mut router = ConvexRouter::new();
+    request.exclude_protocols = ProtocolMask::NONE
+        .with(PoolKindTag::UniV2)
+        .with(PoolKindTag::AeroV2);
+    let excluded = router.route_v2(&snap, &request).expect("excluded");
+    assert_eq!(excluded.finalists, []);
+    assert!(matches!(
+        excluded.trades.as_slice(),
+        [TradeOutcome::Unroutable {
+            reason: RoutingError::Infeasible(_),
+            ..
+        }]
+    ));
+    request.exclude_protocols = ProtocolMask::NONE;
+    let liquid = core::mem::take(&mut snap.bitmaps.liquid_tier_pools);
+    let illiquid = router.route_v2(&snap, &request).expect("illiquid");
+    assert_eq!(v2_fingerprint(&illiquid), v2_fingerprint(&excluded));
+    snap.bitmaps.liquid_tier_pools = liquid;
+    request.demands.push(bucket(b, isolated));
+    let mixed = router.route_v2(&snap, &request).expect("mixed");
+    assert_eq!(mixed.finalists.first().expect("finalist").trades.len(), 1);
+    assert!(
+        matches!(mixed.trades.as_slice(), [TradeOutcome::Routed(trade), TradeOutcome::Unroutable { .. }] if trade.legs.len() >= 2)
+    );
+}
+
+#[test]
+fn route_v2_missing_reverse_row_still_checks_the_direct_pair_index() {
+    let (mut snap, block, [a, b, ..]) = v2_network().expect("network");
+    let request = v2_request(
+        block,
+        a,
+        &[TokenDemand::simple(a, b, U256::from(WAD), U256::ZERO)],
+    )
+    .expect("request");
+    // Simulate an unavailable token-to-pool row. The pool-to-token rows still contain
+    // the direct pair, so the existing graph search can find it.
+    snap.csr.token_offsets.truncate(2);
+    assert_eq!(snap.pools_for_token(TokenId(1)), None);
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("route");
+    assert!(matches!(
+        result.trades.as_slice(),
+        [TradeOutcome::Routed(_)]
+    ));
+}
+
+#[test]
+fn route_v2_no_paths_still_validates_gas_and_resolved_token_ids() {
+    let (mut snap, block, [a, _, _, _, isolated]) = v2_network().expect("network");
+    let request = |src, dst| {
+        v2_request(
+            block,
+            a,
+            &[TokenDemand::simple(src, dst, U256::from(WAD), U256::ZERO)],
+        )
+        .expect("request")
+    };
+    let mut router = ConvexRouter::new();
+    let alias = request(
+        AssetId::native(Chain::Base),
+        AssetId::erc20(Chain::Base, Address::ZERO),
+    );
+    assert!(matches!(
+        router.route_v2(&snap, &alias),
+        Err(RoutingError::InvalidRequest(
+            "source and destination tokens must differ"
+        ))
+    ));
+    let disconnected = request(a, isolated);
+    router.set_gas_pricing(
+        hpm_routing::GasPricingMode::Unpriced,
+        hpm_routing::RoutingDaModel::None,
+    );
+    assert!(matches!(
+        router.route_v2(&snap, &disconnected),
+        Err(RoutingError::InvalidRequest(
+            "pinned gas pricing is unavailable"
+        ))
+    ));
+    snap.csr.num_tokens = 4;
+    assert!(matches!(
+        ConvexRouter::new().route_v2(&snap, &disconnected),
+        Err(RoutingError::InvalidRequest("token_id out of CSR bounds"))
+    ));
+}
+
+#[test]
 fn route_v2_request_faults_fail_the_whole_request() {
     let (snap, block, [a, b, ..]) = v2_network().expect("network");
     let valid = v2_request(
@@ -2851,6 +2981,49 @@ fn portfolio_shortlist_replays_shared_liquidity_independently() {
         5,
         "the bounded shortlist fills on this graph"
     );
+    assert_finalists_replay(&snapshot, &result, demands.len());
+}
+
+#[test]
+fn portfolio_reuses_a_pool_across_a_failure_then_branches_and_reroutes() {
+    let depth = 1_000_000 * WAD;
+    let pools = [
+        cp_pool(PoolKindTag::UniV2, 0, 1, depth, depth),
+        cp_pool(PoolKindTag::UniV2, 1, 2, depth, depth),
+        cp_pool(PoolKindTag::AeroV2, 1, 2, depth, depth),
+    ];
+    let (snapshot, block, [a, b, c, isolated]) =
+        build_cp_snapshot([18; 4], &pools).expect("network");
+    let amount = U256::from(10_000 * WAD);
+    let sell = |src, dst| TokenDemand::simple(src, dst, amount, U256::ZERO);
+    let demands = [
+        sell(a, b),
+        sell(a, isolated),
+        TokenDemand::cover_deficit(b, a, amount, U256::from(5_000 * WAD), U256::ZERO),
+        sell(b, c),
+        sell(c, b),
+    ];
+    let mut request = v2_request(block, a, &demands).expect("request");
+    request.max_hops = 1;
+    let mut router = throttled_router(1);
+    let result = router.route_v2(&snapshot, &request).expect("route");
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+    assert!(result.trades.get(1).and_then(unroutable).is_some());
+    assert!(result.finalists.len() > 1);
+    assert_finalists_replay(&snapshot, &result, 4);
+
+    request.top_m_candidates = 1;
+    let rerouted = router.route_v2(&snapshot, &request).expect("reroute");
+    let fresh = throttled_router(1)
+        .route_v2(&snapshot, &request)
+        .expect("fresh");
+    assert_eq!(v2_fingerprint(&rerouted), v2_fingerprint(&fresh));
+    assert_eq!(rerouted.finalists, fresh.finalists);
+    assert_eq!(rerouted.finalists.len(), 1);
+    assert_finalists_replay(&snapshot, &rerouted, 4);
+}
+
+fn assert_finalists_replay(snapshot: &PoolSnapshot, result: &RoutingResultV2, routed_count: usize) {
     for (i, finalist) in result.finalists.iter().enumerate() {
         assert_eq!(
             usize::from(finalist.rank),
@@ -2865,25 +3038,29 @@ fn portfolio_shortlist_replays_shared_liquidity_independently() {
                 .all(|other| other.candidate_id != finalist.candidate_id),
             "unique execution IDs"
         );
-        assert_eq!(finalist.trades.len(), demands.len(), "complete portfolio");
+        assert_eq!(finalist.trades.len(), routed_count, "complete portfolio");
         let mut working = snapshot.clone();
         for leg in finalist.trades.iter().flat_map(|trade| &trade.legs) {
             let address = |asset: AssetId| match asset.kind {
                 hpm_domain::AssetKind::Native => Address::ZERO,
                 hpm_domain::AssetKind::Erc20(address) => address,
             };
-            let input = working.token_id(address(leg.token_in)).expect("input");
-            let output = working.token_id(address(leg.token_out)).expect("output");
-            let replay = hpm_protocols::math::apply_pool_swap(
-                &mut working,
-                leg.pool_id,
-                input,
-                output,
-                leg.amount_in,
-            )
-            .expect("executable leg");
+            let replay = working
+                .token_id(address(leg.token_in))
+                .zip(working.token_id(address(leg.token_out)))
+                .and_then(|(input, output)| {
+                    hpm_protocols::math::apply_pool_swap(
+                        &mut working,
+                        leg.pool_id,
+                        input,
+                        output,
+                        leg.amount_in,
+                    )
+                    .ok()
+                });
             assert_eq!(
-                replay.amount_out, leg.expected_amount_out,
+                replay.map(|quote| quote.amount_out),
+                Some(leg.expected_amount_out),
                 "each branch commits its own earlier trades"
             );
         }

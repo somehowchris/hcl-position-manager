@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
     AssetId, BlockRef, Chain, DualValuation, Health, PortfolioSnapshot, PositionId, PositionNode,
-    ProtocolId, ReceiptStandard, SCHEMA_VERSION, ValuationCompleteness, ValuationOutcome,
-    YieldBreakdownItem, YieldComponentKind,
+    ProtocolId, ReceiptStandard, SCHEMA_VERSION, SignedBaseAmountDto, ValuationCompleteness,
+    ValuationOutcome, YieldBreakdownItem, YieldComponentKind,
 };
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 use crate::claim_graph::{ClaimGraph, ClaimNodeId, LiabilityClaim, OwnershipClaim};
 use crate::dual_valuation::{
@@ -198,7 +198,7 @@ pub fn build_portfolio_snapshot(
     // (`FC-09`: e.g. a collateral branch seen before a yield-tree branch still learns that the
     // receipt is pledged/look-through!). Record each node's dense `ClaimNodeId` and parsed mark /
     // realizable values so Pass 2 avoids redundant `canonical_hash()`, map lookups, and parsing.
-    let mut pass1_nodes = Vec::with_capacity(input.position_trees.len());
+    let mut pass1_nodes = Vec::with_capacity(input.position_trees.len().saturating_mul(2));
     for root_spec in &input.position_trees {
         register_claims_recursive(
             root_spec,
@@ -212,11 +212,15 @@ pub fn build_portfolio_snapshot(
     // without allocating unused per-root `canonical_hash()` attribution vectors.
     let nav_summary = graph.compute_deduplicated_nav_totals()?;
 
+    let d = &input.denom;
+    let zero_display = format_zero_display(&d.symbol);
+
     // Pass 2: Build recursive PositionNodes, capacity-bounded DualValuations, and deduplicated
     // totals strictly from the finalized merged custody status in `ClaimGraph`.
     let claim_count = graph.claims().len();
     let pass2_ctx = Pass2Context {
-        denom: &input.denom,
+        denom: d,
+        zero_display: &zero_display,
         graph: &graph,
         pass1_nodes: &pass1_nodes,
         policy: input.policy,
@@ -229,23 +233,46 @@ pub fn build_portfolio_snapshot(
     }
 
     let finalized = state.held_acc.finalize_with_raw(
-        input.denom.base_currency,
+        d.base_currency,
         nav_summary.deducted_liabilities_base,
         input.portfolio_joint_unwind_base,
         input.policy,
     )?;
-    let total_dual_valuation = finalized.dual_valuation;
+    verify_nav_matches_claim_graph(&finalized, &nav_summary)?;
+    let snapshot = build_final_snapshot(
+        input,
+        finalized.dual_valuation,
+        &state.totals,
+        &zero_display,
+        positions,
+    );
 
-    // Single-source-of-truth NAV invariant (`FC-09`): published portfolio totals MUST match
-    // `ClaimGraph::compute_deduplicated_nav()` whenever mark / unwind valuations are complete!
-    if total_dual_valuation.mark_outcome == ValuationOutcome::Valued
+    Ok((snapshot, graph))
+}
+
+fn format_zero_display(symbol: &str) -> String {
+    if symbol.is_empty() {
+        String::from("0")
+    } else {
+        let mut out = String::with_capacity(2usize.saturating_add(symbol.len()));
+        out.push_str("0 ");
+        out.push_str(symbol);
+        out
+    }
+}
+
+fn verify_nav_matches_claim_graph(
+    finalized: &crate::dual_valuation::FinalizedHeldValuation,
+    nav_summary: &crate::claim_graph::DeduplicatedNavTotals,
+) -> Result<(), AccountingError> {
+    if finalized.dual_valuation.mark_outcome == ValuationOutcome::Valued
         && finalized.net_mark_base != nav_summary.net_mark_base
     {
         return Err(AccountingError::InvalidInput(
             "published portfolio mark NAV diverged from ClaimGraph deduplicated NAV".to_owned(),
         ));
     }
-    if total_dual_valuation.unwind_outcome == ValuationOutcome::Valued
+    if finalized.dual_valuation.unwind_outcome == ValuationOutcome::Valued
         && finalized.net_realizable_base != nav_summary.net_realizable_base
     {
         return Err(AccountingError::InvalidInput(
@@ -253,50 +280,37 @@ pub fn build_portfolio_snapshot(
                 .to_owned(),
         ));
     }
+    Ok(())
+}
 
+fn build_final_snapshot(
+    input: &PortfolioBuildInput,
+    total_dual_valuation: DualValuation,
+    totals: &PortfolioTotals,
+    zero_display: &str,
+    positions: Vec<PositionNode>,
+) -> PortfolioSnapshot {
     let completeness = total_dual_valuation.completeness;
     let d = &input.denom;
-
-    let snapshot = PortfolioSnapshot {
+    let to_dto = |v: SignedU256| {
+        v.to_dto_with_zero_display(d.base_currency, d.decimals, &d.symbol, zero_display)
+    };
+    PortfolioSnapshot {
         schema_version: SCHEMA_VERSION.to_owned(),
         owner: input.owner,
         base_currency: d.base_currency,
         block_refs: input.block_refs.clone(),
         observed_unix_ms: input.observed_unix_ms,
         total_dual_valuation,
-        total_principal_base: state
-            .totals
-            .principal
-            .to_dto(d.base_currency, d.decimals, &d.symbol),
-        total_accrued_yield_base: state.totals.accrued_yield.to_dto(
-            d.base_currency,
-            d.decimals,
-            &d.symbol,
-        ),
-        total_incentives_base: state.totals.incentives.to_dto(
-            d.base_currency,
-            d.decimals,
-            &d.symbol,
-        ),
-        total_fees_base: state
-            .totals
-            .fees
-            .to_dto(d.base_currency, d.decimals, &d.symbol),
-        total_realized_pnl_base: state.totals.realized_pnl.to_dto(
-            d.base_currency,
-            d.decimals,
-            &d.symbol,
-        ),
-        total_unrealized_pnl_base: state.totals.unrealized_pnl.to_dto(
-            d.base_currency,
-            d.decimals,
-            &d.symbol,
-        ),
+        total_principal_base: to_dto(totals.principal),
+        total_accrued_yield_base: to_dto(totals.accrued_yield),
+        total_incentives_base: to_dto(totals.incentives),
+        total_fees_base: to_dto(totals.fees),
+        total_realized_pnl_base: to_dto(totals.realized_pnl),
+        total_unrealized_pnl_base: to_dto(totals.unrealized_pnl),
         positions,
         completeness,
-    };
-
-    Ok((snapshot, graph))
+    }
 }
 
 #[derive(Default)]
@@ -316,9 +330,11 @@ struct Pass1NodeInfo {
     dv_realizable: Option<U256>,
 }
 
+const VISITED_FLAG_ATTR: u8 = 1 << 0;
+const VISITED_FLAG_HELD: u8 = 1 << 1;
+
 struct Pass2State {
-    visited_attribution_roots: Vec<bool>,
-    visited_held_roots: Vec<bool>,
+    visited_flags: SmallVec<[u8; 512]>,
     held_acc: HeldValuationAcc,
     totals: PortfolioTotals,
     cursor: usize,
@@ -327,12 +343,21 @@ struct Pass2State {
 impl Pass2State {
     fn with_claim_count(claim_count: usize) -> Self {
         Self {
-            visited_attribution_roots: vec![false; claim_count],
-            visited_held_roots: vec![false; claim_count],
+            visited_flags: smallvec![0u8; claim_count],
             held_acc: HeldValuationAcc::default(),
             totals: PortfolioTotals::default(),
             cursor: 0,
         }
+    }
+
+    #[inline]
+    fn mark_first_visit(&mut self, claim_idx: usize, bit: u8) -> bool {
+        let Some(slot) = self.visited_flags.get_mut(claim_idx) else {
+            return false;
+        };
+        let already = (*slot & bit) != 0;
+        *slot |= bit;
+        !already
     }
 }
 
@@ -442,6 +467,7 @@ enum AttributionVisitMode {
 struct AssembledNodeInputs {
     accrued_yield: SignedU256,
     fees: SignedU256,
+    dv_mark: Option<U256>,
     dual_valuation: DualValuation,
     health_factor_bps: Option<u32>,
     risk_flags: Vec<String>,
@@ -455,11 +481,147 @@ enum CustodyVisibility {
     LookThroughOnly,
 }
 
+#[inline]
+fn copy_signed_dto(src: &SignedBaseAmountDto) -> SignedBaseAmountDto {
+    SignedBaseAmountDto {
+        denom: src.denom,
+        raw_signed: String::from(src.raw_signed.as_str()),
+        display: String::from(src.display.as_str()),
+    }
+}
+
+#[inline]
+fn is_canonical_u256_decimal(s: &str) -> bool {
+    match s.as_bytes() {
+        [] => false,
+        [b'0'] => true,
+        [first, rest @ ..] => {
+            first.is_ascii_digit() && *first != b'0' && rest.iter().all(u8::is_ascii_digit)
+        }
+    }
+}
+
+fn build_yield_breakdown_reusing_summaries(
+    attr: &LayerAttribution,
+    denom: &DenomDisplaySpec,
+    zero_display: &str,
+    principal_base: &SignedBaseAmountDto,
+    accrued_yield_base: &SignedBaseAmountDto,
+    incentives_base: &SignedBaseAmountDto,
+    fees_base: &SignedBaseAmountDto,
+) -> Vec<YieldBreakdownItem> {
+    let base = denom.base_currency;
+    let dec = denom.decimals;
+    let sym = denom.symbol.as_str();
+    let fmt = |v: SignedU256| v.to_dto_with_zero_display(base, dec, sym, zero_display);
+
+    let native_yield_dto = if attr.swap_fees.is_zero() {
+        copy_signed_dto(accrued_yield_base)
+    } else {
+        fmt(attr.native_yield)
+    };
+    let swap_fees_dto = if attr.native_yield.is_zero() {
+        copy_signed_dto(accrued_yield_base)
+    } else {
+        fmt(attr.swap_fees)
+    };
+    let borrow_interest_dto = if attr.protocol_fees_paid.is_zero() && attr.gas_fees_paid.is_zero() {
+        copy_signed_dto(fees_base)
+    } else {
+        fmt(attr.borrow_interest_paid)
+    };
+    let protocol_fees_dto = if attr.borrow_interest_paid.is_zero() && attr.gas_fees_paid.is_zero() {
+        copy_signed_dto(fees_base)
+    } else {
+        fmt(attr.protocol_fees_paid)
+    };
+    let gas_fees_dto = if attr.borrow_interest_paid.is_zero() && attr.protocol_fees_paid.is_zero() {
+        copy_signed_dto(fees_base)
+    } else {
+        fmt(attr.gas_fees_paid)
+    };
+
+    vec![
+        YieldBreakdownItem {
+            kind: YieldComponentKind::Principal,
+            source_asset: None,
+            amount_base: copy_signed_dto(principal_base),
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::NativeYield,
+            source_asset: None,
+            amount_base: native_yield_dto,
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::SwapFees,
+            source_asset: None,
+            amount_base: swap_fees_dto,
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::IncentiveEmissions,
+            source_asset: None,
+            amount_base: copy_signed_dto(incentives_base),
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::BorrowInterestPaid,
+            source_asset: None,
+            amount_base: borrow_interest_dto,
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::ProtocolFeesPaid,
+            source_asset: None,
+            amount_base: protocol_fees_dto,
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::GasFeesPaid,
+            source_asset: None,
+            amount_base: gas_fees_dto,
+        },
+        YieldBreakdownItem {
+            kind: YieldComponentKind::PriceMoveAndIl,
+            source_asset: None,
+            amount_base: fmt(attr.price_move_and_il),
+        },
+    ]
+}
+
 fn assemble_position_node(
     spec: &PositionLayerSpec,
     denom: &DenomDisplaySpec,
+    zero_display: &str,
     assembled: AssembledNodeInputs,
 ) -> PositionNode {
+    let base = denom.base_currency;
+    let dec = denom.decimals;
+    let sym = denom.symbol.as_str();
+    let attr = &spec.attribution;
+    let fmt = |v: SignedU256| v.to_dto_with_zero_display(base, dec, sym, zero_display);
+
+    let receipt_quantity_raw = if assembled.dv_mark == Some(spec.claim.observed_quantity)
+        && let Some(ref raw_mark) = spec.dual_valuation.onchain_mark_base
+        && is_canonical_u256_decimal(raw_mark)
+    {
+        String::from(raw_mark.as_str())
+    } else {
+        format_u256_raw(spec.claim.observed_quantity)
+    };
+
+    let principal_base = fmt(attr.principal);
+    let accrued_yield_base = fmt(assembled.accrued_yield);
+    let incentives_base = fmt(attr.incentive_emissions);
+    let fees_base = fmt(assembled.fees);
+    let realized_pnl_base = fmt(attr.realized_pnl);
+    let unrealized_pnl_base = fmt(attr.unrealized_pnl);
+    let yield_breakdown = build_yield_breakdown_reusing_summaries(
+        attr,
+        denom,
+        zero_display,
+        &principal_base,
+        &accrued_yield_base,
+        &incentives_base,
+        &fees_base,
+    );
+
     PositionNode {
         position_id: spec.position_id.clone(),
         label: spec.label.clone(),
@@ -472,37 +634,15 @@ fn assemble_position_node(
             CustodyVisibility::LookThroughOnly
         ),
         receipt_asset: spec.claim.root.receipt_asset,
-        receipt_quantity_raw: format_u256_raw(spec.claim.observed_quantity),
-        base_currency: denom.base_currency,
-        principal_base: spec.attribution.principal.to_dto(
-            denom.base_currency,
-            denom.decimals,
-            &denom.symbol,
-        ),
-        accrued_yield_base: assembled.accrued_yield.to_dto(
-            denom.base_currency,
-            denom.decimals,
-            &denom.symbol,
-        ),
-        incentives_base: spec.attribution.incentive_emissions.to_dto(
-            denom.base_currency,
-            denom.decimals,
-            &denom.symbol,
-        ),
-        fees_base: assembled
-            .fees
-            .to_dto(denom.base_currency, denom.decimals, &denom.symbol),
-        realized_pnl_base: spec.attribution.realized_pnl.to_dto(
-            denom.base_currency,
-            denom.decimals,
-            &denom.symbol,
-        ),
-        unrealized_pnl_base: spec.attribution.unrealized_pnl.to_dto(
-            denom.base_currency,
-            denom.decimals,
-            &denom.symbol,
-        ),
-        yield_breakdown: spec.attribution.to_yield_breakdown(denom),
+        receipt_quantity_raw,
+        base_currency: base,
+        principal_base,
+        accrued_yield_base,
+        incentives_base,
+        fees_base,
+        realized_pnl_base,
+        unrealized_pnl_base,
+        yield_breakdown,
         dual_valuation: assembled.dual_valuation,
         health_factor_bps: assembled.health_factor_bps,
         risk_flags: assembled.risk_flags,
@@ -513,6 +653,7 @@ fn assemble_position_node(
 #[derive(Clone, Copy)]
 struct Pass2Context<'ctx> {
     denom: &'ctx DenomDisplaySpec,
+    zero_display: &'ctx str,
     graph: &'ctx ClaimGraph,
     pass1_nodes: &'ctx [Pass1NodeInfo],
     policy: DualValuationPolicy,
@@ -548,14 +689,7 @@ fn build_position_node_recursive<'a>(
     )?;
 
     // Count each unique held custody root AT MOST ONCE across the entire portfolio graph (FC-09!).
-    let count_in_nav = if is_effectively_held {
-        state
-            .visited_held_roots
-            .get_mut(claim_idx)
-            .is_some_and(|visited| !core::mem::replace(visited, true))
-    } else {
-        false
-    };
+    let count_in_nav = is_effectively_held && state.mark_first_visit(claim_idx, VISITED_FLAG_HELD);
     if count_in_nav {
         state.held_acc.fold_held_raw(&reconciled)?;
     }
@@ -566,10 +700,7 @@ fn build_position_node_recursive<'a>(
     // Attribution components are additive across distinct nested layers (each layer has a distinct
     // custody root), but deduplicated per unique `ClaimNodeId` so duplicate branch views of the
     // same receipt NEVER double-sum yield, incentives, fees, or realized PnL!
-    let first_attribution_visit = state
-        .visited_attribution_roots
-        .get_mut(claim_idx)
-        .is_some_and(|visited| !core::mem::replace(visited, true));
+    let first_attribution_visit = state.mark_first_visit(claim_idx, VISITED_FLAG_ATTR);
     let nav_mode = if count_in_nav {
         NavCountMode::CountInNav
     } else {
@@ -598,9 +729,11 @@ fn build_position_node_recursive<'a>(
     Ok(assemble_position_node(
         spec,
         ctx.denom,
+        ctx.zero_display,
         AssembledNodeInputs {
             accrued_yield,
             fees,
+            dv_mark: node_info.dv_mark,
             dual_valuation: reconciled.dual_valuation,
             health_factor_bps: rolled.min_health_bps,
             risk_flags: rolled.risk_flags,
@@ -1136,6 +1269,102 @@ mod tests {
         assert_eq!(
             visited, 19,
             "visited all 19 nodes across the 3 edge-case trees"
+        );
+    }
+
+    #[test]
+    fn non_canonical_mark_string_and_signed_attribution_shortcuts_stay_exact() {
+        let base = AssetId::erc20(Chain::Base, BASE_ADDR);
+        let policy = DualValuationPolicy::standard(Bps::new(200).unwrap_or(Bps::ZERO), 5);
+
+        // 1. Adversarial non-canonical leading-zero `onchain_mark_base`:
+        //    `receipt_quantity_raw` MUST emit canonical `"100001"` rather than copying `"000100001"`.
+        let mut leading_zero_spec = make_node(1, 0, base, policy, None, Vec::new(), Vec::new());
+        leading_zero_spec.dual_valuation.onchain_mark_base = Some("000100001".to_owned());
+        leading_zero_spec.attribution = LayerAttribution {
+            principal: crate::SignedU256::positive(U256::from(50_000u64)),
+            native_yield: crate::SignedU256::negative(U256::from(125u64)),
+            swap_fees: crate::SignedU256::ZERO,
+            incentive_emissions: crate::SignedU256::positive(U256::from(77u64)),
+            borrow_interest_paid: crate::SignedU256::ZERO,
+            protocol_fees_paid: crate::SignedU256::ZERO,
+            gas_fees_paid: crate::SignedU256::positive(U256::from(42u64)),
+            price_move_and_il: crate::SignedU256::negative(U256::from(999u64)),
+            realized_pnl: crate::SignedU256::ZERO,
+            unrealized_pnl: crate::SignedU256::negative(U256::from(1_000u64)),
+        };
+
+        // 2. Second node with both `native_yield` & `swap_fees` non-zero and all 3 fee legs non-zero
+        //    plus empty symbol denominator check.
+        let mut mixed_spec = make_node(2, 0, base, policy, None, Vec::new(), Vec::new());
+        mixed_spec.attribution = LayerAttribution {
+            principal: crate::SignedU256::positive(U256::from(80_000u64)),
+            native_yield: crate::SignedU256::positive(U256::from(300u64)),
+            swap_fees: crate::SignedU256::negative(U256::from(50u64)),
+            incentive_emissions: crate::SignedU256::ZERO,
+            borrow_interest_paid: crate::SignedU256::positive(U256::from(10u64)),
+            protocol_fees_paid: crate::SignedU256::positive(U256::from(20u64)),
+            gas_fees_paid: crate::SignedU256::positive(U256::from(30u64)),
+            price_move_and_il: crate::SignedU256::ZERO,
+            realized_pnl: crate::SignedU256::positive(U256::from(15u64)),
+            unrealized_pnl: crate::SignedU256::positive(U256::from(25u64)),
+        };
+
+        // 3. Capacity-clamped node where `joint_realizable_base == swap_realizable_base` must clamp BOTH.
+        let mut clamped_spec = make_node(3, 0, base, policy, None, Vec::new(), Vec::new());
+        clamped_spec.claim.exit_capacity_quantity = Some(U256::from(50_000u64));
+        clamped_spec.dual_valuation.joint_realizable_base =
+            clamped_spec.dual_valuation.swap_realizable_base.clone();
+
+        for (symbol, decimals) in [("WETH", 18u8), ("", 0u8), ("USDC", 6u8)] {
+            let mut input = make_input(
+                base,
+                policy,
+                vec![
+                    leading_zero_spec.clone(),
+                    mixed_spec.clone(),
+                    clamped_spec.clone(),
+                ],
+            );
+            input.denom.symbol = symbol.to_owned();
+            input.denom.decimals = decimals;
+            let (snapshot, _graph) = build_portfolio_snapshot(&input).expect("snapshot builds");
+            let first = snapshot.positions.first().expect("node 0");
+            assert_eq!(
+                first.receipt_quantity_raw, "100001",
+                "leading-zero mark string must not leak into receipt_quantity_raw"
+            );
+            assert_eq!(
+                first.yield_breakdown,
+                leading_zero_spec
+                    .attribution
+                    .to_yield_breakdown(&input.denom),
+                "reused yield_breakdown must match reference to_yield_breakdown (symbol={symbol})"
+            );
+            let second = snapshot.positions.get(1).expect("node 1");
+            assert_eq!(
+                second.yield_breakdown,
+                mixed_spec.attribution.to_yield_breakdown(&input.denom),
+                "mixed yield_breakdown must match reference to_yield_breakdown (symbol={symbol})"
+            );
+            let third = snapshot.positions.get(2).expect("node 2");
+            assert_eq!(
+                third.dual_valuation.joint_realizable_base,
+                third.dual_valuation.swap_realizable_base,
+                "clamped equal joint_realizable_base must stay equal to clamped swap_realizable_base"
+            );
+        }
+
+        // 4. Malformed `joint_realizable_base` differing from `swap_realizable_base` MUST still fail closed.
+        let mut bad_joint = make_node(4, 0, base, policy, None, Vec::new(), Vec::new());
+        bad_joint.dual_valuation.joint_realizable_base = Some("not_a_number".to_owned());
+        let bad_input = make_input(base, policy, vec![bad_joint]);
+        assert!(
+            matches!(
+                build_portfolio_snapshot(&bad_input),
+                Err(crate::AccountingError::InvalidInput(_))
+            ),
+            "malformed joint_realizable_base must still fail closed"
         );
     }
 }
