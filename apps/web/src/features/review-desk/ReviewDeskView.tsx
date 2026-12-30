@@ -157,7 +157,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     readonly synced: boolean;
     readonly initialNowSecs: number;
   }>(() => {
-    const reconciled = reconcileInitialLatestReview(initialResult);
+    const reconciled = reconcileInitialLatestReview(initialResult, "desk-preview");
     const matchesExpected =
       !expectedReview || selectReview(reconciled.result, expectedReview) !== null;
 
