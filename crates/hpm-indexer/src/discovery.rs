@@ -2750,15 +2750,20 @@ async fn execute_counterparty_swap_batch(
     chain: Chain,
     span_cap: u64,
     initial: CounterpartySwapBatch,
-) -> Result<Vec<(Option<u64>, Vec<Log>)>, IndexerError> {
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
-    let mut out: Vec<(Option<u64>, Vec<Log>)> = Vec::new();
+    let mut out = Vec::new();
 
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
         match client.get_logs_adaptive(&batch.request).await {
-            Ok(logs) => out.push((single_block, logs)),
+            Ok(logs) => {
+                // Keep only possible matches while other batches are in flight. Deduplicate
+                // later in input order, so completion order never chooses the winning log.
+                append_counterparty_matches(&mut out, logs, single_block, lookups);
+            }
             Err(RpcError::ChunkLimitExhausted { block, detail }) => {
                 let req_addr_count = batch.request.addresses.len();
                 if batch.members.len() <= 1 {
@@ -2839,6 +2844,42 @@ struct MatchedCounterpartyLog {
     log: Log,
 }
 
+fn append_counterparty_matches(
+    out: &mut Vec<MatchedCounterpartyLog>,
+    logs: Vec<Log>,
+    single_block: Option<u64>,
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) {
+    for log in logs {
+        if log.removed {
+            continue;
+        }
+        let Some(log_blk) = log.block_number.or(single_block) else {
+            continue;
+        };
+        let emitter = log.address();
+        let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
+            continue;
+        };
+        let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
+        let tx_idx = log.transaction_index.unwrap_or(0);
+        let tx_key: TxLogKey = if tx_hash == B256::ZERO {
+            (log_blk, B256::ZERO, tx_idx)
+        } else {
+            (log_blk, tx_hash, 0)
+        };
+        if !wanted_txs.contains(&tx_key) {
+            continue;
+        }
+        let log_idx = log.log_index.unwrap_or(0);
+        out.push(MatchedCounterpartyLog {
+            sort_key: (log_blk, emitter, tx_idx, log_idx),
+            tx_key,
+            log,
+        });
+    }
+}
+
 fn collect_counterparty_swap_lookups(
     footprint: &WalletLogFootprint,
 ) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
@@ -2907,46 +2948,19 @@ async fn fetch_corroborating_counterparty_swaps(
         8,
         scan_batches
             .into_iter()
-            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch)),
+            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
     )
     .await?;
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
-    for (single_block, logs) in batch_results.into_iter().flatten() {
-        for log in logs {
-            if log.removed {
-                continue;
-            }
-            let Some(log_blk) = log.block_number.or(single_block) else {
-                continue;
-            };
-            let emitter = log.address();
-            let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
-                continue;
-            };
-            let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
-            let tx_idx = log.transaction_index.unwrap_or(0);
-            let tx_key: TxLogKey = if tx_hash == B256::ZERO {
-                (log_blk, B256::ZERO, tx_idx)
-            } else {
-                (log_blk, tx_hash, 0)
-            };
-            if !wanted_txs.contains(&tx_key) {
-                continue;
-            }
-            if let (Some(ti), Some(li)) = (log.transaction_index, log.log_index)
-                && !seen_log_ids.insert((log_blk, ti, li))
-            {
-                continue;
-            }
-            let log_idx = log.log_index.unwrap_or(0);
-            matched_logs.push(MatchedCounterpartyLog {
-                sort_key: (log_blk, emitter, tx_idx, log_idx),
-                tx_key,
-                log,
-            });
+    for matched in batch_results.into_iter().flatten() {
+        if let (Some(ti), Some(li)) = (matched.log.transaction_index, matched.log.log_index)
+            && !seen_log_ids.insert((matched.tx_key.0, ti, li))
+        {
+            continue;
         }
+        matched_logs.push(matched);
     }
     if matched_logs.is_empty() {
         return Ok(());
