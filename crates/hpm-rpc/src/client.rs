@@ -3128,6 +3128,11 @@ impl ErpcClient {
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
         let block_id = header.eip1898_block_id();
+        let failure = |detail| RpcError::RpcCallFailed {
+            chain,
+            method: METHOD,
+            detail,
+        };
 
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
             // Alloy waiters discard errors with a null id. Read the packet on
@@ -3138,13 +3143,7 @@ impl ErpcClient {
                 let request = client
                     .make_request(METHOD, (key.address, block_id))
                     .serialize()
-                    .map_err(|err| {
-                        BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: METHOD,
-                            detail: format_error_chain(&err),
-                        })
-                    })?;
+                    .map_err(|err| BatchChunkError::Rpc(failure(format_error_chain(&err))))?;
                 slots.insert(request.id().clone(), index);
                 batch.push(request);
             }
@@ -3169,6 +3168,16 @@ impl ErpcClient {
                     let replies = CodeBatchReplies::decode(header, &slots, &packet)?;
                     drop(packet);
                     drop(slots);
+                    // Retry the rejected array once before falling back to singles.
+                    // Both permit guards have already been released.
+                    if replies.request_throttled && attempt == 0 {
+                        let delay =
+                            self.transient_retry_delay(TransientRetryKind::BackedOff, attempt);
+                        if !call_budget.wait_to_retry(delay).await {
+                            return Ok(CodeBatchOutcome::Stopped);
+                        }
+                        continue;
+                    }
                     return self
                         .collect_code_batch_replies(
                             header,
@@ -3183,12 +3192,8 @@ impl ErpcClient {
             };
             // Inspect the gateway body before letting its HTTP status trigger
             // retries, splits or a chain-wide switch to single reads.
-            let error = RpcError::RpcCallFailed {
-                chain,
-                method: METHOD,
-                detail: format_error_chain(&err),
-            }
-            .map_pinned_canonicality(chain, header.block_hash);
+            let error =
+                failure(format_error_chain(&err)).map_pinned_canonicality(chain, header.block_hash);
             let RpcError::RpcCallFailed { ref detail, .. } = error else {
                 return Err(BatchChunkError::Rpc(error));
             };
@@ -3227,11 +3232,8 @@ impl ErpcClient {
             return Err(BatchChunkError::Rpc(error));
         }
 
-        Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
-            chain,
-            method: METHOD,
-            detail: String::from("transient RPC batch retry loop exhausted"),
-        }))
+        let detail = String::from("transient RPC batch retry loop exhausted");
+        Err(BatchChunkError::Rpc(failure(detail)))
     }
 
     async fn collect_code_batch_replies(
@@ -3259,6 +3261,16 @@ impl ErpcClient {
                 resolved.push((key.address, bytes));
             } else if matches!(replies.outcome, Some(BatchChunkError::Rpc(_))) {
                 guard.finish(CodeFlightState::Failed).await;
+            } else if replies.request_throttled && resolved.is_empty() {
+                // Some gateways throttle only arrays. Check one single before
+                // exposing the whole chunk to a potentially shared rate limit.
+                let Some(result) = self
+                    .fetch_code_single(header, key, Some(guard), call_budget)
+                    .await
+                else {
+                    return Ok(resolved);
+                };
+                resolved.push((key.address, result.map_err(BatchChunkError::Rpc)?));
             } else {
                 single_fallbacks.push((key, guard));
             }

@@ -4771,6 +4771,7 @@ enum FaultScript {
 struct CodeReplyGate {
     hold_first: Option<Address>,
     batch_reply: Option<(u16, &'static str)>,
+    replies_left: AtomicUsize,
     drop_once: AtomicBool,
     arrived: Semaphore,
     resume: Semaphore,
@@ -4803,6 +4804,10 @@ impl CodeReplyGate {
         self.active.fetch_sub(1, Ordering::SeqCst);
         if let Some((status, body)) = self.batch_reply
             && req.is_array()
+            && self
+                .replies_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         {
             let body = body
                 .replace(
@@ -4877,6 +4882,7 @@ impl BatchFaultServerState {
             code_gate: Some(CodeReplyGate {
                 hold_first: None,
                 batch_reply: None,
+                replies_left: AtomicUsize::new(usize::MAX),
                 drop_once: AtomicBool::new(false),
                 arrived: Semaphore::new(0),
                 resume: Semaphore::new(0),
@@ -5321,6 +5327,82 @@ fn numbered_address(idx: u16) -> Address {
 }
 
 #[tokio::test]
+async fn get_codes_pinned_batch_bounds_request_wide_throttling_after_split() {
+    let chain = Chain::EthereumMainnet;
+    let addresses: Vec<_> = (1..=100).map(numbered_address).collect();
+    // One pin check, one 413, two children and one retry of the throttled child.
+    // A second throttle permits one single with its usual three retries.
+    // Only success on that address admits the remaining 49 reads.
+    for (status, rejections, single_error, posts) in [
+        (429, 1, None, 5),
+        (200, 1, None, 5),
+        (429, 2, None, 55),
+        (429, 2, Some("rate limit"), 9),
+        (429, 2, Some("block is not canonical"), 6),
+    ] {
+        let mut state = BatchFaultServerState::gated_code(50);
+        let gate = state.code_gate.as_mut().unwrap();
+        let first = numbered_address(51);
+        gate.hold_first = Some(first);
+        gate.batch_reply = Some((
+            status,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":429,"message":"Too many requests"}}"#,
+        ));
+        gate.replies_left.store(rejections, Ordering::SeqCst);
+        gate.resume.add_permits(1);
+        if let Some(message) = single_error {
+            state.code_errors.insert(first, message);
+        }
+        let state = Arc::new(state);
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        state.reset_counters();
+        let result = client.get_codes_pinned_batch(&header, &addresses, 24).await;
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        match single_error {
+            None => {
+                let codes = result.unwrap();
+                assert_eq!(codes.len(), addresses.len());
+                for i in 1_u16..=100 {
+                    let [hi, lo] = i.to_be_bytes();
+                    assert_eq!(
+                        codes.get(&numbered_address(i)).unwrap().as_ref(),
+                        &[0x60, 0x80, hi, lo]
+                    );
+                }
+                client
+                    .get_codes_pinned_batch(&header, &addresses, 24)
+                    .await
+                    .unwrap();
+                assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+            }
+            Some("rate limit") => {
+                assert!(
+                    matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("rate limit"))
+                );
+            }
+            Some(_) => {
+                assert!(
+                    matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash)
+                );
+                client
+                    .get_code_pinned_assumed_canonical(&header, numbered_address(1))
+                    .await
+                    .unwrap();
+                assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn get_codes_pinned_batch_bounds_split_siblings_and_retries_only_the_dropped_child() {
     let chain = Chain::EthereumMainnet;
     // (addresses, upstream cap, concurrency, peak, drop a socket, POSTs including canonicality)
@@ -5647,6 +5729,16 @@ const CODE_BATCH_FAILURES: &[(u16, &str, &str)] = &[
         r#"{"id":null,"error":{"code":-32005,"message":"state unavailable"}}"#,
         "state unavailable",
     ),
+    (
+        200,
+        r#"[{"id":null,"error":{"code":429,"message":"rate limit"}},{"id":FIRST,"error":{"code":3,"message":"execution reverted"}}]"#,
+        "execution reverted",
+    ),
+    (
+        429,
+        r#"{"id":null,"error":{"code":429,"message":"rate limit: block is not canonical"}}"#,
+        "reorg",
+    ),
 ];
 
 #[tokio::test]
@@ -5728,6 +5820,21 @@ async fn get_codes_pinned_batch_matches_exact_ids_and_retries_only_missing_bytes
             true,
         ),
         (r#"[{"id":SECOND,"result":"0xcc"}]"#, 1, true),
+        (
+            r#"[{"id":null,"error":{"code":429,"message":"rate limit"}},{"id":SECOND,"result":"0xcc"}]"#,
+            1,
+            true,
+        ),
+        (
+            r#"{"id":FIRST,"error":{"code":429,"message":"rate limit"}}"#,
+            2,
+            true,
+        ),
+        (
+            r#"{"id":null,"error":{"code":429,"message":"header not found"}}"#,
+            2,
+            true,
+        ),
         (
             r#"[{"id":SECOND,"result":"0xcc"},{"id":FIRST,"error":{"code":429,"message":"rate limit"}}]"#,
             1,
