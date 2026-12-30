@@ -1,6 +1,7 @@
 //! Reproducible 2-vCPU Criterion benchmarks for `hpm-accounting`:
 //! 1. 500-position nested Claim Graph deduplication + Dual Valuation + `PortfolioSnapshot` build
 //! 2. 365-day historical TWR + fixed-point MWR/XIRR + FIFO lot attribution + RFC 4180 CSV export
+//! 3. Chronological acquisitions with and without tracking one open lot
 
 use std::hint::black_box;
 
@@ -218,6 +219,52 @@ fn build_365_day_series() -> Vec<HistoricalCheckpointInput> {
     series
 }
 
+fn bench_lot_appends(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    asset: AssetId,
+    position: &PositionId,
+) {
+    for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+        for every in [0, 1, 16] {
+            let name = format!("lot_append_{method:?}_8192_lookup_every_{every}");
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    let mut ledger = LotLedger::new(asset, method);
+                    let mut tracked = None;
+                    for i in 1_u64..=8192 {
+                        let request = AcquisitionRequest {
+                            lot_id: format!("lot-{i}"),
+                            position_id: position.clone(),
+                            asset,
+                            timestamp_unix_secs: i,
+                            quantity: U256::from(100),
+                            cost_base: U256::from(10_000),
+                            cash_flow_kind: CashFlowKind::ExternalDeposit,
+                        };
+                        assert!(ledger.record_acquisition(request).is_ok(), "book lot");
+                        if every == 0 || !i.is_multiple_of(every) {
+                            continue;
+                        }
+                        let seq = tracked.get_or_insert_with(|| {
+                            let lots = ledger.open_lots();
+                            let Some(first) = lots.first() else {
+                                std::process::abort();
+                            };
+                            first.acquisition_seq
+                        });
+                        let lot = ledger.open_lot_of(position, asset, black_box(*seq));
+                        assert!(
+                            black_box(lot).is_some_and(|l| l.lot_id == "lot-1"),
+                            "track first lot"
+                        );
+                    }
+                    black_box(ledger)
+                });
+            });
+        }
+    }
+}
+
 fn bench_multi_pos_ledger(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     base_weth: AssetId,
@@ -302,6 +349,7 @@ fn bench_accounting(c: &mut Criterion) {
         std::process::abort();
     };
     let asset = AssetId::erc20(Chain::Base, make_token_addr(999));
+    bench_lot_appends(&mut group, asset, &pos_id);
     group.bench_function("fifo_lot_ledger_365_acquisitions_and_disposals", |b| {
         b.iter(|| {
             let mut ledger = LotLedger::new(base_weth, CostBasisMethod::Fifo);
