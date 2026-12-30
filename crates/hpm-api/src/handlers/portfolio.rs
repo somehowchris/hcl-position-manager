@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::B256;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -25,6 +26,7 @@ use bytes::Bytes;
 use hpm_accounting::{
     build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
+use hpm_bridge::{BridgeError, CrossChainSagaStore, SagaRecord};
 use hpm_domain::{AssetId, AssetKind, CostBasisMethod, DiagCode, SCHEMA_VERSION};
 use hpm_indexer::history::{
     MIN_CADENCE_SECS, bracket_archive_block_range, canonical_oracle_token_specs,
@@ -603,11 +605,11 @@ pub async fn list_sagas(
 
 async fn list_active_sagas_single_flight<F>(
     state: &ApiState,
-    store: &hpm_bridge::CrossChainSagaStore,
+    store: &CrossChainSagaStore,
     list_fn: F,
 ) -> Result<Bytes, String>
 where
-    F: FnOnce(&hpm_bridge::CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
+    F: FnOnce(&CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
 {
     let epoch = store.write_epoch();
     if let Some(cached) = state.cached_sagas_list(epoch) {
@@ -669,7 +671,7 @@ pub async fn get_saga_by_id(
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = format!("/v1/sagas/{raw_saga_id}");
     let saga_id = parse_b256_hex(raw_saga_id.as_str(), "saga_id", &instance, &trace_id)?;
-    if state.runtime().saga_store().is_none() {
+    let Some(store) = state.runtime().saga_store() else {
         return Err(ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "CrossChainSagaStore Not Configured",
@@ -679,36 +681,59 @@ pub async fn get_saga_by_id(
             instance,
             trace_id,
         });
-    }
-    let worker_state = state.share();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let Some(store) = worker_state.runtime().saga_store() else {
-            return Ok(None);
-        };
-        store
-            .load_saga(saga_id)
-            .map(|opt| opt.map(|record| SagaRecordDto::from_bridge(&record)))
-            .map_err(|err| format!("failed loading saga: {err}"))
-    })
-    .await
-    .map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail: format!("saga load worker failed: {err}"),
-        instance: String::from(instance.as_str()),
-        trace_id: String::from(trace_id.as_str()),
-    })?
-    .map_err(|detail| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail,
-        instance: String::from(instance.as_str()),
-        trace_id: String::from(trace_id.as_str()),
-    })?;
+    };
+    let loaded = load_saga_detail(&state, store, saga_id, CrossChainSagaStore::load_saga)
+        .await
+        .map_err(|detail| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail,
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
     let dto = loaded.ok_or_else(|| ApiError::NotFound {
         detail: format!("cross-chain saga {saga_id:#x} not found"),
         instance,
         trace_id,
     })?;
     Ok(Json(dto))
+}
+
+async fn load_saga_detail<F>(
+    state: &ApiState,
+    store: &CrossChainSagaStore,
+    saga_id: B256,
+    load: F,
+) -> Result<Option<SagaRecordDto>, String>
+where
+    F: FnOnce(&CrossChainSagaStore, B256) -> Result<Option<SagaRecord>, BridgeError>
+        + Send
+        + 'static,
+{
+    let epoch = store.write_epoch();
+    if let Some(dto) = state.cached_saga_detail(epoch, saga_id)
+        && store.write_epoch() == epoch
+    {
+        return Ok(Some(dto));
+    }
+
+    let worker_state = state.share();
+    tokio::task::spawn_blocking(move || {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            return Ok(None);
+        };
+        let Some(record) =
+            load(store, saga_id).map_err(|err| format!("failed loading saga: {err}"))?
+        else {
+            return Ok(None);
+        };
+        let dto = SagaRecordDto::from_bridge(&record);
+        if record.saga_id == saga_id {
+            worker_state.remember_saga_detail(epoch, record);
+        }
+        Ok(Some(dto))
+    })
+    .await
+    .map_err(|err| format!("saga load worker failed: {err}"))?
 }
 
 /// 100% general RPC-only historical wallet reconstruction & CSV/JSON reconciliation export
@@ -1795,6 +1820,145 @@ mod view_tests {
             tmp,
             crate::state::ApiState::new(crate::config::ApiConfig::default(), runtime, protocols),
         )
+    }
+
+    fn saga_request(i: u8) -> hpm_bridge::CreateSagaRequest {
+        use alloy_primitives::{B256, U256};
+        use hpm_bridge::{BridgeProtocol, CreateSagaRequest};
+        use hpm_domain::{AsyncExecutionStrategy, BoundaryId, Chain};
+
+        CreateSagaRequest {
+            saga_id: B256::repeat_byte(i),
+            boundary_id: BoundaryId(u32::from(i)),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: Address::repeat_byte(1),
+            recipient: Address::repeat_byte(2),
+            expected_src_emitter: Address::repeat_byte(3),
+            expected_dst_asset: default_base_usdc(),
+            expected_dst_emitter: Address::repeat_byte(4),
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000),
+            min_amount_out: U256::from(9_900),
+            fill_deadline_unix_secs: 1_800_000_000,
+            sla_timeout_unix_secs: 1_800_003_600,
+            now_unix_secs: 1_795_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn saga_details_only_cache_successes_and_evict_the_oldest() {
+        use alloy_primitives::B256;
+        use axum::extract::{Path, State};
+        use hpm_bridge::BridgeError;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let store = state.runtime().saga_store().expect("saga store");
+        let inspect =
+            |id: B256| super::get_saga_by_id(State(state.share()), None, Path(format!("{id:#x}")));
+        for i in 1..=9 {
+            store.create_saga(saga_request(i)).expect("create transfer");
+        }
+        let epoch = store.write_epoch();
+        let fail = |_: &hpm_bridge::CrossChainSagaStore, _| {
+            Err(BridgeError::Storage(String::from("test read failure")))
+        };
+        let err = super::load_saga_detail(&state, store, B256::repeat_byte(1), fail)
+            .await
+            .expect_err("read failed");
+        assert!(err.contains("test read failure"));
+        for i in 1..=9 {
+            let id = B256::repeat_byte(i);
+            let row = inspect(id).await.expect("first read").0;
+            assert_eq!(row.boundary_id, u32::from(i));
+            assert_eq!(
+                super::load_saga_detail(&state, store, id, fail)
+                    .await
+                    .expect("cache hit"),
+                Some(row)
+            );
+        }
+        assert!(
+            state
+                .cached_saga_detail(epoch, B256::repeat_byte(1))
+                .is_none()
+        );
+        for i in 10..=20 {
+            assert!(matches!(
+                inspect(B256::repeat_byte(i)).await,
+                Err(crate::ApiError::NotFound { .. })
+            ));
+        }
+        for i in 2..=9 {
+            assert!(
+                state
+                    .cached_saga_detail(epoch, B256::repeat_byte(i))
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn saga_detail_late_read_cannot_replace_a_newer_status() {
+        use alloy_primitives::B256;
+        use axum::extract::{Path, State};
+        use hpm_bridge::SourceBroadcastRecord;
+        use hpm_domain::ExecutionId;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let store = state.runtime().saga_store().expect("saga store");
+        let created = store.create_saga(saga_request(1)).expect("create transfer");
+        let id = created.saga_id;
+        let inspect =
+            || super::get_saga_by_id(State(state.share()), None, Path(format!("{id:#x}")));
+        let original = super::SagaRecordDto::from_bridge(&created);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let slow = super::load_saga_detail(&state, store, id, move |store, id| {
+            let snapshot = store.load_saga(id)?;
+            started.send(()).expect("signal read");
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("release read");
+            Ok(snapshot)
+        });
+        let update = async {
+            ready.await.expect("old snapshot taken");
+            let broadcast = store
+                .record_source_broadcasted(
+                    id,
+                    SourceBroadcastRecord {
+                        source_exec_id: ExecutionId(B256::repeat_byte(10)),
+                        approval_expires_at_unix_secs: 1_800_000_000,
+                        source_nonce_lease_digest: B256::repeat_byte(11),
+                        source_tx_hash: B256::repeat_byte(12),
+                        now_unix_secs: 1_795_000_001,
+                    },
+                )
+                .expect("broadcast");
+            let expected = super::SagaRecordDto::from_bridge(&broadcast);
+            for _ in 0..2 {
+                assert_eq!(inspect().await.expect("reloaded").0, expected);
+            }
+            release.send(()).expect("release old read");
+            expected
+        };
+        let (old, newer) = tokio::join!(slow, update);
+        assert_eq!(old.expect("old read"), Some(original));
+        assert_eq!(
+            state.cached_saga_detail(store.write_epoch(), id),
+            Some(newer)
+        );
+
+        let failed = store
+            .record_source_failed(id, "reverted", 1_795_000_002)
+            .expect("terminal");
+        let expected = super::SagaRecordDto::from_bridge(&failed);
+        assert!(expected.is_terminal_or_custody_safe);
+        for _ in 0..3 {
+            assert_eq!(inspect().await.expect("terminal read").0, expected);
+        }
     }
 
     #[tokio::test]

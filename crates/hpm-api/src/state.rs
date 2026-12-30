@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
+use hpm_bridge::SagaRecord;
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, Chain, Diagnostic, DualValuation, ExecutionTarget,
     FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION,
@@ -36,8 +37,8 @@ use crate::dto::{
     CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
     DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse,
     PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse,
-    ProtocolModuleDto, RemediationDto, SimulateResponse, TextEditDto, UnsignedEip1559TxDto,
-    VerifiedContractBindingDto,
+    ProtocolModuleDto, RemediationDto, SagaRecordDto, SimulateResponse, TextEditDto,
+    UnsignedEip1559TxDto, VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
@@ -1331,6 +1332,14 @@ struct CachedSagaReadiness {
     result: Result<(), Arc<str>>,
 }
 
+/// FIFO of successful detail reads from one store epoch. The cache owns the
+/// decoded records, with the unbounded status notes removed before insertion.
+#[derive(Debug, Default)]
+struct CachedSagaDetails {
+    epoch: u64,
+    records: VecDeque<SagaRecord>,
+}
+
 /// Write-epoch-keyed pre-serialized JSON response for `GET /v1/sagas`.
 #[derive(Debug)]
 struct CachedSagasList {
@@ -1583,6 +1592,7 @@ struct ApiStateInner {
     saga_readiness_flight: Arc<AsyncMutex<()>>,
     /// Write-epoch-keyed pre-serialized JSON cache for `GET /v1/sagas`.
     sagas_list_cache: RwLock<Option<CachedSagasList>>,
+    saga_details: RwLock<CachedSagaDetails>,
     /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.
     sagas_list_flight: Arc<AsyncMutex<()>>,
     /// Detached `POST /v1/analyze` jobs and their recently finished results.
@@ -1686,6 +1696,7 @@ impl ApiState {
                 saga_readiness_cache: RwLock::new(None),
                 saga_readiness_flight: Arc::new(AsyncMutex::new(())),
                 sagas_list_cache: RwLock::new(None),
+                saga_details: RwLock::default(),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
                 analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
                 plans: RwLock::new(BoundedMap::new(cache_cap)),
@@ -1874,6 +1885,45 @@ impl ApiState {
         &self,
     ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
         Arc::clone(&self.inner.saga_readiness_flight).try_lock_owned()
+    }
+
+    #[must_use]
+    pub(crate) fn cached_saga_detail(&self, epoch: u64, saga_id: B256) -> Option<SagaRecordDto> {
+        let guard = self.inner.saga_details.read();
+        if guard.epoch != epoch {
+            return None;
+        }
+        guard
+            .records
+            .iter()
+            .find(|record| record.saga_id == saga_id)
+            .map(SagaRecordDto::from_bridge)
+    }
+
+    pub(crate) fn remember_saga_detail(&self, epoch: u64, mut record: SagaRecord) {
+        const CAPACITY: usize = 8;
+        // This free-form string is not part of SagaRecordDto. Drop it outside the lock.
+        record.status_note = None;
+        let mut guard = self.inner.saga_details.write();
+        // Recheck under the lock so a delayed worker cannot displace newer results.
+        if self
+            .runtime()
+            .saga_store()
+            .is_none_or(|store| store.write_epoch() != epoch)
+        {
+            return;
+        }
+        if epoch != guard.epoch {
+            guard.records.clear();
+            guard.epoch = epoch;
+        }
+        if guard.records.iter().any(|r| r.saga_id == record.saga_id) {
+            return;
+        }
+        if guard.records.len() == CAPACITY {
+            let _ = guard.records.pop_front();
+        }
+        guard.records.push_back(record);
     }
 
     /// Looks up a cached pre-serialized `GET /v1/sagas` JSON payload matching `epoch`.
