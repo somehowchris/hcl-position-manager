@@ -2264,11 +2264,8 @@ impl IndexerStore {
         let Ok(entries) = fs::read_dir(&self.snapshot_dir) else {
             return;
         };
-        // Directory length only guides this choice. Either strategy
-        // covers the complete range of older names. Only private recovery may
-        // skip the public block paths.
+        // Only private recovery may skip the public block paths.
         if newly_written_path.is_none()
-            && self.snapshot_dir.metadata().is_ok_and(|m| m.len() > 4096)
             && let Some(mut scan) = cleanup.take()
         {
             match self.collect_short_rollback_history(&gen_prefix, &mut scan) {
@@ -2350,10 +2347,23 @@ impl IndexerStore {
             .strip_prefix(prefix)
             .and_then(|name| name.strip_suffix(".rkyv"))
             .and_then(snapshot_number)
-            .filter(|&n| n <= 16)
+            .filter(|&n| n <= 32)
         else {
             return Ok(false);
         };
+        // Check up to seven names without relying on a directory size hint.
+        // Reserve larger batches for correspondingly larger directories.
+        // Both strategies cover every possible older generation.
+        if end > 8 {
+            let threshold = if end <= 16 { 4096 } else { 8192 };
+            if !self
+                .snapshot_dir
+                .metadata()
+                .is_ok_and(|m| m.len() > threshold)
+            {
+                return Ok(false);
+            }
+        }
         for n in 1..end {
             let path = self.snapshot_dir.join(format!("{prefix}{n}.rkyv"));
             match path.symlink_metadata() {

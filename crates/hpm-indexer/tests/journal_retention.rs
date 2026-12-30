@@ -644,6 +644,48 @@ fn reconciliation_and_replay_bound_both_snapshot_histories() {
 }
 
 #[test]
+fn recovery_keeps_four_verified_backups_across_large_directory_scan_limits() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let snapshots = store.snapshot_dir();
+    let generation = |n: u64| snapshots.join(format!("snapshot-chain-8453-gen-{n}.rkyv"));
+    // A large directory with unrelated entries must never make a partial scan
+    // sufficient to prune. Include a gap and an unowned file among the newest.
+    for n in 0..512 {
+        std::fs::write(snapshots.join(format!("unrelated-{n}")), []).unwrap();
+    }
+    for n in 0..33 {
+        let pin = rollback_one(&store, tip - n).unwrap();
+        if n == 16 {
+            std::fs::remove_file(generation(15)).unwrap();
+            let replacement = snapshots.join("unrelated-0");
+            std::fs::write(&replacement, b"replacement").unwrap();
+            std::fs::rename(replacement, generation(14)).unwrap();
+        }
+        let active = store
+            .reconcile_snapshot_with_journal(CHAIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.header.block_number, tip - n - 1);
+        assert!(snapshots.join(pin.snapshot_file).is_file());
+        if n == 16 || n == 17 {
+            assert!(generation(12).is_file());
+            assert!(!generation(15).exists());
+        }
+        if n == 18 {
+            assert_eq!(generation(12).exists(), !cfg!(unix));
+        }
+        if n == 31 || n == 32 {
+            assert!(generation(n - 3).is_file());
+            assert_eq!(generation(n - 4).exists(), !cfg!(unix));
+        }
+    }
+    assert_eq!(std::fs::read(generation(14)).unwrap(), b"replacement");
+    assert!(snapshots.join("unrelated-511").is_file());
+}
+
+#[test]
 fn snapshot_temp_collisions_preserve_unowned_files() {
     // An isolated process makes both writers' process-local filename sequences deterministic.
     const CHILD: &str = "HPM_TEST_SNAPSHOT_COLLISIONS";
