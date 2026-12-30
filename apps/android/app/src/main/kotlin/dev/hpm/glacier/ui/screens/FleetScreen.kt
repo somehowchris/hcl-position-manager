@@ -44,7 +44,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import dev.hpm.glacier.bridge.FleetPositionRow
 import dev.hpm.glacier.bridge.FleetSlice
 import dev.hpm.glacier.bridge.FleetSortKey
 import dev.hpm.glacier.design.GlacierAmountFormatter
@@ -104,23 +103,7 @@ fun FleetScreen(
     val listState = rememberLazyListState()
 
     val liveSortedRows = remember(slice.rows, slice.searchQuery, slice.selectedChainFilter, slice.sortKey) {
-        val q = slice.searchQuery.trim().lowercase()
-        val matched = slice.rows.filter { row ->
-            val chainOk = slice.selectedChainFilter == "All" ||
-                row.chainLabel.equals(slice.selectedChainFilter, ignoreCase = true)
-            val textOk = q.isEmpty() ||
-                row.label.lowercase().contains(q) ||
-                row.protocol.lowercase().contains(q) ||
-                row.chainLabel.lowercase().contains(q)
-            chainOk && textOk
-        }
-        when (slice.sortKey) {
-            FleetSortKey.VALUE_DESC -> matched.sortedWith(
-                compareByDescending<FleetPositionRow> { it.pinned }.thenByDescending { it.realizableMinor },
-            )
-            FleetSortKey.GAP_DESC -> matched.sortedByDescending { it.exitGapBps }
-            FleetSortKey.HF_ASC -> matched.sortedBy { it.healthFactorBps ?: Int.MAX_VALUE }
-        }
+        visibleFleetRows(slice)
     }
 
     val liveIds = remember(liveSortedRows) { liveSortedRows.map { it.positionId } }
