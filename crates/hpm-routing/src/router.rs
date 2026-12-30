@@ -801,7 +801,7 @@ fn is_plain_curve_pool(snapshot: &PoolSnapshot, pool: PoolId) -> bool {
     )
 }
 
-/// Extend a single, unbranched prefix. Each leg here updates only its own pool.
+/// Extend one prefix. Each leg here updates only its own pool.
 /// Keep first-touch order, replacing a repeated pool's score after the entire trade commits.
 fn advance_prefix_overlay(
     overlay: &mut PoolOverlay<'_>,
@@ -827,16 +827,95 @@ fn advance_prefix_overlay(
     Ok(())
 }
 
+/// A slot stays local to one search, where each successful extension has a
+/// unique index in `PortfolioSearch::steps`. The last step identifies
+/// its entire committed history, even across intervening unroutable steps.
+struct BranchState<'s> {
+    tip: Option<usize>,
+    overlay: PoolOverlay<'s>,
+    scores: SmallVec<[(PoolId, u64); 16]>,
+}
+
+impl<'s> BranchState<'s> {
+    fn new(snapshot: &'s PoolSnapshot) -> Self {
+        Self {
+            tip: None,
+            overlay: PoolOverlay::new(snapshot),
+            scores: SmallVec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.overlay.reset();
+        self.scores.clear();
+        self.tip = None;
+    }
+
+    fn restore(
+        &mut self,
+        search: &PortfolioSearch,
+        prefix: &PortfolioPrefix,
+    ) -> Result<(), RoutingError> {
+        let Some((&tip, parents)) = prefix.steps.split_last() else {
+            self.reset();
+            return Ok(());
+        };
+        let snapshot = self.overlay.snapshot();
+        let step = search.steps.get(tip).and_then(Option::as_ref);
+        if parents.last().copied() == self.tip
+            && let Some(step) = step
+            && !matches!(step, PortfolioStep::Routed(prior) if prior.legs.iter().any(|leg|
+                leg.protocol_tag == PoolKindTag::CurveNg && !is_plain_curve_pool(snapshot, leg.pool_id)
+            ))
+        {
+            if let PortfolioStep::Routed(prior) = step
+                && let Err(err) = advance_prefix_overlay(&mut self.overlay, &mut self.scores, prior)
+            {
+                // A failed commit may already have updated some pools.
+                self.reset();
+                return Err(err);
+            }
+        } else {
+            // A sibling won this slot, or a Curve leg could also update its base.
+            let priors: PrefixStepList<'_> = search.route_steps(prefix).collect();
+            self.overlay = build_prefix_overlay(snapshot, &priors)?;
+            self.scores.clear();
+            let view = SnapshotView::with_overlay(&self.overlay);
+            self.overlay.for_each_touched_pool(|pid| {
+                self.scores
+                    .push((pid, normalized_pool_score_in_view(view, pid)));
+            });
+        }
+        self.tip = Some(tip);
+        Ok(())
+    }
+}
+
+struct BranchJob<'a, 's> {
+    state: &'a mut BranchState<'s>,
+    search: &'a PortfolioSearch,
+    prefix: &'a PortfolioPrefix,
+}
+
 fn collect_prefix_mutated_pools(
     snapshot: &PoolSnapshot,
     curve_base_index: &CurveBasePoolIndex,
     prior_lists: &[PrefixStepList<'_>],
 ) -> SmallVec<[PoolId; 64]> {
     let mut mutated: SmallVec<[PoolId; 64]> = SmallVec::new();
+    let mut seen = hashbrown::HashSet::new();
     for priors in prior_lists {
         for &(_, prior) in priors {
             for leg in &prior.legs {
-                if !mutated.contains(&leg.pool_id) {
+                let new_pool = if mutated.spilled() {
+                    if seen.is_empty() {
+                        seen.extend(mutated.iter().copied());
+                    }
+                    seen.insert(leg.pool_id)
+                } else {
+                    !mutated.contains(&leg.pool_id)
+                };
+                if new_pool {
                     mutated.push(leg.pool_id);
                 }
             }
@@ -888,7 +967,7 @@ type PrefixStepList<'a> = SmallVec<[(usize, &'a Arc<RoutedTrade>); 8]>;
 fn evaluate_portfolio_prefixes(
     snapshot: &PoolSnapshot,
     workers: &mut Vec<Option<PortfolioWorker>>,
-    prior_lists: &[PrefixStepList<'_>],
+    prior_lists: &mut [BranchJob<'_, '_>],
     shared_params: ThreadSolveParams<'_>,
     trade: &NetExternalTrade,
     progress: Progress,
@@ -911,13 +990,13 @@ fn evaluate_portfolio_prefixes(
         let mut iter = workers
             .iter_mut()
             .take(actual_workers)
-            .zip(prior_lists.chunks(chunk_size))
+            .zip(prior_lists.chunks_mut(chunk_size))
             .zip(outcomes.chunks_mut(chunk_size));
         let first = iter.next();
         for ((worker_slot, priors_chunk), out_chunk) in iter {
             let run_chunk = move || {
                 let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
-                for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
+                for (priors, out_slot) in priors_chunk.iter_mut().zip(out_chunk.iter_mut()) {
                     *out_slot = Some(run_prefix_worker(
                         snapshot,
                         worker,
@@ -948,7 +1027,7 @@ fn evaluate_portfolio_prefixes(
         }
         if let Some(((worker_slot, priors_chunk), out_chunk)) = first {
             let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
-            for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
+            for (priors, out_slot) in priors_chunk.iter_mut().zip(out_chunk.iter_mut()) {
                 *out_slot = Some(run_prefix_worker(
                     snapshot,
                     worker,
@@ -967,7 +1046,7 @@ fn evaluate_portfolio_prefixes(
         && let Some(worker_slot) = workers.first_mut()
     {
         let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
-        for (priors, out_slot) in prior_lists.iter().zip(outcomes.iter_mut()) {
+        for (priors, out_slot) in prior_lists.iter_mut().zip(outcomes.iter_mut()) {
             if out_slot.is_none() {
                 *out_slot = Some(run_prefix_worker(
                     snapshot,
@@ -1020,9 +1099,8 @@ fn search_portfolio(
         };
     let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
     let curve_base_index = CurveBasePoolIndex::build(snapshot);
-    let mut overlay = PoolOverlay::new(snapshot);
-    let mut scores = SmallVec::new();
-    let mut reuse_prefix = true;
+    let mut first = BranchState::new(snapshot);
+    let mut branches = Vec::new();
 
     for trade in trades {
         let mut next = Vec::new();
@@ -1030,8 +1108,10 @@ fn search_portfolio(
         let prefixes = core::mem::take(&mut search.prefixes);
 
         let prefix_cache = if prefixes.len() >= 2 {
-            // Once histories diverge, rebuild each independently even if the beam narrows.
-            reuse_prefix = false;
+            // Keep independent overlays for the bounded beam, including after it narrows.
+            branches.resize_with(prefixes.len().saturating_sub(1), || {
+                BranchState::new(snapshot)
+            });
             let prior_lists: Vec<PrefixStepList<'_>> = prefixes
                 .iter()
                 .map(|prefix| search.route_steps(prefix).collect())
@@ -1078,14 +1158,19 @@ fn search_portfolio(
                 prefix_cache: prefix_cache.as_ref(),
             };
             let outcomes = {
-                let prior_lists: Vec<PrefixStepList<'_>> = prefixes
+                let mut jobs: Vec<_> = prefixes
                     .iter()
-                    .map(|prefix| search.route_steps(prefix).collect())
+                    .zip(core::iter::once(&mut first).chain(&mut branches))
+                    .map(|(prefix, state)| BranchJob {
+                        state,
+                        search: &search,
+                        prefix,
+                    })
                     .collect();
                 evaluate_portfolio_prefixes(
                     snapshot,
                     workers,
-                    &prior_lists,
+                    &mut jobs,
                     shared_params,
                     trade,
                     progress,
@@ -1125,45 +1210,20 @@ fn search_portfolio(
                 }
             }
         } else {
-            for prefix in prefixes {
-                // Commit only the immediately preceding step. A local failure leaves the
-                // prefix unchanged, and the final trade never needs a commit.
-                if reuse_prefix
-                    && let Some(PortfolioStep::Routed(prior)) = prefix
-                        .steps
-                        .last()
-                        .and_then(|&idx| search.steps.get(idx))
-                        .and_then(Option::as_ref)
-                {
-                    if prior.legs.iter().any(|leg| {
-                        leg.protocol_tag == PoolKindTag::CurveNg
-                            && !is_plain_curve_pool(snapshot, leg.pool_id)
-                    }) {
-                        reuse_prefix = false;
-                    } else {
-                        advance_prefix_overlay(&mut overlay, &mut scores, prior)?;
-                    }
-                }
-                if !reuse_prefix {
-                    let prior_steps: PrefixStepList<'_> = search.route_steps(&prefix).collect();
-                    overlay = build_prefix_overlay(snapshot, &prior_steps)?;
-                    scores.clear();
-                    let view = SnapshotView::with_overlay(&overlay);
-                    overlay.for_each_touched_pool(|pid| {
-                        if !scores.iter().any(|&(existing, _)| existing == pid) {
-                            scores.push((pid, normalized_pool_score_in_view(view, pid)));
-                        }
-                    });
-                }
+            for (prefix, state) in prefixes
+                .into_iter()
+                .zip(core::iter::once(&mut first).chain(&mut branches))
+            {
+                state.restore(&search, &prefix)?;
                 if let Some(graph) = base_graph.as_ref()
-                    && !scores.is_empty()
+                    && !state.scores.is_empty()
                 {
-                    scratch.set_shared_graph_overlay(snapshot, Arc::clone(graph), &scores);
+                    scratch.set_shared_graph_overlay(snapshot, Arc::clone(graph), &state.scores);
                 }
                 let res = route_trade_finalists(
                     scratch,
                     ctx,
-                    SnapshotView::with_overlay(&overlay),
+                    SnapshotView::with_overlay(&state.overlay),
                     trade,
                     progress,
                     floors,
@@ -1210,24 +1270,18 @@ fn search_portfolio(
 fn run_prefix_worker(
     snapshot: &PoolSnapshot,
     worker: &mut PortfolioWorker,
-    priors: &[(usize, &Arc<RoutedTrade>)],
+    job: &mut BranchJob<'_, '_>,
     params: ThreadSolveParams<'_>,
     trade: &NetExternalTrade,
     progress: Progress,
     floors: PortfolioFloors<'_>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
-    let overlay = build_prefix_overlay(snapshot, priors)?;
-    let view = SnapshotView::with_overlay(&overlay);
+    job.state.restore(job.search, job.prefix)?;
+    let view = SnapshotView::with_overlay(&job.state.overlay);
     if let Some(graph) = params.base_graph {
-        let mut mutated: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
-        overlay.for_each_touched_pool(|pid| {
-            if !mutated.iter().any(|&(existing, _)| existing == pid) {
-                mutated.push((pid, normalized_pool_score_in_view(view, pid)));
-            }
-        });
         worker
             .scratch
-            .set_shared_graph_overlay(snapshot, Arc::clone(graph), &mutated);
+            .set_shared_graph_overlay(snapshot, Arc::clone(graph), &job.state.scores);
     }
     let thread_clock = SolveClock::Monotonic(params.mono_clock);
     let thread_gate = BudgetGate::from_parts(params.budget, params.deadline_us, &thread_clock);
@@ -6182,13 +6236,26 @@ mod tests {
         };
 
         // Six independent empty-prior prefixes to evaluate across bounded worker counts.
-        let prior_lists: Vec<PrefixStepList<'_>> = (0..6).map(|_| SmallVec::new()).collect();
+        let search = PortfolioSearch {
+            prefixes: Vec::new(),
+            steps: Vec::new(),
+        };
+        let prefix = PortfolioPrefix::default();
+        let mut states: Vec<_> = (0..6).map(|_| BranchState::new(&snap)).collect();
+        let mut prior_lists: Vec<_> = states
+            .iter_mut()
+            .map(|state| BranchJob {
+                state,
+                search: &search,
+                prefix: &prefix,
+            })
+            .collect();
 
         let mut serial_workers = Vec::new();
         let serial_outcomes = evaluate_portfolio_prefixes(
             &snap,
             &mut serial_workers,
-            &prior_lists,
+            &mut prior_lists,
             shared_params,
             &trade,
             progress,
@@ -6206,7 +6273,7 @@ mod tests {
         let bounded_outcomes = evaluate_portfolio_prefixes(
             &snap,
             &mut bounded_workers,
-            &prior_lists,
+            &mut prior_lists,
             shared_params,
             &trade,
             progress,
@@ -6224,7 +6291,7 @@ mod tests {
         let fallback_outcomes = evaluate_portfolio_prefixes(
             &snap,
             &mut fallback_workers,
-            &prior_lists,
+            &mut prior_lists,
             shared_params,
             &trade,
             progress,
@@ -6426,6 +6493,49 @@ mod tests {
             advance_prefix_overlay(&mut failed, &mut failed_scores, &trade_bad),
             Err(RoutingError::CommitDiverged { pool_id: PoolId(0) })
         ));
+
+        // A branch slot can gain an unroutable step, advance the same pool twice,
+        // or be reassigned to a sibling with a shorter committed history.
+        let mut search = PortfolioSearch {
+            prefixes: Vec::new(),
+            steps: Vec::new(),
+        };
+        let root = PortfolioPrefix::default();
+        let first = search.extend(&root, PortfolioStep::Routed(Arc::clone(&trade_ok)), 0);
+        let skipped = search.extend(
+            &first,
+            PortfolioStep::Unroutable(RoutingError::TokenAbsent { demand_index: 1 }),
+            0,
+        );
+        let second = search.extend(&skipped, PortfolioStep::Routed(Arc::clone(&trade_ok_2)), 0);
+        let sibling = search.extend(&root, PortfolioStep::Routed(Arc::clone(&trade_ok)), 1);
+        let failed = search.extend(&sibling, PortfolioStep::Routed(trade_bad), 0);
+        let mut state = BranchState::new(&base_snap);
+        for (prefix, rebuilt) in [
+            (&first, &ov0),
+            (&skipped, &ov0),
+            (&second, &ov1),
+            (&sibling, &ov0),
+        ] {
+            state.restore(&search, prefix).expect("branch restored");
+            assert_eq!(
+                state
+                    .overlay
+                    .quote_swap_for_execution(PoolId(0), TokenId(0), TokenId(1), dx1)
+                    .expect("branch quote"),
+                rebuilt
+                    .quote_swap_for_execution(PoolId(0), TokenId(0), TokenId(1), dx1)
+                    .expect("rebuilt quote")
+            );
+            let score =
+                normalized_pool_score_in_view(SnapshotView::with_overlay(rebuilt), PoolId(0));
+            assert_eq!(state.scores.as_slice(), &[(PoolId(0), score)]);
+        }
+        assert!(matches!(
+            state.restore(&search, &failed),
+            Err(RoutingError::CommitDiverged { .. })
+        ));
+        assert!(state.overlay.is_empty() && state.scores.is_empty() && state.tip.is_none());
 
         let empty_ov = build_prefix_overlay(&base_snap, &[]).expect("empty prefix");
         assert!(empty_ov.is_empty());
