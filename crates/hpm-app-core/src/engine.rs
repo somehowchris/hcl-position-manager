@@ -1382,6 +1382,52 @@ impl AppCore {
         project_watch_snapshot(&self.snapshot, Some(self.pause_capability_nonce))
     }
 
+    /// Drop the live portfolio's bridge records before switching sources. Ordinary
+    /// partial snapshots must keep them, including when the saga endpoint is down.
+    /// This also retires any open bridge review without touching unrelated plans.
+    #[must_use]
+    pub fn discard_portfolio_sagas(&mut self) -> DispatchOutput {
+        let mut dirty = DirtySlices::empty();
+        if self.snapshot.shell.operating_mode != OperatingMode::DemoLocked {
+            // A rejected receipt can leave the old saga ID and amounts in the shell.
+            if let Some(banner) = &self.snapshot.shell.status_banner
+                && self
+                    .saga_index
+                    .keys()
+                    .any(|id| !id.is_empty() && banner.contains(id))
+            {
+                self.snapshot.shell.status_banner = None;
+                dirty.mark(DirtySlices::SHELL);
+            }
+            self.snapshot.saga.sagas.clear();
+            self.snapshot.saga.selected_saga_id = None;
+            self.saga_index.clear();
+            if self.refresh_saga_counters() {
+                dirty.mark(DirtySlices::FLEET);
+            }
+            dirty.mark(DirtySlices::SAGA);
+            if matches!(
+                self.snapshot.review.review_origin,
+                ReviewOrigin::SagaWave1 { .. } | ReviewOrigin::OpStackStep { .. }
+            ) {
+                self.raw_review = RawReviewAmounts::empty();
+                self.snapshot.review = build_empty_snapshot(&TestHarnessConfig {
+                    frozen_clock_ms: Some(self.snapshot.shell.now_unix_ms),
+                    locale: Some(self.snapshot.shell.locale),
+                    ..TestHarnessConfig::default()
+                })
+                .review;
+                self.recompute_review_gate(&mut dirty);
+            }
+            self.bump_revisions(dirty);
+        }
+        DispatchOutput {
+            effects: Vec::new(),
+            dirty,
+            revision: self.snapshot.revision,
+        }
+    }
+
     /// Pure deterministic state transition entry point (`AppCommand -> DispatchOutput`).
     pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
         self.dispatch_with_fleet_filter_delta(cmd).0
