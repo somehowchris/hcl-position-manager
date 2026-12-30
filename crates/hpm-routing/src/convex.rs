@@ -10680,53 +10680,89 @@ mod tests {
         (snap, paths)
     }
 
-    #[test]
-    fn frank_wolfe_prepared_cache_matches_uncached_reference_bit_for_bit() {
+    fn check_frank_wolfe_parity_case(num_pools: u32, amount_units: u64) -> Result<(), String> {
         let wad_u256 = U256::from(WAD);
-        for (num_pools, amount_units) in [(37u32, 800_000u64), (100u32, 900_000u64)] {
-            let (snap, paths) = build_non_cp_fw_test_graph(num_pools);
-            let path_refs: Vec<&CandidatePath> = paths.iter().collect();
-            let amount_in = U256::from(amount_units) * wad_u256;
+        let (snap, paths) = build_non_cp_fw_test_graph(num_pools);
+        let path_refs: Vec<&CandidatePath> = paths.iter().collect();
+        let amount_in = U256::from(amount_units).saturating_mul(wad_u256);
 
-            let uncached =
-                solve_projected_frank_wolfe_uncached_ref(&snap, &path_refs, amount_in).unwrap();
-            let cached = solve_fast_convex_split(&snap, &path_refs, amount_in).unwrap();
+        let (uncached, cached) = std::thread::scope(|inner| {
+            let u_h = inner
+                .spawn(|| solve_projected_frank_wolfe_uncached_ref(&snap, &path_refs, amount_in));
+            let c_res = solve_fast_convex_split(&snap, &path_refs, amount_in);
+            let u_res = u_h
+                .join()
+                .map_err(|_| String::from("uncached FW worker panicked"))?;
+            Ok::<_, String>((
+                u_res.map_err(|e| format!("uncached FW err: {e}"))?,
+                c_res.map_err(|e| format!("cached FW err: {e}"))?,
+            ))
+        })?;
 
-            assert_eq!(
-                cached.backend,
-                ConvexBackendUsed::DualDecompositionFrankWolfe,
-                "shared-hub graph must exercise Frank-Wolfe"
-            );
-            assert!(
-                cached.iterations >= 4,
+        if cached.backend != ConvexBackendUsed::DualDecompositionFrankWolfe {
+            return Err(format!(
+                "shared-hub graph must exercise Frank-Wolfe, got {:?}",
+                cached.backend
+            ));
+        }
+        if cached.iterations < 4 {
+            return Err(format!(
                 "expected multi-iteration coupled Frank-Wolfe on {num_pools}-pool graph, got {}",
                 cached.iterations
-            );
-            assert_eq!(cached.iterations, uncached.iterations);
-            assert_eq!(cached.paths, uncached.paths);
-            assert_eq!(cached.weights, uncached.weights);
-            assert_eq!(
-                cached.relaxed_objective_out.to_bits(),
-                uncached.relaxed_objective_out.to_bits(),
-                "Frank-Wolfe relaxed objective must match uncached reference bit-for-bit"
-            );
-
-            // Stage-4 exact U256 replay also matches identically.
-            let c_refs: Vec<_> = cached.paths.iter().collect();
-            let u_refs: Vec<_> = uncached.paths.iter().collect();
-            let c_amts =
-                crate::replay::quantize_split_amounts_u256(amount_in, &cached.weights, 0).unwrap();
-            let u_amts =
-                crate::replay::quantize_split_amounts_u256(amount_in, &uncached.weights, 0)
-                    .unwrap();
-            let c_rep =
-                crate::replay::replay_split_sequential(&snap, Chain::Base, &c_refs, &c_amts, 50)
-                    .unwrap();
-            let u_rep =
-                crate::replay::replay_split_sequential(&snap, Chain::Base, &u_refs, &u_amts, 50)
-                    .unwrap();
-            assert_eq!(c_rep.total_amount_out, u_rep.total_amount_out);
+            ));
         }
+        if cached.iterations != uncached.iterations {
+            return Err(format!(
+                "iterations mismatch: {} vs {}",
+                cached.iterations, uncached.iterations
+            ));
+        }
+        if cached.paths != uncached.paths {
+            return Err(String::from("paths mismatch"));
+        }
+        if cached.weights != uncached.weights {
+            return Err(String::from("weights mismatch"));
+        }
+        if cached.relaxed_objective_out.to_bits() != uncached.relaxed_objective_out.to_bits() {
+            return Err(String::from(
+                "Frank-Wolfe relaxed objective must match uncached reference bit-for-bit",
+            ));
+        }
+
+        // Stage-4 exact U256 replay also matches identically.
+        let c_refs: Vec<_> = cached.paths.iter().collect();
+        let u_refs: Vec<_> = uncached.paths.iter().collect();
+        let c_amts = crate::replay::quantize_split_amounts_u256(amount_in, &cached.weights, 0)
+            .map_err(|e| format!("c_amts err: {e}"))?;
+        let u_amts = crate::replay::quantize_split_amounts_u256(amount_in, &uncached.weights, 0)
+            .map_err(|e| format!("u_amts err: {e}"))?;
+        let c_rep =
+            crate::replay::replay_split_sequential(&snap, Chain::Base, &c_refs, &c_amts, 50)
+                .map_err(|e| format!("c_rep err: {e}"))?;
+        let u_rep =
+            crate::replay::replay_split_sequential(&snap, Chain::Base, &u_refs, &u_amts, 50)
+                .map_err(|e| format!("u_rep err: {e}"))?;
+        if c_rep.total_amount_out != u_rep.total_amount_out {
+            return Err(format!(
+                "replay mismatch: {} vs {}",
+                c_rep.total_amount_out, u_rep.total_amount_out
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frank_wolfe_prepared_cache_matches_uncached_reference_bit_for_bit() {
+        let (r0, r1) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| check_frank_wolfe_parity_case(37, 800_000));
+            let r1 = check_frank_wolfe_parity_case(100, 900_000);
+            let r0 = h0
+                .join()
+                .unwrap_or_else(|_| Err(String::from("FW parity worker panicked")));
+            (r0, r1)
+        });
+        assert!(r0.is_ok(), "{r0:?}");
+        assert!(r1.is_ok(), "{r1:?}");
     }
 
     fn assign_test_model_cols(models: &mut [ConicPoolModel]) -> (usize, usize) {
@@ -10851,6 +10887,18 @@ mod tests {
         reason = "50-graph mixed-protocol differential oracle comparing component 1D KKT against Clarabel IPM"
     )]
     fn single_hub_star_component_kkt_matches_clarabel_across_50_randomized_graphs() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StarCase {
+            case: usize,
+            num_tokens: usize,
+            amount_in: f64,
+            scales: Vec<f64>,
+            models: Vec<ConicPoolModel>,
+            psi_col: usize,
+            total_vars: usize,
+        }
+
         let mut state = 0x5EED_CAFE_1234_5678u64;
         let mut next_f64 = |lo: f64, hi: f64| -> f64 {
             state = state
@@ -10860,18 +10908,18 @@ mod tests {
             (hi - lo).mul_add(u, lo)
         };
 
-        let mut scratch = RoutingScratchpad::new();
         let budget = SolveBudget::Iterations {
             conic: 120,
             dual: 64,
             active_sets: 32,
         };
+        let src = 0usize;
+        let dst = 1usize;
 
+        let mut cases = Vec::with_capacity(50);
         for case in 0..50usize {
             let num_stars = 1 + (case % 4);
             let num_tokens = 2 + num_stars;
-            let src = 0usize;
-            let dst = 1usize;
             let amount_in = next_f64(25.0, 250.0);
             let base_price = 3_000.0_f64; // dst per src
             let mut scales = vec![amount_in, amount_in * base_price];
@@ -11012,66 +11060,131 @@ mod tests {
             }
 
             let (psi_col, total_vars) = assign_test_model_cols(&mut models);
-            let kkt_res = solve_component_1d_kkt_conic(
-                &models, &scales, num_tokens, src, dst, total_vars, amount_in,
-            );
-            assert!(
-                kkt_res.is_some(),
-                "case {case}: component KKT unexpectedly returned None"
-            );
-            let (kkt_x, _, kkt_obj_s) = kkt_res.unwrap();
-
-            let clarabel_res = solve_conic_instance(
-                &models,
-                &scales,
+            cases.push(StarCase {
+                case,
                 num_tokens,
-                src,
-                dst,
+                amount_in,
+                scales,
+                models,
                 psi_col,
                 total_vars,
-                budget,
-                &mut scratch,
-            );
-            assert!(
-                clarabel_res.is_ok(),
-                "case {case}: Clarabel failed: {:?}",
-                clarabel_res.err()
-            );
-            let (_, _, clarabel_obj_s) = clarabel_res.unwrap();
-
-            let dst_scale = scales.get(dst).copied().unwrap_or(1.0);
-            let src_scale = scales.get(src).copied().unwrap_or(1.0);
-            let kkt_obj = kkt_obj_s * dst_scale;
-            let clarabel_obj = clarabel_obj_s * dst_scale;
-            assert!(
-                kkt_obj >= clarabel_obj * (1.0 - 1e-5) && kkt_obj <= clarabel_obj * (1.0 + 1e-4),
-                "case {case}: obj mismatch kkt={kkt_obj:.6} clarabel={clarabel_obj:.6}"
-            );
-
-            // Verify budget feasibility and intermediate-hub flow conservation in `kkt_x`.
-            let psi_src = -kkt_x.get(psi_col).copied().unwrap_or(0.0) * src_scale;
-            assert!(
-                psi_src <= amount_in * (1.0 + 1e-5),
-                "case {case}: budget exceeded used={psi_src} budget={amount_in}"
-            );
-            for (mid, &mid_scale) in scales.iter().enumerate().take(num_tokens).skip(2) {
-                let mut net = 0.0_f64;
-                for m in &models {
-                    if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, src, mid) {
-                        let out_val = kkt_x.get(e.col_out).copied().unwrap_or(0.0);
-                        net = out_val.mul_add(mid_scale, net);
-                    }
-                    if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, mid, dst) {
-                        let in_val = kkt_x.get(e.col_in).copied().unwrap_or(0.0);
-                        net = in_val.mul_add(-mid_scale, net);
-                    }
-                }
-                assert!(
-                    net.abs() <= mid_scale.max(1.0) * 1e-5,
-                    "case {case} hub {mid}: net flow violation {net}"
-                );
-            }
+            });
         }
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .min(16)
+            .min(cases.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let cases_ref = cases.as_slice();
+
+        let failures: Vec<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let cursor = &next_idx;
+                handles.push(scope.spawn(move || {
+                    let mut scratch = RoutingScratchpad::new();
+                    let mut local_err = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(c) = cases_ref.get(idx) else {
+                            break;
+                        };
+                        let case = c.case;
+                        let Some((kkt_x, _, kkt_obj_s)) = solve_component_1d_kkt_conic(
+                            &c.models,
+                            &c.scales,
+                            c.num_tokens,
+                            src,
+                            dst,
+                            c.total_vars,
+                            c.amount_in,
+                        ) else {
+                            local_err.push(format!(
+                                "case {case}: component KKT unexpectedly returned None"
+                            ));
+                            break;
+                        };
+
+                        let clarabel_res = solve_conic_instance(
+                            &c.models,
+                            &c.scales,
+                            c.num_tokens,
+                            src,
+                            dst,
+                            c.psi_col,
+                            c.total_vars,
+                            budget,
+                            &mut scratch,
+                        );
+                        let (_, _, clarabel_obj_s) = match clarabel_res {
+                            Ok(v) => v,
+                            Err(err) => {
+                                local_err.push(format!("case {case}: Clarabel failed: {err:?}"));
+                                break;
+                            }
+                        };
+
+                        let dst_scale = c.scales.get(dst).copied().unwrap_or(1.0);
+                        let src_scale = c.scales.get(src).copied().unwrap_or(1.0);
+                        let kkt_obj = kkt_obj_s * dst_scale;
+                        let clarabel_obj = clarabel_obj_s * dst_scale;
+                        if !(kkt_obj >= clarabel_obj * (1.0 - 1e-5)
+                            && kkt_obj <= clarabel_obj * (1.0 + 1e-4))
+                        {
+                            local_err.push(format!(
+                                "case {case}: obj mismatch kkt={kkt_obj:.6} clarabel={clarabel_obj:.6}"
+                            ));
+                            break;
+                        }
+
+                        // Verify budget feasibility and intermediate-hub flow conservation in `kkt_x`.
+                        let psi_src = -kkt_x.get(c.psi_col).copied().unwrap_or(0.0) * src_scale;
+                        if psi_src > c.amount_in * (1.0 + 1e-5) {
+                            local_err.push(format!(
+                                "case {case}: budget exceeded used={psi_src} budget={}",
+                                c.amount_in
+                            ));
+                            break;
+                        }
+                        for (mid, &mid_scale) in c.scales.iter().enumerate().take(c.num_tokens).skip(2) {
+                            let mut net = 0.0_f64;
+                            for m in &c.models {
+                                if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, src, mid) {
+                                    let out_val = kkt_x.get(e.col_out).copied().unwrap_or(0.0);
+                                    net = out_val.mul_add(mid_scale, net);
+                                }
+                                if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, mid, dst) {
+                                    let in_val = kkt_x.get(e.col_in).copied().unwrap_or(0.0);
+                                    net = in_val.mul_add(-mid_scale, net);
+                                }
+                            }
+                            if net.abs() > mid_scale.max(1.0) * 1e-5 {
+                                local_err.push(format!(
+                                    "case {case} hub {mid}: net flow violation {net}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    local_err
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| vec![String::from("star KKT worker panicked")])
+                })
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{}",
+            failures
+                .first()
+                .map_or("single-hub star KKT mismatch", String::as_str)
+        );
     }
 
     #[test]

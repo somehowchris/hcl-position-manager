@@ -158,6 +158,490 @@ mod proto_sol {
     }
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+mod pod_rkyv {
+    use core::marker::PhantomData;
+
+    use hpm_exex_core::TimelockStage;
+    use hpm_pool_state::{AddressBytes, B256Bytes, I256Bytes, U256Bytes};
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Deserialize as RkyvDeserialize, Place, Serialize as RkyvSerialize};
+
+    use super::{
+        LendingMarketState, OracleFeedState, StakingGaugeState, TimelockOperationState,
+        VaultProtocolState,
+    };
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero array loops).
+    ///
+    /// `bytecheck`'s blanket `CheckBytes` for `[T; N]` loops `0..N`, overflowing LLVM's inline
+    /// budget across `ProtocolStateSnapshot`'s 31 fixed-byte fields and leaving `O(N)` non-inlined
+    /// calls on every archived protocol slice. Nested 2-field `#[repr(C)]` tuples preserve
+    /// bit-for-bit identical `rkyv` wire layout while folding every level bottom-up to `Ok(())`.
+    macro_rules! def_pod_pair {
+        ($name:ident, $inner:ty) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+            #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($inner, $inner);
+        };
+    }
+
+    def_pod_pair!(Bytes2, u8);
+    def_pod_pair!(Bytes4, Bytes2);
+    def_pod_pair!(Bytes8, Bytes4);
+    def_pod_pair!(Bytes16, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 4-byte (`align = 1`) POD archived representation for `[u8; 4]`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes4, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes4(Bytes2, Bytes2);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for
+    /// [`AddressBytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes20, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes20(Bytes16, Bytes4);
+
+    /// Wire-identical `#[repr(C)]` 32-byte (`align = 1`) POD archived representation for
+    /// [`B256Bytes`], [`U256Bytes`], and [`I256Bytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes32, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes32(Bytes16, Bytes16);
+
+    /// Wire-identical `#[repr(C)]` 2-tuple POD wrapper matching `rkyv::tuple::ArchivedTuple2`.
+    #[repr(C)]
+    #[expect(
+        dead_code,
+        unreachable_pub,
+        reason = "rkyv Archive schema carrier; only generated ArchivedPodPair is publicly exported"
+    )]
+    #[derive(Clone, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodPair)]
+    pub struct RawPair<L, R>(pub L, pub R);
+
+    /// Wire-identical archived POD mirror of [`LendingMarketState`] (zero `[u8; N]` array loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodLending)]
+    pub struct PodLending {
+        pub protocol_id: u8,
+        pub market_address: RawBytes20,
+        pub market_id: Option<RawBytes32>,
+        pub asset: RawBytes20,
+        pub total_supply_assets: RawBytes32,
+        pub total_borrow_assets: RawBytes32,
+        pub liquidity_index_ray: RawBytes32,
+        pub borrow_index_ray: RawBytes32,
+        pub supply_rate_ray: RawBytes32,
+        pub borrow_rate_ray: RawBytes32,
+        pub supply_cap: RawBytes32,
+        pub borrow_cap: RawBytes32,
+        pub ltv_bps: u16,
+        pub liquidation_threshold_bps: u16,
+        pub status_flags: u16,
+        pub last_update_ts: u64,
+    }
+
+    /// Wire-identical archived POD mirror of [`VaultProtocolState`] (zero `[u8; N]` array loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodVault)]
+    pub struct PodVault {
+        pub protocol_id: u8,
+        pub vault: RawBytes20,
+        pub underlying_asset: RawBytes20,
+        pub total_assets: RawBytes32,
+        pub total_supply: RawBytes32,
+        pub share_price_wad: RawBytes32,
+        pub max_deposit: RawBytes32,
+        pub max_redeem: RawBytes32,
+        pub queued_exit_delay_secs: u64,
+        pub pause_flags: u8,
+    }
+
+    /// Wire-identical archived POD mirror of [`StakingGaugeState`] (zero `[u8; N]` array loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodGauge)]
+    pub struct PodGauge {
+        pub protocol_id: u8,
+        pub gauge_or_escrow: RawBytes20,
+        pub pool_or_token: RawBytes20,
+        pub total_staked_or_locked: RawBytes32,
+        pub reward_rate_per_sec: RawBytes32,
+        pub emission_cap: RawBytes32,
+        pub cooldown_secs: u64,
+        pub status_flags: u8,
+    }
+
+    /// Wire-identical archived POD mirror of [`OracleFeedState`] (zero `[u8; N]` array loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodOracle)]
+    pub struct PodOracle {
+        pub oracle_kind: u8,
+        pub contract: RawBytes20,
+        pub feed_id: Option<RawBytes32>,
+        pub answer: RawBytes32,
+        pub decimals: u8,
+        pub confidence_bps: u16,
+        pub updated_at_secs: u64,
+        pub heartbeat_secs: u64,
+        pub min_answer: RawBytes32,
+        pub max_answer: RawBytes32,
+    }
+
+    /// Wire-identical archived POD mirror of [`TimelockOperationState`] (zero `[u8; N]` loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodTimelock)]
+    pub struct PodTimelock {
+        pub timelock: RawBytes20,
+        pub op_id: RawBytes32,
+        pub stage: TimelockStage,
+        pub eta_unix_secs: u64,
+        pub target: RawBytes20,
+        pub selector: RawBytes4,
+        pub observed_block: u64,
+    }
+
+    #[inline]
+    const fn write_a4(v: ArchivedBytes4, dst: &mut [u8]) {
+        let ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)) = v;
+        if let [d0, d1, d2, d3, ..] = dst {
+            *d0 = b0;
+            *d1 = b1;
+            *d2 = b2;
+            *d3 = b3;
+        }
+    }
+
+    #[inline]
+    const fn write_a8(v: ArchivedBytes8, dst: &mut [u8]) {
+        let (l, r) = dst.split_at_mut(4);
+        write_a4(v.0, l);
+        write_a4(v.1, r);
+    }
+
+    #[inline]
+    const fn write_a16(v: ArchivedBytes16, dst: &mut [u8]) {
+        let (l, r) = dst.split_at_mut(8);
+        write_a8(v.0, l);
+        write_a8(v.1, r);
+    }
+
+    impl ArchivedPodBytes4 {
+        /// Reads the archived 4-byte selector array in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 4] {
+            let Self(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)) = self;
+            [b0, b1, b2, b3]
+        }
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte array in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 20] {
+            let mut out = [0u8; 20];
+            let (lo, hi) = out.split_at_mut(16);
+            write_a16(self.0, lo);
+            write_a4(self.1, hi);
+            out
+        }
+    }
+
+    impl ArchivedPodBytes32 {
+        /// Reads the archived 32-byte array in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            let (lo, hi) = out.split_at_mut(16);
+            write_a16(self.0, lo);
+            write_a16(self.1, hi);
+            out
+        }
+    }
+
+    /// Element decoding trait for zero-`unsafe` wire-identical POD slice and tuple adapters.
+    pub trait PodElem<O>: Archive + Sized {
+        fn from_archived<D: Fallible + ?Sized>(
+            archived: &Self::Archived,
+            deserializer: &mut D,
+        ) -> Result<O, D::Error>;
+    }
+
+    impl PodElem<AddressBytes> for RawBytes20 {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<AddressBytes, D::Error> {
+            Ok(AddressBytes(a.to_bytes()))
+        }
+    }
+
+    impl PodElem<B256Bytes> for RawBytes32 {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<B256Bytes, D::Error> {
+            Ok(B256Bytes(a.to_bytes()))
+        }
+    }
+
+    impl PodElem<LendingMarketState> for PodLending {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<LendingMarketState, D::Error> {
+            Ok(LendingMarketState {
+                protocol_id: a.protocol_id,
+                market_address: AddressBytes(a.market_address.to_bytes()),
+                market_id: a.market_id.as_ref().map(|m| B256Bytes(m.to_bytes())),
+                asset: AddressBytes(a.asset.to_bytes()),
+                total_supply_assets: U256Bytes(a.total_supply_assets.to_bytes()),
+                total_borrow_assets: U256Bytes(a.total_borrow_assets.to_bytes()),
+                liquidity_index_ray: U256Bytes(a.liquidity_index_ray.to_bytes()),
+                borrow_index_ray: U256Bytes(a.borrow_index_ray.to_bytes()),
+                supply_rate_ray: U256Bytes(a.supply_rate_ray.to_bytes()),
+                borrow_rate_ray: U256Bytes(a.borrow_rate_ray.to_bytes()),
+                supply_cap: U256Bytes(a.supply_cap.to_bytes()),
+                borrow_cap: U256Bytes(a.borrow_cap.to_bytes()),
+                ltv_bps: a.ltv_bps.to_native(),
+                liquidation_threshold_bps: a.liquidation_threshold_bps.to_native(),
+                status_flags: a.status_flags.to_native(),
+                last_update_ts: a.last_update_ts.to_native(),
+            })
+        }
+    }
+
+    impl PodElem<VaultProtocolState> for PodVault {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<VaultProtocolState, D::Error> {
+            Ok(VaultProtocolState {
+                protocol_id: a.protocol_id,
+                vault: AddressBytes(a.vault.to_bytes()),
+                underlying_asset: AddressBytes(a.underlying_asset.to_bytes()),
+                total_assets: U256Bytes(a.total_assets.to_bytes()),
+                total_supply: U256Bytes(a.total_supply.to_bytes()),
+                share_price_wad: U256Bytes(a.share_price_wad.to_bytes()),
+                max_deposit: U256Bytes(a.max_deposit.to_bytes()),
+                max_redeem: U256Bytes(a.max_redeem.to_bytes()),
+                queued_exit_delay_secs: a.queued_exit_delay_secs.to_native(),
+                pause_flags: a.pause_flags,
+            })
+        }
+    }
+
+    impl PodElem<StakingGaugeState> for PodGauge {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<StakingGaugeState, D::Error> {
+            Ok(StakingGaugeState {
+                protocol_id: a.protocol_id,
+                gauge_or_escrow: AddressBytes(a.gauge_or_escrow.to_bytes()),
+                pool_or_token: AddressBytes(a.pool_or_token.to_bytes()),
+                total_staked_or_locked: U256Bytes(a.total_staked_or_locked.to_bytes()),
+                reward_rate_per_sec: U256Bytes(a.reward_rate_per_sec.to_bytes()),
+                emission_cap: U256Bytes(a.emission_cap.to_bytes()),
+                cooldown_secs: a.cooldown_secs.to_native(),
+                status_flags: a.status_flags,
+            })
+        }
+    }
+
+    impl PodElem<OracleFeedState> for PodOracle {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            _d: &mut D,
+        ) -> Result<OracleFeedState, D::Error> {
+            Ok(OracleFeedState {
+                oracle_kind: a.oracle_kind,
+                contract: AddressBytes(a.contract.to_bytes()),
+                feed_id: a.feed_id.as_ref().map(|m| B256Bytes(m.to_bytes())),
+                answer: I256Bytes(a.answer.to_bytes()),
+                decimals: a.decimals,
+                confidence_bps: a.confidence_bps.to_native(),
+                updated_at_secs: a.updated_at_secs.to_native(),
+                heartbeat_secs: a.heartbeat_secs.to_native(),
+                min_answer: I256Bytes(a.min_answer.to_bytes()),
+                max_answer: I256Bytes(a.max_answer.to_bytes()),
+            })
+        }
+    }
+
+    impl PodElem<TimelockOperationState> for PodTimelock {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            d: &mut D,
+        ) -> Result<TimelockOperationState, D::Error> {
+            Ok(TimelockOperationState {
+                timelock: AddressBytes(a.timelock.to_bytes()),
+                op_id: B256Bytes(a.op_id.to_bytes()),
+                stage: RkyvDeserialize::deserialize(&a.stage, d)?,
+                eta_unix_secs: a.eta_unix_secs.to_native(),
+                target: AddressBytes(a.target.to_bytes()),
+                selector: a.selector.to_bytes(),
+                observed_block: a.observed_block.to_native(),
+            })
+        }
+    }
+
+    impl<P: PodElem<O>, O> PodElem<Option<O>> for Option<P> {
+        #[inline]
+        fn from_archived<D: Fallible + ?Sized>(
+            a: &Self::Archived,
+            d: &mut D,
+        ) -> Result<Option<O>, D::Error> {
+            a.as_ref().map(|v| P::from_archived(v, d)).transpose()
+        }
+    }
+
+    /// Zero-`unsafe` element adapter used exclusively inside [`VecPodMap`].
+    #[derive(Debug)]
+    pub struct PodElemRkyv<P>(PhantomData<P>);
+
+    impl<P: PodElem<O>, O> ArchiveWith<O> for PodElemRkyv<P> {
+        type Archived = P::Archived;
+        type Resolver = ();
+
+        #[inline]
+        fn resolve_with(_field: &O, (): Self::Resolver, _out: Place<Self::Archived>) {}
+    }
+
+    impl<P: PodElem<O>, O, D: Fallible + ?Sized> DeserializeWith<P::Archived, O, D> for PodElemRkyv<P> {
+        #[inline]
+        fn deserialize_with(field: &P::Archived, deserializer: &mut D) -> Result<O, D::Error> {
+            P::from_archived(field, deserializer)
+        }
+    }
+
+    /// Zero-`unsafe` 2-tuple element adapter used exclusively inside [`VecPodMap`].
+    #[derive(Debug)]
+    pub struct PairPodRkyv<L, R>(PhantomData<(L, R)>);
+
+    impl<L: PodElem<LO>, R: PodElem<RO>, LO, RO> ArchiveWith<(LO, RO)> for PairPodRkyv<L, R> {
+        type Archived = ArchivedPodPair<L, R>;
+        type Resolver = ();
+
+        #[inline]
+        fn resolve_with(_field: &(LO, RO), (): Self::Resolver, _out: Place<Self::Archived>) {}
+    }
+
+    impl<L: PodElem<LO>, R: PodElem<RO>, LO, RO, D: Fallible + ?Sized>
+        DeserializeWith<ArchivedPodPair<L, R>, (LO, RO), D> for PairPodRkyv<L, R>
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &ArchivedPodPair<L, R>,
+            deserializer: &mut D,
+        ) -> Result<(LO, RO), D::Error> {
+            Ok((
+                L::from_archived(&field.0, deserializer)?,
+                R::from_archived(&field.1, deserializer)?,
+            ))
+        }
+    }
+
+    /// Marker trait for adapters whose `Archived` wire layout is bit-for-bit identical to
+    /// `<O as Archive>::Archived`, letting [`VecPodMap`] delegate serialization to
+    /// `ArchivedVec::serialize_from_slice` with zero `unsafe`, zero serialization regression, and
+    /// zero scratch allocations.
+    pub trait WireIdenticalPod<O: Archive>: ArchiveWith<O> {
+        const LAYOUT_ASSERT: () = {
+            assert!(
+                size_of::<Self::Archived>() == size_of::<O::Archived>(),
+                "POD adapter archived size must match legacy archived size",
+            );
+            assert!(
+                align_of::<Self::Archived>() == align_of::<O::Archived>(),
+                "POD adapter archived alignment must match legacy archived alignment",
+            );
+        };
+    }
+
+    impl<P: PodElem<O>, O: Archive> WireIdenticalPod<O> for PodElemRkyv<P> {}
+    impl<L: PodElem<LO>, R: PodElem<RO>, LO: Archive, RO: Archive> WireIdenticalPod<(LO, RO)>
+        for PairPodRkyv<L, R>
+    {
+    }
+
+    /// Zero-scratch, serialization-preserving `rkyv::with` adapter for `Vec<O>`.
+    #[derive(Debug)]
+    pub struct VecPodMap<A>(PhantomData<A>);
+
+    impl<A: ArchiveWith<O>, O> ArchiveWith<Vec<O>> for VecPodMap<A> {
+        type Archived = rkyv::vec::ArchivedVec<A::Archived>;
+        type Resolver = rkyv::vec::VecResolver;
+
+        #[inline]
+        fn resolve_with(field: &Vec<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Vec<O>, S> for VecPodMap<A>
+    where
+        O: RkyvSerialize<S>,
+        A: WireIdenticalPod<O>,
+        S: Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(field: &Vec<O>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let () = A::LAYOUT_ASSERT;
+            rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::vec::ArchivedVec<A::Archived>, Vec<O>, D> for VecPodMap<A>
+    where
+        A: ArchiveWith<O> + DeserializeWith<A::Archived, O, D>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::vec::ArchivedVec<A::Archived>,
+            deserializer: &mut D,
+        ) -> Result<Vec<O>, D::Error> {
+            let mut out = Vec::with_capacity(field.len());
+            for item in field.as_slice() {
+                out.push(A::deserialize_with(item, deserializer)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+pub use pod_rkyv::{
+    ArchivedPodBytes4, ArchivedPodBytes20, ArchivedPodBytes32, ArchivedPodGauge,
+    ArchivedPodLending, ArchivedPodOracle, ArchivedPodPair, ArchivedPodTimelock, ArchivedPodVault,
+};
+use pod_rkyv::{
+    PairPodRkyv, PodElemRkyv, PodGauge, PodLending, PodOracle, PodTimelock, PodVault, RawBytes20,
+    RawBytes32, VecPodMap,
+};
+
 /// Lending market state tracked across Aave v3/v4, Morpho Blue, Compound v3, Euler v2, and
 /// Moonwell (`SPEC-15 §5.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -297,14 +781,19 @@ pub struct ProtocolStateSnapshot {
     /// Canonical block hash.
     pub block_hash: B256Bytes,
     /// Lending markets across Aave, Morpho, Compound, Euler, and Moonwell.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodLending>>)]
     pub lending_markets: Vec<LendingMarketState>,
     /// ERC-4626, Convex, and Makina vault states.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodVault>>)]
     pub vaults: Vec<VaultProtocolState>,
     /// Staking and vote-escrow gauges.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodGauge>>)]
     pub staking_gauges: Vec<StakingGaugeState>,
     /// Price oracle feeds.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodOracle>>)]
     pub oracles: Vec<OracleFeedState>,
     /// Observed governance timelock operations.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodTimelock>>)]
     pub timelock_ops: Vec<TimelockOperationState>,
 }
 
@@ -330,8 +819,51 @@ impl ProtocolStateSnapshot {
     ///
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] on serialization failure.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExIndexerError> {
-        rkyv::to_bytes::<RkyvError>(self).map_err(|e| {
-            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize protocol snapshot: {e}"))
+        let cap = self
+            .lending_markets
+            .len()
+            .saturating_mul(size_of::<ArchivedPodLending>())
+            .saturating_add(
+                self.vaults
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodVault>()),
+            )
+            .saturating_add(
+                self.staking_gauges
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodGauge>()),
+            )
+            .saturating_add(
+                self.oracles
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodOracle>()),
+            )
+            .saturating_add(
+                self.timelock_ops
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodTimelock>()),
+            )
+            .saturating_add(size_of::<ArchivedProtocolStateSnapshot>())
+            .saturating_add(128);
+        rkyv::api::high::to_bytes_in::<_, RkyvError>(self, AlignedVec::<16>::with_capacity(cap))
+            .map_err(|e| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "serialize protocol snapshot: {e}"
+                ))
+            })
+    }
+
+    /// Validates (`bytecheck`) and borrows a zero-copy [`ArchivedProtocolStateSnapshot`] from
+    /// 16-byte aligned `rkyv` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] on validation failure.
+    pub fn access_archived(
+        bytes: &[u8],
+    ) -> Result<&ArchivedProtocolStateSnapshot, ExExIndexerError> {
+        rkyv::access::<ArchivedProtocolStateSnapshot, RkyvError>(bytes).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("protocol snapshot bytecheck: {e}"))
         })
     }
 
@@ -350,12 +882,7 @@ impl ProtocolStateSnapshot {
     }
 
     fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
-        let archived =
-            rkyv::access::<ArchivedProtocolStateSnapshot, RkyvError>(bytes).map_err(|e| {
-                ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                    "protocol snapshot bytecheck: {e}"
-                ))
-            })?;
+        let archived = Self::access_archived(bytes)?;
         rkyv::deserialize::<Self, RkyvError>(archived).map_err(|e| {
             ExExIndexerError::WalOrCheckpointCorrupt(format!("protocol snapshot deserialize: {e}"))
         })
@@ -404,14 +931,19 @@ pub struct ProtocolBlockUndo {
     /// Previous snapshot block hash.
     pub prev_block_hash: B256Bytes,
     /// Reversed lending market diffs `(key, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, Option<PodLending>>>)]
     pub lending_diffs: Vec<(B256Bytes, Option<LendingMarketState>)>,
     /// Reversed vault diffs `(vault_address, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes20, Option<PodVault>>>)]
     pub vault_diffs: Vec<(AddressBytes, Option<VaultProtocolState>)>,
     /// Reversed staking gauge diffs `(gauge_address, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes20, Option<PodGauge>>>)]
     pub gauge_diffs: Vec<(AddressBytes, Option<StakingGaugeState>)>,
     /// Reversed oracle diffs `(oracle_key, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, Option<PodOracle>>>)]
     pub oracle_diffs: Vec<(B256Bytes, Option<OracleFeedState>)>,
     /// Reversed timelock op diffs `(op_key, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, Option<PodTimelock>>>)]
     pub timelock_diffs: Vec<(B256Bytes, Option<TimelockOperationState>)>,
 }
 
@@ -439,17 +971,41 @@ pub struct ProtocolIndexerStateSnapshot {
     /// Canonical block hash.
     pub block_hash: B256Bytes,
     /// Lending markets across Aave, Morpho, Compound, Euler, and Moonwell.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodLending>>)]
     pub lending_markets: Vec<LendingMarketState>,
     /// ERC-4626, Convex, and Makina vault states.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodVault>>)]
     pub vaults: Vec<VaultProtocolState>,
     /// Staking and vote-escrow gauges.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodGauge>>)]
     pub staking_gauges: Vec<StakingGaugeState>,
     /// Price oracle feeds including baselines and circuit-breaker bounds.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodOracle>>)]
     pub oracles: Vec<OracleFeedState>,
     /// Observed governance timelock operations.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodTimelock>>)]
     pub timelock_ops: Vec<TimelockOperationState>,
     /// Registered Morpho Blue `(morpho_contract, market_id)` pairs watched in Channel 2.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes20, RawBytes32>>)]
     pub morpho_watched_markets: Vec<(AddressBytes, B256Bytes)>,
+}
+
+impl ProtocolIndexerStateSnapshot {
+    /// Validates (`bytecheck`) and borrows a zero-copy [`ArchivedProtocolIndexerStateSnapshot`]
+    /// from 16-byte aligned `rkyv` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] on validation failure.
+    pub fn access_archived(
+        bytes: &[u8],
+    ) -> Result<&ArchivedProtocolIndexerStateSnapshot, ExExIndexerError> {
+        rkyv::access::<ArchivedProtocolIndexerStateSnapshot, RkyvError>(bytes).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "protocol indexer state bytecheck: {e}"
+            ))
+        })
+    }
 }
 
 /// Lazy O(1) lookup index over watched Morpho Blue `(morpho_contract, market_id)` pairs and
@@ -3014,6 +3570,119 @@ mod tests {
         assert_eq!(
             decode_gauge_killed(killed_log.topics(), killed_log.data.as_ref()),
             Some(addr_b)
+        );
+    }
+
+    fn sample_protocol_snapshot() -> ProtocolStateSnapshot {
+        let lending = LendingMarketState {
+            protocol_id: 1,
+            market_address: AddressBytes([0x11; 20]),
+            market_id: Some(B256Bytes([0x22; 32])),
+            asset: AddressBytes([0x33; 20]),
+            total_supply_assets: U256Bytes([0x44; 32]),
+            total_borrow_assets: U256Bytes([0x55; 32]),
+            liquidity_index_ray: U256Bytes([0x66; 32]),
+            borrow_index_ray: U256Bytes([0x77; 32]),
+            supply_rate_ray: U256Bytes([0x88; 32]),
+            borrow_rate_ray: U256Bytes([0x99; 32]),
+            supply_cap: U256Bytes([0xAA; 32]),
+            borrow_cap: U256Bytes([0xBB; 32]),
+            ltv_bps: 8000,
+            liquidation_threshold_bps: 8500,
+            status_flags: LENDING_FLAG_ACTIVE,
+            last_update_ts: 1_750_000_000,
+        };
+        let vault = VaultProtocolState {
+            protocol_id: 2,
+            vault: AddressBytes([0x12; 20]),
+            underlying_asset: AddressBytes([0x13; 20]),
+            total_assets: U256Bytes([0x14; 32]),
+            total_supply: U256Bytes([0x15; 32]),
+            share_price_wad: U256Bytes([0x16; 32]),
+            max_deposit: U256Bytes([0x17; 32]),
+            max_redeem: U256Bytes([0x18; 32]),
+            queued_exit_delay_secs: 86_400,
+            pause_flags: 0,
+        };
+        let gauge = StakingGaugeState {
+            protocol_id: 3,
+            gauge_or_escrow: AddressBytes([0x21; 20]),
+            pool_or_token: AddressBytes([0x22; 20]),
+            total_staked_or_locked: U256Bytes([0x23; 32]),
+            reward_rate_per_sec: U256Bytes([0x24; 32]),
+            emission_cap: U256Bytes([0x25; 32]),
+            cooldown_secs: 3600,
+            status_flags: GAUGE_FLAG_ALIVE,
+        };
+        let oracle = OracleFeedState {
+            oracle_kind: ORACLE_KIND_PYTH,
+            contract: AddressBytes([0x31; 20]),
+            feed_id: Some(B256Bytes([0x32; 32])),
+            answer: I256Bytes([0x33; 32]),
+            decimals: 8,
+            confidence_bps: 12,
+            updated_at_secs: 1_750_000_000,
+            heartbeat_secs: 3600,
+            min_answer: I256Bytes([0; 32]),
+            max_answer: I256Bytes([0x7f; 32]),
+        };
+        let timelock = TimelockOperationState {
+            timelock: AddressBytes([0x41; 20]),
+            op_id: B256Bytes([0x42; 32]),
+            stage: TimelockStage::Queued,
+            eta_unix_secs: 1_750_086_400,
+            target: AddressBytes([0x43; 20]),
+            selector: [0xde, 0xad, 0xbe, 0xef],
+            observed_block: 20_000_000,
+        };
+        ProtocolStateSnapshot {
+            chain_id: 8453,
+            block_number: 25_000_000,
+            block_hash: B256Bytes([0xAB; 32]),
+            lending_markets: vec![lending],
+            vaults: vec![vault],
+            staking_gauges: vec![gauge],
+            oracles: vec![oracle],
+            timelock_ops: vec![timelock],
+        }
+    }
+
+    #[test]
+    fn protocol_pod_rkyv_roundtrip_and_access_archived_parity() {
+        let snap = sample_protocol_snapshot();
+        let bytes = snap.to_rkyv_bytes().expect("serialize protocol snapshot");
+        let arch = ProtocolStateSnapshot::access_archived(bytes.as_slice()).expect("access ok");
+        assert_eq!(arch.block_hash.0, [0xAB; 32], "block_hash matches");
+        assert_eq!(
+            arch.timelock_ops.first().map(|t| t.selector.to_bytes()),
+            Some([0xde, 0xad, 0xbe, 0xef]),
+            "selector matches"
+        );
+        assert_eq!(
+            ProtocolStateSnapshot::from_rkyv_bytes(bytes.as_slice()).expect("deserialize ok"),
+            snap,
+            "ProtocolStateSnapshot roundtrip exact"
+        );
+        let full = ProtocolIndexerStateSnapshot {
+            chain_id: 8453,
+            block_number: 25_000_000,
+            block_hash: B256Bytes([0xCD; 32]),
+            lending_markets: snap.lending_markets,
+            vaults: snap.vaults,
+            staking_gauges: snap.staking_gauges,
+            oracles: snap.oracles,
+            timelock_ops: snap.timelock_ops,
+            morpho_watched_markets: vec![(AddressBytes([0x51; 20]), B256Bytes([0x52; 32]))],
+        };
+        let full_bytes = rkyv::to_bytes::<RkyvError>(&full).expect("serialize full");
+        let full_arch = ProtocolIndexerStateSnapshot::access_archived(full_bytes.as_slice())
+            .expect("access full");
+        let full_dec: ProtocolIndexerStateSnapshot =
+            rkyv::deserialize::<ProtocolIndexerStateSnapshot, RkyvError>(full_arch)
+                .expect("deserialize full");
+        assert_eq!(
+            full_dec, full,
+            "ProtocolIndexerStateSnapshot roundtrip exact"
         );
     }
 }

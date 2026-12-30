@@ -17,18 +17,19 @@ const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
 export type CanDisplay = (result: ApiResult<unknown>, hasQueuedInvalidation?: () => boolean) => boolean;
 type Read = (signal: AbortSignal, canDisplay: CanDisplay, version: number) => Promise<void>;
-type ReadOwner = "view" | { invalidate: () => void };
+type ReadOwner = "view" | { invalidate: () => void; quietMs?: number };
 
 interface ActiveRead {
   readonly version: number;
   readonly controller: AbortController;
   resumed: boolean;
-  pending: { version: number; sustained: boolean; longestGap: number } | null;
+  pending: { sustained: boolean; longestGap: number } | null;
 }
 
 /** Per mounted view. Cache eviction and generation changes stay synchronous. */
 export function createInvalidationRefresh(getVersion: () => number, read: Read, owner: ReadOwner) {
   const initialVersion = getVersion();
+  let observedVersion = initialVersion;
   let current: ActiveRead | null = null;
   let hidden: { since: ClockSample; retry: boolean } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -61,6 +62,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     timer = undefined;
     lastStart = performance.now();
     const version = getVersion();
+    observedVersion = version;
     const request: ActiveRead = { version, resumed, controller: new AbortController(), pending: null };
     current = request;
     let offline = false;
@@ -74,7 +76,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       // A frame can still be pending when a resumed fetch settles. Let that
       // frame drive the replacement while preserving ordinary burst progress.
       if (version === latest) return !request.resumed || !result.ok || !hasQueuedInvalidation?.();
-      if (!burst || request.pending?.version !== latest || performance.now() >= due) return false;
+      if (!burst || !request.pending || observedVersion !== latest || performance.now() >= due) return false;
       // Don't leave an old snapshot on screen indefinitely if the session is
       // rejected or the API stays offline. Tolerate one dropped interim read.
       if (!result.ok) {
@@ -91,7 +93,9 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       if (current === request) {
         current = null;
         grace = MAX_WAIT_MS;
-        if (request.pending && burst) {
+        if (getVersion() !== observedVersion) {
+          connectionChanged("resync");
+        } else if (request.pending && burst) {
           burst.previousGap = request.pending.longestGap;
           burst.lastReadOffline = offline;
           schedule(performance.now());
@@ -117,18 +121,25 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   }
 
   function invalidate() {
+    // Each notification advances the slot once. A skipped generation (e.g.
+    // a forced review eviction) breaks continuity for interim results.
+    const version = getVersion();
+    if (burst && version !== observedVersion + 1) reset(true);
+    observedVersion = version;
     if (hidden) {
       hidden.retry = true;
       reset(true);
       return;
     }
     const now = performance.now();
+    // A longer burst window should not delay the first notification after mount.
+    const quietMs = owner === "view" || lastEvent === -Infinity ? QUIET_MS : owner.quietMs ?? QUIET_MS;
     const gap = now - lastEvent;
     lastEvent = now;
     if (current && burst) {
       const longestGap = Math.max(current.pending?.longestGap ?? 0, gap);
       const sustained = now - burst.interruptedAt >= MAX_WAIT_MS;
-      current.pending = { version: getVersion(), sustained, longestGap };
+      current.pending = { sustained, longestGap };
       if (timer === undefined || due > now) {
         // Cover recurring pauses across a response boundary. Keep just one
         // previous read so an isolated pause doesn't slow the entire burst.
@@ -148,15 +159,19 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     // Fold topics in one SSE frame into a single task. Once due, keep that
     // task and sample the newest generation when the read actually starts.
     if (timer !== undefined && due <= now) return;
-    schedule(timer === undefined && now - lastStart >= QUIET_MS
+    schedule(timer === undefined && now - lastStart >= quietMs
       ? now
-      : Math.min(now + QUIET_MS, lastStart + MAX_WAIT_MS));
+      : Math.min(now + quietMs, lastStart + MAX_WAIT_MS));
   }
 
   function connectionChanged(state: "offline" | "online" | "resync") {
     // Check even an idle snapshot once on stream loss. Failed reconnect
     // attempts must not turn into a second polling loop.
-    if (state === "offline" && streamDown && !current && timer === undefined) return;
+    if (state === "offline" && streamDown && !current && timer === undefined) {
+      // The cache evicts on every failed reconnect. Account for that on resume.
+      observedVersion = getVersion();
+      return;
+    }
     if (state !== "resync") streamDown = state === "offline";
     reset(true);
     invalidate();
@@ -171,6 +186,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     // A queued SSE frame may have invalidated this read, even if the browser
     // delivers the fetch completion before the visibility event.
     flushPendingWorkbenchSse();
+    if (getVersion() !== observedVersion) invalidate();
     if (!hidden || elapsedMs(hidden.since, clockSample()) < MAX_GRACE_MS) return;
     if (streamDown) hidden.retry = true;
     if (!current) return;
@@ -184,6 +200,8 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   function visibilityChanged(isHidden: boolean) {
     if (isHidden) {
       hidden ??= { since: clockSample(), retry: false };
+      // Keep a clean read, but time away cannot qualify it as burst progress.
+      burst = null;
       if (timer !== undefined) invalidate();
       return;
     }

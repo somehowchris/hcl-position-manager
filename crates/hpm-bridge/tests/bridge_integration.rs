@@ -3,6 +3,7 @@
 //! `CrossChainSaga.tla`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -443,6 +444,36 @@ struct MockBridgeRpcState {
     receipts: BTreeMap<B256, Value>,
 }
 
+fn zero_logs_bloom() -> &'static str {
+    static BLOOM: OnceLock<String> = OnceLock::new();
+    BLOOM.get_or_init(|| format!("0x{}", "00".repeat(256)))
+}
+
+fn parse_http_headers(headers: &[u8]) -> (usize, bool) {
+    let mut content_length = 0usize;
+    let mut close_after = false;
+    for line in headers.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && let Some(name) = line.get(..colon)
+            && let Some(val) = line.get(colon.saturating_add(1)..)
+        {
+            if name.eq_ignore_ascii_case(b"content-length") {
+                if let Ok(text) = std::str::from_utf8(val.trim_ascii())
+                    && let Ok(len) = text.parse::<usize>()
+                {
+                    content_length = len;
+                }
+            } else if name.eq_ignore_ascii_case(b"connection")
+                && val.trim_ascii().eq_ignore_ascii_case(b"close")
+            {
+                close_after = true;
+            }
+        }
+    }
+    (content_length, close_after)
+}
+
 async fn spawn_bridge_mock_rpc(state: Arc<AsyncMutex<MockBridgeRpcState>>) -> Result<Url, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -456,34 +487,69 @@ async fn spawn_bridge_mock_rpc(state: Arc<AsyncMutex<MockBridgeRpcState>>) -> Re
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
+            let _ = socket.set_nodelay(true);
             let st = Arc::clone(&state);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65_536];
-                let Ok(n) = socket.read(&mut buf).await else {
-                    return;
-                };
-                if n == 0 {
-                    return;
-                }
-                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
-                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
-                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-                let params = parsed
-                    .get("params")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut read_buf = Vec::with_capacity(4_096);
+                let mut body_buf = Vec::with_capacity(1_024);
+                let mut resp_buf = Vec::with_capacity(4_096);
+                let mut chunk = [0u8; 4_096];
+                loop {
+                    let mut parsed_header: Option<(usize, usize, bool)> = None;
+                    let (header_end, content_len, close_after) = loop {
+                        if let Some((he, cl, close)) = parsed_header {
+                            if read_buf.len() >= he.saturating_add(cl) {
+                                break (he, cl, close);
+                            }
+                        } else if let Some(pos) = read_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let he = pos.saturating_add(4);
+                            let (cl, close) =
+                                parse_http_headers(read_buf.get(..pos).unwrap_or(&[]));
+                            parsed_header = Some((he, cl, close));
+                            if read_buf.len() >= he.saturating_add(cl) {
+                                break (he, cl, close);
+                            }
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if let Some(slice) = chunk.get(..n) {
+                                    read_buf.extend_from_slice(slice);
+                                }
+                            }
+                        }
+                    };
+                    let msg_end = header_end.saturating_add(content_len);
+                    body_buf.clear();
+                    if let Some(slice) = read_buf.get(header_end..msg_end) {
+                        body_buf.extend_from_slice(slice);
+                    }
+                    let _ = read_buf.drain(..msg_end);
 
-                let resp = handle_bridge_rpc_call(method, &params, &id, &st).await;
-                let payload = resp.to_string();
-                let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(http_resp.as_bytes()).await;
+                    let parsed: Value =
+                        serde_json::from_slice(&body_buf).unwrap_or_else(|_| json!({}));
+                    let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = parsed
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+
+                    let resp = handle_bridge_rpc_call(method, params, &id, &st).await;
+                    let payload = serde_json::to_vec(&resp).unwrap_or_default();
+                    let conn = if close_after { "close" } else { "keep-alive" };
+                    resp_buf.clear();
+                    let _ = write!(
+                        resp_buf,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: {conn}\r\n\r\n",
+                        payload.len()
+                    );
+                    resp_buf.extend_from_slice(&payload);
+                    if socket.write_all(&resp_buf).await.is_err() || close_after {
+                        return;
+                    }
+                }
             });
         }
     });
@@ -498,7 +564,7 @@ fn mock_block_json(number: u64, hash: B256) -> Value {
         "parentHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
         "nonce": "0x0000000000000000",
         "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
-        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "logsBloom": zero_logs_bloom(),
         "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
         "stateRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
         "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
@@ -1971,7 +2037,7 @@ fn encode_source_receipt_json(
         "effectiveGasPrice": "0x3b9aca00",
         "contractAddress": Value::Null,
         "logs": logs_json,
-        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "logsBloom": zero_logs_bloom(),
         "type": "0x2",
         "status": status_hex
     })
@@ -2000,7 +2066,7 @@ fn encode_dest_exec_receipt_json(
         "effectiveGasPrice": "0x3b9aca00",
         "contractAddress": Value::Null,
         "logs": [],
-        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "logsBloom": zero_logs_bloom(),
         "type": "0x2",
         "status": status_hex
     })
@@ -2557,11 +2623,8 @@ impl SagaTestRpc {
 
 #[tokio::test]
 async fn concurrent_multi_saga_global_receipt_res_cas_elects_exactly_one_winner() {
-    let dir = TempDir::new().expect("create tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = Arc::new(
-        CrossChainSagaStore::open(dir.path().join("cas_sagas.redb")).expect("open saga store"),
-    );
+    let store = Arc::new(CrossChainSagaStore::open_in_memory().expect("open in-memory saga store"));
     let contested_corr = SourceBridgeCorrelationId::AcrossDepositId(U256::from(999u64));
     let mut saga_ids = Vec::with_capacity(8);
     for i in 1u8..=8u8 {
@@ -2662,10 +2725,8 @@ async fn concurrent_multi_saga_global_receipt_res_cas_elects_exactly_one_winner(
 
 #[tokio::test]
 async fn cctp_v2_stall_transitions_to_needs_manual_relay_and_forbids_refund() {
-    let dir = TempDir::new().expect("create tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store =
-        CrossChainSagaStore::open(dir.path().join("cctp_saga.redb")).expect("open saga store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory saga store");
     let saga_id = rpc
         .create_and_confirm_saga(
             &store,
@@ -2888,9 +2949,8 @@ async fn independent_reorgs_crash_recovery_hold_and_exact_exec_id_settlement() {
 
 #[tokio::test]
 async fn b1_live_store_boundary_verification_rejects_held_expired_and_mismatched_spend() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("b1.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let saga_id = rpc
         .create_and_confirm_saga(
             &store,
@@ -2970,9 +3030,8 @@ async fn b1_live_store_boundary_verification_rejects_held_expired_and_mismatched
 
 #[tokio::test]
 async fn b2_two_legitimate_across_transfers_cannot_cross_credit_wrong_saga() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("b2.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let corr1 = SourceBridgeCorrelationId::AcrossDepositId(U256::from(1_001u64));
     let corr2 = SourceBridgeCorrelationId::AcrossDepositId(U256::from(1_002u64));
     let saga1 = rpc
@@ -3174,9 +3233,8 @@ async fn seed_and_assert_bad_bound_settlement_txs(
 
 #[tokio::test]
 async fn m2_settlement_requires_live_rpc_succeeded_canonical_envelopes_and_claim() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("m2.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let arrival_block = 63_460_000u64;
     let spend = U256::from(9_900_000u64);
     let wave_ok = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 51, 1).expect("mint wave");
@@ -3268,10 +3326,8 @@ async fn m2_settlement_requires_live_rpc_succeeded_canonical_envelopes_and_claim
 
 #[tokio::test]
 async fn r3_b2_post_expiry_bound_claim_blocks_hold_reapproval_reacquire_and_still_settles() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store =
-        CrossChainSagaStore::open(dir.path().join("r3_b2_exp_bound.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let arrival_block = 63_465_000u64;
     let spend = U256::from(9_900_000u64);
     let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 71, 7).expect("mint wave");
@@ -3851,9 +3907,8 @@ async fn assert_across_native_enforces_canonical_weth9(
 
 #[tokio::test]
 async fn r2_b3_source_confirmation_rejects_reverted_wrong_emitter_and_across_native_wrong_token() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("r2_b3.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let (saga_id, src_tx, blk_num, blk_hash) = (
         B256::repeat_byte(0x88),
         B256::repeat_byte(0x89),
@@ -4349,9 +4404,8 @@ async fn r3_m2_relay_windowing_blocks_cross_call_transfer_reuse_and_erc20_false_
 #[tokio::test]
 async fn r3_b3_sealed_arrival_forbids_unfinalized_reservation_and_source_verify_uses_persisted_intent()
  {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("r3_b3.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let saga_id = rpc
         .create_and_confirm_saga(
             &store,
@@ -4512,9 +4566,8 @@ async fn r3_m10_legacy_saga_migration_rejects_v2_overwrite_and_preserves_pinned_
 
 #[tokio::test]
 async fn r4_b1_acquire_submission_claim_rejects_mismatched_attested_custody_account() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("r4_b1.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let arrival_block = 63_910_000u64;
     let spend = U256::from(9_900_000u64);
     let wrong_custody = address!("9999999999999999999999999999999999999999");
@@ -4763,9 +4816,8 @@ fn create_broadcasted_ccip_saga(
 
 #[tokio::test]
 async fn r4_b2_ccip_source_confirmation_enforces_decoded_v15_and_v16_receiver() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("r4_b2.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
     let on_ramp = address!("80226fc0Ee2b096224EeAc085Bb9a8cba1146f7D");
     let off_ramp = address!("9999999999999999999999999999999999991616");
     let (saga_id, src_tx, blk_num, blk_hash, msg_id) = (
@@ -5399,7 +5451,11 @@ async fn mint_prop_source_pair(
 }
 
 fn init_prop_rpc_cache() -> Result<PropRpcCache, String> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, U256::from(9_900_000u64), 99, 99)?;
     let (erpc, s1_initial, s1_reorg, s1_obs, s1_fin, s2_initial, s2_reorg, s2_obs, s2_fin) = rt
         .block_on(async {
@@ -5412,9 +5468,7 @@ fn init_prop_rpc_cache() -> Result<PropRpcCache, String> {
                 ReceiptStatusHex::Succeeded,
             )
             .await;
-            let dir = TempDir::new().map_err(|e| e.to_string())?;
-            let tmp = CrossChainSagaStore::open(dir.path().join("init.redb"))
-                .map_err(|e| e.to_string())?;
+            let tmp = CrossChainSagaStore::open_in_memory().map_err(|e| e.to_string())?;
             let (s1_i, s1_r) = mint_prop_source_pair(
                 &rpc,
                 &tmp,
@@ -5544,95 +5598,198 @@ fn setup_prop_saga(
     Ok(sid)
 }
 
-proptest! {
-    #[test]
-    fn prop_random_interleaved_saga_transitions_preserve_all_tla_invariants(
-        ops in prop::collection::vec((0usize..2usize, 0u8..11u8), 1..40),
-        spend_delta in 0u64..50_000u64,
-    ) {
-        let cache = prop_rpc_cache().expect("prop rpc cache");
-        let store = CrossChainSagaStore::open_in_memory().expect("open in-memory redb");
-        let s1 = setup_prop_saga(
-            &store,
-            1,
-            BridgeProtocol::AcrossV3,
-            AsyncExecutionStrategy::ParallelPreAsync,
-            &cache.s1_initial,
-        ).expect("create s1");
-        let s2 = setup_prop_saga(
-            &store,
-            2,
-            BridgeProtocol::CctpV2,
-            AsyncExecutionStrategy::SequentialSourceFirst,
-            &cache.s2_initial,
-        ).expect("create s2");
-        let sagas = [s1, s2];
-        let spend = U256::from(9_950_000u64.saturating_sub(spend_delta).max(1));
-        let mut active_claims: [Option<B256>; 2] = [None, None];
-        let mut clock = 1_100u64;
-
-        for (s_idx, op) in ops {
-            clock = clock.saturating_add(50);
-            let sid = *sagas.get(s_idx).unwrap_or(&s1);
-            let (tag, reorg_conf, obs_arr, fin_arr) = if s_idx == 0 {
-                (1u8, &cache.s1_reorg, &cache.s1_obs, &cache.s1_fin)
-            } else {
-                (2u8, &cache.s2_reorg, &cache.s2_obs, &cache.s2_fin)
-            };
-            match op {
-                0 => { let _ = store.record_source_reorged(sid, B256::repeat_byte(tag.wrapping_add(10)), clock); }
-                1 => { let _ = store.record_source_confirmed(reorg_conf); }
-                2 => { let _ = store.record_dest_fill_observed(sid, obs_arr, clock); }
-                3 => { let _ = store.record_dest_reorged(sid, B256::repeat_byte(0x21), clock); }
-                4 => { let _ = store.finalize_and_reserve_credit(sid, fin_arr, clock); }
-                5 => { let _ = store.handle_timeout(sid, clock.saturating_add(2_000)); }
-                6 => { let _ = store.record_refunded(sid, B256::repeat_byte(0x31), clock); }
-                7 => {
-                    let _ = store.approve_post_async(ApprovePostAsyncRequest {
-                        saga_id: sid,
-                        post_exec_id: cache.wave.attestation.execution_id(),
-                        spend_amt: spend,
-                        expires_at_unix_secs: clock.saturating_add(500),
-                        now_unix_secs: clock,
-                    });
-                }
-                8 => { let _ = store.enter_recoverable_custody_hold(sid, "hold", clock); }
-                9 => {
-                    if let Ok(claim) = store.acquire_submission_claim(
-                        BoundaryId(u32::from(tag)),
-                        &cache.wave.attestation,
-                        clock,
-                    ) {
-                        let _ = store.bind_submission_claim_envelopes(
-                            &claim,
-                            &cache.wave.bundle,
-                            &cache.wave.signed_raw_txs,
-                            clock,
-                        );
-                        if let Some(slot) = active_claims.get_mut(s_idx) {
-                            *slot = Some(claim.claim_id());
-                        }
-                    }
-                }
-                _ => {
-                    let claim_id = active_claims
-                        .get(s_idx)
-                        .and_then(|c| *c)
-                        .unwrap_or(B256::repeat_byte(0xFF));
-                    let _ = cache.rt.block_on(store.verify_and_commit_post_async_settled(
-                        sid,
-                        claim_id,
-                        &cache.erpc,
-                        clock,
-                    ));
+fn apply_prop_saga_op(
+    store: &CrossChainSagaStore,
+    cache: &PropRpcCache,
+    sagas: [B256; 2],
+    active_claims: &mut [Option<B256>; 2],
+    spend: U256,
+    step: (usize, u8),
+    clock: u64,
+) {
+    let (s_idx, op) = step;
+    let sid = *sagas.get(s_idx).unwrap_or(&sagas[0]);
+    let (tag, reorg_conf, obs_arr, fin_arr) = if s_idx == 0 {
+        (1u8, &cache.s1_reorg, &cache.s1_obs, &cache.s1_fin)
+    } else {
+        (2u8, &cache.s2_reorg, &cache.s2_obs, &cache.s2_fin)
+    };
+    match op {
+        0 => {
+            let _ =
+                store.record_source_reorged(sid, B256::repeat_byte(tag.wrapping_add(10)), clock);
+        }
+        1 => {
+            let _ = store.record_source_confirmed(reorg_conf);
+        }
+        2 => {
+            let _ = store.record_dest_fill_observed(sid, obs_arr, clock);
+        }
+        3 => {
+            let _ = store.record_dest_reorged(sid, B256::repeat_byte(0x21), clock);
+        }
+        4 => {
+            let _ = store.finalize_and_reserve_credit(sid, fin_arr, clock);
+        }
+        5 => {
+            let _ = store.handle_timeout(sid, clock.saturating_add(2_000));
+        }
+        6 => {
+            let _ = store.record_refunded(sid, B256::repeat_byte(0x31), clock);
+        }
+        7 => {
+            let _ = store.approve_post_async(ApprovePostAsyncRequest {
+                saga_id: sid,
+                post_exec_id: cache.wave.attestation.execution_id(),
+                spend_amt: spend,
+                expires_at_unix_secs: clock.saturating_add(500),
+                now_unix_secs: clock,
+            });
+        }
+        8 => {
+            let _ = store.enter_recoverable_custody_hold(sid, "hold", clock);
+        }
+        9 => {
+            if let Ok(claim) = store.acquire_submission_claim(
+                BoundaryId(u32::from(tag)),
+                &cache.wave.attestation,
+                clock,
+            ) {
+                let _ = store.bind_submission_claim_envelopes(
+                    &claim,
+                    &cache.wave.bundle,
+                    &cache.wave.signed_raw_txs,
+                    clock,
+                );
+                if let Some(slot) = active_claims.get_mut(s_idx) {
+                    *slot = Some(claim.claim_id());
                 }
             }
-            prop_assert!(
-                store.verify_store_invariants().is_ok(),
-                "CrossChainSaga.tla invariants MUST hold after every step"
-            );
+        }
+        _ => {
+            let claim_id = active_claims
+                .get(s_idx)
+                .and_then(|c| *c)
+                .unwrap_or(B256::repeat_byte(0xFF));
+            let _ = cache
+                .rt
+                .block_on(store.verify_and_commit_post_async_settled(
+                    sid,
+                    claim_id,
+                    &cache.erpc,
+                    clock,
+                ));
         }
     }
+}
+
+fn run_prop_saga_interleaving_case(
+    cache: &PropRpcCache,
+    ops: &[(usize, u8)],
+    spend_delta: u64,
+) -> Result<(), String> {
+    let store =
+        CrossChainSagaStore::open_in_memory().map_err(|e| format!("open in-memory redb: {e}"))?;
+    let s1 = setup_prop_saga(
+        &store,
+        1,
+        BridgeProtocol::AcrossV3,
+        AsyncExecutionStrategy::ParallelPreAsync,
+        &cache.s1_initial,
+    )
+    .map_err(|e| format!("create s1: {e}"))?;
+    let s2 = setup_prop_saga(
+        &store,
+        2,
+        BridgeProtocol::CctpV2,
+        AsyncExecutionStrategy::SequentialSourceFirst,
+        &cache.s2_initial,
+    )
+    .map_err(|e| format!("create s2: {e}"))?;
+    let sagas = [s1, s2];
+    let spend = U256::from(9_950_000u64.saturating_sub(spend_delta).max(1));
+    let mut active_claims: [Option<B256>; 2] = [None, None];
+    let mut clock = 1_100u64;
+
+    for (step_idx, &(s_idx, op)) in ops.iter().enumerate() {
+        clock = clock.saturating_add(50);
+        apply_prop_saga_op(
+            &store,
+            cache,
+            sagas,
+            &mut active_claims,
+            spend,
+            (s_idx, op),
+            clock,
+        );
+        if let Err(err) = store.verify_store_invariants() {
+            return Err(format!(
+                "CrossChainSaga.tla invariants violated at step {step_idx} (s_idx={s_idx}, op={op}, spend_delta={spend_delta}): {err}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prop_random_interleaved_saga_transitions_preserve_all_tla_invariants() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let config = ProptestConfig::default();
+    let case_count = usize::try_from(config.cases).expect("proptest case count fits usize");
+    let strategy = (
+        prop::collection::vec((0usize..2usize, 0u8..11u8), 1..40),
+        0u64..50_000u64,
+    );
+    let mut runner = TestRunner::new(config);
+    let mut cases = Vec::with_capacity(case_count);
+    for _ in 0..case_count {
+        let tree = strategy
+            .new_tree(&mut runner)
+            .expect("generate interleaved saga case");
+        cases.push(tree.current());
+    }
+
+    let cache = prop_rpc_cache().expect("prop rpc cache");
+    let workers = thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(2, 16)
+        .min(cases.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let cases_ref = cases.as_slice();
+    let next_idx_ref = &next_idx;
+
+    let failures: Vec<String> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut worker_failures = Vec::new();
+                loop {
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some((ops, spend_delta)) = cases_ref.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) =
+                        run_prop_saga_interleaving_case(cache, ops.as_slice(), *spend_delta)
+                    {
+                        worker_failures.push(format!("case #{idx}: {err}"));
+                    }
+                }
+                worker_failures
+            }));
+        }
+        let mut all_failures = Vec::new();
+        for handle in handles {
+            all_failures.extend(handle.join().expect("proptest worker panicked"));
+        }
+        all_failures
+    });
+    assert!(
+        failures.is_empty(),
+        "CrossChainSaga.tla invariants MUST hold after every step:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -6055,9 +6212,8 @@ async fn w3_ccip_batched_offramp_prevents_double_counting_and_checks_token_and_b
     reason = "verifies RBF source update plus canonical-revert and nonce-supersession bound-claim recovery"
 )]
 async fn w3_saga_reconcile_failed_bound_claim_unblocks_reverted_and_superseded_txs() {
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("w3_recover.redb")).expect("open");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory");
     let delivered = U256::from(2_000_000_000u64);
     let spend = U256::from(1_000_000_000u64);
     let blk_num = 63_457_100u64;
@@ -6843,10 +6999,8 @@ async fn w6_cctp_source_deposit_for_burn_rejects_spoofed_emitter_and_amount_mism
             bytes hookData
         );
     }
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store =
-        CrossChainSagaStore::open(dir.path().join("w6_cctp_emitter.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
 
     let saga_id = B256::repeat_byte(0x71);
     let src_tx = B256::repeat_byte(0x72);
@@ -7044,10 +7198,8 @@ async fn w6_cctp_legacy_full_body_correlation_matches_arrival_and_reconciles_in_
             bytes hookData
         );
     }
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store =
-        CrossChainSagaStore::open(dir.path().join("w6_cctp_legacy.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
 
     let burned = U256::from(25_000_000u64);
     let fee_executed = U256::from(150_000u64);
@@ -7358,9 +7510,8 @@ async fn w7_cctp_nonzero_nonce_requires_canonical_deposit_for_burn_and_body_pari
             bytes hookData
         );
     }
-    let dir = TempDir::new().expect("tempdir");
     let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
-    let store = CrossChainSagaStore::open(dir.path().join("w7_cctp_nz.redb")).expect("open store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory store");
 
     let saga_id = B256::repeat_byte(0x91);
     let src_tx = B256::repeat_byte(0x92);
@@ -8746,18 +8897,16 @@ async fn saga_reopen_detects_pre_index_writer_state_transition_with_unchanged_ro
     reason = "end-to-end atomic batch acquisition, duplicate-boundary rejection, last-element conflict rollback, and live verification test"
 )]
 async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_on_conflict() {
-    let dir = TempDir::new().expect("create tempdir");
-    let db_path = dir.path().join("batch_claims_atomic.redb");
-    let store = CrossChainSagaStore::open(&db_path).expect("open saga store");
+    let store = CrossChainSagaStore::open_in_memory().expect("open in-memory saga store");
 
     let spend = U256::from(9_900_000u64);
     let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 77, 1).expect("mint wave");
     let exec_id = wave.attestation.execution_id();
 
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
     let mut saga_ids = Vec::with_capacity(4);
     let boundaries = [BoundaryId(1), BoundaryId(2), BoundaryId(3), BoundaryId(4)];
     for idx in 1u8..=4u8 {
-        let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
         let saga_id = rpc
             .create_and_confirm_saga(
                 &store,

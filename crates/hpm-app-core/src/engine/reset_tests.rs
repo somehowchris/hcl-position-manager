@@ -104,3 +104,63 @@ fn history_failure_keeps_same_wallet_points_only() {
         }
     }
 }
+
+#[test]
+fn history_refresh_matches_rebuilding_after_display_and_checkpoint_changes() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let mut reference = AppCore::new(TestHarnessConfig::default());
+    let mut points: Vec<_> = crate::fixtures::demo_history_points(crate::DEFAULT_FROZEN_CLOCK_MS)
+        .into_iter()
+        .map(|point| HistoryPointInput {
+            timestamp_unix_ms: point.timestamp_unix_ms,
+            date_label: point.date_label,
+            mark_raw: point.mark_raw,
+            realizable_raw: point.realizable_raw,
+            exit_gap_bps: point.exit_gap_bps,
+        })
+        .collect();
+    for (step, command) in [
+        AppCommand::SelectHistoryPoint { index: None },
+        AppCommand::SelectHistoryPoint { index: Some(1) },
+        AppCommand::TogglePrivacyMode,
+        AppCommand::SetLocale {
+            locale: Locale::DeCh,
+        },
+        AppCommand::TogglePrivacyMode,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(core.dispatch(command.clone()), reference.dispatch(command));
+        let query = AppCommand::QueryHistoryAddress {
+            address: String::from(DEMO_HOLDER_ADDRESS),
+            window_days: 90,
+        };
+        assert_eq!(core.dispatch(query.clone()), reference.dispatch(query));
+        for point in &mut points {
+            point.timestamp_unix_ms = point.timestamp_unix_ms.saturating_add(1000);
+            point.exit_gap_bps = Some(27);
+        }
+        let last = points.last_mut().expect("demo history");
+        match step {
+            1 => last.mark_raw = None,
+            2 => last.realizable_raw = Some(i128::MIN),
+            3 => last.date_label.push('!'),
+            4 => last.mark_raw = Some(i128::MAX),
+            _ => {}
+        }
+        let result = AppCommand::HistoryQueryCompleted(Box::new(HistoryQueryResultPayload {
+            request_seq: core.active_history_seq.expect("history fetch"),
+            address: String::from(DEMO_HOLDER_ADDRESS),
+            window_days: 90,
+            twr_bps: 100,
+            mwr_bps: -30,
+            snapshot_pin_label: format!("base#{step}"),
+            points: points.clone(),
+        }));
+        reference.snapshot.history.points.clear();
+        assert_eq!(core.dispatch(result.clone()), reference.dispatch(result));
+        assert_eq!(core.snapshot(), reference.snapshot());
+        assert_eq!(core.raw_history, reference.raw_history);
+    }
+}

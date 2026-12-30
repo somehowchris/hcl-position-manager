@@ -7,7 +7,11 @@
 //! search it; a test pins its size, its order and spot values.
 
 /// `(name, characters)`, sorted by name; a name without `;` is a legacy form HTML still decodes.
-pub(super) static NAMED: [(&str, &str); 2231] = [
+#[expect(
+    clippy::large_const_arrays,
+    reason = "WHATWG 2,231-entry table must be const for compile-time CHD perfect-hash construction; runtime reads go through static NAMED_REF"
+)]
+pub(super) const NAMED: [(&str, &str); 2231] = [
     ("AElig", "\u{c6}"),
     ("AElig;", "\u{c6}"),
     ("AMP", "\u{26}"),
@@ -2243,105 +2247,493 @@ pub(super) static NAMED: [(&str, &str); 2231] = [
 
 /// Number of legacy semicolon-less named character references in [`NAMED`].
 const LEGACY_COUNT: usize = 106;
+const SEMI_BUCKETS: usize = 512;
+const SEMI_SLOTS: usize = 4096;
+const LEGACY_BUCKETS: usize = 32;
+const LEGACY_SLOTS: usize = 256;
+const MAX_CHD_BUCKET_ITEMS: usize = 24;
+
+#[inline]
+const fn slice_get<T: Copy>(slice: &[T], idx: usize) -> Option<T> {
+    if idx < slice.len() {
+        let (_, tail) = slice.split_at(idx);
+        if let [first, ..] = *tail {
+            return Some(first);
+        }
+    }
+    None
+}
+
+#[inline]
+const fn slice_set<T: Copy>(slice: &mut [T], idx: usize, val: T) {
+    if idx < slice.len() {
+        let (_, tail) = slice.split_at_mut(idx);
+        if let [first, ..] = tail {
+            *first = val;
+        }
+    }
+}
+
+#[inline]
+const fn u16_to_usize(v: u16) -> usize {
+    let [b0, b1] = v.to_le_bytes();
+    let mut out = [0u8; size_of::<usize>()];
+    slice_set(&mut out, 0, b0);
+    slice_set(&mut out, 1, b1);
+    usize::from_le_bytes(out)
+}
+
+#[inline]
+const fn u8_to_usize(v: u8) -> usize {
+    let mut out = [0u8; size_of::<usize>()];
+    slice_set(&mut out, 0, v);
+    usize::from_le_bytes(out)
+}
+
+#[inline]
+const fn usize_low16(v: usize) -> u16 {
+    let [b0, b1, ..] = v.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline]
+const fn len_to_u64(len: usize) -> u64 {
+    let [lo, ..] = len.to_le_bytes();
+    u64::from_le_bytes([lo, 0, 0, 0, 0, 0, 0, 0])
+}
 
 /// Maps an ASCII letter (`A..=Z` -> `0..26`, `a..=z` -> `26..52`) to its first-letter bucket.
-fn first_letter_bucket(byte: u8) -> Option<usize> {
+#[inline]
+const fn first_letter_bucket(byte: u8) -> Option<usize> {
     match byte {
-        b'A'..=b'Z' => Some(usize::from(byte.saturating_sub(b'A'))),
-        b'a'..=b'z' => Some(usize::from(byte.saturating_sub(b'a')).saturating_add(26)),
+        b'A'..=b'Z' => Some(u8_to_usize(byte.wrapping_sub(b'A'))),
+        b'a'..=b'z' => Some(u8_to_usize(byte.wrapping_sub(b'a').wrapping_add(26))),
         _ => None,
     }
 }
 
-fn len_bit_u64(len: usize) -> u64 {
-    u32::try_from(len)
-        .ok()
-        .and_then(|shift| 1u64.checked_shl(shift))
-        .unwrap_or(0)
+#[inline]
+const fn len_bit_u64(len: usize) -> u64 {
+    if len < 64 {
+        let [lo, ..] = len.to_le_bytes();
+        1u64.wrapping_shl(u32::from_le_bytes([lo, 0, 0, 0]))
+    } else {
+        0
+    }
 }
 
-fn len_bit_u16(len: usize) -> u16 {
-    u32::try_from(len)
-        .ok()
-        .and_then(|shift| 1u16.checked_shl(shift))
-        .unwrap_or(0)
+#[inline]
+const fn len_bit_u16(len: usize) -> u16 {
+    if len < 16 {
+        let [lo, ..] = len.to_le_bytes();
+        1u16.wrapping_shl(u32::from_le_bytes([lo, 0, 0, 0]))
+    } else {
+        0
+    }
 }
 
-/// First-letter bucket index and per-bucket length bitmasks derived once from [`NAMED`].
-struct EntityIndex {
-    named_offsets: [u16; 53],
-    semi_len_mask: [u64; 52],
-    legacy: [(&'static str, &'static str); LEGACY_COUNT],
-    legacy_offsets: [u8; 53],
-    legacy_len_mask: [u16; 52],
-    legacy_max_len: usize,
-}
-
-impl EntityIndex {
-    fn build() -> Self {
-        let mut named_counts = [0u16; 52];
-        let mut semi_len_mask = [0u64; 52];
-        let mut legacy = [("", ""); LEGACY_COUNT];
-        let mut legacy_counts = [0u8; 52];
-        let mut legacy_len_mask = [0u16; 52];
-        let mut legacy_len = 0usize;
-        let mut legacy_max_len = 0usize;
-
-        for &(entry, characters) in &NAMED {
-            let bytes = entry.as_bytes();
-            let Some(bucket) = bytes.first().copied().and_then(first_letter_bucket) else {
-                continue;
-            };
-            if let Some(count) = named_counts.get_mut(bucket) {
-                *count = count.saturating_add(1);
-            }
-            if bytes.last() == Some(&b';') {
-                if let Some(mask) = semi_len_mask.get_mut(bucket) {
-                    *mask |= len_bit_u64(bytes.len());
-                }
-            } else {
-                if let Some(slot) = legacy.get_mut(legacy_len) {
-                    *slot = (entry, characters);
-                    legacy_len = legacy_len.saturating_add(1);
-                }
-                if let Some(count) = legacy_counts.get_mut(bucket) {
-                    *count = count.saturating_add(1);
-                }
-                if let Some(mask) = legacy_len_mask.get_mut(bucket) {
-                    *mask |= len_bit_u16(bytes.len());
-                }
-                legacy_max_len = legacy_max_len.max(bytes.len());
-            }
+/// Branchless-per-length-band 64-bit hash covering every byte of `2..=32`-byte entity names with
+/// zero loops, zero `unsafe`, and zero slice indexing.
+#[inline]
+const fn hash_entity(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let seed = len_to_u64(len).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h = if len <= 8 {
+        if let [a0, a1, a2, a3, ..] = *bytes
+            && let [.., b0, b1, b2, b3] = *bytes
+        {
+            let w = u64::from_le_bytes([a0, a1, a2, a3, b0, b1, b2, b3]);
+            (seed ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        } else if let [a0, a1, ..] = *bytes
+            && let [.., b1] = *bytes
+        {
+            let w = u64::from_le_bytes([a0, a1, b1, 0, 0, 0, 0, 0]);
+            (seed ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        } else {
+            seed
         }
-
-        let mut named_offsets = [0u16; 53];
-        let mut named_acc = 0u16;
-        let mut legacy_offsets = [0u8; 53];
-        let mut legacy_acc = 0u8;
-        for bucket in 0..52 {
-            named_acc = named_acc.saturating_add(named_counts.get(bucket).copied().unwrap_or(0));
-            if let Some(slot) = named_offsets.get_mut(bucket.saturating_add(1)) {
-                *slot = named_acc;
-            }
-            legacy_acc = legacy_acc.saturating_add(legacy_counts.get(bucket).copied().unwrap_or(0));
-            if let Some(slot) = legacy_offsets.get_mut(bucket.saturating_add(1)) {
-                *slot = legacy_acc;
-            }
+    } else if len <= 16 {
+        if let [a0, a1, a2, a3, a4, a5, a6, a7, ..] = *bytes
+            && let [.., b0, b1, b2, b3, b4, b5, b6, b7] = *bytes
+        {
+            let w0 = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+            let w1 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+            ((seed ^ w0).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ w1)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+        } else {
+            seed
         }
+    } else if let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        ..,
+    ] = *bytes
+        && let [
+            ..,
+            c0,
+            c1,
+            c2,
+            c3,
+            c4,
+            c5,
+            c6,
+            c7,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7,
+        ] = *bytes
+    {
+        let w0 = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+        let w1 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let w2 = u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]);
+        let w3 = u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]);
+        let h0 = (seed ^ w0).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let h1 = (h0 ^ w1).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let h2 = (h1 ^ w2).wrapping_mul(0x517c_c1b7_2722_0a95);
+        (h2 ^ w3).wrapping_mul(0xd6e8_feb8_6659_fd93)
+    } else {
+        seed
+    };
+    h ^ h.wrapping_shr(32)
+}
 
-        Self {
-            named_offsets,
-            semi_len_mask,
-            legacy,
-            legacy_offsets,
-            legacy_len_mask,
-            legacy_max_len,
+#[inline]
+const fn mix_seed(h: u64, seed: u8) -> u64 {
+    let s = u64::from_le_bytes([seed, 0, 0, 0, 0, 0, 0, 0]).wrapping_add(1);
+    let x = (h ^ s.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ x.wrapping_shr(29)
+}
+
+#[inline]
+const fn pack_slot(h2: u64, named_idx: u16) -> u32 {
+    let [.., t0, t1] = h2.to_le_bytes();
+    let [i0, i1] = named_idx.to_le_bytes();
+    // Force tag bit 0 to 1 so occupied entries are always non-zero (`0` = empty).
+    u32::from_le_bytes([i0, i1, t0 | 1, t1])
+}
+
+#[inline]
+const fn expected_tag16(h2: u64) -> u16 {
+    let [.., t0, t1] = h2.to_le_bytes();
+    u16::from_le_bytes([t0 | 1, t1])
+}
+
+#[derive(Clone, Copy)]
+enum EntityKind {
+    Semicolon,
+    Legacy,
+}
+
+impl EntityKind {
+    #[inline]
+    const fn matches(self, bytes: &[u8]) -> bool {
+        let is_semi = matches!(bytes.last(), Some(&b';'));
+        match self {
+            Self::Semicolon => is_semi,
+            Self::Legacy => !is_semi,
         }
     }
 }
 
-static ENTITY_INDEX: std::sync::LazyLock<EntityIndex> =
-    std::sync::LazyLock::new(EntityIndex::build);
+/// Runtime `.rodata` static copy of [`NAMED`] so lookup reads a single static symbol.
+static NAMED_STATIC: [(&str, &str); 2231] = NAMED;
+
+/// Compile-time built 2-level CHD 1-probe perfect hash table (`seeds` + packed `(tag16 | idx16)`).
+struct ChdTable<const B: usize, const M: usize> {
+    seeds: [u8; B],
+    slots: [u32; M],
+}
+
+impl<const B: usize, const M: usize> ChdTable<B, M> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compile-time const CHD perfect-hash table builder over all 2,231 WHATWG entities"
+    )]
+    const fn build(kind: EntityKind) -> Self {
+        let b_mask = B.wrapping_sub(1);
+        let m_mask = M.wrapping_sub(1);
+        let mut counts = [0u16; B];
+        let mut total: usize = 0;
+
+        let mut idx: usize = 0;
+        while idx < NAMED.len() {
+            if let Some((entry, _)) = slice_get(&NAMED, idx) {
+                let bytes = entry.as_bytes();
+                if kind.matches(bytes) {
+                    let hash = hash_entity(bytes);
+                    let [b0, b1, ..] = hash.to_le_bytes();
+                    let bucket = u16_to_usize(u16::from_le_bytes([b0, b1])) & b_mask;
+                    let cnt = match slice_get(&counts, bucket) {
+                        Some(val) => val,
+                        None => 0,
+                    };
+                    slice_set(&mut counts, bucket, cnt.wrapping_add(1));
+                    total = total.wrapping_add(1);
+                }
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let expected_total = match kind {
+            EntityKind::Semicolon => NAMED.len().wrapping_sub(LEGACY_COUNT),
+            EntityKind::Legacy => LEGACY_COUNT,
+        };
+        assert!(
+            total == expected_total,
+            "CHD table count does not match expected WHATWG entity partition"
+        );
+
+        let mut max_bucket: u16 = 0;
+        let mut offsets = [0u16; B];
+        let mut acc: u16 = 0;
+        let mut bk: usize = 0;
+        while bk < B {
+            slice_set(&mut offsets, bk, acc);
+            let cnt = match slice_get(&counts, bk) {
+                Some(val) => val,
+                None => 0,
+            };
+            if cnt > max_bucket {
+                max_bucket = cnt;
+            }
+            acc = acc.wrapping_add(cnt);
+            bk = bk.wrapping_add(1);
+        }
+        assert!(
+            u16_to_usize(max_bucket) <= MAX_CHD_BUCKET_ITEMS,
+            "CHD bucket size exceeds MAX_CHD_BUCKET_ITEMS"
+        );
+
+        let mut cursor = offsets;
+        let mut grouped = [0u16; 2231];
+        idx = 0;
+        while idx < NAMED.len() {
+            if let Some((entry, _)) = slice_get(&NAMED, idx) {
+                let bytes = entry.as_bytes();
+                if kind.matches(bytes) {
+                    let hash = hash_entity(bytes);
+                    let [b0, b1, ..] = hash.to_le_bytes();
+                    let bucket = u16_to_usize(u16::from_le_bytes([b0, b1])) & b_mask;
+                    let pos_u16 = match slice_get(&cursor, bucket) {
+                        Some(val) => val,
+                        None => 0,
+                    };
+                    slice_set(&mut cursor, bucket, pos_u16.wrapping_add(1));
+                    slice_set(&mut grouped, u16_to_usize(pos_u16), usize_low16(idx));
+                }
+            }
+            idx = idx.wrapping_add(1);
+        }
+
+        let mut seeds = [0u8; B];
+        let mut slots = [0u32; M];
+        let mut target_sz = max_bucket;
+        while target_sz > 0 {
+            let mut bucket_idx: usize = 0;
+            while bucket_idx < B {
+                let cnt = match slice_get(&counts, bucket_idx) {
+                    Some(val) => val,
+                    None => 0,
+                };
+                if cnt == target_sz {
+                    let start = match slice_get(&offsets, bucket_idx) {
+                        Some(off) => u16_to_usize(off),
+                        None => 0,
+                    };
+                    let item_count = u16_to_usize(cnt);
+                    let mut entry_hashes = [0u64; MAX_CHD_BUCKET_ITEMS];
+                    let mut entry_ids = [0u16; MAX_CHD_BUCKET_ITEMS];
+                    let mut fill: usize = 0;
+                    while fill < item_count {
+                        let named_idx = match slice_get(&grouped, start.wrapping_add(fill)) {
+                            Some(val) => val,
+                            None => 0,
+                        };
+                        let hash = match slice_get(&NAMED, u16_to_usize(named_idx)) {
+                            Some((entry, _)) => hash_entity(entry.as_bytes()),
+                            None => 0,
+                        };
+                        slice_set(&mut entry_ids, fill, named_idx);
+                        slice_set(&mut entry_hashes, fill, hash);
+                        fill = fill.wrapping_add(1);
+                    }
+                    let mut placed = false;
+                    let mut seed: u16 = 0;
+                    while seed < 256 {
+                        let [seed_u8, ..] = seed.to_le_bytes();
+                        let mut trial_slots = [0usize; MAX_CHD_BUCKET_ITEMS];
+                        let mut trial_vals = [0u32; MAX_CHD_BUCKET_ITEMS];
+                        let mut ok = true;
+                        let mut item: usize = 0;
+                        while item < item_count {
+                            let named_idx = match slice_get(&entry_ids, item) {
+                                Some(val) => val,
+                                None => 0,
+                            };
+                            let hash = match slice_get(&entry_hashes, item) {
+                                Some(val) => val,
+                                None => 0,
+                            };
+                            let h2 = mix_seed(hash, seed_u8);
+                            let [s0, s1, ..] = h2.to_le_bytes();
+                            let slot = u16_to_usize(u16::from_le_bytes([s0, s1])) & m_mask;
+                            let occupied = match slice_get(&slots, slot) {
+                                Some(val) => val != 0,
+                                None => true,
+                            };
+                            if occupied {
+                                ok = false;
+                                break;
+                            }
+                            let mut prev: usize = 0;
+                            while prev < item {
+                                if matches!(slice_get(&trial_slots, prev), Some(ps) if ps == slot) {
+                                    ok = false;
+                                    break;
+                                }
+                                prev = prev.wrapping_add(1);
+                            }
+                            if !ok {
+                                break;
+                            }
+                            slice_set(&mut trial_slots, item, slot);
+                            slice_set(&mut trial_vals, item, pack_slot(h2, named_idx));
+                            item = item.wrapping_add(1);
+                        }
+                        if ok {
+                            slice_set(&mut seeds, bucket_idx, seed_u8);
+                            let mut commit: usize = 0;
+                            while commit < item_count {
+                                if let (Some(slot), Some(val)) = (
+                                    slice_get(&trial_slots, commit),
+                                    slice_get(&trial_vals, commit),
+                                ) {
+                                    slice_set(&mut slots, slot, val);
+                                }
+                                commit = commit.wrapping_add(1);
+                            }
+                            placed = true;
+                            break;
+                        }
+                        seed = seed.wrapping_add(1);
+                    }
+                    assert!(placed, "CHD seed search exhausted for entity bucket");
+                }
+                bucket_idx = bucket_idx.wrapping_add(1);
+            }
+            target_sz = target_sz.wrapping_sub(1);
+        }
+
+        Self { seeds, slots }
+    }
+
+    #[inline]
+    fn get(&self, name: &[u8]) -> Option<&'static str> {
+        let hash = hash_entity(name);
+        let [b0, b1, ..] = hash.to_le_bytes();
+        let bucket = u16_to_usize(u16::from_le_bytes([b0, b1])) & B.wrapping_sub(1);
+        let seed = self.seeds.get(bucket).copied()?;
+        let h2 = mix_seed(hash, seed);
+        let [s0, s1, ..] = h2.to_le_bytes();
+        let slot = u16_to_usize(u16::from_le_bytes([s0, s1])) & M.wrapping_sub(1);
+        let packed = self.slots.get(slot).copied()?;
+        let [i0, i1, t0, t1] = packed.to_le_bytes();
+        if u16::from_le_bytes([t0, t1]) != expected_tag16(h2) {
+            return None;
+        }
+        let idx = u16_to_usize(u16::from_le_bytes([i0, i1]));
+        let &(entry, characters) = NAMED_STATIC.get(idx)?;
+        (entry.as_bytes() == name).then_some(characters)
+    }
+}
+
+struct EntityMasks {
+    semi_len_mask: [u64; 52],
+    legacy_len_mask: [u16; 52],
+    legacy_max_len: usize,
+    nbsp: &'static str,
+}
+
+impl EntityMasks {
+    const fn build() -> Self {
+        let mut semi_len_mask = [0u64; 52];
+        let mut legacy_len_mask = [0u16; 52];
+        let mut legacy_max_len: usize = 0;
+        let mut nbsp: &'static str = "";
+
+        let mut idx: usize = 0;
+        while idx < NAMED.len() {
+            if let Some((entry, characters)) = slice_get(&NAMED, idx) {
+                let bytes = entry.as_bytes();
+                if matches!(bytes, b"nbsp;") {
+                    nbsp = characters;
+                }
+                if let Some(&first) = bytes.first()
+                    && let Some(bucket) = first_letter_bucket(first)
+                {
+                    if matches!(bytes.last(), Some(&b';')) {
+                        let cur = match slice_get(&semi_len_mask, bucket) {
+                            Some(val) => val,
+                            None => 0,
+                        };
+                        slice_set(&mut semi_len_mask, bucket, cur | len_bit_u64(bytes.len()));
+                    } else {
+                        let cur = match slice_get(&legacy_len_mask, bucket) {
+                            Some(val) => val,
+                            None => 0,
+                        };
+                        slice_set(&mut legacy_len_mask, bucket, cur | len_bit_u16(bytes.len()));
+                        if bytes.len() > legacy_max_len {
+                            legacy_max_len = bytes.len();
+                        }
+                    }
+                }
+            }
+            idx = idx.wrapping_add(1);
+        }
+
+        Self {
+            semi_len_mask,
+            legacy_len_mask,
+            legacy_max_len,
+            nbsp,
+        }
+    }
+}
+
+static ENTITY_MASKS: EntityMasks = EntityMasks::build();
+#[expect(
+    long_running_const_eval,
+    reason = "builds compile-time 2,125-entry 1-probe CHD perfect-hash table with zero runtime LazyLock overhead"
+)]
+static SEMI_CHD: ChdTable<SEMI_BUCKETS, SEMI_SLOTS> = ChdTable::build(EntityKind::Semicolon);
+static LEGACY_CHD: ChdTable<LEGACY_BUCKETS, LEGACY_SLOTS> = ChdTable::build(EntityKind::Legacy);
+
+const _: () = {
+    let masks = EntityMasks::build();
+    assert!(
+        masks.nbsp.len() == 2,
+        "nbsp must be a 2-byte UTF-8 sequence"
+    );
+};
 
 /// The characters the named reference `name` (with or without its `;`) stands for.
 pub(super) fn lookup(name: &[u8]) -> Option<&'static str> {
@@ -2351,54 +2743,39 @@ pub(super) fn lookup(name: &[u8]) -> Option<&'static str> {
     }
 
     if name.last() == Some(&b';') {
-        match name {
-            b"lt;" => return Some("<"),
-            b"gt;" => return Some(">"),
-            b"amp;" => return Some("&"),
-            b"quot;" => return Some("\""),
-            b"apos;" => return Some("'"),
-            b"nbsp;" => return Some("\u{a0}"),
-            _ => {}
+        if len <= 5 {
+            match name {
+                b"lt;" => return Some("<"),
+                b"gt;" => return Some(">"),
+                b"amp;" => return Some("&"),
+                b"quot;" => return Some("\""),
+                b"apos;" => return Some("'"),
+                b"nbsp;" => return Some(ENTITY_MASKS.nbsp),
+                _ => {}
+            }
         }
         let bucket = first_letter_bucket(*name.first()?)?;
-        let idx = &*ENTITY_INDEX;
-        if (idx.semi_len_mask.get(bucket).copied().unwrap_or(0) & len_bit_u64(len)) == 0 {
+        if (ENTITY_MASKS.semi_len_mask.get(bucket).copied().unwrap_or(0) & len_bit_u64(len)) == 0 {
             return None;
         }
-        let start = usize::from(idx.named_offsets.get(bucket).copied().unwrap_or(0));
-        let end = usize::from(
-            idx.named_offsets
-                .get(bucket.saturating_add(1))
-                .copied()
-                .unwrap_or(0),
-        );
-        let slice = NAMED.get(start..end)?;
-        let pos = slice
-            .binary_search_by(|(entry, _)| entry.as_bytes().cmp(name))
-            .ok()?;
-        return slice.get(pos).map(|(_, characters)| *characters);
+        return SEMI_CHD.get(name);
     }
 
-    let idx = &*ENTITY_INDEX;
-    if len > idx.legacy_max_len {
+    if len > ENTITY_MASKS.legacy_max_len {
         return None;
     }
     let bucket = first_letter_bucket(*name.first()?)?;
-    if (idx.legacy_len_mask.get(bucket).copied().unwrap_or(0) & len_bit_u16(len)) == 0 {
+    if (ENTITY_MASKS
+        .legacy_len_mask
+        .get(bucket)
+        .copied()
+        .unwrap_or(0)
+        & len_bit_u16(len))
+        == 0
+    {
         return None;
     }
-    let start = usize::from(idx.legacy_offsets.get(bucket).copied().unwrap_or(0));
-    let end = usize::from(
-        idx.legacy_offsets
-            .get(bucket.saturating_add(1))
-            .copied()
-            .unwrap_or(0),
-    );
-    let slice = idx.legacy.get(start..end)?;
-    let pos = slice
-        .binary_search_by(|(entry, _)| entry.as_bytes().cmp(name))
-        .ok()?;
-    slice.get(pos).map(|(_, characters)| *characters)
+    LEGACY_CHD.get(name)
 }
 
 /// The longest name in [`NAMED`], `;` included.
@@ -2406,7 +2783,7 @@ pub(super) const LONGEST: usize = 32;
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTITY_INDEX, LEGACY_COUNT, NAMED, lookup};
+    use super::{LEGACY_CHD, LEGACY_COUNT, NAMED, SEMI_CHD, lookup};
 
     fn reference_lookup(name: &[u8]) -> Option<&'static str> {
         NAMED
@@ -2418,23 +2795,16 @@ mod tests {
 
     #[test]
     fn bucket_index_covers_every_named_and_legacy_entry() {
-        let idx = &*ENTITY_INDEX;
+        let occupied_semi = SEMI_CHD.slots.iter().filter(|&&v| v != 0).count();
+        let occupied_leg = LEGACY_CHD.slots.iter().filter(|&&v| v != 0).count();
         assert_eq!(
-            usize::from(idx.named_offsets.last().copied().unwrap_or(0)),
+            occupied_semi.saturating_add(occupied_leg),
             NAMED.len(),
-            "first-letter buckets must account for all 2,231 NAMED entries"
+            "CHD tables must account for all 2,231 NAMED entries"
         );
         assert_eq!(
-            usize::from(idx.legacy_offsets.last().copied().unwrap_or(0)),
-            LEGACY_COUNT,
-            "legacy buckets must account for all 106 semicolon-less entries"
-        );
-        assert!(
-            idx.legacy.windows(2).all(|pair| match pair {
-                [(a, _), (b, _)] => a < b,
-                _ => false,
-            }),
-            "legacy table must remain strictly sorted"
+            occupied_leg, LEGACY_COUNT,
+            "legacy CHD table must account for all 106 semicolon-less entries"
         );
     }
 

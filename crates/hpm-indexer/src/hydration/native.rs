@@ -8,16 +8,188 @@
 use super::{
     Address, BalancerFlavor, Cow, HydratedPoolData, MulticallRequest, PassOneFailure,
     PoolAdmission, SolCall, TokenTables, U256, WAD_FEE_DENOMINATOR, approx_token_value_e18,
-    balancer_ext, erc4626_abi, mc_allow, pow10_u256, require_ok_bytes, token_meta_for,
-    wad_fee_to_ppm_ceil,
+    balancer_ext, erc4626_abi, pow10_u256, require_ok_bytes, token_meta_for, wad_fee_to_ppm_ceil,
 };
 use super::{ClmmFlavor, ClmmIdentity, PoolSeed, approx_clmm_in_range_tvl_e18, uni_v2_abi};
 use crate::abi_ext::{
-    algebra_ext, convex_ext, kyber_elastic, shifted_cp_ext, specialized_v2, univ2_ext, univ3_ext,
+    algebra_ext, convex_ext, kyber_elastic, shifted_cp_ext, solidly_single_fee, solidly_v2_ext,
+    specialized_v2, univ2_ext, univ3_ext,
 };
+use bytes::Bytes;
 use hpm_domain::ProtocolId;
 use hpm_pool_state::{PoolKindTag, TickWordCoverage, UniV2Flavor};
 use hpm_rpc::MulticallResult;
+
+const SEL_CRV: [u8; 4] = convex_ext::crvCall::SELECTOR;
+const SEL_MINTER: [u8; 4] = convex_ext::minterCall::SELECTOR;
+const SEL_LOCK_INCENTIVE: [u8; 4] = convex_ext::lockIncentiveCall::SELECTOR;
+const SEL_TOTAL_SUPPLY: [u8; 4] = super::erc20_abi::totalSupplyCall::SELECTOR;
+const SEL_TOKEN0: [u8; 4] = univ2_ext::token0Call::SELECTOR;
+const SEL_TOKEN1: [u8; 4] = univ2_ext::token1Call::SELECTOR;
+const SEL_GET_RESERVES: [u8; 4] = uni_v2_abi::getReservesCall::SELECTOR;
+const SEL_STABLE_SWAP: [u8; 4] = specialized_v2::stableSwapCall::SELECTOR;
+const SEL_TOKEN0_FEE_PCT: [u8; 4] = specialized_v2::token0FeePercentCall::SELECTOR;
+const SEL_TOKEN1_FEE_PCT: [u8; 4] = specialized_v2::token1FeePercentCall::SELECTOR;
+const SEL_GET_RESERVE_AFTER_TWAMM: [u8; 4] = shifted_cp_ext::getReserveAfterTwammCall::SELECTOR;
+const SEL_FRAXSWAP_FEE: [u8; 4] = specialized_v2::feeCall::SELECTOR;
+const SEL_ALGEBRA_GLOBAL_STATE: [u8; 4] = algebra_ext::globalStateCall::SELECTOR;
+const SEL_LIQUIDITY: [u8; 4] = univ3_ext::liquidityCall::SELECTOR;
+const SEL_TICK_SPACING: [u8; 4] = univ3_ext::tickSpacingCall::SELECTOR;
+const SEL_KYBER_POOL_STATE: [u8; 4] = kyber_elastic::getPoolStateCall::SELECTOR;
+const SEL_KYBER_LIQUIDITY_STATE: [u8; 4] = kyber_elastic::getLiquidityStateCall::SELECTOR;
+const SEL_KYBER_SWAP_FEE_UNITS: [u8; 4] = kyber_elastic::swapFeeUnitsCall::SELECTOR;
+const SEL_KYBER_TICK_DISTANCE: [u8; 4] = kyber_elastic::tickDistanceCall::SELECTOR;
+const SEL_CONVERT_TO_SHARES: [u8; 4] = erc4626_abi::convertToSharesCall::SELECTOR;
+const SEL_PREVIEW_DEPOSIT: [u8; 4] = erc4626_abi::previewDepositCall::SELECTOR;
+const SEL_CONVERT_TO_ASSETS: [u8; 4] = erc4626_abi::convertToAssetsCall::SELECTOR;
+const SEL_PREVIEW_REDEEM: [u8; 4] = erc4626_abi::previewRedeemCall::SELECTOR;
+const SEL_BANCOR_COLLECTION_BY_POOL: [u8; 4] = shifted_cp_ext::collectionByPoolCall::SELECTOR;
+const SEL_BANCOR_POOL_LIQUIDITY: [u8; 4] = shifted_cp_ext::poolLiquidityCall::SELECTOR;
+const SEL_BANCOR_TRADING_FEE_PPM: [u8; 4] = shifted_cp_ext::tradingFeePPMCall::SELECTOR;
+const SEL_BANCOR_TRADING_ENABLED: [u8; 4] = shifted_cp_ext::tradingEnabledCall::SELECTOR;
+const SEL_SOLIDLY_GET_FEE_PAIR: [u8; 4] = solidly_v2_ext::getFeeCall::SELECTOR;
+const SEL_SOLIDLY_GET_FEE_SINGLE: [u8; 4] = solidly_single_fee::getFeeCall::SELECTOR;
+
+const fn pow10_u128_const(decimals: usize) -> u128 {
+    let mut val = 1u128;
+    let mut i = 0usize;
+    while i < decimals {
+        val = val.saturating_mul(10);
+        i = i.saturating_add(1);
+    }
+    val
+}
+
+const fn encode_sel_u128_word(selector: [u8; 4], value: u128) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = value.to_be_bytes();
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b0, b1, b2, b3, b4, b5, b6,
+        b7, b8, b9, b10, b11, b12, b13, b14, b15,
+    ]
+}
+
+const fn vault_spread_row(sel_a: [u8; 4], sel_b: [u8; 4], dec: usize) -> [[u8; 36]; 4] {
+    let unit = pow10_u128_const(dec);
+    let small = unit.saturating_mul(100);
+    let large = unit.saturating_mul(1_000);
+    [
+        encode_sel_u128_word(sel_a, small),
+        encode_sel_u128_word(sel_b, small),
+        encode_sel_u128_word(sel_a, large),
+        encode_sel_u128_word(sel_b, large),
+    ]
+}
+
+const fn build_vault_spread_table(sel_a: [u8; 4], sel_b: [u8; 4]) -> [[[u8; 36]; 4]; 25] {
+    [
+        vault_spread_row(sel_a, sel_b, 0),
+        vault_spread_row(sel_a, sel_b, 1),
+        vault_spread_row(sel_a, sel_b, 2),
+        vault_spread_row(sel_a, sel_b, 3),
+        vault_spread_row(sel_a, sel_b, 4),
+        vault_spread_row(sel_a, sel_b, 5),
+        vault_spread_row(sel_a, sel_b, 6),
+        vault_spread_row(sel_a, sel_b, 7),
+        vault_spread_row(sel_a, sel_b, 8),
+        vault_spread_row(sel_a, sel_b, 9),
+        vault_spread_row(sel_a, sel_b, 10),
+        vault_spread_row(sel_a, sel_b, 11),
+        vault_spread_row(sel_a, sel_b, 12),
+        vault_spread_row(sel_a, sel_b, 13),
+        vault_spread_row(sel_a, sel_b, 14),
+        vault_spread_row(sel_a, sel_b, 15),
+        vault_spread_row(sel_a, sel_b, 16),
+        vault_spread_row(sel_a, sel_b, 17),
+        vault_spread_row(sel_a, sel_b, 18),
+        vault_spread_row(sel_a, sel_b, 19),
+        vault_spread_row(sel_a, sel_b, 20),
+        vault_spread_row(sel_a, sel_b, 21),
+        vault_spread_row(sel_a, sel_b, 22),
+        vault_spread_row(sel_a, sel_b, 23),
+        vault_spread_row(sel_a, sel_b, 24),
+    ]
+}
+
+static ASSET_SPREAD_CALLS: [[[u8; 36]; 4]; 25] =
+    build_vault_spread_table(SEL_CONVERT_TO_SHARES, SEL_PREVIEW_DEPOSIT);
+static SHARE_SPREAD_CALLS: [[[u8; 36]; 4]; 25] =
+    build_vault_spread_table(SEL_CONVERT_TO_ASSETS, SEL_PREVIEW_REDEEM);
+
+#[inline]
+const fn mc_allow_static(target: Address, call_data: &'static [u8]) -> MulticallRequest {
+    MulticallRequest::allow_failure(target, Bytes::from_static(call_data))
+}
+
+#[inline]
+fn encode_sel_u64_calldata(selector: [u8; 4], value: u64) -> Bytes {
+    let mut buf = [0u8; 36];
+    buf[0..4].copy_from_slice(&selector);
+    buf[28..36].copy_from_slice(&value.to_be_bytes());
+    Bytes::copy_from_slice(&buf)
+}
+
+#[inline]
+fn encode_fraxswap_twamm_calldata(timestamp: u64) -> Bytes {
+    std::thread_local! {
+        static LAST_TWAMM: std::cell::RefCell<Option<(u64, Bytes)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST_TWAMM.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some((cached_ts, cached_bytes)) = guard.as_ref()
+                && *cached_ts == timestamp
+            {
+                return cached_bytes.slice(..);
+            }
+            let encoded = encode_sel_u64_calldata(SEL_GET_RESERVE_AFTER_TWAMM, timestamp);
+            let copy = encoded.slice(..);
+            *guard = Some((timestamp, encoded));
+            return copy;
+        }
+        encode_sel_u64_calldata(SEL_GET_RESERVE_AFTER_TWAMM, timestamp)
+    })
+}
+
+#[inline]
+fn push_sel_u256_be(buf: &mut Vec<u8>, selector: [u8; 4], word_be: &[u8; 32]) {
+    buf.extend_from_slice(&selector);
+    buf.extend_from_slice(word_be);
+}
+
+#[inline]
+fn push_sel_address(buf: &mut Vec<u8>, selector: [u8; 4], addr: Address) {
+    let mut chunk = [0u8; 36];
+    chunk[0..4].copy_from_slice(&selector);
+    chunk[16..36].copy_from_slice(addr.as_slice());
+    buf.extend_from_slice(&chunk);
+}
+
+#[inline]
+fn push_sel_address_flag(buf: &mut Vec<u8>, selector: [u8; 4], addr: Address, flag_byte: u8) {
+    let mut chunk = [0u8; 68];
+    chunk[0..4].copy_from_slice(&selector);
+    chunk[16..36].copy_from_slice(addr.as_slice());
+    chunk[67] = flag_byte;
+    buf.extend_from_slice(&chunk);
+}
 
 pub(super) fn decode_cow_bpool(
     address: Address,
@@ -144,29 +316,43 @@ pub(crate) fn append_vault_spread_calls(
     share_decimals: u8,
     requests: &mut Vec<MulticallRequest>,
 ) {
+    if let (Some(a), Some(s)) = (
+        ASSET_SPREAD_CALLS.get(usize::from(asset_decimals)),
+        SHARE_SPREAD_CALLS.get(usize::from(share_decimals)),
+    ) {
+        requests.extend([
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&a[0])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&a[1])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&s[0])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&s[1])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&a[2])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&a[3])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&s[2])),
+            MulticallRequest::allow_failure(vault, Bytes::from_static(&s[3])),
+        ]);
+        return;
+    }
     let asset_unit = pow10_u256(asset_decimals);
     let share_unit = pow10_u256(share_decimals);
+    let mut slab_buf = Vec::with_capacity(288);
     for scale in [100u16, 1_000] {
-        let assets = asset_unit * U256::from(scale);
-        let shares = share_unit * U256::from(scale);
-        requests.extend([
-            mc_allow(
-                vault,
-                erc4626_abi::convertToSharesCall { assets }.abi_encode(),
-            ),
-            mc_allow(
-                vault,
-                erc4626_abi::previewDepositCall { assets }.abi_encode(),
-            ),
-            mc_allow(
-                vault,
-                erc4626_abi::convertToAssetsCall { shares }.abi_encode(),
-            ),
-            mc_allow(
-                vault,
-                erc4626_abi::previewRedeemCall { shares }.abi_encode(),
-            ),
-        ]);
+        let scale_u256 = U256::from(scale);
+        let assets_be = (asset_unit * scale_u256).to_be_bytes::<32>();
+        let shares_be = (share_unit * scale_u256).to_be_bytes::<32>();
+        push_sel_u256_be(&mut slab_buf, SEL_CONVERT_TO_SHARES, &assets_be);
+        push_sel_u256_be(&mut slab_buf, SEL_PREVIEW_DEPOSIT, &assets_be);
+        push_sel_u256_be(&mut slab_buf, SEL_CONVERT_TO_ASSETS, &shares_be);
+        push_sel_u256_be(&mut slab_buf, SEL_PREVIEW_REDEEM, &shares_be);
+    }
+    let slab = Bytes::from(slab_buf);
+    requests.reserve(8);
+    for idx in 0..8usize {
+        let start = idx.saturating_mul(36);
+        let end = start.saturating_add(36);
+        requests.push(MulticallRequest::allow_failure(
+            vault,
+            slab.slice(start..end),
+        ));
     }
 }
 
@@ -228,55 +414,47 @@ pub(super) fn append_pool_calls(
     requests: &mut Vec<MulticallRequest>,
 ) -> bool {
     let address = seed.verification_address();
-    let append = |requests: &mut Vec<_>, data| requests.push(mc_allow(address, data));
     match (seed, protocol) {
         (PoolSeed::Erc4626 { share, .. }, Some(ProtocolId::Convex)) => {
-            append(requests, convex_ext::crvCall {}.abi_encode());
-            append(requests, convex_ext::minterCall {}.abi_encode());
-            append(requests, convex_ext::lockIncentiveCall {}.abi_encode());
-            requests.push(mc_allow(
-                *share,
-                super::erc20_abi::totalSupplyCall {}.abi_encode(),
-            ));
+            requests.extend([
+                mc_allow_static(address, &SEL_CRV),
+                mc_allow_static(address, &SEL_MINTER),
+                mc_allow_static(address, &SEL_LOCK_INCENTIVE),
+                mc_allow_static(*share, &SEL_TOTAL_SUPPLY),
+            ]);
         }
-        (PoolSeed::UniV2 { .. }, Some(ProtocolId::CamelotV2 | ProtocolId::Fraxswap)) => {
-            append(requests, univ2_ext::token0Call {}.abi_encode());
-            append(requests, univ2_ext::token1Call {}.abi_encode());
-            if protocol == Some(ProtocolId::CamelotV2) {
-                append(requests, uni_v2_abi::getReservesCall {}.abi_encode());
-                append(requests, specialized_v2::stableSwapCall {}.abi_encode());
-                append(
-                    requests,
-                    specialized_v2::token0FeePercentCall {}.abi_encode(),
-                );
-                append(
-                    requests,
-                    specialized_v2::token1FeePercentCall {}.abi_encode(),
-                );
-            } else {
-                append(
-                    requests,
-                    shifted_cp_ext::getReserveAfterTwammCall {
-                        blockTimestamp: U256::from(timestamp),
-                    }
-                    .abi_encode(),
-                );
-                append(requests, specialized_v2::feeCall {}.abi_encode());
-            }
+        (PoolSeed::UniV2 { .. }, Some(ProtocolId::CamelotV2)) => {
+            requests.extend([
+                mc_allow_static(address, &SEL_TOKEN0),
+                mc_allow_static(address, &SEL_TOKEN1),
+                mc_allow_static(address, &SEL_GET_RESERVES),
+                mc_allow_static(address, &SEL_STABLE_SWAP),
+                mc_allow_static(address, &SEL_TOKEN0_FEE_PCT),
+                mc_allow_static(address, &SEL_TOKEN1_FEE_PCT),
+            ]);
+        }
+        (PoolSeed::UniV2 { .. }, Some(ProtocolId::Fraxswap)) => {
+            requests.extend([
+                mc_allow_static(address, &SEL_TOKEN0),
+                mc_allow_static(address, &SEL_TOKEN1),
+                MulticallRequest::allow_failure(address, encode_fraxswap_twamm_calldata(timestamp)),
+                mc_allow_static(address, &SEL_FRAXSWAP_FEE),
+            ]);
         }
         (PoolSeed::UniV3 { .. }, Some(ProtocolId::CamelotV3 | ProtocolId::SwapBasedV3)) => {
-            append(requests, algebra_ext::globalStateCall {}.abi_encode());
-            append(requests, univ3_ext::liquidityCall {}.abi_encode());
-            append(requests, univ3_ext::tickSpacingCall {}.abi_encode());
+            requests.extend([
+                mc_allow_static(address, &SEL_ALGEBRA_GLOBAL_STATE),
+                mc_allow_static(address, &SEL_LIQUIDITY),
+                mc_allow_static(address, &SEL_TICK_SPACING),
+            ]);
         }
         (PoolSeed::UniV3 { .. }, Some(ProtocolId::KyberSwapElastic)) => {
-            append(requests, kyber_elastic::getPoolStateCall {}.abi_encode());
-            append(
-                requests,
-                kyber_elastic::getLiquidityStateCall {}.abi_encode(),
-            );
-            append(requests, kyber_elastic::swapFeeUnitsCall {}.abi_encode());
-            append(requests, kyber_elastic::tickDistanceCall {}.abi_encode());
+            requests.extend([
+                mc_allow_static(address, &SEL_KYBER_POOL_STATE),
+                mc_allow_static(address, &SEL_KYBER_LIQUIDITY_STATE),
+                mc_allow_static(address, &SEL_KYBER_SWAP_FEE_UNITS),
+                mc_allow_static(address, &SEL_KYBER_TICK_DISTANCE),
+            ]);
         }
         _ => return false,
     }
@@ -569,43 +747,44 @@ pub(super) async fn read_bancor_states(
         return Ok(super::BTreeMap::new());
     }
     let hints = bancor_collection_hints();
-    let mut calls = Vec::with_capacity(keys.len().saturating_mul(4));
+    let max_calls = keys.len().saturating_mul(4);
+    let mut call_targets = Vec::with_capacity(max_calls);
+    let mut slab_buf = Vec::with_capacity(max_calls.saturating_mul(36));
     let mut specs = Vec::with_capacity(keys.len());
     for key @ (network, pool, _) in keys {
-        let col_idx = calls.len();
-        calls.push(mc_allow(
-            network,
-            shifted_cp_ext::collectionByPoolCall { pool }.abi_encode(),
-        ));
+        let col_idx = call_targets.len();
+        call_targets.push(network);
+        push_sel_address(&mut slab_buf, SEL_BANCOR_COLLECTION_BY_POOL, pool);
         let spec = hints
             .read_sync(&(header.chain, network, pool), |_, &col| col)
             .filter(|col| !col.is_zero())
             .map(|hint_col| {
-                let state_start = calls.len();
-                calls.extend([
-                    mc_allow(
-                        hint_col,
-                        shifted_cp_ext::poolLiquidityCall { pool }.abi_encode(),
-                    ),
-                    mc_allow(
-                        hint_col,
-                        shifted_cp_ext::tradingFeePPMCall { pool }.abi_encode(),
-                    ),
-                    mc_allow(
-                        hint_col,
-                        shifted_cp_ext::tradingEnabledCall { pool }.abi_encode(),
-                    ),
-                ]);
+                let state_start = call_targets.len();
+                call_targets.extend([hint_col, hint_col, hint_col]);
+                push_sel_address(&mut slab_buf, SEL_BANCOR_POOL_LIQUIDITY, pool);
+                push_sel_address(&mut slab_buf, SEL_BANCOR_TRADING_FEE_PPM, pool);
+                push_sel_address(&mut slab_buf, SEL_BANCOR_TRADING_ENABLED, pool);
                 (hint_col, state_start)
             });
         specs.push((key, col_idx, spec));
+    }
+    let slab = Bytes::from(slab_buf);
+    let mut calls = Vec::with_capacity(call_targets.len());
+    for (idx, target) in call_targets.into_iter().enumerate() {
+        let start = idx.saturating_mul(36);
+        let end = start.saturating_add(36);
+        calls.push(MulticallRequest::allow_failure(
+            target,
+            slab.slice(start..end),
+        ));
     }
     let results = client
         .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
         .await?;
     let mut out = super::BTreeMap::new();
     let mut fallback = Vec::new();
-    let mut state_calls = Vec::new();
+    let mut fallback_targets = Vec::new();
+    let mut fallback_slab = Vec::new();
     for (key @ (network, pool, _), col_idx, spec) in specs {
         let Ok(collection) = read::<shifted_cp_ext::collectionByPoolCall>(
             &results,
@@ -635,22 +814,22 @@ pub(super) async fn read_bancor_states(
             let _ = hints.upsert_sync((header.chain, network, pool), collection);
         }
         fallback.push(key);
-        state_calls.extend([
-            mc_allow(
-                collection,
-                shifted_cp_ext::poolLiquidityCall { pool }.abi_encode(),
-            ),
-            mc_allow(
-                collection,
-                shifted_cp_ext::tradingFeePPMCall { pool }.abi_encode(),
-            ),
-            mc_allow(
-                collection,
-                shifted_cp_ext::tradingEnabledCall { pool }.abi_encode(),
-            ),
-        ]);
+        fallback_targets.extend([collection, collection, collection]);
+        push_sel_address(&mut fallback_slab, SEL_BANCOR_POOL_LIQUIDITY, pool);
+        push_sel_address(&mut fallback_slab, SEL_BANCOR_TRADING_FEE_PPM, pool);
+        push_sel_address(&mut fallback_slab, SEL_BANCOR_TRADING_ENABLED, pool);
     }
-    if !state_calls.is_empty() {
+    if !fallback_targets.is_empty() {
+        let fb_slab = Bytes::from(fallback_slab);
+        let mut state_calls = Vec::with_capacity(fallback_targets.len());
+        for (idx, target) in fallback_targets.into_iter().enumerate() {
+            let start = idx.saturating_mul(36);
+            let end = start.saturating_add(36);
+            state_calls.push(MulticallRequest::allow_failure(
+                target,
+                fb_slab.slice(start..end),
+            ));
+        }
         let states = client
             .multicall3_pinned_concurrent(
                 header,
@@ -756,21 +935,39 @@ pub(super) async fn read_solidly_fees<K: Ord>(
     header: &super::SnapshotHeader,
     pools: impl IntoIterator<Item = (K, Address, Address, bool)>,
 ) -> Result<super::BTreeMap<K, u32>, super::IndexerError> {
-    use crate::abi_ext::{solidly_single_fee, solidly_v2_ext};
-    let mut keys = Vec::new();
-    let mut calls = Vec::new();
-    for (key, factory, pool, stable) in pools {
+    let iter = pools.into_iter();
+    let lower = iter.size_hint().0;
+    let mut keys = Vec::with_capacity(lower);
+    let mut factories = Vec::with_capacity(lower);
+    let mut slab_buf = Vec::with_capacity(lower.saturating_mul(104));
+    for (key, factory, pool, stable) in iter {
         keys.push(key);
-        calls.extend([
-            mc_allow(
-                factory,
-                solidly_v2_ext::getFeeCall { pool, stable }.abi_encode(),
-            ),
-            mc_allow(
-                factory,
-                solidly_single_fee::getFeeCall { pool }.abi_encode(),
-            ),
-        ]);
+        factories.push(factory);
+        push_sel_address_flag(
+            &mut slab_buf,
+            SEL_SOLIDLY_GET_FEE_PAIR,
+            pool,
+            u8::from(stable),
+        );
+        push_sel_address(&mut slab_buf, SEL_SOLIDLY_GET_FEE_SINGLE, pool);
+    }
+    if keys.is_empty() {
+        return Ok(super::BTreeMap::new());
+    }
+    let slab = Bytes::from(slab_buf);
+    let mut calls = Vec::with_capacity(factories.len().saturating_mul(2));
+    for (idx, factory) in factories.into_iter().enumerate() {
+        let base = idx.saturating_mul(104);
+        let mid = base.saturating_add(68);
+        let end = mid.saturating_add(36);
+        calls.push(MulticallRequest::allow_failure(
+            factory,
+            slab.slice(base..mid),
+        ));
+        calls.push(MulticallRequest::allow_failure(
+            factory,
+            slab.slice(mid..end),
+        ));
     }
     let results = client
         .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
@@ -788,4 +985,364 @@ pub(super) async fn read_solidly_fees<K: Ord>(
             (ppm < super::PPM_DENOMINATOR).then_some((key, ppm))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    #[test]
+    fn static_vault_spread_table_and_fallback_match_abi_encode_bit_for_bit() {
+        let vault = address!("abcdef0123456789abcdef0123456789abcdef01");
+        let check_pair = |asset_dec: u8, share_dec: u8| {
+            let mut actual = Vec::new();
+            append_vault_spread_calls(vault, asset_dec, share_dec, &mut actual);
+
+            let asset_unit = pow10_u256(asset_dec);
+            let share_unit = pow10_u256(share_dec);
+            let mut expected = Vec::with_capacity(8);
+            for scale in [100u16, 1_000] {
+                let assets = asset_unit * U256::from(scale);
+                let shares = share_unit * U256::from(scale);
+                expected.extend([
+                    MulticallRequest::allow_failure(
+                        vault,
+                        erc4626_abi::convertToSharesCall { assets }
+                            .abi_encode()
+                            .into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        vault,
+                        erc4626_abi::previewDepositCall { assets }
+                            .abi_encode()
+                            .into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        vault,
+                        erc4626_abi::convertToAssetsCall { shares }
+                            .abi_encode()
+                            .into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        vault,
+                        erc4626_abi::previewRedeemCall { shares }
+                            .abi_encode()
+                            .into(),
+                    ),
+                ]);
+            }
+            assert_eq!(
+                actual, expected,
+                "vault spread calldata mismatch for asset_dec={asset_dec} share_dec={share_dec}"
+            );
+        };
+
+        // Exhaustively verify every static table slot (0..=24) plus asymmetric pairs.
+        for dec in 0u8..=24 {
+            check_pair(dec, dec);
+            check_pair(dec, 24u8.saturating_sub(dec));
+        }
+        // Verify > 24 decimals slab fallback path (including mixed static/fallback boundaries).
+        for &(da, ds) in &[(25u8, 18), (18, 25), (25, 25), (30, 36), (38, 74)] {
+            check_pair(da, ds);
+        }
+    }
+
+    #[test]
+    fn append_pool_calls_matches_sol_abi_encode_for_convex_and_camelot() {
+        let addr = address!("3333333333333333333333333333333333333333");
+        let a0 = address!("1111111111111111111111111111111111111111");
+        let a1 = address!("2222222222222222222222222222222222222222");
+
+        let seed_convex = PoolSeed::Erc4626 {
+            vault: addr,
+            asset: a0,
+            share: a1,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: super::super::VaultPauseState::Active,
+            expected_codehash: None,
+        };
+        let seed_v2 = PoolSeed::UniV2 {
+            address: addr,
+            token0: a0,
+            token1: a1,
+            fee_bps: 30,
+            gas_overhead: 110_000,
+            expected_codehash: None,
+        };
+
+        let mut got = Vec::new();
+        assert!(append_pool_calls(
+            &seed_convex,
+            Some(ProtocolId::Convex),
+            0,
+            &mut got
+        ));
+        assert_eq!(
+            got,
+            vec![
+                MulticallRequest::allow_failure(addr, convex_ext::crvCall {}.abi_encode().into()),
+                MulticallRequest::allow_failure(
+                    addr,
+                    convex_ext::minterCall {}.abi_encode().into()
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    convex_ext::lockIncentiveCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    a1,
+                    super::super::erc20_abi::totalSupplyCall {}
+                        .abi_encode()
+                        .into(),
+                ),
+            ]
+        );
+
+        got.clear();
+        assert!(append_pool_calls(
+            &seed_v2,
+            Some(ProtocolId::CamelotV2),
+            0,
+            &mut got
+        ));
+        assert_eq!(
+            got,
+            vec![
+                MulticallRequest::allow_failure(addr, univ2_ext::token0Call {}.abi_encode().into()),
+                MulticallRequest::allow_failure(addr, univ2_ext::token1Call {}.abi_encode().into()),
+                MulticallRequest::allow_failure(
+                    addr,
+                    uni_v2_abi::getReservesCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    specialized_v2::stableSwapCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    specialized_v2::token0FeePercentCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    specialized_v2::token1FeePercentCall {}.abi_encode().into(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn append_pool_calls_matches_sol_abi_encode_for_fraxswap_timestamps() {
+        let addr = address!("3333333333333333333333333333333333333333");
+        let a0 = address!("1111111111111111111111111111111111111111");
+        let a1 = address!("2222222222222222222222222222222222222222");
+        let seed_v2 = PoolSeed::UniV2 {
+            address: addr,
+            token0: a0,
+            token1: a1,
+            fee_bps: 30,
+            gas_overhead: 110_000,
+            expected_codehash: None,
+        };
+
+        let mut got = Vec::new();
+        for ts in [
+            0u64,
+            1_750_000_000,
+            1_750_000_000,
+            1_750_000_012,
+            0,
+            u64::MAX,
+            u64::MAX,
+        ] {
+            got.clear();
+            assert!(append_pool_calls(
+                &seed_v2,
+                Some(ProtocolId::Fraxswap),
+                ts,
+                &mut got
+            ));
+            assert_eq!(
+                got,
+                vec![
+                    MulticallRequest::allow_failure(
+                        addr,
+                        univ2_ext::token0Call {}.abi_encode().into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        addr,
+                        univ2_ext::token1Call {}.abi_encode().into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        addr,
+                        shifted_cp_ext::getReserveAfterTwammCall {
+                            blockTimestamp: U256::from(ts),
+                        }
+                        .abi_encode()
+                        .into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        addr,
+                        specialized_v2::feeCall {}.abi_encode().into(),
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn append_pool_calls_matches_sol_abi_encode_for_clmm_and_unmatched() {
+        let addr = address!("3333333333333333333333333333333333333333");
+        let a0 = address!("1111111111111111111111111111111111111111");
+        let a1 = address!("2222222222222222222222222222222222222222");
+        let seed_v2 = PoolSeed::UniV2 {
+            address: addr,
+            token0: a0,
+            token1: a1,
+            fee_bps: 30,
+            gas_overhead: 110_000,
+            expected_codehash: None,
+        };
+        let seed_v3 = PoolSeed::UniV3 {
+            address: addr,
+            token0: a0,
+            token1: a1,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            tick_window_words: 0,
+            expected_codehash: None,
+        };
+
+        let mut got = Vec::new();
+        for proto in [ProtocolId::CamelotV3, ProtocolId::SwapBasedV3] {
+            got.clear();
+            assert!(append_pool_calls(&seed_v3, Some(proto), 0, &mut got));
+            assert_eq!(
+                got,
+                vec![
+                    MulticallRequest::allow_failure(
+                        addr,
+                        algebra_ext::globalStateCall {}.abi_encode().into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        addr,
+                        univ3_ext::liquidityCall {}.abi_encode().into(),
+                    ),
+                    MulticallRequest::allow_failure(
+                        addr,
+                        univ3_ext::tickSpacingCall {}.abi_encode().into(),
+                    ),
+                ]
+            );
+        }
+
+        got.clear();
+        assert!(append_pool_calls(
+            &seed_v3,
+            Some(ProtocolId::KyberSwapElastic),
+            0,
+            &mut got
+        ));
+        assert_eq!(
+            got,
+            vec![
+                MulticallRequest::allow_failure(
+                    addr,
+                    kyber_elastic::getPoolStateCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    kyber_elastic::getLiquidityStateCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    kyber_elastic::swapFeeUnitsCall {}.abi_encode().into(),
+                ),
+                MulticallRequest::allow_failure(
+                    addr,
+                    kyber_elastic::tickDistanceCall {}.abi_encode().into(),
+                ),
+            ]
+        );
+
+        got.clear();
+        assert!(!append_pool_calls(
+            &seed_v2,
+            Some(ProtocolId::UniswapV2),
+            0,
+            &mut got
+        ));
+        assert_eq!(got, Vec::new());
+    }
+
+    #[test]
+    fn bancor_and_solidly_slab_encoders_match_sol_abi_encode_bit_for_bit() {
+        for pool in [
+            Address::ZERO,
+            Address::repeat_byte(0xFF),
+            address!("deadbeef00112233445566778899aabbccddeeff"),
+        ] {
+            let mut buf = Vec::new();
+            push_sel_address(&mut buf, SEL_BANCOR_COLLECTION_BY_POOL, pool);
+            push_sel_address(&mut buf, SEL_BANCOR_POOL_LIQUIDITY, pool);
+            push_sel_address(&mut buf, SEL_BANCOR_TRADING_FEE_PPM, pool);
+            push_sel_address(&mut buf, SEL_BANCOR_TRADING_ENABLED, pool);
+            assert_eq!(
+                buf.get(0..36),
+                Some(
+                    shifted_cp_ext::collectionByPoolCall { pool }
+                        .abi_encode()
+                        .as_slice()
+                )
+            );
+            assert_eq!(
+                buf.get(36..72),
+                Some(
+                    shifted_cp_ext::poolLiquidityCall { pool }
+                        .abi_encode()
+                        .as_slice()
+                )
+            );
+            assert_eq!(
+                buf.get(72..108),
+                Some(
+                    shifted_cp_ext::tradingFeePPMCall { pool }
+                        .abi_encode()
+                        .as_slice()
+                )
+            );
+            assert_eq!(
+                buf.get(108..144),
+                Some(
+                    shifted_cp_ext::tradingEnabledCall { pool }
+                        .abi_encode()
+                        .as_slice()
+                )
+            );
+
+            for stable in [false, true] {
+                let mut sbuf = Vec::new();
+                push_sel_address_flag(&mut sbuf, SEL_SOLIDLY_GET_FEE_PAIR, pool, u8::from(stable));
+                push_sel_address(&mut sbuf, SEL_SOLIDLY_GET_FEE_SINGLE, pool);
+                assert_eq!(
+                    sbuf.get(0..68),
+                    Some(
+                        solidly_v2_ext::getFeeCall { pool, stable }
+                            .abi_encode()
+                            .as_slice()
+                    )
+                );
+                assert_eq!(
+                    sbuf.get(68..104),
+                    Some(
+                        solidly_single_fee::getFeeCall { pool }
+                            .abi_encode()
+                            .as_slice()
+                    )
+                );
+            }
+        }
+    }
 }

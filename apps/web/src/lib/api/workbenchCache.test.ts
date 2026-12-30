@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fetchPortfolioPositions } from "./client";
 import {
   SSE_INITIAL_RECONNECT_MS,
   flushPendingWorkbenchSse,
@@ -139,6 +140,39 @@ test("workbenchCache never caches on SSR (typeof window === undefined)", () => {
   hydratePortfolioCache(sample);
   assert.equal(getCachedPortfolio(), null);
   assert.deepEqual(reconcileInitialPortfolio(sample), { result: sample, shouldFetch: false });
+});
+
+test("evicted positions require fresh proof of an identical live response", async (t) => {
+  await withBrowserWindow(async () => {
+    const tag = `W/"hpm-positions-${"a".repeat(43)}"`;
+    const headers = { "x-hpm-source": "live", etag: tag };
+    const requests: Headers[] = [];
+    let response = Response.json({ owner: "original" }, { headers });
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      requests.push(new Headers(init.headers));
+      return response;
+    });
+    const first = await fetchPortfolioCached(fetchPortfolioPositions);
+    assert.equal(first.ok, true);
+    assert.equal(requests[0]?.get("if-none-match"), null);
+    invalidatePortfolioCache();
+    assert.equal(getCachedPortfolio(), null);
+    response = new Response(null, { status: 304, headers });
+    assert.equal(await fetchPortfolioCached(fetchPortfolioPositions), first);
+    assert.equal(requests[1]?.get("if-none-match"), tag);
+    for (const invalid of [{ ...headers, etag: '"other"' }, { ...headers, "x-hpm-source": "demo" }, {}]) {
+      response = new Response(null, { status: 304, headers: invalid });
+      assert.equal((await fetchPortfolioPositions()).ok, false);
+    }
+    response = Response.json({ owner: "new" }, { headers });
+    const changed = await fetchPortfolioPositions();
+    assert.equal(changed.ok && changed.data.owner, "new");
+    response = Response.json({ owner: "preview", source: "demo" }, { headers });
+    const demo = await fetchPortfolioPositions();
+    assert.equal(demo.ok && demo.source, "demo");
+    response = new Response(null, { status: 503, headers });
+    assert.equal((await fetchPortfolioPositions()).ok, false);
+  });
 });
 
 test("a resumed Positions response cannot fill the cache ahead of a queued invalidation", async (t) => {
@@ -443,6 +477,72 @@ test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while di
   });
 });
 
+test("browser online retries a disconnected stream once, keeping the cache offline until open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const browser = Object.assign(new EventTarget(), { navigator: { onLine: false } });
+    Object.assign(globalThis, { window: browser });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    let refreshes = 0;
+    const unsubscribe = subscribePortfolioInvalidation(() => { refreshes += 1; });
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2);
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    browser.dispatchEvent(new Event("online"));
+    assert.equal(streams.length, 2);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(refreshes, 0);
+    // Crossing the scheduled retry while the new connection is pending
+    // must not start a second stream.
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 2);
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(refreshes, 1);
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 2);
+    unsubscribe();
+    stop();
+  });
+});
+
+test("a failed online hint preserves the retry deadline and ordinary backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const browser = Object.assign(new EventTarget(), { navigator: { onLine: false } });
+    Object.assign(globalThis, { window: browser });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2);
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    assert.equal(streams.length, 2);
+    streams[1]!.emitError();
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2 - 1);
+    assert.equal(streams.length, 2);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 3);
+    streams[2]!.emitError();
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS - 1);
+    assert.equal(streams.length, 3);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 4);
+    browser.navigator.onLine = false;
+    streams[3]!.emitError();
+    stop();
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(4 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 4);
+  });
+});
+
 test("Finding 2A: restored SSR props on Back navigation never overwrite a newer browser-cached snapshot", async () => {
   await withBrowserWindow(async () => {
     resetWorkbenchCache();
@@ -646,5 +746,34 @@ test("Review Desk explicit force refresh and SSE reconnect always bypass nav cac
 
     unsubReview();
     unsubSse2();
+  });
+});
+
+test("desk preview never seeds the shared Rail Map, even on repeated hydration", async () => {
+  await withBrowserWindow(() => {
+    const preview: ApiResult<LatestReviewPayload> = {
+      ok: true,
+      source: "live",
+      data: makeReview(10),
+    };
+    const fresh: ApiResult<LatestReviewPayload> = {
+      ok: true,
+      source: "live",
+      data: makeReview(12),
+    };
+    for (let render = 0; render < 2; render++) {
+      assert.deepEqual(reconcileInitialLatestReview(preview, "desk-preview"), {
+        result: preview,
+        clockAnchor: null,
+        shouldFetch: true,
+      });
+      assert.equal(getCachedLatestReviewEntry(), null);
+      assert.equal(reconcileInitialLatestReview(null).shouldFetch, true);
+    }
+    hydrateLatestReviewCache(fresh);
+    assert.equal(reconcileInitialLatestReview(preview, "desk-preview").result, fresh);
+    assert.equal(reconcileInitialLatestReview(null).result, fresh);
+    invalidateLatestReviewCache();
+    assert.equal(reconcileInitialLatestReview(preview, "desk-preview").result, null);
   });
 });

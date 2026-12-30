@@ -127,9 +127,6 @@ const MAX_STATIC_VIEW_CACHE_ENTRIES: usize = 4_096;
 /// Maximum deduplicated `ProxyAndCodehash` snapshots retained per immutable state snapshot.
 const MAX_PROXY_SNAPSHOT_CACHE_ENTRIES: usize = 4_096;
 
-/// Maximum half-U256 threshold (`2^255`) classifying an ERC-20 `approve` as "unlimited".
-const UNLIMITED_APPROVAL_THRESHOLD: U256 = U256::from_limbs([0, 0, 0, 1u64 << 63]);
-
 /// EIP-7702 3-byte delegation designator prefix (`0xef0100`).
 const EIP7702_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 
@@ -3094,14 +3091,18 @@ impl OwnedCounterfactualSimSession {
                 let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
                 probe_failures.extend_from_slice(&cached_pre.pre_failures);
                 let (v_pre_base, v_post_unprotected_base) = if outcome.is_success() {
-                    let (post_readings, post_failures) = capture_probe_readings_with_calldata(
+                    let (post_readings, post_failures) = capture_post_probe_readings_with_calldata(
                         &mut self.session,
                         pos.probes,
                         &cached_pre.encoded_calldata,
+                        &cached_pre.pre_readings,
+                        &outcome.state_delta,
                         Some(&mut self.post_static_calls),
                     )?;
                     probe_failures.extend(post_failures);
                     reconcile_probe_observations(
+                        &mut self.session,
+                        Some(&mut self.post_static_calls),
                         pos.probes,
                         &cached_pre.pre_readings,
                         &post_readings,
@@ -3399,14 +3400,18 @@ fn execute_counterfactual_with_cached_pre<S: SimStateRead, B: SimStateRead>(
     let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
     probe_failures.extend_from_slice(&cached_pre.pre_failures);
     let (v_pre_base, v_post_unprotected_base) = if outcome.is_success() {
-        let (post_readings, post_failures) = capture_probe_readings_with_calldata(
+        let (post_readings, post_failures) = capture_post_probe_readings_with_calldata(
             session,
             probes,
             &cached_pre.encoded_calldata,
+            &cached_pre.pre_readings,
+            &outcome.state_delta,
             post_view_cache.as_deref_mut(),
         )?;
         probe_failures.extend(post_failures);
         reconcile_probe_observations(
+            session,
+            post_view_cache.as_deref_mut(),
             probes,
             &cached_pre.pre_readings,
             &post_readings,
@@ -3554,14 +3559,18 @@ pub(crate) fn simulate_counterfactual_tx_warm_tls(
                         slot.overlay_dirty = true;
                         slot.active_tx_key = Some((tx_hash, tx_input_fp));
                     }
-                    let (post_readings, post_failures) = capture_probe_readings_with_calldata(
+                    let (post_readings, post_failures) = capture_post_probe_readings_with_calldata(
                         &mut slot.session,
                         probes,
                         &cached_pre.encoded_calldata,
+                        &cached_pre.pre_readings,
+                        &core.outcome.state_delta,
                         Some(&mut cached_entry.post_static_calls),
                     )?;
                     probe_failures.extend(post_failures);
                     reconcile_probe_observations(
+                        &mut slot.session,
+                        Some(&mut cached_entry.post_static_calls),
                         probes,
                         &cached_pre.pre_readings,
                         &post_readings,
@@ -3722,13 +3731,19 @@ pub fn simulate_counterfactual_tx(
         .iter()
         .map(PositionStateProbe::encode_calldata)
         .collect();
-    let (pre_readings, pre_failures) =
-        capture_probe_readings_with_calldata(&mut session, probes, &encoded_calldata, None)?;
+    let mut pre_view_cache = (probes.len() > 1).then(StaticViewCallCache::default);
+    let (pre_readings, pre_failures) = capture_probe_readings_with_calldata(
+        &mut session,
+        probes,
+        &encoded_calldata,
+        pre_view_cache.as_mut(),
+    )?;
     let cached = CachedPreProbes {
         encoded_calldata,
         pre_readings,
         pre_failures,
     };
+    let mut post_view_cache = (probes.len() > 1).then(StaticViewCallCache::default);
     execute_counterfactual_with_cached_pre(
         overlay,
         overlay.pin().effective_timestamp,
@@ -3740,7 +3755,7 @@ pub fn simulate_counterfactual_tx(
         pinned_codehashes,
         watched_addresses,
         cfg,
-        None,
+        post_view_cache.as_mut(),
     )
 }
 
@@ -3938,7 +3953,9 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
             sig.max_call_depth = frame.depth;
         }
         unique_contracts.insert(frame.target);
-        unique_contracts.insert(frame.bytecode_address);
+        if frame.bytecode_address != frame.target {
+            unique_contracts.insert(frame.bytecode_address);
+        }
 
         let count = target_call_counts.increment(frame.target);
         if count > sig.max_reentrancy_cycle_depth {
@@ -3973,14 +3990,14 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
             }
             if sel == SELECTOR_ERC20_APPROVE
                 && let Some(amount_bytes) = frame.input.get(36..68)
-                && U256::from_be_slice(amount_bytes) >= UNLIMITED_APPROVAL_THRESHOLD
+                && is_unlimited_be_word(amount_bytes)
             {
                 sig.unlimited_erc20_approval_count =
                     sig.unlimited_erc20_approval_count.saturating_add(1);
             }
             if sel == SELECTOR_SET_APPROVAL_FOR_ALL
                 && let Some(flag_bytes) = frame.input.get(36..68)
-                && !U256::from_be_slice(flag_bytes).is_zero()
+                && flag_bytes.iter().any(|&b| b != 0)
             {
                 sig.set_approval_for_all_true_count =
                     sig.set_approval_for_all_true_count.saturating_add(1);
@@ -4033,6 +4050,18 @@ fn collect_selfdestruct_mutations<S: SimStateRead>(
             });
         }
     }
+}
+
+#[inline]
+fn is_eip7702_delta_code(delta: &CoWStateDelta, code_hash: B256) -> bool {
+    !delta.contracts.is_empty()
+        && delta.contracts.get(&code_hash).is_some_and(|code| {
+            code.is_eip7702()
+                || code
+                    .original_byte_slice()
+                    .get(..3)
+                    .is_some_and(|prefix| prefix == EIP7702_PREFIX)
+        })
 }
 
 fn inspect_storage_and_code_deltas<S: SimStateRead>(
@@ -4098,13 +4127,7 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
         let next_hash = next_opt
             .as_ref()
             .map_or(KECCAK256_EMPTY, SimAccountInfo::normalized_code_hash);
-        let is_eip7702 = delta.contracts.get(&next_hash).is_some_and(|code| {
-            code.is_eip7702()
-                || code
-                    .original_byte_slice()
-                    .get(..3)
-                    .is_some_and(|prefix| prefix == EIP7702_PREFIX)
-        });
+        let is_eip7702 = is_eip7702_delta_code(delta, next_hash);
         if is_eip7702 {
             sig.flags
                 .set(StructuralSignalFlags::EIP7702_DELEGATION_WRITE);
@@ -4152,6 +4175,65 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
     }
 }
 
+#[inline]
+fn is_unlimited_be_word(word: &[u8]) -> bool {
+    word.len() == 32 && word.first().is_some_and(|&b| b >= 0x80)
+}
+
+#[inline]
+fn push_log_admin_mutation(
+    out: &mut Vec<AdminMutationObservation>,
+    target: Address,
+    kind: AdminMutationKind,
+    storage_slot: Option<B256>,
+    new_impl: Option<Address>,
+) {
+    out.push(AdminMutationObservation {
+        target,
+        kind,
+        old_codehash: None,
+        new_codehash: None,
+        storage_slot,
+        selector: None,
+        old_impl: None,
+        new_impl,
+        impl_getter_selector: None,
+    });
+}
+
+// Guarantee the 1-byte leading-byte dispatch table in `inspect_committed_logs` stays strictly
+// synchronized with the 7 watched event topics.
+const _: () = {
+    assert!(
+        TOPIC_PAUSED.0[0] == 0x62,
+        "TOPIC_PAUSED leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_DIAMOND_CUT.0[0] == 0x8f,
+        "TOPIC_DIAMOND_CUT leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_CALL_SCHEDULED.0[0] == 0x4c,
+        "TOPIC_CALL_SCHEDULED leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_UPGRADED.0[0] == 0xbc,
+        "TOPIC_UPGRADED leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_BEACON_UPGRADED.0[0] == 0x1c,
+        "TOPIC_BEACON_UPGRADED leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_APPROVAL.0[0] == 0x8c,
+        "TOPIC_APPROVAL leading byte must match inspect_committed_logs dispatch"
+    );
+    assert!(
+        TOPIC_APPROVAL_FOR_ALL.0[0] == 0x17,
+        "TOPIC_APPROVAL_FOR_ALL leading byte must match inspect_committed_logs dispatch"
+    );
+};
+
 fn inspect_committed_logs(
     logs: &[Log],
     watched_addresses: &HashSet<Address>,
@@ -4161,102 +4243,94 @@ fn inspect_committed_logs(
         return;
     }
 
+    let watch_all = watched_addresses.is_empty();
     for log in logs {
         let Some(&topic0) = log.topics().first() else {
             continue;
         };
-        let is_watched = watched_addresses.is_empty() || watched_addresses.contains(&log.address);
 
-        if topic0 == TOPIC_PAUSED {
-            sig.flags.set(StructuralSignalFlags::PAUSED_EVENT_EMITTED);
-            if is_watched {
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: log.address,
-                    kind: AdminMutationKind::ProtocolPaused,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: None,
-                    selector: None,
-                    old_impl: None,
-                    new_impl: None,
-                    impl_getter_selector: None,
-                });
+        // Dispatch on the unique leading byte of `topic0` first so >99% of DeFi logs (`Transfer`,
+        // `Swap`, `Sync`, `Mint`, `Burn`, etc.) reject in a single switch + optional 32-byte compare
+        // without hashing `log.address` into `watched_addresses`.
+        match topic0.0[0] {
+            0x62 if topic0 == TOPIC_PAUSED => {
+                sig.flags.set(StructuralSignalFlags::PAUSED_EVENT_EMITTED);
+                if watch_all || watched_addresses.contains(&log.address) {
+                    push_log_admin_mutation(
+                        &mut sig.admin_mutations,
+                        log.address,
+                        AdminMutationKind::ProtocolPaused,
+                        None,
+                        None,
+                    );
+                }
             }
-        } else if topic0 == TOPIC_DIAMOND_CUT {
-            sig.flags.set(StructuralSignalFlags::DIAMOND_CUT_EMITTED);
-            if is_watched {
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: log.address,
-                    kind: AdminMutationKind::DiamondFacetCut,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: None,
-                    selector: None,
-                    old_impl: None,
-                    new_impl: None,
-                    impl_getter_selector: None,
-                });
+            0x8f if topic0 == TOPIC_DIAMOND_CUT => {
+                sig.flags.set(StructuralSignalFlags::DIAMOND_CUT_EMITTED);
+                if watch_all || watched_addresses.contains(&log.address) {
+                    push_log_admin_mutation(
+                        &mut sig.admin_mutations,
+                        log.address,
+                        AdminMutationKind::DiamondFacetCut,
+                        None,
+                        None,
+                    );
+                }
             }
-        } else if topic0 == TOPIC_CALL_SCHEDULED {
-            if is_watched {
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: log.address,
-                    kind: AdminMutationKind::TimelockQueued,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: None,
-                    selector: None,
-                    old_impl: None,
-                    new_impl: None,
-                    impl_getter_selector: None,
-                });
+            0x4c if topic0 == TOPIC_CALL_SCHEDULED => {
+                if watch_all || watched_addresses.contains(&log.address) {
+                    push_log_admin_mutation(
+                        &mut sig.admin_mutations,
+                        log.address,
+                        AdminMutationKind::TimelockQueued,
+                        None,
+                        None,
+                    );
+                }
             }
-        } else if topic0 == TOPIC_UPGRADED {
-            sig.flags.set(StructuralSignalFlags::EIP1967_IMPL_WRITE);
-            if is_watched {
-                let new_impl = log.topics().get(1).copied().map(Address::from_word);
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: log.address,
-                    kind: AdminMutationKind::ProxyImplChanged,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
-                    selector: None,
-                    old_impl: None,
-                    new_impl,
-                    impl_getter_selector: None,
-                });
+            0xbc if topic0 == TOPIC_UPGRADED => {
+                sig.flags.set(StructuralSignalFlags::EIP1967_IMPL_WRITE);
+                if watch_all || watched_addresses.contains(&log.address) {
+                    let new_impl = log.topics().get(1).copied().map(Address::from_word);
+                    push_log_admin_mutation(
+                        &mut sig.admin_mutations,
+                        log.address,
+                        AdminMutationKind::ProxyImplChanged,
+                        Some(EIP1967_IMPLEMENTATION_SLOT),
+                        new_impl,
+                    );
+                }
             }
-        } else if topic0 == TOPIC_BEACON_UPGRADED {
-            sig.flags.set(StructuralSignalFlags::EIP1967_BEACON_WRITE);
-            if is_watched {
-                let new_impl = log.topics().get(1).copied().map(Address::from_word);
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: log.address,
-                    kind: AdminMutationKind::BeaconImplChanged,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: Some(EIP1967_BEACON_SLOT),
-                    selector: None,
-                    old_impl: None,
-                    new_impl,
-                    impl_getter_selector: None,
-                });
+            0x1c if topic0 == TOPIC_BEACON_UPGRADED => {
+                sig.flags.set(StructuralSignalFlags::EIP1967_BEACON_WRITE);
+                if watch_all || watched_addresses.contains(&log.address) {
+                    let new_impl = log.topics().get(1).copied().map(Address::from_word);
+                    push_log_admin_mutation(
+                        &mut sig.admin_mutations,
+                        log.address,
+                        AdminMutationKind::BeaconImplChanged,
+                        Some(EIP1967_BEACON_SLOT),
+                        new_impl,
+                    );
+                }
             }
-        } else if topic0 == TOPIC_APPROVAL
-            && log.data.data.len() >= 32
-            && let Some(val_slice) = log.data.data.get(..32)
-            && U256::from_be_slice(val_slice) >= UNLIMITED_APPROVAL_THRESHOLD
-        {
-            sig.unlimited_erc20_approval_count =
-                sig.unlimited_erc20_approval_count.saturating_add(1);
-        } else if topic0 == TOPIC_APPROVAL_FOR_ALL
-            && log.data.data.len() >= 32
-            && let Some(val_slice) = log.data.data.get(..32)
-            && !U256::from_be_slice(val_slice).is_zero()
-        {
-            sig.set_approval_for_all_true_count =
-                sig.set_approval_for_all_true_count.saturating_add(1);
+            0x8c if topic0 == TOPIC_APPROVAL => {
+                if let Some(val_slice) = log.data.data.get(..32)
+                    && is_unlimited_be_word(val_slice)
+                {
+                    sig.unlimited_erc20_approval_count =
+                        sig.unlimited_erc20_approval_count.saturating_add(1);
+                }
+            }
+            0x17 if topic0 == TOPIC_APPROVAL_FOR_ALL => {
+                if let Some(val_slice) = log.data.data.get(..32)
+                    && val_slice.iter().any(|&b| b != 0)
+                {
+                    sig.set_approval_for_all_true_count =
+                        sig.set_approval_for_all_true_count.saturating_add(1);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -4279,11 +4353,16 @@ fn enrich_proxy_getter_selectors<B: SimStateRead>(
             Some(slot) if slot == EIP1967_BEACON_SLOT => SELECTOR_PROXY_BEACON,
             _ => SELECTOR_PROXY_IMPLEMENTATION,
         };
+        let candidate_calldata: &'static [u8] = match mutation.storage_slot {
+            Some(slot) if slot == EIP1967_ADMIN_SLOT => &SELECTOR_PROXY_ADMIN,
+            Some(slot) if slot == EIP1967_BEACON_SLOT => &SELECTOR_PROXY_BEACON,
+            _ => &SELECTOR_PROXY_IMPLEMENTATION,
+        };
         if let Some(getter_addr) = probe_proxy_getter_address(
             session,
             view_cache.as_deref_mut(),
             mutation.target,
-            candidate_selector,
+            candidate_calldata,
         ) {
             match mutation.new_impl {
                 Some(expected_new) if expected_new == getter_addr => {
@@ -4300,19 +4379,19 @@ fn enrich_proxy_getter_selectors<B: SimStateRead>(
 }
 
 #[derive(Clone, Copy, Debug)]
+struct ProxySnapshot {
+    codehash: B256,
+    impl_slot: U256,
+    admin_slot: U256,
+    beacon_slot: U256,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum ProbeReading {
     Unknown,
     PoolBalance(U256),
     VaultAssetsOut(U256),
-    ProxyCodehash {
-        codehash: B256,
-        impl_slot: U256,
-        admin_slot: U256,
-        beacon_slot: U256,
-        impl_getter: Option<Address>,
-        admin_getter: Option<Address>,
-        beacon_getter: Option<Address>,
-    },
+    ProxyCodehash(ProxySnapshot),
     SpotTwap {
         spot_price_e18: U256,
         twap_price_e18: U256,
@@ -4339,6 +4418,45 @@ fn capture_probe_readings_with_calldata<B: SimStateRead>(
     let mut failures = Vec::new();
 
     for (idx, probe) in probes.iter().enumerate() {
+        let pre_encoded = encoded_calldata.get(idx).and_then(Option::as_ref);
+        let reading = capture_single_probe(
+            session,
+            view_cache.as_deref_mut(),
+            idx,
+            probe,
+            pre_encoded,
+            &mut failures,
+        )?;
+        readings.push(reading);
+    }
+
+    Ok((readings, failures))
+}
+
+fn capture_post_probe_readings_with_calldata<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    probes: &[PositionStateProbe],
+    encoded_calldata: &[Option<Bytes>],
+    pre_readings: &[ProbeReading],
+    state_delta: &CoWStateDelta,
+    mut view_cache: Option<&mut StaticViewCallCache>,
+) -> Result<(Vec<ProbeReading>, Vec<ProbeReadFailure>), SentinelError> {
+    let mut readings = Vec::with_capacity(probes.len());
+    let mut failures = Vec::new();
+
+    for (idx, probe) in probes.iter().enumerate() {
+        // Pure state-delta skip: `ProxyAndCodehash` only reads `basic_account(target)` and the 3
+        // EIP-1967 storage slots on `target`. When `pre_r` succeeded and `state_delta` touched
+        // neither `accounts[target]` nor `storage[target]`, the post-tx snapshot is guaranteed
+        // bit-identical to `pre_r` with zero failures.
+        if let PositionStateProbe::ProxyAndCodehash { target } = probe
+            && let Some(&pre_r @ ProbeReading::ProxyCodehash(_)) = pre_readings.get(idx)
+            && !state_delta.accounts.contains_key(target)
+            && !state_delta.storage.contains_key(target)
+        {
+            readings.push(pre_r);
+            continue;
+        }
         let pre_encoded = encoded_calldata.get(idx).and_then(Option::as_ref);
         let reading = capture_single_probe(
             session,
@@ -4495,8 +4613,8 @@ fn capture_vault_share_probe<B: SimStateRead>(
 }
 
 fn capture_proxy_probe<B: SimStateRead>(
-    session: &mut Evm2ReplaySession<'_, B>,
-    mut view_cache: Option<&mut StaticViewCallCache>,
+    session: &Evm2ReplaySession<'_, B>,
+    view_cache: Option<&mut StaticViewCallCache>,
     idx: usize,
     target: Address,
     failures: &mut Vec<ProbeReadFailure>,
@@ -4558,33 +4676,15 @@ fn capture_proxy_probe<B: SimStateRead>(
         };
         (codehash, impl_slot, admin_slot, beacon_slot)
     };
-    let impl_getter = probe_proxy_getter_address(
-        session,
-        view_cache.as_deref_mut(),
-        target,
-        SELECTOR_PROXY_IMPLEMENTATION,
-    );
-    let admin_getter = probe_proxy_getter_address(
-        session,
-        view_cache.as_deref_mut(),
-        target,
-        SELECTOR_PROXY_ADMIN,
-    );
-    let beacon_getter = probe_proxy_getter_address(
-        session,
-        view_cache.as_deref_mut(),
-        target,
-        SELECTOR_PROXY_BEACON,
-    );
-    let reading = ProbeReading::ProxyCodehash {
+    // Getter `STATICCALL`s (`implementation()`, `admin()`, `beacon()`) are evaluated lazily inside
+    // `record_proxy_probe_diffs` ONLY when an EIP-1967 slot actually mutates (`pre_s != post_s`),
+    // avoiding 6 unnecessary EVM static calls per monitored proxy on every non-upgrade tx.
+    let reading = ProbeReading::ProxyCodehash(ProxySnapshot {
         codehash,
         impl_slot,
         admin_slot,
         beacon_slot,
-        impl_getter,
-        admin_getter,
-        beacon_getter,
-    };
+    });
     if let Some(cache) = view_cache {
         cache.insert_proxy(target, Ok(reading));
     }
@@ -4910,7 +5010,9 @@ fn read_sequencer_uptime_status<B: SimStateRead>(
     }
 }
 
-fn reconcile_probe_observations(
+fn reconcile_probe_observations<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    mut view_cache: Option<&mut StaticViewCallCache>,
     probes: &[PositionStateProbe],
     pre: &[ProbeReading],
     post: &[ProbeReading],
@@ -4924,8 +5026,15 @@ fn reconcile_probe_observations(
         let (Some(&pre_r), Some(&post_r)) = (pre.get(idx), post.get(idx)) else {
             continue;
         };
-        let (delta_pre, delta_post) =
-            reconcile_single_probe(probe, pre_r, post_r, effective_timestamp, obs);
+        let (delta_pre, delta_post) = reconcile_single_probe(
+            session,
+            view_cache.as_deref_mut(),
+            probe,
+            pre_r,
+            post_r,
+            effective_timestamp,
+            obs,
+        );
         v_pre_total = v_pre_total.saturating_add(delta_pre);
         v_post_total = v_post_total.saturating_add(delta_post);
     }
@@ -4933,7 +5042,9 @@ fn reconcile_probe_observations(
     (v_pre_total, v_post_total)
 }
 
-fn reconcile_single_probe(
+fn reconcile_single_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    view_cache: Option<&mut StaticViewCallCache>,
     probe: &PositionStateProbe,
     pre_r: ProbeReading,
     post_r: ProbeReading,
@@ -4945,30 +5056,16 @@ fn reconcile_single_probe(
     }
     if let (
         PositionStateProbe::ProxyAndCodehash { target },
-        ProbeReading::ProxyCodehash {
-            codehash: pre_hash,
-            impl_slot: pre_impl,
-            admin_slot: pre_admin,
-            beacon_slot: pre_beacon,
-            ..
-        },
-        ProbeReading::ProxyCodehash {
-            codehash: post_hash,
-            impl_slot: post_impl,
-            admin_slot: post_admin,
-            beacon_slot: post_beacon,
-            impl_getter,
-            admin_getter,
-            beacon_getter,
-        },
+        ProbeReading::ProxyCodehash(pre_snap),
+        ProbeReading::ProxyCodehash(post_snap),
     ) = (probe, pre_r, post_r)
     {
         record_proxy_probe_diffs(
+            session,
+            view_cache,
             *target,
-            (pre_hash, post_hash),
-            (pre_impl, post_impl, impl_getter),
-            (pre_admin, post_admin, admin_getter),
-            (pre_beacon, post_beacon, beacon_getter),
+            pre_snap,
+            post_snap,
             &mut obs.admin_mutations,
         );
         return (U256::ZERO, U256::ZERO);
@@ -5205,21 +5302,28 @@ fn reconcile_lending_and_oracle_probe(
     }
 }
 
-fn record_proxy_probe_diffs(
+fn record_proxy_probe_diffs<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    mut view_cache: Option<&mut StaticViewCallCache>,
     target: Address,
-    hashes: (B256, B256),
-    impl_state: (U256, U256, Option<Address>),
-    admin_state: (U256, U256, Option<Address>),
-    beacon_state: (U256, U256, Option<Address>),
+    pre: ProxySnapshot,
+    post: ProxySnapshot,
     out: &mut Vec<AdminMutationObservation>,
 ) {
-    let (pre_hash, post_hash) = hashes;
-    if pre_hash != post_hash {
+    struct ProxySlotCheck {
+        pre: U256,
+        post: U256,
+        kind: AdminMutationKind,
+        slot: B256,
+        selector: [u8; 4],
+        calldata: &'static [u8],
+    }
+    if pre.codehash != post.codehash {
         out.push(AdminMutationObservation {
             target,
             kind: AdminMutationKind::CodehashDrift,
-            old_codehash: Some(pre_hash),
-            new_codehash: Some(post_hash),
+            old_codehash: Some(pre.codehash),
+            new_codehash: Some(post.codehash),
             storage_slot: None,
             selector: None,
             old_impl: None,
@@ -5228,40 +5332,52 @@ fn record_proxy_probe_diffs(
         });
     }
     let slot_checks = [
-        (
-            impl_state,
-            AdminMutationKind::ProxyImplChanged,
-            EIP1967_IMPLEMENTATION_SLOT,
-            SELECTOR_PROXY_IMPLEMENTATION,
-        ),
-        (
-            admin_state,
-            AdminMutationKind::ProxyImplChanged,
-            EIP1967_ADMIN_SLOT,
-            SELECTOR_PROXY_ADMIN,
-        ),
-        (
-            beacon_state,
-            AdminMutationKind::BeaconImplChanged,
-            EIP1967_BEACON_SLOT,
-            SELECTOR_PROXY_BEACON,
-        ),
+        ProxySlotCheck {
+            pre: pre.impl_slot,
+            post: post.impl_slot,
+            kind: AdminMutationKind::ProxyImplChanged,
+            slot: EIP1967_IMPLEMENTATION_SLOT,
+            selector: SELECTOR_PROXY_IMPLEMENTATION,
+            calldata: &SELECTOR_PROXY_IMPLEMENTATION,
+        },
+        ProxySlotCheck {
+            pre: pre.admin_slot,
+            post: post.admin_slot,
+            kind: AdminMutationKind::ProxyImplChanged,
+            slot: EIP1967_ADMIN_SLOT,
+            selector: SELECTOR_PROXY_ADMIN,
+            calldata: &SELECTOR_PROXY_ADMIN,
+        },
+        ProxySlotCheck {
+            pre: pre.beacon_slot,
+            post: post.beacon_slot,
+            kind: AdminMutationKind::BeaconImplChanged,
+            slot: EIP1967_BEACON_SLOT,
+            selector: SELECTOR_PROXY_BEACON,
+            calldata: &SELECTOR_PROXY_BEACON,
+        },
     ];
-    for ((pre_s, post_s, post_getter), kind, slot, getter_sel) in slot_checks {
-        if pre_s != post_s {
-            let old_impl = address_from_u256(pre_s);
-            let new_impl = address_from_u256(post_s);
+    for check in slot_checks {
+        if check.pre != check.post {
+            let old_impl = address_from_u256(check.pre);
+            let new_impl = address_from_u256(check.post);
+            let post_getter = probe_proxy_getter_address(
+                session,
+                view_cache.as_deref_mut(),
+                target,
+                check.calldata,
+            );
             let verified_selector = if post_getter == Some(new_impl) {
-                Some(getter_sel)
+                Some(check.selector)
             } else {
                 None
             };
             out.push(AdminMutationObservation {
                 target,
-                kind,
+                kind: check.kind,
                 old_codehash: None,
                 new_codehash: None,
-                storage_slot: Some(slot),
+                storage_slot: Some(check.slot),
                 selector: None,
                 old_impl: Some(old_impl),
                 new_impl: Some(new_impl),
@@ -5315,9 +5431,9 @@ fn probe_proxy_getter_address<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
     view_cache: Option<&mut StaticViewCallCache>,
     target: Address,
-    selector: [u8; 4],
+    calldata: &'static [u8],
 ) -> Option<Address> {
-    let calldata = Bytes::copy_from_slice(&selector);
+    let calldata = Bytes::from_static(calldata);
     let word = read_static_word(session, view_cache, target, &calldata, 0).ok()?;
     let addr_slice = word.get(12..32)?;
     let addr_bytes = <[u8; 20]>::try_from(addr_slice).ok()?;
@@ -7855,5 +7971,272 @@ mod tests {
             assert!(proxy_cache.proxy_len() <= MAX_PROXY_SNAPSHOT_CACHE_ENTRIES);
         }
         assert_eq!(proxy_cache.proxy_len(), MAX_PROXY_SNAPSHOT_CACHE_ENTRIES);
+    }
+
+    fn eip1967_upgrade_and_getter_proxy_code(new_impl: Address) -> Vec<u8> {
+        let mut proxy_code = Vec::new();
+        proxy_code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63]);
+        proxy_code.extend_from_slice(&SELECTOR_PROXY_IMPLEMENTATION);
+        proxy_code.extend_from_slice(&[0x14, 0x60]);
+        let getter_pc_patch = proxy_code.len();
+        proxy_code.push(0x00);
+        proxy_code.push(0x57);
+        proxy_code.push(0x73);
+        proxy_code.extend_from_slice(new_impl.as_slice());
+        proxy_code.push(0x7f);
+        proxy_code.extend_from_slice(EIP1967_IMPLEMENTATION_SLOT.as_slice());
+        proxy_code.extend_from_slice(&[0x55, 0x00]);
+        let getter_pc = u8::try_from(proxy_code.len()).expect("small proxy bytecode");
+        if let Some(slot) = proxy_code.get_mut(getter_pc_patch) {
+            *slot = getter_pc;
+        }
+        proxy_code.push(0x5b);
+        proxy_code.push(0x7f);
+        proxy_code.extend_from_slice(EIP1967_IMPLEMENTATION_SLOT.as_slice());
+        proxy_code.extend_from_slice(&[0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        proxy_code
+    }
+
+    fn build_two_proxy_overlay(
+        caller: Address,
+        upgraded_proxy: Address,
+        idle_proxy: Address,
+        new_impl: Address,
+    ) -> (StateOverlayStack, ChainSimulator) {
+        let proxy_code = eip1967_upgrade_and_getter_proxy_code(new_impl);
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 22_000_123,
+            block_hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: 1_770_000_100,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x43)),
+        };
+        let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+        snapshot.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        snapshot.insert_contract(upgraded_proxy, &proxy_code, U256::ZERO, 1);
+        snapshot.insert_contract(idle_proxy, &proxy_code, U256::ZERO, 1);
+
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            snapshot,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin = OverlayPin::from_block_ref(
+            header.to_block_ref(),
+            header.base_fee_per_gas,
+            B256::repeat_byte(0x43),
+            0,
+        );
+        let overlay = StateOverlayStack::new(pin, reader);
+        let chain_sim = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(header.block_number),
+        )
+        .expect("chain sim");
+        (overlay, chain_sim)
+    }
+
+    #[test]
+    fn lazy_proxy_getter_verifies_mutated_slot_and_skips_untouched_proxies() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let upgraded_proxy = address!("0x2000000000000000000000000000000000000002");
+        let idle_proxy = address!("0x2000000000000000000000000000000000000003");
+        let new_impl = address!("0xdeadbeef0000000000000000000000000000cafe");
+        let (overlay, chain_sim) =
+            build_two_proxy_overlay(caller, upgraded_proxy, idle_proxy, new_impl);
+
+        let probes = [
+            PositionStateProbe::ProxyAndCodehash {
+                target: upgraded_proxy,
+            },
+            PositionStateProbe::ProxyAndCodehash { target: idle_proxy },
+        ];
+        let mut watched = HashSet::new();
+        watched.insert(upgraded_proxy);
+        watched.insert(idle_proxy);
+
+        // 1. Non-upgrade tx (EOA transfer touching neither proxy): zero proxy mutations, zero getter calls.
+        let benign_tx = CounterfactualTxInput::Structured {
+            tx_hash: B256::repeat_byte(0x71),
+            request: Box::new(ReplayTxRequest::eip1559_call(
+                caller,
+                Address::repeat_byte(0x99),
+                U256::from(1u64),
+                Bytes::new(),
+                0,
+                100_000,
+                2_000_000_000,
+                1_000_000_000,
+            )),
+        };
+        let mut warm = CounterfactualSimSession::new(&overlay, chain_sim.share());
+        let benign_res = warm
+            .simulate_counterfactual_tx(
+                &benign_tx,
+                &probes,
+                &all_rules(),
+                &HashSet::new(),
+                &watched,
+                CounterfactualSimConfig::default(),
+            )
+            .expect("benign sim");
+        assert!(benign_res.outcome.is_success(), "benign tx must succeed");
+        assert!(
+            benign_res.observations.admin_mutations.is_empty(),
+            "untouched proxies must emit zero admin mutations"
+        );
+        assert!(
+            benign_res.probe_failures.is_empty(),
+            "untouched proxies must emit zero probe failures"
+        );
+
+        // 2. Real upgrade tx on `upgraded_proxy`: lazy getter MUST run and verify `SELECTOR_PROXY_IMPLEMENTATION`.
+        let upgrade_tx = CounterfactualTxInput::Structured {
+            tx_hash: B256::repeat_byte(0x72),
+            request: Box::new(ReplayTxRequest::eip1559_call(
+                caller,
+                upgraded_proxy,
+                U256::ZERO,
+                bytes!("3659cfe6"),
+                0,
+                200_000,
+                2_000_000_000,
+                1_000_000_000,
+            )),
+        };
+        let upgrade_res = warm
+            .simulate_counterfactual_tx(
+                &upgrade_tx,
+                &probes,
+                &all_rules(),
+                &HashSet::new(),
+                &watched,
+                CounterfactualSimConfig::default(),
+            )
+            .expect("upgrade sim");
+        assert!(upgrade_res.outcome.is_success(), "upgrade tx must succeed");
+        assert!(
+            upgrade_res.observations.admin_mutations.iter().any(|m| {
+                m.target == upgraded_proxy
+                    && m.kind == AdminMutationKind::ProxyImplChanged
+                    && m.storage_slot == Some(EIP1967_IMPLEMENTATION_SLOT)
+                    && m.new_impl == Some(new_impl)
+                    && m.impl_getter_selector == Some(SELECTOR_PROXY_IMPLEMENTATION)
+            }),
+            "lazy getter verification must preserve exact impl_getter_selector on mutated slot"
+        );
+        assert!(
+            !upgrade_res
+                .observations
+                .admin_mutations
+                .iter()
+                .any(|m| m.target == idle_proxy),
+            "untouched idle proxy must emit no admin mutation"
+        );
+    }
+
+    #[test]
+    fn topic_first_log_inspection_matches_all_seven_topics_and_ignores_noise() {
+        use alloy_primitives::LogData;
+
+        let watched_addr = address!("0x1111111111111111111111111111111111111111");
+        let unwatched_addr = address!("0x2222222222222222222222222222222222222222");
+        let new_impl_word = B256::left_padding_from(
+            address!("0x3333333333333333333333333333333333333333").as_slice(),
+        );
+        let mut watched = HashSet::new();
+        watched.insert(watched_addr);
+
+        let mk_log = |addr: Address, topics: Vec<B256>, data: Vec<u8>| Log {
+            address: addr,
+            data: LogData::new_unchecked(topics, Bytes::from(data)),
+        };
+
+        // Include a `Sync`-like colliding leading byte (0x1c...) and `Transfer` noise.
+        let mut sync_like = [0u8; 32];
+        sync_like[0] = 0x1c;
+        sync_like[1] = 0x41;
+        let mut unlimited_word = [0u8; 32];
+        unlimited_word[0] = 0x80;
+        let mut limited_word = [0u8; 32];
+        limited_word[0] = 0x7f;
+        limited_word[31] = 0xff;
+        let mut true_word = [0u8; 32];
+        true_word[31] = 0x01;
+        let false_word = [0u8; 32];
+
+        let logs = vec![
+            mk_log(watched_addr, vec![B256::from(sync_like)], vec![]),
+            mk_log(watched_addr, vec![B256::repeat_byte(0xdd)], vec![]),
+            mk_log(watched_addr, vec![TOPIC_PAUSED], vec![]),
+            mk_log(unwatched_addr, vec![TOPIC_PAUSED], vec![]),
+            mk_log(watched_addr, vec![TOPIC_DIAMOND_CUT], vec![]),
+            mk_log(watched_addr, vec![TOPIC_CALL_SCHEDULED], vec![]),
+            mk_log(unwatched_addr, vec![TOPIC_CALL_SCHEDULED], vec![]),
+            mk_log(watched_addr, vec![TOPIC_UPGRADED, new_impl_word], vec![]),
+            mk_log(
+                watched_addr,
+                vec![TOPIC_BEACON_UPGRADED, new_impl_word],
+                vec![],
+            ),
+            mk_log(
+                unwatched_addr,
+                vec![TOPIC_APPROVAL],
+                unlimited_word.to_vec(),
+            ),
+            mk_log(watched_addr, vec![TOPIC_APPROVAL], limited_word.to_vec()),
+            mk_log(
+                unwatched_addr,
+                vec![TOPIC_APPROVAL_FOR_ALL],
+                true_word.to_vec(),
+            ),
+            mk_log(
+                watched_addr,
+                vec![TOPIC_APPROVAL_FOR_ALL],
+                false_word.to_vec(),
+            ),
+        ];
+
+        let mut sig = StructuralDiffSignals::default();
+        inspect_committed_logs(&logs, &watched, &mut sig);
+
+        assert!(
+            sig.flags
+                .contains(StructuralSignalFlags::PAUSED_EVENT_EMITTED)
+        );
+        assert!(
+            sig.flags
+                .contains(StructuralSignalFlags::DIAMOND_CUT_EMITTED)
+        );
+        assert!(
+            sig.flags
+                .contains(StructuralSignalFlags::EIP1967_IMPL_WRITE)
+        );
+        assert!(
+            sig.flags
+                .contains(StructuralSignalFlags::EIP1967_BEACON_WRITE)
+        );
+        assert_eq!(
+            sig.unlimited_erc20_approval_count, 1,
+            "only >= 2^255 approval counts"
+        );
+        assert_eq!(
+            sig.set_approval_for_all_true_count, 1,
+            "only non-zero approval-for-all counts"
+        );
+        assert_eq!(
+            sig.admin_mutations.len(),
+            5,
+            "exactly the 5 watched admin events must be recorded"
+        );
+        assert!(
+            sig.admin_mutations.iter().all(|m| m.target == watched_addr),
+            "unwatched addresses must never emit admin mutations"
+        );
     }
 }

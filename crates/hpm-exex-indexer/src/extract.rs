@@ -1882,6 +1882,25 @@ impl ThreeChannelExtractor {
             }
         }
 
+        // Any in-block receipt (even LOG0) defeats silence. Only classified signals
+        // can identify the transaction, and a silent address has none of those.
+        let storage_count = diff.storage_diffs.len();
+        let max_queries = storage_count.saturating_add(diff.account_diffs.len());
+        let mut receipt_for = first_by_address(&diff.receipt_logs, storage_count, |log| {
+            (log.block_number == block_number).then_some(log.address)
+        });
+        let mut signal_for =
+            first_by_address(&out.ch1_signals, max_queries, |sig| Some(sig.address));
+        let mut transaction_to = first_by_address(&frame.transactions, max_queries, |tx| tx.to);
+        let mut attribute_tx = |addr: Address, silent: bool| {
+            if !silent && let Some(sig) = signal_for(addr) {
+                return (sig.tx_hash, sig.tx_index);
+            }
+            transaction_to(addr)
+                .or_else(|| frame.transactions.first())
+                .map_or((B256::ZERO, 0), |tx| (tx.tx_hash, tx.tx_index))
+        };
+
         for slot_diff in &diff.storage_diffs {
             if slot_diff.prev_value == slot_diff.next_value {
                 continue;
@@ -1938,10 +1957,7 @@ impl ThreeChannelExtractor {
                     watched_logged_txs.is_empty()
                         || !watched_logged_txs.contains_key(&slot_diff.address)
                 } else {
-                    !diff
-                        .receipt_logs
-                        .iter()
-                        .any(|l| l.block_number == block_number && l.address == slot_diff.address)
+                    receipt_for(slot_diff.address).is_none()
                 };
                 let old_target = u256_low_address(slot_diff.prev_value);
                 let new_target = u256_low_address(slot_diff.next_value);
@@ -1955,8 +1971,7 @@ impl ThreeChannelExtractor {
                 };
                 out.ch2.proxy_slot_mutations.push(mutation);
 
-                let (tx_hash, tx_index) =
-                    attribute_tx_for_address(frame, slot_diff.address, &out.ch1_signals);
+                let (tx_hash, tx_index) = attribute_tx(slot_diff.address, silent);
                 out.risk_signals.push(ProtocolRiskSignal {
                     chain_id,
                     block_number,
@@ -1978,8 +1993,7 @@ impl ThreeChannelExtractor {
             {
                 let old_impl = u256_low_address(slot_diff.prev_value);
                 let new_impl = u256_low_address(slot_diff.next_value);
-                let (tx_hash, tx_index) =
-                    attribute_tx_for_address(frame, slot_diff.address, &out.ch1_signals);
+                let (tx_hash, tx_index) = attribute_tx(slot_diff.address, false);
                 out.risk_signals.push(ProtocolRiskSignal {
                     chain_id,
                     block_number,
@@ -2003,8 +2017,7 @@ impl ThreeChannelExtractor {
                 AccountTransitionKind::Destroyed | AccountTransitionKind::DestroyedAgain => {
                     out.ch2.destroyed_accounts.push(acct.address);
                     if watch.is_any_watched(acct.address) {
-                        let (tx_hash, tx_index) =
-                            attribute_tx_for_address(frame, acct.address, &out.ch1_signals);
+                        let (tx_hash, tx_index) = attribute_tx(acct.address, false);
                         out.risk_signals.push(ProtocolRiskSignal {
                             chain_id,
                             block_number,
@@ -2026,8 +2039,7 @@ impl ThreeChannelExtractor {
                         let eip7702_delegate = extract_eip7702_delegate(code.as_ref());
                         if let Some(delegate) = eip7702_delegate {
                             out.ch2.eip7702_mutations.push((acct.address, delegate));
-                            let (tx_hash, tx_index) =
-                                attribute_tx_for_address(frame, acct.address, &out.ch1_signals);
+                            let (tx_hash, tx_index) = attribute_tx(acct.address, false);
                             out.risk_signals.push(ProtocolRiskSignal {
                                 chain_id,
                                 block_number,
@@ -2072,6 +2084,8 @@ impl ThreeChannelExtractor {
             }
         }
 
+        // Release temporary indexes before scheduling or replaying transactions.
+        drop((receipt_for, signal_for, transaction_to));
         if out.ch2.silent_watched_mutations.len() > 1 {
             out.ch2.silent_watched_mutations.sort_unstable();
             out.ch2.silent_watched_mutations.dedup();
@@ -3344,21 +3358,38 @@ pub fn u256_low_address(word: U256) -> Address {
     Address::new(addr)
 }
 
-fn attribute_tx_for_address(
-    frame: &CanonicalBlockFrame,
-    addr: Address,
-    ch1_signals: &[Channel1Signal],
-) -> (B256, u32) {
-    if let Some(sig) = ch1_signals.iter().find(|s| s.address == addr) {
-        return (sig.tx_hash, sig.tx_index);
+/// Preserve the first matching row in input order. Count rows actually inspected so
+/// a few probes or repeated hits near the front don't build an index for the block.
+fn first_by_address<'a, T>(
+    rows: &'a [T],
+    max_queries: usize,
+    key: impl Fn(&T) -> Option<Address>,
+) -> impl FnMut(Address) -> Option<&'a T> {
+    // Avoid paying to index a large input for a short tail of requests.
+    let mut remaining = if max_queries < 64 || rows.len() < 16 {
+        usize::MAX
+    } else {
+        rows.len().saturating_mul(16).max(4096)
+    };
+    let mut first = None;
+    move |addr| {
+        if remaining > 0 {
+            let pos = rows.iter().position(|row| key(row) == Some(addr));
+            let scanned = pos.map_or(rows.len(), |p| p.saturating_add(1));
+            remaining = remaining.saturating_sub(scanned);
+            return pos.and_then(|idx| rows.get(idx));
+        }
+        let index = first.get_or_insert_with(|| {
+            let mut map = HashMap::with_capacity(rows.len());
+            for row in rows {
+                if let Some(address) = key(row) {
+                    map.entry(address).or_insert(row);
+                }
+            }
+            map
+        });
+        index.get(&addr).copied()
     }
-    if let Some(tx) = frame.transactions.iter().find(|t| t.to == Some(addr)) {
-        return (tx.tx_hash, tx.tx_index);
-    }
-    frame
-        .transactions
-        .first()
-        .map_or((B256::ZERO, 0), |t| (t.tx_hash, t.tx_index))
 }
 
 #[cfg(test)]
@@ -3395,6 +3426,99 @@ mod tests {
             prevrandao: B256::repeat_byte(0xCC),
             timestamp_ms: Some(1_793_901_700_200),
             transactions,
+        }
+    }
+
+    #[test]
+    fn address_search_matches_linear_first_row_at_each_promotion_boundary() {
+        for len in [0usize, 1, 15, 16, 17, 64, 511, 512, 513, 1024] {
+            let rows: Vec<_> = (0..len)
+                .map(|i| {
+                    let byte = u8::try_from(i % 101).expect("address byte");
+                    (
+                        (!i.is_multiple_of(5)).then_some(Address::repeat_byte(byte)),
+                        i,
+                    )
+                })
+                .collect();
+            let mut find = first_by_address(&rows, 1024, |row| row.0);
+            for byte in (0u8..=255).rev().cycle().take(1024) {
+                let addr = Address::repeat_byte(byte);
+                assert_eq!(find(addr), rows.iter().find(|row| row.0 == Some(addr)),);
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_attribution_distinguishes_raw_logs_from_first_classified_signal() {
+        use hpm_exex_core::CommittedReceiptLog;
+
+        let chain = Chain::Base;
+        let mut frame = sample_block_frame(chain, 128);
+        let mut diff = BundleDiffView {
+            first_block: frame.header.number,
+            ..BundleDiffView::default()
+        };
+        let watch = ExtractionWatchSets::default();
+        for (tx, byte) in frame.transactions.iter_mut().zip(0u8..128) {
+            tx.to = Some(Address::repeat_byte(byte % 64));
+        }
+        for byte in (0u8..192).rev() {
+            let address = Address::repeat_byte(byte);
+            diff.storage_diffs.push(StorageSlotDiff {
+                address,
+                slot: EIP1967_ADMIN_SLOT_U256,
+                prev_value: U256::ZERO,
+                next_value: U256::from(1),
+            });
+            // Some emitters have only unclassified or out-of-block logs. Others
+            // have multiple classified hits whose input order differs from tx order.
+            for tx_index in [7u32, 11, 3] {
+                let topic = match (byte % 4, tx_index) {
+                    (0, _) => None,
+                    (1, _) | (_, 7) => Some(B256::ZERO),
+                    _ => Some(eip1967_upgraded_topic()),
+                };
+                diff.receipt_logs.push(CommittedReceiptLog {
+                    block_number: frame.header.number.saturating_add(u64::from(byte % 4 == 2)),
+                    tx_index,
+                    tx_hash: B256::from(U256::from(tx_index.saturating_add(1)).to_be_bytes::<32>()),
+                    log_index: u32::try_from(diff.receipt_logs.len()).expect("small fixture"),
+                    address,
+                    topics: topic.into_iter().collect(),
+                    data: Bytes::new(),
+                });
+            }
+        }
+        let extractor = ThreeChannelExtractor::new(chain);
+        for with_transactions in [true, false] {
+            if !with_transactions {
+                frame.transactions.clear();
+            }
+            let out = extractor
+                .extract_block(&frame, &diff, &watch, None)
+                .expect("extract");
+            assert_eq!(out.ch2.proxy_slot_mutations.len(), 192);
+            assert_eq!(out.risk_signals.len(), 192);
+            for (byte, (mutation, signal)) in (0u8..192)
+                .rev()
+                .zip(out.ch2.proxy_slot_mutations.iter().zip(&out.risk_signals))
+            {
+                assert_eq!(mutation.address, Address::repeat_byte(byte));
+                assert_eq!(mutation.silent_without_logs, byte % 4 == 2);
+                let expected = if byte % 4 == 3 {
+                    (B256::from(U256::from(12).to_be_bytes::<32>()), 11)
+                } else if with_transactions {
+                    let index = if byte < 64 { u32::from(byte) } else { 0 };
+                    (
+                        B256::from(U256::from(index.saturating_add(1)).to_be_bytes::<32>()),
+                        index,
+                    )
+                } else {
+                    (B256::ZERO, 0)
+                };
+                assert_eq!((signal.tx_hash.to_b256(), signal.tx_index), expected);
+            }
         }
     }
 

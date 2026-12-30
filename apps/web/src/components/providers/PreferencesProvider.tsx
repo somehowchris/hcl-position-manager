@@ -83,12 +83,14 @@ export function PreferencesProvider({
     null,
   );
 
-  // Dynamically load the Swiss-German catalog ONLY when `de-CH` is active and not yet hydrated.
+  // A direct or quick selection may still be waiting for the catalog.
   useEffect(() => {
     if (locale !== "de-CH" || deChMessages !== null) return;
     let active = true;
     void loadDeChCatalog().then((catalog) => {
       if (active) setDeChMessages(catalog);
+    }).catch(() => {
+      // Keep the English fallback and retry when de-CH is selected again.
     });
     return () => {
       active = false;
@@ -144,6 +146,7 @@ export function PreferencesProvider({
   }, []);
 
   const setLocale = useCallback((next: AppLocale, meta?: ChangeMeta) => {
+    if (next === "de-CH") setDeChMessages(getLoadedDeChCatalog());
     setLocaleState(next);
     setCookie("hpm_locale", next);
     if (meta) setLastChange({ ...meta, field: "locale" });

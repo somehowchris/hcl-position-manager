@@ -452,6 +452,64 @@ pub enum ExitOptimizationOutcome {
     },
 }
 
+/// Exact `1 ETH = 10^18 wei` denominator (`NativePriceQuote::per_eth`).
+const WEI_PER_ETH_U128: u128 = 1_000_000_000_000_000_000;
+const BPS_DENOM_U64: u64 = 10_000;
+const BPS_DENOM_U128: u128 = 10_000;
+/// Maximum `v_pre` where `v_pre * 10^8` fits in `u128`, keeping `(I1)`/`(I2)` cross products in
+/// single-instruction `u128` arithmetic without wide 256-bit helpers.
+const MAX_FAST_V_PRE_U128: u128 = u128::MAX / 100_000_000;
+
+#[inline]
+fn div_10_000_u128<const ROUND_UP: bool>(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let add = if ROUND_UP { 9_999 } else { 0 };
+    if let Ok(n64) = u64::try_from(n)
+        && let Some(s) = n64.checked_add(add)
+    {
+        return u128::from(s.checked_div(BPS_DENOM_U64).unwrap_or(0));
+    }
+    // Caller guarantees `n <= MAX_FAST_V_PRE_U128 * 10_000 << u128::MAX`.
+    n.wrapping_add(u128::from(add))
+        .checked_div(BPS_DENOM_U128)
+        .unwrap_or(0)
+}
+
+#[inline]
+fn ceil_div_den_u128<const IS_WEI_PER_ETH: bool>(n: u128, den: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    if IS_WEI_PER_ETH {
+        if let Some(s) = n.checked_add(WEI_PER_ETH_U128.wrapping_sub(1)) {
+            return s.checked_div(WEI_PER_ETH_U128).unwrap_or(0);
+        }
+        let q = n.checked_div(WEI_PER_ETH_U128).unwrap_or(0);
+        return q.wrapping_add(u128::from(
+            n.wrapping_sub(q.wrapping_mul(WEI_PER_ETH_U128)) != 0,
+        ));
+    }
+    let q = n.checked_div(den).unwrap_or(0);
+    q.wrapping_add(u128::from(n.wrapping_sub(q.wrapping_mul(den)) != 0))
+}
+
+#[inline]
+fn ceil_mul_u128_fast<const IS_WEI_PER_ETH: bool>(
+    wei: u128,
+    price_num: u128,
+    price_den: u128,
+) -> Option<u128> {
+    if wei == 0 {
+        return Some(0);
+    }
+    Some(ceil_div_den_u128::<IS_WEI_PER_ETH>(
+        wei.checked_mul(price_num)?,
+        price_den,
+    ))
+}
+
 /// Computes exact fixed-point fees and selects the minimum-cost bid tier satisfying `(I1)`,
 /// `(I2)`, and `(I3)` via `hpm_kernel::protection_math` (`SPEC-14 §3.3 & §3.6`).
 ///
@@ -464,8 +522,449 @@ pub fn optimize_protection_exit(
 ) -> Result<ExitOptimizationOutcome, SentinelError> {
     validate_optimization_input(input)?;
 
-    let (base_inputs, rail, base_fees_wei) = build_base_cost_inputs(input)?;
+    let (base_fees_wei, rail) = estimate_chain_fees_wei(
+        input.fee_env,
+        input.exit_gas_limit,
+        input.exit_tx_rlp,
+        0,
+        input.l1_bundle_mode,
+    );
+    let reentry_total_wei = compute_reentry_total_wei(input, &base_fees_wei);
+
+    if let Ok(price_den) = u128::try_from(input.native_price.native_price_base_den) {
+        let fast = if price_den == WEI_PER_ETH_U128 {
+            run_tiers_u128::<true>(
+                input,
+                rail,
+                &base_fees_wei,
+                reentry_total_wei,
+                WEI_PER_ETH_U128,
+            )
+        } else {
+            run_tiers_u128::<false>(input, rail, &base_fees_wei, reentry_total_wei, price_den)
+        };
+        if let Some(outcome) = fast {
+            return outcome;
+        }
+    }
+
+    let base_inputs = build_base_cost_inputs_from_fees(input, &base_fees_wei, reentry_total_wei)?;
     evaluate_bid_tiers_streaming(input, &base_inputs, rail, base_fees_wei)
+}
+
+fn compute_reentry_total_wei(
+    input: &ExitOptimizationInput<'_>,
+    base_fees_wei: &ChainFeeBreakdownWei,
+) -> U256 {
+    // Reuse already-computed L1 DA cost for the representative tx_rlp when estimating re-entry gas,
+    // avoiding a second RLP / Brotli DA pass.
+    if input.reentry_gas_limit == input.exit_gas_limit {
+        return base_fees_wei.total_wei;
+    }
+    let reentry_exec_wei = U256::from(input.reentry_gas_limit)
+        .saturating_mul(U256::from(input.fee_env.base_fee_wei()));
+    let reentry_op_fee_wei = match input.fee_env {
+        ChainFeeEnvironment::BasePostDenim {
+            da_model,
+            l1_block_info,
+            upgrade,
+            block_timestamp,
+            ..
+        }
+        | ChainFeeEnvironment::OptimismFlashblocks {
+            da_model,
+            l1_block_info,
+            upgrade,
+            block_timestamp,
+            ..
+        } => compute_op_stack_operator_wei(
+            da_model,
+            l1_block_info.as_ref(),
+            *upgrade,
+            *block_timestamp,
+            input.exit_tx_rlp,
+            input.reentry_gas_limit,
+        ),
+        ChainFeeEnvironment::EthereumMainnet { .. } | ChainFeeEnvironment::ArbitrumNitro { .. } => {
+            U256::ZERO
+        }
+    };
+    reentry_exec_wei
+        .saturating_add(base_fees_wei.l1_da_wei)
+        .saturating_add(reentry_op_fee_wei)
+}
+
+#[derive(Clone, Copy)]
+struct FastCtxU128 {
+    price_num: u128,
+    price_den: u128,
+    delta_loss: u128,
+    c_fixed: u128,
+    policy_ceiling: u128,
+    p_material: u128,
+    m_tier_bps: u32,
+    m_scaled: u128,
+    allowed_cost: u128,
+    cat_active: bool,
+    tips_supported: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BestFireU128 {
+    tier_index: usize,
+    c_total_base: u128,
+    c_bribe_base: u128,
+    used_catastrophic_override: bool,
+    p_incl_bps: u16,
+    recommended_tip_per_gas: u128,
+    priority_tip_wei: u128,
+    bribe_times_den: Option<u128>,
+}
+
+#[derive(Clone, Copy)]
+struct BestSuppressU128 {
+    tier_index: usize,
+    c_total_base: u128,
+    c_bribe_base: u128,
+    bribe_times_den: Option<u128>,
+    reason: SuppressReason,
+}
+
+#[derive(Default)]
+struct TierAccU128 {
+    best_fire: Option<BestFireU128>,
+    best_suppress: Option<BestSuppressU128>,
+}
+
+impl FastCtxU128 {
+    #[inline]
+    fn eval_tier<const IS_WEI_PER_ETH: bool>(
+        &self,
+        tier_index: usize,
+        tier: &BidTierSpec,
+        exit_gas_u128: u128,
+        gas_times_price: u128,
+        acc: &mut TierAccU128,
+    ) -> Option<()> {
+        let eff_tip = if self.tips_supported {
+            tier.priority_fee_per_gas_wei
+        } else {
+            0
+        };
+        let prod = gas_times_price.wrapping_mul(eff_tip);
+        if let Some(prev) = acc.best_fire
+            && let Some(rhs) = prev.bribe_times_den
+            && (prod > rhs
+                || ((tier.p_incl_bps < prev.p_incl_bps
+                    || (tier.p_incl_bps == prev.p_incl_bps && tier_index > prev.tier_index))
+                    && (prev.c_bribe_base == 0 || prod > rhs.saturating_sub(self.price_den))))
+        {
+            return Some(());
+        }
+
+        let p_prod = self.p_material.wrapping_mul(u128::from(tier.p_incl_bps));
+        if acc.best_fire.is_none()
+            && let Some(prev) = acc.best_suppress
+            && let Some(rhs) = prev.bribe_times_den
+            && (prod > rhs
+                || (tier_index > prev.tier_index
+                    && (prev.c_bribe_base == 0 || prod > rhs.saturating_sub(self.price_den))))
+            && prev
+                .c_total_base
+                .checked_mul(self.m_scaled)
+                .is_none_or(|m_rhs| self.delta_loss.wrapping_mul(p_prod) <= m_rhs)
+        {
+            return Some(());
+        }
+
+        let c_bribe_base = ceil_div_den_u128::<IS_WEI_PER_ETH>(prod, self.price_den);
+        if acc.best_fire.is_some_and(|prev| {
+            c_bribe_base > prev.c_bribe_base
+                || (c_bribe_base == prev.c_bribe_base
+                    && (tier.p_incl_bps < prev.p_incl_bps
+                        || (tier.p_incl_bps == prev.p_incl_bps && tier_index > prev.tier_index)))
+        }) {
+            return Some(());
+        }
+
+        let c_total_base = self.c_fixed.checked_add(c_bribe_base)?;
+        let suppress_reason = if c_total_base
+            .checked_mul(self.m_scaled)
+            .is_some_and(|rhs| self.delta_loss.wrapping_mul(p_prod) > rhs)
+        {
+            let std_ok = c_total_base
+                .checked_mul(BPS_DENOM_U128)
+                .is_some_and(|sc| sc <= self.allowed_cost);
+            if !(std_ok || (self.cat_active && c_total_base < self.delta_loss)) {
+                Some(SuppressReason::CostExceedsHardCeiling)
+            } else if c_bribe_base > self.policy_ceiling {
+                Some(SuppressReason::BribeExceedsOptimalCeiling)
+            } else {
+                acc.best_fire = Some(BestFireU128 {
+                    tier_index,
+                    c_total_base,
+                    c_bribe_base,
+                    used_catastrophic_override: !std_ok,
+                    p_incl_bps: tier.p_incl_bps,
+                    recommended_tip_per_gas: eff_tip,
+                    priority_tip_wei: exit_gas_u128.wrapping_mul(eff_tip),
+                    bribe_times_den: c_bribe_base.checked_mul(self.price_den),
+                });
+                None
+            }
+        } else {
+            Some(SuppressReason::EconomicMarginBelowHurdle)
+        };
+
+        if let Some(reason) = suppress_reason
+            && acc.best_fire.is_none()
+            && acc.best_suppress.is_none_or(|prev| {
+                c_total_base < prev.c_total_base
+                    || (c_total_base == prev.c_total_base && tier_index < prev.tier_index)
+            })
+        {
+            acc.best_suppress = Some(BestSuppressU128 {
+                tier_index,
+                c_total_base,
+                c_bribe_base,
+                bribe_times_den: c_bribe_base.checked_mul(self.price_den),
+                reason,
+            });
+        }
+        Some(())
+    }
+}
+
+fn build_fast_ctx_u128<const IS_WEI_PER_ETH: bool>(
+    input: &ExitOptimizationInput<'_>,
+    base_fees_wei: &ChainFeeBreakdownWei,
+    reentry_total_wei: U256,
+    price_den: u128,
+) -> Option<FastCtxU128> {
+    let econ = &input.policy.economics;
+    let (allow_cat, cat_bps) = match econ.catastrophic_override {
+        CatastrophicOverride::Disabled => (false, 0),
+        CatastrophicOverride::Enabled { min_loss_bps } => (true, min_loss_bps),
+    };
+    let m_tier_bps = econ.safety_mult_bps(input.confirmation_tier);
+    if u32::from(econ.reentry_slippage_bps) > BPS_DENOMINATOR
+        || u32::from(input.p_material_bps) > BPS_DENOMINATOR
+        || u32::from(econ.max_exit_cost_bps) > BPS_DENOMINATOR
+        || u32::from(cat_bps) > BPS_DENOMINATOR
+        || m_tier_bps < BPS_DENOMINATOR
+    {
+        return None;
+    }
+
+    let price_num = u128::try_from(input.native_price.native_price_base_num).ok()?;
+    let v_pre = u128::try_from(input.v_pre_base).ok()?;
+    if v_pre > MAX_FAST_V_PRE_U128 {
+        return None;
+    }
+    let v_post = u128::try_from(input.v_post_unprotected_base).ok()?;
+    let c_slippage = u128::try_from(input.c_slippage_base).ok()?;
+    let forgone_yield = u128::try_from(input.forgone_yield_base).ok()?;
+    // Any ceiling `>= u128::MAX` (including the default `U256::MAX` unbounded sentinel) is
+    // non-binding for `u128` bribes/rooms, so saturating to `u128::MAX` is exact.
+    let policy_ceiling = u128::try_from(econ.policy_fee_ceiling_base).unwrap_or(u128::MAX);
+    let c_exec = ceil_mul_u128_fast::<IS_WEI_PER_ETH>(
+        u128::try_from(base_fees_wei.exec_gas_wei).ok()?,
+        price_num,
+        price_den,
+    )?;
+    let c_l1_da = ceil_mul_u128_fast::<IS_WEI_PER_ETH>(
+        u128::try_from(base_fees_wei.l1_da_wei).ok()?,
+        price_num,
+        price_den,
+    )?;
+    let c_op = ceil_mul_u128_fast::<IS_WEI_PER_ETH>(
+        u128::try_from(base_fees_wei.operator_fee_wei).ok()?,
+        price_num,
+        price_den,
+    )?;
+    let reentry_gas = ceil_mul_u128_fast::<IS_WEI_PER_ETH>(
+        u128::try_from(reentry_total_wei).ok()?,
+        price_num,
+        price_den,
+    )?;
+    let reentry_slip =
+        div_10_000_u128::<true>(v_pre.wrapping_mul(u128::from(econ.reentry_slippage_bps)));
+    let c_fixed = c_slippage
+        .checked_add(c_exec)?
+        .checked_add(c_l1_da)?
+        .checked_add(c_op)?
+        .checked_add(
+            reentry_slip
+                .checked_add(reentry_gas)?
+                .checked_add(forgone_yield)?,
+        )?;
+
+    let delta_loss = v_pre.saturating_sub(v_post);
+    Some(FastCtxU128 {
+        price_num,
+        price_den,
+        delta_loss,
+        c_fixed,
+        policy_ceiling,
+        p_material: u128::from(input.p_material_bps),
+        m_tier_bps,
+        m_scaled: u128::from(m_tier_bps).wrapping_mul(BPS_DENOM_U128),
+        allowed_cost: v_pre.wrapping_mul(u128::from(econ.max_exit_cost_bps)),
+        cat_active: allow_cat
+            && v_pre.wrapping_mul(u128::from(cat_bps)) <= delta_loss.wrapping_mul(BPS_DENOM_U128),
+        tips_supported: input.fee_env.supports_priority_tips(),
+    })
+}
+
+fn compute_bribe_max_u128(ctx: &FastCtxU128, best: BestFireU128) -> u128 {
+    if best.c_bribe_base == ctx.policy_ceiling {
+        return ctx.policy_ceiling;
+    }
+    let num = ctx
+        .delta_loss
+        .wrapping_mul(ctx.p_material.wrapping_mul(u128::from(best.p_incl_bps)));
+    let (q_i1, has_rem) =
+        if let (Ok(n64), Ok(d64)) = (u64::try_from(num), u64::try_from(ctx.m_scaled)) {
+            let q = n64.checked_div(d64).unwrap_or(0);
+            (u128::from(q), n64.wrapping_sub(q.wrapping_mul(d64)) != 0)
+        } else {
+            let q = num.checked_div(ctx.m_scaled).unwrap_or(0);
+            (q, num.wrapping_sub(q.wrapping_mul(ctx.m_scaled)) != 0)
+        };
+    let c_max_i1 = if has_rem {
+        q_i1
+    } else {
+        q_i1.saturating_sub(1)
+    };
+    let c_max_i2 = if ctx.cat_active {
+        ctx.delta_loss.saturating_sub(1)
+    } else {
+        div_10_000_u128::<false>(ctx.allowed_cost)
+    };
+    ctx.policy_ceiling
+        .min(c_max_i1.min(c_max_i2).saturating_sub(ctx.c_fixed))
+}
+
+fn finish_tiers_u128(
+    input: &ExitOptimizationInput<'_>,
+    rail: InclusionRail,
+    base_fees_wei: &ChainFeeBreakdownWei,
+    ctx: &FastCtxU128,
+    acc: &TierAccU128,
+) -> Result<ExitOptimizationOutcome, SentinelError> {
+    if let Some(best) = acc.best_fire {
+        let state = BestFireState {
+            selected: SelectedBidTier {
+                tier_index: best.tier_index,
+                c_total_base: U256::from(best.c_total_base).into_limbs(),
+                c_bribe_base: U256::from(best.c_bribe_base).into_limbs(),
+                c_bribe_max_base: U256::from(compute_bribe_max_u128(ctx, best)).into_limbs(),
+                used_catastrophic_override: best.used_catastrophic_override,
+            },
+            p_incl_bps: best.p_incl_bps,
+            recommended_tip_per_gas: best.recommended_tip_per_gas,
+            priority_tip_wei: U256::from(best.priority_tip_wei),
+            bribe_times_den: None,
+        };
+        return materialize_selected_plan(input, rail, *base_fees_wei, state, ctx.m_tier_bps)
+            .map(|plan| ExitOptimizationOutcome::Fire(Box::new(plan)));
+    }
+    let (min_cost, reason) = acc.best_suppress.map_or(
+        (U256::ZERO, SuppressReason::EconomicMarginBelowHurdle),
+        |sup| (U256::from(sup.c_total_base), sup.reason),
+    );
+    Ok(ExitOptimizationOutcome::SuppressAlertOnly {
+        delta_loss_base: U256::from(ctx.delta_loss),
+        min_candidate_cost_base: min_cost,
+        reason,
+    })
+}
+
+#[inline(never)]
+fn run_tiers_u128<const IS_WEI_PER_ETH: bool>(
+    input: &ExitOptimizationInput<'_>,
+    rail: InclusionRail,
+    base_fees_wei: &ChainFeeBreakdownWei,
+    reentry_total_wei: U256,
+    price_den: u128,
+) -> Option<Result<ExitOptimizationOutcome, SentinelError>> {
+    let ctx =
+        build_fast_ctx_u128::<IS_WEI_PER_ETH>(input, base_fees_wei, reentry_total_wei, price_den)?;
+    let exit_gas_u128 = u128::from(input.exit_gas_limit);
+    let gas_times_price = exit_gas_u128.checked_mul(ctx.price_num)?;
+
+    // Zero-multiply forward scan: enforces exact first-error `p_incl_bps` parity, tracks `max_tip`
+    // for one shared overflow guard, and picks the minimum-tip seed tier for dominance pruning.
+    let mut seed: Option<(usize, u16, u128)> = None;
+    let mut max_tip = 0_u128;
+    for (tier_index, tier) in input.bid_tiers.iter().enumerate() {
+        if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
+            return Some(Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+                format!(
+                    "bid tier p_incl_bps {} exceeds {BPS_DENOMINATOR}",
+                    tier.p_incl_bps
+                ),
+            )));
+        }
+        let eff_tip = if ctx.tips_supported {
+            tier.priority_fee_per_gas_wei
+        } else {
+            0
+        };
+        max_tip = max_tip.max(eff_tip);
+        if seed.is_none_or(|(_, prev_p, prev_tip)| {
+            eff_tip < prev_tip || (eff_tip == prev_tip && tier.p_incl_bps > prev_p)
+        }) {
+            seed = Some((tier_index, tier.p_incl_bps, eff_tip));
+        }
+    }
+    let (seed_idx, _, seed_tip) = seed?;
+    let _ = exit_gas_u128.checked_mul(max_tip)?;
+    let _ = gas_times_price.checked_mul(max_tip)?;
+
+    let uniform_reason = if ctx.delta_loss == 0 {
+        Some(SuppressReason::ZeroAvoidableLoss)
+    } else {
+        let max_i1_lhs = ctx
+            .delta_loss
+            .wrapping_mul(ctx.p_material.wrapping_mul(BPS_DENOM_U128));
+        ctx.c_fixed
+            .checked_mul(ctx.m_scaled)
+            .is_none_or(|rhs| max_i1_lhs <= rhs)
+            .then_some(SuppressReason::EconomicMarginBelowHurdle)
+    };
+    if let Some(reason) = uniform_reason {
+        let min_bribe = ceil_div_den_u128::<IS_WEI_PER_ETH>(
+            gas_times_price.wrapping_mul(seed_tip),
+            ctx.price_den,
+        );
+        return Some(Ok(ExitOptimizationOutcome::SuppressAlertOnly {
+            delta_loss_base: U256::from(ctx.delta_loss),
+            min_candidate_cost_base: U256::from(ctx.c_fixed.checked_add(min_bribe)?),
+            reason,
+        }));
+    }
+
+    let mut acc = TierAccU128::default();
+    ctx.eval_tier::<IS_WEI_PER_ETH>(
+        seed_idx,
+        input.bid_tiers.get(seed_idx)?,
+        exit_gas_u128,
+        gas_times_price,
+        &mut acc,
+    )?;
+    for (tier_index, tier) in input.bid_tiers.iter().enumerate() {
+        if tier_index != seed_idx {
+            ctx.eval_tier::<IS_WEI_PER_ETH>(
+                tier_index,
+                tier,
+                exit_gas_u128,
+                gas_times_price,
+                &mut acc,
+            )?;
+        }
+    }
+    Some(finish_tiers_u128(input, rail, base_fees_wei, &ctx, &acc))
 }
 
 fn validate_optimization_input(input: &ExitOptimizationInput<'_>) -> Result<(), SentinelError> {
@@ -508,60 +1007,18 @@ fn wei_to_base_or_zero(
     )?)
 }
 
-fn build_base_cost_inputs(
+fn build_base_cost_inputs_from_fees(
     input: &ExitOptimizationInput<'_>,
-) -> Result<(ProtectionCostInputs, InclusionRail, ChainFeeBreakdownWei), SentinelError> {
+    base_fees_wei: &ChainFeeBreakdownWei,
+    reentry_total_wei: U256,
+) -> Result<ProtectionCostInputs, SentinelError> {
     let price_num = input.native_price.native_price_base_num.into_limbs();
     let price_den = input.native_price.native_price_base_den.into_limbs();
 
-    let (base_fees_wei, rail) = estimate_chain_fees_wei(
-        input.fee_env,
-        input.exit_gas_limit,
-        input.exit_tx_rlp,
-        0,
-        input.l1_bundle_mode,
-    );
     let c_exec_gas_base = wei_to_base_or_zero(base_fees_wei.exec_gas_wei, price_num, price_den)?;
     let c_l1_da_base = wei_to_base_or_zero(base_fees_wei.l1_da_wei, price_num, price_den)?;
     let c_operator_base =
         wei_to_base_or_zero(base_fees_wei.operator_fee_wei, price_num, price_den)?;
-
-    // Reuse already-computed L1 DA cost for the representative tx_rlp when estimating re-entry gas,
-    // avoiding a second RLP / Brotli DA pass!
-    let reentry_total_wei = if input.reentry_gas_limit == input.exit_gas_limit {
-        base_fees_wei.total_wei
-    } else {
-        let reentry_exec_wei = U256::from(input.reentry_gas_limit)
-            .saturating_mul(U256::from(input.fee_env.base_fee_wei()));
-        let reentry_op_fee_wei = match input.fee_env {
-            ChainFeeEnvironment::BasePostDenim {
-                da_model,
-                l1_block_info,
-                upgrade,
-                block_timestamp,
-                ..
-            }
-            | ChainFeeEnvironment::OptimismFlashblocks {
-                da_model,
-                l1_block_info,
-                upgrade,
-                block_timestamp,
-                ..
-            } => compute_op_stack_operator_wei(
-                da_model,
-                l1_block_info.as_ref(),
-                *upgrade,
-                *block_timestamp,
-                input.exit_tx_rlp,
-                input.reentry_gas_limit,
-            ),
-            ChainFeeEnvironment::EthereumMainnet { .. }
-            | ChainFeeEnvironment::ArbitrumNitro { .. } => U256::ZERO,
-        };
-        reentry_exec_wei
-            .saturating_add(base_fees_wei.l1_da_wei)
-            .saturating_add(reentry_op_fee_wei)
-    };
     let reentry_gas_base = wei_to_base_or_zero(reentry_total_wei, price_num, price_den)?;
     let c_reentry_buf_base = reentry_buffer_ceil(
         input.v_pre_base.into_limbs(),
@@ -580,7 +1037,7 @@ fn build_base_cost_inputs(
         .economics
         .safety_mult_bps(input.confirmation_tier);
 
-    let base_inputs = ProtectionCostInputs {
+    Ok(ProtectionCostInputs {
         v_pre_base: input.v_pre_base.into_limbs(),
         v_post_unprotected_base: input.v_post_unprotected_base.into_limbs(),
         c_slippage_base: input.c_slippage_base.into_limbs(),
@@ -596,8 +1053,7 @@ fn build_base_cost_inputs(
         allow_catastrophic_override,
         catastrophic_loss_bps,
         policy_fee_ceiling_base: input.policy.economics.policy_fee_ceiling_base.into_limbs(),
-    };
-    Ok((base_inputs, rail, base_fees_wei))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -637,6 +1093,16 @@ fn materialize_selected_plan(
         0
     } else if input.native_price.native_price_base_num.is_zero() {
         recommended_tip
+    } else if let (Ok(bribe_max_u128), Ok(price_num_u128), Ok(price_den_u128)) = (
+        u128::try_from(U256::from_limbs(selected.c_bribe_max_base)),
+        u128::try_from(input.native_price.native_price_base_num),
+        u128::try_from(input.native_price.native_price_base_den),
+    ) && let (Some(prod), Some(combined_den)) = (
+        bribe_max_u128.checked_mul(price_den_u128),
+        price_num_u128.checked_mul(u128::from(input.exit_gas_limit)),
+    ) {
+        // Exact integer identity: `floor(floor(A / B) / C) == floor(A / (B * C))` for B, C > 0.
+        prod.checked_div(combined_den).unwrap_or(0)
     } else {
         let max_bribe_wei_limbs = base_units_to_wei_floor(
             selected.c_bribe_max_base,
@@ -1129,12 +1595,28 @@ policy "protect" "test_shield" {
         assert_eq!(err.diag_code(), hpm_domain::DiagCode::E9101);
     }
 
+    fn build_base_cost_inputs_for_test(
+        input: &ExitOptimizationInput<'_>,
+    ) -> Result<(ProtectionCostInputs, InclusionRail, ChainFeeBreakdownWei), SentinelError> {
+        let (base_fees_wei, rail) = estimate_chain_fees_wei(
+            input.fee_env,
+            input.exit_gas_limit,
+            input.exit_tx_rlp,
+            0,
+            input.l1_bundle_mode,
+        );
+        let reentry_total_wei = compute_reentry_total_wei(input, &base_fees_wei);
+        let base_inputs =
+            build_base_cost_inputs_from_fees(input, &base_fees_wei, reentry_total_wei)?;
+        Ok((base_inputs, rail, base_fees_wei))
+    }
+
     /// Naive reference optimizer evaluating every bid tier without dominance pruning.
     fn optimize_protection_exit_reference(
         input: &ExitOptimizationInput<'_>,
     ) -> Result<ExitOptimizationOutcome, SentinelError> {
         validate_optimization_input(input)?;
-        let (base_inputs, rail, base_fees_wei) = build_base_cost_inputs(input)?;
+        let (base_inputs, rail, base_fees_wei) = build_base_cost_inputs_for_test(input)?;
         let price_num = input.native_price.native_price_base_num.into_limbs();
         let price_den = input.native_price.native_price_base_den.into_limbs();
         let tips_supported = input.fee_env.supports_priority_tips();
@@ -1418,5 +1900,179 @@ policy "protect" "test_shield" {
                 .diag_code(),
             hpm_domain::DiagCode::E9101
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity coverage across u128 fast path, non-1e18 quotes, ties, and boundaries"
+    )]
+    fn u128_fast_path_matches_reference_across_descending_suppress_custom_den_and_boundaries() {
+        let policy = base_policy();
+        let eth_env = ChainFeeEnvironment::EthereumMainnet {
+            base_fee_wei: 30_000_000_000,
+        };
+        let quote_1e18 = NativePriceQuote::per_eth(U256::from(3_000_000_000u64));
+        let desc_tiers = [
+            BidTierSpec {
+                label: "t7",
+                priority_fee_per_gas_wei: 20_000_000_000,
+                p_incl_bps: 9_950,
+            },
+            BidTierSpec {
+                label: "t6",
+                priority_fee_per_gas_wei: 14_000_000_000,
+                p_incl_bps: 9_850,
+            },
+            BidTierSpec {
+                label: "t5",
+                priority_fee_per_gas_wei: 10_000_000_000,
+                p_incl_bps: 9_700,
+            },
+            BidTierSpec {
+                label: "t4",
+                priority_fee_per_gas_wei: 7_000_000_000,
+                p_incl_bps: 9_500,
+            },
+            BidTierSpec {
+                label: "t3",
+                priority_fee_per_gas_wei: 4_500_000_000,
+                p_incl_bps: 9_200,
+            },
+            BidTierSpec {
+                label: "t2",
+                priority_fee_per_gas_wei: 2_500_000_000,
+                p_incl_bps: 8_900,
+            },
+            BidTierSpec {
+                label: "t1",
+                priority_fee_per_gas_wei: 1_200_000_000,
+                p_incl_bps: 8_500,
+            },
+            BidTierSpec {
+                label: "t0",
+                priority_fee_per_gas_wei: 500_000_000,
+                p_incl_bps: 8_000,
+            },
+        ];
+
+        // 1. Descending 8-tier fire & descending 8-tier uniform suppress.
+        let fire_desc = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier2CanonicalBlock,
+            fee_env: &eth_env,
+            native_price: quote_1e18,
+            v_pre_base: U256::from(500_000_000_000u64),
+            v_post_unprotected_base: U256::from(482_000_000_000u64),
+            c_slippage_base: U256::from(2_100_000_000u64),
+            forgone_yield_base: U256::from(150_000_000u64),
+            exit_gas_limit: 450_000,
+            reentry_gas_limit: 350_000,
+            exit_tx_rlp: &[0xab_u8; 420],
+            p_material_bps: 10_000,
+            l1_bundle_mode: Some(BundleConditioningMode::L1AtomicBackrun),
+            bid_tiers: &desc_tiers,
+        };
+        assert_eq!(
+            optimize_protection_exit(&fire_desc).expect("fast desc fire"),
+            optimize_protection_exit_reference(&fire_desc).expect("ref desc fire")
+        );
+
+        let suppress_desc = ExitOptimizationInput {
+            confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+            v_pre_base: U256::from(200_000_000_000u64),
+            v_post_unprotected_base: U256::from(195_500_000_000u64),
+            c_slippage_base: U256::from(900_000_000u64),
+            forgone_yield_base: U256::from(80_000_000u64),
+            p_material_bps: 5_500,
+            ..fire_desc
+        };
+        assert_eq!(
+            optimize_protection_exit(&suppress_desc).expect("fast desc suppress"),
+            optimize_protection_exit_reference(&suppress_desc).expect("ref desc suppress")
+        );
+
+        // 2. Zero avoidable loss uniform-suppress path.
+        let zero_loss = ExitOptimizationInput {
+            v_post_unprotected_base: fire_desc.v_pre_base,
+            ..fire_desc
+        };
+        assert_eq!(
+            optimize_protection_exit(&zero_loss).expect("fast zero loss"),
+            optimize_protection_exit_reference(&zero_loss).expect("ref zero loss")
+        );
+
+        // 3. Adversarial rounding-tie suppress where earlier index has higher tip but identical
+        //    ceiling `c_bribe_base` and different `SuppressReason` (`I1` vs `I2`).
+        let mut strict_policy = base_policy();
+        strict_policy.economics.catastrophic_override = CatastrophicOverride::Disabled;
+        let tie_suppress_tiers = [
+            BidTierSpec {
+                label: "earlier_low_p_fails_i1",
+                priority_fee_per_gas_wei: 1_000_002,
+                p_incl_bps: 100,
+            },
+            BidTierSpec {
+                label: "later_min_tip_passes_i1_fails_i2",
+                priority_fee_per_gas_wei: 1_000_001,
+                p_incl_bps: 10_000,
+            },
+        ];
+        let tie_suppress = ExitOptimizationInput {
+            policy: &strict_policy,
+            v_pre_base: U256::from(100_000_000_000u64),
+            v_post_unprotected_base: U256::from(60_000_000_000u64),
+            c_slippage_base: U256::from(3_000_000_000u64),
+            forgone_yield_base: U256::ZERO,
+            bid_tiers: &tie_suppress_tiers,
+            ..fire_desc
+        };
+        assert_eq!(
+            optimize_protection_exit(&tie_suppress).expect("fast tie suppress"),
+            optimize_protection_exit_reference(&tie_suppress).expect("ref tie suppress")
+        );
+
+        // 4. Custom non-10^18 native price denominator (`IS_WEI_PER_ETH = false`).
+        let custom_den = ExitOptimizationInput {
+            native_price: NativePriceQuote {
+                native_price_base_num: U256::from(2_500_000_000u64),
+                native_price_base_den: U256::from(777_777_777_777_777_777u64),
+            },
+            ..fire_desc
+        };
+        assert_eq!(
+            optimize_protection_exit(&custom_den).expect("fast custom den"),
+            optimize_protection_exit_reference(&custom_den).expect("ref custom den")
+        );
+
+        // 5. Bounded `policy_fee_ceiling_base` (both binding exact match and exceeded).
+        let mut capped_policy = base_policy();
+        capped_policy.economics.policy_fee_ceiling_base = U256::from(500_000u64);
+        let capped = ExitOptimizationInput {
+            policy: &capped_policy,
+            ..fire_desc
+        };
+        assert_eq!(
+            optimize_protection_exit(&capped).expect("fast capped"),
+            optimize_protection_exit_reference(&capped).expect("ref capped")
+        );
+
+        // 6. `MAX_FAST_V_PRE_U128` boundary and `+ 1` U256 fallback transition.
+        for v_pre in [
+            U256::from(MAX_FAST_V_PRE_U128),
+            U256::from(MAX_FAST_V_PRE_U128).saturating_add(U256::from(1u8)),
+        ] {
+            let boundary = ExitOptimizationInput {
+                v_pre_base: v_pre,
+                v_post_unprotected_base: v_pre >> 1_usize,
+                c_slippage_base: U256::ZERO,
+                forgone_yield_base: U256::ZERO,
+                ..fire_desc
+            };
+            assert_eq!(
+                optimize_protection_exit(&boundary).expect("fast boundary"),
+                optimize_protection_exit_reference(&boundary).expect("ref boundary")
+            );
+        }
     }
 }

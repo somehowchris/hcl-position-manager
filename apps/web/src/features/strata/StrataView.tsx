@@ -234,10 +234,41 @@ export interface StrataViewProps {
   readonly initialResult: ApiResult<PortfolioData> | null;
 }
 
-export function StrataView({ initialResult }: StrataViewProps) {
-  const { locale, t } = usePreferences();
-  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
-  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
+// The virtualizer retains its first options. Give it only the latest row ref
+// and small layout values so it never captures an old portfolio or indexes.
+const useStrataVirtualizer = function useStrataVirtualizer(
+  visibleRows: readonly VisibleRow[],
+  selectedRowIndex: number,
+  isCompact: boolean,
+  isCoarse: boolean,
+  scrollParentRef: React.RefObject<HTMLDivElement | null>,
+) {
+  // TanStack rebuilds all measurements when getItemKey changes, even on selection or scroll.
+  const rows = useRef(visibleRows);
+  rows.current = visibleRows;
+  const getItemKey = useCallback(
+    (index: number) => rows.current[index]?.node.positionId ?? index,
+    [visibleRows],
+  );
+  return useVirtualizer({
+    count: visibleRows.length > VIRTUALIZE_THRESHOLD ? visibleRows.length : 0,
+    getScrollElement: () => scrollParentRef.current,
+    getItemKey,
+    estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
+    rangeExtractor: (range) => {
+      const indexes = defaultRangeExtractor(range);
+      if (selectedRowIndex < 0 || indexes.includes(selectedRowIndex)) return indexes;
+      return [...indexes, selectedRowIndex].sort((a, b) => a - b);
+    },
+    scrollPaddingStart: 36,
+    scrollPaddingEnd: 48,
+    overscan: 8,
+  });
+};
+
+const useStrataModel = function useStrataModel(initialResult: StrataViewProps["initialResult"]) {
+  // Keep the mount-time fetch decision, but let each refresh replace the entire snapshot.
+  const [{ result, shouldFetch }, setPortfolio] = useState(() => reconcileInitialPortfolio(initialResult));
   const hasInitializedTreeRef = useRef(Boolean(result?.ok && result.data.strataTree.length > 0));
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() =>
     result?.ok ? new Set(collectAllExpandableIds(result.data.strataTree)) : new Set(),
@@ -255,32 +286,6 @@ export function StrataView({ initialResult }: StrataViewProps) {
     subscribeCoarsePointer,
     coarsePointerSnapshot,
     serverCoarsePointerSnapshot,
-  );
-
-  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
-    const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
-    if (!canDisplay(fresh, hasQueuedPortfolioInvalidation)) return;
-    setResult(fresh);
-    if (fresh.ok) {
-      if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
-        hasInitializedTreeRef.current = true;
-        setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
-      }
-      setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
-    }
-  }, []);
-  const refresh = useInvalidationRefresh(
-    initialResolved.shouldFetch,
-    subscribePortfolioInvalidation,
-    getPortfolioCacheVersion,
-    read,
-    portfolioCache,
-  );
-
-  const treeControlPrefix = useId();
-  const treeControlId = useCallback(
-    (id: string) => `${treeControlPrefix}-${encodeURIComponent(id)}`,
-    [treeControlPrefix],
   );
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
@@ -320,25 +325,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const selectedRowIndex = selectedNode ? (rowIndexById.get(selectedNode.positionId) ?? -1) : -1;
   const shouldVirtualize = visibleRows.length > VIRTUALIZE_THRESHOLD;
 
-  // TanStack rebuilds all measurements when getItemKey changes, even on selection or scroll.
-  const getItemKey = useCallback(
-    (index: number) => visibleRows[index]?.node.positionId ?? index,
-    [visibleRows],
+  const rowVirtualizer = useStrataVirtualizer(
+    visibleRows, selectedRowIndex, isCompact, isCoarse, scrollParentRef,
   );
-  const rowVirtualizer = useVirtualizer({
-    count: shouldVirtualize ? visibleRows.length : 0,
-    getScrollElement: () => scrollParentRef.current,
-    getItemKey,
-    estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
-    rangeExtractor: (range) => {
-      const indexes = defaultRangeExtractor(range);
-      if (selectedRowIndex < 0 || indexes.includes(selectedRowIndex)) return indexes;
-      return [...indexes, selectedRowIndex].sort((a, b) => a - b);
-    },
-    scrollPaddingStart: 36,
-    scrollPaddingEnd: 48,
-    overscan: 8,
-  });
 
   useEffect(() => {
     if (!shouldVirtualize) return;
@@ -349,6 +338,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
       rowVirtualizer.measureElement(rowEl);
     }
   }, [isCompact, isCoarse, shouldVirtualize, rowVirtualizer]);
+
+  // Read even the empty range. Otherwise the virtualizer can keep its last
+  // key and range callbacks (and the previous large tree) after switching
+  // to a small, empty, or offline view.
+  const virtualItems = rowVirtualizer.getVirtualItems();
 
   // Keep refs to mutable lookup tables so row callbacks stay referentially stable for React.memo.
   const stateRef = useRef({
@@ -370,17 +364,55 @@ export function StrataView({ initialResult }: StrataViewProps) {
     shouldVirtualize,
   };
 
+  return {
+    result, shouldFetch, setPortfolio, hasInitializedTreeRef, setExpandedIds, setSelectedId,
+    tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
+    stateRef, scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
+  };
+};
+
+// Long-lived callbacks share a lexical environment. Keep only the current refs
+// and setters in it so the tree cached at mount can be collected after refresh.
+const useStrataControls = function useStrataControls({
+  shouldFetch, setPortfolio, hasInitializedTreeRef, setExpandedIds, setSelectedId, stateRef, rowVirtualizer,
+}: ReturnType<typeof useStrataModel>) {
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
+    const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
+    if (!canDisplay(fresh, hasQueuedPortfolioInvalidation)) return;
+    setPortfolio((state) => state.result === fresh ? state : { ...state, result: fresh });
+    if (fresh.ok) {
+      if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
+        hasInitializedTreeRef.current = true;
+        setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
+      }
+      setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
+    }
+  }, [hasInitializedTreeRef, setExpandedIds, setPortfolio, setSelectedId]);
+  const refresh = useInvalidationRefresh(
+    shouldFetch,
+    subscribePortfolioInvalidation,
+    getPortfolioCacheVersion,
+    read,
+    portfolioCache,
+  );
+
+  const treeControlPrefix = useId();
+  const treeControlId = useCallback(
+    (id: string) => `${treeControlPrefix}-${encodeURIComponent(id)}`,
+    [treeControlPrefix],
+  );
+
   const changeExpansion = useCallback((next: ReadonlySet<string>) => {
     const cur = stateRef.current;
     setExpandedIds(next);
     setSelectedId(
       visibleSelectionFromIndex(cur.tree, cur.treeIndex, cur.selectedNodeId, next)?.positionId ?? null,
     );
-  }, []);
+  }, [stateRef, setExpandedIds, setSelectedId]);
 
   const handleSelectRow = useCallback((positionId: string) => {
     setSelectedId(positionId);
-  }, []);
+  }, [setSelectedId]);
 
   const handleToggleExpand = useCallback(
     (id: string) => {
@@ -389,7 +421,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
       else next.add(id);
       changeExpansion(next);
     },
-    [changeExpansion],
+    [changeExpansion, stateRef],
   );
 
   const focusInspector = useCallback(() => {
@@ -412,7 +444,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
         el?.focus({ preventScroll: true });
       });
     },
-    [rowVirtualizer, treeControlId],
+    [rowVirtualizer, treeControlId, stateRef, setSelectedId],
   );
 
   const followClaimPath = useCallback(
@@ -435,7 +467,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
         });
       }
     },
-    [rowVirtualizer, treeControlId],
+    [rowVirtualizer, treeControlId, stateRef, setSelectedId],
   );
 
   const onTreeKeyDown = useCallback(
@@ -505,8 +537,26 @@ export function StrataView({ initialResult }: StrataViewProps) {
           return;
       }
     },
-    [changeExpansion, scrollAndFocusRow],
+    [changeExpansion, scrollAndFocusRow, stateRef],
   );
+
+  return {
+    refresh, treeControlId, changeExpansion, handleSelectRow, handleToggleExpand, focusInspector,
+    followClaimPath, onTreeKeyDown,
+  };
+};
+
+export function StrataView({ initialResult }: StrataViewProps) {
+  const { locale, t } = usePreferences();
+  const model = useStrataModel(initialResult);
+  const {
+    result, tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
+    scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
+  } = model;
+  const {
+    refresh, treeControlId, changeExpansion, handleSelectRow, handleToggleExpand, focusInspector,
+    followClaimPath, onTreeKeyDown,
+  } = useStrataControls(model);
 
   const selectedOwnsMaturity = selectedNode
     ? (treeIndex.ownsMaturityById.get(selectedNode.positionId) ?? false)
@@ -804,7 +854,6 @@ export function StrataView({ initialResult }: StrataViewProps) {
   };
 
   const renderVirtualizedBody = () => {
-    const virtualItems = rowVirtualizer.getVirtualItems();
     const totalSize = rowVirtualizer.getTotalSize();
     const nodes: React.ReactNode[] = [];
     let prevEnd = 0;

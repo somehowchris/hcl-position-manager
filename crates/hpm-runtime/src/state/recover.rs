@@ -7,12 +7,14 @@
 //! [`StateStore::mark_final`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, EarmarkKey, PolicyId, RunId};
 use hpm_execution_ir::model::{
     ApplyRun, BindingRecord, Finality, PendingState, RunState, SpendDestination,
 };
+use parking_lot::Mutex;
 use redb::{ReadableTable, Table as RedbTable};
 
 use super::codec::{
@@ -30,11 +32,55 @@ use super::store::{
     unsettled_binding_block_prefix,
 };
 use super::tables::{
-    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
-    IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING, IDX_LANDED_PENDING_BY_BLOCK, IDX_UNSETTLED_BINDINGS,
-    META, PENDING, RUNS,
+    ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS,
+    IDX_EARMARKS_BY_BLOCK, IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING, IDX_LANDED_PENDING_BY_BLOCK,
+    IDX_UNSETTLED_BINDINGS, META, PENDING, RUNS,
 };
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
+
+/// Highest safe head scanned without work for each chain, tagged by commit.
+/// Readers never hold the map lock during storage I/O. Writers do not take it.
+#[derive(Debug, Default)]
+pub(super) struct FinalityChecks {
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    through: Mutex<BTreeMap<Chain, (usize, u64)>>,
+}
+
+impl FinalityChecks {
+    /// Commits start in redb writer order. Saturation disables reuse permanently.
+    pub(super) fn begin_commit(&self) -> usize {
+        self.started
+            .update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(1))
+            .saturating_add(1)
+    }
+
+    /// A newer writer can already have committed before its predecessor returns.
+    pub(super) fn finish_commit(&self, generation: usize) {
+        self.finished.fetch_max(generation, Ordering::Release);
+    }
+
+    fn current(&self, generation: usize) -> bool {
+        generation != usize::MAX && self.started.load(Ordering::Acquire) == generation
+    }
+
+    fn covers(&self, generation: usize, chain: Chain, head: u64) -> bool {
+        self.current(generation)
+            && self.through.try_lock().is_some_and(|through| {
+                through
+                    .get(&chain)
+                    .is_some_and(|&(seen, block)| seen == generation && head <= block)
+            })
+    }
+
+    fn remember(&self, generation: usize, chain: Chain, head: u64) {
+        if let Some(mut through) = self.through.try_lock()
+            && self.current(generation)
+        {
+            through.insert(chain, (generation, head));
+        }
+    }
+}
 
 impl StateStore {
     /// `(chain, block hash, block number)` of every record whose block may still be
@@ -49,6 +95,10 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn unsettled_sources(&self) -> Result<Vec<(Chain, B256, u64)>, StateError> {
+        use std::ops::Bound::{Excluded, Included};
+
+        const PREFIX_LEN: usize = ACTIVE_EARMARK_BLOCK_KEY_LEN - EARMARK_KEY_LEN;
+
         self.read(|txn| {
             let meta = txn.open_table(META)?;
             let mut finals = BTreeMap::new();
@@ -61,6 +111,14 @@ impl StateStore {
                 |chain: Chain, number: u64| finals.get(&chain).is_none_or(|&safe| number > safe);
 
             let mut sources = Vec::new();
+            // One receipt can produce many rows under the same block prefix.
+            // Coalesce adjacent equal triples before growing the result. Keep the
+            // final sort and dedup for overlaps between indexes and other repeats.
+            let mut record_source = |source| {
+                if sources.last() != Some(&source) {
+                    sources.push(source);
+                }
+            };
             let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
             for entry in unsettled_bindings.iter()? {
                 let (idx_key, block) = entry?;
@@ -68,7 +126,7 @@ impl StateStore {
                 if let Some((chain, block_hash, _)) = parse_unsettled_binding_key(idx_key.value())
                     && is_unsettled(chain, block_number)
                 {
-                    sources.push((chain, block_hash, block_number));
+                    record_source((chain, block_hash, block_number));
                 }
             }
 
@@ -87,20 +145,47 @@ impl StateStore {
                     if let Some((c, block_hash, block_number)) =
                         parse_landed_pending_by_block_key(idx_key.value())
                     {
-                        sources.push((c, block_hash, block_number));
+                        record_source((c, block_hash, block_number));
                     }
                 }
                 let (e_first, e_last) = active_earmark_above_bounds(chain, min_block);
-                for entry in active_earmarks.range(&e_first..=&e_last)? {
+                let mut rows = active_earmarks.range(&e_first..=&e_last)?;
+                let mut previous = None;
+                let mut count = 0_u8;
+                let mut dense = false;
+                while let Some(entry) = rows.next() {
                     let (idx_key, _) = entry?;
+                    // The entire source is in the (chain, block, hash) prefix. A
+                    // single receipt can fill many pages with identical sources.
+                    // Walk short runs in place and seek past the rest of long runs.
+                    let prefix = idx_key.value().first_chunk::<PREFIX_LEN>();
+                    if previous.as_ref() == prefix {
+                        count = count.saturating_add(1);
+                        // After seeing a long run, seek earlier once, then
+                        // sample again. At exactly 48 keys per block the
+                        // earlier seek still skips 32 rows every other block.
+                        if count == 48 || (dense && count == 16) {
+                            dense = count == 48;
+                            let mut last = *idx_key.value();
+                            if let Some(suffix) = last.last_chunk_mut::<EARMARK_KEY_LEN>() {
+                                suffix.fill(0xff);
+                                rows =
+                                    active_earmarks.range((Excluded(&last), Included(&e_last)))?;
+                            }
+                        }
+                        continue;
+                    }
+                    previous = prefix.copied();
+                    count = 1;
                     if let Some((c, block_hash, block_number)) =
                         parse_active_earmark_block_key(idx_key.value())
                     {
-                        sources.push((c, block_hash, block_number));
+                        record_source((c, block_hash, block_number));
                     }
                 }
             }
-            sources.sort_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
+            sources
+                .sort_unstable_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
             sources.dedup();
             Ok(sources)
         })
@@ -285,6 +370,10 @@ impl StateStore {
     /// `redb` write transaction (and synchronous `fsync`) when `final:<chain>` is already at or
     /// above `safe_block` and zero unsettled bindings on `chain` settle at or below `safe_block`.
     fn mark_final_has_work(&self, chain: Chain, safe_block: u64) -> Result<bool, StateError> {
+        // Bracket the redb snapshot. A commit in progress or a changed generation
+        // forces the original scan, as does contention for the reader cache.
+        let checks = &self.finality_checks;
+        let generation = checks.finished.load(Ordering::Acquire);
         self.read(|txn| {
             let meta = txn.open_table(META)?;
             let Some(existing) = final_entry(&meta, chain)? else {
@@ -294,6 +383,9 @@ impl StateStore {
                 return Ok(true);
             }
             let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            if checks.covers(generation, chain, safe_block) {
+                return Ok(false);
+            }
             let prefix = chain_prefix(chain);
             for entry in unsettled_bindings.range(prefix.as_slice()..)? {
                 let (idx_key, block) = entry?;
@@ -306,6 +398,7 @@ impl StateStore {
                     return Ok(true);
                 }
             }
+            checks.remember(generation, chain, safe_block);
             Ok(false)
         })
     }
@@ -879,6 +972,204 @@ mod mark_final_tests {
             .expect("digest read")
     }
 
+    #[derive(Debug)]
+    struct FailSync {
+        inner: redb::backends::FileBackend,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl redb::StorageBackend for FailSync {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.inner.set_len(len)
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.inner.write(offset, data)
+        }
+
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.inner.sync_data()?;
+            // A commit can reach storage even if its caller receives an I/O error.
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected sync failure").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finality_scan_invalidates_before_failed_commit_and_reopens_cleanly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let file = std::fs::File::create_new(&path).expect("new fixture");
+        let armed = Arc::new(AtomicBool::new(false));
+        let db = redb::Database::builder()
+            .create_with_backend(FailSync {
+                inner: redb::backends::FileBackend::new(file),
+                armed: Arc::clone(&armed),
+            })
+            .expect("fault backend");
+        let store = StateStore::open_database(db).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        assert!(!store.mark_final_has_work(chain, 100).expect("warm"));
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        assert!(checks.covers(before, chain, 100));
+
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        armed.store(true, Ordering::SeqCst);
+        let failure = store.import_binding(&late).expect_err("commit failed");
+        assert!(
+            matches!(failure, StateError::Storage(redb::Error::Io(ref e))
+            if e.to_string() == "injected sync failure"),
+            "{failure}"
+        );
+        assert!(!armed.load(Ordering::SeqCst));
+        assert_eq!(checks.finished.load(Ordering::Acquire), before);
+        checks.remember(before, chain, 100);
+        assert!(!checks.covers(before, chain, 100));
+        // redb still serves its old in-memory snapshot after this error.
+        // Scanning that snapshot must not make the old result reusable.
+        assert!(!store.mark_final_has_work(chain, 100).expect("old snapshot"));
+        assert!(!checks.covers(before, chain, 100));
+        drop(store);
+
+        let store = StateStore::open(&path).expect("recover");
+        assert!(
+            store
+                .mark_final_has_work(chain, 100)
+                .expect("recovered import")
+        );
+        store.mark_final(chain, 100).expect("finalize");
+        assert_eq!(
+            store
+                .snapshot(chain, late.holder)
+                .expect("snapshot")
+                .bindings
+                .get(&late.address)
+                .map(|row| row.finality),
+            Some(Finality::Final)
+        );
+        store.verify_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn finality_scan_rejects_stale_results_and_saturated_generations() {
+        use super::{FinalityChecks, Ordering};
+
+        let checks = FinalityChecks::default();
+        let chain = Chain::Base;
+        checks.remember(0, chain, 100);
+        assert!(checks.covers(0, chain, 99));
+        assert!(!checks.covers(0, chain, 101));
+        assert!(!checks.covers(0, Chain::ArbitrumOne, 99));
+
+        let first = checks.begin_commit();
+        assert!(!checks.covers(0, chain, 100));
+        let second = checks.begin_commit();
+        checks.finish_commit(second);
+        checks.remember(second, chain, 80);
+        // The first writer returns late, followed by a reader of its old snapshot.
+        checks.finish_commit(first);
+        checks.remember(0, chain, 100);
+        assert_eq!(checks.finished.load(Ordering::Acquire), second);
+        assert!(checks.covers(second, chain, 80));
+        assert!(!checks.covers(second, chain, 81));
+
+        checks.started.store(usize::MAX - 1, Ordering::Release);
+        for _ in 0..2 {
+            let last = checks.begin_commit();
+            assert_eq!(last, usize::MAX);
+            checks.finish_commit(last);
+            checks.remember(last, chain, 100);
+            assert!(!checks.covers(last, chain, 100));
+        }
+    }
+
+    #[test]
+    fn finality_scan_pinned_before_import_cannot_replace_a_newer_check() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        store
+            .read(|old| {
+                store.import_binding(&late)?;
+                assert!(!store.mark_final_has_work(chain, 79)?);
+                // The pinned reader still sees an empty index and finishes last.
+                assert!(
+                    old.open_table(IDX_UNSETTLED_BINDINGS)?
+                        .iter()?
+                        .next()
+                        .is_none()
+                );
+                checks.remember(before, chain, 100);
+                Ok(())
+            })
+            .expect("overlapping snapshots");
+        assert!(checks.covers(checks.finished.load(Ordering::Acquire), chain, 79));
+        assert!(store.mark_final_has_work(chain, 80).expect("late import"));
+    }
+
+    #[test]
+    fn finality_cache_contention_does_not_block_import_or_hide_a_late_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, u64::MAX).expect("set head");
+        store.mark_final(chain, u64::MAX).expect("check head");
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        {
+            let checks = store.finality_checks.through.lock();
+            assert!(checks.contains_key(&chain));
+            store.import_binding(&late).expect("import while busy");
+            assert!(store.mark_final_has_work(chain, 80).expect("busy"));
+        }
+        store.mark_final(chain, 80).expect("finalize late import");
+        let snapshot = store.snapshot(chain, late.holder).expect("snapshot");
+        assert_eq!(
+            snapshot.bindings.get(&late.address).map(|row| row.finality),
+            Some(Finality::Final)
+        );
+    }
+
     #[test]
     fn mark_final_noop_fast_path_preserves_initial_zero_late_bindings_and_corrupt_errors() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -962,5 +1253,70 @@ mod mark_final_tests {
             store.mark_final(Chain::Base, 100),
             Err(StateError::Corrupt { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod active_source_tests {
+    use alloy_primitives::B256;
+    use hpm_domain::{Chain, EarmarkKey};
+
+    use super::super::store::active_earmark_block_key;
+    use super::{IDX_ACTIVE_EARMARK_BLOCKS, StateStore};
+
+    #[test]
+    fn dense_earmark_scan_preserves_neighboring_hashes_heights_and_chains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let store = StateStore::open(&path).expect("open");
+        let lo = B256::ZERO;
+        let next = B256::with_last_byte(1);
+        let hi = B256::repeat_byte(0xff);
+        let expected = [
+            (Chain::EthereumMainnet, hi, 0),
+            (Chain::Base, lo, 9),
+            (Chain::Base, next, 9),
+            (Chain::Base, hi, 9),
+            (Chain::Base, lo, 10),
+            (Chain::Base, hi, u64::MAX),
+        ];
+        // Populate just this index so a matching pending row cannot mask a missing source.
+        store
+            .write(|txn| {
+                let mut table = txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?;
+                for ((chain, hash, block), width) in
+                    expected.into_iter().zip([48, 200, 1, 49, 15, 100])
+                {
+                    for log_index in 0..width {
+                        let key = EarmarkKey {
+                            chain,
+                            tx_hash: hash,
+                            log_index,
+                            leg: 0,
+                            part: 0,
+                        };
+                        table.insert(&active_earmark_block_key(chain, block, hash, &key), ())?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("seed active earmarks");
+        drop(store);
+        let store = StateStore::open(&path).expect("reopen");
+        assert_eq!(store.unsettled_sources().expect("all"), expected);
+        store.mark_final(Chain::Base, 9).expect("advance");
+        assert_eq!(
+            store.unsettled_sources().expect("above safe"),
+            [
+                (Chain::EthereumMainnet, hi, 0),
+                (Chain::Base, lo, 10),
+                (Chain::Base, hi, u64::MAX)
+            ]
+        );
+        store.mark_final(Chain::Base, u64::MAX).expect("max");
+        assert_eq!(
+            store.unsettled_sources().expect("other chain"),
+            [(Chain::EthereumMainnet, hi, 0)]
+        );
     }
 }

@@ -117,14 +117,34 @@ export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult
   }
 }
 
+// The active view usually still holds the last result after SSE has evicted
+// the cache. Do not retain it here or skip the revalidation network request.
+let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
+
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
-    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal });
+    const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
+    const validator = canValidate ? portfolioValidator : undefined;
+    const previous = validator?.result.deref();
+    const headers = new Headers();
+    if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
+    if (validator && previous) headers.set("If-None-Match", validator.tag);
+    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal, headers });
+    const live = !res.redirected && res.headers.get("x-hpm-source") === "live";
+    const tag = res.headers.get("etag");
+    if (res.status === 304 && live && previous && tag === validator?.tag) return previous;
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
     const data = normalizePortfolioResponse(body);
-    return { ok: true, source, data };
+    const result = { ok: true, source, data } as const;
+    if (
+      canValidate && res.status === 200 && live && source === "live" &&
+      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag)
+    ) {
+      portfolioValidator = { tag, result: new WeakRef(result) };
+    }
+    return result;
   } catch {
     return networkOfflineResult();
   }
@@ -981,7 +1001,10 @@ export interface HistoryQuery {
   readonly costBasisMethod: CostBasisMethod;
 }
 
-export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiResult<HistoryResponse>> {
+export async function analyzeWalletHistory(
+  params: HistoryQuery,
+  signal?: AbortSignal,
+): Promise<ApiResult<HistoryResponse>> {
   const fromUnix = historyDateUnix(params.fromDate, "start");
   const toUnix = historyDateUnix(params.toDate, "end");
   if (fromUnix === null || toUnix === null || fromUnix > toUnix) {
@@ -1000,6 +1023,7 @@ export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiRes
   try {
     const res = await fetch("/api/hpm/v1/analyze", {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         address: params.address,

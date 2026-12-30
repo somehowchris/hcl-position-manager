@@ -2,7 +2,8 @@
 //! `ProtocolModuleRegistry` loading, and canonical asset/chain parsing.
 
 use std::env;
-use std::fs;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::Arc;
@@ -217,6 +218,290 @@ impl Default for HpmProjectConfig {
     }
 }
 
+impl HpmProjectConfig {
+    /// Parses an `hpm.toml` document with a zero-DOM single-pass fast path for canonical layouts,
+    /// falling back to `toml::from_str` on any non-canonical syntax or validation error so all
+    /// valid TOML and `toml::de::Error` diagnostics stay 100% identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `toml::de::Error` if the TOML syntax or schema is invalid.
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        if let Some(parsed) = try_parse_project_config_fast(raw) {
+            return Ok(parsed);
+        }
+        toml::from_str(raw)
+    }
+}
+
+#[inline]
+const fn is_toml_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+#[inline]
+fn trim_toml_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return "";
+    };
+    if !is_toml_ws(first) && !is_toml_ws(last) {
+        return s;
+    }
+    let Some(start) = bytes.iter().position(|&b| !is_toml_ws(b)) else {
+        return "";
+    };
+    let Some(end) = bytes.iter().rposition(|&b| !is_toml_ws(b)) else {
+        return "";
+    };
+    s.get(start..=end).unwrap_or("")
+}
+
+#[inline]
+fn is_valid_toml_comment(comment: &str) -> bool {
+    comment
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+#[inline]
+fn has_valid_toml_trailing(rest: &str) -> bool {
+    let trimmed = trim_toml_ws(rest);
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.strip_prefix('#').is_some_and(is_valid_toml_comment)
+}
+
+/// Scans a plain TOML basic string `"..."` (without escapes or control bytes) from the start of
+/// `s`, returning `(inner, remainder_after_closing_quote)`.
+#[inline]
+fn scan_plain_basic_str(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            let inner = rest.get(..idx)?;
+            let after = rest.get(idx.saturating_add(1)..)?;
+            return Some((inner, after));
+        }
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return None;
+        }
+    }
+    None
+}
+
+#[inline]
+fn parse_basic_str_line(val: &str) -> Option<&str> {
+    let (inner, after) = scan_plain_basic_str(val)?;
+    has_valid_toml_trailing(after).then_some(inner)
+}
+
+#[inline]
+fn parse_plain_u32_line(val: &str) -> Option<u32> {
+    let bytes = val.as_bytes();
+    let end = bytes
+        .iter()
+        .position(|&b| !b.is_ascii_digit())
+        .unwrap_or(bytes.len());
+    if end == 0 {
+        return None;
+    }
+    let digits = val.get(..end)?;
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    if !has_valid_toml_trailing(val.get(end..)?) {
+        return None;
+    }
+    let mut acc = 0_u32;
+    for &b in digits.as_bytes() {
+        let d = u32::from(b.wrapping_sub(b'0'));
+        acc = acc.checked_mul(10)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+#[inline]
+fn parse_bool_line(val: &str) -> Option<bool> {
+    if let Some(after) = val.strip_prefix("true")
+        && has_valid_toml_trailing(after)
+    {
+        return Some(true);
+    }
+    if let Some(after) = val.strip_prefix("false")
+        && has_valid_toml_trailing(after)
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Yields the next line slice and remaining input; strips a single trailing `\r` ONLY when
+/// terminated by `\n` (standalone `\r` at EOF or mid-line returns `None` to trigger fallback).
+#[inline]
+fn next_toml_line(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let (line, next) = match bytes.iter().position(|&b| b == b'\n') {
+        Some(nl) => {
+            let raw_line = rest.get(..nl)?;
+            let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            (stripped, rest.get(nl.saturating_add(1)..)?)
+        }
+        None => (rest, ""),
+    };
+    if line.as_bytes().contains(&b'\r') {
+        return None;
+    }
+    Some((line, next))
+}
+
+/// Parses a single-line or multi-line TOML string array (`[...]`) starting at `[`, returning the
+/// parsed strings and the remaining unconsumed document after the closing line.
+fn parse_str_array<'a>(first_val: &'a str, mut rest: &'a str) -> Option<(Vec<String>, &'a str)> {
+    let mut cur = first_val.strip_prefix('[')?;
+    let mut items = Vec::with_capacity(4);
+    let mut expect_comma_or_end = false;
+
+    loop {
+        cur = trim_toml_ws(cur);
+        if cur.is_empty() || cur.starts_with('#') {
+            if let Some(comment) = cur.strip_prefix('#')
+                && !is_valid_toml_comment(comment)
+            {
+                return None;
+            }
+            if rest.is_empty() {
+                return None;
+            }
+            let (next_line, next_rest) = next_toml_line(rest)?;
+            cur = next_line;
+            rest = next_rest;
+            continue;
+        }
+        if let Some(after_close) = cur.strip_prefix(']') {
+            return has_valid_toml_trailing(after_close).then_some((items, rest));
+        }
+        if expect_comma_or_end {
+            cur = cur.strip_prefix(',')?;
+            expect_comma_or_end = false;
+            continue;
+        }
+        let (item, after_item) = scan_plain_basic_str(cur)?;
+        items.push(String::from(item));
+        cur = after_item;
+        expect_comma_or_end = true;
+    }
+}
+
+fn try_parse_project_config_fast(raw: &str) -> Option<HpmProjectConfig> {
+    let mut schema_version: Option<&str> = None;
+    let mut erpc_url: Option<&str> = None;
+    let mut chains: Option<Vec<String>> = None;
+    let mut base_currency: Option<&str> = None;
+    let mut default_backend: Option<&str> = None;
+    let mut async_strategy: Option<&str> = None;
+
+    let mut saw_risk = false;
+    let mut in_risk = false;
+    let mut max_slippage_bps: Option<u32> = None;
+    let mut inefficiency_warn_bps: Option<u32> = None;
+    let mut max_net_loss_block_bps: Option<u32> = None;
+    let mut require_verified_codehash: Option<bool> = None;
+
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let (line, next_rest) = next_toml_line(rest)?;
+        rest = next_rest;
+        let trimmed = trim_toml_ws(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            if !is_valid_toml_comment(comment) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(after_open) = trimmed.strip_prefix('[') {
+            let close = after_open.find(']')?;
+            let header = trim_toml_ws(after_open.get(..close)?);
+            let after_close = after_open.get(close.saturating_add(1)..)?;
+            if header != "risk" || !has_valid_toml_trailing(after_close) || saw_risk {
+                return None;
+            }
+            saw_risk = true;
+            in_risk = true;
+            continue;
+        }
+
+        let eq = trimmed.find('=')?;
+        let key = trim_toml_ws(trimmed.get(..eq)?);
+        let val = trim_toml_ws(trimmed.get(eq.saturating_add(1)..)?);
+
+        if in_risk {
+            match key {
+                "max_slippage_bps" if max_slippage_bps.is_none() => {
+                    max_slippage_bps = Some(parse_plain_u32_line(val)?);
+                }
+                "inefficiency_warn_bps" if inefficiency_warn_bps.is_none() => {
+                    inefficiency_warn_bps = Some(parse_plain_u32_line(val)?);
+                }
+                "max_net_loss_block_bps" if max_net_loss_block_bps.is_none() => {
+                    max_net_loss_block_bps = Some(parse_plain_u32_line(val)?);
+                }
+                "require_verified_codehash" if require_verified_codehash.is_none() => {
+                    require_verified_codehash = Some(parse_bool_line(val)?);
+                }
+                _ => return None,
+            }
+        } else {
+            match key {
+                "schema_version" if schema_version.is_none() => {
+                    schema_version = Some(parse_basic_str_line(val)?);
+                }
+                "erpc_url" if erpc_url.is_none() => {
+                    erpc_url = Some(parse_basic_str_line(val)?);
+                }
+                "chains" if chains.is_none() => {
+                    let (parsed_chains, after_arr) = parse_str_array(val, rest)?;
+                    chains = Some(parsed_chains);
+                    rest = after_arr;
+                }
+                "base_currency" if base_currency.is_none() => {
+                    base_currency = Some(parse_basic_str_line(val)?);
+                }
+                "default_backend" if default_backend.is_none() => {
+                    default_backend = Some(parse_basic_str_line(val)?);
+                }
+                "async_strategy" if async_strategy.is_none() => {
+                    async_strategy = Some(parse_basic_str_line(val)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    if !saw_risk {
+        return None;
+    }
+    Some(HpmProjectConfig {
+        schema_version: String::from(schema_version?),
+        erpc_url: String::from(erpc_url?),
+        chains: chains?,
+        base_currency: String::from(base_currency?),
+        default_backend: String::from(default_backend?),
+        async_strategy: String::from(async_strategy?),
+        risk: HpmRiskConfig {
+            max_slippage_bps: max_slippage_bps?,
+            inefficiency_warn_bps: inefficiency_warn_bps?,
+            max_net_loss_block_bps: max_net_loss_block_bps?,
+            require_verified_codehash: require_verified_codehash?,
+        },
+    })
+}
+
 /// Loaded workspace registries (`contracts/manifest.toml` + `protocols/manifest.toml`).
 #[derive(Debug)]
 pub struct WorkspaceRegistries {
@@ -342,11 +627,54 @@ fn has_workspace_manifests(dir: &Path) -> bool {
 ///
 /// Returns [`CliError::Codec`] if the TOML file exists but cannot be parsed.
 pub fn load_project_config(path: &Path) -> Result<HpmProjectConfig, CliError> {
-    if !path.exists() {
-        return Ok(HpmProjectConfig::default());
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HpmProjectConfig::default()),
+        Err(e) => return Err(CliError::io("read hpm.toml", e)),
+    };
+
+    let mut stack = [0_u8; 4096];
+    let mut len = 0_usize;
+    while len < stack.len() {
+        let Some(dst) = stack.get_mut(len..) else {
+            break;
+        };
+        match file.read(dst) {
+            Ok(0) => {
+                let bytes = stack.get(..len).unwrap_or(&[]);
+                let raw = core::str::from_utf8(bytes).map_err(|_| {
+                    CliError::io(
+                        "read hpm.toml",
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stream did not contain valid UTF-8",
+                        ),
+                    )
+                })?;
+                return HpmProjectConfig::from_toml_str(raw).map_err(|e| CliError::Codec {
+                    detail: format!("failed parsing {}: {e}", path.display()),
+                });
+            }
+            Ok(n) => len = len.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(CliError::io("read hpm.toml", e)),
+        }
     }
-    let raw = fs::read_to_string(path).map_err(|e| CliError::io("read hpm.toml", e))?;
-    toml::from_str(&raw).map_err(|e| CliError::Codec {
+
+    let mut buf = Vec::with_capacity(stack.len().saturating_mul(2));
+    buf.extend_from_slice(&stack);
+    file.read_to_end(&mut buf)
+        .map_err(|e| CliError::io("read hpm.toml", e))?;
+    let raw = String::from_utf8(buf).map_err(|_| {
+        CliError::io(
+            "read hpm.toml",
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ),
+        )
+    })?;
+    HpmProjectConfig::from_toml_str(&raw).map_err(|e| CliError::Codec {
         detail: format!("failed parsing {}: {e}", path.display()),
     })
 }
@@ -533,6 +861,8 @@ pub fn parse_var_bindings(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -591,6 +921,173 @@ mod tests {
                 full.contracts.abi_count()
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn from_toml_str_fast_path_and_fallback_match_toml_crate() -> Result<(), String> {
+        let default_cfg = HpmProjectConfig::default();
+        let pretty = toml::to_string_pretty(&default_cfg).map_err(|e| e.to_string())?;
+        let crlf_with_comments = concat!(
+            "# leading comment\r\n",
+            "schema_version = \"1.0.0\" # \"quoted\" comment\r\n",
+            "erpc_url = \"http://127.0.0.1:4000\"\r\n",
+            "chains = [\r\n",
+            "  # chain comment\r\n",
+            "  \"mainnet\",\r\n",
+            "  \"base\", # trailing comma ok\r\n",
+            "] # end array\r\n",
+            "base_currency = \"USDC\"\r\n",
+            "default_backend = \"weiroll\"\r\n",
+            "async_strategy = \"parallel_pre_async\"\r\n",
+            "\r\n",
+            "[risk] # table comment\r\n",
+            "max_slippage_bps = 0\r\n",
+            "inefficiency_warn_bps = 100\r\n",
+            "max_net_loss_block_bps = 250\r\n",
+            "require_verified_codehash = false\r\n",
+        );
+        let inline_empty_chains = "schema_version = \"1.0.0\"\nerpc_url = \"http://localhost:4000\"\nchains = [ ] # empty\nbase_currency = \"ETH\"\ndefault_backend = \"multicall3\"\nasync_strategy = \"sequential_source_first\"\n[risk]\nmax_slippage_bps = 50\ninefficiency_warn_bps = 100\nmax_net_loss_block_bps = 250\nrequire_verified_codehash = true";
+
+        for (label, doc) in [
+            ("pretty", pretty.as_str()),
+            ("crlf_comments", crlf_with_comments),
+            ("inline_empty", inline_empty_chains),
+        ] {
+            let fast = try_parse_project_config_fast(doc)
+                .ok_or_else(|| format!("{label}: expected fast path hit"))?;
+            let via_api = HpmProjectConfig::from_toml_str(doc)
+                .map_err(|e| format!("{label}: from_toml_str failed: {e}"))?;
+            let reference: HpmProjectConfig =
+                toml::from_str(doc).map_err(|e| format!("{label}: toml::from_str failed: {e}"))?;
+            if fast != reference {
+                return Err(format!("{label}: fast path diverged"));
+            }
+            if via_api != reference {
+                return Err(format!("{label}: public api diverged"));
+            }
+        }
+
+        // Valid TOML using fallback syntax (literal strings, underscores, dotted keys, extra key).
+        let fallback_docs = [
+            "schema_version = '1.0.0'\nerpc_url = 'http://127.0.0.1:4000'\nchains = ['base']\nbase_currency = 'USDC'\ndefault_backend = 'weiroll'\nasync_strategy = 'parallel_pre_async'\n[risk]\nmax_slippage_bps = 5_0\ninefficiency_warn_bps = 100\nmax_net_loss_block_bps = 250\nrequire_verified_codehash = true\n",
+            "schema_version = \"1.0.0\"\nerpc_url = \"http://127.0.0.1:4000\"\nchains = [\"base\"]\nbase_currency = \"USDC\"\ndefault_backend = \"weiroll\"\nasync_strategy = \"parallel_pre_async\"\nextra_key = \"ignored\"\nrisk.max_slippage_bps = 50\nrisk.inefficiency_warn_bps = 100\nrisk.max_net_loss_block_bps = 250\nrisk.require_verified_codehash = true\n",
+        ];
+        for (idx, doc) in fallback_docs.iter().enumerate() {
+            if try_parse_project_config_fast(doc).is_some() {
+                return Err(format!("fallback_doc[{idx}] must defer to toml::from_str"));
+            }
+            let via_api = HpmProjectConfig::from_toml_str(doc)
+                .map_err(|e| format!("fallback_doc[{idx}] api failed: {e}"))?;
+            let reference: HpmProjectConfig =
+                toml::from_str(doc).map_err(|e| format!("fallback_doc[{idx}] ref failed: {e}"))?;
+            if via_api != reference {
+                return Err(format!("fallback_doc[{idx}] mismatch"));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn from_toml_str_rejects_malformed_and_adversarial_inputs() {
+        let base = "schema_version = \"1.0.0\"\nerpc_url = \"http://127.0.0.1:4000\"\nchains = [\"mainnet\"]\nbase_currency = \"USDC\"\ndefault_backend = \"weiroll\"\nasync_strategy = \"parallel_pre_async\"\n[risk]\nmax_slippage_bps = 50\ninefficiency_warn_bps = 100\nmax_net_loss_block_bps = 250\nrequire_verified_codehash = true";
+        let trailing_cr = format!("{base}\r");
+        let ctrl_comment = format!("# bad{}\n{base}\n", char::from(0x07));
+        let ctrl_string = base.replace("USDC", &format!("US{}DC", char::from(0x00)));
+        let leading_zero = base.replace("max_slippage_bps = 50", "max_slippage_bps = 050");
+        let u32_overflow = base.replace("max_slippage_bps = 50", "max_slippage_bps = 4294967296");
+        let dup_key = format!("base_currency = \"ETH\"\n{base}\n");
+        let dup_risk = format!("{base}\n[risk]\n");
+        let bad_arr_1 = base.replace("[\"mainnet\"]", "[,]");
+        let bad_arr_2 = base.replace("[\"mainnet\"]", "[\"mainnet\",,]");
+        let bad_arr_3 = base.replace("[\"mainnet\"]", "[\"mainnet\" \"base\"]");
+        let trailing_junk = base.replace("true", "true junk");
+
+        for (label, doc) in [
+            ("trailing_cr", trailing_cr.as_str()),
+            ("ctrl_comment", ctrl_comment.as_str()),
+            ("ctrl_string", ctrl_string.as_str()),
+            ("leading_zero", leading_zero.as_str()),
+            ("u32_overflow", u32_overflow.as_str()),
+            ("dup_key", dup_key.as_str()),
+            ("dup_risk", dup_risk.as_str()),
+            ("bad_arr_1", bad_arr_1.as_str()),
+            ("bad_arr_2", bad_arr_2.as_str()),
+            ("bad_arr_3", bad_arr_3.as_str()),
+            ("trailing_junk", trailing_junk.as_str()),
+        ] {
+            assert!(
+                try_parse_project_config_fast(doc).is_none(),
+                "{label}: fast path must reject malformed input"
+            );
+            assert!(
+                HpmProjectConfig::from_toml_str(doc).is_err(),
+                "{label}: from_toml_str must reject malformed input"
+            );
+            assert!(
+                toml::from_str::<HpmProjectConfig>(doc).is_err(),
+                "{label}: reference toml::from_str expected to reject"
+            );
+        }
+    }
+
+    #[test]
+    fn load_project_config_handles_missing_stack_spill_and_errors() -> Result<(), String> {
+        let dir = env::temp_dir().join(format!("hpm-ws-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        // Missing file returns default without error.
+        let missing = dir.join("does-not-exist.toml");
+        let loaded_missing = load_project_config(&missing).map_err(|e| e.to_string())?;
+        if loaded_missing != HpmProjectConfig::default() {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(String::from("missing file did not return default"));
+        }
+
+        // > 4096-byte valid config exercises the heap spill reader path cleanly.
+        let default_pretty =
+            toml::to_string_pretty(&HpmProjectConfig::default()).map_err(|e| e.to_string())?;
+        let mut large_doc = String::with_capacity(5120);
+        for _ in 0..80 {
+            large_doc.push_str("# padding comment line to exceed the 4096-byte stack buffer\n");
+        }
+        large_doc.push_str(&default_pretty);
+        if large_doc.len() <= 4096 {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(String::from("large_doc must exceed 4096 bytes"));
+        }
+        let large_path = dir.join("large_hpm.toml");
+        fs::write(&large_path, &large_doc).map_err(|e| e.to_string())?;
+        let loaded_large = load_project_config(&large_path).map_err(|e| e.to_string())?;
+        if loaded_large != HpmProjectConfig::default() {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(String::from("large_doc did not decode to default"));
+        }
+
+        // Non-UTF-8 file fails with CliError::Io.
+        let bad_utf8_path = dir.join("bad_utf8.toml");
+        fs::write(&bad_utf8_path, [0xff_u8, 0xfe_u8, 0xfd_u8]).map_err(|e| e.to_string())?;
+        if !matches!(
+            load_project_config(&bad_utf8_path),
+            Err(CliError::Io { .. })
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(String::from("invalid UTF-8 must return CliError::Io"));
+        }
+
+        // Malformed TOML fails with CliError::Codec.
+        let bad_toml_path = dir.join("bad_toml.toml");
+        fs::write(&bad_toml_path, "schema_version = [unclosed").map_err(|e| e.to_string())?;
+        if !matches!(
+            load_project_config(&bad_toml_path),
+            Err(CliError::Codec { .. })
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(String::from("malformed TOML must return CliError::Codec"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

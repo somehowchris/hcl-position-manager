@@ -489,6 +489,25 @@ pub fn resync_required_event(
     })
 }
 
+/// A reconnect cursor beyond the head cannot belong to this event sequence.
+pub(crate) fn reset_cursor_event(seq: u64, timestamp_unix_ms: u64) -> StreamEventEnvelope {
+    with_pre_serialized_json(StreamEventEnvelope {
+        schema_version: String::from(SCHEMA_VERSION),
+        seq,
+        event: String::from("stream.resync_required"),
+        timestamp_unix_ms,
+        plan_id: None,
+        run_id: None,
+        session_key: None,
+        data: serde_json::json!({
+            "reason": "last_event_id_ahead_of_head",
+            "action": "invalidate_queries_and_resync"
+        }),
+        serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
+        sse_frame: Bytes::new(),
+    })
+}
+
 /// Builds a canonical `heartbeat` keepalive event envelope (`SPEC-09 §4.5`).
 #[must_use]
 pub fn heartbeat_event(latest_seq: u64, timestamp_unix_ms: u64) -> StreamEventEnvelope {
