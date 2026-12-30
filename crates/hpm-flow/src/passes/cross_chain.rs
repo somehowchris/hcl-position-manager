@@ -1393,18 +1393,30 @@ impl NodeBoundaries {
                 let Some(words) = bits.get(base..base.saturating_add(*words_per_node)) else {
                     return;
                 };
+                // Both the palette and every word are visited in ascending ID order.
+                // Advance through the original sorted prefix only once, even if
+                // this vertex needs a subset of all destinations' receipts.
+                let sorted = dst.is_sorted();
+                let mut cursor = 0;
                 for (w_idx, &raw_word) in words.iter().enumerate() {
                     let mut word = raw_word;
                     let word_bit_base = w_idx.saturating_mul(64);
                     while word != 0 {
                         let tz = usize::try_from(word.trailing_zeros()).unwrap_or(usize::MAX);
                         let bit = word_bit_base.saturating_add(tz);
-                        if let Some(&b_id) = palette.get(bit)
-                            && !dst
-                                .get(..orig_len)
-                                .is_some_and(|existing| existing.contains(&b_id))
-                        {
-                            dst.push(b_id);
+                        if let Some(&b_id) = palette.get(bit) {
+                            let original = dst.get(..orig_len).unwrap_or_default();
+                            let present = if sorted {
+                                while original.get(cursor).is_some_and(|&id| id < b_id) {
+                                    cursor += 1;
+                                }
+                                original.get(cursor) == Some(&b_id)
+                            } else {
+                                original.contains(&b_id)
+                            };
+                            if !present {
+                                dst.push(b_id);
+                            }
                         }
                         word &= word.wrapping_sub(1);
                     }
@@ -1650,12 +1662,22 @@ fn propagate_bridge_depths(
         let words_per_node = palette.len().div_ceil(64);
         let total_words = n.saturating_mul(words_per_node);
         let mut bits = vec![0u64; total_words];
-        for vertex in arena.vertices() {
-            if !vertex.required_boundaries.is_empty()
+        let mut previous = &[][..];
+        let mut aligned = true;
+        for (slot, vertex) in arena.vertices().iter().enumerate() {
+            let ids = vertex.required_boundaries.as_slice();
+            aligned &= usize::try_from(vertex.idx.0) == Ok(slot);
+            if !ids.is_empty()
                 && let Ok(i) = usize::try_from(vertex.idx.0)
                 && let Some(base) = i.checked_mul(words_per_node)
             {
-                for &b in &vertex.required_boundaries {
+                // Before propagation an equal requirement list seeds an equal row.
+                // Only copy dense rows with unique, consecutive arena indices.
+                if aligned && ids.len() >= words_per_node && ids == previous {
+                    bits.copy_within(base.saturating_sub(words_per_node)..base, base);
+                    continue;
+                }
+                for &b in ids {
                     if let Some((word_off, mask)) = boundary_word_and_bit(&palette, b)
                         && let Some(slot) = bits.get_mut(base.saturating_add(word_off))
                     {
@@ -1663,6 +1685,7 @@ fn propagate_bridge_depths(
                     }
                 }
             }
+            previous = ids;
         }
         let mut produced_bit: Vec<Option<(usize, u64)>> = vec![None; n];
         for bridge in active_bridges {
@@ -3973,6 +3996,58 @@ fn update_bridge_residual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_boundary_lists_preserve_original_order_duplicates_and_gaps() {
+        let masks = NodeBoundaries::MultiWord {
+            palette: (0..130).map(BoundaryId).collect(),
+            words_per_node: 3,
+            bits: vec![1 | (1 << 63), 3, 2],
+        };
+        for ids in [[2, 63, 63, 65, 128], [128, 63, 2, 65, 63]] {
+            let mut required = SmallVec::from_slice(&ids.map(BoundaryId));
+            masks.extend_vertex_required(0, &mut required);
+            let mut expected = ids.map(BoundaryId).to_vec();
+            expected.extend([0, 64, 129].map(BoundaryId));
+            assert_eq!(required.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_partial_rows_seed_independent_masks_before_propagation() {
+        let palette: BTreeSet<_> = (0..130).map(BoundaryId).collect();
+        let mut arena = FlowDagArena::new();
+        let repeated = [3, 65, 129].map(BoundaryId);
+        for ids in [&[BoundaryId(7)][..], &repeated, &repeated, &[], &repeated] {
+            let mut v = test_vertex("member".to_owned(), FlowNodeKind::Deposit, Chain::Base);
+            v.required_boundaries.extend_from_slice(ids);
+            arena.push_vertex(v).expect("vertex");
+        }
+        let mut edges = vec![SmallVec::new(); 5];
+        edges
+            .first_mut()
+            .expect("source")
+            .push((1, DependencyKind::TokenFlow));
+        let topo = [0, 1, 2, 3, 4].map(GraphIdx);
+        let bounds = propagate_bridge_depths(&arena, &topo, &edges, &[], &palette, &mut [0; 5]);
+        let row = |i| {
+            let mut dst = SmallVec::new();
+            bounds.extend_vertex_required(i, &mut dst);
+            dst
+        };
+        assert_eq!(row(1).as_slice(), [3, 7, 65, 129].map(BoundaryId));
+        assert_eq!(row(2).as_slice(), repeated);
+        assert!(row(3).is_empty(), "empty row must stay empty");
+        assert_eq!(row(4).as_slice(), repeated);
+
+        // A caller can change indices via vertices_mut. Seeding must then union
+        // duplicate rows and must never copy their extra IDs to an unrelated row.
+        arena.vertices_mut().first_mut().expect("source").idx = GraphIdx(1);
+        let bounds = propagate_bridge_depths(&arena, &[], &[], &[], &palette, &mut [0; 5]);
+        let mut dst = SmallVec::new();
+        bounds.extend_vertex_required(2, &mut dst);
+        assert_eq!(dst.as_slice(), repeated);
+    }
 
     #[test]
     fn repeated_boundaries_keep_producer_ids_and_partial_requirements() {
