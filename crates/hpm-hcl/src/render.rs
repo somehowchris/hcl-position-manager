@@ -441,6 +441,10 @@ fn is_wrap_identity_ascii(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.len() <= max_len && !s.ends_with(' ') && is_printable_ascii(s)
 }
 
+fn fast_label_text(message: &str) -> bool {
+    message.len() <= FAST_MAX_LABEL_LEN && is_printable_ascii(message)
+}
+
 fn help_is_fast_safe(diag: &Diagnostic) -> bool {
     if let Some(help) = &diag.help {
         if help.is_empty() {
@@ -618,7 +622,7 @@ fn plan_fast_snippet<'a>(
             _ => return None,
         },
     };
-    if lbl_msg.len() > FAST_MAX_LABEL_LEN || !is_printable_ascii(lbl_msg) {
+    if !fast_label_text(lbl_msg) {
         return None;
     }
 
@@ -757,7 +761,8 @@ fn try_render_fast_snippet(
         return false;
     };
     let saved_len = out.len();
-    emit_fast_snippet_body(out, diag, &plan);
+    write_fast_header(out, diag, &plan.glyphs);
+    emit_fast_snippet_body(out, &plan);
     match plan.help_mode {
         FastHelpMode::InlineAscii => {
             write_fast_help_lines(out, diag, plan.glyphs);
@@ -821,15 +826,7 @@ fn write_numbered_source_line(
     out.push('\n');
 }
 
-fn emit_fast_snippet_body(out: &mut String, diag: &Diagnostic, plan: &FastSnippetPlan<'_>) {
-    let glyphs = plan.glyphs;
-    let line_no = plan.line_no;
-    let col1 = plan.col0.saturating_add(1);
-    let max_shown_line = plan
-        .last_line_no
-        .saturating_add(usize::from(plan.after_line.is_some()));
-    let lineno_w = decimal_digits(max_shown_line);
-
+fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
     // Header: `<sev_prefix><code><sev_suffix>\n\n  <sev_prefix><sev_icon><sev_suffix> <message>\n`
     let _ = writeln!(
         out,
@@ -843,6 +840,16 @@ fn emit_fast_snippet_body(out: &mut String, diag: &Diagnostic, plan: &FastSnippe
         "  {}{}{} {}",
         glyphs.sev_prefix, glyphs.sev_icon, glyphs.sev_suffix, diag.message
     );
+}
+
+fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
+    let glyphs = plan.glyphs;
+    let line_no = plan.line_no;
+    let col1 = plan.col0.saturating_add(1);
+    let max_shown_line = plan
+        .last_line_no
+        .saturating_add(usize::from(plan.after_line.is_some()));
+    let lineno_w = decimal_digits(max_shown_line);
 
     // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
     push_spaces(out, lineno_w.saturating_add(2));
