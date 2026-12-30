@@ -4542,7 +4542,13 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
     }
     if let Some(CheckedLogScript::DensityShift { dense_first }) = state.checked_logs {
         let mut response = reply_batch_fault_item(state, item);
-        let height = parse_hex_u64(item.pointer("/params/0").unwrap().as_str().unwrap()).unwrap();
+        let Some(height) = item
+            .pointer("/params/0")
+            .and_then(Value::as_str)
+            .and_then(|number| parse_hex_u64(number).ok())
+        else {
+            return rpc_error(id, -32602, "invalid density probe height");
+        };
         if (height < 124) == dense_first {
             let hashes = vec![json!(B256::repeat_byte(0x78)); 3_000];
             set_block_field(&mut response, "transactions", Value::Array(hashes));
