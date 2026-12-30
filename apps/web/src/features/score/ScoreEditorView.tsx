@@ -16,6 +16,8 @@
  * - Live Compile -> Plan DAG -> Simulate REVM; simulation unlocks "Open in Review Desk".
  */
 
+import type { Text } from "@codemirror/state";
+import type { ViewUpdate } from "@codemirror/view";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -31,6 +33,7 @@ import {
   buildProtocolModuleSearchIndex,
   filterProtocolModules,
   findFocusLine,
+  updatedFocusLine,
 } from "@/features/score/scoreEditorHelpers";
 import type {
   DefinitionLocationDto,
@@ -288,6 +291,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   const hasDraftRef = useRef(false);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const latestDocGetterRef = useRef<() => string>(() => externalDoc.text);
+  const checkedFocus = useRef<{ doc: Text; line: number | null } | null>(null);
   const focusIdRef = useRef<string | null>(focusId);
   focusIdRef.current = focusId;
   const starterHclRef = useRef<string>(externalDoc.text);
@@ -355,6 +359,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   }, []);
 
   const applyExternalSource = useCallback((next: string, markDraft: boolean) => {
+    checkedFocus.current = null;
     latestDocGetterRef.current = () => next;
     setExternalDoc((prev) => ({ text: next, version: prev.version + 1 }));
     setIsDirtyDraft(next !== starterHclRef.current);
@@ -373,7 +378,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     applyExternalSource(next, true);
   }, [invalidateChecks, applyExternalSource]);
 
-  const handleEditorEdit = useCallback((getValue: () => string, docLength: number) => {
+  const handleEditorEdit = useCallback((getValue: () => string, docLength: number, update: ViewUpdate) => {
     latestDocGetterRef.current = getValue;
     invalidateChecks();
     hasDraftRef.current = true;
@@ -387,9 +392,18 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
       setIsDirtyDraft((prev) => (prev === dirty ? prev : dirty));
     }
     const activeFocusId = focusIdRef.current;
-    if (activeFocusId !== null) {
-      const nextLine = findFocusLine(getValue(), activeFocusId);
-      setFocusLine((prev) => (prev === nextLine ? prev : nextLine));
+    if (activeFocusId === null) {
+      checkedFocus.current = null;
+    } else {
+      // External source strings may use different line endings from the editor.
+      // Only reuse a result verified against this exact CodeMirror document.
+      const prev = checkedFocus.current;
+      const updated = prev?.doc === update.startState.doc
+        ? updatedFocusLine(update, activeFocusId, prev.line)
+        : undefined;
+      const line = updated === undefined ? findFocusLine(getValue(), activeFocusId) : updated;
+      checkedFocus.current = { doc: update.state.doc, line };
+      if (line !== prev?.line) setFocusLine(line);
     }
   }, [invalidateChecks]);
 

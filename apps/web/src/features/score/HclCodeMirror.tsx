@@ -541,7 +541,7 @@ export interface HclCodeMirrorProps {
    * the CodeMirror `Text` rope via `doc.toString()`. Call `getValue()` only when
    * the string is actually needed (e.g. debounced persistence, compile, or deep-link).
    */
-  readonly onEdit?: (getValue: () => string, docLength: number) => void;
+  readonly onEdit?: (getValue: () => string, docLength: number, update: ViewUpdate) => void;
   /**
    * Optional monotonic version for external `value` updates. When provided, `value`
    * is pushed into CodeMirror only when `externalVersion` changes, avoiding parent
@@ -665,7 +665,7 @@ export const HclCodeMirror = React.memo(function HclCodeMirror({
               return cachedText;
             };
             if (onEditRef.current) {
-              onEditRef.current(getValue, doc.length);
+              onEditRef.current(getValue, doc.length, update);
             }
             if (onChangeRef.current) {
               onChangeRef.current(getValue());
