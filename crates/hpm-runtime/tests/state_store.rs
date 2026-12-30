@@ -3217,6 +3217,56 @@ fn state_store_drop_reorged_restores_a_destroyed_binding() {
 }
 
 #[test]
+fn state_store_repeated_block_sources_keep_forks_and_chain_boundaries() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = run_id(0xa1);
+    let number = PLAN_BLOCK + 1;
+    let marks = (0..128)
+        .map(|i| earmark(earmark_key_of(run, 0, i, 0), "compound", number, 100))
+        .collect();
+    harvest(&store, run, HOLDER, number, marks);
+    let hash = block_hash(number);
+    let fork = B256::repeat_byte(0xaa);
+    for (name, chain, block_hash) in [
+        ("first", Chain::Base, hash),
+        ("second", Chain::Base, hash),
+        ("fork", Chain::Base, fork),
+        ("other", Chain::Optimism, hash),
+    ] {
+        let mut rec = binding(
+            name,
+            HOLDER,
+            BindingOrigin::Imported { block: number },
+            Finality::Settled {
+                block: number,
+                block_hash,
+            },
+        );
+        rec.chain = chain;
+        store.import_binding(&rec).expect("imported");
+    }
+    let sources = store.unsettled_sources().expect("sources");
+    assert_eq!(
+        sources,
+        vec![
+            (Chain::Optimism, hash, number),
+            (Chain::Base, hash.min(fork), number),
+            (Chain::Base, hash.max(fork), number)
+        ]
+    );
+    assert!(
+        sources.capacity() < 128,
+        "repeated earmarks should not expand the output per row"
+    );
+    store.mark_final(Chain::Base, number).expect("safe");
+    assert_eq!(
+        store.unsettled_sources().expect("unsettled"),
+        vec![(Chain::Optimism, hash, number)]
+    );
+}
+
+#[test]
 fn state_store_a_settled_transaction_is_reverified_until_final() {
     let fixture = Fixture::new();
     let store = fixture.open();
