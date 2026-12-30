@@ -406,6 +406,8 @@ pub async fn post_plan(
                 && let Some(prog) = cached.plan_program()
             {
                 (prog, req.input_bindings, Vec::new())
+            } else if let Some(prog) = vacant_key.and_then(|key| state.oversize_plan_program(key)) {
+                (prog, req.input_bindings, Vec::new())
             } else {
                 let (outcome, input_bindings) = if req.input_bindings.is_empty() {
                     let outcome = compile_str(
@@ -474,7 +476,9 @@ pub async fn post_plan(
                             diagnostics: Vec::new(),
                         });
                     };
-                    let _ = state.insert_cached_compile(key, Arc::new(artifact));
+                    if !state.insert_cached_compile(key, Arc::new(artifact)) {
+                        state.remember_oversize_plan(key, &prog);
+                    }
                     (prog, input_bindings, Vec::new())
                 } else {
                     let Some(prog) = outcome.program.map(Arc::new) else {
@@ -6212,6 +6216,16 @@ call "wrap_eth" {
     }
 
     fn build_compile_cache_test_state(token: &str) -> ApiState {
+        compile_cache_state_with_plan_capacity(
+            token,
+            crate::config::DEFAULT_ARTIFACT_CACHE_CAPACITY,
+        )
+    }
+
+    fn compile_cache_state_with_plan_capacity(
+        token: &str,
+        artifact_cache_capacity: usize,
+    ) -> ApiState {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates dir")
@@ -6221,6 +6235,7 @@ call "wrap_eth" {
         let cfg = crate::ApiConfig {
             session_auth_mode: crate::SessionAuthMode::Required,
             session_token: String::from(token),
+            artifact_cache_capacity,
             ..crate::ApiConfig::default()
         };
         let rt_cfg =
@@ -7010,6 +7025,89 @@ contract "oracle" {
         assert!(cached.plan_program().is_some());
     }
 
+    const RETAINED_OUTPUTS_HCL: &str = r#"
+input "chunk" {
+  type = "string"
+}
+output "o0" { value = input.chunk }
+output "o1" { value = input.chunk }
+output "o2" { value = input.chunk }
+output "o3" { value = input.chunk }
+output "o4" { value = input.chunk }
+output "o5" { value = input.chunk }
+output "o6" { value = input.chunk }
+output "o7" { value = input.chunk }
+output "o8" { value = input.chunk }
+output "o9" { value = input.chunk }
+"#;
+
+    #[tokio::test]
+    async fn oversized_plans_share_only_a_live_program_in_the_same_session() {
+        let token = "unit-large-plan-token-0123456789abcdef0123456789abcdef";
+        let session = format!("{token}:1111111111111111");
+        let other = format!("{token}:2222222222222222");
+        let state = compile_cache_state_with_plan_capacity(token, 8);
+        let app = crate::build_router(state.share());
+        // Ten retained copies of the binding exceed the entry budget even without provenance.
+        let source = format!("{TEST_CACHED_PLAN_WETH_HCL}{RETAINED_OUTPUTS_HCL}");
+        let request = |sender| {
+            serde_json::json!({
+                "source": source, "sender": sender, "input_bindings": {"chunk": "a".repeat(250_000)}
+            })
+        };
+        let program = |session: &str, plan: &PlanApiResponse| {
+            let key = AuthenticatedSession::from_token(session).session_key;
+            let cached = state.get_plan(&key, &plan.plan_id).expect("cached plan");
+            Arc::downgrade(cached.program.as_ref().expect("compiled program"))
+        };
+
+        let first: PlanApiResponse = post_authed_json(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            request(Address::repeat_byte(0x11)),
+        )
+        .await;
+        let live = program(&session, &first);
+        let sender = Address::repeat_byte(0x22);
+        let warm = post_authed_raw(app.clone(), &session, "/v1/plan", request(sender)).await;
+        assert_eq!(warm.0, StatusCode::OK);
+        let second: PlanApiResponse = serde_json::from_slice(&warm.1).expect("second plan");
+        assert_eq!(first.program_id, second.program_id);
+        assert_eq!(
+            second.dag.atomic_bundles.first().expect("wrap").sender,
+            sender.to_string()
+        );
+        assert!(
+            live.ptr_eq(&program(&session, &second)),
+            "senders share compiler output"
+        );
+
+        // A different session must compile independently and return the same bytes.
+        let cold = post_authed_raw(app.clone(), &other, "/v1/plan", request(sender)).await;
+        assert_eq!(warm, cold);
+        let isolated = program(&other, &second);
+        assert!(!live.ptr_eq(&isolated), "no cross-session reuse");
+        assert_eq!(state.compile_cache_stats(), (0, 0));
+
+        // Fill the FIFO with small plans, leaving the oversized lookup slot untouched.
+        for i in 0..state.config().artifact_cache_capacity {
+            let _: PlanApiResponse = post_authed_json(
+                app.clone(),
+                &format!("{token}:{i:016x}"),
+                "/v1/plan",
+                serde_json::json!({"source": TEST_CACHED_PLAN_WETH_HCL}),
+            )
+            .await;
+        }
+        assert!(
+            isolated.upgrade().is_none(),
+            "the slot must not retain an evicted program"
+        );
+        let refreshed = post_authed_raw(app, &other, "/v1/plan", request(sender)).await;
+        assert_eq!(refreshed, cold);
+    }
+
     #[tokio::test]
     async fn compile_cache_accounts_for_large_retained_output_memory_and_bypasses_budget() {
         let token = "unit-output-budget-token-0123456789abcdef0123456789abcdef";
@@ -7027,25 +7125,13 @@ workspace "retained_output_budget" {
   base_currency   = asset.usdc_base
   owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
 }
-input "chunk" {
-  type = "string"
-}
 asset "usdc_base" {
   chain    = "base"
   address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
   decimals = 6
 }
-output "o0" { value = input.chunk }
-output "o1" { value = input.chunk }
-output "o2" { value = input.chunk }
-output "o3" { value = input.chunk }
-output "o4" { value = input.chunk }
-output "o5" { value = input.chunk }
-output "o6" { value = input.chunk }
-output "o7" { value = input.chunk }
-output "o8" { value = input.chunk }
-output "o9" { value = input.chunk }
 "#;
+        let multi_output_hcl = format!("{multi_output_hcl}{RETAINED_OUTPUTS_HCL}");
 
         // 1. A 250 KiB binding keeps `source + bindings` well under 2 MiB and `CompileResponse`
         //    JSON under 2 KiB, yet expands to ~2.5 MiB retained inside `CompiledProgram.outputs`!

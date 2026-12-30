@@ -1587,6 +1587,9 @@ struct ApiStateInner {
     sagas_list_flight: Arc<AsyncMutex<()>>,
     /// Detached `POST /v1/analyze` jobs and their recently finished results.
     analyze_jobs: AnalyzeJobs,
+    // A large plan may own an immutable program that never qualified for Stage 1.
+    // Reuse that compiler output while it lives, without retaining its heap buffers.
+    last_oversize_plan: Mutex<Option<(CompileCacheKey, Weak<CompiledProgram>)>>,
     plans: RwLock<BoundedMap<CachedPlan>>,
     executions: RwLock<BoundedMap<CachedExecution>>,
     /// Bounded record of offline-witness / unverified-guard `execution_id`s so `POST /v1/execute`
@@ -1688,6 +1691,7 @@ impl ApiState {
                 sagas_list_cache: RwLock::new(None),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
                 analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
+                last_oversize_plan: Mutex::new(None),
                 plans: RwLock::new(BoundedMap::new(cache_cap)),
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
@@ -2120,6 +2124,24 @@ impl ApiState {
             input_bindings,
             mode,
         )
+    }
+
+    pub(crate) fn oversize_plan_program(
+        &self,
+        key: CompileCacheKey,
+    ) -> Option<Arc<CompiledProgram>> {
+        let guard = self.inner.last_oversize_plan.lock();
+        let (saved, weak) = guard.as_ref()?;
+        (*saved == key).then(|| weak.upgrade()).flatten()
+    }
+
+    // Never use a publicly supplied CachedPlan as a source of trusted compiler output.
+    pub(crate) fn remember_oversize_plan(
+        &self,
+        key: CompileCacheKey,
+        program: &Arc<CompiledProgram>,
+    ) {
+        *self.inner.last_oversize_plan.lock() = Some((key, Arc::downgrade(program)));
     }
 
     /// Looks up a session-scoped cached Stage-1 HCL compile artifact (O(1) `Arc::clone`).
