@@ -7801,7 +7801,7 @@ mod cursor_tests {
     }
 
     #[test]
-    fn route_venue_meta_revalidates_after_upserts_and_chain_reset() {
+    fn route_venue_meta_pins_one_snapshot_and_revalidates_after_writes() {
         use super::{RouteSeedScan, SyncMutex};
         use std::collections::BTreeMap;
 
@@ -7821,18 +7821,44 @@ mod cursor_tests {
         assert_eq!(checked_rows(), Some(rows.len()));
         assert_eq!(read().unwrap(), expected);
 
-        // A fresh point read would see the replacement even with a stale validation token.
+        // Commit between two point reads of the same address. The lookup must
+        // finish on the old snapshot, and the next lookup must validate the new one.
         let updates = BTreeMap::from([(addr(1), meta(2)), (addr(128), meta(3))]);
-        store.upsert_discovered_venue_meta(chain, &updates).unwrap();
+        let overlapping = requests.into_iter().enumerate().map(|(i, address)| {
+            if i == 1 {
+                assert!(
+                    store.venue_generation.try_lock().is_some(),
+                    "the writer must be able to commit while a point read is in progress"
+                );
+                std::thread::scope(|scope| {
+                    scope.spawn(|| store.upsert_discovered_venue_meta(chain, &updates).unwrap());
+                });
+            }
+            address
+        });
+        assert_eq!(
+            store
+                .load_route_venue_meta(chain, overlapping, Some(&scan))
+                .unwrap(),
+            expected
+        );
         assert_eq!(
             read().unwrap(),
             [Some(meta(2)), None, Some(meta(3)), Some(meta(2))]
         );
         assert_eq!(checked_rows(), Some(rows.len() + 1));
 
-        store.reset_chain_state_for_rehydrate(chain).unwrap();
-        assert_eq!(read().unwrap(), [None; 4]);
-        assert_eq!(checked_rows(), Some(0));
+        for clear in [
+            IndexerStore::reset_chain_state_for_rehydrate,
+            IndexerStore::purge_orphaned_discovery_metadata,
+            IndexerStore::purge_v4_discovery_seeds,
+        ] {
+            clear(&store, chain).unwrap();
+            assert_eq!(read().unwrap(), [None; 4]);
+            assert_eq!(checked_rows(), Some(0));
+            store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+            assert_eq!(read().unwrap(), expected);
+        }
     }
 
     #[test]
