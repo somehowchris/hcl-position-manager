@@ -1,6 +1,9 @@
 package dev.hpm.glacier.bridge
 
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -509,6 +512,34 @@ object RustWireAdapter {
         }
     }
 
+    // Encode directly into JSON for the two commands with large row lists. The wire
+    // schema requires explicit nulls and defaults regardless of the caller's Json.
+    private val commandJson = Json { encodeDefaults = true }
+
+    @Serializable
+    private class HydrateWire(
+        val cmd: String = "hydrate_live_snapshot",
+        @SerialName("server_now_unix_ms") val serverNowUnixMs: Long,
+        @SerialName("chain_id") val chainId: Long,
+        @SerialName("chain_label") val chainLabel: String,
+        @SerialName("block_number") val blockNumber: Long,
+        @SerialName("block_hash") val blockHash: String,
+        @SerialName("fleet_rows") val fleetRows: List<LiveFleetRowInput>,
+        val sagas: List<JsonElement> = emptyList(),
+    )
+
+    @Serializable
+    private class HistoryWire(
+        val cmd: String = "history_query_completed",
+        @SerialName("request_seq") val requestSeq: Long,
+        val address: String,
+        @SerialName("window_days") val windowDays: Int,
+        @SerialName("twr_bps") val twrBps: Long,
+        @SerialName("mwr_bps") val mwrBps: Long,
+        @SerialName("snapshot_pin_label") val snapshotPinLabel: String,
+        val points: List<HistoryPointInput>,
+    )
+
     /**
      * Exhaustively encodes an Android [AppCommand] into canonical Rust `hpm_app_core::engine::AppCommand`
      * `snake_case` internally-tagged JSON (`"cmd"` discriminator). Zero fallback `else` branch!
@@ -541,38 +572,17 @@ object RustWireAdapter {
             AppCommand.ExitDemoMode -> buildJsonObject {
                 put("cmd", "exit_demo_mode")
             }
-            is AppCommand.HydrateLiveSnapshot -> buildJsonObject {
-                val p = command.payload
-                put("cmd", "hydrate_live_snapshot")
-                put("server_now_unix_ms", p.serverNowUnixMs)
-                put("chain_id", p.chainId)
-                put("chain_label", p.chainLabel)
-                put("block_number", p.blockNumber)
-                put("block_hash", p.blockHash)
-                put(
-                    "fleet_rows",
-                    buildJsonArray {
-                        for (row in p.fleetRows) {
-                            add(
-                                buildJsonObject {
-                                    put("id", row.id)
-                                    put("label", row.label)
-                                    put("protocol", row.protocol)
-                                    put("chain", row.chain)
-                                    put("firn_mark_raw", row.firnMarkRaw)
-                                    put("ice_realizable_raw", row.iceRealizableRaw)
-                                    put("delta_24h_raw", row.delta24hRaw)
-                                    put("exit_gap_bps", row.exitGapBps)
-                                    if (row.healthFactorBps != null) put("health_factor_bps", row.healthFactorBps) else put("health_factor_bps", JsonNull)
-                                    put("needs_attention", row.needsAttention)
-                                    if (row.attentionReason != null) put("attention_reason", row.attentionReason) else put("attention_reason", JsonNull)
-                                    put("tone", row.tone)
-                                },
-                            )
-                        }
-                    },
+            is AppCommand.HydrateLiveSnapshot -> with(command.payload) {
+                return commandJson.encodeToString(
+                    HydrateWire(
+                        serverNowUnixMs = serverNowUnixMs,
+                        chainId = chainId,
+                        chainLabel = chainLabel,
+                        blockNumber = blockNumber,
+                        blockHash = blockHash,
+                        fleetRows = fleetRows,
+                    ),
                 )
-                put("sagas", buildJsonArray { })
             }
             is AppCommand.SetWatchOnlyAddress -> buildJsonObject {
                 put("cmd", "set_watch_only_address")
@@ -728,33 +738,18 @@ object RustWireAdapter {
                 put("address", command.address)
                 put("window_days", command.windowDays.coerceIn(1, 3650))
             }
-            is AppCommand.HistoryQueryCompleted -> {
-                val p = command.payload
-                buildJsonObject {
-                    put("cmd", "history_query_completed")
-                    put("request_seq", p.requestSeq)
-                    put("address", p.address)
-                    put("window_days", p.windowDays)
-                    put("twr_bps", p.twrBps)
-                    put("mwr_bps", p.mwrBps)
-                    put("snapshot_pin_label", p.snapshotPinLabel)
-                    put(
-                        "points",
-                        buildJsonArray {
-                            for (pt in p.points) {
-                                add(
-                                    buildJsonObject {
-                                        put("timestamp_unix_ms", pt.timestampUnixMs)
-                                        put("date_label", pt.dateLabel)
-                                        if (pt.markRaw != null) put("mark_raw", pt.markRaw) else put("mark_raw", JsonNull)
-                                        if (pt.realizableRaw != null) put("realizable_raw", pt.realizableRaw) else put("realizable_raw", JsonNull)
-                                        if (pt.exitGapBps != null) put("exit_gap_bps", pt.exitGapBps) else put("exit_gap_bps", JsonNull)
-                                    },
-                                )
-                            }
-                        },
-                    )
-                }
+            is AppCommand.HistoryQueryCompleted -> with(command.payload) {
+                return commandJson.encodeToString(
+                    HistoryWire(
+                        requestSeq = requestSeq,
+                        address = address,
+                        windowDays = windowDays,
+                        twrBps = twrBps,
+                        mwrBps = mwrBps,
+                        snapshotPinLabel = snapshotPinLabel,
+                        points = points,
+                    ),
+                )
             }
             is AppCommand.HistoryQueryFailed -> buildJsonObject {
                 put("cmd", "history_query_failed")
