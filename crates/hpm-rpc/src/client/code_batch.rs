@@ -14,6 +14,7 @@ use crate::types::{
 pub(super) struct CodeBatchReplies {
     pub(super) codes: Vec<Option<Bytes>>,
     pub(super) outcome: Option<BatchChunkError>,
+    pub(super) request_throttled: bool,
 }
 
 impl CodeBatchReplies {
@@ -25,6 +26,7 @@ impl CodeBatchReplies {
         let mut ordered = vec![None; slots.len()];
         let mut unassigned = None;
         let mut malformed = None;
+        let mut request_throttled = false;
         for reply in packet.responses() {
             match slots.get(&reply.id).and_then(|&i| ordered.get_mut(i)) {
                 Some(slot) if slot.is_none() => {
@@ -41,6 +43,17 @@ impl CodeBatchReplies {
             // an error to an unknown or repeated ID. Never lose its reorg.
             if let ResponsePayload::Failure(error) = &reply.payload {
                 record_error(header, error, &mut unassigned)?;
+                // Only a lone, unassigned 429 can reject the entire array.
+                // Preserve header-lag recovery and explicit gateway diagnostics.
+                request_throttled = packet.responses().len() == 1
+                    && reply.id == Id::None
+                    && error.code == 429
+                    && unassigned.is_none()
+                    && classify_transient_transport_detail(
+                        RpcFailureLayer::Protocol,
+                        &error.to_string(),
+                    )
+                    .is_some();
             }
         }
 
@@ -86,6 +99,7 @@ impl CodeBatchReplies {
         Ok(Self {
             codes,
             outcome: outcome.or(unassigned),
+            request_throttled,
         })
     }
 }
