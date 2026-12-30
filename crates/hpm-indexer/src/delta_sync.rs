@@ -571,6 +571,10 @@ impl<'a> DeltaSyncEngine<'a> {
         };
 
         let mut pending_batch = PendingSyncBatch::default();
+        // Log updates never change which pool families require pinned reads. Recheck
+        // after a factory admission. A single-block sync already checks each family
+        // during its inline refresh, so avoid a separate scan there.
+        let mut needs_refresh = headers.len() == 1 || has_any_pinned_refresh_pools(&working);
         let mut win_start: usize = 0;
         while win_start < headers.len() {
             let win_end = win_start
@@ -581,7 +585,7 @@ impl<'a> DeltaSyncEngine<'a> {
             // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
             // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
             // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
-            let did_prefetch = window_headers.len() > 1 && has_any_pinned_refresh_pools(&working);
+            let did_prefetch = window_headers.len() > 1 && needs_refresh;
             let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
                 if did_prefetch {
                     self.prefetch_block_window(
@@ -643,6 +647,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         );
                         return Err(err);
                     }
+                    // None triggers inline refresh. When the snapshot has only log-driven
+                    // pools, the four refreshes would all return empty results.
+                    None if !needs_refresh => Some(PrefetchedBlockRefresh::default()),
                     None => None,
                 };
                 let (counts, block_creations, new_watch_addrs, snap_path) =
@@ -709,6 +716,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         )
                         .await?;
                     }
+                    needs_refresh = has_any_pinned_refresh_pools(&working);
                     next_win_start = idx.saturating_add(1);
                     break;
                 }
