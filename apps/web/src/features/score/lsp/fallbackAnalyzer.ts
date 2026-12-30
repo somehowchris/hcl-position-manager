@@ -1768,8 +1768,10 @@ export function completeFallback(
     }
   }
 
-  const wordMatch = /[a-zA-Z_][a-zA-Z0-9_]*$/.exec(linePrefix);
-  const word = wordMatch?.[0] ?? "";
+  // Start once per ASCII word. Retrying at each letter of an earlier hex
+  // literal is quadratic. Leading digits are outside the replacement span.
+  const wordMatch = /(?:^|\W)\d*([a-zA-Z_]\w*)$/.exec(linePrefix);
+  const word = wordMatch?.[1] ?? "";
   const replaceFrom = cursor - word.length;
 
   // 4. Value position after `=` -> builtins + namespace roots (skip completed literals/delimiters)

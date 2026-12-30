@@ -176,6 +176,22 @@ test("asset hints match full UTF-16 edit distance and keep declaration order on 
   }
 });
 
+test("completeFallback replaces only the trailing identifier after a hex literal", () => {
+  const prefix = `locals {\n  data = [bytes("0x${"abcd0123".repeat(1024)}"), `;
+  for (const leader of ["", "012", "🧊-", "é", "x."]) {
+    const source = prefix + leader + "byt";
+    const res = completeFallback({ source, cursor_utf16: source.length });
+    assert.equal(res.replace_from_utf16, source.length - 3);
+    assert.deepEqual(res.items.map((item) => item.label), ["bytes", "bytes32"]);
+  }
+  for (const suffix of ["42", "_42", "x9_b", "x0-"]) {
+    const source = prefix + suffix;
+    const res = completeFallback({ source, cursor_utf16: source.length });
+    const word = suffix === "42" || suffix === "x0-" ? "" : suffix;
+    assert.equal(res.replace_from_utf16, source.length - word.length);
+  }
+});
+
 test("completeFallback returns asset members, templates, params, enums, and Stage-0 builtins", () => {
   const assetCursorSource = `${STARTER_HCL}\nposition "p" {\n  receipt_asset = asset.`;
   const assetComp = completeFallback({
