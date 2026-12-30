@@ -3797,7 +3797,48 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
     assert_eq!(fallback_counts.len(), 2);
 }
 
+#[tokio::test]
+async fn advisory_batch_retries_one_lost_reply_and_checks_the_new_response() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let targets = [Address::with_last_byte(7), Address::with_last_byte(8)];
+    let requests = targets.map(|to| TransactionRequest::default().to(to));
+    for (drops, non_canonical) in [(0, false), (1, false), (3, false), (1, true)] {
+        let flags = Arc::new(BatchMockFlags {
+            drop_first_posts: drops,
+            non_canonical: AtomicBool::new(non_canonical),
+            ..BatchMockFlags::default()
+        });
+        let url = spawn_batch_capable_mock(Arc::clone(&flags)).await.unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .create_access_lists_pinned_batch(&header, &requests)
+            .await;
+        let expected_posts = if drops == 0 { 1 } else { 2 };
+        assert_eq!(flags.http_counter.load(Ordering::Relaxed), expected_posts);
+        assert!(client.is_access_list_supported(chain));
+        assert!(client.is_json_rpc_batch_supported(chain));
+        if non_canonical {
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+            continue;
+        }
+        let hints = result.unwrap();
+        assert_eq!(hints.len(), targets.len());
+        for (hint, target) in hints.into_iter().zip(targets) {
+            if drops > 1 {
+                assert!(hint.is_none());
+            } else {
+                let list = hint.unwrap();
+                let item = list.0.first().unwrap();
+                assert_eq!(item.address, target);
+                assert_eq!(item.storage_keys, [B256::with_last_byte(9)]);
+            }
+        }
+    }
+}
+
 struct BatchMockFlags {
+    drop_first_posts: usize,
     reject_batches: AtomicBool,
     fault_every_n: AtomicUsize,
     access_list_unsupported: AtomicBool,
@@ -3809,6 +3850,7 @@ struct BatchMockFlags {
 impl Default for BatchMockFlags {
     fn default() -> Self {
         Self {
+            drop_first_posts: 0,
             reject_batches: AtomicBool::new(false),
             fault_every_n: AtomicUsize::new(0),
             access_list_unsupported: AtomicBool::new(false),
@@ -3983,7 +4025,9 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
                     if reader.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    flags.http_counter.fetch_add(1, Ordering::Relaxed);
+                    if flags.http_counter.fetch_add(1, Ordering::Relaxed) < flags.drop_first_posts {
+                        return;
+                    }
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let resp_val = match parsed {
                         Value::Array(_) if flags.reject_batches.load(Ordering::Acquire) => json!({
