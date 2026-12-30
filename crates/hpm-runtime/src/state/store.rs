@@ -107,20 +107,23 @@ impl RunCache {
             .get(&run_key(&id))?
             .ok_or(StateError::RunNotFound(id))?;
         let bytes = row.value();
-        if !(16_384..=1_048_576).contains(&bytes.len()) {
-            return decode_row(bytes).map(Arc::new);
-        }
         let mut slot = self.0.lock();
         if let Some(cached) = slot.as_mut() {
             if cached.bytes == bytes {
                 cached.contender = None;
                 return Ok(Arc::clone(&cached.run));
             }
-            // A different run must be seen twice in succession to displace this
-            // one. The id only affects admission, never whether a row is valid.
-            if cached.run.run != id && cached.contender.replace(id) != Some(id) {
+            // A terminal retry may repeat, but drop its plan on the first
+            // different row. Only an open run gets a second chance.
+            if !is_open(&cached.run.state) {
+                *slot = None;
+            } else if cached.run.run != id && cached.contender.replace(id) != Some(id) {
                 return decode_row(bytes).map(Arc::new);
             }
+        }
+        if !(16_384..=1_048_576).contains(&bytes.len()) {
+            *slot = None;
+            return decode_row(bytes).map(Arc::new);
         }
         let run = Arc::new(decode_row(bytes)?);
         // Recycle the buffer when callers switch plans in short bursts.
@@ -134,6 +137,11 @@ impl RunCache {
             contender: None,
         });
         Ok(run)
+    }
+
+    /// Beginning a new plan ends the useful lifetime of a terminal retry.
+    fn discard_ended(&self) {
+        self.0.lock().take_if(|cached| !is_open(&cached.run.state));
     }
 
     /// Remove the old row before updating the cursor. Keep an unrelated entry.
@@ -346,6 +354,7 @@ impl StateStore {
             for &chain in run.artifact.blocks.keys() {
                 holder_runs.insert(&holder_id_key(chain, holder, rk), ())?;
             }
+            self.run_cache.discard_ended();
             Ok(())
         })
     }
@@ -2541,4 +2550,39 @@ fn resplit_child(
         state,
         ..parent.clone()
     })
+}
+
+#[test]
+fn terminal_run_retries_release_their_entry_when_the_next_run_begins() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let cached = || store.run_cache.0.lock().is_some();
+    let run = |id| crate::inventory::empty_test_run(RunId(B256::repeat_byte(id)));
+    let aborted = RunState::Aborted {
+        code: hpm_domain::DiagCode::E8102,
+        reason: String::new(),
+    };
+    for (id, next, state) in [(1, 2, RunState::Finished), (3, 4, aborted)] {
+        let mut current = run(id);
+        current.artifact.workspace = "x".repeat(16_384);
+        store.begin_run(&current).expect("begin");
+        store
+            .advance_run(current.run, 0, RunState::Active)
+            .expect("warm active run");
+        assert!(cached());
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("end");
+        assert!(!cached());
+        store.advance_run(current.run, 0, state).expect("retry end");
+        assert!(cached());
+        let empty = run(next);
+        store.begin_run(&empty).expect("begin empty run");
+        assert!(!cached());
+        store
+            .advance_run(empty.run, 0, RunState::Finished)
+            .expect("finish empty run");
+        assert!(!cached());
+    }
+    store.verify_invariants().expect("valid store");
 }

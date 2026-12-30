@@ -762,6 +762,11 @@ const fn inventory_key(chain: Chain, account: Address, asset: AssetId) -> Invent
 }
 
 #[cfg(test)]
+pub(crate) fn empty_test_run(id: RunId) -> ApplyRun {
+    tests::synth_apply_run(id, Vec::new(), hpm_execution_ir::model::RunState::Active)
+}
+
+#[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, Bytes, address, keccak256};
     use hpm_domain::{AccountStack, BlockRef, EarmarkKey, EoaAccount, EoaCode, IntentId, PolicyId};
@@ -1099,7 +1104,7 @@ mod tests {
         }
     }
 
-    fn synth_apply_run(
+    pub(super) fn synth_apply_run(
         run: RunId,
         executables: Vec<SealedExecutable>,
         state: RunState,
