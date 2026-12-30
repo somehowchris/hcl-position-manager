@@ -1438,3 +1438,80 @@ fn block_hash_tampered_speculative_parent_hash_is_hard_rejected_and_never_cached
         );
     }
 }
+
+#[test]
+fn sequential_block_hashes_batch_only_verified_ancestors() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (state, header, _) = build_fixture_state();
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let db = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+    let head = header.block_number;
+    for depth in 1..=256 {
+        let height = head - depth;
+        let expected = state.blocks_by_number.get(&height).expect("ancestor").hash;
+        assert_eq!(db.block_hash(height).expect("verified parent"), expected);
+    }
+    assert_eq!(state.by_hash_calls.load(Ordering::Relaxed), 0);
+    assert!(state.http_requests.load(Ordering::Relaxed) <= 12);
+    assert!(state.rpc_calls.load(Ordering::Relaxed) <= 267);
+    assert_eq!(
+        db.block_hash(head - 257).expect("outside window"),
+        B256::ZERO
+    );
+
+    db.clear_cache();
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    db.block_hash(head - 2).expect("cold start after clear");
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 2);
+    db.block_hash(head - 64).expect("jump to older block");
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    db.block_hash(head - 65).expect("first step after jump");
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 2);
+}
+
+#[test]
+fn sequential_block_hashes_stop_at_unverified_optional_links() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    for mode in [1, 2, 3] {
+        let (state, header, _) = build_fixture_state();
+        let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+        let db = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+        let head = header.block_number;
+        let bad = head - 3;
+        state
+            .behavior
+            .tamper_parent_height
+            .store(bad, Ordering::Release);
+        state
+            .behavior
+            .tamper_parent_mode
+            .store(mode, Ordering::Release);
+        db.block_hash(head - 2).expect("first lookup");
+        let expected = state.blocks_by_number.get(&bad).expect("ancestor").hash;
+        assert_eq!(db.block_hash(bad).expect("requested hash"), expected);
+        assert_eq!(state.http_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(state.rpc_calls.load(Ordering::Relaxed), 5);
+        assert!(matches!(
+            db.block_hash(bad - 1),
+            Err(SimError::ReorgDetected { .. })
+        ));
+        state
+            .behavior
+            .tamper_parent_mode
+            .store(0, Ordering::Release);
+        let expected = state
+            .blocks_by_number
+            .get(&(bad - 1))
+            .expect("ancestor")
+            .hash;
+        assert_eq!(db.block_hash(bad - 1).expect("clean retry"), expected);
+    }
+}
