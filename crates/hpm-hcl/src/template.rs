@@ -171,6 +171,7 @@ pub(crate) fn load_modules_pass(
         pending_module_uses: Vec::new(),
         expanded_nodes: 0,
         next_module_file_id: 1,
+        rejected_virtual_digests: BTreeMap::new(),
         modules_map,
         shared_modules_map,
         contracts_dir,
@@ -294,6 +295,9 @@ struct LoaderState<'a> {
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
     next_module_file_id: u32,
+    // Both virtual maps and their lookup precedence are fixed for this load pass.
+    // A rejected pin must never register a module or affect its eventual bindings.
+    rejected_virtual_digests: BTreeMap<&'a str, B256>,
     modules_map: &'a BTreeMap<String, String>,
     shared_modules_map: Option<&'a BTreeMap<String, String>>,
     contracts_dir: Option<&'a Path>,
@@ -462,14 +466,9 @@ impl LoaderState<'_> {
             return depth;
         }
 
-        let Some(module_text) = self.load_module_source(&hdr, diagnostics) else {
+        let Some((module_text, actual_sha)) = self.load_pinned_module(&hdr, diagnostics) else {
             return 0;
         };
-        let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
-        if actual_sha != hdr.pinned_sha {
-            emit_sha_mismatch(&hdr, actual_sha, diagnostics);
-            return 0;
-        }
 
         let file_id = FileId(self.next_module_file_id);
         self.next_module_file_id = self.next_module_file_id.saturating_add(1);
@@ -661,16 +660,27 @@ impl LoaderState<'_> {
         }
     }
 
-    fn load_module_source(
-        &self,
+    fn load_pinned_module(
+        &mut self,
         hdr: &ModuleHeader,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<String> {
-        if let Some(in_mem) = self.modules_map.get(&hdr.src_key).or_else(|| {
+    ) -> Option<(String, B256)> {
+        if let Some((path, text)) = self.modules_map.get_key_value(&hdr.src_key).or_else(|| {
             self.shared_modules_map
-                .and_then(|shared| shared.get(&hdr.src_key))
+                .and_then(|shared| shared.get_key_value(&hdr.src_key))
         }) {
-            return Some(String::from(in_mem.as_str()));
+            let actual_sha = self
+                .rejected_virtual_digests
+                .get(path.as_str())
+                .copied()
+                .unwrap_or_else(|| B256::from_slice(&Sha256::digest(text.as_bytes())));
+            if actual_sha != hdr.pinned_sha {
+                self.rejected_virtual_digests
+                    .insert(path.as_str(), actual_sha);
+                emit_sha_mismatch(hdr, actual_sha, diagnostics);
+                return None;
+            }
+            return Some((String::from(text.as_str()), actual_sha));
         }
         if self.module_resolution == ModuleResolutionPolicy::RegistryOnly {
             diagnostics.push(
@@ -688,7 +698,15 @@ impl LoaderState<'_> {
             );
             return None;
         }
-        read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)
+        // Files can change between reads, so always verify the bytes just read.
+        let text =
+            read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)?;
+        let actual_sha = B256::from_slice(&Sha256::digest(text.as_bytes()));
+        if actual_sha != hdr.pinned_sha {
+            emit_sha_mismatch(hdr, actual_sha, diagnostics);
+            return None;
+        }
+        Some((text, actual_sha))
     }
 
     fn read_module_header(
@@ -969,6 +987,65 @@ impl UseExpanderState {
         }
         true
     }
+}
+
+#[test]
+fn rejected_virtual_pins_do_not_commit_bindings_or_suppress_later_imports() -> Result<(), String> {
+    let path = "desks.hcl";
+    let body = "deposit \"desk\" {}\n";
+    let actual = B256::from_slice(&Sha256::digest(body.as_bytes()));
+    let stale = B256::from_slice(&Sha256::digest(b"# older module"));
+    let import = |alias: &str, pin: B256, value: u8| {
+        format!(
+            "module \"{alias}\" {{\n source = \"{path}\"\n sha256 = \"{pin}\"\n amount = {value}\n}}\n"
+        )
+    };
+    let modules = BTreeMap::from([(String::from(path), String::from(body))]);
+    let shadowed = BTreeMap::from([(String::from(path), String::from("# older module"))]);
+    let empty = BTreeMap::new();
+    for (local, shared) in [(&modules, &shadowed), (&empty, &modules)] {
+        let root = [
+            import("first", stale, 1),
+            import("second", B256::ZERO, 2),
+            import("current", actual, 3),
+            import("alias", actual, 3),
+            import("last", stale, 4),
+        ]
+        .concat();
+        let source = SourceFile::new(FileId(0), "root.hcl", root).map_err(|e| e.to_string())?;
+        let parsed = parse_source(&source);
+        let mut diagnostics = parsed.diagnostics;
+        let loaded = load_modules_pass(
+            parsed.arena,
+            local,
+            Some(shared),
+            None,
+            ModuleResolutionPolicy::RegistryOnly,
+            &EvalEnv::default(),
+            &mut diagnostics,
+        );
+        if loaded.module_digests.get(path) != Some(&actual)
+            || loaded.module_singleton_blocks.len() != 1
+            || diagnostics.diagnostics.len() != 3
+        {
+            return Err(format!(
+                "expected one admitted module and three errors: {diagnostics:?}"
+            ));
+        }
+        for (diag, alias) in diagnostics
+            .diagnostics
+            .iter()
+            .zip(["first", "second", "last"])
+        {
+            if diag.code != DiagCode::E2011
+                || !diag.message.contains(alias)
+                || !diag.message.ends_with(&format!("actual {actual}"))
+            {
+                return Err(format!("unexpected mismatch for {alias}: {diag:?}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_sha_mismatch(hdr: &ModuleHeader, actual_sha: B256, diagnostics: &mut DiagnosticEnvelope) {
