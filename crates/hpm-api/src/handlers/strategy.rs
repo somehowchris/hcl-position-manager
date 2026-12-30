@@ -724,6 +724,7 @@ struct PreparedSimPlan {
 )]
 fn prepare_simulation_plan_blocking(
     state: &ApiState,
+    session_key: &str,
     req: SimulateRequest,
     cached_plan: Option<Arc<CachedPlan>>,
     instance: String,
@@ -772,6 +773,22 @@ fn prepare_simulation_plan_blocking(
             && let Some(cached_program) = cached.program.as_ref()
         {
             (Arc::clone(cached_program), Vec::new())
+        } else if let Some(bindings) = cached_bindings
+            && !state.compile_may_read_live_files(source_ref, bindings, CompileMode::Check)
+            && let Some(artifact) = state.get_cached_compile(&state.compile_cache_key(
+                session_key,
+                path_ref,
+                source_ref,
+                bindings,
+                CompileMode::Check,
+            ))
+            && artifact.has_diagnostics
+            && let Some(program) = &artifact.program
+        {
+            // Plans with compiler warnings omit their program. Only a successful, matching
+            // private compile can supply the original warnings for this fresh simulation.
+            let diagnostics = Vec::from(program.diagnostics.diagnostics.as_slice());
+            (Arc::clone(program), diagnostics)
         } else {
             let outcome = if !input_bindings.is_empty() {
                 let opts = state.compile_options_with_bindings(CompileMode::Check, input_bindings);
@@ -1271,15 +1288,17 @@ pub async fn post_simulate(
     let plan_state = state.share();
     let plan_instance = String::from(instance.as_str());
     let plan_trace_id = String::from(trace_id.as_str());
-    let prep = tokio::task::spawn_blocking(move || {
+    let (prep, session_key) = tokio::task::spawn_blocking(move || {
         let _permit = plan_permit;
         prepare_simulation_plan_blocking(
             &plan_state,
+            &session_key,
             req,
             cached_plan,
             plan_instance,
             plan_trace_id,
         )
+        .map(|prep| (prep, session_key))
     })
     .await
     .map_err(|err| ApiError::Internal {
@@ -6170,6 +6189,7 @@ call "wrap_eth" {
         .expect("simulation request");
         let prep = prepare_simulation_plan_blocking(
             &state,
+            &session_key,
             req,
             state.get_plan(&session_key, sentinel_id),
             String::from("/v1/simulate"),
@@ -6266,6 +6286,72 @@ call "wrap_eth" {
   value = 100000000000000000
 }
 "#;
+
+    #[tokio::test]
+    async fn simulate_by_plan_reuses_only_the_matching_compile_and_preserves_warnings() {
+        let token = "unit-warn-sim-token-0123456789abcdef0123456789abcdef";
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let state = build_compile_cache_test_state(token);
+        state.set_clock_override_for_testing(Some(1_795_876_210));
+        let app = crate::build_router(state.share());
+        let source = format!(
+            "{TEST_WARNING_UNBOUND_INPUT_HCL}\ninput \"price\" {{ type = \"uint256\" }}\ninput \"fee\" {{ type = \"uint256\" }}\n"
+        );
+        let path = "preview.hcl";
+        let request = serde_json::json!({
+            "source": source, "path": path, "input_bindings": { "required_wei": "100" }
+        });
+        let plan: PlanApiResponse =
+            post_authed_json(app.clone(), token, "/v1/plan", request.clone()).await;
+        let saved = state.get_plan(&session, &plan.plan_id).expect("plan");
+        assert!(saved.program.is_none());
+        assert_eq!(plan.diagnostics.warning_count, 2);
+        // Plan-ID requests use the planned path and bindings even when the request omits them.
+        let simulation = serde_json::json!({"plan_id": plan.plan_id, "chain": "base"});
+        let cold = post_authed_raw(app.clone(), token, "/v1/simulate", simulation.clone()).await;
+        assert_eq!(cold.0, StatusCode::OK);
+        let cold_review = state.latest_review(&session).expect("cold review");
+
+        let compiled: CompileResponse =
+            post_authed_json(app.clone(), token, "/v1/compile", request).await;
+        assert_eq!(compiled.diagnostics, plan.diagnostics);
+        let charge = state.compile_cache_stats();
+        let key = state.compile_cache_key(
+            &session,
+            path,
+            &source,
+            &saved.input_bindings,
+            CompileMode::Check,
+        );
+        let artifact = state.get_cached_compile(&key).expect("private compile");
+        let program = artifact.program.as_ref().expect("retained program");
+        for scope in [session.as_str(), "other-session"] {
+            let prepared = prepare_simulation_plan_blocking(
+                &state,
+                scope,
+                serde_json::from_value(simulation.clone()).expect("simulation"),
+                Some(Arc::clone(&saved)),
+                String::from("/v1/simulate"),
+                String::from("warning-test"),
+            )
+            .expect("prepare");
+            assert_eq!(Arc::ptr_eq(program, &prepared.program), scope == session);
+        }
+
+        let warm = post_authed_raw(app.clone(), token, "/v1/simulate", simulation).await;
+        assert_eq!(cold, warm);
+        let latest = state.latest_review(&session).expect("review");
+        assert_eq!(latest.plan, cold_review.plan);
+        assert_eq!(latest.plan.diagnostics, plan.diagnostics);
+        assert!(!latest.simulation.signable);
+
+        let conflict = serde_json::json!({
+            "plan_id": plan.plan_id, "input_bindings": { "required_wei": "101" }
+        });
+        let (status, _) = post_authed_raw(app, token, "/v1/simulate", conflict).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(state.compile_cache_stats(), charge);
+    }
 
     #[tokio::test]
     async fn diff_replays_are_local_to_each_successful_request() {
@@ -6742,6 +6828,17 @@ call "do_deposit" {
         );
         assert_eq!(state.compile_cache_stats().0, 0);
 
+        // A plan with a compiler warning must also see the change on simulation by ID.
+        let warning_source = format!("{live_abi_hcl}\ninput \"price\" {{ type = \"uint256\" }}\n");
+        let plan: PlanApiResponse = post_authed_json(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({"source": warning_source}),
+        )
+        .await;
+        assert_eq!(plan.diagnostics.warning_count, 1);
+
         // 4. Replace ABI file removing `deposit()`: identical request immediately fails!
         let abi_v3 = r#"[{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
         std::fs::write(&abi_path, abi_v3).expect("write live_vault.json v3");
@@ -6752,6 +6849,16 @@ call "do_deposit" {
             !resp4.success,
             "removing deposit() from live_vault.json must immediately fail compilation"
         );
+        let (status, body) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/simulate",
+            serde_json::json!({"plan_id": plan.plan_id, "chain": "base"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let error: ProblemDetailsDto = serde_json::from_slice(&body).expect("compile failure");
+        assert_eq!(error.title, "HCL Compilation Failed Before Simulation");
         assert_eq!(state.compile_cache_stats().0, 0);
 
         // 5. `runtime_bytecode_file` also bypasses cache cleanly.
@@ -7388,6 +7495,7 @@ output "o9" { value = input.chunk }
         .expect("simulate request");
         let mut prep = prepare_simulation_plan_blocking(
             &state,
+            &AuthenticatedSession::from_token(token).session_key,
             prep_req,
             None,
             String::from("/v1/simulate"),
