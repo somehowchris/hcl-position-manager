@@ -633,6 +633,33 @@ impl ProtocolModuleRegistry {
         }
     }
 
+    /// Builds registry-only options for compiling `source` once. A fresh registry mounts only
+    /// the strategy's transitive imports when they can be determined cheaply. Otherwise this
+    /// uses the full registry, preserving existing snapshots and custom modules.
+    ///
+    /// As in [`Self::build_compile_options`], failed verification leaves a module unmounted so
+    /// the compiler reports the error at the import site.
+    #[must_use]
+    pub fn into_compile_options_for_strategy(
+        mut self,
+        mode: CompileMode,
+        source: &str,
+    ) -> CompileOptions {
+        if self.module_cells.get().is_none() {
+            // A declaration always contains the literal keyword. Bound the extra parse for
+            // generated files. Syntax errors and non-literal imports keep the full registry.
+            if !source.contains("module") {
+                self.entries.clear();
+            } else if source.len() <= 16 * 1024
+                && let Ok(imports) = extract_module_import_sources("<strategy>", source)
+            {
+                let needed = collect_transitive_manifest_closure(&self.entries, &imports);
+                self.entries.retain(|path, _| needed.contains(path));
+            }
+        }
+        self.build_compile_options(mode)
+    }
+
     /// Compiles a single registered `.hcl` protocol or archetype module through `hpm-hcl`
     /// against `registry`.
     ///
@@ -1918,6 +1945,58 @@ mod tests {
     use super::ProtocolModuleRegistry;
 
     #[test]
+    fn single_strategy_options_mount_only_transitive_imports() {
+        let root = test_workspace_root();
+        let options = |source: &str| {
+            ProtocolModuleRegistry::load_from_workspace(&root)
+                .expect("workspace registry")
+                .into_compile_options_for_strategy(CompileMode::Plan, source)
+        };
+        let empty = options("locals { amount = 1 }");
+        assert_eq!(empty.mode, CompileMode::Plan);
+        assert_eq!(
+            empty.module_resolution,
+            hpm_hcl::ModuleResolutionPolicy::RegistryOnly
+        );
+        assert_eq!(empty.contracts_dir, Some(root.join("contracts")));
+        assert!(empty.shared_virtual_modules.expect("mounted").is_empty());
+
+        let import = r#"module "wrap" { source = "protocols/weth/protocol.hcl" }"#;
+        let opts = options(import);
+        assert!(opts.get_module("protocols/weth/protocol.hcl").is_some());
+        assert!(
+            opts.get_module("protocols/archetypes/erc20_wrap.hcl")
+                .is_some()
+        );
+        assert!(opts.get_module("protocols/aave_v3/protocol.hcl").is_none());
+
+        let large = format!("{import}\n#{}", "x".repeat(16 * 1024));
+        for source in [
+            "module {",
+            r#"module "dynamic" { source = input.path }"#,
+            r#"module "computed" { source = true ? "protocols/weth/protocol.hcl" : "other.hcl" }"#,
+            &large,
+        ] {
+            let fallback = options(source);
+            assert!(
+                fallback
+                    .get_module("protocols/aave_v3/protocol.hcl")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn single_strategy_options_preserve_custom_registrations_before_first_mount() {
+        let mut registry =
+            ProtocolModuleRegistry::load_from_workspace(&test_workspace_root()).unwrap();
+        let path = "protocols/custom.hcl";
+        registry.register_custom_module(path, "# custom").unwrap();
+        let opts = registry.into_compile_options_for_strategy(CompileMode::Plan, "");
+        assert_eq!(opts.get_module(path), Some("# custom"));
+    }
+
+    #[test]
     fn build_compile_options_shares_virtual_modules_zero_copy_and_cows_on_custom_register() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2145,6 +2224,23 @@ module "real" {
             .to_path_buf()
     }
 
+    fn assert_unmounted_import_diagnostics(root: &Path, source: &str) {
+        let load = || ProtocolModuleRegistry::load_from_workspace(root).unwrap();
+        let full = load().build_compile_options(CompileMode::Plan);
+        let selected = load().into_compile_options_for_strategy(CompileMode::Plan, source);
+        let compile = |opts| hpm_hcl::compile_str("strategy.hcl", source, None, opts);
+        let outcome = compile(&selected);
+        assert!(outcome.program.is_none());
+        assert!(
+            outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == hpm_domain::DiagCode::E8001)
+        );
+        assert_eq!(outcome.diagnostics, compile(&full).diagnostics);
+    }
+
     #[test]
     fn load_for_strategy_source_matches_full_registry_across_all_examples() {
         use std::fs;
@@ -2194,12 +2290,22 @@ module "real" {
 
             for mode in [CompileMode::Check, CompileMode::Plan] {
                 let full_out = full.compile_strategy_hcl(&name, &src, &contracts, mode);
+                let selected = ProtocolModuleRegistry::load_from_workspace(&root)
+                    .unwrap()
+                    .into_compile_options_for_strategy(mode, &src);
+                let selected_out = hpm_hcl::compile_str(&name, &src, Some(&contracts), &selected);
+                assert_eq!(selected_out.diagnostics, full_out.diagnostics, "{name}");
                 let partial_out = on_demand.compile_strategy_hcl(&name, &src, &contracts, mode);
                 assert_eq!(
                     partial_out.diagnostics, full_out.diagnostics,
                     "diagnostics diverged for {name} in {mode:?}"
                 );
                 let full_prog = full_out.program.expect("full compile program");
+                assert_eq!(
+                    selected_out.program.unwrap().program_id,
+                    full_prog.program_id,
+                    "{name}"
+                );
                 let partial_prog = partial_out.program.expect("on-demand compile program");
                 assert_eq!(partial_prog.program_id, full_prog.program_id, "{name}");
                 assert_eq!(
@@ -2439,6 +2545,7 @@ protocols = []
             ProtocolModuleRegistry::load_for_strategy_source(&base, importing_a),
             Err(ProtocolError::ProtocolModuleHashMismatch { .. })
         ));
+        assert_unmounted_import_diagnostics(&base, importing_a);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2501,6 +2608,7 @@ protocols = []
             ProtocolModuleRegistry::load_for_strategy_source(&base, &importing_valid_a),
             Err(ProtocolError::ProtocolModuleHashMismatch { ref module_id, .. }) if module_id == "mod_b"
         ));
+        assert_unmounted_import_diagnostics(&base, &importing_valid_a);
 
         // Undeclared AST import edge on a loaded module MUST fail closed even when SHA-256 matches.
         fs::write(proto_dir.join("b.hcl"), b_src_good).unwrap();
@@ -2536,6 +2644,7 @@ protocols = []
             ProtocolModuleRegistry::load_for_strategy_source(&base, &importing_valid_a),
             Err(ProtocolError::ProtocolManifestParse { .. })
         ));
+        assert_unmounted_import_diagnostics(&base, &importing_valid_a);
 
         let _ = fs::remove_dir_all(&base);
     }
