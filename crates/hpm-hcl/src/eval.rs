@@ -9394,6 +9394,50 @@ fn eval_unary(
     }
 }
 
+/// Compare simple constant collections without cloning their contents. An empty
+/// literal and an unprojected local each cost one evaluation step. All other
+/// expressions retain the ordinary evaluation, type checks and SSA lowering.
+fn collection_operand<'a>(
+    arena: &AstArena,
+    id: ExprId,
+    scope: EvalScope<'a>,
+) -> Option<(&'a ConstValue, SourceSpan)> {
+    static EMPTY_MAP: ConstValue = ConstValue::Map(Vec::new());
+    static EMPTY_LIST: ConstValue = ConstValue::List(Vec::new());
+    let expr = arena.get_expr(id)?;
+    let value = match expr.kind {
+        ExprKind::Object(entries) if entries.is_empty() => &EMPTY_MAP,
+        ExprKind::Array(items) if items.is_empty() => &EMPTY_LIST,
+        ExprKind::Traversal { root, ops } => {
+            let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+                return None;
+            };
+            if !matches!(arena.resolve(sym)?, "local" | "locals") {
+                return None;
+            }
+            let [
+                TraversalOpNode {
+                    kind: TraversalOpKind::GetAttr(field),
+                    ..
+                },
+            ] = arena.traversal_ops(ops)
+            else {
+                return None;
+            };
+            let (_, tv) = scope.lookup_scoped(&scope.env.locals, arena.resolve(*field)?)?;
+            if tv.ty != IrType::Bytes || tv.stage != Stage::Const {
+                return None;
+            }
+            let c @ (ConstValue::Map(_) | ConstValue::List(_)) = tv.as_const()? else {
+                return None;
+            };
+            c
+        }
+        _ => return None,
+    };
+    Some((value, expr.span))
+}
+
 fn eval_binary(
     arena: &AstArena,
     args: &BinExprArgs,
@@ -9402,6 +9446,22 @@ fn eval_binary(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let span = args.span;
+    if matches!(args.op, BinaryOpKind::Eq | BinaryOpKind::NotEq)
+        && let Some((lhs, lhs_span)) = collection_operand(arena, args.lhs_id, scope)
+        && let Some((rhs, rhs_span)) = collection_operand(arena, args.rhs_id, scope)
+    {
+        if !charge_eval_step(scope, lhs_span, diagnostics)
+            || !charge_eval_step(scope, rhs_span, diagnostics)
+        {
+            return None;
+        }
+        let equal = lhs == rhs;
+        return Some(TypedValue::constant(
+            ConstValue::Bool(matches!(args.op, BinaryOpKind::Eq) == equal),
+            IrType::Bool,
+            span,
+        ));
+    }
     let lhs = eval_expr_inner(arena, args.lhs_id, scope, sink.as_deref_mut(), diagnostics)?;
     if !check_host_math_stage("binary_op", &lhs, span, diagnostics) {
         return None;
@@ -11714,6 +11774,69 @@ use "book" {
                 let got_bps = compound_apy_bps(p, apr, fee, gas, U256::from(n)).unwrap();
                 let (_, want_bps) = ref_eval(p, apr, fee, gas, n).unwrap();
                 assert_eq!(got_bps, want_bps, "compound_apy_bps mismatch n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn collection_guards_preserve_structural_equality_and_operand_steps() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let mut env = EvalEnv::default();
+        let entry = |k: &str| (ConstMapKey::String(k.to_owned()), ConstValue::Bool(true));
+        let origin = SourceSpan::new(FileId(0), 0, 0);
+        for (name, value) in [
+            ("limits", ConstValue::Map(vec![entry("a"), entry("b")])),
+            ("blank", ConstValue::Map(Vec::new())),
+            ("reversed", ConstValue::Map(vec![entry("b"), entry("a")])),
+            ("items", ConstValue::List(vec![ConstValue::Bool(true)])),
+        ] {
+            env.locals.insert(
+                name.to_owned(),
+                TypedValue::constant(value, IrType::Bytes, origin),
+            );
+        }
+
+        for (lhs, op, rhs, expected, steps) in [
+            ("local.limits", "!=", "{}", true, 3),
+            ("local.blank", "!=", "{}", false, 3),
+            ("local.limits", "==", "locals.limits", true, 3),
+            ("local.limits", "==", "local.reversed", false, 3),
+            ("[]", "==", "local.items", false, 3),
+            ("{}", "!=", "[]", true, 3),
+            ("local.items", "==", "[true]", true, 4), // The element costs another step.
+        ] {
+            let text = format!("guard = {lhs} {op} {rhs}");
+            let source = SourceFile::new(FileId(1), "guards.hcl", &text).unwrap();
+            let parsed = crate::parse_source(&source);
+            let arena = &parsed.arena;
+            let id = arena
+                .get_attr(*arena.top_attrs.first().unwrap())
+                .unwrap()
+                .value;
+            let budget = core::cell::Cell::new(steps);
+            let scope = EvalScope {
+                budget: Some(&budget),
+                ..EvalScope::from_env(&env)
+            };
+            let mut diagnostics = parsed.diagnostics;
+            let value = eval_expr_in_scope(arena, id, scope, &mut diagnostics);
+            let span = arena.get_expr(id).unwrap().span;
+            let result = TypedValue::constant(ConstValue::Bool(expected), IrType::Bool, span);
+            assert_eq!(value, Some(result), "{text}");
+            assert_eq!(budget.get(), 0, "{text}");
+            assert!(diagnostics.diagnostics.is_empty(), "{diagnostics:?}");
+
+            for (remaining, operand) in [(1, lhs), (2, rhs)] {
+                budget.set(remaining);
+                let mut errors = DiagnosticEnvelope::new();
+                let value = eval_expr_in_scope(arena, id, scope, &mut errors);
+                assert!(value.is_none(), "{text}");
+                assert_eq!(errors.diagnostics.len(), 1, "{text}");
+                let error = errors.diagnostics.first().unwrap();
+                assert_eq!(error.code, DiagCode::E2013, "{text}");
+                let failed = error.primary_span.and_then(|span| source.slice(span));
+                assert_eq!(failed, Some(operand), "{text}");
             }
         }
     }
