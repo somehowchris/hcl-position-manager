@@ -113,7 +113,12 @@ object RustWireAdapter {
      * Encodes Kotlin [SliceRevisions] into canonical Rust `snake_case` `SliceRevisions` JSON
      * for pull-by-revision incremental delta queries (`dirty_slices_if_changed_json`).
      */
-    fun encodeSliceRevisionsJson(revs: SliceRevisions): String = buildJsonObject {
+    fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
+
+    internal fun fleetFilterCursor(revs: SliceRevisions): String =
+        sliceRevisionsObject(revs, requestFilter = true).toString()
+
+    private fun sliceRevisionsObject(revs: SliceRevisions, requestFilter: Boolean = false): JsonObject = buildJsonObject {
         put("review_rev", revs.reviewRev)
         put("rail_map_rev", revs.railMapRev)
         put("strata_rev", revs.strataRev)
@@ -124,7 +129,8 @@ object RustWireAdapter {
         put("saga_rev", revs.sagaRev)
         put("handoff_rev", revs.handoffRev)
         put("shell_rev", revs.shellRev)
-    }.toString()
+        if (requestFilter) put("fleet_filter_v1", true)
+    }
 
     /**
      * Decodes `FfiDispatchResult.dirty_slices_json` (a JSON array of canonical `snake_case` slice names).
@@ -196,10 +202,36 @@ object RustWireAdapter {
         base: ViewModelSnapshot,
         json: Json = DefaultBridgeJson,
         selectedWalletOverride: ExternalWalletKind? = null,
+    ): ViewModelSnapshot = decodeDirtySlicesPayload(rawJson, base, json, selectedWalletOverride, false)
+
+    internal fun decodeDirtySlicesPayload(
+        rawJson: String,
+        base: ViewModelSnapshot,
+        json: Json,
+        selectedWalletOverride: ExternalWalletKind?,
+        allowFleetFilter: Boolean,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
         val sliceRevs = decodeSliceRevisions(root.reqObj("slice_revs"))
+        if (allowFleetFilter) {
+            val expected = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)
+            if (root.size != 3 || root["revision"] != JsonPrimitive(base.revision + 1) ||
+                root["slice_revs"] != sliceRevisionsObject(expected)
+            ) {
+                throw SerializationException("Invalid Fleet filter revision")
+            }
+            val compact = "fleet_filter_v1" in root
+            val filter = if (compact) root.reqObj("fleet_filter_v1") else root.reqObj("slices").reqObj("fleet")
+            val query = filter.reqStr("search_query")
+            val chain = if (filter["chain_filter"] == JsonNull) "All" else filter.reqStr("chain_filter")
+            if (compact) {
+                if (filter.size != 2) throw SerializationException("Invalid Fleet filter update")
+                val fleet = base.fleet.copy(searchQuery = query, selectedChainFilter = chain)
+                return mergeDirtySliceObjects(revision, sliceRevs, emptyMap(), base, json, selectedWalletOverride)
+                    .copy(fleet = fleet)
+            }
+        }
         val slicesRoot = root.reqObj("slices")
         val sliceObjects = LinkedHashMap<String, JsonObject>(slicesRoot.size)
         for ((name, el) in slicesRoot) {
