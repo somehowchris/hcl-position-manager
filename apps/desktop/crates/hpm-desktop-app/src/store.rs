@@ -3107,10 +3107,13 @@ impl HpmDesktopApp {
                         mut payload,
                     }) => {
                         self.accept_fleet_owner(owner);
+                        let mut cleanup = Task::none();
                         if crossed_owner {
                             payload.sagas.clear();
                         } else if let Some(read) = saga_read {
-                            self.apply_saga_read(read, &mut payload.sagas);
+                            if let Some(retired) = self.apply_saga_read(read, &mut payload.sagas) {
+                                cleanup = retired.retire(Task::none());
+                            }
                         } else if self.snapshot.saga.sagas.is_empty() && !self.bridge_unavailable {
                             // A partial reply must hide a confirmed empty list. All
                             // conflicts predate the last complete request start, so
@@ -3131,7 +3134,7 @@ impl HpmDesktopApp {
                         });
                         let t2 =
                             self.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(payload)));
-                        Task::batch([t1, t2])
+                        Task::batch([t1, t2, cleanup])
                     }
                     Err(reason) => {
                         // Keep the last known portfolio offline, but retire pending requests.
@@ -4119,16 +4122,18 @@ impl HpmDesktopApp {
         self.fleet_row_source = source;
     }
 
+    /// Return a superseded list for cleanup only when no new records will be
+    /// hydrated. Otherwise free the old list before hydration copies the reply.
     fn apply_saga_read(
         &mut self,
         read: std::ops::Range<Instant>,
         sagas: &mut Vec<hpm_app_core::BridgeSagaRecord>,
-    ) {
+    ) -> Option<PendingSagas> {
         if let Some(last) = &mut self.last_saga_read {
             // Request sequence orders positions, but its transfer read can be older.
             if read.end < last.start {
                 sagas.clear();
-                return;
+                return None;
             }
             if read.start <= last.end {
                 let previous_end = last.end;
@@ -4145,11 +4150,11 @@ impl HpmDesktopApp {
                         } else {
                             sagas.clear();
                         }
-                        return;
+                        return None;
                     }
                 } else if !self.bridge_unavailable && same_sagas(sagas, &self.snapshot.saga.sagas) {
                     sagas.clear();
-                    return;
+                    return None;
                 }
                 // Only the list with the latest status can help a later overlap.
                 // A nested disagreement extends its conflict window. A tie rules
@@ -4157,10 +4162,16 @@ impl HpmDesktopApp {
                 let previous = self.pending_sagas.take();
                 self.reset_saga_source(false);
                 if read.end > previous_end {
+                    let replacing = !sagas.is_empty();
                     self.pending_sagas = Some(PendingSagas {
                         records: std::mem::take(sagas),
                         conflict_end: previous_end,
                     });
+                    // Preserve the cleanup slot for the new list if it also
+                    // becomes redundant at the end of this update.
+                    if replacing {
+                        return None;
+                    }
                 } else {
                     sagas.clear();
                     if read.end < previous_end
@@ -4168,19 +4179,22 @@ impl HpmDesktopApp {
                     {
                         pending.conflict_end = pending.conflict_end.max(read.end);
                         self.pending_sagas = Some(pending);
+                        return None;
                     }
                 }
-                return;
+                return previous;
             }
         }
-        self.pending_sagas = None;
+        let previous = self.pending_sagas.take();
         self.last_saga_read = Some(read);
         if sagas.is_empty() {
             if !self.snapshot.saga.sagas.is_empty() {
                 self.reset_saga_source(false);
             }
             self.bridge_unavailable = false;
+            return previous;
         }
+        None
     }
 
     fn reset_saga_source(&mut self, replaced: bool) {
@@ -7750,25 +7764,93 @@ mod fleet_freeze_tests {
 
         let (snapshot, _) = settled_bridge();
         let record = snapshot.sagas.first().expect("reserved transfer");
-        let retire = |count| {
-            super::PendingSagas {
+        let supersede = |count| {
+            let mut app = live();
+            let read = saga_read();
+            app.last_saga_read = Some(read.clone());
+            app.pending_sagas = Some(super::PendingSagas {
                 records: vec![record.clone(); count],
-                conflict_end: super::Instant::now(),
-            }
-            .retire(iced::Task::none())
+                conflict_end: read.start,
+            });
+            // A conflicting empty list at the same status rules out both lists.
+            let task = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation: app.fleet_source_generation,
+                request_seq: 2,
+                result: Ok(FetchedLiveSnapshot {
+                    owner: app.fleet_owner,
+                    saga_read: Some(read),
+                    payload: replacement(),
+                }),
+            });
+            assert!(app.pending_sagas.is_none());
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            task
         };
-        assert_eq!(retire(64).units(), 0);
-        let busy = retire(1024);
+        assert_eq!(supersede(1023).units(), 0);
+        let busy = supersede(1024);
         assert_eq!(busy.units(), 1);
-        assert_eq!(retire(1024).units(), 0);
+        assert_eq!(supersede(1024).units(), 0);
         drop(busy);
 
-        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
+        let mut cleanup = iced_runtime::task::into_stream(supersede(1024)).expect("cleanup");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
         assert!(runtime.block_on(cleanup.next()).is_none());
-        assert_eq!(retire(1024).units(), 1);
+        assert_eq!(supersede(1024).units(), 1);
+    }
+
+    #[test]
+    fn a_nested_read_keeps_the_comparison_list_until_it_is_superseded() {
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        for end in [10, 11] {
+            let mut app = live();
+            let (mut reserved, _) = settled_bridge();
+            let original = reserved.sagas.as_ptr();
+            assert!(app.apply_saga_read(at(1)..at(5), &mut Vec::new()).is_none());
+            assert!(
+                app.apply_saga_read(at(3)..at(10), &mut reserved.sagas)
+                    .is_none()
+            );
+            assert!(app.apply_saga_read(at(4)..at(6), &mut Vec::new()).is_none());
+            let retired = app
+                .apply_saga_read(at(7)..at(end), &mut Vec::new())
+                .expect("a tied or later status retires the old transfer list");
+            assert_eq!(retired.records.as_ptr(), original);
+            assert_eq!(retired.conflict_end, at(6));
+            assert_eq!(app.pending_sagas.is_some(), end > 10);
+            assert!(app.bridge_unavailable);
+        }
+    }
+
+    #[test]
+    fn publishing_transfers_releases_the_comparison_list_before_hydration() {
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        for start in [6, 11] {
+            let mut app = live();
+            let (mut reply, _) = settled_bridge();
+            let incoming = reply.sagas.as_ptr();
+            app.last_saga_read = Some(at(3)..at(10));
+            app.pending_sagas = Some(super::PendingSagas {
+                records: reply.sagas.clone(),
+                conflict_end: at(5),
+            });
+            // Both an overlapping confirmation and a disjoint read publish
+            // the incoming list without handing the old one to the worker.
+            assert!(
+                app.apply_saga_read(at(start)..at(12), &mut reply.sagas)
+                    .is_none()
+            );
+            assert!(app.pending_sagas.is_none());
+            assert_eq!(reply.sagas.len(), 1);
+            assert_eq!(reply.sagas.as_ptr(), incoming);
+        }
     }
 
     #[test]
