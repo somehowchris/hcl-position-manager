@@ -50,8 +50,8 @@ use crate::analyze_jobs::{AnalyzeJobKey, AnalyzeOutcome, EndBlock};
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
     AnalyzeRequest, AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, DualValuationDto,
-    HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
-    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
+    PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse, SagaListResponse,
+    SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
 use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error, problem_response};
 use crate::handlers::{
@@ -895,6 +895,50 @@ async fn window_still_ends_at(
         }))
 }
 
+// The domain series already has the public row representation. Move the rows into the
+// response to avoid copying each field into a second allocation. The export
+// still needs its own header because the API uses an EIP-55 address.
+#[derive(Serialize)]
+struct AnalyzeExportWire {
+    schema_version: String,
+    address: String,
+    base_currency: String,
+    cost_basis_method: CostBasisMethod,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    summary: hpm_domain::HistoricalPerformanceSummary,
+    series: Vec<hpm_domain::HistoricalCheckpointRow>,
+}
+
+impl From<hpm_domain::HistoricalAnalyticsExport> for AnalyzeExportWire {
+    fn from(export: hpm_domain::HistoricalAnalyticsExport) -> Self {
+        Self {
+            schema_version: export.schema_version,
+            address: export.address.to_checksum(None),
+            base_currency: export.base_currency.to_string(),
+            cost_basis_method: export.cost_basis_method,
+            from_unix_secs: export.from_unix_secs,
+            to_unix_secs: export.to_unix_secs,
+            summary: export.summary,
+            series: export.series,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AnalyzeResponseWire {
+    schema_version: &'static str,
+    address: String,
+    chain: &'static str,
+    discovered_positions_count: usize,
+    discovered_interactions_count: usize,
+    export: AnalyzeExportWire,
+    lots: Vec<TaxLotDto>,
+    lot_accounting_warnings: Vec<String>,
+    reconciliation_csv: String,
+    reconciliation_json: String,
+}
+
 async fn run_analyze(
     state: ApiState,
     trace_id: String,
@@ -931,7 +975,7 @@ async fn build_analyze_response(
     trace_id: String,
     session_key: String,
     req: &AnalyzeRequest,
-) -> Result<(AnalyzeResponse, EndBlock), ApiError> {
+) -> Result<(AnalyzeResponseWire, EndBlock), ApiError> {
     let started = Instant::now();
     let instance = String::from("/v1/analyze");
 
@@ -1121,7 +1165,7 @@ async fn build_analyze_response(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_history_analyze(elapsed_us);
 
-    let export_dto = HistoricalAnalyticsExportDto::from_domain(&bundle.export);
+    let export_dto = AnalyzeExportWire::from(bundle.export);
     // One row per open lot. The ledger keeps each acquisition as its own lot under every
     // cost-basis method, so a weighted-average position lists one row per acquisition, each with
     // its own acquisition date and original quantity; the rows sum to the position's pooled
@@ -1162,10 +1206,10 @@ async fn build_analyze_response(
         }),
     );
 
-    let response = AnalyzeResponse {
-        schema_version: String::from(SCHEMA_VERSION),
+    let response = AnalyzeResponseWire {
+        schema_version: SCHEMA_VERSION,
         address: owner.to_checksum(None),
-        chain: String::from(chain.slug()),
+        chain: chain.slug(),
         discovered_positions_count: bundle.discovery.positions.len(),
         discovered_interactions_count: bundle.discovery.interactions.len(),
         export: export_dto,
@@ -1802,6 +1846,107 @@ mod view_tests {
             serde_json::to_vec(&dto).ok(),
             "PortfolioSnapshotView must serialize byte-for-byte identically to PortfolioSnapshotDto"
         );
+    }
+
+    #[test]
+    fn analyze_response_wire_matches_public_dto() {
+        use hpm_domain::{
+            Chain, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
+            HistoricalPerformanceSummary, PositionId, ValuationCompleteness,
+        };
+
+        use super::{AnalyzeExportWire, AnalyzeResponseWire};
+        use crate::dto::{AnalyzeResponse, HistoricalAnalyticsExportDto};
+
+        let owner = Address::repeat_byte(0xab);
+        for chain in Chain::ALL {
+            for method in [
+                CostBasisMethod::Fifo,
+                CostBasisMethod::WeightedAverage,
+                CostBasisMethod::SpecificId,
+            ] {
+                let mut export = HistoricalAnalyticsExport {
+                    schema_version: hpm_domain::SCHEMA_VERSION.to_owned(),
+                    address: owner,
+                    base_currency: hpm_domain::AssetId::native(chain),
+                    cost_basis_method: method,
+                    from_unix_secs: 1,
+                    to_unix_secs: 2,
+                    summary: HistoricalPerformanceSummary {
+                        start_nav_base_raw: None,
+                        end_nav_base_raw: Some("15".to_owned()),
+                        net_external_cashflow_base_raw: "-2".to_owned(),
+                        total_pnl_base_raw: None,
+                        cumulative_twr_bps: Some(-9),
+                        cumulative_mwr_bps: None,
+                        max_drawdown_bps: 8,
+                    },
+                    series: Vec::new(),
+                };
+                for completeness in [
+                    ValuationCompleteness::Complete,
+                    ValuationCompleteness::Partial,
+                    ValuationCompleteness::Unavailable,
+                ] {
+                    let layer = completeness != ValuationCompleteness::Complete;
+                    export.series.push(HistoricalCheckpointRow {
+                        timestamp_unix_secs: 2,
+                        chain,
+                        block_number: 7,
+                        block_hash: alloy_primitives::B256::repeat_byte(0xaf),
+                        position_id: layer
+                            .then(|| PositionId::new("test_layer").expect("valid ID")),
+                        protocol: layer.then(|| "demo \"layer\"".to_owned()),
+                        layer_depth: layer.then_some(1),
+                        onchain_mark_base_raw: (!layer).then(|| "15".to_owned()),
+                        swap_realizable_base_raw: None,
+                        inefficiency_gap_bps: None,
+                        external_cashflow_base_raw: "-2".to_owned(),
+                        principal_base_raw: "11".to_owned(),
+                        native_yield_base_raw: "1".to_owned(),
+                        swap_fees_base_raw: "0".to_owned(),
+                        incentives_base_raw: "0".to_owned(),
+                        protocol_fees_base_raw: "0".to_owned(),
+                        gas_fees_base_raw: "0".to_owned(),
+                        realized_pnl_base_raw: "3".to_owned(),
+                        unrealized_pnl_base_raw: "-7".to_owned(),
+                        cumulative_twr_bps: None,
+                        cumulative_mwr_bps: Some(18),
+                        completeness,
+                    });
+                }
+                let dto = AnalyzeResponse {
+                    schema_version: hpm_domain::SCHEMA_VERSION.to_owned(),
+                    address: owner.to_checksum(None),
+                    chain: chain.slug().to_owned(),
+                    discovered_positions_count: 2,
+                    discovered_interactions_count: 3,
+                    export: HistoricalAnalyticsExportDto::from_domain(&export),
+                    lots: Vec::new(),
+                    lot_accounting_warnings: vec!["warning\n".to_owned()],
+                    reconciliation_csv: "x,y\r\n".to_owned(),
+                    reconciliation_json: "{\"x\":7}".to_owned(),
+                };
+                let expected = serde_json::to_vec(&dto).expect("serialize DTO");
+                let wire = AnalyzeResponseWire {
+                    schema_version: hpm_domain::SCHEMA_VERSION,
+                    address: dto.address,
+                    chain: chain.slug(),
+                    discovered_positions_count: dto.discovered_positions_count,
+                    discovered_interactions_count: dto.discovered_interactions_count,
+                    export: AnalyzeExportWire::from(export),
+                    lots: dto.lots,
+                    lot_accounting_warnings: dto.lot_accounting_warnings,
+                    reconciliation_csv: dto.reconciliation_csv,
+                    reconciliation_json: dto.reconciliation_json,
+                };
+                assert_eq!(
+                    serde_json::to_vec(&wire).expect("serialize wire"),
+                    expected,
+                    "API response bytes for {chain:?} and {method:?}"
+                );
+            }
+        }
     }
 
     fn test_state_with_saga_store() -> (tempfile::TempDir, crate::state::ApiState) {
