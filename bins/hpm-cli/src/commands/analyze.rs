@@ -774,10 +774,10 @@ fn enrich_reconcile_json_dom_fallback(
 
 /// Embeds `lot_ledger` (including `accounting_complete` and `accounting_warnings`) into the
 /// exported reconciliation JSON document while preserving every `HistoricalAnalyticsExport` field.
-fn enrich_reconcile_json(
-    base_json: &str,
+fn enrich_reconcile_json<'a>(
+    base_json: &'a str,
     lot_summary: &LotLedgerSummary,
-) -> Result<String, CliError> {
+) -> Result<(&'a str, String), CliError> {
     let shape = scan_top_level_json_zero_alloc(base_json).map_err(|e| CliError::Codec {
         detail: format!("failed parsing reconciliation JSON for lot enrichment: {e}"),
     })?;
@@ -787,11 +787,11 @@ fn enrich_reconcile_json(
         has_lot_ledger: false,
     } = shape
     else {
-        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary).map(|json| ("", json));
     };
 
     let Some(prefix) = base_json.trim_end().strip_suffix('}') else {
-        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary).map(|json| ("", json));
     };
 
     if base_json.contains('\n') {
@@ -814,20 +814,19 @@ fn enrich_reconcile_json(
             out.push_str("{\n  \"lot_ledger\": ");
             push_indented_json_lines(&mut out, &lot_pretty, "  ");
             out.push_str("\n}");
-            Ok(out)
+            Ok(("", out))
         } else {
             let body = prefix.trim_end();
             let mut out = String::with_capacity(
-                body.len()
-                    .saturating_add(lot_pretty.len())
+                lot_pretty
+                    .len()
                     .saturating_add(extra_indent)
                     .saturating_add(24),
             );
-            out.push_str(body);
             out.push_str(",\n  \"lot_ledger\": ");
             push_indented_json_lines(&mut out, &lot_pretty, "  ");
             out.push_str("\n}");
-            Ok(out)
+            Ok((body, out))
         }
     } else {
         let lot_compact_bytes = serde_json::to_vec(lot_summary).map_err(|e| CliError::Codec {
@@ -841,21 +840,27 @@ fn enrich_reconcile_json(
             out.push_str("{\"lot_ledger\":");
             out.push_str(lot_compact);
             out.push('}');
-            Ok(out)
+            Ok(("", out))
         } else {
             let body = prefix.trim_end();
-            let mut out = String::with_capacity(
-                body.len()
-                    .saturating_add(lot_compact.len())
-                    .saturating_add(16),
-            );
-            out.push_str(body);
+            let mut out = String::with_capacity(lot_compact.len().saturating_add(16));
             out.push_str(",\"lot_ledger\":");
             out.push_str(lot_compact);
             out.push('}');
-            Ok(out)
+            Ok((body, out))
         }
     }
+}
+
+fn write_reconcile_json_file(path: &Path, (body, suffix): (&str, String)) -> Result<(), CliError> {
+    use std::io::Write as _;
+
+    fs::File::create(path)
+        .and_then(|mut file| {
+            file.write_all(body.as_bytes())?;
+            file.write_all(suffix.as_bytes())
+        })
+        .map_err(|e| CliError::io("write reconcile JSON", e))
 }
 
 #[expect(
@@ -1030,7 +1035,7 @@ fn write_reconciliation_exports(
         {
             fs::create_dir_all(parent).map_err(|e| CliError::io("create reconcile dir", e))?;
         }
-        fs::write(target, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+        write_reconcile_json_file(target, json)?;
         return Ok(ExportedArtifacts {
             csv_path: None,
             json_path: Some(format!("{}", target.display())),
@@ -1045,7 +1050,7 @@ fn write_reconciliation_exports(
     let summary_path = target.join(format!("{stem}_summary.json"));
 
     write_reconcile_csv_file(&csv_path, base_csv, lot_summary)?;
-    fs::write(&json_path, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+    write_reconcile_json_file(&json_path, json)?;
 
     let summary_doc = SummaryArtifact {
         schema_version: hpm_domain::SCHEMA_VERSION,
@@ -1581,6 +1586,59 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_json_borrows_the_original_body_and_writes_exact_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("wallet.json");
+        let summary = sample_lot_ledger_summary();
+        let compact = serde_json::to_string(&summary).expect("compact ledger");
+        let pretty = serde_json::to_string_pretty(&summary)
+            .expect("pretty ledger")
+            .replace('\n', "\n  ");
+        for (prefix, ending, suffix) in [
+            (
+                r#"  {"series":[ "二}" ]"#,
+                "  } ",
+                format!(r#","lot_ledger":{compact}}}"#),
+            ),
+            (
+                "{\r\n  \"series\": [ ]",
+                "\r\n}\r\n",
+                format!(",\n  \"lot_ledger\": {pretty}\n}}"),
+            ),
+        ] {
+            let input = format!("{prefix}{ending}");
+            let (body, _) = enrich_reconcile_json(&input, &summary).expect("enrich JSON");
+            assert_eq!(body, prefix, "borrow the entire original prefix");
+            assert_eq!(body.as_ptr(), input.as_ptr(), "reuse the input allocation");
+
+            std::fs::write(&path, [b'x'; 1024]).expect("seed longer JSON");
+            write_sample_export(&path, &input).expect("JSON export");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read JSON"),
+                format!("{prefix}{suffix}"),
+                "preserve original formatting and truncate stale bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_json_create_error_keeps_write_context() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("wallet.json");
+        std::fs::create_dir(&path).expect("block JSON creation");
+        assert!(
+            matches!(
+                write_sample_export(&path, r#"{"series":[]}"#),
+                Err(CliError::Io {
+                    context: "write reconcile JSON",
+                    ..
+                })
+            ),
+            "retain JSON write context on file creation errors"
+        );
+    }
+
+    #[test]
     fn reconcile_directory_writes_both_formats_and_summary() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let single = tmp.path().join("single.csv");
@@ -1707,8 +1765,9 @@ mod tests {
             ("non_object_null", "null"),
         ];
         for (label, input) in valid_cases {
-            let fast = enrich_reconcile_json(input, &summary)
+            let (body, suffix) = enrich_reconcile_json(input, &summary)
                 .map_err(|e| format!("{label}: fast failed: {e}"))?;
+            let fast = format!("{body}{suffix}");
             let dom = super::enrich_reconcile_json_dom_fallback(input, &summary)
                 .map_err(|e| format!("{label}: dom failed: {e}"))?;
             let fast_val: serde_json::Value = serde_json::from_str(&fast)
@@ -1728,15 +1787,17 @@ mod tests {
                 return Err(format!("{label}: canonical JSON byte mismatch"));
             }
         }
-        let compact_out = enrich_reconcile_json("{}", &summary)
+        let (body, suffix) = enrich_reconcile_json("{}", &summary)
             .map_err(|e| format!("compact empty failed: {e}"))?;
+        let compact_out = format!("{body}{suffix}");
         if compact_out.contains('\n') {
             return Err(format!(
                 "compact {{}} should stay single-line: {compact_out}"
             ));
         }
-        let pretty_out = enrich_reconcile_json(&multi_checkpoint_pretty, &summary)
+        let (body, suffix) = enrich_reconcile_json(&multi_checkpoint_pretty, &summary)
             .map_err(|e| format!("pretty failed: {e}"))?;
+        let pretty_out = format!("{body}{suffix}");
         if !pretty_out.contains("\n  \"lot_ledger\": {\n") {
             return Err(format!("pretty output lost indentation:\n{pretty_out}"));
         }
@@ -1889,8 +1950,9 @@ mod tests {
             ));
         }
 
-        let enriched_json = enrich_reconcile_json("{\"series\":[]}", &summary)
+        let (body, suffix) = enrich_reconcile_json("{\"series\":[]}", &summary)
             .map_err(|e| format!("enrich_reconcile_json: {e}"))?;
+        let enriched_json = format!("{body}{suffix}");
         let parsed: serde_json::Value = serde_json::from_str(&enriched_json)
             .map_err(|e| format!("parse enriched json: {e}"))?;
         if parsed
