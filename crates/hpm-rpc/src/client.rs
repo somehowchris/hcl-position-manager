@@ -5591,6 +5591,7 @@ impl ErpcClient {
         let mut in_flight = FuturesUnordered::new();
         let mut backoff_until: Option<tokio::time::Instant> = None;
 
+        let mut replayed = false;
         while !scheduler.is_done() {
             if let Some(deadline) = backoff_until {
                 if tokio::time::Instant::now() >= deadline {
@@ -5615,6 +5616,17 @@ impl ErpcClient {
             let Some(outcome) = in_flight.next().await else {
                 break;
             };
+            // A lost reply is not evidence that the chain rejects arrays. Replay one
+            // idempotent POST per scan, keeping the same in-flight scheduler slot.
+            if !replayed
+                && backoff_until.is_none()
+                && self.is_json_rpc_batch_supported(chain)
+                && let LogUnitOutcome::BatchDisconnected { windows } = outcome
+            {
+                replayed = true;
+                in_flight.push(self.execute_log_work_unit(chain, filter, LogWorkUnit { windows }));
+                continue;
+            }
             let backoff_ms =
                 self.apply_log_unit_outcome(chain, &mut scheduler, &mut completed_pages, outcome)?;
             if backoff_ms > 0 {
@@ -5711,6 +5723,21 @@ impl ErpcClient {
         };
 
         if let Err(err) = send_res {
+            if let alloy_json_rpc::RpcError::Transport(transport) = &err
+                && !transport.is_http_error()
+                && !transport.is_non_retryable()
+                && matches!(
+                    classify_transient_transport_detail(
+                        RpcFailureLayer::Transport,
+                        &format_error_chain(&err),
+                    ),
+                    Some(TransientRetryKind::ImmediateFirstEof)
+                )
+            {
+                return LogUnitOutcome::BatchDisconnected {
+                    windows: unit.windows,
+                };
+            }
             let detail = err.to_string();
             return classify_log_batch_send_error(chain, unit.windows, detail);
         }
@@ -5770,7 +5797,8 @@ impl ErpcClient {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 Err(err)
             }
-            LogUnitOutcome::BatchUnsupported { windows } => {
+            LogUnitOutcome::BatchDisconnected { windows }
+            | LogUnitOutcome::BatchUnsupported { windows } => {
                 self.disable_json_rpc_batch(chain);
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 scheduler.on_batch_unsupported(windows);
@@ -6259,6 +6287,9 @@ enum LogUnitOutcome {
     Items {
         was_batch: LogUnitBatchKind,
         results: Vec<(BlockWindow, Result<Vec<Log>, RpcError>)>,
+    },
+    BatchDisconnected {
+        windows: Vec<BlockWindow>,
     },
     BatchUnsupported {
         windows: Vec<BlockWindow>,
