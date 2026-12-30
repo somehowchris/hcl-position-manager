@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
+import {
+  createFleetColumnOrders,
+  createFleetOrder,
+  fleetRowIndex,
+  type IndexedFleetRow,
+} from "./fleetOrder";
 
 function entries(labels: readonly string[]): IndexedFleetRow[] {
   return labels.map((label, sourceIndex) => ({
@@ -136,4 +141,64 @@ test("Label toggles compare only adjacent labels once and retain both orders for
   assert.deepEqual(select(() => true, "asc"), reverse);
   assert.deepEqual(select((e) => e.sourceIndex < 4, "asc"), reverse.filter((r) => +r.positionId < 4));
   assert.equal(calls, 0);
+});
+
+test("Fleet reuses the previous column and index only for matching rows", () => {
+  const indexed = entries(["B", "A", "a", "B", "Ä", "A\u0308"]);
+  const collator = new Intl.Collator("de-CH");
+  const column = createFleetColumnOrders(indexed, collator);
+  const all = () => true;
+  const labels = column("label")(all);
+  const byId = fleetRowIndex(labels);
+  const exits = column("exitBase")(all);
+  assert.notEqual(fleetRowIndex(exits), byId);
+  assert.equal(column("label")(all), labels);
+  assert.equal(fleetRowIndex(column("label")(all)), byId);
+  assert.equal(column("exitBase")(all), exits);
+
+  const subset = column("label")((e) => e.sourceIndex % 2 === 0);
+  assert.deepEqual(subset, labels.filter((row) => Number(row.positionId) % 2 === 0));
+  assert.notEqual(fleetRowIndex(subset), byId);
+  assert.equal(fleetRowIndex(subset).has("1"), false);
+  assert.equal(column("exitBase")(all), exits);
+  const ascending = column("label")(all, "asc");
+  assert.deepEqual(ascending, createFleetOrder(indexed, "label", "asc", collator)(all));
+  assert.equal(column("exitBase")(all), exits);
+  assert.deepEqual(column("label")(all), labels);
+  for (const [index, row] of labels.entries()) assert.equal(byId.get(row.positionId), index);
+});
+
+test("Fleet evicts the least recently used column and isolates new snapshots", () => {
+  const indexed = entries(["A", "B", "C"]);
+  const column = createFleetColumnOrders(indexed, null);
+  const exit = column("exitBase");
+  const label = column("label");
+  assert.equal(column("exitBase"), exit);
+  column("markBase");
+  assert.equal(column("exitBase"), exit);
+  assert.notEqual(column("label"), label);
+
+  const fresh = entries(["Z", "B", "C"]);
+  const newColumn = createFleetColumnOrders(fresh, null);
+  assert.notEqual(newColumn("exitBase"), exit);
+  assert.equal(newColumn("label")(() => true)[0], fresh[0]!.row);
+});
+
+test("Revisiting a column resets direction and rechecks equal-sized filter replacements", () => {
+  const indexed = entries(["A", "B", "C", "D", "E", "F"]);
+  const column = createFleetColumnOrders(indexed, null);
+  const even = (entry: IndexedFleetRow) => entry.sourceIndex % 2 === 0;
+  const odd = (entry: IndexedFleetRow) => !even(entry);
+  for (const key of ["label", "exitBase"] as const) {
+    const first = column(key)(even, "asc");
+    const firstIndex = fleetRowIndex(first);
+    column("markBase")(odd);
+    const next = column(key)(odd);
+    assert.deepEqual(next, createFleetOrder(indexed, key, "desc", null)(odd));
+    assert.deepEqual([...fleetRowIndex(next).keys()], next.map((row) => row.positionId));
+    assert.equal(firstIndex.has("0"), true);
+    assert.equal(fleetRowIndex(next).has("0"), false);
+    // A held inspection array must not keep a superseded index cached.
+    assert.notEqual(fleetRowIndex(first), firstIndex);
+  }
 });

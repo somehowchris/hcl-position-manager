@@ -102,7 +102,42 @@ export function createFleetOrder(
       order = sorted.map((entry) => entry.sourceIndex);
       rows = sorted.map((entry) => entry.row);
     }
+    // Inspection may still hold the old rows, but this selector can no longer reuse their index.
+    rowIndexes.delete(previous);
     previous = rows;
     return rows;
   };
+}
+
+// Switching columns resets the direction to descending. Keep the current
+// and previous column only, scoped to one indexed snapshot and collator.
+export function createFleetColumnOrders(
+  entries: readonly IndexedFleetRow[],
+  labelCollator: Intl.Collator | null,
+) {
+  type Column = { key: LedgerSortKey; select: ReturnType<typeof createFleetOrder> };
+  let current: Column | undefined;
+  let previous: Column | undefined;
+  return (key: LedgerSortKey) => {
+    if (current?.key === key) return current.select;
+    const next = previous?.key === key
+      ? previous
+      : { key, select: createFleetOrder(entries, key, "desc", labelCollator) };
+    previous = current;
+    current = next;
+    return next.select;
+  };
+}
+
+// The ordering and inspection helpers never mutate returned arrays.
+// A discarded order must not be kept alive by its selection index.
+const rowIndexes = new WeakMap<readonly FleetPositionRow[], ReadonlyMap<string, number>>();
+
+export function fleetRowIndex(rows: readonly FleetPositionRow[]): ReadonlyMap<string, number> {
+  const previous = rowIndexes.get(rows);
+  if (previous) return previous;
+  const map = new Map<string, number>();
+  for (let i = 0; i < rows.length; i += 1) map.set(rows[i]!.positionId, i);
+  rowIndexes.set(rows, map);
+  return map;
 }
