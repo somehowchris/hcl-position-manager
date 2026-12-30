@@ -3584,6 +3584,7 @@ dependencies = [
  "alloy-rpc-client",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
+ "alloy-transport",
  "alloy-transport-http",
  "brotli",
  "bytes",

@@ -51,6 +51,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
+use crate::transport::{excerpt, hide_credentials, rpc_client};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -444,7 +445,7 @@ fn make_rpc_client(
             build_strict_erpc_http_client_with_timeouts(connect_timeout, request_timeout)?
         }
     };
-    Ok(RpcClient::new_http_with_client(http_client, url.clone()))
+    Ok(rpc_client(http_client, url.clone()))
 }
 
 /// Strictly RPC-only Alloy JSON-RPC client pinned to local `erpc` gateways (`SPEC-08 §3`).
@@ -699,7 +700,7 @@ impl ErpcClient {
             attempt = attempt + 1,
             delay_ms = delay.as_millis(),
             ?kind,
-            reason = %detail,
+            reason = %excerpt(detail),
             "retrying idempotent read-only RPC after transient transport fault"
         );
         Some(delay)
@@ -4083,6 +4084,21 @@ impl ErpcClient {
         Ok(results)
     }
 
+    /// A failed `method` call with the endpoint's own `detail`, without the credentials in its URL.
+    ///
+    /// Requests that bypass [`rpc_client`] must build their errors with this.
+    fn failed_call(&self, chain: Chain, method: &'static str, detail: &str) -> RpcError {
+        let url = self.config.endpoints().get(&chain);
+        RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: url.map_or_else(
+                || String::from(detail),
+                |url| hide_credentials(url, detail.as_bytes()).into_owned(),
+            ),
+        }
+    }
+
     async fn send_batch_with_permit(
         &self,
         chain: Chain,
@@ -5415,7 +5431,7 @@ impl ErpcClient {
                     %chain,
                     split_from = slice.len(),
                     learned_cap = next_cap,
-                    reason = %err,
+                    reason = %excerpt(&err.to_string()),
                     "splitting Multicall3 batch after upstream size limit"
                 );
                 Ok(MulticallWaveOutcome::Split {

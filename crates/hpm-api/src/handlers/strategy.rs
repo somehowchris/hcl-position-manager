@@ -71,8 +71,8 @@ use crate::dto::{
     SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
 };
 use crate::error::{
-    ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
-    scan_json_bytes_for_forbidden_custody_field,
+    ApiError, CustodyScanOutcome, ProblemDetailsDto, describe_rpc_error, has_json_content_type,
+    map_runtime_error, scan_json_bytes_for_forbidden_custody_field,
 };
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
@@ -3482,6 +3482,7 @@ fn map_core_account_fetch_error(
     params: &LiveRpcFetchParams<'_>,
     err: &hpm_rpc::RpcError,
 ) -> ApiError {
+    let err = describe_rpc_error(err, params.trace_id);
     let (title, detail) = if addr == CANONICAL_MULTICALL3 {
         (
             "Live RPC Multicall3 Code Fetch Failed",
@@ -3630,7 +3631,10 @@ async fn fetch_live_sim_rpc_data(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E7002,
             title: "Live RPC Snapshot Header Fetch Failed",
-            detail: format!("failed fetching pinned snapshot header: {err}"),
+            detail: format!(
+                "failed fetching pinned snapshot header: {}",
+                describe_rpc_error(&err, params.trace_id)
+            ),
             instance: String::from(params.instance),
             trace_id: String::from(params.trace_id),
         })?;

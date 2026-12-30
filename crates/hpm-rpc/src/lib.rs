@@ -15,6 +15,11 @@ mod fees;
 pub mod guard;
 pub mod logs;
 pub mod multicall;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility keeps fee internals private and satisfies unreachable_pub"
+)]
+mod transport;
 pub mod types;
 
 pub use client::{
@@ -37,6 +42,7 @@ pub use multicall::{
     MulticallFailurePolicy, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, estimated_aggregate3_calldata_bytes, partition_multicall_batches,
 };
+pub use transport::{excerpt, hide_credentials};
 pub use types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, SnapshotHeader,

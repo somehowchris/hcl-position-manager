@@ -94,6 +94,7 @@ alloy-consensus = { version = "=2.5.0", default-features = false, features = ["s
 alloy-eip7928 = { version = "=0.4.13", default-features = false }
 alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
 alloy-rpc-client = { version = "=2.5.0", default-features = false, features = ["reqwest"] }
+alloy-transport = { version = "=2.5.0", default-features = false }
 alloy-transport-http = { version = "=2.5.0", default-features = false }
 alloy-rpc-types-eth = { version = "=2.5.0", default-features = false, features = ["std", "serde"] }
 alloy-json-rpc = { version = "=2.5.0", default-features = false }
