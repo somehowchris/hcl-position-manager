@@ -928,13 +928,7 @@ impl ErpcClient {
             let hdr = self
                 .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
                 .await?;
-            if hdr.block_number != block {
-                return Err(RpcError::BlockContextMismatch {
-                    chain,
-                    block,
-                    detail: "batch block header number",
-                });
-            }
+            HeaderRead::Snapshot.validate(block, &hdr)?;
             return Ok(BTreeMap::from([(block, hdr)]));
         }
 
@@ -945,7 +939,7 @@ impl ErpcClient {
                     chain,
                     &unique,
                     &fallback_budget,
-                    CacheReadMode::AllowCache,
+                    HeaderRead::Snapshot,
                 )
                 .await?;
             return Ok(pairs.into_iter().collect());
@@ -964,7 +958,7 @@ impl ErpcClient {
                         .saturating_add(MAX_HEADER_JSON_RPC_BATCH_SIZE)
                         .min(unique_ref.len());
                     let chunk = unique_ref.get(start..end).unwrap_or_default();
-                    self.fetch_header_batch_chunk(chain, chunk, &budget, CacheReadMode::AllowCache)
+                    self.fetch_header_batch_chunk(chain, chunk, &budget, HeaderRead::Snapshot)
                         .await
                 }
             })
@@ -991,7 +985,7 @@ impl ErpcClient {
         chain: Chain,
         initial_chunk: &[u64],
         fallback_budget: &Semaphore,
-        cache_mode: CacheReadMode,
+        read: HeaderRead<'_>,
     ) -> Result<HeaderBatch, RpcError> {
         let mut out = Vec::with_capacity(initial_chunk.len());
         let mut next_width = initial_chunk.len();
@@ -1003,14 +997,14 @@ impl ErpcClient {
             }
             if !self.is_json_rpc_batch_supported(chain) || slice.len() == 1 {
                 let mut pairs = self
-                    .fetch_headers_single_concurrent(chain, slice, fallback_budget, cache_mode)
+                    .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                     .await?;
                 out.append(&mut pairs);
                 continue;
             }
 
             match self
-                .send_header_json_rpc_batch(chain, slice, fallback_budget, cache_mode)
+                .send_header_json_rpc_batch(chain, slice, fallback_budget, read)
                 .await
             {
                 Ok(mut batch) => {
@@ -1020,7 +1014,7 @@ impl ErpcClient {
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(chain);
                     let mut pairs = self
-                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, cache_mode)
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                         .await?;
                     out.append(&mut pairs);
                 }
@@ -1034,7 +1028,7 @@ impl ErpcClient {
                 }
                 Err(BatchChunkError::PayloadTooLarge) => {
                     let mut pairs = self
-                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, cache_mode)
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                         .await?;
                     out.append(&mut pairs);
                 }
@@ -1052,11 +1046,11 @@ impl ErpcClient {
         chain: Chain,
         blocks: &[u64],
         fallback_budget: &Semaphore,
-        cache_mode: CacheReadMode,
+        read: HeaderRead<'_>,
     ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let client = self
-            .resolve_client_for(chain, cache_mode)
+            .resolve_client_for(chain, read.cache_mode())
             .map_err(BatchChunkError::Rpc)?;
 
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
@@ -1119,7 +1113,7 @@ impl ErpcClient {
             }
 
             return self
-                .collect_header_batch_waiters(chain, waiters, fallback_budget, cache_mode)
+                .collect_header_batch_waiters(chain, waiters, fallback_budget, read)
                 .await;
         }
 
@@ -1135,11 +1129,12 @@ impl ErpcClient {
         chain: Chain,
         waiters: Vec<(u64, Waiter<Option<Block>>)>,
         fallback_budget: &Semaphore,
-        cache_mode: CacheReadMode,
+        read: HeaderRead<'_>,
     ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         // About 2.5 MB at 69 JSON bytes per transaction hash.
         const HASHES_PER_REPLY: usize = 36_000;
+        let cache_mode = read.cache_mode();
         let mut transactions = 0_usize;
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
@@ -1150,13 +1145,9 @@ impl ErpcClient {
                 Ok(Some(blk)) => {
                     let hdr = snapshot_header(chain, &blk.header);
                     transactions = transactions.saturating_add(blk.transactions.len());
-                    if hdr.block_number != block {
-                        return Err(BatchChunkError::Rpc(RpcError::BlockContextMismatch {
-                            chain,
-                            block,
-                            detail: "batch block header number",
-                        }));
-                    }
+                    // A confirmed conflict must not wait behind retries for
+                    // other items or be hidden by a later failed read.
+                    read.validate(block, &hdr).map_err(BatchChunkError::Rpc)?;
                     resolved.push((block, hdr));
                 }
                 Ok(None) => {
@@ -1216,7 +1207,7 @@ impl ErpcClient {
         let next_width = (HASHES_PER_REPLY / average).max(DEFAULT_CODE_BATCH_CONCURRENCY / 2);
         if !retry_blocks.is_empty() {
             let mut recovered = self
-                .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget, cache_mode)
+                .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget, read)
                 .await
                 .map_err(BatchChunkError::Rpc)?;
             resolved.append(&mut recovered);
@@ -1232,7 +1223,7 @@ impl ErpcClient {
         chain: Chain,
         blocks: &[u64],
         fallback_budget: &Semaphore,
-        cache_mode: CacheReadMode,
+        read: HeaderRead<'_>,
     ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
         let mut out = Vec::with_capacity(blocks.len());
         let mut fetches = stream::iter(blocks.iter().copied())
@@ -1247,7 +1238,7 @@ impl ErpcClient {
                             detail: format!("header batch fallback semaphore closed: {err}"),
                         })?;
                 let selector = BlockNumberOrTag::Number(block);
-                let hdr = match cache_mode {
+                let hdr = match read.cache_mode() {
                     CacheReadMode::AllowCache => {
                         self.fetch_snapshot_header(chain, selector).await?
                     }
@@ -1255,13 +1246,7 @@ impl ErpcClient {
                         self.fetch_snapshot_header_uncached(chain, selector).await?
                     }
                 };
-                if hdr.block_number != block {
-                    return Err(RpcError::BlockContextMismatch {
-                        chain,
-                        block,
-                        detail: "batch block header number",
-                    });
-                }
+                read.validate(block, &hdr)?;
                 Ok::<(u64, SnapshotHeader), RpcError>((block, hdr))
             })
             .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
@@ -5425,19 +5410,13 @@ impl ErpcClient {
             return Ok(logs);
         }
         self.verify_header_canonical(header).await?;
-        let mut checks = stream::iter(observed_blocks)
-            .map(|(number, hash)| async move {
+        let read = HeaderRead::VerifyLogs(&observed_blocks);
+        let mut checks = stream::iter(observed_blocks.keys().copied())
+            .map(|number| async move {
                 let canonical = self
                     .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(number))
                     .await?;
-                if canonical.block_hash != hash {
-                    return Err(RpcError::ReorgDetected {
-                        chain,
-                        expected: canonical.block_hash,
-                        observed: hash,
-                    });
-                }
-                Ok(())
+                read.validate(number, &canonical)
             })
             .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
 
@@ -5464,24 +5443,13 @@ impl ErpcClient {
             let budget = &budget;
             async move {
                 let results = self
-                    .fetch_header_batch_chunk(chain, &blocks, budget, CacheReadMode::SkipCacheRead)
+                    .fetch_header_batch_chunk(
+                        chain,
+                        &blocks,
+                        budget,
+                        HeaderRead::VerifyLogs(observed_blocks),
+                    )
                     .await?;
-                for (number, canonical) in results.pairs {
-                    let Some(&hash) = observed_blocks.get(&number) else {
-                        return Err(RpcError::BlockContextMismatch {
-                            chain,
-                            block: number,
-                            detail: "unexpected log block",
-                        });
-                    };
-                    if canonical.block_hash != hash {
-                        return Err(RpcError::ReorgDetected {
-                            chain,
-                            expected: canonical.block_hash,
-                            observed: hash,
-                        });
-                    }
-                }
                 Ok::<_, RpcError>(results.next_width)
             }
         };
@@ -6264,6 +6232,49 @@ enum AccountStateBatchOutcome {
         layer: RpcFailureLayer,
         detail: String,
     },
+}
+
+#[derive(Clone, Copy)]
+enum HeaderRead<'a> {
+    Snapshot,
+    VerifyLogs(&'a BTreeMap<u64, B256>),
+}
+
+impl HeaderRead<'_> {
+    const fn cache_mode(self) -> CacheReadMode {
+        match self {
+            Self::Snapshot => CacheReadMode::AllowCache,
+            Self::VerifyLogs(_) => CacheReadMode::SkipCacheRead,
+        }
+    }
+
+    fn validate(self, block: u64, header: &SnapshotHeader) -> Result<(), RpcError> {
+        let chain = header.chain;
+        if header.block_number != block {
+            return Err(RpcError::BlockContextMismatch {
+                chain,
+                block,
+                detail: "batch block header number",
+            });
+        }
+        if let Self::VerifyLogs(observed_blocks) = self {
+            let Some(&hash) = observed_blocks.get(&block) else {
+                return Err(RpcError::BlockContextMismatch {
+                    chain,
+                    block,
+                    detail: "unexpected log block",
+                });
+            };
+            if header.block_hash != hash {
+                return Err(RpcError::ReorgDetected {
+                    chain,
+                    expected: header.block_hash,
+                    observed: hash,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 struct HeaderBatch {

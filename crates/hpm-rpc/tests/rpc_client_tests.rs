@@ -2943,15 +2943,18 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let corrupt_block_85 = Arc::new(AtomicBool::new(false));
+    let wrong_height = Arc::new(AtomicBool::new(false));
 
     let (url, _) = spawn_async_scripted_erpc(chain, {
         let in_flight = Arc::clone(&in_flight);
         let max_in_flight = Arc::clone(&max_in_flight);
         let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+        let wrong_height = Arc::clone(&wrong_height);
         move |id, method, params| {
             let in_flight = Arc::clone(&in_flight);
             let max_in_flight = Arc::clone(&max_in_flight);
             let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+            let wrong_height = Arc::clone(&wrong_height);
             async move {
                 if method == "eth_getLogs" {
                     let logs: Vec<Value> = (80_u64..92)
@@ -2968,7 +2971,12 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
-                    let mut resp = indexed_block(&id, num, 12_000 + num);
+                    let reported = if num == 85 && wrong_height.load(Ordering::SeqCst) {
+                        86
+                    } else {
+                        num
+                    };
+                    let mut resp = indexed_block(&id, reported, 12_000 + num);
                     let hash = if num == 85 && corrupt_block_85.load(Ordering::SeqCst) {
                         B256::repeat_byte(0xee)
                     } else {
@@ -3005,6 +3013,16 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
         peak >= 2,
         "expected concurrent block header verification >= 2 in flight, observed {peak}"
     );
+
+    // A matching hash cannot establish a different block's height.
+    wrong_height.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 80)
+            .await,
+        Err(RpcError::BlockContextMismatch { block: 85, .. })
+    ));
+    wrong_height.store(false, Ordering::SeqCst);
 
     // A single non-canonical historical block fails closed with ReorgDetected.
     corrupt_block_85.store(true, Ordering::SeqCst);
@@ -5547,24 +5565,40 @@ async fn checked_logs_size_replies_across_a_density_shift() {
 #[tokio::test]
 async fn checked_logs_keep_conflicting_hash_after_a_batch_limit_hint() {
     let chain = Chain::Base;
-    let state = Arc::new(BatchFaultServerState {
-        checked_logs: Some(CheckedLogScript::MixedReorg),
-        ..BatchFaultServerState::new()
-    });
-    let url = spawn_batch_fault_server(chain, state).await.unwrap();
-    let client = test_client(chain, url).unwrap();
-    let header = client
-        .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
-        .await
-        .unwrap();
-    let error = client
-        .get_logs_range_checked(&header, Filter::new(), 100)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, RpcError::ReorgDetected { expected, observed, .. }
-        if expected == B256::repeat_byte(0xee) && [101,125].map(hash_for_block).contains(&observed))
-    );
+    // Block 100 asks for a retry and 101 already proves a reorg. Neither
+    // a missing retry result nor a later missing header can mask it.
+    for (missing_block, cap, posts) in [
+        (u64::MAX, usize::MAX, 3),
+        (100, usize::MAX, 3),
+        (102, usize::MAX, 3),
+        (100, 8, 5),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::MixedReorg),
+            missing_block,
+            max_batch_items: AtomicUsize::new(cap),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let error = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReorgDetected { expected, observed, .. }
+            if expected == B256::repeat_byte(0xee) && observed == hash_for_block(101))
+        );
+        // Logs, live tip and probe, plus two 413 splits when capped at eight.
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+    }
 }
 
 #[tokio::test]
