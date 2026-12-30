@@ -5634,6 +5634,47 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
     );
 }
 
+#[tokio::test]
+async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let read = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap()
+        }
+    };
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    snapshot
+        .positions
+        .push(make_test_position("first", "base", "weth", "100", "90"));
+    state.set_portfolio(snapshot.clone());
+    let first = read("/v1/positions").await;
+    assert_eq!(first.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    let other = read("/v1/positions").await;
+    assert_eq!(first.as_ptr(), other.as_ptr());
+    let filtered = read("/v1/positions?protocol=other").await;
+    let subset: PortfolioSnapshotDto = serde_json::from_slice(&filtered).unwrap();
+    assert_eq!(subset.positions.len(), 0);
+    snapshot.positions[0].label = String::from("next");
+    state.set_portfolio_with_claim_graph(
+        snapshot.clone(),
+        hpm_accounting::ClaimGraph::new(default_base_usdc()),
+    );
+    let next = read("/v1/positions").await;
+    assert_eq!(next.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    assert_ne!(next, first);
+    assert_eq!(first, other);
+}
+
 fn make_test_position(
     id: &str,
     chain: &str,
