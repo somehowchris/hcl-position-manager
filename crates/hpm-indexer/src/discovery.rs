@@ -57,6 +57,9 @@ const MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS: u64 = DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS;
 /// `address` array query during counterparty DEX swap corroboration.
 const MAX_COUNTERPARTY_ADDRESSES_PER_BATCH: usize = 64;
 
+/// Maximum simultaneous counterparty scans, including both sides of a skipped gap.
+const MAX_CONCURRENT_COUNTERPARTY_SCANS: usize = 8;
+
 /// Economic direction of a wallet-scoped protocol event log.
 #[expect(
     clippy::exhaustive_enums,
@@ -2805,6 +2808,8 @@ impl TxTransferEndpoints {
 #[derive(Debug, PartialEq, Eq)]
 struct CounterpartySwapBatch {
     request: LogScanRequest,
+    // Last requested block before the gap and first requested block after it.
+    isolated_gap: Option<(u64, u64)>,
     members: Vec<(u64, Address)>,
 }
 
@@ -2827,7 +2832,11 @@ fn build_counterparty_batch_from_members(
     request.initial_chunk_size = span_len.clamp(1, span_cap);
     request.addresses = addresses;
     request.topics[0] = Some(all_dex_swap_topic0s());
-    CounterpartySwapBatch { request, members }
+    CounterpartySwapBatch {
+        request,
+        isolated_gap: None,
+        members,
+    }
 }
 
 /// A batch can contain at most one gap wider than half the public scan limit.
@@ -2952,6 +2961,22 @@ fn build_counterparty_swap_scan_batches(
     }
     flush_span(&mut span_addr_blocks, &mut batches);
 
+    // Prioritize gaps between multi-block groups. Only split an isolated trade
+    // if both reads fit in the same wave as the other planned requests.
+    if !used_extra_batch && batches.len() < MAX_CONCURRENT_COUNTERPARTY_SCANS {
+        let half = MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2;
+        for batch in &mut batches {
+            if batch.request.addresses.len() != 1 {
+                continue;
+            }
+            let ends = match batch.members.as_slice() {
+                [a, b, ..] | [.., a, b] if b.0.saturating_sub(a.0) > half => (a.0, b.0),
+                _ => continue,
+            };
+            batch.isolated_gap = Some(ends);
+            break;
+        }
+    }
     batches
 }
 
@@ -2965,12 +2990,41 @@ async fn execute_counterparty_swap_batch(
     client: &ErpcClient,
     chain: Chain,
     span_cap: u64,
-    initial: CounterpartySwapBatch,
+    mut initial: CounterpartySwapBatch,
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
 ) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
-    let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
     let mut out = Vec::new();
+    if let Some((left_end, right_start)) = initial.isolated_gap {
+        // Reuse the wide request for the left read. Restore its exact bounds
+        // if either response requires the original adaptive scan.
+        let left = &mut initial.request;
+        let original = (left.to_block, left.initial_chunk_size);
+        let mut right = left.clone();
+        left.to_block = left_end;
+        left.initial_chunk_size = left_end.saturating_sub(left.from_block).saturating_add(1);
+        right.from_block = right_start;
+        right.initial_chunk_size = right.to_block.saturating_sub(right_start).saturating_add(1);
+        match tokio::try_join!(
+            biased;
+            client.get_logs_adaptive(left),
+            client.get_logs_adaptive(&right),
+        ) {
+            Ok((a, b)) if a.iter().chain(&b).all(|log| log.block_number.is_some()) => {
+                append_counterparty_matches(&mut out, a, None, lookups);
+                append_counterparty_matches(&mut out, b, None, lookups);
+                return Ok(out);
+            }
+            // Only the original scan can tell whether a provider limit inside
+            // the gap would force single-block fallback and allow inference
+            // for logs with no block number. Discard both partial results.
+            Ok(_) | Err(RpcError::ChunkLimitExhausted { .. }) => {
+                (left.to_block, left.initial_chunk_size) = original;
+            }
+            Err(err) => return Err(IndexerError::Rpc(err)),
+        }
+    }
 
+    let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
@@ -3196,7 +3250,7 @@ async fn fetch_corroborating_counterparty_swaps(
     let span_cap = max_span_blocks.clamp(1, MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS);
     let scan_batches = build_counterparty_swap_scan_batches(chain, span_cap, &lookups);
     let batch_results = run_bounded_indexed(
-        8,
+        MAX_CONCURRENT_COUNTERPARTY_SCANS,
         scan_batches
             .into_iter()
             .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
@@ -4505,6 +4559,54 @@ mod tests {
         assert_eq!(
             ranges(&[(10, a), (13, b), (513, b), (959, b)]),
             [(10, 959, vec![a, b])]
+        );
+    }
+
+    #[test]
+    fn isolated_trade_can_precede_or_follow_a_cluster() {
+        let pool = Address::repeat_byte(1);
+        for (blocks, expected) in [
+            ([10, 910, 911], Some((10, 910))),
+            ([10, 11, 910], Some((11, 910))),
+            ([10, 510, 511], None),
+            ([10, 511, 512], Some((10, 511))),
+        ] {
+            let lookups = blocks
+                .into_iter()
+                .map(|block| ((block, pool), BTreeSet::new()))
+                .collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches.first().unwrap().isolated_gap, expected);
+        }
+    }
+
+    #[test]
+    fn isolated_trades_respect_request_and_concurrency_budgets() {
+        let pool = Address::repeat_byte(1);
+        let gaps = |blocks: &[u64]| {
+            let lookups = blocks
+                .iter()
+                .map(|&block| ((block, pool), BTreeSet::new()))
+                .collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            assert!(
+                batches
+                    .iter()
+                    .flat_map(|b| b.members.iter().copied())
+                    .eq(lookups.into_keys())
+            );
+            batches
+                .into_iter()
+                .filter_map(|b| b.isolated_gap)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gaps(&[10, 910, 1_100, 1_900, 2_100]), [(10, 910)]);
+        // A later gap between multi-block groups has priority.
+        assert_eq!(gaps(&[10, 910, 1_100, 1_101, 1_900, 1_901]), Vec::new());
+        assert_eq!(
+            gaps(&[10, 910, 1_010, 2_010, 3_010, 4_010, 5_010, 6_010, 7_010]),
+            Vec::new()
         );
     }
 
