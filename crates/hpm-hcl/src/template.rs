@@ -66,6 +66,20 @@ struct TemplateEntry {
     module_namespace: Option<Arc<str>>,
 }
 
+/// Keep one edge per successful import. A diamond can have exponentially many
+/// qualified template names even when only a handful of modules are loaded.
+#[derive(Default)]
+struct TemplateScope {
+    local: BTreeMap<String, TemplateEntry>,
+    imports: BTreeMap<String, Vec<TemplateImport>>,
+}
+
+struct TemplateImport {
+    /// Alias text after the first dot, including the final separator, or empty.
+    suffix: String,
+    child: usize,
+}
+
 /// Cached unique loaded module for diamond-dependency deduplication (`R2-M8`).
 #[derive(Clone, Debug)]
 struct LoadedModule {
@@ -99,7 +113,7 @@ pub(crate) struct ModuleLoadState {
     pub arena_identities: Vec<String>,
     pub module_singleton_blocks: Vec<ScheduledBlock>,
     pub module_digests: BTreeMap<String, B256>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
 }
@@ -166,7 +180,7 @@ pub(crate) fn load_modules_pass(
         arena_identities: vec![String::from("<root>")],
         module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
-        arena_templates: vec![BTreeMap::new()],
+        arena_templates: vec![TemplateScope::default()],
         loaded_modules: BTreeMap::new(),
         pending_module_uses: Vec::new(),
         expanded_nodes: 0,
@@ -289,7 +303,7 @@ struct LoaderState<'a> {
     arena_identities: Vec<String>,
     module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     loaded_modules: BTreeMap<String, LoadedModule>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
@@ -304,7 +318,7 @@ struct UseExpanderState {
     arenas: Vec<AstArena>,
     arena_identities: Vec<String>,
     blocks: Vec<ScheduledBlock>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     expanded_nodes: usize,
 }
 
@@ -350,7 +364,7 @@ impl LoaderState<'_> {
             let prev_span = self
                 .arena_templates
                 .get(arena_idx)
-                .and_then(|map| map.get(name.as_str()))
+                .and_then(|scope| scope.local.get(name.as_str()))
                 .map(|prev| prev.span);
             if let Some(prev_span) = prev_span {
                 diagnostics.push(
@@ -370,9 +384,9 @@ impl LoaderState<'_> {
                         is_primary: false,
                     }),
                 );
-            } else if let Some(map) = self.arena_templates.get_mut(arena_idx) {
+            } else if let Some(scope) = self.arena_templates.get_mut(arena_idx) {
                 let raw_name: Arc<str> = Arc::from(name.as_str());
-                map.insert(
+                scope.local.insert(
                     name,
                     TemplateEntry {
                         arena_idx,
@@ -392,31 +406,23 @@ impl LoaderState<'_> {
         child_arena_idx: usize,
         mod_alias: &str,
     ) {
-        let Some(child_map) = self.arena_templates.get(child_arena_idx) else {
+        let Some(scope) = self.arena_templates.get_mut(parent_arena_idx) else {
             return;
         };
-        if child_map.is_empty() {
-            return;
-        }
-        let mut to_export: Vec<(String, TemplateEntry)> = Vec::with_capacity(child_map.len());
-        for (tpl_name, entry) in child_map {
-            let exported_key = format!("{mod_alias}.{tpl_name}");
-            to_export.push((
-                exported_key,
-                TemplateEntry {
-                    arena_idx: entry.arena_idx,
-                    block_id: entry.block_id,
-                    raw_name: Arc::clone(&entry.raw_name),
-                    span: entry.span,
-                    module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
-                },
-            ));
-        }
-        if let Some(parent_map) = self.arena_templates.get_mut(parent_arena_idx) {
-            for (exported_name, entry) in to_export {
-                parent_map.entry(exported_name).or_insert(entry);
-            }
-        }
+        // A quoted alias can itself contain dots. Keep matching prefixes in
+        // declaration order to preserve first-export-wins for colliding names.
+        let (head, suffix) = mod_alias.split_once('.').map_or_else(
+            || (mod_alias, String::new()),
+            |(head, rest)| (head, format!("{rest}.")),
+        );
+        scope
+            .imports
+            .entry(String::from(head))
+            .or_default()
+            .push(TemplateImport {
+                suffix,
+                child: child_arena_idx,
+            });
     }
 
     fn bump_expanded_nodes(
@@ -484,7 +490,7 @@ impl LoaderState<'_> {
         let new_arena_idx = self.arenas.len();
         let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
-        self.arena_templates.push(BTreeMap::new());
+        self.arena_templates.push(TemplateScope::default());
         self.arena_identities
             .push(String::from(hdr.src_key.as_str()));
 
@@ -789,14 +795,36 @@ impl LoaderState<'_> {
 
 impl UseExpanderState {
     fn lookup_template(&self, arena_idx: usize, name: &str) -> Option<&TemplateEntry> {
-        self.arena_templates
-            .get(arena_idx)
-            .and_then(|map| map.get(name))
+        let mut visited = std::collections::BTreeSet::new();
+        self.lookup_qualified(arena_idx, name, &mut visited)
             .or_else(|| {
                 (arena_idx != 0)
-                    .then(|| self.arena_templates.first().and_then(|map| map.get(name)))
+                    .then(|| self.lookup_qualified(0, name, &mut visited))
                     .flatten()
             })
+    }
+
+    fn lookup_qualified(
+        &self,
+        arena_idx: usize,
+        name: &str,
+        visited: &mut std::collections::BTreeSet<(usize, usize)>,
+    ) -> Option<&TemplateEntry> {
+        let scope = self.arena_templates.get(arena_idx)?;
+        if let Some(entry) = scope.local.get(name) {
+            return Some(entry);
+        }
+        let (head, tail) = name.split_once('.')?;
+        let imports = scope.imports.get(head)?;
+        // Every recursive call examines a suffix of the same name. At ambiguous
+        // prefixes visit each (arena, suffix) once, even on repeated misses.
+        if imports.len() > 1 && !visited.insert((arena_idx, name.len())) {
+            return None;
+        }
+        imports.iter().find_map(|import| {
+            let rest = tail.strip_prefix(import.suffix.as_str())?;
+            self.lookup_qualified(import.child, rest, visited)
+        })
     }
 
     #[expect(
@@ -1552,5 +1580,87 @@ fn read_safe_module_file(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diamond_exports_resolve_in_declaration_order_without_copying_templates() -> Result<(), String>
+    {
+        fn import(alias: &str, path: &str, body: &str) -> String {
+            let sha = hex::encode(Sha256::digest(body.as_bytes()));
+            format!("module \"{alias}\" {{\n source = \"{path}\"\n sha256 = \"sha256:{sha}\"\n}}\n")
+        }
+
+        let leaf = "template \"stake\" {\n deposit \"leaf\" {}\n}\n";
+        let direct = "template \"stake\" {\n deposit \"direct\" {}\n}\n";
+        let branch = import("inner", "leaf.hcl", leaf);
+        let modules = BTreeMap::from([
+            (String::from("leaf.hcl"), String::from(leaf)),
+            (String::from("direct.hcl"), String::from(direct)),
+            (String::from("branch.hcl"), String::from(branch.as_str())),
+        ]);
+        let left = import("left", "branch.hcl", &branch);
+        let right = import("right", "branch.hcl", &branch);
+        let dotted = import("left.inner", "direct.hcl", direct);
+        let local = "template \"left.inner.stake\" {\n deposit \"local\" {}\n}\n";
+        let env = EvalEnv::default();
+        for (imports, winner, locals) in [
+            (format!("{left}{dotted}"), "leaf.hcl", 2),
+            (format!("{dotted}{left}"), "direct.hcl", 2),
+            (format!("{dotted}{left}{local}"), "<root>", 3),
+        ] {
+            let root = format!(
+                "{imports}{right}use \"a\" {{ template = \"left.inner.stake\" }}\nuse \"b\" {{ template = \"right.inner.stake\" }}\n"
+            );
+            let source = SourceFile::new(FileId(0), "root.hcl", root).map_err(|e| e.to_string())?;
+            let parsed = parse_source(&source);
+            let mut diagnostics = parsed.diagnostics;
+            let loaded = load_modules_pass(
+                parsed.arena,
+                &modules,
+                None,
+                None,
+                ModuleResolutionPolicy::RegistryOnly,
+                &env,
+                &mut diagnostics,
+            );
+            let count: usize = loaded
+                .arena_templates
+                .iter()
+                .map(|scope| scope.local.len())
+                .sum();
+            if count != locals {
+                return Err(format!(
+                    "expected {locals} local declarations, found {count}"
+                ));
+            }
+            let owner = |name: &str| {
+                loaded
+                    .arena_identities
+                    .iter()
+                    .position(|s| s == name)
+                    .ok_or_else(|| format!("missing module {name}"))
+            };
+            let expected = [owner(winner)?, owner("leaf.hcl")?];
+            let expanded = expand_uses_pass(loaded, &env, &mut diagnostics);
+            if diagnostics.has_errors() {
+                return Err(format!("unexpected errors: {diagnostics:?}"));
+            }
+            let owners: Vec<_> = expanded
+                .blocks
+                .iter()
+                .map(|block| block.arena_idx)
+                .collect();
+            if owners != expected {
+                return Err(format!(
+                    "expected template arenas {expected:?}, found {owners:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
