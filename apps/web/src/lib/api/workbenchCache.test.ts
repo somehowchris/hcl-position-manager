@@ -671,3 +671,32 @@ test("Review Desk explicit force refresh and SSE reconnect always bypass nav cac
     unsubSse2();
   });
 });
+
+test("desk preview never seeds the shared Rail Map, even on repeated hydration", async () => {
+  await withBrowserWindow(() => {
+    const preview: ApiResult<LatestReviewPayload> = {
+      ok: true,
+      source: "live",
+      data: makeReview(10),
+    };
+    const fresh: ApiResult<LatestReviewPayload> = {
+      ok: true,
+      source: "live",
+      data: makeReview(12),
+    };
+    for (let render = 0; render < 2; render++) {
+      assert.deepEqual(reconcileInitialLatestReview(preview, "desk-preview"), {
+        result: preview,
+        clockAnchor: null,
+        shouldFetch: true,
+      });
+      assert.equal(getCachedLatestReviewEntry(), null);
+      assert.equal(reconcileInitialLatestReview(null).shouldFetch, true);
+    }
+    hydrateLatestReviewCache(fresh);
+    assert.equal(reconcileInitialLatestReview(preview, "desk-preview").result, fresh);
+    assert.equal(reconcileInitialLatestReview(null).result, fresh);
+    invalidateLatestReviewCache();
+    assert.equal(reconcileInitialLatestReview(preview, "desk-preview").result, null);
+  });
+});
