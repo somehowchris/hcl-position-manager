@@ -3549,6 +3549,12 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
                 };
                 posts.fetch_add(1, Ordering::SeqCst);
 
+                if req.as_array().is_some_and(|items| items.len() > 50) {
+                    let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 15\r\nConnection: close\r\n\r\nbatch too large";
+                    let _ = stream.write_all(response).await;
+                    return;
+                }
+
                 let mk_receipt = |h: B256, blk_h: B256, blk_n: u64, status: &str| {
                     json!({
                         "transactionHash": h,
@@ -3716,6 +3722,37 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
     assert!(!rev_rec.receipt.status());
     assert_eq!(rev_rec.header.block_number, second_blk_num);
     assert!(batch.get(&tx_pending).unwrap().is_none());
+
+    // An oversized array retries in two smaller POSTs and still checks both blocks.
+    let mut large = vec![tx_ok, tx_rev, tx_pending, tx_ok];
+    large.extend((0x80..0xc6).map(B256::repeat_byte));
+    http_posts.store(0, Ordering::SeqCst);
+    let split = client
+        .get_receipts_canonical_batch(chain, &large)
+        .await
+        .unwrap();
+    assert_eq!(http_posts.load(Ordering::SeqCst), 4);
+    assert_eq!(split.len(), 73);
+    for hash in [tx_ok, tx_rev] {
+        let found = split.get(&hash).unwrap().as_ref().unwrap();
+        let expected = batch.get(&hash).unwrap().as_ref().unwrap();
+        assert_eq!(found.header, expected.header);
+        assert_eq!(found.receipt, expected.receipt);
+    }
+    assert!(split.get(&tx_pending).unwrap().is_none());
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    reorg_blk_b.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    reorg_blk_b.store(false, Ordering::SeqCst);
+    large.push(tx_bad_hash);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
 
     // 4. Mismatched transaction_hash and mismatched block_number fail closed with InvalidReceipt.
     assert!(matches!(
