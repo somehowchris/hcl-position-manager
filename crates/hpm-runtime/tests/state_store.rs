@@ -2795,6 +2795,74 @@ fn state_store_forget_batch_reports_the_first_blocked_op_and_rolls_back() {
 }
 
 #[test]
+fn state_store_forget_batches_preserve_errors_and_roll_back_intervening_earmark_edits() {
+    let (fixture, store, run) = state_ops_store();
+    let kind = PendingKind::Update {
+        resource: position("vault"),
+    };
+    let blocker = pending(&run, 0, kind, written(run.run, 0));
+    store.write_pending(&blocker).expect("pending update");
+    let mut desired = compound_v2();
+    desired
+        .get_mut("compound")
+        .expect("desired policy")
+        .sources
+        .clear();
+    let release = StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::SourceRemoved {
+            source: position("vault"),
+        },
+    };
+    let invalid = StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    };
+
+    // Both earmark batches must run between the removals. The release sees the new children.
+    let mut ops = vec![forget_op("old"), forget_op("missing")];
+    ops.extend(vec![resplit_op(); 4]);
+    ops.extend([detach(0), detach(1), detach(2), release]);
+    let prefix = ops.len();
+    ops.extend([forget_op("missing"), forget_op("vault"), invalid]);
+    let before = snapshot(&store);
+    let sources = store.unsettled_sources().expect("sources");
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &desired),
+        Err(StateError::BindingInFlight { chain: Chain::Base, holder: HOLDER, address, executable })
+            if address == position("vault").to_string() && executable == blocker.executable
+    ));
+    assert_eq!(snapshot(&store), before);
+    ops.get_mut(prefix..).expect("tail").rotate_right(1);
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::StillDesired,
+            ..
+        })
+    ));
+    drop(store);
+
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy after rollback");
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(reopened.unsettled_sources().expect("sources"), sources);
+    ops.truncate(prefix);
+    let individual = reference.open();
+    for op in &ops {
+        individual
+            .apply_state_ops(run.run, std::slice::from_ref(op), &desired)
+            .expect("single op");
+    }
+    reopened
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("valid prefix");
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    reopened.verify_invariants().expect("conserved after retry");
+}
+
+#[test]
 fn state_store_import_manage_and_forget_keep_bindings_by_chain_holder_and_address() {
     let fixture = Fixture::new();
     let store = fixture.open();
