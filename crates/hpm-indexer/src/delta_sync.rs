@@ -19,6 +19,7 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::Log;
 use alloy_sol_types::{SolCall, SolEvent};
 use bytes::Bytes;
+use futures_util::{StreamExt, stream};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
 use hpm_pool_state::{
@@ -1027,46 +1028,43 @@ impl<'a> DeltaSyncEngine<'a> {
             let Some(wave) = local_headers.get(offset..end) else {
                 break;
             };
-            let heights: Vec<u64> = wave.iter().map(|hdr| hdr.block_number).collect();
-            let remote_headers = self
-                .client
-                .fetch_snapshot_headers_by_number(chain, &heights)
-                .await
-                .map_err(IndexerError::Rpc)?;
-
-            if remote_headers.len() != wave.len() {
-                return Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getBlockByNumber",
-                    detail: format!(
-                        "header wave count mismatch: requested {}, received {}",
-                        wave.len(),
-                        remote_headers.len()
-                    ),
-                }));
-            }
-
-            // Enforce exact descending precedence: a match on a higher block returns immediately
-            // before inspecting errors on lower blocks, while an error on a higher block fails
-            // closed before considering lower blocks.
-            for (local_hdr, remote_res) in wave.iter().zip(remote_headers) {
-                match remote_res {
-                    Ok(Some(canonical_hdr)) => {
-                        if canonical_hdr.block_number != local_hdr.block_number {
-                            return Err(IndexerError::Rpc(
-                                hpm_rpc::RpcError::BlockContextMismatch {
-                                    chain,
-                                    block: local_hdr.block_number,
-                                    detail: "reorg ancestor header height mismatch",
-                                },
-                            ));
+            // Refill a free slot even when the newest header is slow. Only consume the
+            // completed prefix in descending order, so a match or error drops older
+            // requests without skipping any higher-priority failure.
+            let mut probes = stream::iter(wave.iter().copied().enumerate())
+                .map(|(index, local_hdr)| async move {
+                    let block = BlockNumberOrTag::Number(local_hdr.block_number);
+                    let result = self.client.fetch_snapshot_header(chain, block).await;
+                    (index, local_hdr, result)
+                })
+                .buffer_unordered(hpm_rpc::DEFAULT_CODE_BATCH_CONCURRENCY);
+            let mut ready = BTreeMap::new();
+            let mut next = 0;
+            while let Some((index, local_hdr, result)) = probes.next().await {
+                ready.insert(index, (local_hdr, result));
+                while let Some((local_hdr, remote_res)) = ready.remove(&next) {
+                    next += 1;
+                    match remote_res {
+                        Ok(canonical_hdr) => {
+                            if canonical_hdr.block_number != local_hdr.block_number {
+                                return Err(IndexerError::Rpc(
+                                    hpm_rpc::RpcError::BlockContextMismatch {
+                                        chain,
+                                        block: local_hdr.block_number,
+                                        detail: "reorg ancestor header height mismatch",
+                                    },
+                                ));
+                            }
+                            if canonical_hdr.block_hash == local_hdr.block_hash.to_b256() {
+                                return Ok(Some((
+                                    local_hdr.block_number,
+                                    canonical_hdr.block_hash,
+                                )));
+                            }
                         }
-                        if canonical_hdr.block_hash == local_hdr.block_hash.to_b256() {
-                            return Ok(Some((local_hdr.block_number, canonical_hdr.block_hash)));
-                        }
+                        Err(hpm_rpc::RpcError::BlockNotFound { .. }) => {}
+                        Err(err) => return Err(IndexerError::Rpc(err)),
                     }
-                    Ok(None) => {}
-                    Err(err) => return Err(IndexerError::Rpc(err)),
                 }
             }
             offset = end;
@@ -12684,11 +12682,19 @@ mod reorg_rollback_concurrent_tests {
         B256::from(raw)
     }
 
+    #[derive(Default)]
+    struct StalledHeader {
+        height: u64,
+        started: tokio::sync::Notify,
+        disconnected: tokio::sync::Notify,
+    }
+
     struct ReorgMockControls {
         ancestor: AtomicU64,
         no_common_ancestor: AtomicBool,
         not_found_above: AtomicU64,
         fail_block: AtomicU64,
+        stalled_block: Option<Arc<StalledHeader>>,
         spoof_height_block: AtomicU64,
         delay_ms: AtomicU64,
         in_flight: AtomicUsize,
@@ -12705,6 +12711,7 @@ mod reorg_rollback_concurrent_tests {
                 no_common_ancestor: AtomicBool::new(false),
                 not_found_above: AtomicU64::new(u64::MAX),
                 fail_block: AtomicU64::new(u64::MAX),
+                stalled_block: None,
                 spoof_height_block: AtomicU64::new(u64::MAX),
                 delay_ms: AtomicU64::new(0),
                 in_flight: AtomicUsize::new(0),
@@ -12772,6 +12779,19 @@ mod reorg_rollback_concurrent_tests {
                     controls.total_calls.fetch_add(1, Ordering::SeqCst);
                     if controls.record_probes.load(Ordering::SeqCst) {
                         controls.probed_heights.lock().push(height);
+                    }
+                    if let Some(stall) = &controls.stalled_block {
+                        if height == stall.height {
+                            stall.started.notify_one();
+                            if matches!(read.read(&mut [0]).await, Ok(0) | Err(_)) {
+                                stall.disconnected.notify_one();
+                            }
+                            return;
+                        }
+                        // Ensure the older read starts before the match is delivered.
+                        if height == controls.ancestor.load(Ordering::SeqCst) {
+                            stall.started.notified().await;
+                        }
                     }
                     let delay = controls.delay_ms.load(Ordering::SeqCst);
                     if delay > 0 {
@@ -12965,6 +12985,65 @@ mod reorg_rollback_concurrent_tests {
         );
     }
 
+    async fn client_with_stalled_header(
+        chain: Chain,
+        ancestor: u64,
+        height: u64,
+    ) -> (ErpcClient, Arc<StalledHeader>) {
+        let stall = Arc::new(StalledHeader {
+            height,
+            ..StalledHeader::default()
+        });
+        let mut controls = ReorgMockControls::new(ancestor);
+        controls.stalled_block = Some(Arc::clone(&stall));
+        let url = spawn_reorg_mock(chain, Arc::new(controls)).await;
+        (test_rpc_client(chain, url), stall)
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_wait_for_a_stalled_header_below_the_ancestor() {
+        let chain = Chain::EthereumMainnet;
+        let (client, stall) = client_with_stalled_header(chain, 1_018, 1_015).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_020);
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.rollback_to_common_ancestor(chain, &mut working),
+        )
+        .await
+        .expect("the older header cannot change the matching ancestor")
+        .unwrap();
+        assert_eq!(report.common_ancestor_block, 1_018);
+        assert_eq!(report.unwound_blocks, 2);
+        assert_eq!(working.header.block_number, 1_018);
+        tokio::time::timeout(Duration::from_secs(3), stall.disconnected.notified())
+            .await
+            .expect("returning the ancestor must drop the older request");
+    }
+
+    #[tokio::test]
+    async fn cancelling_rollback_drops_a_required_request_without_unwinding() {
+        let chain = Chain::EthereumMainnet;
+        let (client, stall) = client_with_stalled_header(chain, 1_018, 1_018).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_020);
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+
+        let started = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), stall.started.notified()) => result.is_ok(),
+            _ = engine.rollback_to_common_ancestor(chain, &mut working) => false,
+        };
+        assert!(started, "rollback must wait for the required header");
+        tokio::time::timeout(Duration::from_secs(3), stall.disconnected.notified())
+            .await
+            .expect("cancelling rollback must drop its in-flight request");
+        assert_eq!(working.header.block_number, 1_020);
+        let tip = store.journal().latest_block(chain).unwrap().unwrap();
+        assert_eq!(tip.block_number, 1_020);
+    }
+
     #[tokio::test]
     async fn rollback_to_common_ancestor_deep_reorg_64_blocks_uses_concurrent_waves() {
         let chain = Chain::EthereumMainnet;
@@ -12995,10 +13074,10 @@ mod reorg_rollback_concurrent_tests {
         assert_eq!(report.common_ancestor_hash, fork_hash(0xaa, 1_016));
         assert_eq!(report.unwound_blocks, 64);
         assert_eq!(working.header.block_number, 1_016);
+        let peak = controls.max_in_flight.load(Ordering::SeqCst);
         assert!(
-            controls.max_in_flight.load(Ordering::SeqCst) >= 4,
-            "deep rollback must issue concurrent waves (>= 4 in flight), observed {}",
-            controls.max_in_flight.load(Ordering::SeqCst)
+            (4..=hpm_rpc::DEFAULT_CODE_BATCH_CONCURRENCY).contains(&peak),
+            "deep rollback must keep bounded concurrent waves, observed {peak} in flight"
         );
     }
 
