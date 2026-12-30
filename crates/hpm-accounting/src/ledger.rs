@@ -585,8 +585,8 @@ struct LotQueue {
     /// the lazy index if one already exists on indexed storage.
     seq_index_active: Option<HashMap<AcquisitionSeq, usize>>,
     /// Built on demand by [`LotLedger::open_lot_of`] while the transfer index is inactive.
-    /// Deque positions can shift. Indexed slots stay fixed across relief-order changes, so
-    /// single-lot edits can maintain this map without rebuilding it on the next lookup.
+    /// A deque map may retain a retired prefix after pops. Insertions invalidate the
+    /// suffix. Indexed slots stay fixed across relief-order changes.
     seq_index_lazy: OnceLock<HashMap<AcquisitionSeq, usize>>,
     total_remaining: U512,
     total_remaining_cost: U512,
@@ -733,12 +733,17 @@ impl LotQueue {
             .seq_index_active
             .as_ref()
             .unwrap_or_else(|| self.seq_index_lazy.get_or_init(|| self.build_seq_index()));
-        let &pos = index.get(&seq)?;
-        let entry = match &self.storage {
-            LotStorage::Deque { lots, .. } => lots.get(pos)?,
-            LotStorage::Indexed(idx) => idx.slots.get(pos)?.as_ref()?,
-        };
-        Some((pos, entry))
+        let &slot = index.get(&seq)?;
+        match &self.storage {
+            LotStorage::Deque { lots, .. } => {
+                // A prefix removed since the last build is still in the map. Only the
+                // suffix is live, and subtracting its start also rejects retired slots.
+                let retired = index.len().checked_sub(lots.len())?;
+                let pos = slot.checked_sub(retired)?;
+                Some((pos, lots.get(pos)?))
+            }
+            LotStorage::Indexed(idx) => Some((slot, idx.slots.get(slot)?.as_ref()?)),
+        }
     }
 
     /// Inserts `lot` in relief order if `lot.lot_id` has never been seen in this queue, in a
@@ -767,6 +772,8 @@ impl LotQueue {
                 let fits_back = lots.back().is_none_or(|b| b.lot.relief_order() < order);
                 if fits_back {
                     lots.push_back(entry);
+                    // Retaining this index on append would require assigning the next
+                    // map slot at index.len() to account for any retired prefix.
                     if self.seq_index_lazy.get().is_some() {
                         let _ = self.seq_index_lazy.take();
                     }
@@ -2294,7 +2301,14 @@ fn pop_front_consumed(
             }
         }
     }
-    if queue.seq_index_active.is_none() && queue.seq_index_lazy.get().is_some() {
+    if let Some(index) = queue.seq_index_lazy.get() {
+        // Deque pops leave a contiguous suffix of the indexed lots. Drop the map
+        // once a third has retired so successive rebuilds shrink geometrically.
+        if let LotStorage::Deque { lots, .. } = &queue.storage
+            && index.len().saturating_sub(lots.len()) < index.len().div_ceil(3)
+        {
+            return;
+        }
         let _ = queue.seq_index_lazy.take();
     }
 }
@@ -2723,6 +2737,108 @@ mod tests {
             ledger
                 .record_disposal(&sell("a", 15))
                 .expect("pop and split");
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            for lot in ledger.open_lots() {
+                assert_eq!(
+                    ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deque_pops_reuse_the_live_suffix_until_the_map_is_sparse() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            let other = PositionId::new("other").expect("position");
+            for i in 0..24 {
+                let request = buy(&i.to_string(), i);
+                ledger.record_acquisition(request.clone()).expect("buy");
+                ledger
+                    .record_acquisition(AcquisitionRequest {
+                        position_id: other.clone(),
+                        ..request
+                    })
+                    .expect("interleave");
+            }
+            let seq = AcquisitionSeq::FIRST;
+            assert!(ledger.open_lot_of(&position(), ASSET, seq).is_some());
+            for i in 0..7 {
+                let sale = ledger.record_disposal(&sell("", 10)).expect("sell");
+                let closed = sale.consumed_lots.first().expect("closed").acquisition_seq;
+                assert_eq!(queue(&ledger).seq_index_lazy.get().expect("warm").len(), 24);
+                assert!(ledger.open_lot_of(&position(), ASSET, closed).is_none());
+                let q = queue(&ledger);
+                for (id, pos) in q.build_seq_index() {
+                    assert_eq!(q.get_by_seq(id).map(|(p, _)| p), Some(pos));
+                    assert_eq!(
+                        ledger
+                            .open_lot_of(&position(), ASSET, id)
+                            .expect("survivor")
+                            .acquisition_seq,
+                        id
+                    );
+                }
+                assert!(ledger.record_acquisition(buy(&i.to_string(), 50)).is_err());
+            }
+            ledger
+                .record_disposal(&sell("", 10))
+                .expect("retire a third");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&position(), ASSET, seq).is_none());
+            assert_lazy_index(&ledger);
+            ledger.record_disposal(&sell("", 160)).expect("drain");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+        }
+    }
+
+    #[test]
+    fn deque_rebases_after_a_pop_then_append_and_transfer_rejoin() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            for i in 0..16 {
+                ledger
+                    .record_acquisition(buy(&i.to_string(), i))
+                    .expect("acquire");
+            }
+            let first = AcquisitionSeq::FIRST;
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_some());
+            ledger.record_disposal(&sell("", 20)).expect("pop two");
+            let next = ledger.next_acquisition_seq;
+            ledger.record_acquisition(buy("fresh", 25)).expect("append");
+            assert_eq!(
+                ledger
+                    .open_lot_of(&position(), ASSET, next)
+                    .expect("fresh lot")
+                    .lot_id,
+                "fresh"
+            );
+            let other = PositionId::new("other").expect("position");
+            let outward = TransferRequest {
+                transfer_id: "out".to_owned(),
+                from_position_id: position(),
+                to_position_id: other.clone(),
+                asset: ASSET,
+                timestamp_unix_secs: 26,
+                quantity: U256::from(15),
+                specific_lot_id: None,
+            };
+            ledger
+                .record_internal_transfer(outward.clone())
+                .expect("split");
+            assert!(queue(&ledger).seq_index_lazy.get().is_some());
+            ledger
+                .record_internal_transfer(TransferRequest {
+                    transfer_id: "back".to_owned(),
+                    from_position_id: other,
+                    to_position_id: position(),
+                    timestamp_unix_secs: 27,
+                    ..outward
+                })
+                .expect("rejoin");
+            let q = queue(&ledger);
+            assert_eq!(q.seq_index_active.as_ref(), Some(&q.build_seq_index()));
             assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
             for lot in ledger.open_lots() {
                 assert_eq!(
