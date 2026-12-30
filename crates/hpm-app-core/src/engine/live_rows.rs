@@ -1,9 +1,9 @@
 //! Compare compact live row JSON to the projection's source, including hidden rows.
-//! No bytes from the previous command are retained. Any mismatch or unsupported
-//! encoding falls through to normal command deserialization.
+//! No bytes from the previous command are retained. Multiple changes and
+//! unsupported encodings fall through to normal command deserialization.
 
-use super::LiveFleetRowInput;
-use serde::Serialize;
+use super::{FleetHydration, LiveFleetRowInput};
+use serde::{Deserialize, Serialize};
 use std::io;
 
 /// A sink for Serde's canonical JSON bytes. Fail on the first mismatch.
@@ -75,24 +75,42 @@ impl Remaining<'_> {
     }
 }
 
-pub(super) fn check(rows: &[LiveFleetRowInput], wire: &str) -> Option<()> {
+pub(super) fn check(rows: &[LiveFleetRowInput], wire: &str) -> Option<FleetHydration> {
+    let mut result = FleetHydration::Unchanged;
     let mut rest = Remaining(wire.as_bytes().strip_prefix(b"[")?);
     for (index, row) in rows.iter().enumerate() {
         if index != 0 {
             rest.0 = rest.0.strip_prefix(b",")?;
         }
-        rest.row(row)?;
+        let start = rest.0;
+        if rest.row(row).is_none() {
+            if result != FleetHydration::Unchanged {
+                return None;
+            }
+            // Bound speculative decoding under the caller's lock. Require
+            // exactly the same wire checks as for every unchanged row.
+            let bytes = start.get(..4096).unwrap_or(start);
+            let after =
+                LiveFleetRowInput::deserialize(&mut serde_json::Deserializer::from_slice(bytes))
+                    .ok()?;
+            rest = Remaining(start);
+            rest.row(&after)?;
+            result = FleetHydration::Single {
+                index,
+                row: Box::new(after),
+            };
+        }
     }
-    (rest.0 == b"]").then_some(())
+    (rest.0 == b"]").then_some(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveFleetRowInput, check};
+    use super::{FleetHydration, LiveFleetRowInput, check};
     use crate::StatusTone;
 
     #[test]
-    fn only_exact_compact_source_rows_match() {
+    fn compact_rows_require_exact_bytes_and_at_most_one_replacement() {
         let first = LiveFleetRowInput {
             id: String::from("α"),
             label: String::from("Vault [base], \"quoted\"\n"),
@@ -117,12 +135,27 @@ mod tests {
         };
         let mut rows = [first, second];
         let wire = serde_json::to_string(&rows).expect("encode live rows");
-        assert_eq!(check(&rows, &wire), Some(()), "match Serde's exact bytes");
+        assert_eq!(
+            check(&rows, &wire),
+            Some(FleetHydration::Unchanged),
+            "match Serde's exact bytes"
+        );
+        let mut changed = rows.last().expect("two rows").clone();
+        changed.health_factor_bps = Some(998);
+        assert_eq!(
+            check(&rows, &wire.replacen("999", "998", 1)),
+            Some(FleetHydration::Single {
+                index: 1,
+                row: Box::new(changed)
+            })
+        );
         for altered in [
-            wire.replacen("999", "998", 1),
+            wire.replacen("999", "998", 1).replacen("α", "γ", 1),
+            wire.replacen("α", "γ", 1).replacen("999", "nullx", 1),
+            wire.replacen("999", r#"998,"extra":true"#, 1),
             wire.replacen("42", "\"042\"", 1),
-            wire.replacen("base", "other", 1),
-            wire.replacen("garnet", "neutral", 1),
+            wire.replacen("base", &"x".repeat(4096), 1),
+            wire.replacen("garnet", "unknown_tone", 1),
             format!(r#"{wire},"ignored":[{{}}]"#),
         ] {
             assert_eq!(check(&rows, &altered), None, "require the entire array");
@@ -137,13 +170,13 @@ mod tests {
         let large_amounts = serde_json::to_string(&rows).expect("encode wide amounts");
         assert_eq!(
             check(&rows, &large_amounts),
-            Some(()),
+            Some(FleetHydration::Unchanged),
             "match the row serializer for wide amounts"
         );
         let quoted = large_amounts.replace(&u64::MAX.to_string(), &format!(r#""{}""#, u64::MAX));
         assert_eq!(
             check(&rows, &quoted),
-            Some(()),
+            Some(FleetHydration::Unchanged),
             "allow exact decimal strings"
         );
         let unquoted =

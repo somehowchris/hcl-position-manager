@@ -1160,10 +1160,11 @@ fn build_saga_index(sagas: &[BridgeSagaRecord]) -> HashMap<String, usize> {
     index
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, PartialEq, Eq)]
 enum FleetHydration {
     Supplied,
     Unchanged,
+    Single { index: usize, row: Box<RawFleetRow> },
 }
 
 /// Shared headless sans-IO application engine (`ADR-031`, `SPEC-17`).
@@ -1406,9 +1407,9 @@ impl AppCore {
         )
     }
 
-    /// Apply just the header if the compact row array exactly matches the active
-    /// live projection's source. Return `None` without mutation for a full decode.
-    pub fn dispatch_unchanged_live_fleet(
+    /// Apply a compact refresh with at most one changed source row.
+    /// Return `None` without mutation if the command needs a full decode.
+    pub fn dispatch_compact_live_fleet(
         &mut self,
         header: Box<LiveSnapshotPayload>,
         rows_json: &str,
@@ -1416,11 +1417,11 @@ impl AppCore {
         if !self.live_fleet_projected || !header.fleet_rows.is_empty() || !header.sagas.is_empty() {
             return None;
         }
-        live_rows::check(&self.raw_fleet, rows_json)?;
+        let hydration = live_rows::check(&self.raw_fleet, rows_json)?;
         Some(self.dispatch_inner(
             AppCommand::HydrateLiveSnapshot(header),
             &mut false,
-            FleetHydration::Unchanged,
+            hydration,
         ))
     }
 
@@ -2745,9 +2746,28 @@ impl AppCore {
             }
             dirty.mark(DirtySlices::SAGA);
         }
-        if matches!(hydration, FleetHydration::Supplied)
-            && self.refresh_live_fleet(payload.fleet_rows)
-        {
+        let fleet_changed = match hydration {
+            FleetHydration::Supplied => self.refresh_live_fleet(payload.fleet_rows),
+            FleetHydration::Unchanged => false,
+            FleetHydration::Single { index, row } => {
+                // The comparison used this same source under exclusive access.
+                if let Some(before) = self.raw_fleet.get_mut(index) {
+                    let projection = replace_fleet_row(
+                        &mut self.snapshot.fleet,
+                        &mut self.hidden_fleet_rows,
+                        before,
+                        &row,
+                        self.snapshot.shell.locale,
+                        self.snapshot.shell.privacy,
+                    )
+                    .unwrap_or_else(|| FleetProjection::Rebuild(Vec::new()));
+                    *before = *row;
+                    self.reproject_fleet(self.saga_counters.transit_totals(), projection);
+                }
+                true
+            }
+        };
+        if fleet_changed {
             dirty.mark(DirtySlices::FLEET);
         }
         self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);

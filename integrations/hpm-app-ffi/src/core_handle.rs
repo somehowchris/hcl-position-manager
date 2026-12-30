@@ -547,7 +547,7 @@ impl HpmCoreHandle {
                 let mut guard = self.state.lock();
                 let state = &mut *guard;
                 let prev = state.core.revision();
-                let out = state.core.dispatch_unchanged_live_fleet(header, rows)?;
+                let out = state.core.dispatch_compact_live_fleet(header, rows)?;
                 state
                     .cache
                     .invalidate_after_dispatch(out.dirty, &state.core.snapshot().slice_revs);
@@ -1175,18 +1175,29 @@ mod tests {
         for (block, mark) in [(1, 600), (2, 600), (3, 601), (4, 601)] {
             compare(wire(block, mark)?)?;
         }
+        for id in [0, 45, 89] {
+            compare(wire(5, 601)?.replace(&format!("Position {id} "), "Changed "))?;
+            compare(wire(5, 601)?)?;
+        }
         compare(wire(5, 601)?.replacen(
             r#"],"sagas":[]}"#,
             r#"] , "ignored":[{}],"sagas":[]}"#,
             1,
         ))?;
         for duplicate in [
+            // A provisional first-row replacement must not survive a bad final row.
+            wire(6, 601)?
+                .replace("Position 0 ", "Changed ")
+                .replace(r#""id":"89""#, r#""id":"89","id":"other""#),
             wire(6, 601)?.replacen(r#","fleet_rows":"#, r#","sagas":[],"fleet_rows":"#, 1),
             wire(6, 601)?.replacen(r#"],"sagas":[]}"#, r#"],"fleet_rows":[{}],"sagas":[]}"#, 1),
         ] {
             let prev = compact.current_revision();
-            if compact.dispatch_json(duplicate).is_ok() || compact.current_revision() != prev {
-                return Err(String::from("duplicate collection changed the live state"));
+            if compact.dispatch_json(duplicate).is_ok()
+                || compact.current_revision() != prev
+                || compact.snapshot_json() != reference.snapshot_json()
+            {
+                return Err(String::from("duplicate field changed the live state"));
             }
         }
         for switch in [
