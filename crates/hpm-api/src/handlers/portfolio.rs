@@ -134,8 +134,12 @@ pub async fn get_positions(
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
-    let src = current.as_ref();
     let protocol_filter = query.protocol.as_deref();
+    if let Some(body) = state.active_filtered_portfolio(&current, chain_filter, protocol_filter) {
+        return Ok(json_bytes_response(body));
+    }
+
+    let src = current.as_ref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
 
     let positions: Vec<&PositionNodeDto> = src
@@ -210,12 +214,12 @@ pub async fn get_positions(
         instance: String::from("/v1/positions"),
         trace_id: extract_trace_id(ext.as_ref()),
     })?;
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Ok(resp)
+    Ok(json_bytes_response(state.share_filtered_portfolio(
+        &current,
+        chain_filter,
+        query.protocol,
+        body,
+    )))
 }
 
 fn unfiltered_positions(state: &ApiState) -> Response {

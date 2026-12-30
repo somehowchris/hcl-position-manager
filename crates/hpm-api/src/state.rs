@@ -218,6 +218,26 @@ impl PortfolioClaimGraph {
     }
 }
 
+/// Each portfolio setter installs a fresh snapshot Arc together with its graph, even
+/// for an unchanged observation time or an invalid graph. A weak reference identifies
+/// that publication without keeping the old positions alive while readers drain.
+#[derive(Debug)]
+struct FilteredPortfolio {
+    snapshot: Weak<PortfolioSnapshotDto>,
+    chain: Option<Chain>,
+    protocol: Option<String>,
+    json: Vec<u8>,
+}
+
+/// Give each response a view of the same allocation through `Bytes::from_owner`.
+struct FilteredBody(Arc<FilteredPortfolio>);
+
+impl AsRef<[u8]> for FilteredBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.json
+    }
+}
+
 /// Maximum number of cached Stage-1 HCL compile artifacts retained in memory per [`ApiState`].
 pub(crate) const MAX_COMPILE_CACHE_ENTRIES: usize = 64;
 
@@ -1643,6 +1663,8 @@ struct ApiStateInner {
     unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
+    /// One weak slot. The last response to drop releases the JSON and filter string.
+    filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
     portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
         Arc<ObservedPositionIndex>,
@@ -1754,6 +1776,7 @@ impl ApiState {
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
+                filtered_portfolio: Mutex::new(Weak::new()),
                 portfolio: RwLock::new((
                     default_portfolio,
                     default_observed_index,
@@ -1934,6 +1957,39 @@ impl ApiState {
     ) -> (Arc<PortfolioSnapshotDto>, PortfolioClaimGraph) {
         let guard = self.inner.portfolio.read();
         (Arc::clone(&guard.0), guard.2.share())
+    }
+
+    /// Only upgrade the handle under the lock. Matching and serialization can run concurrently.
+    pub(crate) fn active_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<&str>,
+    ) -> Option<Bytes> {
+        let active = self.inner.filtered_portfolio.lock().upgrade()?;
+        (active.chain == chain
+            && active.protocol.as_deref() == protocol
+            && active.snapshot.ptr_eq(&Arc::downgrade(snapshot)))
+        .then(|| Bytes::from_owner(FilteredBody(active)))
+    }
+
+    /// Concurrent misses may publish independently. A late writer can only match its own snapshot.
+    pub(crate) fn share_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<String>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let active = Arc::new(FilteredPortfolio {
+            snapshot: Arc::downgrade(snapshot),
+            chain,
+            protocol,
+            json,
+        });
+        let mut slot = Arc::downgrade(&active);
+        core::mem::swap(&mut *self.inner.filtered_portfolio.lock(), &mut slot);
+        Bytes::from_owner(FilteredBody(active))
     }
 
     /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
@@ -2942,6 +2998,45 @@ mod tests {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let rt_cfg = RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config");
         ApiState::from_workspace(&root, ApiConfig::default(), rt_cfg).expect("build test ApiState")
+    }
+
+    #[test]
+    fn filtered_body_expires_with_last_slice_and_does_not_pin_a_replaced_snapshot() {
+        let state = test_api_state();
+        let snapshot = state.portfolio();
+        let chain = Some(Chain::Base);
+        let body = state.share_filtered_portfolio(&snapshot, chain, None, vec![1, 2, 3]);
+        let tail = body.slice(1..);
+        drop(body);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_some()
+        );
+        assert!(
+            test_api_state()
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+        drop(tail);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+
+        // Simulate an old request finishing serialization after a replacement.
+        let old = Arc::downgrade(&snapshot);
+        state.set_portfolio((*snapshot).clone());
+        let late = state.share_filtered_portfolio(&snapshot, chain, None, vec![4]);
+        drop(snapshot);
+        assert!(old.upgrade().is_none());
+        assert!(
+            state
+                .active_filtered_portfolio(&state.portfolio(), chain, None)
+                .is_none()
+        );
+        assert_eq!(late.as_ref(), &[4]);
     }
 
     fn loopback_cfg(chain: Chain, port: u16) -> ErpcConfig {

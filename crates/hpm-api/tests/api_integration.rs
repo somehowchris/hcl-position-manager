@@ -5729,6 +5729,77 @@ fn make_test_position(
     }
 }
 
+// Preserve the original Bytes owner so subsequent requests overlap a live response.
+async fn positions_body(app: &axum::Router, query: &str, trace: &str) -> bytes::Bytes {
+    let id = trace.repeat(32);
+    let req = Request::builder()
+        .uri(format!("/v1/positions{query}"))
+        .header(TRACEPARENT_HEADER, format!("00-{id}-00f067aa0ba902b7-01"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "GET /v1/positions{query}");
+    assert_eq!(
+        resp.headers()["x-trace-id"],
+        id,
+        "each request keeps its trace"
+    );
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "application/json",
+        "expected JSON for {query}"
+    );
+    axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn filtered_positions_share_only_matching_live_bodies() {
+    let state = build_test_state(test_api_config());
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 100);
+    snapshot.positions = vec![
+        make_test_position("base-aave", "base", "aave_v3", "500", "490"),
+        make_test_position("base-weth", "base", "weth", "700", "690"),
+        make_test_position("eth-aave", "mainnet", "aave_v3", "1000", "990"),
+    ];
+    state.set_portfolio(snapshot.clone());
+    let app = build_router(state.share());
+    let decode = |body: &[u8]| serde_json::from_slice::<PortfolioSnapshotDto>(body).unwrap();
+    let original = positions_body(&app, "?chain=base&protocol=aave_v3", "1").await;
+    let same = positions_body(&app, "?protocol=aave_v3&chain=8453", "2").await;
+    assert_eq!(original.as_ptr(), same.as_ptr());
+    assert_eq!(decode(&original).positions, snapshot.positions[..1]);
+    assert_eq!(
+        positions_body(&app, "", "3").await,
+        serde_json::to_vec(&snapshot).unwrap()
+    );
+
+    // Change one input at a time with the preceding body still live.
+    let mainnet = positions_body(&app, "?chain=mainnet&protocol=aave_v3", "4").await;
+    assert_eq!(decode(&mainnet).positions, snapshot.positions[2..]);
+    let missing = positions_body(&app, "?chain=mainnet&protocol=weth", "5").await;
+    assert_eq!(decode(&missing).positions, []);
+    let weth = positions_body(&app, "?protocol=weth", "6").await;
+    assert_eq!(decode(&weth).positions, snapshot.positions[1..2]);
+
+    let invalid = Request::builder()
+        .uri("/v1/positions?chain=bogus&protocol=weth")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(invalid).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An equal observation timestamp does not imply the same snapshot.
+    snapshot.positions.clear();
+    state.set_portfolio(snapshot);
+    let next = positions_body(&app, "?protocol=weth", "7").await;
+    assert_eq!(decode(&next).positions, []);
+    assert_eq!(decode(&weth).positions.len(), 1);
+}
+
 #[tokio::test]
 async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricated_joint_quote() {
     let state = build_test_state(ApiConfig::default());
@@ -5809,20 +5880,9 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
     });
     state.set_portfolio(multi_dto.clone());
 
-    let resp_b = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_b.status(), StatusCode::OK);
-    let snap_b: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_b).await).unwrap();
+    // Keep the serialized body live across a graph-only replacement of the same DTO.
+    let body_b = positions_body(&app, "?chain=base", "b").await;
+    let snap_b: PortfolioSnapshotDto = serde_json::from_slice(&body_b).unwrap();
     assert_eq!(snap_b.positions.len(), 2);
     assert!(
         snap_b.claim_graph.is_none(),
@@ -5927,7 +5987,7 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
         ),
         debt_repayment_mode: hpm_accounting::DebtRepaymentMode::DeductFromGrossNav,
     });
-    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    state.set_portfolio_with_claim_graph(multi_dto.clone(), graph.clone());
 
     let resp_c = app
         .clone()
@@ -5968,25 +6028,32 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
 
     // (d) Protocol + chain filter (`?chain=base&protocol=aerodrome_v2`): deducts 0 Base Aero debt
     // while excluding Base Aave debt (400) and Mainnet Aave debt (300).
-    let resp_d = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base&protocol=aerodrome_v2")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_d.status(), StatusCode::OK);
-    let snap_d: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_d).await).unwrap();
+    let aero = "?chain=base&protocol=aerodrome_v2";
+    let body_d = positions_body(&app, aero, "d").await;
+    let snap_d: PortfolioSnapshotDto = serde_json::from_slice(&body_d).unwrap();
     assert_eq!(snap_d.positions.len(), 1);
     let cg_d = snap_d.claim_graph.as_ref().unwrap();
     assert_eq!(cg_d.gross_mark_base, "500");
     assert_eq!(cg_d.total_liabilities_base, "0");
     assert_eq!(cg_d.net_mark_base, "500");
     assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+
+    // The same DTO with an invalid graph must fail closed while the valid reply is live.
+    graph
+        .add_attribution(hpm_accounting::ClaimAttribution {
+            root: graph.claims()[1].root,
+            position_id: hpm_domain::PositionId::new("base-aero").unwrap(),
+            branch_tag: String::from("primary"),
+            quantity: U256::from(501u64),
+            branch_mode: hpm_kernel::CustodyNodeMode::Held,
+        })
+        .unwrap();
+    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    let invalid = positions_body(&app, aero, "e").await;
+    let scoped: PortfolioSnapshotDto = serde_json::from_slice(&invalid).unwrap();
+    assert!(scoped.claim_graph.is_none());
+    assert!(scoped.total_dual_valuation.onchain_mark_base.is_none());
+    assert_eq!(scoped.total_dual_valuation.status, "incomplete");
 }
 
 #[tokio::test]
