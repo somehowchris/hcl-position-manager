@@ -4387,6 +4387,155 @@ async fn prefetch_cancellation_drops_queued_storage_and_a_lost_reply_fails_close
 }
 
 #[tokio::test]
+async fn prefetch_recovers_one_missing_id_without_disabling_later_batches() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let address = numbered_address(1);
+    // Two full arrays and a short tail. With a 32-call limit the tail succeeds
+    // alongside two 413s, then both waves of eight smaller arrays must run.
+    let slots: Vec<_> = (0_u64..532).map(|s| (address, U256::from(s))).collect();
+    for (cap, posts, reads) in [
+        (256, 2 + 3 + 3, 4 + 532 + 3),
+        (32, 2 + 3 + 16 + 17, 4 + 532 + 512 + 17),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(cap),
+            storage_errors: Some(BTreeMap::new()),
+            live: LiveWire {
+                edit: Some(|reply| {
+                    if let Some(items) = reply.as_array_mut() {
+                        // Responses are reversed. Omit the account's code or the first storage word.
+                        if items.len() == 3 {
+                            items.remove(1);
+                        } else {
+                            items.pop();
+                        }
+                    }
+                }),
+                ..LiveWire::default()
+            },
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let account = client
+            .prefetch_accounts_and_storage_pinned(&header, &[address], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            account.accounts.get(&address),
+            Some(&(
+                U256::from(0x1234),
+                Bytes::from_static(&[0x60, 0x80, 0, 1]),
+                42
+            ))
+        );
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), 1);
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &slots)
+            .await
+            .unwrap();
+        for &(addr, slot) in &slots {
+            assert_eq!(
+                batch.storage.get(&(addr, slot)),
+                Some(&(addr.into_word() ^ B256::from(slot)))
+            );
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(state.live.items.load(Ordering::SeqCst), reads);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_missing_id_keeps_reorg_and_rejection_precedence() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let slots: Vec<_> = (0_u64..4)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+    let omit_first: fn(&mut Value) = |reply| {
+        if let Some(items) = reply.as_array_mut() {
+            items.pop();
+        }
+    };
+    let imitate_missing: fn(&mut Value) = |reply| {
+        if let Some(item) = reply.as_array_mut().and_then(|items| items.last_mut()) {
+            *item = rpc_error(
+                item.get("id").unwrap_or(&Value::Null),
+                -32000,
+                "missing response for request with ID 1",
+            );
+        }
+    };
+    let omit_two: fn(&mut Value) = |reply| {
+        if let Some(items) = reply.as_array_mut() {
+            items.pop();
+            items.pop();
+        }
+    };
+    let omit_and_lag: fn(&mut Value) = |reply| {
+        if let Some(items) = reply.as_array_mut() {
+            items.pop();
+            if let Some(item) = items.first_mut() {
+                *item = rpc_error(
+                    item.get("id").unwrap_or(&Value::Null),
+                    -32000,
+                    "header not found",
+                );
+            }
+        }
+    };
+    for (edit, length, failure, posts) in [
+        (omit_first, 2, None, 3),
+        (omit_and_lag, 4, None, 5),
+        (omit_two, 4, None, 5),
+        (imitate_missing, 4, None, 5),
+        (omit_first, 4, Some((0_u64, "block is not canonical")), 2),
+        (omit_first, 4, Some((3_u64, "block is not canonical")), 1),
+        // The omitted slot still uses the bounded pinned read retry policy.
+        (omit_first, 4, Some((0_u64, "header not found")), 5),
+        (omit_first, 4, Some((3_u64, "rate limit exceeded")), 1),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            storage_errors: Some(
+                failure
+                    .into_iter()
+                    .map(|(slot, message)| (U256::from(slot), message))
+                    .collect(),
+            ),
+            live: LiveWire {
+                edit: Some(edit),
+                ..LiveWire::default()
+            },
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], slots.get(..length).unwrap())
+            .await;
+        match failure {
+            Some((_, "block is not canonical")) => assert!(
+                matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash)
+            ),
+            Some((_, message)) => assert!(
+                matches!(result, Err(RpcError::RpcCallFailed { method: "eth_getStorageAt", detail, .. }) if detail.contains(message))
+            ),
+            None => assert_eq!(result.unwrap().storage.len(), length),
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), failure.is_some());
+    }
+}
+
+#[tokio::test]
 async fn prefetch_item_limit_preserves_partial_results_and_pending_retries() {
     let chain = Chain::EthereumMainnet;
     let header = gas_quote_header(chain);
