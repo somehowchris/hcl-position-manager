@@ -45,6 +45,7 @@ use crate::watch::{
     project_watch_snapshot,
 };
 
+mod live_rows;
 #[cfg(test)]
 mod reset_tests;
 
@@ -1405,16 +1406,17 @@ impl AppCore {
         )
     }
 
-    /// Apply fresh header information after an adapter has established exact equality
-    /// with the previously accepted live rows. No projection may be pending and the
-    /// caller must supply only the header, with both collections empty.
+    /// Apply just the header if the compact row array exactly matches the active
+    /// live projection's source. Return `None` without mutation for a full decode.
     pub fn dispatch_unchanged_live_fleet(
         &mut self,
         header: Box<LiveSnapshotPayload>,
+        rows_json: &str,
     ) -> Option<DispatchOutput> {
         if !self.live_fleet_projected || !header.fleet_rows.is_empty() || !header.sagas.is_empty() {
             return None;
         }
+        live_rows::check(&self.raw_fleet, rows_json)?;
         Some(self.dispatch_inner(
             AppCommand::HydrateLiveSnapshot(header),
             &mut false,
