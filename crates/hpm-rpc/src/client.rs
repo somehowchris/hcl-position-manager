@@ -4396,7 +4396,7 @@ impl ErpcClient {
             let mut batch = client.new_batch();
             let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
 
-            if let Err((rpc_err, _)) = self
+            if let Err((rpc_err, kind)) = self
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
@@ -4410,6 +4410,12 @@ impl ErpcClient {
                 let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
                 if matches!(mapped, RpcError::ReorgDetected { .. }) {
                     return Err(mapped);
+                }
+                // Each batch contains only EIP-1898 pinned account and storage
+                // reads. Rebuild it once after a lost reply, within the existing
+                // attempt budget and after releasing the POST permit.
+                if attempt == 1 && matches!(kind, BatchRecovery::Retry) {
+                    continue;
                 }
                 if attempt <= 3 && mapped.can_retry_pinned_read() {
                     tokio::time::sleep(Duration::from_millis(50 * attempt)).await;

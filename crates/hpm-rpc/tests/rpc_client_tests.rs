@@ -5447,6 +5447,56 @@ async fn fetch_snapshot_headers_batch_batches_deduplicates_validates_and_falls_b
 }
 
 #[tokio::test]
+async fn pinned_storage_prefetch_retries_a_dropped_batch_only_once() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+    let storage = [
+        (numbered_address(1), U256::ZERO),
+        (numbered_address(2), U256::from(7)),
+    ];
+
+    state.set_fault(FaultScript::DropSocketOnce, 1);
+    let batch = client
+        .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.storage,
+        BTreeMap::from(storage.map(|key| (key, B256::repeat_byte(0x5a))))
+    );
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    state.reset_counters();
+    state.set_fault(FaultScript::DropSocketOnce, 2);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::RpcCallFailed { .. }));
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    state.reset_counters();
+    state.set_fault(FaultScript::DropSocketOnce, 1);
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RpcError::ReorgDetected { expected, .. } if expected == header.block_hash
+    ));
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end fault injection matrix across EOF/502/503/504/429 plus non-retry proof for eth_sendRawTransaction and canonicality"
