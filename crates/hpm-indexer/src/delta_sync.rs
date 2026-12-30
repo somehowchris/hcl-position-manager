@@ -127,10 +127,6 @@ const REORG_ANCESTOR_DEEP_WAVE: usize = 32;
 /// journal retention depth so journal pruning never overtakes the oldest required replay base.
 pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
 
-/// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
-/// contiguous header range in [`DeltaSyncEngine`].
-const HEADER_FETCH_CONCURRENCY: usize = 16;
-
 /// Maximum concurrent blocks prefetched ahead for read-only EIP-1898-pinned pool state refreshes
 /// across all four refresh families during multi-block catch-up windows in [`DeltaSyncEngine`].
 const BLOCK_REFRESH_PIPELINE_CONCURRENCY: usize = 16;
@@ -3508,34 +3504,25 @@ async fn fetch_contiguous_headers(
     target_block: u64,
     initial_parent: B256,
 ) -> Result<(Vec<SnapshotHeader>, Option<(u64, B256, B256)>), IndexerError> {
-    let span_len =
-        usize::try_from(target_block.saturating_sub(from_block).saturating_add(1)).unwrap_or(1);
-    let mut headers = Vec::with_capacity(span_len);
-    let mut expected_parent = initial_parent;
-    let mut parent_mismatch: Option<(u64, B256, B256)> = None;
+    use std::ops::ControlFlow;
 
-    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(16);
-    let mut batch_start = from_block;
-    while batch_start <= target_block && parent_mismatch.is_none() {
-        let batch_end = batch_start
-            .saturating_add(batch_width.saturating_sub(1))
-            .min(target_block);
-        let batch = fetch_header_batch(client, chain, batch_start, batch_end).await;
-        for (blk, result) in batch {
-            let hdr = result?;
-            if hdr.parent_hash != expected_parent {
-                parent_mismatch = Some((blk, expected_parent, hdr.parent_hash));
-                break;
+    let mut headers = Vec::new();
+    let mut expected_parent = initial_parent;
+    let outcome = client
+        .visit_snapshot_headers(chain, from_block..=target_block, |header| {
+            if header.parent_hash != expected_parent {
+                return ControlFlow::Break((
+                    header.block_number,
+                    expected_parent,
+                    header.parent_hash,
+                ));
             }
-            expected_parent = hdr.block_hash;
-            headers.push(hdr);
-        }
-        match batch_end.checked_add(1) {
-            Some(next) => batch_start = next,
-            None => break,
-        }
-    }
-    Ok((headers, parent_mismatch))
+            expected_parent = header.block_hash;
+            headers.push(header);
+            ControlFlow::Continue(())
+        })
+        .await?;
+    Ok((headers, outcome.break_value()))
 }
 
 fn verify_logs_match_headers(
@@ -3557,50 +3544,6 @@ fn verify_logs_match_headers(
         }
     }
     Ok(())
-}
-
-async fn fetch_header_batch(
-    client: &ErpcClient,
-    chain: Chain,
-    start_block: u64,
-    end_block: u64,
-) -> Vec<(u64, Result<SnapshotHeader, hpm_rpc::RpcError>)> {
-    if start_block == end_block {
-        return vec![(
-            start_block,
-            client
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(start_block))
-                .await,
-        )];
-    }
-    let mut running: Vec<_> = (start_block..=end_block)
-        .map(|blk| {
-            Box::pin(async move {
-                (
-                    blk,
-                    client
-                        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk))
-                        .await,
-                )
-            })
-        })
-        .collect();
-    let mut completed = Vec::with_capacity(running.len());
-    while !running.is_empty() {
-        let (pos, item) = std::future::poll_fn(|cx| {
-            for (pos, fut) in running.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((pos, item));
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        drop(running.swap_remove(pos));
-        completed.push(item);
-    }
-    completed.sort_unstable_by_key(|(blk, _)| *blk);
-    completed
 }
 
 impl PoolAddressLookup {
@@ -10819,6 +10762,8 @@ mod pool_address_lookup_tests {
     reason = "unit tests constructing deterministic mock-RPC delta-sync fixtures"
 )]
 mod pipeline_batch_tests {
+    mod catchup;
+
     use super::*;
     use crate::abi_ext::{solidly_v2_ext, univ2_ext};
     use alloy_primitives::aliases::{I24, U24, U112, U160};
@@ -10880,6 +10825,7 @@ mod pipeline_batch_tests {
         code: BTreeMap<Address, Vec<u8>>,
         calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
         logs: Vec<TestLog>,
+        gateway: catchup::Gateway,
     }
 
     impl TestRpc {
@@ -11088,25 +11034,36 @@ mod pipeline_batch_tests {
                         }
                     };
                     let val: Value = serde_json::from_str(&body).unwrap();
-                    let method = val.get("method").and_then(Value::as_str).unwrap();
-                    let params = val
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let id = val.get("id").cloned().unwrap_or_else(|| json!(1));
-                    let reply = rpc
-                        .read()
-                        .respond(method, &params)
-                        .map_or_else(
-                            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
-                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    let (delay, drop_reply, too_large) = rpc.write().gateway.accept(&val);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if drop_reply {
+                        return;
+                    }
+                    let overflow = rpc.read().gateway.overflow;
+                    if let Some(overflow) = overflow {
+                        overflow.send(&mut stream).await;
+                        return;
+                    }
+                    let (status, reply) = if too_large {
+                        ("413 Payload Too Large", String::from("payload too large"))
+                    } else {
+                        ("200 OK", rpc.read().reply(&val).to_string())
+                    };
+                    let resp = if let Some(tail) = rpc.read().gateway.streamed_tail
+                        && reply.len() > 8 * 1024 * 1024
+                        && let Some(prefix) = reply.strip_suffix(']')
+                    {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{prefix}{tail}"
                         )
-                        .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                        reply.len()
-                    );
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                    };
                     let _ = stream.write_all(resp.as_bytes()).await;
                 });
             }

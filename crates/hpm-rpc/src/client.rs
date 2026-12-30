@@ -57,6 +57,8 @@ use crate::types::{
     classify_transient_transport_detail, format_error_chain, is_idempotent_read_method,
 };
 
+mod ordered_headers;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AdvisoryAccessListResponse {
