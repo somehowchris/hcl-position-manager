@@ -6308,6 +6308,17 @@ impl Drop for StagedSnapshot {
 }
 
 impl StagedSnapshot {
+    // Repeated crashes with the same PID can occupy a whole run of low
+    // sequence numbers. Scatter retries across restarts while keeping the
+    // same private filename format. Exclusive creation still decides ownership.
+    fn retry_sequence(seq: u64) -> u64 {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
+
+        static MASK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(()) | (1 << 63));
+        seq ^ *MASK
+    }
+
     // A crash can leave a private name occupied when a restarted writer
     // reuses the same PID. Never truncate or unlink another writer's file.
     fn create_private_file(
@@ -6316,9 +6327,13 @@ impl StagedSnapshot {
         pid: u32,
         sequence: &AtomicU64,
     ) -> std::io::Result<(fs::File, PathBuf, u64)> {
-        let mut retries = 15;
+        let mut collisions = 0;
         loop {
-            let seq = sequence.fetch_add(1, Ordering::Relaxed);
+            let mut seq = sequence.fetch_add(1, Ordering::Relaxed);
+            // A single leftover needs only the next ordinary sequence.
+            if collisions >= 2 {
+                seq = Self::retry_sequence(seq);
+            }
             let path = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
             match fs::OpenOptions::new()
                 .write(true)
@@ -6326,8 +6341,8 @@ impl StagedSnapshot {
                 .open(&path)
             {
                 Ok(file) => return Ok((file, path, seq)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
-                    retries -= 1;
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && collisions < 15 => {
+                    collisions += 1;
                 }
                 Err(e) => return Err(e),
             }
@@ -7621,18 +7636,18 @@ mod cursor_tests {
         let sequence = AtomicU64::new(0);
         let create =
             || StagedSnapshot::create_private_file(dir.path(), "snapshot.rkyv", 1, &sequence);
-        for seq in 0..2 {
+        for seq in 0..32 {
             std::fs::write(occupied(seq), b"foreign").unwrap();
         }
         let (file, path, seq) = create().unwrap();
-        assert_eq!(seq, 2);
-        assert_eq!(path, occupied(2));
+        assert_eq!(seq, StagedSnapshot::retry_sequence(2));
+        assert_eq!(path, occupied(seq));
         drop(file);
         std::fs::remove_file(path).unwrap();
 
         // Bound attempts even if every candidate is occupied.
         sequence.store(0, Ordering::Relaxed);
-        for seq in 2..16 {
+        for seq in (2..16).map(StagedSnapshot::retry_sequence) {
             std::fs::write(occupied(seq), b"foreign").unwrap();
         }
         assert_eq!(
@@ -7640,7 +7655,7 @@ mod cursor_tests {
             std::io::ErrorKind::AlreadyExists
         );
         assert_eq!(sequence.load(Ordering::Relaxed), 16);
-        for seq in 0..16 {
+        for seq in (0..32).chain((2..16).map(StagedSnapshot::retry_sequence)) {
             assert_eq!(std::fs::read(occupied(seq)).unwrap(), b"foreign");
         }
     }
