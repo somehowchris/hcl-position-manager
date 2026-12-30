@@ -1526,11 +1526,11 @@ impl HpmDesktopApp {
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
-        // Only a current, nonempty live projection can benefit. Keep frozen,
-        // hidden and stale projections on the ordinary replacement path.
+        // While the freeze still borrows the live rows, the first edit must
+        // retain them. Once retained, only the separate live list is edited.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
-            && !self.fleet_still_water_frozen
-            && !self.visible_fleet_rows().is_empty()
+            && !matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+            && !self.live_fleet_rows().is_empty()
             && self.cached_fleet_gap_projection().is_some()
         {
             self.sync_live_fleet_filter(cmd)
@@ -1565,7 +1565,8 @@ impl HpmDesktopApp {
             if fleet.chain_filter.is_none() && fleet.search_query.trim().is_empty() {
                 self.all_known_chains = extract_sorted_chains(&fleet.rows);
             }
-            self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+            // The chart follows the displayed rows, which may still be frozen.
+            self.fleet_gap_cached_rev = self.visible_fleet_rev();
             self.sync_live_accesskit();
             return Task::none();
         }
