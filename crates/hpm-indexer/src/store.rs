@@ -110,6 +110,13 @@ const STORE_SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
 const PENDING_CHAIN_RESET_TABLE: TableDefinition<'static, u64, u8> =
     TableDefinition::new("pending_chain_reset");
 
+/// Marks a chain whose discovery and history records may describe blocks above its journal tip,
+/// because the process may stop between writing one and the other. Created on first use.
+const UNJOURNALED_RECORDS_TABLE: TableDefinition<'static, u64, u8> =
+    TableDefinition::new("unjournaled_records");
+const RECORDS_JOURNALED: u8 = 0;
+const RECORDS_UNJOURNALED: u8 = 1;
+
 /// Schema meta key recording the persisted `PoolSnapshot::FORMAT_VERSION`.
 const SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION: &str = "snapshot_format_version";
 
@@ -1844,6 +1851,9 @@ pub struct IndexerStore {
     journal_windows: scc::HashMap<Chain, u64>,
     ephemeral_write_seq: AtomicU64,
     flushed_ephemeral_seq: AtomicU64,
+    /// Test-only stop: how many more writes succeed, and where to copy the store's files then.
+    #[cfg(test)]
+    pub(crate) stop_after_writes: SyncMutex<Option<(usize, PathBuf)>>,
 }
 
 impl IndexerStore {
@@ -1919,6 +1929,8 @@ impl IndexerStore {
             flushed_ephemeral_seq: AtomicU64::new(0),
             durable_snapshots: scc::HashMap::new(),
             journal_windows: scc::HashMap::new(),
+            #[cfg(test)]
+            stop_after_writes: SyncMutex::new(None),
         })
     }
 
@@ -1970,7 +1982,37 @@ impl IndexerStore {
             flushed_ephemeral_seq: AtomicU64::new(0),
             durable_snapshots: scc::HashMap::new(),
             journal_windows: scc::HashMap::new(),
+            #[cfg(test)]
+            stop_after_writes: SyncMutex::new(None),
         })
+    }
+
+    /// Runs after every single write to disk in tests. When the armed number of writes is reached,
+    /// it copies the files as a crash at this point would leave them, and fails.
+    #[cfg(test)]
+    pub(crate) fn storage_step(&self) -> Result<(), IndexerError> {
+        let mut armed = self.stop_after_writes.lock();
+        let Some((left, crashed)) = armed.as_mut() else {
+            return Ok(());
+        };
+        *left -= 1;
+        if *left > 0 {
+            return Ok(());
+        }
+        let copy = |from: &Path, to: &Path| -> Result<(), IndexerError> {
+            fs::create_dir_all(to)?;
+            for entry in fs::read_dir(from)? {
+                let path = entry?.path();
+                if let (true, Some(name)) = (path.is_file(), path.file_name()) {
+                    fs::copy(&path, to.join(name))?;
+                }
+            }
+            Ok(())
+        };
+        copy(&self.data_dir, crashed)?;
+        copy(&self.snapshot_dir, &crashed.join("snapshots"))?;
+        *armed = None;
+        Err(IndexerError::Store(Cow::Borrowed("stopped by the test")))
     }
 
     fn begin_ephemeral_meta_write(
@@ -1998,6 +2040,8 @@ impl IndexerStore {
         write_txn
             .commit()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
+        #[cfg(test)]
+        self.storage_step()?;
         Ok(())
     }
 
@@ -2038,6 +2082,8 @@ impl IndexerStore {
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
         self.flushed_ephemeral_seq
             .fetch_max(covered_seq, Ordering::Release);
+        #[cfg(test)]
+        self.storage_step()?;
         Ok(())
     }
 
@@ -2252,6 +2298,8 @@ impl IndexerStore {
             &versioned_path,
             DEFAULT_RETAINED_SNAPSHOT_GENERATIONS,
         );
+        #[cfg(test)]
+        self.storage_step()?;
         Ok(versioned_path)
     }
 
@@ -2528,6 +2576,7 @@ impl IndexerStore {
                 DISCOVERED_VENUE_META_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
+            set_unjournaled_records(&write_txn, chain, false)?;
         }
         self.commit_seed_write(write_txn, "commit chain reset txn")?;
 
@@ -2544,19 +2593,87 @@ impl IndexerStore {
         reason = "commits or clears the on-disk reset marker"
     )]
     fn set_pending_chain_reset(&self, chain: Chain, pending: bool) -> Result<(), IndexerError> {
-        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
         {
             let mut table = write
                 .open_table(PENDING_CHAIN_RESET_TABLE)
-                .map_err(factory_cursor_error)?;
+                .map_err(sync_marker_error)?;
             let chain_id = chain.chain_id().0;
             if pending {
-                table.insert(chain_id, 1).map_err(factory_cursor_error)?;
+                table.insert(chain_id, 1).map_err(sync_marker_error)?;
             } else {
-                table.remove(chain_id).map_err(factory_cursor_error)?;
+                table.remove(chain_id).map_err(sync_marker_error)?;
             }
         }
         self.commit_durable_meta_write(write, "commit pending chain reset")
+    }
+
+    /// Writes everything a restart needs to refresh the pools created in blocks that are journaled
+    /// next: creation events, discovered pools, and their router and vault bindings.
+    ///
+    /// The caller has called [`Self::mark_unjournaled_records`]. If the journal commit never
+    /// happens, the next sync drops the events and the pools again. A binding stays behind, but it is
+    /// only ever looked up for a pool that is in the snapshot, and creating the pool again
+    /// overwrites it.
+    pub(crate) fn record_unjournaled_creations(
+        &self,
+        chain: Chain,
+        events: &[PersistedFactoryCreation],
+        pools: &[PersistedDiscoveredPool],
+        seeds: &[PoolSeed],
+    ) -> Result<(), IndexerError> {
+        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        write_factory_creations(&write, chain, events)?;
+        write_discovered_pools(&write, chain, pools)?;
+        let mut bindings = refresh_meta_records(seeds);
+        bindings.dedup();
+        write_refresh_meta(&write, chain, bindings)?;
+        self.commit_seed_write(write, "commit unjournaled creations")
+    }
+
+    /// Durably records that `chain`'s journal is about to change while its discovery and history
+    /// records do not match it yet. [`Self::discard_unjournaled_records`] or
+    /// [`Self::commit_sync_meta_batch`] ends that state.
+    pub(crate) fn mark_unjournaled_records(&self, chain: Chain) -> Result<(), IndexerError> {
+        if self.has_unjournaled_records(chain)? {
+            return Ok(());
+        }
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
+        set_unjournaled_records(&write, chain, true)?;
+        self.commit_durable_meta_write(write, "commit unjournaled records marker")
+    }
+
+    /// Drops every discovery and history record above the journal tip of `chain` if a rollback or
+    /// a sync stopped before the two agreed again. Does nothing otherwise.
+    ///
+    /// Such records can describe blocks of an abandoned branch, or pools no snapshot holds. They
+    /// are all rebuilt by syncing those blocks again. Repeating this is harmless.
+    pub(crate) fn discard_unjournaled_records(&self, chain: Chain) -> Result<(), IndexerError> {
+        if !self.has_unjournaled_records(chain)? {
+            return Ok(());
+        }
+        // Without a journal there is no tip to compare with. The next sync journals its baseline
+        // first and then gets here again.
+        let Some(tip) = self.journal.latest_block(chain)? else {
+            return Ok(());
+        };
+        self.invalidate_history_caches_from_block(chain, tip.block_number.saturating_add(1))?;
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
+        set_unjournaled_records(&write, chain, false)?;
+        self.commit_durable_meta_write(write, "clear unjournaled records marker")
+    }
+
+    /// Whether there may be records above the journal tip. That includes a chain without a marker:
+    /// versions before the marker could stop between cutting the journal and purging the records.
+    fn has_unjournaled_records(&self, chain: Chain) -> Result<bool, IndexerError> {
+        let read = self.meta_db.begin_read().map_err(sync_marker_error)?;
+        match open_optional_read_table(&read, UNJOURNALED_RECORDS_TABLE)? {
+            Some(table) => Ok(table
+                .get(chain.chain_id().0)
+                .map_err(sync_marker_error)?
+                .is_none_or(|marker| marker.value() != RECORDS_JOURNALED)),
+            None => Ok(true),
+        }
     }
 
     fn purge_orphaned_discovery_metadata(&self, chain: Chain) -> Result<(), IndexerError> {
@@ -3326,6 +3443,8 @@ impl IndexerStore {
             &record,
             self.journal_retention(chain).as_ref(),
         )?;
+        #[cfg(test)]
+        self.storage_step()?;
         Ok(())
     }
 
@@ -3421,12 +3540,17 @@ impl IndexerStore {
             &batch,
             self.journal_retention(chain).as_ref(),
         )?;
+        #[cfg(test)]
+        self.storage_step()?;
         Ok(())
     }
 
     /// Commits both factory watermark advances and cached block headers in a single durable
     /// `meta_db` write transaction, amortizing per-block `fdatasync` overhead across sync windows
     /// while maintaining `FACTORY_WATERMARK_BY_BLOCK_INDEX` and `BLOCK_HEADER_BY_TS_INDEX`.
+    ///
+    /// The caller has journaled every block it recorded creations for, so this also clears the
+    /// marker that would drop those records again.
     ///
     /// # Errors
     ///
@@ -3516,6 +3640,7 @@ impl IndexerStore {
                 }
             }
         }
+        set_unjournaled_records(&write_txn, chain, false)?;
         self.commit_durable_meta_write(write_txn, "commit sync meta batch")
     }
 
@@ -3586,8 +3711,32 @@ impl IndexerStore {
         chain: Chain,
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
-        let cid = chain.chain_id().0;
-        let records = refresh_meta_records(seeds);
+        self.save_refresh_meta(chain, refresh_meta_records(seeds))
+    }
+
+    /// Saves the router of Pendle markets whose binding was lost.
+    pub(crate) fn save_pendle_routers(
+        &self,
+        chain: Chain,
+        routers: impl Iterator<Item = (Address, Address)>,
+    ) -> Result<(), IndexerError> {
+        let records = routers
+            .map(|(market, router)| {
+                let router = router.into_array();
+                (
+                    market.into_array(),
+                    PoolRefreshMetaRecord::PendleRouter { router },
+                )
+            })
+            .collect();
+        self.save_refresh_meta(chain, records)
+    }
+
+    fn save_refresh_meta(
+        &self,
+        chain: Chain,
+        records: Vec<([u8; 20], PoolRefreshMetaRecord)>,
+    ) -> Result<(), IndexerError> {
         if records.is_empty() {
             return Ok(());
         }
@@ -3595,21 +3744,7 @@ impl IndexerStore {
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin refresh meta write: {e}")))
         })?;
-        {
-            let mut table = write_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open refresh meta table: {e}")))
-            })?;
-            for (addr_bytes, rec) in records {
-                let encoded = rkyv::to_bytes::<RkyvError>(&rec).map_err(|e| {
-                    IndexerError::Archive(Cow::Owned(format!("encode refresh meta: {e}")))
-                })?;
-                table
-                    .insert((cid, addr_bytes), encoded.as_slice())
-                    .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!("insert refresh meta: {e}")))
-                    })?;
-            }
-        }
+        write_refresh_meta(&write_txn, chain, records)?;
         self.commit_durable_meta_write(write_txn, "commit refresh meta write")
     }
 
@@ -4020,50 +4155,10 @@ impl IndexerStore {
         if records.is_empty() {
             return Ok(());
         }
-        let cid = chain.chain_id().0;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin discovered pools write: {e}")))
         })?;
-        {
-            let mut table = write_txn
-                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
-                })?;
-            let mut rev_idx = write_txn
-                .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("open discovered pools rev idx: {e}")))
-                })?;
-            let mut scratch = AlignedVec::<16>::new();
-            for rec in records {
-                let key = rec.seed.storage_key_hash();
-                let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
-                    IndexerError::Archive(Cow::Owned(format!("encode discovered pool: {e}")))
-                })?;
-                if let Some(prev) = table.insert((cid, key), encoded.as_slice()).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("insert discovered pool: {e}")))
-                })? {
-                    let prev_rec = decode_discovered_pool_with_buf(prev.value(), &mut scratch)?;
-                    if prev_rec.discovered_block != rec.discovered_block {
-                        let _ = rev_idx
-                            .remove((cid, prev_rec.discovered_block, key))
-                            .map_err(|e| {
-                                IndexerError::Store(Cow::Owned(format!(
-                                    "remove old discovered pool rev idx: {e}"
-                                )))
-                            })?;
-                    }
-                }
-                let _ = rev_idx
-                    .insert((cid, rec.discovered_block, key), ())
-                    .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!(
-                            "insert discovered pool rev idx: {e}"
-                        )))
-                    })?;
-            }
-        }
+        write_discovered_pools(&write_txn, chain, records)?;
         self.commit_seed_write(write_txn, "commit discovered pools")
     }
 
@@ -4494,27 +4589,10 @@ impl IndexerStore {
         if events.is_empty() {
             return Ok(());
         }
-        let cid = chain.chain_id().0;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations write: {e}")))
         })?;
-        {
-            let mut table = write_txn
-                .open_table(FACTORY_CREATION_EVENTS_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
-                })?;
-            for ev in events {
-                let encoded = rkyv::to_bytes::<RkyvError>(ev).map_err(|e| {
-                    IndexerError::Archive(Cow::Owned(format!("encode factory creation: {e}")))
-                })?;
-                table
-                    .insert((cid, ev.block_number, ev.log_index), encoded.as_slice())
-                    .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!("insert factory creation: {e}")))
-                    })?;
-            }
-        }
+        write_factory_creations(&write_txn, chain, events)?;
         self.commit_durable_meta_write(write_txn, "commit factory creations")
     }
 
@@ -5232,6 +5310,9 @@ impl IndexerStore {
     ///   contiguous `(ReversibleBlockDelta, ReversibleAuxiliaryDelta)` pairs forward onto the
     ///   snapshot, requiring an atomic auxiliary row for EVERY replayed block (failing closed if
     ///   missing!), validates invariants, and durably publishes the caught-up snapshot.
+    /// - If the active snapshot is not a block of the journal, because a sync rolled the journal back
+    ///   and then failed or because its row was pruned, replays from the newest snapshot on disk
+    ///   that is one instead, or fails closed if there is none.
     ///
     /// # Errors
     ///
@@ -5252,60 +5333,74 @@ impl IndexerStore {
         {
             return Ok(Some(active));
         }
-        if tip.block_number <= active.header.block_number {
-            // Active snapshot is either ahead of a rolled-back journal tip OR on an orphaned fork
-            // hash at the same height! Try recovering from the committed generation snapshot first;
-            // otherwise fail closed (NEVER serve an orphaned fork snapshot!).
-            if let Some(generation) = self.journal.current_generation(chain)? {
-                let gen_path = self.snapshot_dir.join(&generation.snapshot_file);
-                if gen_path.is_file() {
-                    let recovered = Self::load_snapshot_file(&gen_path)?;
-                    if recovered.header.block_number == tip.block_number
-                        && recovered.header.block_hash == tip.block_hash
-                    {
-                        let (arc, _) = self.publish_snapshot(chain, recovered)?;
-                        return Ok(Some(arc));
-                    }
-                }
-            }
+        let active_block = active.header.block_number;
+        let working = if self.is_journaled(chain, &active)? {
+            PoolSnapshot::clone(active.as_ref())
+        } else if active_block <= tip.block_number
+            && self
+                .journal
+                .oldest_block_number(chain)?
+                .is_some_and(|oldest| oldest <= active_block)
+            && self.journal.block_header(chain, active_block)?.is_none()
+        {
+            // Pruning and rollbacks only cut the ends of the journal. A row missing in between is
+            // damage, and another snapshot must not hide it.
             return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
                 format!(
-                    "active snapshot ({}, {}) disagrees with committed journal tip ({}, {})",
+                    "the journal of {chain} has no row for block {active_block}, between its oldest block and its tip"
+                ),
+            )));
+        } else if let Some(checkpoint) = self.newest_journaled_checkpoint(chain)? {
+            checkpoint
+        } else {
+            return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                format!(
+                    "active snapshot ({}, {}) disagrees with committed journal tip ({}, {}), and no snapshot on disk is in the journal",
                     active.header.block_number,
                     active.header.block_hash,
                     tip.block_number,
                     tip.block_hash
                 ),
             )));
-        }
-
-        let pruned_past = self
-            .journal
-            .oldest_block_number(chain)?
-            .is_some_and(|oldest| active.header.block_number < oldest);
-        let working = if pruned_past {
-            // A sync that failed after more than a journal window of blocks left this snapshot
-            // behind the pruned rows. Its newest checkpoint on disk is never behind them.
-            let checkpoint = Self::load_snapshot_file(&self.latest_snapshot_path(chain))?;
-            let journaled = self
-                .journal
-                .block_header(chain, checkpoint.header.block_number)?
-                .is_some_and(|row| row.block_hash == checkpoint.header.block_hash);
-            if !journaled {
-                return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
-                    format!(
-                        "neither the active snapshot (block {}) nor the one on disk (block {}) is in the journal of {chain}",
-                        active.header.block_number, checkpoint.header.block_number
-                    ),
-                )));
-            }
-            checkpoint
-        } else {
-            PoolSnapshot::clone(active.as_ref())
         };
         let caught_up = self.replay_ahead_of_snapshot_journal(chain, working, tip.block_number)?;
         let (arc, _) = self.publish_snapshot(chain, caught_up)?;
         Ok(Some(arc))
+    }
+
+    /// Whether the journal holds the block of `snapshot`, so that later rows can be replayed on it.
+    fn is_journaled(&self, chain: Chain, snapshot: &PoolSnapshot) -> Result<bool, IndexerError> {
+        Ok(self
+            .journal
+            .block_header(chain, snapshot.header.block_number)?
+            .is_some_and(|row| row.block_hash == snapshot.header.block_hash))
+    }
+
+    /// Loads the newest of `latest-chain-*.rkyv` and the last rollback's snapshot whose block is in
+    /// the journal.
+    fn newest_journaled_checkpoint(
+        &self,
+        chain: Chain,
+    ) -> Result<Option<PoolSnapshot>, IndexerError> {
+        let mut paths = vec![self.latest_snapshot_path(chain)];
+        if let Some(generation) = self.journal.current_generation(chain)? {
+            paths.push(self.snapshot_dir.join(&generation.snapshot_file));
+        }
+        let mut newest: Option<PoolSnapshot> = None;
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let snapshot = Self::load_snapshot_file(&path)?;
+            if newest
+                .as_ref()
+                .is_none_or(|kept| snapshot.header.block_number > kept.header.block_number)
+                && self.is_journaled(chain, &snapshot)?
+            {
+                newest = Some(snapshot);
+            }
+        }
+        Ok(newest)
     }
 
     fn apply_forward_delta_in_place(
@@ -5621,6 +5716,7 @@ impl IndexerStore {
                 self.reset_chain_state_for_rehydrate(chain)?;
                 continue;
             }
+            self.discard_unjournaled_records(chain)?;
             if persisted_format_version.is_some_and(|v| v < FIRST_V5_DISCOVERY_FORMAT_VERSION) {
                 self.purge_v4_discovery_seeds(chain)?;
             }
@@ -5787,6 +5883,29 @@ impl IndexerStore {
         self.journal.reset_chain(chain)?;
         Ok(())
     }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "sets or clears the on-disk marker"
+)]
+fn set_unjournaled_records(
+    write: &redb::WriteTransaction,
+    chain: Chain,
+    unjournaled: bool,
+) -> Result<(), IndexerError> {
+    let mut table = write
+        .open_table(UNJOURNALED_RECORDS_TABLE)
+        .map_err(sync_marker_error)?;
+    let marker = if unjournaled {
+        RECORDS_UNJOURNALED
+    } else {
+        RECORDS_JOURNALED
+    };
+    table
+        .insert(chain.chain_id().0, marker)
+        .map_err(sync_marker_error)?;
+    Ok(())
 }
 
 fn open_optional_read_table<K, V>(
@@ -6320,6 +6439,10 @@ fn read_factory_index_cursor(
         .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
 }
 
+fn sync_marker_error(error: impl std::fmt::Display) -> IndexerError {
+    IndexerError::Store(Cow::Owned(format!("sync state marker: {error}")))
+}
+
 fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {
     IndexerError::Store(Cow::Owned(format!("factory index cursor: {error}")))
 }
@@ -6575,6 +6698,96 @@ fn decode_aux_delta(raw: &[u8]) -> Result<ReversibleAuxiliaryDelta, IndexerError
         extended_pool_deltas: Vec::new(),
         structural_swap: old.structural_swap,
     })
+}
+
+/// Writes discovered pool seeds and their by-block index.
+fn write_discovered_pools(
+    write_txn: &redb::WriteTransaction,
+    chain: Chain,
+    records: &[PersistedDiscoveredPool],
+) -> Result<(), IndexerError> {
+    let cid = chain.chain_id().0;
+    let mut table = write_txn
+        .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
+        })?;
+    let mut rev_idx = write_txn
+        .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open discovered pools rev idx: {e}")))
+        })?;
+    let mut scratch = AlignedVec::<16>::new();
+    for rec in records {
+        let key = rec.seed.storage_key_hash();
+        let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
+            IndexerError::Archive(Cow::Owned(format!("encode discovered pool: {e}")))
+        })?;
+        if let Some(prev) = table
+            .insert((cid, key), encoded.as_slice())
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert discovered pool: {e}"))))?
+        {
+            let prev_rec = decode_discovered_pool_with_buf(prev.value(), &mut scratch)?;
+            if prev_rec.discovered_block != rec.discovered_block {
+                let _ = rev_idx
+                    .remove((cid, prev_rec.discovered_block, key))
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "remove old discovered pool rev idx: {e}"
+                        )))
+                    })?;
+            }
+        }
+        let _ = rev_idx
+            .insert((cid, rec.discovered_block, key), ())
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("insert discovered pool rev idx: {e}")))
+            })?;
+    }
+    Ok(())
+}
+
+fn write_refresh_meta(
+    write_txn: &redb::WriteTransaction,
+    chain: Chain,
+    records: Vec<([u8; 20], PoolRefreshMetaRecord)>,
+) -> Result<(), IndexerError> {
+    let cid = chain.chain_id().0;
+    let mut table = write_txn
+        .open_table(POOL_REFRESH_META_TABLE)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open refresh meta table: {e}"))))?;
+    for (addr_bytes, rec) in records {
+        let encoded = rkyv::to_bytes::<RkyvError>(&rec)
+            .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode refresh meta: {e}"))))?;
+        table
+            .insert((cid, addr_bytes), encoded.as_slice())
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert refresh meta: {e}"))))?;
+    }
+    Ok(())
+}
+
+fn write_factory_creations(
+    write_txn: &redb::WriteTransaction,
+    chain: Chain,
+    events: &[PersistedFactoryCreation],
+) -> Result<(), IndexerError> {
+    let cid = chain.chain_id().0;
+    let mut table = write_txn
+        .open_table(FACTORY_CREATION_EVENTS_TABLE)
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
+        })?;
+    for ev in events {
+        let encoded = rkyv::to_bytes::<RkyvError>(ev).map_err(|e| {
+            IndexerError::Archive(Cow::Owned(format!("encode factory creation: {e}")))
+        })?;
+        table
+            .insert((cid, ev.block_number, ev.log_index), encoded.as_slice())
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("insert factory creation: {e}")))
+            })?;
+    }
+    Ok(())
 }
 
 fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRecord)> {

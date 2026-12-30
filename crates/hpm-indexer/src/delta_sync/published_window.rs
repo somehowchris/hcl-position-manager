@@ -7,13 +7,12 @@
 
 use super::{
     B256, B256Bytes, BTreeMap, BTreeSet, BlockApplyCounts, BlockHeaderRecord, Chain, Cow,
-    DeltaSyncEngine, DeltaSyncReport, FactoryWatch, HashMap, IndexerError, Log,
-    PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup, PoolRefreshMeta,
-    PoolSeed, PoolSnapshot, PrefetchedBlockRefresh, ReorgRecoveryReport, ReversibleAuxiliaryDelta,
-    ReversibleBlockDelta, SnapshotHeader, SnapshotSeedIndex, StructuralSnapshotSwap,
-    apply_forward_auxiliary_delta, apply_forward_delta, build_block_delta,
-    factory_creation_topic0s, group_creations_by_factory, has_pending_creation,
-    merge_prefetched_refresh, validate_block_mutations,
+    DecodedRefresh, DeltaSyncEngine, DeltaSyncReport, FactoryWatch, HashMap, IndexerError, Log,
+    NewPools, PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup,
+    PoolRefreshMeta, PoolSeed, PoolSnapshot, ReorgRecoveryReport, ReversibleAuxiliaryDelta,
+    ReversibleBlockDelta, SnapshotHeader, SnapshotSeedIndex, StructuralSnapshotSwap, apply_block,
+    build_block_delta, decode_refresh, factory_creation_topic0s, group_creations_by_factory,
+    has_pending_creation,
 };
 
 type JournalEntry = (
@@ -33,9 +32,44 @@ struct CreationBlock {
 struct PendingWindow {
     entries: Vec<JournalEntry>,
     creations: Vec<PersistedFactoryCreation>,
+    /// How many of `creations`, from the front, have been hydrated.
+    hydrated_creations: usize,
     creation_blocks: Vec<CreationBlock>,
     hydrated_seeds: Vec<PersistedDiscoveredPool>,
     hydrated_pool_seeds: Vec<PoolSeed>,
+}
+
+impl PendingWindow {
+    /// The creations of the oldest block that has some to hydrate, and all newer ones.
+    fn next_unhydrated_block(&self) -> Option<(u64, NewPools<'_>)> {
+        let waiting = self.creations.get(self.hydrated_creations..)?;
+        let block_number = waiting.first()?.block_number;
+        let count = waiting.partition_point(|creation| creation.block_number <= block_number);
+        let (creations, newer) = waiting.split_at_checked(count)?;
+        Some((block_number, NewPools { creations, newer }))
+    }
+}
+
+/// How many blocks past its planned end a window may end instead, in the order they are tried.
+const LATER_WINDOW_ENDS: [usize; 4] = [1, 2, 4, 8];
+
+/// How many blocks to wait after each failed try to read the pools of an unreadable block. The last
+/// try is always at the end of the window.
+const HYDRATION_WAITS: [usize; 4] = [1, 2, 4, 8];
+
+/// What to do about new pools whose state cannot be read at a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnUnreadablePools {
+    /// Leave them for a later block of the window.
+    Wait,
+    /// Fail: the window ends here.
+    Fail,
+}
+
+/// Planned length of catch-up windows, and by how many blocks one may exceed it.
+struct WindowPlan {
+    blocks: u64,
+    spare: u64,
 }
 
 /// State threaded through every window of one sync call.
@@ -45,18 +79,37 @@ struct WindowedSync<'s> {
     working: PoolSnapshot,
     lookup: PoolAddressLookup,
     refresh_meta: HashMap<super::Address, PoolRefreshMeta>,
+    /// Logs of the blocks that are still to be applied.
     logs_by_block: BTreeMap<u64, Vec<Log>>,
+    logs_processed: usize,
 }
 
 impl DeltaSyncEngine<'_> {
-    /// Longest run of blocks between two refreshed blocks.
-    ///
-    /// Snapshot files are written at the first refreshed block at or after each multiple of the
-    /// cadence, so the newest file trails the journal tip by less than two windows. Half the reorg
-    /// depth keeps that inside the retained journal.
-    fn published_window_blocks(&self) -> u64 {
+    /// How catch-up is split into windows. No window is ever longer than half the reorg depth, or
+    /// than 64 blocks: snapshot files are written at the first refreshed block at or after each
+    /// multiple of the planned length, so the newest file trails the journal tip by less than two
+    /// windows, which keeps it inside the retained journal.
+    fn window_plan(&self) -> WindowPlan {
         let longest = (self.config.max_reorg_depth / 2).clamp(1, 64);
-        self.snapshot_checkpoint_cadence_blocks.clamp(1, longest)
+        let blocks = self
+            .snapshot_checkpoint_cadence_blocks
+            .clamp(1, longest - longest / 8);
+        WindowPlan {
+            blocks,
+            spare: (longest - blocks).min(8),
+        }
+    }
+
+    /// Reads and decodes the pinned state of `header`'s block, which would end a window.
+    async fn read_window_end(
+        &self,
+        sync: &WindowedSync<'_>,
+        header: &SnapshotHeader,
+    ) -> Result<DecodedRefresh, IndexerError> {
+        let prefetched = self
+            .prefetch_all_block_refreshes_pinned(&sync.working, header, &[], &sync.refresh_meta)
+            .await?;
+        decode_refresh(&sync.working, header, prefetched)
     }
 
     /// Newest block at or below `ancestor_block` whose pinned state was refreshed, or `None` when it
@@ -107,64 +160,52 @@ impl DeltaSyncEngine<'_> {
             lookup,
             refresh_meta,
             logs_by_block,
+            logs_processed: 0,
         };
-        let cadence = self.published_window_blocks();
-        let window_len = usize::try_from(cadence)
-            .map_err(|_| IndexerError::Overflow("published window length"))?;
+        let plan = self.window_plan();
+        let cadence = plan.blocks;
+        let to_len =
+            |blocks| usize::try_from(blocks).map_err(|_| IndexerError::Overflow("window length"));
+        let (window_len, spare) = (to_len(plan.blocks)?, to_len(plan.spare)?);
         let mut last_disk_block = self
             .store
             .latest_snapshot_path(chain)
             .is_file()
             .then_some(synced_from_block);
         let mut blocks_applied: usize = 0;
-        let mut logs_processed: usize = 0;
         let mut counts = BlockApplyCounts::default();
         let mut factory_pool_creations = Vec::new();
         let mut published_snapshot_path = None;
 
         let mut rest = headers;
         while !rest.is_empty() {
-            // Count windows back from the target. The short one comes first, so a block whose pinned
-            // state cannot be read is not a window end again once the target has moved.
-            let first = match rest.len() % window_len {
+            // Count windows back from the target, the short one first: the blocks that end windows then
+            // move along with the target.
+            let planned = match rest.len() % window_len {
                 0 => window_len,
                 short => short,
             };
-            let (window, after) = rest.split_at(first);
-            rest = after;
+            let reach = planned.saturating_add(spare).min(rest.len());
+            let within_reach = rest.get(..reach).unwrap_or_default();
             let base_block = sync.working.header.block_number;
             let base_archive = sync
-                .window_may_create_pools(window)
+                .window_may_create_pools(within_reach)
                 .then(|| sync.working.to_rkyv_bytes())
                 .transpose()?;
 
             let mut pending = PendingWindow::default();
-            for (offset, header) in window.iter().enumerate() {
-                let refreshed = if offset.saturating_add(1) == window.len() {
-                    let refresh = self.prefetch_all_block_refreshes_pinned(
-                        &sync.working,
-                        header,
-                        &[],
-                        &sync.refresh_meta,
-                    );
-                    Some(Box::pin(refresh).await?)
-                } else {
-                    None
-                };
-                let applied = apply_window_block(&mut sync, &mut pending, header, refreshed)?;
-                // Hydration can merge more logs into later blocks. Count each bucket only
-                // after applying it, then release it before the next pinned read.
-                if let Some(logs) = sync.logs_by_block.remove(&header.block_number) {
-                    logs_processed = logs_processed.saturating_add(logs.len());
-                }
-                counts.uni_v2 = counts.uni_v2.saturating_add(applied.uni_v2);
-                counts.clmm = counts.clmm.saturating_add(applied.clmm);
-                counts.auxiliary = counts.auxiliary.saturating_add(applied.auxiliary);
-                blocks_applied = blocks_applied.saturating_add(1);
-                let later = headers.get(blocks_applied..).unwrap_or_default();
-                Box::pin(self.hydrate_window_creations(&mut sync, &mut pending, header, later))
-                    .await?;
-            }
+            let length = Box::pin(self.fill_window(
+                &mut sync,
+                &mut pending,
+                rest,
+                planned,
+                reach,
+                &mut counts,
+            ))
+            .await?;
+            blocks_applied = blocks_applied.saturating_add(length);
+            let (window, after) = rest.split_at(length);
+            rest = after;
 
             let has_new_pools = !pending.hydrated_seeds.is_empty();
             self.commit_window(&sync, &mut pending, base_archive.as_deref(), window)?;
@@ -179,6 +220,7 @@ impl DeltaSyncEngine<'_> {
             }
         }
 
+        self.save_lost_pendle_routers(chain, &sync.working, &sync.refresh_meta)?;
         let snapshot = self
             .store
             .set_active_snapshot_in_memory(chain, sync.working)?;
@@ -187,7 +229,7 @@ impl DeltaSyncEngine<'_> {
             synced_from_block,
             synced_to_block: snapshot.header.block_number,
             blocks_applied,
-            logs_processed,
+            logs_processed: sync.logs_processed,
             uni_v2_updates: counts.uni_v2,
             clmm_updates: counts.clmm,
             auxiliary_pool_updates: counts.auxiliary,
@@ -198,64 +240,160 @@ impl DeltaSyncEngine<'_> {
         })
     }
 
-    /// Hydrates the pools created in `header`'s block at that block, and routes the logs of `later`
-    /// blocks to them.
+    /// Applies blocks from the start of `rest` up to one whose pinned state can be read: the one at
+    /// `planned`, or else a later one no further than `reach`. Returns how many blocks that took.
+    async fn fill_window(
+        &self,
+        sync: &mut WindowedSync<'_>,
+        pending: &mut PendingWindow,
+        rest: &[SnapshotHeader],
+        planned: usize,
+        reach: usize,
+        counts: &mut BlockApplyCounts,
+    ) -> Result<usize, IndexerError> {
+        let mut end = planned;
+        let mut later_ends = LATER_WINDOW_ENDS.into_iter();
+        let mut waits = HYDRATION_WAITS.into_iter();
+        let mut hydrate_from: usize = 0;
+        let mut length: usize = 0;
+        for header in rest {
+            length = length.saturating_add(1);
+            let refreshed = if length == end {
+                match Box::pin(self.read_window_end(sync, header)).await {
+                    Ok(refreshed) => Some(refreshed),
+                    Err(err) => {
+                        // This block is only one of those a window can end at. End it a little later,
+                        // unless it is the target or the chain itself moved.
+                        let next = later_ends
+                            .next()
+                            .map(|later| planned.saturating_add(later).min(reach))
+                            .filter(|&next| next > end && is_unreadable_state(&err));
+                        let Some(next) = next else {
+                            return Err(err);
+                        };
+                        tracing::warn!(
+                            chain = %sync.chain,
+                            block = header.block_number,
+                            blocks_later = next.saturating_sub(end),
+                            error = %err,
+                            "pinned state of a catch-up block is unreadable; publishing a later one"
+                        );
+                        end = next;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let is_last = refreshed.is_some();
+            let applied = apply_window_block(sync, pending, header, refreshed)?;
+            counts.uni_v2 = counts.uni_v2.saturating_add(applied.uni_v2);
+            counts.clmm = counts.clmm.saturating_add(applied.clmm);
+            counts.auxiliary = counts.auxiliary.saturating_add(applied.auxiliary);
+            let later = rest.get(length..).unwrap_or_default();
+            if is_last {
+                let fail = OnUnreadablePools::Fail;
+                Box::pin(self.hydrate_window_creations(sync, pending, header, later, fail)).await?;
+                break;
+            }
+            let wait = OnUnreadablePools::Wait;
+            if length >= hydrate_from
+                && !Box::pin(self.hydrate_window_creations(sync, pending, header, later, wait))
+                    .await?
+            {
+                hydrate_from = waits
+                    .next()
+                    .map_or(usize::MAX, |blocks| length.saturating_add(blocks));
+            }
+        }
+        Ok(length)
+    }
+
+    /// Hydrates the new pools of the window at `header`'s block, and routes the logs of `later`
+    /// blocks to them. Returns whether that is done.
+    ///
+    /// These are the pools `header`'s block created, and those of earlier blocks that were not
+    /// readable. The latter start from their state at `header`'s block, which already contains every
+    /// log up to there: only the last block of a window is published, so nobody sees them missing
+    /// from the blocks in between.
     async fn hydrate_window_creations(
         &self,
         sync: &mut WindowedSync<'_>,
         pending: &mut PendingWindow,
         header: &SnapshotHeader,
         later: &[SnapshotHeader],
-    ) -> Result<(), IndexerError> {
-        let first = pending
-            .creations
-            .partition_point(|ev| ev.block_number < header.block_number);
-        let created = pending.creations.get(first..).unwrap_or_default();
-        if created.is_empty() {
-            return Ok(());
+        on_unreadable: OnUnreadablePools,
+    ) -> Result<bool, IndexerError> {
+        // One creation block at a time, as if each had been hydrated right away.
+        while let Some((created_in, created)) = pending.next_unhydrated_block() {
+            let count = created.creations.len();
+            // Hydration already caches what it learns about the new tokens.
+            self.store.mark_unjournaled_records(sync.chain)?;
+            let hydrated = Box::pin(self.hydrate_and_merge_factory_creations(
+                sync.chain,
+                &mut sync.working,
+                header,
+                created,
+                &sync.factory_watch.venues,
+                &sync.refresh_meta,
+            ))
+            .await;
+            let mut hydrated = match hydrated {
+                Ok(hydrated) => hydrated,
+                // Every read comes before the merge, so `working` is as it was.
+                Err(IndexerError::Rpc(err))
+                    if on_unreadable == OnUnreadablePools::Wait && is_unreadable_rpc(&err) =>
+                {
+                    tracing::warn!(
+                        chain = %sync.chain,
+                        created_in,
+                        block = header.block_number,
+                        error = %err,
+                        "new pools are unreadable at a catch-up block; reading them at a later one"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            pending.hydrated_creations = pending.hydrated_creations.saturating_add(count);
+            pending.creation_blocks.push(CreationBlock {
+                block_number: created_in,
+                unhydrated_factories: hydrated.unhydrated_factories,
+            });
+            for pool in &mut hydrated.hydrated_seeds {
+                pool.discovered_block = created_in;
+            }
+            pending.hydrated_seeds.append(&mut hydrated.hydrated_seeds);
+            sync.refresh_meta
+                .extend(crate::store::refresh_meta_from_seeds(
+                    &hydrated.hydrated_pool_seeds,
+                ));
+            pending
+                .hydrated_pool_seeds
+                .append(&mut hydrated.hydrated_pool_seeds);
+            if hydrated.new_watch_addresses.is_empty() {
+                continue;
+            }
+            sync.lookup = PoolAddressLookup::from_snapshot(
+                &sync.working,
+                &sync.refresh_meta,
+                &sync.factory_watch.factories,
+            )?;
+            self.fetch_and_merge_new_pool_logs(
+                sync.chain,
+                later,
+                &sync.lookup,
+                &hydrated.new_watch_addresses,
+                &mut sync.logs_by_block,
+            )
+            .await?;
         }
-        let mut hydrated = Box::pin(self.hydrate_and_merge_factory_creations(
-            sync.chain,
-            &mut sync.working,
-            header,
-            created,
-            &sync.factory_watch.venues,
-            &sync.refresh_meta,
-        ))
-        .await?;
-        sync.refresh_meta
-            .extend(crate::store::refresh_meta_from_seeds(
-                &hydrated.hydrated_pool_seeds,
-            ));
-        pending.creation_blocks.push(CreationBlock {
-            block_number: header.block_number,
-            unhydrated_factories: hydrated.unhydrated_factories,
-        });
-        pending.hydrated_seeds.append(&mut hydrated.hydrated_seeds);
-        pending
-            .hydrated_pool_seeds
-            .append(&mut hydrated.hydrated_pool_seeds);
-        if hydrated.new_watch_addresses.is_empty() {
-            return Ok(());
-        }
-        sync.lookup = PoolAddressLookup::from_snapshot(
-            &sync.working,
-            &sync.refresh_meta,
-            &sync.factory_watch.factories,
-        )?;
-        self.fetch_and_merge_new_pool_logs(
-            sync.chain,
-            later,
-            &sync.lookup,
-            &hydrated.new_watch_addresses,
-            &mut sync.logs_by_block,
-        )
-        .await
+        Ok(true)
     }
 
     /// Commits a refreshed window in the crash-safe order of the per-block path (`M8` / `R2-M3`):
-    /// creation events first, then every journal row in one transaction, then discovery metadata and
-    /// watermarks. The caller writes snapshot files last.
+    /// creation events and what later refreshes need to read the new pools, then every journal row in
+    /// one transaction, then watermarks. The caller writes snapshot files last.
     fn commit_window(
         &self,
         sync: &WindowedSync<'_>,
@@ -271,17 +409,15 @@ impl DeltaSyncEngine<'_> {
             collapse_into_structural_swap(&mut pending.entries, base, &sync.working)?;
         }
         if !pending.creations.is_empty() {
-            self.store
-                .record_factory_creations(chain, &pending.creations)?;
+            self.store.record_unjournaled_creations(
+                chain,
+                &pending.creations,
+                &pending.hydrated_seeds,
+                &pending.hydrated_pool_seeds,
+            )?;
         }
         self.store
             .append_published_window_atomic(chain, &pending.entries)?;
-        if !pending.hydrated_seeds.is_empty() {
-            self.store
-                .upsert_discovered_pools(chain, &pending.hydrated_seeds)?;
-            self.store
-                .register_refresh_metadata_from_seeds(chain, &pending.hydrated_pool_seeds)?;
-        }
         let base_block = headers
             .first()
             .map_or(sync.working.header.block_number, |first| {
@@ -372,12 +508,27 @@ impl WindowedSync<'_> {
     }
 }
 
+/// Whether `err` says that a block's pinned state could not be read, rather than that the block is no
+/// longer canonical or the store failed.
+fn is_unreadable_state(err: &IndexerError) -> bool {
+    match err {
+        IndexerError::InvalidInput(_) | IndexerError::Overflow(_) => true,
+        IndexerError::Rpc(err) => is_unreadable_rpc(err),
+        _ => false,
+    }
+}
+
+/// The part of [`is_unreadable_state`] that comes from the node.
+fn is_unreadable_rpc(err: &hpm_rpc::RpcError) -> bool {
+    matches!(err, hpm_rpc::RpcError::MulticallDecode(_)) || err.unavailable_reason().is_some()
+}
+
 /// Applies one block's logs, plus the pinned refresh when it ends the window, to memory only.
 fn apply_window_block(
     sync: &mut WindowedSync<'_>,
     pending: &mut PendingWindow,
     header: &SnapshotHeader,
-    refreshed: Option<PrefetchedBlockRefresh>,
+    refreshed: Option<DecodedRefresh>,
 ) -> Result<BlockApplyCounts, IndexerError> {
     let logs = sync
         .logs_by_block
@@ -395,29 +546,11 @@ fn apply_window_block(
     }
     let working = &mut sync.working;
     let (delta, mut aux, mut creations) = build_block_delta(working, &sync.lookup, header, logs)?;
-    // Like the per-block path, decode against the state before this block's logs.
-    if let Some(refreshed) = refreshed {
-        merge_prefetched_refresh(working, header, refreshed, &mut aux)?;
+    let counts = apply_block(working, header, &delta, &mut aux, refreshed)?;
+    // No later step reads the logs of an applied block: hydration adds logs to later blocks only.
+    if let Some(logs) = sync.logs_by_block.remove(&header.block_number) {
+        sync.logs_processed = sync.logs_processed.saturating_add(logs.len());
     }
-    let counts = BlockApplyCounts {
-        uni_v2: delta.uni_v2_deltas.len(),
-        clmm: delta.clmm_deltas.len().saturating_add(
-            aux.extended_pool_deltas
-                .iter()
-                .filter(|delta| delta.is_native_clmm())
-                .count(),
-        ),
-        auxiliary: aux.total_updates(),
-    };
-
-    apply_forward_delta(working, &delta)?;
-    apply_forward_auxiliary_delta(working, &aux)?;
-    working.header.block_number = header.block_number;
-    working.header.block_hash = B256Bytes::from(header.block_hash);
-    working.header.parent_hash = B256Bytes::from(header.parent_hash);
-    working.header.state_root = B256Bytes::from(header.state_root);
-    working.header.timestamp = header.timestamp;
-    validate_block_mutations(working, &delta, &aux)?;
 
     pending.creations.append(&mut creations);
     pending.entries.push((

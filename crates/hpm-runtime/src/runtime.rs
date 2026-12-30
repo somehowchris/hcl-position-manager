@@ -895,6 +895,7 @@ impl HpmRuntime {
             .ok_or(RuntimeError::MissingComponent("indexer_store"))?;
         // Callers get the head snapshot and nothing else, so state is read once, at the head.
         let engine = DeltaSyncEngine::new(erpc, store, self.config.delta_sync)
+            .with_registry_pendle_router(self.registry.as_ref(), chain)
             .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly);
         Ok(engine.sync_to_head(chain).await?)
     }

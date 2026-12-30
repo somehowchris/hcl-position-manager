@@ -76,7 +76,7 @@ pub(crate) async fn read_curve_metadata(
             2,
             "Curve.base_virtual_price",
         )
-        .unwrap_or_default();
+        .ok();
         let cached_at = native::read::<curve_ng_ext::base_cache_updatedCall>(
             results,
             3,
@@ -121,6 +121,12 @@ pub(crate) async fn read_curve_metadata(
             continue;
         }
         let base_pool = native_base.or(registry_base).unwrap_or_default();
+        // A metapool caches the price together with its timestamp or not at all. With only one of
+        // them, the cached price cannot be told from the live one.
+        if !base_pool.is_zero() && cached_vp.is_some() != cached_at.is_some() {
+            continue;
+        }
+        let cached_vp = cached_vp.unwrap_or_default();
         // Legacy cached prices apply for 10 minutes. NG metapools use the base pool's live VP.
         let cache_current =
             cached_at.is_some_and(|ts| ts <= header.timestamp && header.timestamp - ts <= 600);

@@ -7230,7 +7230,9 @@ enum FactoryCreationProbe {
     },
     CurveNg {
         factory: Address,
-        events_in_block: usize,
+        events: usize,
+        /// Pools the factory has added since, up to the block it is read at.
+        newer_events: usize,
     },
     CowAmm {
         factory: Address,
@@ -7307,12 +7309,13 @@ async fn execute_factory_creation_probe(
         }
         FactoryCreationProbe::CurveNg {
             factory,
-            events_in_block,
+            events,
+            newer_events,
         } => {
-            // CurveNG deploy events omit the new pool address; read strictly the last
-            // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
-            // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
-            // unindexed pool can NEVER be counted toward this block's creation quota!
+            // CurveNG deploy events omit the new pool address; read strictly the `events` entries
+            // that are followed by `newer_events` others in the pool list pinned at
+            // `header.block_hash` — ONLY the slots of these creations, so neither an older
+            // previously-unindexed pool nor a newer one can be counted toward their quota!
             let count_res = client
                 .multicall3_pinned(
                     header,
@@ -7328,9 +7331,10 @@ async fn execute_factory_creation_probe(
                 .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(0);
-            if total > 0 && events_in_block > 0 {
-                let start = total.saturating_sub(events_in_block);
-                let reqs: Vec<MulticallRequest> = (start..total)
+            let end = total.saturating_sub(newer_events);
+            if end > 0 && events > 0 {
+                let start = end.saturating_sub(events);
+                let reqs: Vec<MulticallRequest> = (start..end)
                     .map(|idx| {
                         mc_allow(
                             factory,
@@ -7404,6 +7408,24 @@ where
     Ok(completed.into_iter().map(|(_, batch)| batch).collect())
 }
 
+/// Pools to read at a block, which is the one that created them or a later one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NewPools<'a> {
+    pub(crate) creations: &'a [PersistedFactoryCreation],
+    /// Every creation since, up to the block they are read at.
+    pub(crate) newer: &'a [PersistedFactoryCreation],
+}
+
+impl<'a> NewPools<'a> {
+    /// The pools created in the very block they are read at.
+    pub(crate) const fn of_block(creations: &'a [PersistedFactoryCreation]) -> Self {
+        Self {
+            creations,
+            newer: &[],
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -7412,7 +7434,7 @@ where
 pub(crate) async fn probe_factory_creations_to_seeds(
     client: &ErpcClient,
     header: &SnapshotHeader,
-    creations: &[PersistedFactoryCreation],
+    new_pools: NewPools<'_>,
     state_view_addr: Option<Address>,
     pendle_router_addr: Address,
     tick_window: u16,
@@ -7431,7 +7453,7 @@ pub(crate) async fn probe_factory_creations_to_seeds(
     let mut out: Vec<PersistedDiscoveredPool> = Vec::new();
     let effective_window = tick_window.max(1);
 
-    for ev in creations {
+    for ev in new_pools.creations {
         let factory = ev.factory.to_address();
         let pool_addr = ev.pool_address.to_address();
         if let Some(venue) = venues.iter().find(|venue| {
@@ -7573,10 +7595,16 @@ pub(crate) async fn probe_factory_creations_to_seeds(
     for (factory, pools) in aerocl_by_factory {
         push_probe(FactoryCreationProbe::AeroCl { factory, pools });
     }
-    for (factory, events_in_block) in curve_factory_event_counts {
+    for (factory, events) in curve_factory_event_counts {
+        let newer_events = new_pools
+            .newer
+            .iter()
+            .filter(|ev| ev.pool_kind == PoolKindTag::CurveNg && ev.factory.to_address() == factory)
+            .count();
         push_probe(FactoryCreationProbe::CurveNg {
             factory,
-            events_in_block,
+            events,
+            newer_events,
         });
     }
     for (factory, pools) in cow_by_factory {
@@ -9771,7 +9799,7 @@ mod tests {
         let empty = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            &[],
+            super::NewPools::of_block(&[]),
             None,
             PENDLE_ROUTER_V4,
             2,
@@ -9786,7 +9814,7 @@ mod tests {
         let single = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            creations.get(..1).unwrap(),
+            super::NewPools::of_block(creations.get(..1).unwrap()),
             None,
             PENDLE_ROUTER_V4,
             2,
@@ -9802,7 +9830,7 @@ mod tests {
         let first_run = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            &creations,
+            super::NewPools::of_block(&creations),
             None,
             PENDLE_ROUTER_V4,
             2,
@@ -9839,7 +9867,7 @@ mod tests {
         let second_run = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            &creations,
+            super::NewPools::of_block(&creations),
             None,
             PENDLE_ROUTER_V4,
             2,
@@ -10011,7 +10039,7 @@ mod tests {
         let overflow_err = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            &overflow_creations,
+            super::NewPools::of_block(&overflow_creations),
             None,
             PENDLE_ROUTER_V4,
             2,
@@ -10057,7 +10085,7 @@ mod tests {
         let rpc_err = super::probe_factory_creations_to_seeds(
             &client,
             &header,
-            &mixed_creations,
+            super::NewPools::of_block(&mixed_creations),
             None,
             PENDLE_ROUTER_V4,
             2,
