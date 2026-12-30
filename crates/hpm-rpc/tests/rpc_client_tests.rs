@@ -4741,6 +4741,66 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
+fn shipped_config(path: &str) -> std::io::Result<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(path))
+}
+
+/// eRPC gives each vote to one node before it checks whether that node has the block. By default it
+/// also takes 15 s to notice nodes that answered late at start. Both leave too few votes.
+#[test]
+fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
+    for path in [
+        "infra/erpc/erpc.yaml",
+        "infra/k8s/base/03-erpc.yaml",
+        "infra/helm/hpm-stack/templates/erpc.yaml",
+    ] {
+        let config = shipped_config(path).expect("shipped eRPC config readable");
+        assert!(config.contains("maxAvailableRecentBlocks:"), "{path}");
+        let policy: Vec<&str> = config
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "networkDefaults:")
+            .take_while(|line| *line != "upstreamDefaults:")
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            policy,
+            [
+                "networkDefaults:",
+                "selectionPolicy:",
+                "evalPerBoundary: true",
+                "evalInterval: 3s",
+            ],
+            "{path}"
+        );
+        // A network with its own policy would not get the defaults.
+        assert_eq!(config.matches("selectionPolicy:").count(), 1, "{path}");
+    }
+}
+
+/// eRPC 0.5.0 does not ask a node again once its rate limit has refused the call. With only nodes
+/// that have the block left to ask, a third or fourth attempt just delays the refusal.
+#[test]
+fn kubernetes_gateways_stop_asking_after_two_attempts() {
+    for path in [
+        "infra/k8s/base/03-erpc.yaml",
+        "infra/helm/hpm-stack/templates/erpc.yaml",
+    ] {
+        let config = shipped_config(path).expect("shipped eRPC config readable");
+        let attempts: Vec<&str> = config
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("maxAttempts:"))
+            .collect();
+        assert!(attempts.len() >= 4, "{path}");
+        assert!(
+            attempts.iter().all(|line| *line == "maxAttempts: 2"),
+            "{path}: {attempts:?}"
+        );
+    }
+}
+
 mod live_headers;
 
 #[derive(Default)]
