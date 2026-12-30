@@ -1220,6 +1220,35 @@ impl GraphRoutingIndex {
         self.pair_pools.get(start..end).unwrap_or_default()
     }
 
+    /// A prefix can change depths but cannot add edges. Check the destination's
+    /// raw incidence list, including zero-depth pools that could gain liquidity.
+    /// Wide pools can connect tokens outside the pair index, so allow for them.
+    fn excludes_hub_continuation(
+        &self,
+        snapshot: &PoolSnapshot,
+        src: TokenId,
+        hub: TokenId,
+        dst: TokenId,
+        hub_degree: usize,
+    ) -> bool {
+        let Some(pools) = snapshot.pools_for_token(dst) else {
+            return false;
+        };
+        pools.len() <= HIGH_DEGREE_HUB_THRESHOLD
+            && pools.len().saturating_mul(8) < hub_degree
+            && pools.iter().all(|&pid| {
+                snapshot.csr.tokens_for_pool(pid).is_some_and(|tokens| {
+                    tokens.iter().all(|&tok| {
+                        tok == src
+                            || tok == dst
+                            || tok == hub
+                            || (self.wide_multi_token_pools.is_empty()
+                                && self.pair_pools_for(hub, tok).is_empty())
+                    })
+                })
+            })
+    }
+
     #[inline]
     pub(crate) fn matches_snapshot_for_gas(&self, snapshot: &PoolSnapshot) -> bool {
         self.base_scores.len() == snapshot.csr.pool_locator.len()
@@ -3473,6 +3502,16 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
     let prefer_hubs = snapshot
         .pools_for_token(from)
         .is_some_and(|s| s.len() > HIGH_DEGREE_HUB_THRESHOLD);
+    // Lazy destination lookup normally probes each hub neighbor. If no token
+    // can connect this hub to the destination, all of those probes would fail
+    // without counting a scanned pool, emitting an edge or triggering a quote.
+    if prefer_hubs
+        && let Some(dt) = dst_filter.as_deref()
+        && !dt.is_complete
+        && index.excludes_hub_continuation(snapshot, dt.src, from, dt.dst, all_edges.len())
+    {
+        return;
+    }
     let shortlist_per_tok = per_tok_cap.saturating_mul(2);
 
     let mut candidates: BumpVec<'a, (TokenId, PoolId, u64)> =
@@ -6972,6 +7011,98 @@ mod tests {
             tail.copy_from_slice(&id.to_be_bytes());
         }
         Address::new(raw)
+    }
+
+    #[test]
+    fn lazy_hub_scan_keeps_zero_depth_continuations_that_gain_liquidity() {
+        let (src, hub, dst, mid, other) =
+            (TokenId(0), TokenId(1), TokenId(2), TokenId(3), TokenId(4));
+        let tokens = (0..80)
+            .map(|i| TokenMeta {
+                address: AddressBytes::from(test_synth_addr(i + 1)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let mut pairs = vec![[src, hub], [hub, dst], [hub, mid], [mid, dst], [hub, other]];
+        pairs.extend((5..80).map(|i| [hub, TokenId(i)]));
+        let slices: Vec<_> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let locators = (0..80)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(80, &slices, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x44),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for i in 0..80 {
+            snap.uni_v2.pool_ids.push(PoolId(i));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(200 + i)));
+            snap.uni_v2
+                .reserve0
+                .push(if i == 3 { 0 } else { 1_000_000_000_000_000_000 });
+            snap.uni_v2.reserve1.push(1_000_000_000_000_000_000);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+        snap.validate_invariants().unwrap();
+        let graph = GraphRoutingIndex::build(&snap);
+        let degree = graph.sorted_edges_for(hub).len();
+        assert!(graph.excludes_hub_continuation(&snap, src, hub, other, degree));
+        assert!(!graph.excludes_hub_continuation(&snap, src, hub, dst, degree));
+        assert_eq!(graph.base_score_of(PoolId(3)), 0);
+        let eligible = (0..80).collect();
+        let mut scratch = RoutingScratchpad::new();
+        // Supply a live score for the initially empty pool. The previous eager
+        // destination index omitted it, but lazy overlay lookup must find it.
+        let mut extract = |target, max_hops| {
+            extract_candidate_subgraph_with_graph(
+                SnapshotView::base(&snap),
+                Some(&graph),
+                &[(PoolId(3), graph.base_score_of(PoolId(2)))],
+                &eligible,
+                PathFamilies::Mixed,
+                PathQuery {
+                    src,
+                    dst: target,
+                    max_hops,
+                    screen: None,
+                    depth: DepthMode::Hydrated,
+                },
+                &mut scratch,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(extract(other, 3), extract(other, 2));
+        let paths = extract(dst, 3).paths;
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.hops.iter().map(|hop| hop.pool_id).eq([
+                    PoolId(0),
+                    PoolId(2),
+                    PoolId(3)
+                ]))
+        );
     }
 
     fn test_base_venues(limit: usize) -> Vec<(PoolKindTag, hpm_pool_state::PoolVenueMeta)> {
