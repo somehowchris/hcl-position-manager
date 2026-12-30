@@ -17,7 +17,6 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { Kbd } from "@/components/affectui/kbd-tooltip-clean";
@@ -25,7 +24,6 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
 import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
-import type { HclCodeMirrorProps } from "@/features/score/HclCodeMirror";
 import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
 import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
 import { buildStarterHcl, sortModulesCanonically } from "@/features/score/starterHcl";
@@ -81,13 +79,31 @@ function ScoreEditorLoadingFallback() {
   );
 }
 
-const HclCodeMirror = dynamic<HclCodeMirrorProps>(
-  () => import("@/features/score/HclCodeMirror").then((mod) => mod.HclCodeMirror),
-  {
-    ssr: false,
-    loading: () => <ScoreEditorLoadingFallback />,
-  },
-);
+type EditorModule = typeof import("@/features/score/HclCodeMirror");
+let loadedEditor: EditorModule | null = null;
+
+// A nested Suspense fallback can delay editing after all chunks have arrived.
+// Only load code for a usable catalog. Reuse that code on return while keeping
+// the draft and editor state local to the mounted view.
+function useScoreEditor(enabled: boolean) {
+  const [editor, setEditor] = useState(() => loadedEditor);
+  useEffect(() => {
+    if (!enabled || editor) return;
+    let active = true;
+    void import("@/features/score/HclCodeMirror").then(
+      (module) => {
+        loadedEditor = module;
+        if (active) setEditor(module);
+      },
+      (error: unknown) => {
+        if (active) setEditor(() => { throw error; });
+      },
+    );
+    return () => { active = false; };
+  }, [enabled, editor]);
+  return editor?.HclCodeMirror ?? ScoreEditorLoadingFallback;
+}
+
 const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
   all: "score.kind.all",
   protocol: "score.kind.protocol",
@@ -208,6 +224,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   const [catalogResult, setCatalogResult] = useState<
     ApiResult<readonly ProtocolModuleEntry[]> | null
   >(initialResolved.result);
+  const HclCodeMirror = useScoreEditor(catalogResult?.ok === true);
 
   const [externalDoc, setExternalDoc] = useState<{ readonly text: string; readonly version: number }>(
     () => ({

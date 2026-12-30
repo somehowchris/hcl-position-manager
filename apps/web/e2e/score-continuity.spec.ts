@@ -22,6 +22,51 @@ async function replaceSource(page: Page, value: string) {
   await page.keyboard.insertText(value);
 }
 
+test("Score can reopen after leaving while the editor is loading", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await installCatalogFixture(page);
+  await page.goto("/analytics/history");
+  await expect(page.locator("#history-from")).toBeVisible();
+
+  // Client navigation retrieves the catalog before loading the editor.
+  // Gate only scripts requested after the Score page itself is available.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let waiting = false;
+  let holdEditor = false;
+  await page.route("**/api/hpm/v1/protocols", (route) => {
+    holdEditor = true;
+    return route.fallback();
+  });
+  await page.route("**/_next/static/chunks/**", async (route) => {
+    if (holdEditor && route.request().resourceType() === "script") {
+      waiting = true;
+      await gate;
+    }
+    await route.continue();
+  });
+  const score = page.getByRole("link", { name: "Score", exact: true });
+  try {
+    await score.click();
+    await expect(page.getByTestId("score-codemirror-loading")).toBeVisible();
+    await expect.poll(() => waiting).toBe(true);
+    holdEditor = false;
+    await page.getByRole("link", { name: "History", exact: true }).click();
+    await expect(page.locator("#history-from")).toBeVisible();
+  } finally {
+    release();
+  }
+
+  await score.click();
+  await expect(sourceEditor(page)).toBeEditable();
+  await expect(sourceEditor(page)).toContainText("glacier_base_strategy");
+  await replaceSource(page, DRAFT);
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await expect(page.locator("#history-from")).toBeVisible();
+  await score.click();
+  await expect(sourceEditor(page)).toContainText("restored_step");
+});
+
 test("the source comes first at phone width and restores before resolving an exact step", async ({ page, context }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installFixtureRoutes(page, { reviewKind: "empty" });
