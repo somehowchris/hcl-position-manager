@@ -1784,7 +1784,41 @@ fn projected_probes(
     probes
 }
 
-/// Seed an empty range with bounded archive probes. Never replace a persisted anchor
+/// When a finer cadence reuses verified checkpoints, each intervening gap
+/// can independently qualify for interpolation. Do not project across a
+/// persisted header that has not been verified, even a header without a
+/// timestamp entry. Charge the probe budget only for eligible targets.
+fn cold_gap_targets(
+    store: &IndexerStore,
+    chain: Chain,
+    cache: &RunHeaderCache,
+    mut targets: &[u64],
+    mut low: u64,
+    high: u64,
+) -> Result<Vec<u64>, IndexerError> {
+    let mut eligible = Vec::new();
+    while let Some(&first) = targets.first() {
+        let (Some(lo), Some(hi)) = cache.tightest_bracket(first, low, high) else {
+            break;
+        };
+        // All targets below the upper timestamp share this bracket.
+        let cut = targets.partition_point(|&ts| ts < hi.header.timestamp);
+        let (gap, rest) = targets.split_at(cut);
+        let left = lo.header.block_number;
+        let right = hi.header.block_number;
+        // lo.timestamp <= first < hi.timestamp, so this also excludes adjacent blocks.
+        if right - left > hi.header.timestamp - lo.header.timestamp
+            && !store.has_cached_header_in_range(chain, left + 1, right - 1)?
+        {
+            eligible.extend_from_slice(gap);
+        }
+        low = right;
+        targets = rest;
+    }
+    Ok(eligible)
+}
+
+/// Seed empty gaps with bounded archive probes. Never replace a persisted anchor
 /// (including one whose successor is missing) without the usual live verification.
 async fn prefetch_cold_probes(
     client: &ErpcClient,
@@ -2047,16 +2081,22 @@ async fn resolve_checkpoint_schedule_with_cache(
         // These take extra probes to prove the last block of each second.
         && hi.block_number.saturating_sub(lo.block_number)
             > hi.timestamp.saturating_sub(lo.timestamp).max(1)
-        && !store.has_cached_header_in_range(chain, lo.block_number + 1, hi.block_number - 1)?
     {
-        // CLI and API pre-resolve the two boundary timestamps. Their verified
-        // anchors can bound an otherwise empty interval. Never speculate over
-        // an unverified persisted header, even one without a timestamp entry.
+        // The CLI and API pre-resolve both edges. A previous report may also
+        // have resolved a subset of the interior checkpoints.
+        let eligible = cold_gap_targets(
+            store,
+            chain,
+            run_cache,
+            inner,
+            lo.block_number,
+            hi.block_number,
+        )?;
         prefetch_cold_probes(
             client,
             store,
             chain,
-            inner,
+            &eligible,
             lo.block_number,
             hi.block_number,
             run_cache,
