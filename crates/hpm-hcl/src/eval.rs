@@ -947,6 +947,7 @@ struct MapCacheInner {
 #[derive(Debug, Default)]
 pub(crate) struct ConstMapIndexCache {
     inner: RefCell<Option<MapCacheInner>>,
+    literal: RefCell<Option<Box<LiteralTable>>>,
 }
 
 impl ConstMapIndexCache {
@@ -955,6 +956,7 @@ impl ConstMapIndexCache {
     pub(crate) const fn new() -> Self {
         Self {
             inner: RefCell::new(None),
+            literal: RefCell::new(None),
         }
     }
 
@@ -968,6 +970,9 @@ impl ConstMapIndexCache {
 
     /// Invalidates all cached map indices (defensive hook on environment overwrite).
     pub(crate) fn clear(&self) {
+        if let Ok(mut slot) = self.literal.try_borrow_mut() {
+            *slot = None;
+        }
         if let Ok(mut guard) = self.inner.try_borrow_mut()
             && let Some(inner) = guard.as_mut()
         {
@@ -2135,6 +2140,97 @@ fn try_eval_traversal_borrowed<'a>(
     }
 }
 
+/// A table embedded in one template, e.g. `{east = "4", west = "7"}[param.region]`.
+/// The compiler's expanded arenas stay immutable until all instances have
+/// been evaluated. Cache one table by its entry buffer, like map bindings.
+/// Retain only row numbers, never parameter values or a copy of the object.
+#[derive(Debug)]
+struct LiteralTable {
+    identity: (usize, usize),
+    steps: usize,
+    order: Vec<usize>,
+}
+
+impl LiteralTable {
+    fn lookup(
+        arena: &AstArena,
+        range: crate::ast::RangeSlice,
+        key: &Key<'_>,
+        scope: EvalScope<'_>,
+    ) -> Option<ExprId> {
+        let name = match key {
+            Key::StringRef(s) => *s,
+            Key::Borrowed(ConstValue::String(s)) | Key::Value(ConstValue::String(s)) => s,
+            _ => return None,
+        };
+        let entries = arena.object_entries(range);
+        if !(MAP_INDEX_THRESHOLD..=MAX_COMPREHENSION_ITEMS).contains(&entries.len()) {
+            return None;
+        }
+        let identity = (entries.as_ptr().addr(), entries.len());
+        let literal_key = |i: usize| {
+            let sym = match entries.get(i)?.key {
+                ObjectKeyKind::Ident(sym) => sym,
+                ObjectKeyKind::Expr(id) => match arena.get_expr(id)?.kind {
+                    ExprKind::String(sym) | ExprKind::TemplateString(sym) => sym,
+                    _ => return None,
+                },
+            };
+            arena.resolve(sym)
+        };
+        let mut slot = scope.env_map_cache?.literal.try_borrow_mut().ok()?;
+        let index = slot.get_or_insert_with(|| {
+            // Each entry costs a value step and possibly one quoted-key step.
+            // Reject the whole object if even an unselected value could fail.
+            let mut steps = entries.len();
+            let mut order = Vec::with_capacity(entries.len());
+            for (i, entry) in entries.iter().enumerate() {
+                let scalar = match arena.get_expr(entry.value).map(|node| node.kind) {
+                    Some(ExprKind::Int { .. } | ExprKind::Bool(_) | ExprKind::Null) => true,
+                    Some(ExprKind::String(s) | ExprKind::TemplateString(s)) => {
+                        arena.resolve(s).is_some()
+                    }
+                    _ => false,
+                };
+                if !scalar || literal_key(i).is_none() {
+                    order.clear();
+                    break;
+                }
+                steps =
+                    steps.saturating_add(usize::from(matches!(entry.key, ObjectKeyKind::Expr(_))));
+                order.push(i);
+            }
+            order.sort_by_cached_key(|&i| literal_key(i));
+            Box::new(Self {
+                identity,
+                steps,
+                order,
+            })
+        });
+        if index.identity != identity {
+            return None;
+        }
+        // Stable sort and the lower bound preserve the first duplicate.
+        let pos = index
+            .order
+            .partition_point(|&i| literal_key(i) < Some(name));
+        let i = *index.order.get(pos)?;
+        if literal_key(i)? != name {
+            return None;
+        }
+        let value = entries.get(i)?.value;
+        // The selected scalar is evaluated normally. The root object costs
+        // one step too. On exhaustion replay every step for the exact span.
+        let budget = scope.budget?;
+        let remaining = budget.get().checked_sub(index.steps)?;
+        if remaining == 0 {
+            return None;
+        }
+        budget.set(remaining);
+        Some(value)
+    }
+}
+
 fn eval_traversal_owned<'a>(
     arena: &'a AstArena,
     root: ExprId,
@@ -2162,6 +2258,27 @@ fn eval_traversal_owned<'a>(
         let mut value = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
         value.span = span;
         return Some(value);
+    }
+
+    // Inspect only a single indexed object in a template. Evaluate the
+    // key once, before the root, even if the table cannot be indexed.
+    if scope.active_prefix.is_some()
+        && let ExprKind::Object(range) = root_node.kind
+        && let [
+            TraversalOpNode {
+                kind: TraversalOpKind::Index(expr),
+                ..
+            },
+        ] = ops
+    {
+        let key = projection_key(arena, Step::Index(*expr), scope, diagnostics)?;
+        if let Some(id) = LiteralTable::lookup(arena, range, &key, scope) {
+            let mut selected = eval_expr_in_scope(arena, id, scope, diagnostics)?;
+            selected.span = span;
+            return Some(selected);
+        }
+        let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+        return project_const(base, &[key], span, diagnostics);
     }
 
     let steps = ops
@@ -10805,6 +10922,115 @@ mod tests {
                 let (_, want_bps) = ref_eval(p, apr, fee, gas, n).unwrap();
                 assert_eq!(got_bps, want_bps, "compound_apy_bps mismatch n={n}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod literal_table_tests {
+    use super::*;
+    use hpm_domain::{FileId, SourceFile};
+
+    #[test]
+    fn literal_lookup_preserves_step_cost_and_diagnostics_even_on_a_miss() {
+        let padding = (0..16)
+            .map(|i| format!("k{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let env = EvalEnv::default();
+        let actions = ActionOutputIndex::new();
+        for (tail, key, indexed) in [
+            ("low = 9, (\"low\") = 1", "\"low\"", true),
+            ("\"é\" = \"high\"", "\"é\"", true),
+            ("low = 9, high = true", "\"high\"", true),
+            ("low = null", "\"low\"", true),
+            ("low = 42", "\"absent\"", true),
+            ("low = 42", "false", false),
+            ("low = 42", "missing", false),
+            ("low = 42, high = missing", "\"low\"", false),
+            ("low = 42, high = 1 / 0", "\"low\"", false),
+            ("low = 42, (missing) = 9", "\"low\"", false),
+        ] {
+            let text = format!("locals {{ x = {{{padding}, {tail}}}[{key}] }}\n");
+            let source = SourceFile::new(FileId(0), "literal.hcl", text).expect("fixture");
+            let parsed = crate::parse_source(&source);
+            assert!(!parsed.diagnostics.has_errors());
+            let arena = &parsed.arena;
+            let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+            let id = arena.find_attr(block, "x").expect("x").value;
+            let cache = ConstMapIndexCache::new();
+            for steps in 0..=24 {
+                let evaluate = |prefix| {
+                    let budget = core::cell::Cell::new(steps);
+                    let scope = EvalScope::with_context(&env, &actions, None, prefix, None)
+                        .with_call_state(&budget, &cache, &cache);
+                    let mut diags = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, id, scope, &mut diags);
+                    (value, diags, budget.get())
+                };
+                assert_eq!(
+                    evaluate(Some("desk")),
+                    evaluate(None),
+                    "{tail} [{key}], {steps} steps"
+                );
+            }
+            assert_eq!(
+                cache
+                    .literal
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| !t.order.is_empty()),
+                indexed
+            );
+            cache.clear();
+            assert!(cache.literal.borrow().is_none());
+        }
+    }
+
+    #[test]
+    fn a_literal_table_does_not_capture_the_first_key_or_another_object() {
+        let entries = |base: u64| {
+            (0..16)
+                .map(|i| format!("k{i} = {}", base + i))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let source = SourceFile::new(
+            FileId(0),
+            "literal.hcl",
+            format!(
+                "locals {{\n  x = {{{}}}[id]\n  y = {{{}}}[id]\n}}\n",
+                entries(0),
+                entries(100)
+            ),
+        )
+        .expect("fixture");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let actions = ActionOutputIndex::new();
+        let cache = ConstMapIndexCache::new();
+        for (name, key, expected) in [("x", "k15", 15_u64), ("x", "k0", 0), ("y", "k0", 100)] {
+            let id = arena.find_attr(block, name).expect("attr").value;
+            let mut env = EvalEnv::default();
+            env.bindings.insert(
+                "id".to_owned(),
+                TypedValue::constant(
+                    ConstValue::String(key.to_owned()),
+                    IrType::Bytes,
+                    block.span,
+                ),
+            );
+            let scope = EvalScope::with_context(&env, &actions, None, Some("desk"), None)
+                .with_map_cache(&cache);
+            let mut diags = DiagnosticEnvelope::new();
+            let value = eval_expr_in_scope(arena, id, scope, &mut diags).expect("result");
+            assert_eq!(
+                value.as_const(),
+                Some(&ConstValue::Uint256(U256::from(expected)))
+            );
+            assert!(!diags.has_errors());
         }
     }
 }
