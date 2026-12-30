@@ -37,6 +37,8 @@ import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
+import { RAIL_HEADER } from "@/lib/api/reviewRail";
+import { reviewRailResponse } from "@/lib/api/reviewRailResponse";
 import {
   SESSION_COOKIE_NAME,
   resolveRootSessionToken,
@@ -646,6 +648,26 @@ async function handleProxy(
       if (req.headers.get("if-none-match") === tag) {
         return new Response(null, { status: 304, headers: responseHeaders });
       }
+    }
+    // Review always reads the complete upstream response. Only the workbench
+    // may opt in to omitting a graph it already holds for this session.
+    const railTag = req.headers.get(RAIL_HEADER);
+    if (
+      method === "GET" &&
+      joinedPath === "/v1/review/latest" &&
+      !req.nextUrl.search &&
+      railTag &&
+      session.kind === "cookie" &&
+      !isDemoMode() &&
+      upstream.status === 200 &&
+      !upstream.redirected &&
+      responseSource === "live" &&
+      /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(upstream.headers.get("content-type") ?? "") &&
+      !/\bno-transform\b/i.test(req.headers.get("cache-control") ?? "") &&
+      !/\bno-transform\b/i.test(upstream.headers.get("cache-control") ?? "")
+    ) {
+      const compact = reviewRailResponse(rawBody, session.value, upstreamUrl, railTag, responseHeaders);
+      if (compact) return compact;
     }
     const init = { status: upstream.status, headers: responseHeaders };
     const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
