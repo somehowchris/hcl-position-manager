@@ -1109,6 +1109,52 @@ impl GraphRoutingIndex {
             != 0
     }
 
+    /// Find the one positive-depth indexed edge that can connect this hub
+    /// to a destination neighbor. Reject ambiguous and unindexed topology.
+    fn sole_bridge_edge(
+        &self,
+        snapshot: &PoolSnapshot,
+        src: TokenId,
+        hub: TokenId,
+        dst: TokenId,
+    ) -> Option<&SortedAdjEdge> {
+        let exits = snapshot.pools_for_token(dst)?;
+        if !self.wide_multi_token_pools.is_empty() || exits.len() > HIGH_DEGREE_HUB_THRESHOLD {
+            return None;
+        }
+        let mut bridge = None;
+        for &pid in exits {
+            for &token in snapshot.csr.tokens_for_pool(pid)? {
+                if token == src || token == hub || token == dst {
+                    continue;
+                }
+                match self.pair_pools_for(hub, token) {
+                    [] => {}
+                    [entry] if bridge.is_none() => bridge = Some((token, entry)),
+                    _ => return None,
+                }
+            }
+        }
+        let (token, entry) = bridge?;
+        let (hubs, others) = self.hub_and_non_hub_edges_for(hub);
+        // Both scores sort in descending base depth within each partition,
+        // with ties broken by ascending pool ID. Verify the actual CSR edge.
+        let edges = if self.is_hub_token(token) {
+            hubs
+        } else {
+            others
+        };
+        let pos = edges
+            .binary_search_by(|edge| {
+                entry
+                    .base_score
+                    .cmp(&edge.base_score)
+                    .then_with(|| edge.pool_id.cmp(&entry.pool_id))
+            })
+            .ok()?;
+        edges.get(pos).filter(|edge| edge.other_token == token)
+    }
+
     #[inline]
     fn sorted_edges_for(&self, tok: TokenId) -> &[SortedAdjEdge] {
         let Some(idx) = usize::try_from(tok.0).ok() else {
@@ -3555,7 +3601,19 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
     } else {
         // Fast Path 2: hub-partitioned depth-sorted CSR scan ([hub-to-hub | non-hub]) with exact
         // monotonic early exit once `candidates` and `rate_shortlist` are full above the current score.
-        let (hub_edges, non_hub_edges) = index.hub_and_non_hub_edges_for(from);
+        // Until the first candidate, the non-hub scan cap is inactive. If
+        // exactly one edge can reach a destination neighbor, every other
+        // lookup fails without counting a pool or quoting one. Keep that
+        // edge in the normal scoring loop and still check all live overrides.
+        let (hub_edges, non_hub_edges) = if prefer_hubs
+            && let Some(dt) = dst_filter.as_deref()
+            && !dt.is_complete
+            && let Some(edge) = index.sole_bridge_edge(snapshot, dt.src, from, dt.dst)
+        {
+            (core::slice::from_ref(edge), &[][..])
+        } else {
+            index.hub_and_non_hub_edges_for(from)
+        };
         let allow_depth_early_exit = prefer_hubs || screen.is_none();
         let has_dst_filter = dst_filter.is_some();
 
@@ -6970,6 +7028,91 @@ mod tests {
             .find(|&(kind, _)| kind == PoolKindTag::UniV2)
             .expect("Base UniV2 executable venue must exist in AMM_VENUES")
             .1
+    }
+
+    #[test]
+    fn lazy_hub_scan_finds_a_unique_bridge_beyond_the_non_hub_limit() {
+        let (src, hub, dst, mid, other) =
+            (TokenId(0), TokenId(1), TokenId(2), TokenId(3), TokenId(4));
+        let tokens = (0..320)
+            .map(|i| TokenMeta {
+                address: AddressBytes::from(test_synth_addr(i + 1)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let mut pairs = vec![[src, hub], [mid, dst], [mid, other], [TokenId(6), other]];
+        pairs.extend((5..320).map(|i| [hub, TokenId(i)]));
+        pairs.push([hub, mid]);
+        let slices: Vec<_> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let locators = (0..320)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(320, &slices, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x44),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for i in 0..320 {
+            snap.uni_v2.pool_ids.push(PoolId(i));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(500 + i)));
+            snap.uni_v2.reserve0.push(1_000_000_000_000_000_000);
+            snap.uni_v2.reserve1.push(1_000_000_000_000_000_000);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+        snap.validate_invariants().unwrap();
+        let graph = GraphRoutingIndex::build(&snap);
+        let bridge = PoolId(319);
+        assert_eq!(
+            graph
+                .sole_bridge_edge(&snap, src, hub, dst)
+                .map(|e| e.pool_id),
+            Some(bridge)
+        );
+        assert!(graph.sole_bridge_edge(&snap, src, hub, other).is_none());
+        let eligible = (0..320).collect();
+        let extract = |score| {
+            extract_candidate_subgraph_with_graph(
+                SnapshotView::base(&snap),
+                Some(&graph),
+                &[(bridge, score)],
+                &eligible,
+                PathFamilies::Mixed,
+                PathQuery {
+                    src,
+                    dst,
+                    max_hops: 3,
+                    screen: None,
+                    depth: DepthMode::Hydrated,
+                },
+                &mut RoutingScratchpad::new(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let sub = extract(graph.base_score_of(bridge));
+        assert_eq!(sub.pools_scanned, 3);
+        assert_eq!(sub.pools.as_slice(), &[PoolId(0), PoolId(1), bridge]);
+        assert!(extract(0).paths.is_empty());
     }
 
     /// Reference unindexed brute-force executable-venue filter matching pre-optimization semantics.
