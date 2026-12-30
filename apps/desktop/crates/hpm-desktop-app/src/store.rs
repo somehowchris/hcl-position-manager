@@ -729,8 +729,8 @@ pub enum DesktopMessage {
 
 struct InFlightRequest {
     handle: iced::task::Handle,
-    /// Only portfolio refreshes can supply a transfer observation.
-    refresh_source: Option<FleetSourceGeneration>,
+    /// Source and earliest possible request time for a portfolio refresh.
+    refresh: Option<(FleetSourceGeneration, Instant)>,
 }
 
 /// Unpublished list at the latest status, and the last status that could contradict it.
@@ -1821,7 +1821,7 @@ impl HpmDesktopApp {
                         request_seq,
                         InFlightRequest {
                             handle,
-                            refresh_source: Some(source_generation),
+                            refresh: Some((source_generation, Instant::now())),
                         },
                     );
                     tasks.push(task);
@@ -1864,7 +1864,7 @@ impl HpmDesktopApp {
                         request_seq,
                         InFlightRequest {
                             handle,
-                            refresh_source: None,
+                            refresh: None,
                         },
                     );
                     tasks.push(task);
@@ -1909,7 +1909,7 @@ impl HpmDesktopApp {
                         request_seq,
                         InFlightRequest {
                             handle,
-                            refresh_source: None,
+                            refresh: None,
                         },
                     );
                     tasks.push(task);
@@ -1933,7 +1933,7 @@ impl HpmDesktopApp {
                         request_seq,
                         InFlightRequest {
                             handle,
-                            refresh_source: None,
+                            refresh: None,
                         },
                     );
                     tasks.push(task);
@@ -3139,21 +3139,21 @@ impl HpmDesktopApp {
                         self.dispatch_core(AppCommand::DisconnectBackend { reason })
                     }
                 };
-                // Only a newer refresh from the current backend and owner can
-                // still compare transfers. Once the status time has passed,
-                // future requests must be disjoint. Keep the ordering bounds.
+                // A refresh registered after the last transfer status cannot
+                // overlap it, even if the positions reply was still in flight.
+                // Keep ties eligible and preserve the ordering bounds.
                 if tracked
                     && self.pending_sagas.is_some()
+                    && let Some(last) = &self.last_saga_read
+                    && last.end < Instant::now()
                     && !self
                         .in_flight_requests
                         .range(request_seq..)
                         .any(|(_, request)| {
-                            request.refresh_source == Some(self.fleet_source_generation)
+                            request.refresh.is_some_and(|(source, registered)| {
+                                source == self.fleet_source_generation && registered <= last.end
+                            })
                         })
-                    && self
-                        .last_saga_read
-                        .as_ref()
-                        .is_some_and(|last| last.end < Instant::now())
                     && let Some(pending) = self.pending_sagas.take()
                 {
                     return pending.retire(task);
@@ -7652,8 +7652,9 @@ mod fleet_freeze_tests {
         use std::time::{Duration, Instant};
 
         let (reserved, _) = settled_bridge();
-        for last in [4, 5] {
-            let newer = last == 5;
+        for registered in [None, Some(5), Some(7), Some(8)] {
+            let last = if registered.is_some() { 5 } else { 4 };
+            let overlaps = registered.is_some_and(|start| start <= 7);
             let mut app = live();
             let owner = Some([1; 20]);
             let source_generation = app.fleet_source_generation;
@@ -7676,17 +7677,21 @@ mod fleet_freeze_tests {
                     .map(|request_seq| super::AppEffect::RefreshPortfolioSnapshot { request_seq })
                     .collect(),
             );
+            // Put registration on the same synthetic clock as the replies.
+            if let Some(start) = registered {
+                app.in_flight_requests
+                    .get_mut(&5)
+                    .and_then(|r| r.refresh.as_mut())
+                    .expect("registered refresh")
+                    .1 = at(start);
+            }
             let _ = app.update(reply(3, replacement(), 1, 4));
             let _ = app.update(reply(4, reserved.clone(), 3, 7));
             assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
-            assert_eq!(app.pending_sagas.is_some(), newer);
+            assert_eq!(app.pending_sagas.is_some(), overlaps);
             let _ = app.update(reply(2, replacement(), 3, 8));
             assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
-            if newer {
-                let _ = app.update(reply(5, reserved.clone(), 5, 9));
-            } else {
-                let _ = app.update(reply(5, reserved.clone(), 10, 11));
-            }
+            let _ = app.update(reply(5, reserved.clone(), registered.unwrap_or(10), 11));
             assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
             assert!(app.pending_sagas.is_none());
             drop(tasks);
@@ -7725,6 +7730,13 @@ mod fleet_freeze_tests {
                 window_days: 30,
             });
             let tasks = app.execute_effects(work);
+            if newer {
+                app.in_flight_requests
+                    .get_mut(&4)
+                    .and_then(|r| r.refresh.as_mut())
+                    .expect("registered refresh")
+                    .1 = at(5);
+            }
             let owner = if switched { [2; 20] } else { [1; 20] };
             let _ = app.update(reply(2, [1; 20], replacement(), 1, 4));
             let _ = app.update(reply(3, owner, reserved.clone(), 3, 7));
