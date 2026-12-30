@@ -391,3 +391,52 @@ test("Browser Back to /fleet preserves newer SSE-updated portfolio over restored
   await expect(page).toHaveURL(/\/fleet$/);
   await expect(page.getByTestId("fleet-virtual-list")).toContainText("91,000.00");
 });
+
+test("Fleet reuses only the same dense chart when returning from Strata", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class HealthyStream extends EventTarget { close() {} }
+    Object.defineProperty(window, "EventSource", { value: HealthyStream });
+    const stroke = CanvasRenderingContext2D.prototype.stroke;
+    CanvasRenderingContext2D.prototype.stroke = function (path?: Path2D) {
+      if (this.canvas.classList.contains("fleet-gap-canvas")) performance.mark("scatter-stroke");
+      Reflect.apply(stroke, this, path ? [path] : []);
+    };
+  });
+  const portfolio = buildStrataPositionsFixture().portfolio as { positions: Record<string, unknown>[] };
+  const template = portfolio.positions[0]!;
+  portfolio.positions = Array.from({ length: 4100 }, (_, i) => ({
+    ...template, position_id: `dense-${i}`, children: [], is_look_through_only: false,
+    dual_valuation: {
+      ...(template.dual_valuation as Record<string, unknown>),
+      mark_outcome: "valued", unwind_outcome: "valued", inefficiency_gap_bps: i % 90,
+      onchain_mark_base: String(10_000_000 + i), swap_realizable_base: String(9_000_000 + i),
+    },
+  }));
+  await page.route("**/api/hpm/v1/positions", route => route.fulfill({ json: { portfolio } }));
+  const chart = page.locator("canvas.fleet-gap-canvas");
+  const strokes = () => page.evaluate(() => performance.getEntriesByName("scatter-stroke").length);
+  const pixels = () => chart.evaluate(async (canvas: HTMLCanvasElement) => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return canvas.toDataURL();
+  });
+  const visit = (href: string) =>
+    page.locator(`nav[aria-label="Primary workstation views"] a[href="${href}"]`).first().click();
+  await openPortfolio(page, "/fleet");
+  await expect.poll(strokes).toBeGreaterThan(0);
+  const original = await pixels();
+
+  await visit("/positions");
+  await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+  await page.evaluate(() => performance.clearMarks("scatter-stroke"));
+  await visit("/fleet");
+  expect(await pixels()).toBe(original);
+  expect(await strokes()).toBe(0);
+
+  await visit("/positions");
+  await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+  await page.setViewportSize({ width: 1152, height: 880 });
+  await visit("/fleet");
+  await expect.poll(strokes).toBeGreaterThan(0);
+  expect(await pixels()).not.toBe(original);
+});
