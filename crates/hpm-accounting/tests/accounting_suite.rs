@@ -3331,6 +3331,41 @@ fn lot_ledger_partial_round_trip_relieves_the_reunited_lot_against_its_whole_bas
     }
 }
 
+#[test]
+fn weighted_average_lookup_excludes_rejoined_and_new_units_from_the_previous_spread() {
+    let home = PositionId::new("home").expect("id");
+    let transit = PositionId::new("transit").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    acquire_reward_at(&mut ledger, &home, "x", 10, 10, 10);
+    acquire_reward_at(&mut ledger, &home, "y", 30, 10, 36);
+    let y = ledger.open_lots().last().expect("y").acquisition_seq;
+    acquire_reward_at(&mut ledger, &transit, "other", 40, 6, 41);
+
+    // Moving four units takes 9 basis, leaving 37 over 16 units at home (13 for x, 24 for y).
+    let moved = move_reward(&mut ledger, "out", (&home, &transit), 4, None);
+    let x = moved.consumed_lots.first().expect("slice").acquisition_seq;
+    let before = ledger.open_lot_of(&home, REWARD, x).expect("split x");
+    assert_eq!(before.remaining_cost_base, U256::from(13));
+
+    // The same units return at the transit pool's average, carrying 20 basis.
+    move_reward(&mut ledger, "back", (&transit, &home), 4, None);
+    let rejoined = ledger.open_lot_of(&home, REWARD, x).expect("rejoined x");
+    assert_eq!(rejoined.remaining_quantity, U256::from(10));
+    assert_eq!(rejoined.remaining_cost_base, U256::from(33));
+
+    acquire_reward_at(&mut ledger, &home, "new", 20, 1, 99);
+    let later = ledger.open_lot_of(&home, REWARD, y).expect("y");
+    assert_eq!(later.remaining_cost_base, U256::from(24));
+    assert_eq!(
+        lots_of(&ledger, &home),
+        [
+            ("x".to_owned(), 10, U256::from(10), U256::from(33)),
+            ("new".to_owned(), 20, U256::from(1), U256::from(99)),
+            ("y".to_owned(), 30, U256::from(10), U256::from(24)),
+        ]
+    );
+}
+
 /// Weighted-average relief keeps every lot under its own id, so no synthetic id can collide with
 /// an acquisition (review P2-2).
 #[test]
@@ -5178,8 +5213,20 @@ fn assert_portfolio_basis<'a>(
 }
 
 fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
-    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     let expected_lots = expected.open_lots_sorted();
+    if actual.method() == CostBasisMethod::WeightedAverage {
+        // Give every lot a turn as the first lookup after a change. Listing first or
+        // sharing one clone across lookups would populate the full spread too soon.
+        for lot in &expected_lots {
+            let probe = actual.clone();
+            assert_eq!(
+                probe.open_lot_of(&lot.position_id, lot.asset, lot.acquisition_seq),
+                Some(lot),
+                "{context}: first lookup diverged from eager reference"
+            );
+        }
+    }
+    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     assert_eq!(
         actual_lots, expected_lots,
         "{context}: open_lots() diverged from eager reference"
