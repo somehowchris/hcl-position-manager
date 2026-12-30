@@ -1,6 +1,6 @@
 "use client";
 
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { MuseumLabel } from "@/components/glacier/Surfaces";
 import type { FleetPositionRow } from "@/lib/api/types";
@@ -466,6 +466,61 @@ function resolveCanvasPalette(
   return palette;
 }
 
+type FleetRows = readonly FleetPositionRow[];
+
+const MIN_SAVED_ROWS = 4096;
+const MAX_REMOUNT_PIXELS = 1024 * 1024; // At most 4 MiB of 8-bit RGBA marks.
+
+// The portfolio cache returns the same immutable rows when switching routes in a
+// live tab. Keep one bitmap only while that snapshot is reachable. Do not keep
+// a detached DOM canvas, which could retain the whole React tree.
+let savedPlot = new WeakMap<FleetRows, { key: string; image: ImageBitmap }>();
+
+function usePlotSnapshot(canvasRef: React.RefObject<HTMLCanvasElement | null>) {
+  const rendered = useRef<{ rows: FleetRows; key: string } | null>(null);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof OffscreenCanvas === "undefined") return;
+    const lost = () => { rendered.current = null; };
+    canvas.addEventListener("contextlost", lost);
+    return () => {
+      canvas.removeEventListener("contextlost", lost);
+      const last = rendered.current;
+      if (!last || last.rows.length < MIN_SAVED_ROWS || canvas.width * canvas.height > MAX_REMOUNT_PIXELS) return;
+      try {
+        const context = canvas.getContext("2d");
+        if (!context || context.isContextLost?.()) return;
+        const buffer = new OffscreenCanvas(canvas.width, canvas.height);
+        const copy = buffer.getContext("2d");
+        if (!copy) return;
+        copy.drawImage(canvas, 0, 0);
+        if (copy.isContextLost?.()) return;
+        const image = buffer.transferToImageBitmap();
+        savedPlot = new WeakMap([[last.rows, { key: last.key, image }]]);
+      } catch {
+        // Snapshot support and spare graphics memory are optional.
+      }
+    };
+  }, [canvasRef]);
+  return rendered;
+}
+
+function restorePlot(ctx: CanvasRenderingContext2D, rows: FleetRows, key: string): boolean {
+  const saved = savedPlot.get(rows);
+  if (!saved) return false;
+  savedPlot.delete(rows);
+  try {
+    if (saved.key !== key) return false;
+    ctx.resetTransform();
+    ctx.drawImage(saved.image, 0, 0);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    saved.image.close();
+  }
+}
+
 /**
  * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
  * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
@@ -475,18 +530,21 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
   width,
   height,
   pointsByBand,
+  rows,
   scheme,
   cvd,
   contrast,
 }: {
   readonly width: number;
   readonly height: number;
+  readonly rows: FleetRows;
   readonly pointsByBand: Readonly<Record<RiskBand, readonly PlottedPoint[]>>;
   readonly scheme: string;
   readonly cvd: string;
   readonly contrast: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendered = usePlotSnapshot(canvasRef);
   const drawRef = useRef<() => void>(() => {});
 
   const draw = useCallback(() => {
@@ -501,11 +559,17 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       canvas.width = pixelW;
       canvas.height = pixelH;
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-
     const host = canvas.parentElement ?? document.body;
     const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
+    const key = JSON.stringify([width, height, dpr, palette]);
+    const first = !rendered.current;
+    rendered.current = null;
+    if (first && restorePlot(ctx, rows, key)) {
+      rendered.current = { rows, key };
+      return;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
 
     // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
     for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
@@ -555,13 +619,20 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.fill();
       ctx.stroke();
     }
-  }, [width, height, pointsByBand, scheme, cvd, contrast]);
+    rendered.current = { rows, key };
+  }, [width, height, pointsByBand, scheme, cvd, contrast, rows, rendered]);
 
   drawRef.current = draw;
 
   useEffect(() => {
-    draw();
-  }, [draw]);
+    if (rendered.current || !savedPlot.has(rows)) {
+      draw();
+      return;
+    }
+    // Wait for the measured width instead of drawing the provisional 560px plot.
+    const frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, [draw, rows, rendered]);
 
   // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
   useEffect(() => {
@@ -842,6 +913,7 @@ export const FleetGapMap = memo(function FleetGapMap({
               <CanvasScatterLayer
                 width={gapMap.W}
                 height={gapMap.H}
+                rows={allRows}
                 pointsByBand={gapMap.nonOutlierPointsByBand}
                 scheme={scheme}
                 cvd={cvd}
