@@ -383,6 +383,22 @@ type ResolvedCanvasPalette = Record<
   { readonly fill: string; readonly stroke: string; readonly lineWidth: number }
 >;
 
+type Bands = GapMapGeometry["nonOutlierPointsByBand"];
+
+// Only ordered coordinates in each band affect the canvas. The SVG overlay,
+// selection and hit-testing always use the current rows.
+function sameMarks(previous: Bands, next: Bands): boolean {
+  for (const band of BAND_DRAW_ORDER) {
+    const a = previous[band];
+    const b = next[band];
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i]!.cx !== b[i]!.cx || a[i]!.cy !== b[i]!.cy) return false;
+    }
+  }
+  return true;
+}
+
 interface PaletteCacheEntry {
   key: string;
   palette: ResolvedCanvasPalette;
@@ -488,24 +504,43 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawRef = useRef<() => void>(() => {});
+  const lastDraw = useRef<{
+    width: number;
+    height: number;
+    dpr: number;
+    palette: ResolvedCanvasPalette;
+    marks: Bands;
+  } | null>(null);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx || ctx.isContextLost?.()) {
+      lastDraw.current = null;
+      return;
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const pixelW = Math.max(1, Math.round(width * dpr));
     const pixelH = Math.max(1, Math.round(height * dpr));
     if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      lastDraw.current = null;
       canvas.width = pixelW;
       canvas.height = pixelH;
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-
     const host = canvas.parentElement ?? document.body;
     const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
+    const previous = lastDraw.current;
+    if (previous && previous.width === width && previous.height === height &&
+        previous.dpr === dpr && previous.palette === palette &&
+        sameMarks(previous.marks, pointsByBand)) {
+      previous.marks = pointsByBand;
+      return;
+    }
+
+    lastDraw.current = null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
 
     // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
     for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
@@ -555,6 +590,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.fill();
       ctx.stroke();
     }
+    lastDraw.current = { width, height, dpr, palette, marks: pointsByBand };
   }, [width, height, pointsByBand, scheme, cvd, contrast]);
 
   drawRef.current = draw;
@@ -569,6 +605,12 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       cachedCanvasPalette = null;
       drawRef.current();
     };
+    const canvas = canvasRef.current;
+    const onRestore = () => {
+      lastDraw.current = null;
+      drawRef.current();
+    };
+    canvas?.addEventListener("contextrestored", onRestore);
     const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
     const prefersDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
     forcedColorsMedia.addEventListener("change", onThemeChange);
@@ -581,6 +623,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     return () => {
       forcedColorsMedia.removeEventListener("change", onThemeChange);
       prefersDarkMedia.removeEventListener("change", onThemeChange);
+      canvas?.removeEventListener("contextrestored", onRestore);
       attrObserver.disconnect();
     };
   }, []);

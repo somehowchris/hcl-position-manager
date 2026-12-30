@@ -1,4 +1,4 @@
-import { expect, test, type Route } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
@@ -406,7 +406,7 @@ test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bur
   expect(burstFetches).toBeLessThanOrEqual(2);
 });
 
-test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+async function installFleetStream(page: Page) {
   await page.addInitScript(() => {
     class PortfolioStream extends EventTarget {
       constructor() {
@@ -419,6 +419,78 @@ test("Fleet query edits release pinned SSE ranks even when the same rows still m
     }
     Object.defineProperty(window, "EventSource", { value: PortfolioStream });
   });
+}
+
+test("Fleet reuses unchanged canvas marks but redraws for new geometry, risk, theme and context", async ({ page }) => {
+  await installFleetStream(page);
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  const fleet = buildFleetPositionsFixture();
+  const { positions } = fleet.portfolio as {
+    positions: { label: string; dual_valuation: JsonRecord; risk_flags: string[] }[];
+  };
+  const outlier = positions[0]!;
+  const point = positions[1]!;
+  outlier.dual_valuation.inefficiency_gap_bps = 500;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: fleet }));
+  await page.goto("/fleet");
+
+  const canvas = page.locator("canvas.fleet-gap-canvas");
+  await expect(canvas).toBeVisible();
+  const refresh = async (label: string) => {
+    outlier.label = label;
+    await page.evaluate(() => window.dispatchEvent(new Event("update-fleet")));
+    await expect(page.locator(".viz-scatter-outlier").filter({ hasText: label })).toBeVisible();
+  };
+
+  // A repaint of identical marks produces identical pixels. Count clears on this canvas too.
+  const clears = await canvas.evaluateHandle((el: HTMLCanvasElement) => {
+    const ctx = el.getContext("2d")!;
+    const clear = ctx.clearRect.bind(ctx);
+    let count = 0;
+    ctx.clearRect = (...args) => {
+      count++;
+      clear(...args);
+    };
+    return () => count;
+  });
+  // Keep the full image in the browser, including on assertion failure.
+  const capture = async () => {
+    const matches = await canvas.evaluateHandle((el: HTMLCanvasElement) => {
+      const image = el.toDataURL();
+      return () => el.isConnected && el.toDataURL() === image;
+    });
+    return () => matches.evaluate((read) => read());
+  };
+
+  const original = await capture();
+  await refresh("Renamed outlier");
+  expect(await original()).toBe(true);
+  expect(await clears.evaluate((read) => read())).toBe(0);
+
+  point.dual_valuation.inefficiency_gap_bps = 80;
+  await refresh("New gap");
+  await expect.poll(original).toBe(false);
+  const newGap = await capture();
+  point.dual_valuation.swap_realizable_base = "2700000000";
+  await refresh("New exit value");
+  await expect.poll(newGap).toBe(false);
+  const moved = await capture();
+  point.risk_flags = ["elevated_spread"];
+  await refresh("New risk band");
+  await expect.poll(moved).toBe(false);
+
+  const light = await capture();
+  await page.getByTestId("scheme-dark-btn").click();
+  await expect.poll(light).toBe(false);
+  const dark = await capture();
+  await canvas.evaluate((el: HTMLCanvasElement) => el.getContext("2d")!.reset());
+  expect(await dark()).toBe(false);
+  await canvas.dispatchEvent("contextrestored");
+  await expect.poll(dark).toBe(true);
+});
+
+test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+  await installFleetStream(page);
   await installFixtureRoutes(page, { positionsKind: "strata" });
   await page.goto("/fleet", { waitUntil: "domcontentloaded" });
   await page.locator('[data-app-ready="true"]').waitFor();
