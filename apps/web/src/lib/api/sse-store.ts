@@ -210,7 +210,17 @@ class GlacierSseStore {
 
   private handleIncoming(ev: MessageEvent<string>, explicitTopic?: string): void {
     try {
-      const parsed = JSON.parse(ev.data) as Partial<SseTelemetryEvent> & {
+      const message = JSON.parse(ev.data) as { data?: { reason?: string } };
+      // The daemon reset the cursor and will stream from the new head.
+      // Retire any queued or displayed telemetry from the old session.
+      if (
+        explicitTopic === "stream.resync_required" &&
+        message?.data?.reason === "last_event_id_ahead_of_head"
+      ) {
+        this.pendingEvents = [];
+        this.snapshot = INITIAL_SNAPSHOT;
+      }
+      const parsed = message as Partial<SseTelemetryEvent> & {
         event?: string;
         event_type?: string;
         message?: string;

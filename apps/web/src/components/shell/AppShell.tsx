@@ -10,7 +10,15 @@ import { AlpineBrandMark } from "@/components/glacier/BrandArt";
 import { QuietToggleGroup, ToggleDivider } from "@/components/glacier/Surfaces";
 import { useSseStore } from "@/lib/api/sse-store";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
-import type { MessageKey } from "@/lib/i18n/messages";
+import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
+
+// Let the catalog load while the native picker is open. Tabbing past it,
+// hovering and rendering an English page still incur no catalog request.
+function prepareLocalePicker(): void {
+  void loadDeChCatalog().catch(() => {
+    // Selection can retry if the speculative request failed.
+  });
+}
 
 interface NavItem {
   readonly href: string;
@@ -331,6 +339,13 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         data-testid={isMobileDrawer ? undefined : "locale-select"}
         aria-label={t("topbar.localeLabel")}
         value={locale}
+        onPointerDown={(ev) => {
+          if (ev.button === 0) prepareLocalePicker();
+        }}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter" || ev.key === " " || ev.key === "F4" ||
+              (ev.altKey && ev.key === "ArrowDown")) prepareLocalePicker();
+        }}
         onChange={(ev) =>
           setLocale(ev.target.value as AppLocale, {
             reason: "user-select",

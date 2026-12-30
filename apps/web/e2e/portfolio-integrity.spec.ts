@@ -318,6 +318,65 @@ test("Strata reveals the selected layer detail on a phone and falls back to the 
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
 
+test("Positions releases a cached portfolio after switching views and refreshing", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("replace-snapshot", () =>
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" })));
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let version = 0;
+    let old: WeakRef<object> | undefined;
+    Object.defineProperty(window, "oldSnapshotAlive", { value: () => Boolean(old?.deref()) });
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      const response = new Response();
+      response.json = async () => {
+        version += 1;
+        // Keep the ledger and tree virtualized on each version. The adapter
+        // passes these normalized nodes through by identity.
+        const positions = Array.from({ length: 200 }, (_, index) => ({
+          positionId: `claim-${index}`, label: `Version ${version} position ${index}`,
+          chain: "Base", protocol: "aave_v3", layerDepth: 0, layerKind: "lending",
+          isLookThroughOnly: false, receiptAsset: "USDC", receiptQty: "100", baseCurrency: "USDC",
+          markBase: "100", exitBase: "100", markOutcome: "valued", unwindOutcome: "valued",
+          principalBase: "100", yieldBase: "0", incentivesBase: "0", feesBase: "0", debtBase: "0",
+          gapBps: 0, healthFactorBps: null, riskFlags: [], provenance: { block: "1" }, children: [],
+        }));
+        if (version === 1) old = new WeakRef(positions[100]!);
+        return { base_currency: "USDC", positions };
+      };
+      return response;
+    };
+  });
+
+  await openPortfolio(page, "/fleet");
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("Version 1 position 0");
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+  const grid = page.getByTestId("strata-treegrid");
+  await expect(grid).toContainText("Version 1 position 0");
+  const oldSnapshotAlive = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { oldSnapshotAlive: () => boolean }).oldSnapshotAlive());
+  };
+  expect(await oldSnapshotAlive()).toBe(true);
+  // A second commit lets React retire its alternate tree.
+  for (const version of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("replace-snapshot")));
+    await expect(grid).toContainText(`Version ${version} position 0`);
+  }
+  await expect.poll(oldSnapshotAlive).toBe(false);
+  await page.getByTestId("strata-select-claim-0").press("End");
+  await expect(page.getByTestId("strata-select-claim-199")).toBeFocused();
+});
+
 test("Fleet exposes readable values and sorting in the compact ledger", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 756 });
   await installFixtureRoutes(page, { positionsKind: "fleet" });

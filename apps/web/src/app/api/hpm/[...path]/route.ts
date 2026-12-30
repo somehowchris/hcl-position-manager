@@ -546,6 +546,17 @@ async function handleProxy(
     }
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+    // Only the workbench uses this hint. A restarted daemon may have an
+    // earlier head than the last cursor observed by the browser.
+    if (
+      method === "GET" &&
+      joinedPath === "/v1/events" &&
+      session.kind === "cookie" &&
+      !lastEventId &&
+      req.nextUrl.searchParams.has("last_event_id")
+    ) {
+      headers["X-HPM-Resync-If-Ahead"] = "1";
+    }
     const traceparent = req.headers.get("traceparent");
     if (traceparent) headers["traceparent"] = traceparent;
     const requestId = req.headers.get("x-request-id");
@@ -553,10 +564,20 @@ async function handleProxy(
     // Caller header verbatim, or this browser's own scoped session — never the shared root token.
     if (session.kind !== "anonymous") headers["X-HPM-Session"] = session.value;
 
+    // Stop buffering abandoned reports, even after upstream headers arrive.
+    // History uses POST for a read. Keep writes and SSE on their existing deadlines.
+    const cancelOnDisconnect =
+      (method === "GET" &&
+        (joinedPath === "/v1/review/latest" ||
+          joinedPath === "/v1/positions" ||
+          joinedPath === "/v1/protocols")) ||
+      (method === "POST" && joinedPath === "/v1/analyze");
     const fetchInit: RequestInit = {
       method,
       headers,
-      signal: controller.signal,
+      signal: cancelOnDisconnect
+        ? AbortSignal.any([controller.signal, req.signal])
+        : controller.signal,
       cache: "no-store",
     };
     if (bodyBytes !== undefined) fetchInit.body = bodyBytes;

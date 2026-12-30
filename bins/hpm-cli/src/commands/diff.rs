@@ -824,7 +824,6 @@ struct ContractCallTotals {
 struct ContractCallIndex {
     by_chain_addr: std::collections::HashMap<(hpm_domain::Chain, Address), ContractCallTotals>,
     native_by_chain: std::collections::HashMap<hpm_domain::Chain, U256>,
-    saturated: bool,
 }
 
 fn contract_call_matched_amount(call: &hpm_hcl::CompiledContractCall) -> U256 {
@@ -873,7 +872,6 @@ impl ContractCallIndex {
         > = std::collections::HashMap::with_capacity(calls.len());
         let mut native_by_chain: std::collections::HashMap<hpm_domain::Chain, U256> =
             std::collections::HashMap::with_capacity(4);
-        let mut saturated = false;
 
         for call in calls {
             let call_amt = contract_call_matched_amount(call);
@@ -887,39 +885,25 @@ impl ContractCallIndex {
                         matched_amount: U256::ZERO,
                         native_amount: U256::ZERO,
                     });
-            let (sum_matched, ov_matched) = entry.matched_amount.overflowing_add(call_amt);
-            entry.matched_amount = if ov_matched { U256::MAX } else { sum_matched };
-            saturated |= ov_matched;
-
+            entry.matched_amount = entry.matched_amount.saturating_add(call_amt);
             if !call.native_value.is_zero() {
-                let (sum_native, ov_native) =
-                    entry.native_amount.overflowing_add(call.native_value);
-                entry.native_amount = if ov_native { U256::MAX } else { sum_native };
-                saturated |= ov_native;
-
+                entry.native_amount = entry.native_amount.saturating_add(call.native_value);
                 let chain_entry = native_by_chain.entry(call.chain).or_insert(U256::ZERO);
-                let (sum_chain, ov_chain) = chain_entry.overflowing_add(call.native_value);
-                *chain_entry = if ov_chain { U256::MAX } else { sum_chain };
-                saturated |= ov_chain;
+                *chain_entry = chain_entry.saturating_add(call.native_value);
             }
         }
 
         Self {
             by_chain_addr,
             native_by_chain,
-            saturated,
         }
     }
 
     fn evaluate_position(
         &self,
-        calls: &[hpm_hcl::CompiledContractCall],
         pos: &hpm_hcl::CompiledPosition,
         receipt_addr: Option<Address>,
     ) -> U256 {
-        if self.saturated {
-            return sum_contract_calls_for_position_linear(calls, pos, receipt_addr);
-        }
         let mut total = U256::ZERO;
         let mut matched_native = U256::ZERO;
         if let Some(pool_addr) = pos.pool_address
@@ -941,6 +925,9 @@ impl ContractCallIndex {
                 .get(&pos.chain)
                 .copied()
                 .unwrap_or(U256::ZERO);
+            // Below MAX both native sums are exact. If chain_native reaches MAX,
+            // total already includes at least matched_native, so adding their
+            // complement still yields MAX. No overflow requires a replay.
             let unmatched_native = chain_native.saturating_sub(matched_native);
             total = total.saturating_add(unmatched_native);
         }
@@ -1047,7 +1034,7 @@ fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMa
         if net_target.is_zero() && !program.contract_calls.is_empty() {
             let calls_idx =
                 call_index.get_or_insert_with(|| ContractCallIndex::build(&program.contract_calls));
-            net_target = calls_idx.evaluate_position(&program.contract_calls, pos, receipt_addr);
+            net_target = calls_idx.evaluate_position(pos, receipt_addr);
         }
         let _ = targets.insert(String::from(pos.id.as_str()), net_target);
     }
@@ -2025,6 +2012,53 @@ mod tests {
                 "expected pos_child=140, got {:?}",
                 indexed.get("pos_child")
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_call_totals_match_linear_replay_across_chains() -> Result<(), String> {
+        let chain = Chain::Base;
+        let a = make_addr(0xDD, 1);
+        let b = make_addr(0xDD, 2);
+        let arg = |amount| hpm_hcl::CompiledCallArg {
+            abi_type: String::from("uint256"),
+            value_id: hpm_execution_ir::ValueId(0),
+            value: hpm_hcl::CompiledCallArgValue::Uint256(amount),
+        };
+        for big in [U256::ZERO, U256::from(3u64), U256::MAX] {
+            let calls = [
+                make_test_call(0, chain, a, U256::ZERO, vec![arg(U256::MAX)]),
+                make_test_call(1, chain, a, U256::ZERO, vec![arg(U256::from(1u64))]),
+                make_test_call(2, chain, a, big, Vec::new()),
+                make_test_call(3, chain, b, U256::from(5u64), vec![arg(U256::MAX)]),
+                make_test_call(4, chain, b, U256::ZERO, vec![arg(U256::from(2u64))]),
+                make_test_call(5, Chain::Optimism, a, U256::from(11u64), Vec::new()),
+            ];
+            let index = super::ContractCallIndex::build(&calls);
+            for chain in [chain, Chain::Optimism, Chain::ArbitrumOne] {
+                for pool in [None, Some(a), Some(b)] {
+                    for receipt in [None, Some(a), Some(b)] {
+                        let asset = receipt.map_or_else(
+                            || hpm_domain::AssetId::native(chain),
+                            |addr| hpm_domain::AssetId::erc20(chain, addr),
+                        );
+                        for depth in [0, 1] {
+                            let pos =
+                                make_test_position("p", None, depth, chain, None, asset, pool)?;
+                            let expected = super::sum_contract_calls_for_position_linear(
+                                &calls, &pos, receipt,
+                            );
+                            let actual = index.evaluate_position(&pos, receipt);
+                            if actual != expected {
+                                return Err(format!(
+                                    "call target mismatch for {pos:?}, big={big}: expected {expected}, got {actual}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
