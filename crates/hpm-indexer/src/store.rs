@@ -7475,7 +7475,11 @@ mod cursor_tests {
 
         // A competing header arrives after encoding and before the publication lock.
         let mut stale = active.as_ref().clone();
-        stale.header.block_hash = B256::repeat_byte(9).into();
+        // The filename uses only the first eight hash bytes. Both writers
+        // target the very same path, although the journal pins differ.
+        let mut hash = [7; 32];
+        hash[31] = 9;
+        stale.header.block_hash = B256::from(hash).into();
         let (versioned, latest, staged) = store.prepare_snapshot_write(chain, &stale).unwrap();
         let tmp = staged.tmp_versioned.clone();
         assert!(tmp.is_file());
@@ -7494,10 +7498,25 @@ mod cursor_tests {
             uni_v2_deltas: Vec::new(),
             clmm_deltas: Vec::new(),
         };
-        store
-            .journal()
-            .append_block_delta(chain, row, &delta)
-            .unwrap();
+        // Keep the first private inode live through a second writer's
+        // append, publication and cleanup. Joining fixes the order without sleeps.
+        let published = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    store
+                        .journal()
+                        .append_block_delta(chain, row, &delta)
+                        .unwrap();
+                    store.write_snapshot_files(chain, &active).unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(published, versioned);
+        assert_eq!(
+            std::fs::read(&tmp).unwrap(),
+            stale.to_rkyv_bytes().unwrap().as_slice()
+        );
         {
             let lock = store.chain_publish_lock(chain);
             let _guard = lock.lock();
@@ -7511,7 +7530,7 @@ mod cursor_tests {
             assert_eq!(store.journal_retention(chain), Some(retention));
         }
         assert!(!tmp.exists());
-        assert!(!versioned.exists());
+        assert_eq!(std::fs::read(&versioned).unwrap(), bytes.as_slice());
         assert_eq!(std::fs::read(&latest).unwrap(), bytes.as_slice());
         drop(store);
         let reopened = IndexerStore::open(dir.path()).unwrap();
