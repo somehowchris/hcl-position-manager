@@ -592,17 +592,18 @@ fn reconciliation_and_replay_bound_both_snapshot_histories() {
             .count()
     };
     // Public paths remain available, including when internal recovery later
-    // crosses the same blocks and the normal checkpoint budget is exceeded.
+    // crosses the same blocks. Exercise a large directory
+    // before the first rollback, then cross the direct lookup limit.
     let mut published = Vec::new();
-    for block in tip - 7..=tip {
+    for block in tip - 255..=tip {
         let snapshot = snapshot_at(block).unwrap();
         let bytes = snapshot.to_rkyv_bytes().unwrap();
         let (_, path) = store.publish_snapshot(CHAIN, snapshot).unwrap();
         published.push((path, bytes));
     }
     let versioned = count("chain-8453-block-");
-    assert_eq!(versioned, 9);
-    for n in 0..12 {
+    assert_eq!(versioned, 257);
+    for n in 0..17 {
         let pin = rollback_one(&store, tip - n).unwrap();
         let active = store
             .reconcile_snapshot_with_journal(CHAIN)
@@ -610,16 +611,22 @@ fn reconciliation_and_replay_bound_both_snapshot_histories() {
             .unwrap();
         assert_eq!(active.header.block_number, tip - n - 1);
         assert!(snapshots.join(pin.snapshot_file).is_file());
+        if n == 15 || n == 16 {
+            let retained = snapshots.join(format!("snapshot-chain-8453-gen-{}.rkyv", n - 3));
+            let expired = snapshots.join(format!("snapshot-chain-8453-gen-{}.rkyv", n - 4));
+            assert!(retained.is_file());
+            assert_eq!(expired.is_file(), !cfg!(unix));
+        }
     }
     assert_eq!(
         count("snapshot-chain-8453-gen-"),
-        if cfg!(unix) { 5 } else { 12 }
+        if cfg!(unix) { 5 } else { 17 }
     );
     assert_eq!(count("chain-8453-block-"), versioned);
     drop(store);
 
     // Each open store commits one more block. The next open replays it onto latest.
-    for block in (tip - 11)..=tip {
+    for block in (tip - 16)..=tip {
         let store = open(dir.path()).unwrap();
         let active = store.active_snapshot(CHAIN).unwrap();
         assert_eq!(active.header.block_number, block - 1);

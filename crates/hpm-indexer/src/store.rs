@@ -2264,6 +2264,22 @@ impl IndexerStore {
         let Ok(entries) = fs::read_dir(&self.snapshot_dir) else {
             return;
         };
+        // Directory length only guides this choice. Either strategy
+        // covers the complete range of older names. Only private recovery may
+        // skip the public block paths.
+        if newly_written_path.is_none()
+            && self.snapshot_dir.metadata().is_ok_and(|m| m.len() > 4096)
+            && let Some(mut scan) = cleanup.take()
+        {
+            match self.collect_short_rollback_history(&gen_prefix, &mut scan) {
+                Ok(true) => {
+                    scan.prune();
+                    return;
+                }
+                Ok(false) => cleanup = Some(scan),
+                Err(_) => return,
+            }
+        }
         let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
@@ -2319,6 +2335,35 @@ impl IndexerStore {
         {
             let _ = remove_file_if_exists(&path);
         }
+    }
+
+    // Bound filesystem lookups under the publish lock. A larger or unexpected
+    // pin uses the ordinary directory scan. The journal still verifies ownership
+    // and the current pin before every unlink.
+    fn collect_short_rollback_history(
+        &self,
+        prefix: &str,
+        scan: &mut hpm_pool_state::journal::SnapshotCleanup<'_>,
+    ) -> std::io::Result<bool> {
+        let Some(end) = scan
+            .pinned_file()
+            .strip_prefix(prefix)
+            .and_then(|name| name.strip_suffix(".rkyv"))
+            .and_then(snapshot_number)
+            .filter(|&n| n <= 16)
+        else {
+            return Ok(false);
+        };
+        for n in 1..end {
+            let path = self.snapshot_dir.join(format!("{prefix}{n}.rkyv"));
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_file() => scan.consider(n),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
     }
 
     fn prepare_snapshot_write(
