@@ -7535,6 +7535,7 @@ mod tests {
         Json(Value),
         DropSocket,
         TooManyRequests,
+        ThrottledJson(Value),
     }
 
     // Respond to an entire POST, including JSON-RPC arrays and HTTP-level faults.
@@ -7583,6 +7584,9 @@ mod tests {
                         PostResponse::Json(value) => ("200 OK", value.to_string()),
                         PostResponse::DropSocket => return,
                         PostResponse::TooManyRequests => ("429 Too Many Requests", String::new()),
+                        PostResponse::ThrottledJson(value) => {
+                            ("429 Too Many Requests", value.to_string())
+                        }
                     };
                     let http_response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -8279,6 +8283,76 @@ mod tests {
         out.clear();
         push_balanced_multicall_splits(5, 3, 0, &mut out);
         assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
+    }
+
+    #[tokio::test]
+    async fn repeated_json_429_stops_only_the_current_pinned_history() {
+        let chain = Chain::Base;
+        let count = AtomicUsize::new(0);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let batch = request.as_array().unwrap();
+                assert_eq!(batch.len(), 2);
+                if matches!(n, 0 | 2 | 3) {
+                    return PostResponse::ThrottledJson(unit_rpc_error(
+                        &Value::Null,
+                        -32005,
+                        "overloaded",
+                    ));
+                }
+                // Assigned failures still demonstrate support for arrays.
+                PostResponse::Json(Value::Array(
+                    batch
+                        .iter()
+                        .rev()
+                        .map(|q| unit_rpc_error(q.get("id").unwrap(), 3, "execution reverted"))
+                        .collect(),
+                ))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = [1_u64, 2].map(|n| super::SnapshotHeader {
+            block_hash: B256::left_padding_from(&n.to_be_bytes()),
+            block_number: n,
+            ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+        });
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+        assert!(
+            read(None).await.is_none(),
+            "an unanswered probe goes straight to singles"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(
+            read(None).await.is_some(),
+            "next probe can establish array support"
+        );
+
+        let window = super::PinnedBatchWindow::default();
+        assert!(
+            read(Some(&window)).await.is_none(),
+            "repeated refusal falls back to singles"
+        );
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            4,
+            "one confirmation after a successful probe"
+        );
+        assert!(
+            read(Some(&window)).await.is_none(),
+            "stop further arrays in this history"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 4);
+        assert!(
+            read(None).await.is_some(),
+            "a new history can still probe the same client"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
