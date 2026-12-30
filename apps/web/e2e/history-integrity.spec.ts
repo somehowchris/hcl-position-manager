@@ -197,6 +197,66 @@ test("History applies tolerance edits to static and virtual rows and refreshes o
   await expect(scroll.locator('[data-index="99"]')).toContainText("within band");
 });
 
+test("History releases obsolete tax lots while the virtual table stays mounted", async ({ page }) => {
+  await installFixtureRoutes(page);
+  let version = 0;
+  await page.route(ANALYZE, async (route) => {
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    version++;
+    body.lots = Array.from({ length: 200 }, (_, i) => ({
+      lot_id: version * 1000 + i, asset: "base:native", acquired_unix_secs: 1795000000,
+      original_quantity_raw: "500000000", remaining_quantity_raw: "500000000", cost_basis_base_raw: "1000000",
+    }));
+    await route.fulfill({ json: body });
+  });
+
+  await page.addInitScript(() => {
+    let oldLot: WeakRef<object> | undefined;
+    Object.defineProperty(window, "oldLotAlive", { value: () => Boolean(oldLot?.deref()) });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] !== "/api/hpm/v1/analyze" || oldLot) return response;
+      const json = response.json.bind(response);
+      response.json = async () => {
+        const body = await json();
+        // Track an offscreen row produced by the adapter. Only this response's
+        // lot array is instrumented, and the probe keeps no strong reference.
+        const lots: unknown[] = body.lots;
+        const map = lots.map.bind(lots);
+        Object.defineProperty(lots, "map", {
+          value: (project: (input: unknown) => object) => {
+            const normalized = map(project);
+            oldLot = new WeakRef(normalized[100]!);
+            return normalized;
+          },
+        });
+        return body;
+      };
+      return response;
+    };
+  });
+
+  await openHistory(page);
+  await runAnalysis(page);
+  const table = page.getByTestId("history-lots-virtual-scroll");
+  await expect(table).toContainText("LOT-1000");
+  const oldLotAlive = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { oldLotAlive: () => boolean }).oldLotAlive());
+  };
+  expect(await oldLotAlive()).toBe(true);
+  for (const next of [2, 3]) {
+    await page.getByTestId("history-edit-query-btn").click();
+    await runAnalysis(page);
+    await expect(table).toContainText(`LOT-${next}000`);
+  }
+  await expect.poll(oldLotAlive).toBe(false);
+  await table.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(table).toContainText("LOT-3199");
+  await expect(page.getByTestId("history-export-json")).toBeEnabled();
+});
+
 test("Populated History keeps responsive plot axes and working checkpoint details", async ({ page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright base URL is required");
   const url = new URL(baseURL);
