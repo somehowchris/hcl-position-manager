@@ -2291,17 +2291,12 @@ async fn reconstruct_wallet_history_core(
             }
         }
         if !missing_cf_blocks.is_empty() {
-            let cf_headers = match run_bounded_indexed(
-                HISTORY_RPC_CONCURRENCY,
-                missing_cf_blocks.into_iter().map(|blk| {
-                    let rc = run_cache.share();
-                    async move {
-                        let (hdr, _, _) =
-                            fetch_or_cached_header_with_cache(client, store, req.chain, blk, rc)
-                                .await?;
-                        Ok(hdr)
-                    }
-                }),
+            let cf_headers = match fetch_cashflow_headers(
+                client,
+                store,
+                req.chain,
+                missing_cf_blocks,
+                &run_cache,
             )
             .await
             {
@@ -3439,6 +3434,85 @@ async fn verify_cached_header_with_cache(
     }
 }
 
+/// Only batch cold archive misses. A persisted header still requires uncached
+/// live verification and can invalidate the run, so keep the original path
+/// for a partially warm window. Never replace a verified schedule probe.
+async fn fetch_cashflow_headers(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: BTreeSet<u64>,
+    run_cache: &RunHeaderCache,
+) -> Result<Vec<SnapshotHeader>, IndexerError> {
+    if blocks.len() >= HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
+        let mut cold = Vec::with_capacity(blocks.len());
+        for &block in &blocks {
+            if run_cache.get(block).is_some() {
+                continue;
+            }
+            if store.get_cached_block_header(chain, block)?.is_some() {
+                cold.clear();
+                break;
+            }
+            cold.push(block);
+        }
+        if cold.len() >= HISTORY_RPC_CONCURRENCY {
+            // Probe array support with one request. The client retries as singles
+            // on rejection, so leave further reads to the usual bounded path.
+            let mut parts = cold.chunks(HISTORY_RPC_CONCURRENCY);
+            if let Some(first) = parts.next() {
+                cache_cashflow_batch(client, store, chain, first, run_cache).await?;
+            }
+            if client.is_json_rpc_batch_supported(chain) {
+                // Even hash-only block reads include the transaction list.
+                run_bounded_indexed(
+                    8,
+                    parts.map(|chunk| cache_cashflow_batch(client, store, chain, chunk, run_cache)),
+                )
+                .await?;
+            }
+        }
+    }
+    run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        blocks.into_iter().map(|blk| {
+            let rc = run_cache.share();
+            async move {
+                let (hdr, _, _) =
+                    fetch_or_cached_header_with_cache(client, store, chain, blk, rc).await?;
+                Ok(hdr)
+            }
+        }),
+    )
+    .await
+}
+
+async fn cache_cashflow_batch(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: &[u64],
+    run_cache: &RunHeaderCache,
+) -> Result<(), IndexerError> {
+    let headers = client
+        .fetch_snapshot_headers_batch(chain, blocks)
+        .await
+        .map_err(|err| match err {
+            // Preserve the hexadecimal block selector used by individual reads.
+            RpcError::BlockNotFound { chain, selector } => {
+                let selector = selector
+                    .parse::<u64>()
+                    .map_or(selector, |height| format!("{height:#x}"));
+                IndexerError::Rpc(RpcError::BlockNotFound { chain, selector })
+            }
+            other => IndexerError::Rpc(other),
+        })?;
+    for (block, hdr) in headers {
+        record_fetched_header(store, block, run_cache, hdr)?;
+    }
+    Ok(())
+}
+
 async fn fetch_or_cached_header_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3463,12 +3537,22 @@ async fn fetch_or_cached_header_with_cache(
     let hdr = client
         .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block_number))
         .await?;
+    record_fetched_header(store, block_number, &run_cache, hdr)?;
+    Ok((hdr, rpc_calls_used, true))
+}
+
+fn record_fetched_header(
+    store: &IndexerStore,
+    block: u64,
+    run_cache: &RunHeaderCache,
+    hdr: SnapshotHeader,
+) -> Result<(), IndexerError> {
     if let Err(reorg_err) = run_cache.insert_checked(hdr, CacheOrigin::RpcArchive) {
-        store.invalidate_history_caches_from_block(chain, block_number.saturating_sub(1))?;
+        store.invalidate_history_caches_from_block(hdr.chain, block.saturating_sub(1))?;
         return Err(IndexerError::Rpc(reorg_err));
     }
     run_cache.record_pending_header(hdr);
-    Ok((hdr, rpc_calls_used, true))
+    Ok(())
 }
 
 fn lookup_effective_price(
@@ -5532,6 +5616,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
 
+        let arrays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_arrays = Arc::clone(&arrays);
+        let uncached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_uncached = Arc::clone(&uncached);
         let srv = thread::spawn(move || {
             let block_json = |num: u64| -> serde_json::Value {
                 let mut hash = [0u8; 32];
@@ -5622,12 +5710,19 @@ mod tests {
                 let Some(he) = header_end else {
                     continue;
                 };
+                if String::from_utf8_lossy(&buf[..he])
+                    .to_ascii_lowercase()
+                    .contains("x-erpc-skip-cache-read: true")
+                {
+                    server_uncached.fetch_add(1, Ordering::SeqCst);
+                }
                 let body = &buf[he..];
                 let req_v: serde_json::Value =
                     serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
                 let resp_v = match req_v {
                     serde_json::Value::Array(items) => {
-                        serde_json::Value::Array(items.iter().map(handle_one).collect())
+                        server_arrays.fetch_add(1, Ordering::SeqCst);
+                        serde_json::Value::Array(items.iter().rev().map(handle_one).collect())
                     }
                     single => handle_one(&single),
                 };
@@ -5721,6 +5816,43 @@ mod tests {
             mem_warm.iter().all(|r| r.origin == CacheOrigin::RedbCache),
             "warm batched schedule must hit redb cache for every checkpoint: {mem_warm:?}"
         );
+
+        let blocks = || (200..240).collect::<BTreeSet<u64>>();
+        let before = arrays.load(Ordering::SeqCst);
+        let cache = RunHeaderCache::default();
+        let cold = fetch_cashflow_headers(&erpc, &mem_store, Chain::Base, blocks(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(arrays.load(Ordering::SeqCst) - before, 3);
+        assert!(cold.iter().map(|h| h.block_number).eq(200..240));
+        assert!(cold.iter().all(|h| cache.is_verified(h)));
+        assert!(
+            mem_store
+                .get_cached_block_header(Chain::Base, 200)
+                .unwrap()
+                .is_none()
+        );
+        cache
+            .flush::<Vec<u8>>(&mem_store, Chain::Base, Address::repeat_byte(11), &[])
+            .unwrap();
+        let live_before = uncached.load(Ordering::SeqCst);
+        let warm = fetch_cashflow_headers(
+            &erpc,
+            &mem_store,
+            Chain::Base,
+            blocks(),
+            &RunHeaderCache::default(),
+        )
+        .await
+        .unwrap();
+        // The stored header preserves the block reference without optional prevrandao.
+        assert!(
+            cold.iter()
+                .map(SnapshotHeader::to_block_ref)
+                .eq(warm.iter().map(SnapshotHeader::to_block_ref))
+        );
+        assert_eq!(arrays.load(Ordering::SeqCst) - before, 3);
+        assert_eq!(uncached.load(Ordering::SeqCst) - live_before, 40);
 
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
