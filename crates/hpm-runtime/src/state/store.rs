@@ -2544,10 +2544,10 @@ fn try_resplit_batch(
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
         // Children can only reuse keys within their receipt log. Within a log
         // the active index and EarmarkKey both order parents by leg, then part.
-        for log in keys.chunk_by_mut(|a, b| a.tx == b.tx && a.log_index == b.log_index) {
+        for log in keys.chunk_by_mut(|a, b| a.tx() == b.tx() && a.log_index == b.log_index) {
             let &transaction = log
                 .first()
-                .and_then(|run| transactions.get(usize::from(run.tx)))
+                .and_then(|run| transactions.get(usize::from(run.tx())))
                 .ok_or(StateError::Misfiled {
                     table: Table::Earmarks,
                 })?;
@@ -2580,11 +2580,14 @@ fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
     true
 }
 
-/// A consecutive interval of selected parts on the same leg. Active keys
+/// An evenly spaced sequence of selected parts on the same leg. Active keys
 /// are grouped by chain and transaction, so all targets can share one
 /// copy of the transaction hash without a second lookup map.
 struct ParentRun {
-    tx: u16,
+    // The 128 KiB budget admits at most 3,971 distinct transactions.
+    // Keep the run at 12 bytes by using the four spare high bits for
+    // stride minus one. Wider gaps start another run.
+    tx_and_stride: u16,
     log_index: u32,
     leg: u16,
     first: u16,
@@ -2592,6 +2595,16 @@ struct ParentRun {
 }
 
 impl ParentRun {
+    const TX_MASK: u16 = 0x0fff;
+
+    const fn tx(&self) -> u16 {
+        self.tx_and_stride & Self::TX_MASK
+    }
+
+    const fn stride(&self) -> u16 {
+        (self.tx_and_stride >> 12) + 1
+    }
+
     const fn key(&self, (chain, tx_hash): (Chain, B256), part: u16) -> EarmarkKey {
         EarmarkKey {
             chain,
@@ -2618,18 +2631,24 @@ impl ParentRun {
         let Ok(tx) = u16::try_from(transactions.len().saturating_sub(1)) else {
             return false;
         };
+        if tx > Self::TX_MASK {
+            return false;
+        }
         if let Some(run) = runs.last_mut()
-            && run.tx == tx
-            && run.last.checked_add(1) == Some(key.part)
-            && run.key(transaction, key.part) == key
+            && run.tx() == tx
+            && run.log_index == key.log_index
+            && run.leg == key.leg
+            && let Some(stride @ 1..=16) = key.part.checked_sub(run.last)
+            && (run.first == run.last || run.stride() == stride)
         {
+            run.tx_and_stride = tx | ((stride - 1) << 12);
             run.last = key.part;
         } else {
             if !reserve_parent_slot(runs, spare) {
                 return false;
             }
             runs.push(Self {
-                tx,
+                tx_and_stride: tx,
                 log_index: key.log_index,
                 leg: key.leg,
                 first: key.part,
@@ -2639,11 +2658,48 @@ impl ParentRun {
         true
     }
 
-    /// Compare against the closest part in this interval. Only a key on
-    /// this exact receipt and leg can compare equal.
+    /// Round down to a selected part. A child in a gap must not
+    /// trigger a read or displace a nonexistent parent.
     fn compare(&self, tx: (Chain, B256), key: EarmarkKey) -> core::cmp::Ordering {
-        self.key(tx, key.part.clamp(self.first, self.last))
-            .cmp(&key)
+        let part = key.part.clamp(self.first, self.last);
+        let gap = part.saturating_sub(self.first) % self.stride();
+        self.key(tx, part.saturating_sub(gap)).cmp(&key)
+    }
+}
+
+#[test]
+fn parent_runs_keep_gaps_and_transactions_distinct() {
+    let mut transactions = Vec::with_capacity(2_049);
+    transactions.resize(2_048, (Chain::Base, B256::ZERO));
+    let mut runs = Vec::new();
+    let mut spare = 128 * 1024 - transactions.capacity() * size_of::<(Chain, B256)>();
+    let key = |part| EarmarkKey {
+        chain: Chain::Base,
+        tx_hash: B256::repeat_byte(3),
+        log_index: u32::MAX,
+        leg: u16::MAX,
+        part,
+    };
+    for part in [0, 16, 32, 49, 51, 53, 65_534, 65_535] {
+        assert!(
+            ParentRun::push(&mut runs, key(part), &mut transactions, &mut spare),
+            "small selection fits"
+        );
+    }
+    assert_eq!(runs.len(), 3, "a stride of 17 starts a new run");
+    assert!(
+        runs.iter().all(|run| run.tx() == 2_048),
+        "the stride must preserve the high bit of the transaction index"
+    );
+    let tx = (Chain::Base, B256::repeat_byte(3));
+    for part in 0..=u16::MAX {
+        let found = runs
+            .binary_search_by(|run| run.compare(tx, key(part)))
+            .is_ok();
+        assert_eq!(
+            found,
+            matches!(part, 0 | 16 | 32 | 49 | 51 | 53 | 65_534 | 65_535)
+        );
     }
 }
 
@@ -2740,7 +2796,7 @@ impl ResplitParents<'_> {
                     if key.part == run.last {
                         let _ = keys.split_off_first_mut();
                     } else {
-                        run.first = run.first.saturating_add(1);
+                        run.first = run.first.saturating_add(run.stride());
                     }
                     let row = match displaced.remove(&key) {
                         Some(saved) => saved,

@@ -2320,11 +2320,11 @@ fn state_store_resplit_streams_sparse_parts_after_the_selection_fills() {
         part,
         ..earmark_key_of(source, 0, 1, 0)
     };
-    // Every other part starts a new interval. One edit alone exceeds
-    // 128 KiB even when all of its intervals share a transaction hash.
-    let last = 22_000;
+    // Alternating gaps of two and one force a new run every pair.
+    // One edit exceeds 128 KiB even with a shared transaction hash.
+    let last = 33_000;
     let rows = (0..=last)
-        .step_by(2)
+        .filter(|part| part % 3 != 1)
         .map(|part| earmark(key(part), "compound", at, 1_000 + u128::from(part)))
         .collect();
     harvest(&fixture.open(), source, HOLDER, at, rows);
