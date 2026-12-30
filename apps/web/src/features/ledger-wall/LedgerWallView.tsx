@@ -331,8 +331,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   );
 
   const selectRows = useMemo(
-    () => createFleetOrder(indexedRows, sortKey, sortDir, hasNonAsciiLabels ? labelCollator : null),
-    [indexedRows, sortKey, sortDir, hasNonAsciiLabels, labelCollator],
+    () => createFleetOrder(indexedRows, sortKey, "desc", hasNonAsciiLabels ? labelCollator : null),
+    [indexedRows, sortKey, hasNonAsciiLabels, labelCollator],
   );
   const sortedRows = useMemo(
     () =>
@@ -342,8 +342,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           (protocolFilter === "all" || entry.row.protocol === protocolFilter) &&
           (riskFilter === "all" || entry.row.riskBand === riskFilter) &&
           (parsedSearch.length === 0 || matchesIndexedRow(entry, parsedSearch)),
+        sortDir,
       ),
-    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch],
+    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch, sortDir],
   );
 
   const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(
