@@ -2760,7 +2760,13 @@ impl AppCore {
                         self.snapshot.shell.locale,
                         self.snapshot.shell.privacy,
                     )
-                    .unwrap_or_else(|| FleetProjection::Rebuild(Vec::new()));
+                    .unwrap_or_else(|| {
+                        // As in a full refresh, release both old partitions before
+                        // building their replacements from the raw rows.
+                        self.snapshot.fleet.rows = Vec::new();
+                        self.hidden_fleet_rows = Vec::new();
+                        FleetProjection::Rebuild(Vec::new())
+                    });
                     *before = *row;
                     self.reproject_fleet(self.saga_counters.transit_totals(), projection);
                 }
