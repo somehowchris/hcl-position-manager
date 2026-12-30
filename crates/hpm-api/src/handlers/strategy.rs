@@ -7104,8 +7104,31 @@ output "o9" { value = input.chunk }
             isolated.upgrade().is_none(),
             "the slot must not retain an evicted program"
         );
-        let refreshed = post_authed_raw(app, &other, "/v1/plan", request(sender)).await;
+        let refreshed = post_authed_raw(app.clone(), &other, "/v1/plan", request(sender)).await;
         assert_eq!(refreshed, cold);
+
+        // Output-only bindings can change without changing the IR or the HTTP response.
+        // Use different senders so both plans remain addressable after the race.
+        let mut changed = request(Address::repeat_byte(0x33));
+        *changed
+            .pointer_mut("/input_bindings/chunk")
+            .expect("chunk binding") = serde_json::json!("b".repeat(250_000));
+        let (same, different) = tokio::join!(
+            post_authed_json::<PlanApiResponse>(app.clone(), &other, "/v1/plan", request(sender)),
+            post_authed_json::<PlanApiResponse>(app, &other, "/v1/plan", changed),
+        );
+        assert_eq!(same.program_id, different.program_id);
+        for (plan, binding) in [(&same, "a"), (&different, "b")] {
+            let compiled = program(&other, plan).upgrade().expect("live plan");
+            let expected = binding.repeat(250_000);
+            assert_eq!(compiled.outputs.len(), 10);
+            for output in compiled.outputs.values() {
+                assert!(matches!(
+                    &output.const_value,
+                    Some(hpm_hcl::ConstValue::String(value)) if value == &expected
+                ));
+            }
+        }
     }
 
     #[tokio::test]
