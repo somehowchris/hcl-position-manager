@@ -767,6 +767,11 @@ pub(crate) fn empty_test_run(id: RunId) -> ApplyRun {
 }
 
 #[cfg(test)]
+pub(crate) fn test_run_with_pending(id: RunId) -> (ApplyRun, PendingRecord) {
+    tests::run_with_pending(id)
+}
+
+#[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, Bytes, address, keccak256};
     use hpm_domain::{AccountStack, BlockRef, EarmarkKey, EoaAccount, EoaCode, IntentId, PolicyId};
@@ -1155,6 +1160,25 @@ mod tests {
             state,
             started_at_unix: 1_764_000_000,
         }
+    }
+
+    pub(super) fn run_with_pending(id: RunId) -> (ApplyRun, PendingRecord) {
+        let asset = synth_asset(Chain::Base, 1);
+        let exec = ExecutableId(id.0);
+        let run = synth_apply_run(
+            id,
+            vec![synth_sealed(asset, exec, 0, 1_000)],
+            RunState::Active,
+        );
+        let rec = synth_pending(
+            asset,
+            id,
+            exec,
+            PendingState::Written {
+                signed_tx_hash: None,
+            },
+        );
+        (run, rec)
     }
 
     fn synth_pending(

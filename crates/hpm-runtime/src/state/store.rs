@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{Chain, EarmarkKey, ExecutableId, PolicyId, ResourceAddress, RunId};
+use hpm_domain::{Chain, EarmarkKey, ExecutableId, IntentId, PolicyId, ResourceAddress, RunId};
 use hpm_execution_ir::model::{
     ApplyRun, BindingOrigin, BindingRecord, CompiledPolicy, DropReason, EarmarkRecord,
     EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
@@ -84,8 +84,105 @@ struct RunCache(parking_lot::Mutex<Option<DecodedRun>>);
 
 struct DecodedRun {
     bytes: Vec<u8>,
-    run: Arc<ApplyRun>,
+    run: CachedRun,
     contender: Option<RunId>,
+}
+
+/// A rejected pending request should not pin a decoded plan indefinitely.
+/// Keep only the inputs of the check, which are also its exact retry key.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PendingCheck {
+    executable: ExecutableId,
+    intent: IntentId,
+    step: u16,
+    chain: Chain,
+    holder: Address,
+}
+
+impl PendingCheck {
+    const fn of(rec: &PendingRecord) -> Self {
+        Self {
+            executable: rec.executable,
+            intent: rec.intent,
+            step: rec.step,
+            chain: rec.chain,
+            holder: rec.holder,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CachedRun {
+    Open(Arc<ApplyRun>),
+    Ended {
+        id: RunId,
+        next_step: u16,
+        state: Arc<RunState>,
+    },
+    Refused {
+        id: RunId,
+        check: PendingCheck,
+        reason: RecordRefusal,
+    },
+}
+
+impl CachedRun {
+    fn of(run: ApplyRun, pending: Option<&PendingCheck>) -> Self {
+        if !is_open(&run.state) {
+            return Self::Ended {
+                id: run.run,
+                next_step: run.next_step,
+                state: Arc::new(run.state),
+            };
+        }
+        if let Some(check) = pending
+            && let Err(StateError::InvalidRecord { reason }) = check_pending_in_run(check, &run)
+        {
+            return Self::Refused {
+                id: run.run,
+                check: *check,
+                reason,
+            };
+        }
+        Self::Open(Arc::new(run))
+    }
+
+    fn id(&self) -> RunId {
+        match self {
+            Self::Open(run) => run.run,
+            Self::Ended { id, .. } | Self::Refused { id, .. } => *id,
+        }
+    }
+
+    fn matches(&self, pending: Option<&PendingCheck>) -> bool {
+        match self {
+            Self::Refused { check, .. } => pending == Some(check),
+            Self::Open(_) | Self::Ended { .. } => true,
+        }
+    }
+
+    fn open(self) -> Result<Arc<ApplyRun>, StateError> {
+        match self {
+            Self::Open(run) => Ok(run),
+            Self::Ended { id, .. } => Err(StateError::RunTransition {
+                run: id,
+                reason: RunRefusal::Ended,
+            }),
+            Self::Refused { reason, .. } => Err(invalid(reason)),
+        }
+    }
+
+    fn at(&self, step: u16, state: &RunState) -> bool {
+        match self {
+            Self::Open(run) => run.next_step == step && run.state == *state,
+            Self::Ended {
+                next_step,
+                state: s,
+                ..
+            } => *next_step == step && **s == *state,
+            Self::Refused { .. } => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for RunCache {
@@ -102,7 +199,8 @@ impl RunCache {
         &self,
         runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
         id: RunId,
-    ) -> Result<Arc<ApplyRun>, StateError> {
+        pending: Option<&PendingCheck>,
+    ) -> Result<CachedRun, StateError> {
         let row = runs
             .get(&run_key(&id))?
             .ok_or(StateError::RunNotFound(id))?;
@@ -111,29 +209,37 @@ impl RunCache {
         if let Some(cached) = slot.as_mut() {
             if cached.bytes == bytes {
                 cached.contender = None;
-                return Ok(Arc::clone(&cached.run));
+                // A different request cannot reuse a refusal. Promote this
+                // exact row once so alternating inputs cannot thrash the cache.
+                if !cached.run.matches(pending) {
+                    cached.run = CachedRun::of(decode_row(bytes)?, None);
+                }
+                return Ok(cached.run.clone());
             }
             // A terminal retry may repeat, but drop its plan on the first
             // different row. Only an open run gets a second chance.
-            if !is_open(&cached.run.state) {
+            if matches!(cached.run, CachedRun::Ended { .. }) {
                 *slot = None;
-            } else if cached.run.run != id && cached.contender.replace(id) != Some(id) {
-                return decode_row(bytes).map(Arc::new);
+            } else if cached.run.id() != id && cached.contender.replace(id) != Some(id) {
+                return decode_row(bytes).map(|run| CachedRun::of(run, None));
             }
         }
         if !(16_384..=1_048_576).contains(&bytes.len()) {
             *slot = None;
-            return decode_row(bytes).map(Arc::new);
+            return decode_row(bytes).map(|run| CachedRun::of(run, None));
         }
-        let run = Arc::new(decode_row(bytes)?);
+        let run = CachedRun::of(decode_row(bytes)?, pending);
         // Recycle the buffer when callers switch plans in short bursts.
         let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
         encoded.clear();
         encoded.reserve_exact(bytes.len());
         encoded.extend_from_slice(bytes);
+        if encoded.capacity() > bytes.len().saturating_mul(2) {
+            encoded.shrink_to_fit();
+        }
         *slot = Some(DecodedRun {
             bytes: encoded,
-            run: Arc::clone(&run),
+            run: run.clone(),
             contender: None,
         });
         Ok(run)
@@ -141,13 +247,17 @@ impl RunCache {
 
     /// Beginning a new plan ends the useful lifetime of a terminal retry.
     fn discard_ended(&self) {
-        self.0.lock().take_if(|cached| !is_open(&cached.run.state));
+        self.0
+            .lock()
+            .take_if(|cached| matches!(cached.run, CachedRun::Ended { .. }));
     }
 
     /// Remove the old row before updating the cursor. Keep an unrelated entry.
     /// Never populate the slot with a write that has not passed strict decoding.
     fn consume(&self, run: Arc<ApplyRun>) -> ApplyRun {
-        self.0.lock().take_if(|slot| Arc::ptr_eq(&slot.run, &run));
+        self.0.lock().take_if(
+            |slot| matches!(&slot.run, CachedRun::Open(entry) if Arc::ptr_eq(entry, &run)),
+        );
         Arc::unwrap_or_clone(run)
     }
 }
@@ -380,10 +490,11 @@ impl StateStore {
     ) -> Result<(), StateError> {
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            let stored = self.run_cache.load(&runs, run)?;
-            if stored.next_step == next_step && stored.state == state {
+            let stored = self.run_cache.load(&runs, run, None)?;
+            if stored.at(next_step, &state) {
                 return Ok(());
             }
+            let stored = stored.open()?;
             check_run_advance(&stored, next_step, &state)?;
             check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
             let ended = !is_open(&state);
@@ -427,8 +538,12 @@ impl StateStore {
         }
         check_record_version(Table::Pending, rec.schema_version)?;
         self.write(|txn| {
-            let run = self.run_cache.load(&txn.open_table(RUNS)?, rec.run)?;
-            check_pending_in_run(rec, &run)?;
+            let check = PendingCheck::of(rec);
+            let run = self
+                .run_cache
+                .load(&txn.open_table(RUNS)?, rec.run, Some(&check))?
+                .open()?;
+            check_pending_in_run(&check, &run)?;
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&rec.executable);
             match get_row::<_, PendingRow>(&pending, &key)? {
@@ -671,8 +786,10 @@ impl StateStore {
             return Err(invalid(RecordRefusal::ReservationShape));
         }
         self.write(|txn| {
-            let stored = self.run_cache.load(&txn.open_table(RUNS)?, run)?;
-            check_open(&stored)?;
+            let stored = self
+                .run_cache
+                .load(&txn.open_table(RUNS)?, run, None)?
+                .open()?;
             let holder = run_holder(&stored);
             let mut earmarks = EarmarkTables::open(txn)?;
             for &(key, amount) in take {
@@ -752,8 +869,10 @@ impl StateStore {
         policies: &BTreeMap<String, CompiledPolicy>,
     ) -> Result<(), StateError> {
         self.write(|txn| {
-            let stored = self.run_cache.load(&txn.open_table(RUNS)?, run)?;
-            check_open(&stored)?;
+            let stored = self
+                .run_cache
+                .load(&txn.open_table(RUNS)?, run, None)?
+                .open()?;
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
             let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
@@ -1665,7 +1784,7 @@ fn check_steps_landed(
 
 /// Refuses a pending record that is not the next executable of its open run, at its step, on
 /// its chain and for its holder.
-fn check_pending_in_run(rec: &PendingRecord, run: &ApplyRun) -> Result<(), StateError> {
+fn check_pending_in_run(rec: &PendingCheck, run: &ApplyRun) -> Result<(), StateError> {
     check_open(run)?;
     let sealed = run
         .artifact
@@ -2560,7 +2679,7 @@ fn terminal_run_retries_release_their_entry_when_the_next_run_begins() {
     let run = |id| crate::inventory::empty_test_run(RunId(B256::repeat_byte(id)));
     let aborted = RunState::Aborted {
         code: hpm_domain::DiagCode::E8102,
-        reason: String::new(),
+        reason: "refused".to_owned(),
     };
     for (id, next, state) in [(1, 2, RunState::Finished), (3, 4, aborted)] {
         let mut current = run(id);
@@ -2574,8 +2693,34 @@ fn terminal_run_retries_release_their_entry_when_the_next_run_begins() {
             .advance_run(current.run, 0, state.clone())
             .expect("end");
         assert!(!cached());
-        store.advance_run(current.run, 0, state).expect("retry end");
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("retry end");
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("repeat retry");
+        if let RunState::Aborted { code, .. } = state {
+            let different = RunState::Aborted {
+                code,
+                reason: "changed".to_owned(),
+            };
+            assert!(matches!(
+                store.advance_run(current.run, 0, different),
+                Err(StateError::RunTransition {
+                    reason: RunRefusal::Ended,
+                    ..
+                })
+            ));
+            store
+                .advance_run(current.run, 0, state)
+                .expect("retry after refusal");
+        }
         assert!(cached());
+        {
+            let slot = store.run_cache.0.lock();
+            let entry = slot.as_ref().expect("retry entry");
+            assert!(matches!(entry.run, CachedRun::Ended { .. }));
+        }
         let empty = run(next);
         store.begin_run(&empty).expect("begin empty run");
         assert!(!cached());
@@ -2583,6 +2728,73 @@ fn terminal_run_retries_release_their_entry_when_the_next_run_begins() {
             .advance_run(empty.run, 0, RunState::Finished)
             .expect("finish empty run");
         assert!(!cached());
+    }
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn refused_pending_retains_only_the_checked_fields_and_rechecks_a_changed_record() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(17)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    let mut wrong = rec.clone();
+    wrong.holder = Address::ZERO;
+    for _ in 0..2 {
+        assert!(matches!(
+            store.write_pending(&wrong),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::HolderDiffers
+            })
+        ));
+        let slot = store.run_cache.0.lock();
+        assert!(matches!(
+            slot.as_ref().expect("cached").run,
+            CachedRun::Refused { .. }
+        ));
+    }
+    wrong.intent = IntentId(B256::ZERO);
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::IntentDiffers
+        })
+    ));
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("promoted").run,
+        CachedRun::Open(_)
+    ));
+    store
+        .write_pending(&rec)
+        .expect("write corrected pending record");
+    store.write_pending(&rec).expect("retry");
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn switching_to_a_smaller_row_releases_oversized_capacity() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    for (id, width) in [(1, 512 * 1024), (2, 16384), (3, 1024 * 1024)] {
+        let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(id)));
+        run.artifact.workspace = "x".repeat(width);
+        run.artifact.account = hpm_domain::AccountStack::Eoa(hpm_domain::EoaAccount {
+            address: Address::repeat_byte(id),
+            code: hpm_domain::EoaCode::Empty,
+        });
+        store.begin_run(&run).expect("begin");
+        for _ in 0..2 {
+            store.reserve_earmarks(run.run, &[]).expect("open run");
+        }
+        let slot = store.run_cache.0.lock();
+        if width == 1024 * 1024 {
+            assert!(slot.is_none());
+        } else {
+            let entry = slot.as_ref().expect("cached");
+            assert_eq!(entry.run.id(), run.run);
+            assert!(entry.bytes.capacity() <= 2 * entry.bytes.len());
+        }
     }
     store.verify_invariants().expect("valid store");
 }
