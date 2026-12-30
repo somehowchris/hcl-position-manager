@@ -90,10 +90,12 @@ fn account_reserves(account: &AccountDecl) -> impl Iterator<Item = (InventoryKey
     gas.chain(declared)
 }
 
-/// Entry-count threshold above which [`compute_inventory`] builds the output `BTreeMap` via bulk
-/// `FromIterator` instead of sequential inserts, yielding densely packed leaves and fewer
-/// allocations on large portfolios.
+/// Above this size, [`compute_inventory`] groups long claim inputs before growing the hash
+/// table and uses bulk `FromIterator` for large output maps to build densely packed leaves.
 const BULK_BUILD_THRESHOLD: usize = 64;
+
+/// Bound the linear search and keep the stack of (key, sum) pairs under 1 KiB.
+const STACK_CLAIM_CAP: usize = 12;
 
 /// Maximum unique open-run executables tracked on the stack with zero heap allocations.
 const STACK_OPEN_EXEC_CAP: usize = 16;
@@ -630,11 +632,14 @@ pub fn compute_inventory(
     holds: &[InventoryHold],
     earmarks: HolderEarmarks<'_>,
 ) -> Inventory {
-    let claim_cap = reserves
-        .reserves
-        .len()
-        .max(holds.len())
-        .max(earmarks.records.len());
+    // Long histories often repeat a handful of keys. Size those inputs after grouping.
+    let rows = holds.len().max(earmarks.records.len());
+    let initial = if rows > BULK_BUILD_THRESHOLD {
+        STACK_CLAIM_CAP
+    } else {
+        rows
+    };
+    let claim_cap = reserves.reserves.len().max(initial);
     let mut claims: HashMap<InventoryKey, Claims> = HashMap::with_capacity(claim_cap);
     // `reserves.reserves` is a `BTreeMap`, so keys are already unique.
     for (&key, &amount) in &reserves.reserves {
@@ -647,18 +652,17 @@ pub fn compute_inventory(
             },
         );
     }
-    for hold in holds {
-        let (key, amount) = held(hold);
-        claims.entry(key).or_default().held.add(amount);
-    }
-    for record in earmarks.records {
-        let key = inventory_key(record.key.chain, earmarks.holder, record.asset);
-        claims
-            .entry(key)
-            .or_default()
-            .earmarked
-            .add(earmarked(record));
-    }
+    add_claims(&mut claims, holds.iter().map(held), |claim| &mut claim.held);
+    add_claims(
+        &mut claims,
+        earmarks.records.iter().map(|row| {
+            (
+                inventory_key(row.key.chain, earmarks.holder, row.asset),
+                earmarked(row),
+            )
+        }),
+        |claim| &mut claim.earmarked,
+    );
 
     let observed_count: usize = observed
         .chains
@@ -699,6 +703,45 @@ pub fn compute_inventory(
     };
 
     Inventory::from(entries)
+}
+
+/// When the table would need to grow, first sum repeated keys on the stack. On overflow,
+/// merge the prefix into the table and use ordinary hash lookups for the rest of this input.
+#[inline]
+fn add_claims(
+    claims: &mut HashMap<InventoryKey, Claims>,
+    mut entries: impl ExactSizeIterator<Item = (InventoryKey, U256)>,
+    field: impl Fn(&mut Claims) -> &mut Sum,
+) {
+    if entries.len() > claims.capacity() {
+        let mut sums = [None::<(InventoryKey, Sum)>; STACK_CLAIM_CAP];
+        'claims: for (key, amount) in entries.by_ref() {
+            for slot in &mut sums {
+                match slot {
+                    Some((seen, sum)) if *seen == key => {
+                        sum.add(amount);
+                        continue 'claims;
+                    }
+                    None => {
+                        *slot = Some((key, Sum(amount)));
+                        continue 'claims;
+                    }
+                    Some(_) => {}
+                }
+            }
+            // Only the buffered keys, this key and the unprocessed suffix can still add keys.
+            let distinct_bound = entries.len().saturating_add(STACK_CLAIM_CAP + 1);
+            claims.reserve(distinct_bound.saturating_sub(claims.len()));
+            field(claims.entry(key).or_default()).add(amount);
+            break;
+        }
+        for (key, sum) in sums.into_iter().flatten() {
+            field(claims.entry(key).or_default()).add(sum.0);
+        }
+    }
+    for (key, amount) in entries {
+        field(claims.entry(key).or_default()).add(amount);
+    }
 }
 
 /// Clones a `U256` balance observation in one shared call site.
@@ -1069,6 +1112,59 @@ mod tests {
             let expected_digest =
                 keccak256(serde_json::to_vec(&expected).expect("serialize expected"));
             assert_eq!(actual_digest, expected_digest);
+        }
+    }
+
+    #[test]
+    fn repeated_claims_match_reference_across_the_stack_limit() {
+        let observed = ObservedState {
+            chains: BTreeMap::new(),
+        };
+        let asset = synth_asset(Chain::Base, 0);
+        let key = inventory_key(Chain::Base, HOLDER, asset);
+        let reserves = ReservePolicy {
+            reserves: BTreeMap::from([(key, U256::from(3_u64))]),
+        };
+        for distinct in [1_u32, 9, 12, 13, 17] {
+            let mut holds = Vec::new();
+            let mut records = Vec::new();
+            for i in 0..128_u32 {
+                // Repeat the first key before the spill, then revisit it afterwards.
+                let index = i.saturating_sub(12).checked_rem(distinct).expect("nonzero");
+                let asset = synth_asset(Chain::Base, index);
+                let mut record = synth_earmark(Chain::Base, asset, i);
+                if index == 1 {
+                    // Only a zero-valued earmark claims this unread key. With 13 assets
+                    // the holds fit on the stack and the earmarks spill.
+                    record.reserved = Some((RunId(B256::ZERO), record.received));
+                } else {
+                    holds.push(InventoryHold::ActiveRun {
+                        run: RunId(B256::ZERO),
+                        key: inventory_key(Chain::Base, HOLDER, asset),
+                        amount: if i == 4 { U256::MAX } else { U256::ONE },
+                    });
+                }
+                if index == 2 {
+                    // Invalid conservation claims the full received amount.
+                    record.reserved = Some((RunId(B256::ZERO), u128::MAX));
+                }
+                records.push(record);
+            }
+            let earmarks = HolderEarmarks {
+                holder: HOLDER,
+                records: &records,
+            };
+            let actual = compute_inventory(&observed, &reserves, &holds, earmarks);
+            assert_eq!(
+                actual,
+                reference_compute_inventory(&observed, &reserves, &holds, earmarks),
+                "wrong claims for {distinct} keys"
+            );
+            assert_eq!(
+                actual.get(&key).map(InventoryEntry::held),
+                Some(U256::MAX),
+                "the first key must saturate"
+            );
         }
     }
 
