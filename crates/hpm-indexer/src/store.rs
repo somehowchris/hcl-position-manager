@@ -1772,6 +1772,8 @@ pub struct CachedTimestampBracket {
 /// iteration order. Never retain a payload or a row matching only the union.
 pub(crate) struct RouteSeedScan {
     union: std::collections::BTreeSet<[u8; 20]>,
+    common_tokens: std::collections::BTreeSet<[u8; 20]>,
+    common_keys: Vec<[u8; 32]>,
     keys: BTreeMap<std::collections::BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
     generation: Option<(Chain, u64, Arc<()>)>,
     venues_checked: Option<(Chain, Arc<()>, usize)>,
@@ -1780,19 +1782,40 @@ pub(crate) struct RouteSeedScan {
 impl RouteSeedScan {
     pub(crate) fn new(scopes: impl Iterator<Item = std::collections::BTreeSet<Address>>) -> Self {
         let mut union = std::collections::BTreeSet::new();
+        let mut common_tokens = std::collections::BTreeSet::new();
         let mut keys = BTreeMap::new();
         for scope in scopes {
             let tokens: std::collections::BTreeSet<_> =
                 scope.into_iter().map(Address::into_array).collect();
             union.extend(&tokens);
+            // Keep the intersection too. Two common tokens make a seed a
+            // match for every scope, so it needs only one key.
+            if keys.is_empty() {
+                common_tokens.extend(&tokens);
+            } else {
+                common_tokens.retain(|token| tokens.contains(token));
+            }
             keys.insert(tokens, Vec::new());
         }
         Self {
             union,
+            common_tokens,
+            common_keys: Vec::new(),
             keys,
             generation: None,
             venues_checked: None,
         }
+    }
+
+    // Both lists are disjoint and follow redb's lexicographic seed key order.
+    fn merged_keys<'a>(&'a self, keys: &'a [[u8; 32]]) -> impl Iterator<Item = &'a [u8; 32]> {
+        let mut common = self.common_keys.iter().peekable();
+        let mut local = keys.iter().peekable();
+        std::iter::from_fn(move || match (common.peek(), local.peek()) {
+            (Some(a), Some(b)) if a < b => common.next(),
+            (Some(_), None) => common.next(),
+            _ => local.next(),
+        })
     }
 
     fn record(
@@ -1806,17 +1829,26 @@ impl RouteSeedScan {
         {
             return;
         }
-        for (scope, keys) in &mut self.keys {
-            if IndexerStore::archived_seed_touches_pair(&archived.seed, scope) {
-                if *remaining == 0 {
-                    // Dense true hits (e.g. shared hubs) can fan out to every pair.
-                    // Disable reuse for the rest of this route, never truncate a result.
-                    self.keys.clear();
-                    return;
-                }
-                *remaining -= 1;
-                keys.push(key);
+        let mut save = |keys: &mut Vec<_>| {
+            if *remaining == 0 {
+                return false;
             }
+            *remaining -= 1;
+            keys.push(key);
+            true
+        };
+        let fits = if IndexerStore::archived_seed_touches_pair(&archived.seed, &self.common_tokens)
+        {
+            save(&mut self.common_keys)
+        } else {
+            self.keys.iter_mut().all(|(scope, keys)| {
+                !IndexerStore::archived_seed_touches_pair(&archived.seed, scope) || save(keys)
+            })
+        };
+        if !fits {
+            // Disable reuse for the rest of this route, never truncate a result.
+            self.keys.clear();
+            self.common_keys = Vec::new();
         }
     }
 }
@@ -4347,7 +4379,7 @@ impl IndexerStore {
                 })
                 && let Some(keys) = scan.keys.get(&target_bytes)
             {
-                for &key in keys {
+                for &key in scan.merged_keys(keys) {
                     let value = table
                         .get((cid, key))
                         .map_err(|e| {
@@ -4364,6 +4396,7 @@ impl IndexerStore {
                 return Ok(out);
             }
             scan.generation = None;
+            scan.common_keys = Vec::new();
             for keys in scan.keys.values_mut() {
                 *keys = Vec::new();
             }
@@ -6866,6 +6899,52 @@ mod cursor_tests {
     }
 
     #[test]
+    fn shared_route_seed_keys_keep_table_order_across_writes() {
+        use super::{ArchivedPoolSeedPayload, PersistedDiscoveredPool, RouteSeedScan, SyncMutex};
+        use std::collections::BTreeSet;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let [a, b, c, d] = [1, 2, 3, 4].map(Address::repeat_byte);
+        let pool = |i, token: Address| PersistedDiscoveredPool {
+            discovered_block: 99,
+            factory_address: Address::repeat_byte(99).into(),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: Address::repeat_byte(i).into(),
+                token0: a.into(),
+                token1: token.into(),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        // Repeating 129 shared keys across 128 scopes would exceed the key budget.
+        let shared: Vec<_> = (1..=129).map(|i| pool(i, b)).collect();
+        store.upsert_discovered_pools(chain, &shared).unwrap();
+        let hubs = SyncMutex::new(RouteSeedScan::new(
+            (3..=130).map(|i| BTreeSet::from([a, b, Address::repeat_byte(i)])),
+        ));
+        // Add a local hit, then replace a shared key. The second scope reuses
+        // both lists after each write and must match the exact scan order.
+        for (i, count) in [(130, 129), (1, 128)] {
+            store.upsert_discovered_pools(chain, &[pool(i, d)]).unwrap();
+            for third in [c, d] {
+                let targets = BTreeSet::from([a, b, third]);
+                let load = |scan| {
+                    store
+                        .load_discovered_pools_for_tokens(chain, 100, &targets, scan)
+                        .unwrap()
+                };
+                assert_eq!(load(Some(&hubs)), load(None));
+            }
+            let scan = hubs.lock();
+            assert_eq!(scan.keys.len(), 128);
+            assert_eq!(scan.common_keys.len(), count);
+        }
+    }
+
+    #[test]
     fn route_seed_keys_follow_writes_rewinds_and_failed_scans() {
         use super::{
             ArchivedPoolSeedPayload, IndexerError, PersistedDiscoveredPool, RouteSeedScan,
@@ -6943,12 +7022,11 @@ mod cursor_tests {
             .upsert_discovered_pools(chain, &[pool(1, a, b, 99)])
             .unwrap();
         assert_eq!(read(&left).unwrap().len(), 1);
-        // 129 shared pools times 128 scopes exceeds the route key budget.
+        // One disjoint scope keeps the 129 x 128 matches out of the common keys.
         let shared: Vec<_> = (1..=129).map(|i| pool(i, a, b, 99)).collect();
         store.upsert_discovered_pools(chain, &shared).unwrap();
-        let dense = SyncMutex::new(RouteSeedScan::new(
-            (3..=130).map(|i| BTreeSet::from([a, b, Address::repeat_byte(i)])),
-        ));
+        let scopes = || (3..=130).map(|i| BTreeSet::from([a, b, Address::repeat_byte(i)]));
+        let dense = SyncMutex::new(RouteSeedScan::new(scopes().chain([right.clone()])));
         for third in [c, d] {
             let targets = BTreeSet::from([a, b, third]);
             assert_eq!(
