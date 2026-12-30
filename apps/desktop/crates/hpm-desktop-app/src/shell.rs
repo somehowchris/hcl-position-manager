@@ -207,11 +207,6 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
                 .scroller_width(6)
                 .margin(1),
         ))
-        .on_scroll(|viewport| DesktopMessage::MainCanvasScrolled {
-            offset_y_px: viewport.absolute_offset().y,
-            content_height_px: viewport.content_bounds().height,
-            viewport_height_px: viewport.bounds().height,
-        })
         .style(move |t, status| {
             let mut st = scrollable::default(t, status);
             let active = matches!(
@@ -236,6 +231,27 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
             };
             st
         });
+    // Iced scrolls and redraws on its own. Publishing a message also rebuilds the shell,
+    // which only the windowed Strata and Rail Map accessibility trees need here.
+    let watch_scroll = !app.show_onboarding
+        && match sh.route {
+            Route::Strata => {
+                app.snapshot.strata.nodes.len() > crate::store::A11Y_FULL_EMISSION_LIMIT
+            }
+            Route::RailMap => {
+                app.snapshot.rail_map.nodes.len() > crate::store::A11Y_FULL_EMISSION_LIMIT
+            }
+            _ => false,
+        };
+    let main_scroll = if watch_scroll {
+        main_scroll.on_scroll(|viewport| DesktopMessage::MainCanvasScrolled {
+            offset_y_px: viewport.absolute_offset().y,
+            content_height_px: viewport.content_bounds().height,
+            viewport_height_px: viewport.bounds().height,
+        })
+    } else {
+        main_scroll
+    };
     let main_canvas = container(main_scroll)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2281,6 +2297,73 @@ impl<Message> canvas::Program<Message> for InspectorIconProgram {
 mod shell_cache_parity_tests {
     use super::*;
     use hpm_app_core::{StatusTone, TestHarnessConfig};
+
+    #[test]
+    fn main_scroll_publishes_only_for_windowed_accessibility_trees() {
+        use crate::store::A11Y_FULL_EMISSION_LIMIT;
+        use iced_runtime::user_interface::{self, UserInterface};
+
+        crate::headless::ensure_bundled_fonts_loaded();
+        let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            font_sans(),
+            iced::Pixels(14.0),
+        ));
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        app.viewport_width_px = 1280.0;
+        app.viewport_height_px = 480.0;
+        let mut cache = user_interface::Cache::default();
+        for (route, count, publish) in [
+            (Route::Fleet, 0, false),
+            (Route::Strata, A11Y_FULL_EMISSION_LIMIT, false),
+            (Route::Strata, A11Y_FULL_EMISSION_LIMIT + 1, true),
+            (Route::RailMap, A11Y_FULL_EMISSION_LIMIT + 1, true),
+            (Route::RailMap, A11Y_FULL_EMISSION_LIMIT, false),
+        ] {
+            app.snapshot.shell.route = route;
+            if route == Route::Strata {
+                let nodes = &mut app.snapshot.strata.nodes;
+                let first = nodes.first().expect("fixture Strata node").clone();
+                nodes.resize(count, first);
+            } else if route == Route::RailMap {
+                let nodes = &mut app.snapshot.rail_map.nodes;
+                let first = nodes.first().expect("fixture Rail Map node").clone();
+                nodes.resize(count, first);
+            }
+            let mut ui = UserInterface::build(
+                view(&app),
+                Size::new(app.viewport_width_px, app.viewport_height_px),
+                cache,
+                &mut renderer,
+            );
+            let event = iced::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -9.0 },
+            });
+            let mut messages = Vec::new();
+            let (state, statuses) = ui.update(
+                &[event],
+                mouse::Cursor::Available(Point::new(160.0, 134.0)),
+                &mut renderer,
+                &mut iced_runtime::core::clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert!(matches!(
+                state,
+                user_interface::State::Updated {
+                    redraw_request: iced::window::RedrawRequest::NextFrame,
+                    ..
+                }
+            ));
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, DesktopMessage::MainCanvasScrolled { .. })),
+                publish,
+                "{route:?} with {count} nodes"
+            );
+            cache = ui.into_cache();
+        }
+    }
 
     fn assert_palette_matches_cold(app: &HpmDesktopApp, label: &str) {
         let cold = build_palette_entries(app);

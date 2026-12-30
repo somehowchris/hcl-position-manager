@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Seek};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -43,10 +44,18 @@ impl Rgba {
     pub fn from_hex(hex_str: &str) -> Option<Self> {
         let trimmed = hex_str.trim();
         let trimmed = trimmed.strip_prefix('#').unwrap_or(trimmed);
-        let bytes = hex::decode(trimmed).ok()?;
-        match bytes.as_slice() {
-            [r, g, b] => Some(Self::rgb(*r, *g, *b)),
-            [r, g, b, a] => Some(Self::new(*r, *g, *b, *a)),
+        match trimmed.as_bytes() {
+            [r0, r1, g0, g1, b0, b1] => Some(Self::rgb(
+                decode_hex_pair(*r0, *r1)?,
+                decode_hex_pair(*g0, *g1)?,
+                decode_hex_pair(*b0, *b1)?,
+            )),
+            [r0, r1, g0, g1, b0, b1, a0, a1] => Some(Self::new(
+                decode_hex_pair(*r0, *r1)?,
+                decode_hex_pair(*g0, *g1)?,
+                decode_hex_pair(*b0, *b1)?,
+                decode_hex_pair(*a0, *a1)?,
+            )),
             _ => None,
         }
     }
@@ -54,7 +63,16 @@ impl Rgba {
     /// Format as `#RRGGBB` uppercase hex string.
     #[must_use]
     pub fn to_hex(self) -> String {
-        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        let bytes = [
+            b'#',
+            hex_upper_digit(self.r >> 4),
+            hex_upper_digit(self.r),
+            hex_upper_digit(self.g >> 4),
+            hex_upper_digit(self.g),
+            hex_upper_digit(self.b >> 4),
+            hex_upper_digit(self.b),
+        ];
+        String::from_utf8(bytes.to_vec()).unwrap_or_default()
     }
 
     /// Alpha-composite `self` (source) over `dst` using integer rounding.
@@ -83,22 +101,21 @@ impl Rgba {
     /// Compute WCAG 2.2 relative luminance in `[0.0, 1.0]`.
     #[must_use]
     pub fn relative_luminance(self) -> f64 {
-        let lin = |c: u8| -> f64 {
-            let s = f64::from(c) / 255.0;
-            if s <= 0.04045 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        };
+        let lut = srgb_linear_lut();
+        let lin = |c: u8| -> f64 { lut.get(usize::from(c)).copied().unwrap_or(0.0) };
         0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
     }
 
     /// Compute WCAG 2.2 contrast ratio (`[1.0, 21.0]`) between two opaque colors.
     #[must_use]
     pub fn contrast_ratio(self, other: Self) -> f64 {
-        let l1 = self.relative_luminance();
-        let l2 = other.relative_luminance();
+        let lut = srgb_linear_lut();
+        let lum = |c: Self| -> f64 {
+            let lin = |v: u8| -> f64 { lut.get(usize::from(v)).copied().unwrap_or(0.0) };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let l1 = lum(self);
+        let l2 = lum(other);
         let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
     }
@@ -131,25 +148,30 @@ impl PixelRect {
 
     /// Parse `X,Y,W,H` string format used on CLI flags.
     pub fn parse_csv(raw: &str) -> HarnessResult<Self> {
-        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-        if parts.len() != 4 {
+        let mut parts = raw.split(',');
+        let (Some(sx), Some(sy), Some(sw), Some(sh), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(HarnessError::InvalidInput(format!(
                 "expected ignore rectangle 'X,Y,W,H', got '{raw}'"
             )));
-        }
-        let parse_u32 = |idx: usize, label: &str| -> HarnessResult<u32> {
-            let s = parts.get(idx).copied().unwrap_or("");
-            s.parse::<u32>().map_err(|err| {
+        };
+        let parse_u32 = |part: &str, label: &str| -> HarnessResult<u32> {
+            part.trim().parse::<u32>().map_err(|err| {
                 HarnessError::InvalidInput(format!(
                     "invalid {label} in ignore rectangle '{raw}': {err}"
                 ))
             })
         };
         Ok(Self {
-            x: parse_u32(0, "x")?,
-            y: parse_u32(1, "y")?,
-            width: parse_u32(2, "width")?,
-            height: parse_u32(3, "height")?,
+            x: parse_u32(sx, "x")?,
+            y: parse_u32(sy, "y")?,
+            width: parse_u32(sw, "width")?,
+            height: parse_u32(sh, "height")?,
         })
     }
 
@@ -660,7 +682,91 @@ impl RgbaImage {
 
     /// Render legible crisp ASCII text using the built-in 5x7 bitmap font.
     pub fn draw_text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: Rgba) {
+        if color.a == 0 || x >= self.width || y >= self.height || text.is_empty() {
+            return;
+        }
         let s = scale.max(1);
+        let (Some(char_step), Some(glyph_h), Some(row_stride), Ok(width_us), Ok(s_us)) = (
+            6_u32.checked_mul(s),
+            7_u32.checked_mul(s),
+            usize::try_from(self.width)
+                .ok()
+                .and_then(|w| w.checked_mul(4)),
+            usize::try_from(self.width),
+            usize::try_from(s),
+        ) else {
+            self.draw_text_saturating_fallback(x, y, text, s, color);
+            return;
+        };
+        let (Some(y_limit), true, Ok(char_step_us), Ok(cursor_x_us)) = (
+            y.checked_add(glyph_h),
+            self.width.checked_add(char_step).is_some(),
+            usize::try_from(char_step),
+            usize::try_from(x),
+        ) else {
+            self.draw_text_saturating_fallback(x, y, text, s, color);
+            return;
+        };
+
+        let y_end = y_limit.min(self.height);
+        let (Ok(y0_us), Ok(y1_us)) = (usize::try_from(y), usize::try_from(y_end)) else {
+            return;
+        };
+        let (Some(band_start), Some(band_end)) =
+            (y0_us.checked_mul(row_stride), y1_us.checked_mul(row_stride))
+        else {
+            return;
+        };
+        let Some(band) = self.pixels.get_mut(band_start..band_end) else {
+            return;
+        };
+        let layout = BandLayout {
+            row_stride,
+            width: width_us,
+            visible_rows: y1_us.saturating_sub(y0_us),
+        };
+        let opaque_rgba = [color.r, color.g, color.b, 255];
+
+        if color.a == 255 {
+            if s_us == 1 {
+                draw_text_opaque_scale1(band, layout, cursor_x_us, text, opaque_rgba);
+            } else {
+                draw_text_opaque_scaled(
+                    band,
+                    layout,
+                    cursor_x_us,
+                    s_us,
+                    char_step_us,
+                    text,
+                    opaque_rgba,
+                );
+            }
+        } else {
+            let blender = AlphaBlender::new(color);
+            if s_us == 1 {
+                draw_text_alpha_scale1(band, layout, cursor_x_us, text, blender);
+            } else {
+                draw_text_alpha_scaled(
+                    band,
+                    layout,
+                    cursor_x_us,
+                    s_us,
+                    char_step_us,
+                    text,
+                    blender,
+                );
+            }
+        }
+    }
+
+    fn draw_text_saturating_fallback(
+        &mut self,
+        x: u32,
+        y: u32,
+        text: &str,
+        scale: u32,
+        color: Rgba,
+    ) {
         let mut cursor_x = x;
         for ch in text.chars() {
             let glyph = glyph_5x7(ch);
@@ -673,17 +779,17 @@ impl RgbaImage {
                     if (row_bits & mask) != 0 {
                         self.fill_rect(
                             PixelRect::new(
-                                cursor_x.saturating_add(col.saturating_mul(s)),
-                                y.saturating_add(ry.saturating_mul(s)),
-                                s,
-                                s,
+                                cursor_x.saturating_add(col.saturating_mul(scale)),
+                                y.saturating_add(ry.saturating_mul(scale)),
+                                scale,
+                                scale,
                             ),
                             color,
                         );
                     }
                 }
             }
-            cursor_x = cursor_x.saturating_add(6_u32.saturating_mul(s));
+            cursor_x = cursor_x.saturating_add(6_u32.saturating_mul(scale));
         }
     }
 
@@ -720,33 +826,42 @@ impl RgbaImage {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-        let frame_bytes = buf
-            .get(..info.buffer_size())
-            .ok_or_else(|| HarnessError::PngDecode {
+        let frame_len = info.buffer_size();
+        if frame_len > buf.len() {
+            return Err(HarnessError::PngDecode {
                 path: path.to_path_buf(),
                 message: "truncated PNG frame buffer".to_owned(),
-            })?;
+            });
+        }
 
         let pixels = match info.color_type {
-            ColorType::Rgba => frame_bytes.to_vec(),
+            ColorType::Rgba => {
+                buf.truncate(frame_len);
+                buf
+            }
             ColorType::Rgb => {
-                let mut out = Vec::with_capacity((frame_bytes.len() / 3) * 4);
-                for &[r, g, b] in frame_bytes.as_chunks::<3>().0 {
-                    out.extend_from_slice(&[r, g, b, 255]);
+                let frame_bytes = buf.get(..frame_len).unwrap_or(&[]);
+                let chunks = frame_bytes.as_chunks::<3>().0;
+                let mut out = vec![0_u8; chunks.len().saturating_mul(4)];
+                for (dst, &[r, g, b]) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+                    *dst = [r, g, b, 255];
                 }
                 out
             }
             ColorType::GrayscaleAlpha => {
-                let mut out = Vec::with_capacity((frame_bytes.len() / 2) * 4);
-                for &[l, a] in frame_bytes.as_chunks::<2>().0 {
-                    out.extend_from_slice(&[l, l, l, a]);
+                let frame_bytes = buf.get(..frame_len).unwrap_or(&[]);
+                let chunks = frame_bytes.as_chunks::<2>().0;
+                let mut out = vec![0_u8; chunks.len().saturating_mul(4)];
+                for (dst, &[l, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+                    *dst = [l, l, l, a];
                 }
                 out
             }
             ColorType::Grayscale => {
-                let mut out = Vec::with_capacity(frame_bytes.len() * 4);
-                for &l in frame_bytes {
-                    out.extend_from_slice(&[l, l, l, 255]);
+                let frame_bytes = buf.get(..frame_len).unwrap_or(&[]);
+                let mut out = vec![0_u8; frame_bytes.len().saturating_mul(4)];
+                for (dst, &l) in out.as_chunks_mut::<4>().0.iter_mut().zip(frame_bytes) {
+                    *dst = [l, l, l, 255];
                 }
                 out
             }
@@ -833,6 +948,326 @@ impl RgbaImage {
             .checked_mul(usize::try_from(self.width).ok()?)?;
         let px = row.checked_add(usize::try_from(x).ok()?)?;
         px.checked_mul(4)
+    }
+}
+
+static SRGB_LINEAR_LUT: OnceLock<[f64; 256]> = OnceLock::new();
+
+#[inline]
+fn srgb_linear_lut() -> &'static [f64; 256] {
+    SRGB_LINEAR_LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = u8::try_from(i).unwrap_or(255);
+            let s = f64::from(c) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0xFF,
+    }
+}
+
+#[inline]
+const fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    let h = hex_nibble(hi);
+    let l = hex_nibble(lo);
+    if ((h | l) & 0xF0) != 0 {
+        None
+    } else {
+        Some((h << 4) | l)
+    }
+}
+
+#[inline]
+const fn hex_upper_digit(nibble: u8) -> u8 {
+    let d = nibble & 0x0F;
+    if d < 10 { b'0' + d } else { b'A' + (d - 10) }
+}
+
+#[derive(Clone, Copy)]
+struct BandLayout {
+    row_stride: usize,
+    width: usize,
+    visible_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RowRuns {
+    count: u8,
+    runs: [(u8, u8); 3],
+}
+
+const fn slice_set<T: Copy>(slice: &mut [T], idx: usize, val: T) {
+    if idx < slice.len() {
+        let (_, tail) = slice.split_at_mut(idx);
+        if let Some(slot) = tail.first_mut() {
+            *slot = val;
+        }
+    }
+}
+
+const fn compute_row_runs(mask: u8) -> RowRuns {
+    let mut runs = [(0_u8, 0_u8); 3];
+    let mut count = 0_usize;
+    let mut col = 0_u8;
+    while col < 5 {
+        let bit = 1_u8 << (4 - col);
+        if (mask & bit) != 0 {
+            let start = col;
+            while col < 5 && (mask & (1_u8 << (4 - col))) != 0 {
+                col += 1;
+            }
+            slice_set(&mut runs, count, (start, col));
+            count += 1;
+        } else {
+            col += 1;
+        }
+    }
+    let [count_u8, ..] = count.to_le_bytes();
+    RowRuns {
+        count: count_u8,
+        runs,
+    }
+}
+
+const fn build_glyph_row_runs() -> [RowRuns; 32] {
+    let mut table = [RowRuns {
+        count: 0,
+        runs: [(0, 0); 3],
+    }; 32];
+    let mut idx = 0_usize;
+    while idx < 32 {
+        let [mask, ..] = idx.to_le_bytes();
+        slice_set(&mut table, idx, compute_row_runs(mask));
+        idx += 1;
+    }
+    table
+}
+
+static GLYPH_ROW_RUNS: [RowRuns; 32] = build_glyph_row_runs();
+
+fn draw_text_opaque_scale1(
+    band: &mut [u8],
+    layout: BandLayout,
+    start_x: usize,
+    text: &str,
+    rgba: [u8; 4],
+) {
+    let rows_to_draw = layout.visible_rows.min(7);
+    let mut gx = start_x;
+    for ch in text.chars() {
+        if gx >= layout.width {
+            break;
+        }
+        let glyph = glyph_5x7(ch);
+        let gx_end = gx.saturating_add(5);
+        for (glyph_row, row_bytes) in band
+            .chunks_exact_mut(layout.row_stride)
+            .take(rows_to_draw)
+            .enumerate()
+        {
+            let bits = glyph.get(glyph_row).copied().unwrap_or(0) & 0x1F;
+            if bits == 0 {
+                continue;
+            }
+            let row_px = row_bytes.as_chunks_mut::<4>().0;
+            if let Some([p0, p1, p2, p3, p4]) = row_px.get_mut(gx..gx_end) {
+                if (bits & 0x10) != 0 {
+                    *p0 = rgba;
+                }
+                if (bits & 0x08) != 0 {
+                    *p1 = rgba;
+                }
+                if (bits & 0x04) != 0 {
+                    *p2 = rgba;
+                }
+                if (bits & 0x02) != 0 {
+                    *p3 = rgba;
+                }
+                if (bits & 0x01) != 0 {
+                    *p4 = rgba;
+                }
+            } else if let Some(dst) = row_px.get_mut(gx..) {
+                for (col, px) in dst.iter_mut().take(5).enumerate() {
+                    if (bits & (0x10_u8 >> col)) != 0 {
+                        *px = rgba;
+                    }
+                }
+            }
+        }
+        gx = gx.saturating_add(6);
+    }
+}
+
+fn draw_text_alpha_scale1(
+    band: &mut [u8],
+    layout: BandLayout,
+    start_x: usize,
+    text: &str,
+    blender: AlphaBlender,
+) {
+    let rows_to_draw = layout.visible_rows.min(7);
+    let mut gx = start_x;
+    for ch in text.chars() {
+        if gx >= layout.width {
+            break;
+        }
+        let glyph = glyph_5x7(ch);
+        let gx_end = gx.saturating_add(5);
+        for (glyph_row, row_bytes) in band
+            .chunks_exact_mut(layout.row_stride)
+            .take(rows_to_draw)
+            .enumerate()
+        {
+            let bits = glyph.get(glyph_row).copied().unwrap_or(0) & 0x1F;
+            if bits == 0 {
+                continue;
+            }
+            let row_px = row_bytes.as_chunks_mut::<4>().0;
+            if let Some([p0, p1, p2, p3, p4]) = row_px.get_mut(gx..gx_end) {
+                if (bits & 0x10) != 0 {
+                    blender.blend_one(p0);
+                }
+                if (bits & 0x08) != 0 {
+                    blender.blend_one(p1);
+                }
+                if (bits & 0x04) != 0 {
+                    blender.blend_one(p2);
+                }
+                if (bits & 0x02) != 0 {
+                    blender.blend_one(p3);
+                }
+                if (bits & 0x01) != 0 {
+                    blender.blend_one(p4);
+                }
+            } else if let Some(dst) = row_px.get_mut(gx..) {
+                for (col, px) in dst.iter_mut().take(5).enumerate() {
+                    if (bits & (0x10_u8 >> col)) != 0 {
+                        blender.blend_one(px);
+                    }
+                }
+            }
+        }
+        gx = gx.saturating_add(6);
+    }
+}
+
+fn draw_text_opaque_scaled(
+    band: &mut [u8],
+    layout: BandLayout,
+    start_x: usize,
+    scale: usize,
+    char_step: usize,
+    text: &str,
+    rgba: [u8; 4],
+) {
+    let mut gx = start_x;
+    for ch in text.chars() {
+        if gx >= layout.width {
+            break;
+        }
+        let glyph = glyph_5x7(ch);
+        for (glyph_row, &raw_bits) in glyph.iter().enumerate() {
+            let bits = raw_bits & 0x1F;
+            if bits == 0 {
+                continue;
+            }
+            let rel_y0 = glyph_row.saturating_mul(scale);
+            if rel_y0 >= layout.visible_rows {
+                break;
+            }
+            let rel_y1 = rel_y0.saturating_add(scale).min(layout.visible_rows);
+            let Some(sub_band) = band.get_mut(
+                rel_y0.saturating_mul(layout.row_stride)..rel_y1.saturating_mul(layout.row_stride),
+            ) else {
+                break;
+            };
+            let Some(row_runs) = GLYPH_ROW_RUNS.get(usize::from(bits)) else {
+                continue;
+            };
+            if let Some(runs) = row_runs.runs.get(..usize::from(row_runs.count)) {
+                for row_bytes in sub_band.chunks_exact_mut(layout.row_stride) {
+                    let row_px = row_bytes.as_chunks_mut::<4>().0;
+                    for &(c0, c1) in runs {
+                        let px0 = gx.saturating_add(usize::from(c0).saturating_mul(scale));
+                        let px1 = gx
+                            .saturating_add(usize::from(c1).saturating_mul(scale))
+                            .min(layout.width);
+                        if px0 < px1
+                            && let Some(span) = row_px.get_mut(px0..px1)
+                        {
+                            span.fill(rgba);
+                        }
+                    }
+                }
+            }
+        }
+        gx = gx.saturating_add(char_step);
+    }
+}
+
+fn draw_text_alpha_scaled(
+    band: &mut [u8],
+    layout: BandLayout,
+    start_x: usize,
+    scale: usize,
+    char_step: usize,
+    text: &str,
+    blender: AlphaBlender,
+) {
+    let mut gx = start_x;
+    for ch in text.chars() {
+        if gx >= layout.width {
+            break;
+        }
+        let glyph = glyph_5x7(ch);
+        for (glyph_row, &raw_bits) in glyph.iter().enumerate() {
+            let bits = raw_bits & 0x1F;
+            if bits == 0 {
+                continue;
+            }
+            let rel_y0 = glyph_row.saturating_mul(scale);
+            if rel_y0 >= layout.visible_rows {
+                break;
+            }
+            let rel_y1 = rel_y0.saturating_add(scale).min(layout.visible_rows);
+            let Some(sub_band) = band.get_mut(
+                rel_y0.saturating_mul(layout.row_stride)..rel_y1.saturating_mul(layout.row_stride),
+            ) else {
+                break;
+            };
+            let Some(row_runs) = GLYPH_ROW_RUNS.get(usize::from(bits)) else {
+                continue;
+            };
+            if let Some(runs) = row_runs.runs.get(..usize::from(row_runs.count)) {
+                for row_bytes in sub_band.chunks_exact_mut(layout.row_stride) {
+                    let row_px = row_bytes.as_chunks_mut::<4>().0;
+                    for &(c0, c1) in runs {
+                        let px0 = gx.saturating_add(usize::from(c0).saturating_mul(scale));
+                        let px1 = gx
+                            .saturating_add(usize::from(c1).saturating_mul(scale))
+                            .min(layout.width);
+                        if px0 < px1
+                            && let Some(span) = row_px.get_mut(px0..px1)
+                        {
+                            blender.blend_span(span);
+                        }
+                    }
+                }
+            }
+        }
+        gx = gx.saturating_add(char_step);
     }
 }
 
@@ -955,65 +1390,95 @@ pub fn unit_f64_to_u8(val: f64) -> u8 {
     lo
 }
 
+const GLYPH_MINUS: [u8; 7] = [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00];
+const GLYPH_FALLBACK: [u8; 7] = [0x00, 0x0E, 0x0A, 0x0A, 0x0A, 0x0E, 0x00];
+
+const fn glyph_5x7_ascii(byte: u8) -> [u8; 7] {
+    match byte.to_ascii_uppercase() {
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b'-' => GLYPH_MINUS,
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        b'%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        b'&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        b'>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => GLYPH_FALLBACK,
+    }
+}
+
+const fn build_ascii_glyphs() -> [[u8; 7]; 128] {
+    let mut table = [GLYPH_FALLBACK; 128];
+    let mut idx = 0_usize;
+    while idx < 128 {
+        let [byte, ..] = idx.to_le_bytes();
+        slice_set(&mut table, idx, glyph_5x7_ascii(byte));
+        idx += 1;
+    }
+    table
+}
+
+static ASCII_GLYPHS: [[u8; 7]; 128] = build_ascii_glyphs();
+
 /// Minimal crisp 5x7 monochrome pixel font for uppercase/lowercase/digits/punctuation.
-const fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        '-' | '\u{2212}' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        _ => [0x00, 0x0E, 0x0A, 0x0A, 0x0A, 0x0E, 0x00],
+#[inline]
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    let code = u32::from(ch);
+    if let Ok(idx) = usize::try_from(code)
+        && let Some(glyph) = ASCII_GLYPHS.get(idx)
+    {
+        *glyph
+    } else if code == 0x2212 {
+        GLYPH_MINUS
+    } else {
+        GLYPH_FALLBACK
     }
 }
 
@@ -1310,5 +1775,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn srgb_luminance_lut_is_bit_exact_and_contrast_symmetric() {
+        for c in 0_u8..=255_u8 {
+            let s = f64::from(c) / 255.0;
+            let expected_lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let rgb = Rgba::rgb(c, c.wrapping_mul(3), c.wrapping_add(73));
+            let s_g = f64::from(rgb.g) / 255.0;
+            let lin_g = if s_g <= 0.04045 {
+                s_g / 12.92
+            } else {
+                ((s_g + 0.055) / 1.055).powf(2.4)
+            };
+            let s_b = f64::from(rgb.b) / 255.0;
+            let lin_b = if s_b <= 0.04045 {
+                s_b / 12.92
+            } else {
+                ((s_b + 0.055) / 1.055).powf(2.4)
+            };
+            let expected = 0.2126 * expected_lin + 0.7152 * lin_g + 0.0722 * lin_b;
+            assert_eq!(
+                rgb.relative_luminance().to_bits(),
+                expected.to_bits(),
+                "bit mismatch at channel={c}"
+            );
+        }
+        let a = Rgba::rgb(24, 32, 46);
+        let b = Rgba::rgb(245, 240, 232);
+        assert_eq!(
+            a.contrast_ratio(b).to_bits(),
+            b.contrast_ratio(a).to_bits(),
+            "contrast ratio must be symmetric"
+        );
+    }
+
+    #[test]
+    fn hex_and_csv_parsers_match_reference_behavior() {
+        assert_eq!(Rgba::from_hex("#1a2B3c"), Some(Rgba::rgb(0x1A, 0x2B, 0x3C)));
+        assert_eq!(
+            Rgba::from_hex("  #00ff7f80  "),
+            Some(Rgba::new(0x00, 0xFF, 0x7F, 0x80))
+        );
+        assert_eq!(
+            Rgba::from_hex("deadbeef"),
+            Some(Rgba::new(0xDE, 0xAD, 0xBE, 0xEF))
+        );
+        assert_eq!(Rgba::from_hex("12345"), None);
+        assert_eq!(Rgba::from_hex("#1234567890"), None);
+        assert_eq!(Rgba::from_hex("#GGGGGG"), None);
+        assert_eq!(Rgba::rgb(0x0A, 0xBC, 0x05).to_hex(), "#0ABC05");
+
+        let rect = PixelRect::parse_csv(" 12 , 34 , 56 , 78 ").expect("valid csv");
+        assert_eq!(rect, PixelRect::new(12, 34, 56, 78));
+        assert!(PixelRect::parse_csv("1,2,3").is_err());
+        assert!(PixelRect::parse_csv("1,2,3,4,5").is_err());
+        assert!(PixelRect::parse_csv("1,bad,3,4").is_err());
+    }
+
+    #[test]
+    fn draw_text_matches_fill_rect_reference_across_scales_alpha_and_clipping() {
+        let mut fast = RgbaImage::new_filled(97, 61, Rgba::new(240, 236, 228, 190)).expect("alloc");
+        let mut slow = fast.clone();
+        let minus = char::from_u32(0x2212).unwrap_or('-');
+        let sample = format!("Abc 0123456789 {minus}+/%$()|=!?&><_@");
+        let cases = [
+            (2_u32, 3_u32, sample.as_str(), 0_u32, Rgba::rgb(24, 32, 46)),
+            (4, 12, "Scale 1 Alpha", 1, Rgba::new(190, 48, 56, 155)),
+            (5, 22, "Scale 2 Opaque", 2, Rgba::rgb(18, 92, 74)),
+            (72, 24, "RIGHT CLIP!", 2, Rgba::new(32, 72, 140, 170)),
+            (6, 52, "BOTTOM CLIP", 3, Rgba::rgb(90, 40, 120)),
+            (0, 0, "ZERO ALPHA", 2, Rgba::new(255, 0, 0, 0)),
+            (100, 10, "OFFSCREEN X", 2, Rgba::rgb(255, 0, 0)),
+            (10, 61, "OFFSCREEN Y", 2, Rgba::rgb(255, 0, 0)),
+            (2, 2, "O", u32::MAX, Rgba::new(50, 90, 130, 110)),
+        ];
+        for (x, y, text, scale, color) in cases {
+            fast.draw_text(x, y, text, scale, color);
+            slow.draw_text_saturating_fallback(x, y, text, scale.max(1), color);
+            assert_eq!(
+                fast.as_bytes(),
+                slow.as_bytes(),
+                "draw_text mismatch for ({x},{y}) scale={scale} color={color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn png_decode_roundtrip_preserves_rgba_and_rgb_pixels() {
+        use png::{BitDepth, ColorType, Encoder};
+
+        let mut img = RgbaImage::new_filled(19, 13, Rgba::new(17, 42, 99, 200)).expect("alloc");
+        img.draw_text(2, 2, "HI!", 1, Rgba::rgb(250, 240, 230));
+        let encoded = img.encode_png_bytes().expect("encode rgba");
+        let decoded = RgbaImage::decode_png_bytes(&encoded, std::path::Path::new("roundtrip.png"))
+            .expect("decode rgba");
+        assert_eq!(decoded, img);
+
+        // Also exercise ColorType::Rgb expansion path.
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = Encoder::new(&mut rgb_png, 2, 1);
+            enc.set_color(ColorType::Rgb);
+            enc.set_depth(BitDepth::Eight);
+            let mut writer = enc.write_header().expect("header");
+            writer
+                .write_image_data(&[10, 20, 30, 40, 50, 60])
+                .expect("data");
+        }
+        let dec_rgb = RgbaImage::decode_png_bytes(&rgb_png, std::path::Path::new("rgb.png"))
+            .expect("decode rgb");
+        assert_eq!(
+            dec_rgb.as_bytes(),
+            &[10, 20, 30, 255, 40, 50, 60, 255],
+            "RGB PNG expansion must preserve channels and set alpha=255"
+        );
     }
 }

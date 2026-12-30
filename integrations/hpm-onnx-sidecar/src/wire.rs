@@ -4,7 +4,11 @@
 //! contract shared between `crates/hpm-exex-core` (`SPEC-14` / `SPEC-15`) and the isolated
 //! `integrations/hpm-onnx-sidecar` daemon.
 
+use std::mem::MaybeUninit;
+
 use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::Serializer;
+use rkyv::ser::allocator::SubAllocator;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -125,6 +129,200 @@ pub const TIER_B_ARCHIVED_LEN: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA
 
 /// Exact archived byte size of [`OnnxVerdict`] (`60` bytes).
 pub const ONNX_VERDICT_ARCHIVED_LEN: usize = 60;
+
+/// Exact archived byte size of an `rkyv` `ArchivedVec` root header (`i32_le` relpos + `u32_le` len).
+pub(crate) const ARCHIVED_VEC_HEADER_LEN: usize = 8;
+
+/// Byte length of [`TierAInferenceRequest::calldata_tokens`] in archived little-endian form.
+const TIER_A_CALLDATA_BYTES: usize = TIER_A_CALLDATA_LEN * 2;
+
+/// Byte length of [`TierAInferenceRequest::target_code_tokens`] in archived little-endian form.
+const TIER_A_CODE_BYTES: usize = TIER_A_CODE_LEN * 2;
+
+/// Byte length of one [`TierBInferenceRequest::frame_calldata_tokens`] row.
+const TIER_B_FRAME_CALLDATA_BYTES: usize = TIER_B_FRAME_CALLDATA_LEN * 2;
+
+/// Total byte length of [`TierBInferenceRequest::frame_calldata_tokens`].
+const TIER_B_ALL_CALLDATA_BYTES: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA_BYTES;
+
+/// Byte length of one [`TierBInferenceRequest::frame_meta`] row.
+const TIER_B_FRAME_META_BYTES: usize = TIER_B_FRAME_META_LEN * 4;
+
+/// Total byte length of [`TierBInferenceRequest::frame_meta`].
+const TIER_B_ALL_META_BYTES: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_META_BYTES;
+
+// Compile-time layout proofs locking our zero-realloc direct little-endian `rkyv` encoders
+// 1:1 with the `rkyv 0.8.18` `#[derive(Archive)]` struct layouts. Any field reorder, size
+// change, or alignment shift causes a compile-time failure.
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<rkyv::rend::u16_le>() == 2, "u16_le must be 2 B");
+    assert!(size_of::<rkyv::rend::i32_le>() == 4, "i32_le must be 4 B");
+
+    assert!(
+        size_of::<ArchivedTierAInferenceRequest>() == TIER_A_ARCHIVED_LEN,
+        "ArchivedTierAInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierAInferenceRequest>() == 4,
+        "ArchivedTierAInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, calldata_tokens) == 0,
+        "ArchivedTierAInferenceRequest::calldata_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, target_code_tokens) == TIER_A_CALLDATA_BYTES,
+        "ArchivedTierAInferenceRequest::target_code_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, tier_a_meta)
+            == TIER_A_CALLDATA_BYTES + TIER_A_CODE_BYTES,
+        "ArchivedTierAInferenceRequest::tier_a_meta offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedTierBInferenceRequest>() == TIER_B_ARCHIVED_LEN,
+        "ArchivedTierBInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierBInferenceRequest>() == 4,
+        "ArchivedTierBInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, frame_calldata_tokens) == 0,
+        "ArchivedTierBInferenceRequest::frame_calldata_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, frame_meta) == TIER_B_ALL_CALLDATA_BYTES,
+        "ArchivedTierBInferenceRequest::frame_meta offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, state_diff_features)
+            == TIER_B_ALL_CALLDATA_BYTES + TIER_B_ALL_META_BYTES,
+        "ArchivedTierBInferenceRequest::state_diff_features offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedOnnxVerdict>() == ONNX_VERDICT_ARCHIVED_LEN,
+        "ArchivedOnnxVerdict size drift"
+    );
+    assert!(
+        size_of::<ArchivedTierABatchInferenceRequest>() == ARCHIVED_VEC_HEADER_LEN,
+        "ArchivedTierABatchInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierABatchInferenceRequest>() == 4,
+        "ArchivedTierABatchInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierABatchInferenceRequest, requests) == 0,
+        "ArchivedTierABatchInferenceRequest::requests offset drift"
+    );
+    assert!(
+        size_of::<ArchivedTierABatchVerdictResponse>() == ARCHIVED_VEC_HEADER_LEN,
+        "ArchivedTierABatchVerdictResponse size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierABatchVerdictResponse>() == 4,
+        "ArchivedTierABatchVerdictResponse align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierABatchVerdictResponse, verdicts) == 0,
+        "ArchivedTierABatchVerdictResponse::verdicts offset drift"
+    );
+};
+
+#[inline]
+fn write_u16_slice_le(dst: &mut [u8], src: &[u16]) {
+    let (chunks, _) = dst.as_chunks_mut::<2>();
+    for (slot, &val) in chunks.iter_mut().zip(src.iter()) {
+        *slot = val.to_le_bytes();
+    }
+}
+
+#[inline]
+fn write_i32_slice_le(dst: &mut [u8], src: &[i32]) {
+    let (chunks, _) = dst.as_chunks_mut::<4>();
+    for (slot, &val) in chunks.iter_mut().zip(src.iter()) {
+        *slot = val.to_le_bytes();
+    }
+}
+
+/// Streams a `u16` slice in archived little-endian layout through a 512-byte L1-hot stack chunk,
+/// avoiding both `rkyv` `Arena`/`Share` heap overhead and redundant zero-fill passes.
+#[inline]
+fn emit_u16_slice_le(src: &[u16], mut emit: impl FnMut(&[u8])) {
+    const CHUNK_ELEMS: usize = 256;
+    const CHUNK_BYTES: usize = CHUNK_ELEMS * 2;
+    let mut buf = [0u8; CHUNK_BYTES];
+    let (full_chunks, rem) = src.as_chunks::<CHUNK_ELEMS>();
+    for chunk in full_chunks {
+        write_u16_slice_le(&mut buf, chunk);
+        emit(&buf);
+    }
+    if !rem.is_empty() {
+        let byte_len = rem.len().saturating_mul(2);
+        if let Some(dst) = buf.get_mut(..byte_len) {
+            write_u16_slice_le(dst, rem);
+            emit(dst);
+        }
+    }
+}
+
+#[inline]
+fn emit_i32_slice_le(src: &[i32], mut emit: impl FnMut(&[u8])) {
+    const CHUNK_ELEMS: usize = 64;
+    const CHUNK_BYTES: usize = CHUNK_ELEMS * 4;
+    let mut buf = [0u8; CHUNK_BYTES];
+    let (full_chunks, rem) = src.as_chunks::<CHUNK_ELEMS>();
+    for chunk in full_chunks {
+        write_i32_slice_le(&mut buf, chunk);
+        emit(&buf);
+    }
+    if !rem.is_empty() {
+        let byte_len = rem.len().saturating_mul(4);
+        if let Some(dst) = buf.get_mut(..byte_len) {
+            write_i32_slice_le(dst, rem);
+            emit(dst);
+        }
+    }
+}
+
+#[inline]
+fn emit_tier_a_rkyv(req: &TierAInferenceRequest, mut emit: impl FnMut(&[u8])) {
+    emit_u16_slice_le(&req.calldata_tokens, &mut emit);
+    emit_u16_slice_le(&req.target_code_tokens, &mut emit);
+    emit_i32_slice_le(&req.tier_a_meta, &mut emit);
+}
+
+#[inline]
+fn emit_tier_b_rkyv(req: &TierBInferenceRequest, mut emit: impl FnMut(&[u8])) {
+    emit_u16_slice_le(req.frame_calldata_tokens.as_flattened(), &mut emit);
+    emit_i32_slice_le(req.frame_meta.as_flattened(), &mut emit);
+    emit_i32_slice_le(&req.state_diff_features, &mut emit);
+}
+
+#[inline]
+fn write_tier_a_into_slice(dst: &mut [u8], req: &TierAInferenceRequest) {
+    if let Some((cd_dst, rest)) = dst.split_at_mut_checked(TIER_A_CALLDATA_BYTES)
+        && let Some((tc_dst, meta_dst)) = rest.split_at_mut_checked(TIER_A_CODE_BYTES)
+    {
+        write_u16_slice_le(cd_dst, &req.calldata_tokens);
+        write_u16_slice_le(tc_dst, &req.target_code_tokens);
+        write_i32_slice_le(meta_dst, &req.tier_a_meta);
+    }
+}
+
+#[inline]
+fn archived_vec_bounds(count: usize, item_len: usize) -> Option<(usize, usize, i32, u32)> {
+    let payload_bytes = count.checked_mul(item_len)?;
+    let total_bytes = payload_bytes.checked_add(ARCHIVED_VEC_HEADER_LEN)?;
+    let rel_pos = i32::try_from(payload_bytes).ok()?.checked_neg()?;
+    let len_u32 = u32::try_from(count).ok()?;
+    Some((payload_bytes, total_bytes, rel_pos, len_u32))
+}
 
 const fn u8_to_usize_const(b: u8) -> usize {
     let mut out: usize = 0;
@@ -752,6 +950,66 @@ pub async fn write_hpmx_frame_with_buf<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Encodes an `HPMX` payload directly into `write_buf` after the 16-byte header slot, stamps
+/// the CRC32C header in place, and writes the entire frame in a single `write_all` syscall
+/// (zero intermediate payload allocation and zero redundant payload `memcpy`).
+pub(crate) async fn write_hpmx_frame_encoded_with_buf<W, F>(
+    writer: &mut W,
+    write_buf: &mut Vec<u8>,
+    lane_id: u8,
+    flags: u8,
+    expected_payload_len: usize,
+    encode_payload: F,
+) -> Result<(), SidecarError>
+where
+    W: AsyncWrite + Unpin,
+    F: FnOnce(&mut Vec<u8>) -> Result<(), SidecarError>,
+{
+    let expected_u32 = u32::try_from(expected_payload_len)
+        .map_err(|_| SidecarError::Framing("payload exceeds u32::MAX".to_owned()))?;
+    if expected_u32 == 0 || expected_u32 > MAX_ONNX_FRAME_BYTES {
+        return Err(SidecarError::Framing(format!(
+            "invalid outbound payload_len {expected_u32}"
+        )));
+    }
+
+    let total_len = HPMX_HEADER_LEN.saturating_add(expected_payload_len);
+    write_buf.clear();
+    if write_buf.capacity() < total_len {
+        write_buf.reserve(total_len);
+    }
+    write_buf.extend_from_slice(&[0u8; HPMX_HEADER_LEN]);
+    encode_payload(write_buf)?;
+
+    let actual_payload_len = write_buf.len().saturating_sub(HPMX_HEADER_LEN);
+    let payload_len = u32::try_from(actual_payload_len)
+        .map_err(|_| SidecarError::Framing("payload exceeds u32::MAX".to_owned()))?;
+    if payload_len == 0 || payload_len > MAX_ONNX_FRAME_BYTES {
+        return Err(SidecarError::Framing(format!(
+            "invalid outbound payload_len {payload_len}"
+        )));
+    }
+
+    let payload_crc = write_buf
+        .get(HPMX_HEADER_LEN..)
+        .map(crc32c)
+        .ok_or_else(|| SidecarError::Framing("encoded frame shorter than header".to_owned()))?;
+    let header_bytes = HpmxHeader {
+        wire_ver: HPMX_WIRE_VERSION,
+        lane_id,
+        flags,
+        payload_len,
+        crc32c: payload_crc,
+    }
+    .encode();
+    if let Some(hdr_dst) = write_buf.get_mut(..HPMX_HEADER_LEN) {
+        hdr_dst.copy_from_slice(&header_bytes);
+    }
+    writer.write_all(write_buf.as_slice()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 /// Encodes and writes one complete `HPMX` frame (`header || payload`) in a single coalesced
 /// `write_all` syscall and flushes `writer`.
 ///
@@ -836,8 +1094,15 @@ impl TierAInferenceRequest {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierA: {err}")))
+        let mut out = AlignedVec::<16>::with_capacity(TIER_A_ARCHIVED_LEN);
+        emit_tier_a_rkyv(self, |chunk| out.extend_from_slice(chunk));
+        Ok(out)
+    }
+
+    /// Appends this request's exact `rkyv 0.8.18` archived bytes directly into `dst`.
+    #[inline]
+    pub(crate) fn extend_rkyv_into(&self, dst: &mut Vec<u8>) {
+        emit_tier_a_rkyv(self, |chunk| dst.extend_from_slice(chunk));
     }
 }
 
@@ -870,8 +1135,15 @@ impl TierBInferenceRequest {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierB: {err}")))
+        let mut out = AlignedVec::<16>::with_capacity(TIER_B_ARCHIVED_LEN);
+        emit_tier_b_rkyv(self, |chunk| out.extend_from_slice(chunk));
+        Ok(out)
+    }
+
+    /// Appends this request's exact `rkyv 0.8.18` archived bytes directly into `dst`.
+    #[inline]
+    pub(crate) fn extend_rkyv_into(&self, dst: &mut Vec<u8>) {
+        emit_tier_b_rkyv(self, |chunk| dst.extend_from_slice(chunk));
     }
 }
 
@@ -924,8 +1196,14 @@ impl OnnxVerdict {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize OnnxVerdict: {err}")))
+        let mut serializer = Serializer::new(
+            AlignedVec::<16>::with_capacity(ONNX_VERDICT_ARCHIVED_LEN),
+            (),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize OnnxVerdict: {err}")))?;
+        Ok(serializer.into_writer())
     }
 }
 
@@ -969,8 +1247,13 @@ impl SidecarErrorResponse {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize SidecarError: {err}")))
+        let cap = size_of::<ArchivedSidecarErrorResponse>()
+            .saturating_add(self.message.len())
+            .saturating_add(16);
+        let mut serializer = Serializer::new(AlignedVec::<16>::with_capacity(cap), (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize SidecarError: {err}")))?;
+        Ok(serializer.into_writer())
     }
 }
 
@@ -1140,8 +1423,55 @@ impl TierABatchInferenceRequest {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatch: {err}")))
+        let Some((_payload_bytes, total_bytes, _rel_pos, _len_u32)) =
+            archived_vec_bounds(self.requests.len(), TIER_A_ARCHIVED_LEN)
+        else {
+            return rkyv::to_bytes::<RkyvError>(self)
+                .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatch: {err}")));
+        };
+        let mut scratch: [MaybeUninit<u8>; 0] = [];
+        let mut serializer = Serializer::new(
+            AlignedVec::<16>::with_capacity(total_bytes),
+            SubAllocator::new(&mut scratch),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatch: {err}")))?;
+        Ok(serializer.into_writer())
+    }
+
+    /// Returns the exact archived byte length of this batch when representable as a 32-bit
+    /// `ArchivedVec`.
+    #[inline]
+    pub(crate) fn rkyv_encoded_len(&self) -> Option<usize> {
+        archived_vec_bounds(self.requests.len(), TIER_A_ARCHIVED_LEN).map(|(_, total, _, _)| total)
+    }
+
+    /// Appends this batched request's exact `rkyv 0.8.18` archived bytes directly into `dst`.
+    pub(crate) fn extend_rkyv_into(&self, dst: &mut Vec<u8>) -> Result<(), SidecarError> {
+        let Some((payload_bytes, total_bytes, rel_pos, len_u32)) =
+            archived_vec_bounds(self.requests.len(), TIER_A_ARCHIVED_LEN)
+        else {
+            let fallback = self.to_rkyv_bytes()?;
+            dst.extend_from_slice(fallback.as_slice());
+            return Ok(());
+        };
+        let start = dst.len();
+        let new_len = start.saturating_add(total_bytes);
+        dst.resize(new_len, 0);
+        if let Some(target) = dst.get_mut(start..new_len)
+            && let Some((items_dst, hdr_dst)) = target.split_at_mut_checked(payload_bytes)
+        {
+            let (slots, _) = items_dst.as_chunks_mut::<TIER_A_ARCHIVED_LEN>();
+            for (slot, req) in slots.iter_mut().zip(self.requests.iter()) {
+                write_tier_a_into_slice(slot, req);
+            }
+            if let Some((rel_dst, len_dst)) = hdr_dst.split_at_mut_checked(4) {
+                rel_dst.copy_from_slice(&rel_pos.to_le_bytes());
+                len_dst.copy_from_slice(&len_u32.to_le_bytes());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1161,8 +1491,45 @@ impl TierABatchVerdictResponse {
     ///
     /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatchVerdict: {err}")))
+        let Some((_payload_bytes, total_bytes, _rel_pos, _len_u32)) =
+            archived_vec_bounds(self.verdicts.len(), ONNX_VERDICT_ARCHIVED_LEN)
+        else {
+            return rkyv::to_bytes::<RkyvError>(self).map_err(|err| {
+                SidecarError::Bytecheck(format!("serialize TierABatchVerdict: {err}"))
+            });
+        };
+        let mut scratch: [MaybeUninit<u8>; 0] = [];
+        let mut serializer = Serializer::new(
+            AlignedVec::<16>::with_capacity(total_bytes),
+            SubAllocator::new(&mut scratch),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
+            SidecarError::Bytecheck(format!("serialize TierABatchVerdict: {err}"))
+        })?;
+        Ok(serializer.into_writer())
+    }
+
+    /// Encodes this batched verdict response directly into a reusable `dst` buffer (zero
+    /// per-call heap allocations once warmed).
+    pub(crate) fn encode_rkyv_into_vec(&self, dst: &mut Vec<u8>) -> Result<(), SidecarError> {
+        dst.clear();
+        let Some((_payload_bytes, total_bytes, _rel_pos, _len_u32)) =
+            archived_vec_bounds(self.verdicts.len(), ONNX_VERDICT_ARCHIVED_LEN)
+        else {
+            let fallback = self.to_rkyv_bytes()?;
+            dst.extend_from_slice(fallback.as_slice());
+            return Ok(());
+        };
+        if dst.capacity() < total_bytes {
+            dst.reserve(total_bytes);
+        }
+        let mut scratch: [MaybeUninit<u8>; 0] = [];
+        let mut serializer = Serializer::new(dst, SubAllocator::new(&mut scratch), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
+            SidecarError::Bytecheck(format!("serialize TierABatchVerdict: {err}"))
+        })?;
+        Ok(())
     }
 }
 
@@ -1223,16 +1590,16 @@ pub fn decode_tier_a_batch_verdicts_slice(
         rkyv::access::<ArchivedTierABatchVerdictResponse, RkyvError>(payload).map_err(|err| {
             SidecarError::Bytecheck(format!("TierABatchVerdict bytecheck failed: {err}"))
         })?;
+    let batch_len = archived.verdicts.len();
+    if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+        return Err(SidecarError::Protocol(format!(
+            "TierABatchVerdict length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+        )));
+    }
     let batch: TierABatchVerdictResponse =
         rkyv::deserialize::<TierABatchVerdictResponse, RkyvError>(archived).map_err(|err| {
             SidecarError::Bytecheck(format!("TierABatchVerdict deserialize failed: {err}"))
         })?;
-    if batch.verdicts.is_empty() || batch.verdicts.len() > MAX_TIER_A_BATCH_SIZE {
-        return Err(SidecarError::Protocol(format!(
-            "TierABatchVerdict length {} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}",
-            batch.verdicts.len()
-        )));
-    }
     for verdict in &batch.verdicts {
         verdict.validate()?;
     }
@@ -1878,5 +2245,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn sample_tier_a_request() -> Box<TierAInferenceRequest> {
+        let mut tier_a = TierAInferenceRequest::boxed_empty();
+        for (i, slot) in tier_a.calldata_tokens.iter_mut().enumerate() {
+            *slot =
+                u16::try_from(i.wrapping_mul(17).wrapping_add(3) % usize::from(BYTE_VOCAB_SIZE))
+                    .unwrap_or(0);
+        }
+        for (i, slot) in tier_a.target_code_tokens.iter_mut().enumerate() {
+            *slot =
+                u16::try_from(i.wrapping_mul(31).wrapping_add(9) % usize::from(BYTE_VOCAB_SIZE))
+                    .unwrap_or(0);
+        }
+        for (i, slot) in tier_a.tier_a_meta.iter_mut().enumerate() {
+            let v = i32::try_from(i).unwrap_or(0);
+            *slot = if i.is_multiple_of(2) {
+                i32::MAX.wrapping_sub(v.wrapping_mul(13_337))
+            } else {
+                i32::MIN.wrapping_add(v.wrapping_mul(7_919))
+            };
+        }
+        tier_a
+    }
+
+    #[test]
+    fn direct_rkyv_single_encoders_match_rkyv_to_bytes_bit_for_bit() -> Result<(), SidecarError> {
+        let tier_a = sample_tier_a_request();
+        let expected_a = rkyv::to_bytes::<RkyvError>(&*tier_a)
+            .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+        let fast_a = tier_a.to_rkyv_bytes()?;
+        assert_eq!(fast_a.as_slice(), expected_a.as_slice());
+        let mut vec_a = Vec::new();
+        tier_a.extend_rkyv_into(&mut vec_a);
+        assert_eq!(vec_a.as_slice(), expected_a.as_slice());
+
+        let mut tier_b = TierBInferenceRequest::boxed_empty();
+        for (f_idx, frame) in tier_b.frame_calldata_tokens.iter_mut().enumerate() {
+            for (t_idx, slot) in frame.iter_mut().enumerate() {
+                *slot = u16::try_from(
+                    f_idx.wrapping_mul(41).wrapping_add(t_idx.wrapping_mul(13))
+                        % usize::from(BYTE_VOCAB_SIZE),
+                )
+                .unwrap_or(0);
+            }
+        }
+        for (f_idx, meta) in tier_b.frame_meta.iter_mut().enumerate() {
+            for (m_idx, slot) in meta.iter_mut().enumerate() {
+                let raw = i32::try_from(f_idx.wrapping_mul(32).wrapping_add(m_idx)).unwrap_or(0);
+                *slot = raw.wrapping_mul(-1_000_003).wrapping_add(42);
+            }
+        }
+        for (s_idx, slot) in tier_b.state_diff_features.iter_mut().enumerate() {
+            let raw = i32::try_from(s_idx).unwrap_or(0);
+            *slot = raw.wrapping_mul(99_991).wrapping_sub(500_000);
+        }
+
+        let expected_b = rkyv::to_bytes::<RkyvError>(&*tier_b)
+            .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+        let fast_b = tier_b.to_rkyv_bytes()?;
+        assert_eq!(fast_b.as_slice(), expected_b.as_slice());
+        let mut vec_b = Vec::new();
+        tier_b.extend_rkyv_into(&mut vec_b);
+        assert_eq!(vec_b.as_slice(), expected_b.as_slice());
+
+        for idx in 0u8..8 {
+            let mut probs = [0u16; NUM_CLASSES];
+            if let Some(slot) = probs.get_mut(usize::from(idx)) {
+                *slot = BPS_TOTAL;
+            }
+            let verdict = OnnxVerdict {
+                class_probs_bps: probs,
+                uncertainty_bps: u16::from(idx).saturating_mul(1_111),
+                top_frame_indices: [idx, idx.wrapping_add(1), idx.wrapping_add(2), 31],
+                model_sha256: [0x5A ^ idx; 32],
+                inference_us: u32::MAX.wrapping_sub(u32::from(idx).saturating_mul(9_973)),
+            };
+            let expected_v = rkyv::to_bytes::<RkyvError>(&verdict)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let fast_v = verdict.to_rkyv_bytes()?;
+            assert_eq!(fast_v.as_slice(), expected_v.as_slice());
+            assert_eq!(decode_verdict_slice(fast_v.as_slice())?, verdict);
+        }
+
+        for msg in [
+            "",
+            "a",
+            "1234567",
+            "12345678",
+            "123456789",
+            "utf8-✓-🚀-sidecar",
+            &"err-".repeat(100),
+        ] {
+            let err_body = SidecarErrorResponse {
+                code: 9120,
+                message: msg.to_owned(),
+            };
+            let expected_err = rkyv::to_bytes::<RkyvError>(&err_body)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let fast_err = err_body.to_rkyv_bytes()?;
+            assert_eq!(fast_err.as_slice(), expected_err.as_slice());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_rkyv_batch_encoders_match_rkyv_to_bytes_bit_for_bit() -> Result<(), SidecarError> {
+        let base_req = sample_tier_a_request();
+        let mut reusable_buf = vec![0xEEu8; 64];
+        for count in [0usize, 1, 2, 3, 7, 16, MAX_TIER_A_BATCH_SIZE] {
+            let mut requests = Vec::with_capacity(count);
+            let mut verdicts = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut req = (*base_req).clone();
+                if let Some(first_meta) = req.tier_a_meta.first_mut() {
+                    *first_meta = i32::try_from(i).unwrap_or(0);
+                }
+                requests.push(req);
+
+                let idx = i % NUM_CLASSES;
+                let mut probs = [0u16; NUM_CLASSES];
+                if let Some(slot) = probs.get_mut(idx) {
+                    *slot = BPS_TOTAL;
+                }
+                let idx_u8 = u8::try_from(i).unwrap_or(0);
+                verdicts.push(OnnxVerdict {
+                    class_probs_bps: probs,
+                    uncertainty_bps: u16::try_from(i.saturating_mul(250)).unwrap_or(0),
+                    top_frame_indices: [idx_u8, 1, 2, 3],
+                    model_sha256: [0xC0 ^ idx_u8; 32],
+                    inference_us: u32::try_from(i.saturating_mul(77).saturating_add(11))
+                        .unwrap_or(0),
+                });
+            }
+
+            let batch_req = TierABatchInferenceRequest { requests };
+            let expected_req = rkyv::to_bytes::<RkyvError>(&batch_req)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let fast_req = batch_req.to_rkyv_bytes()?;
+            assert_eq!(fast_req.as_slice(), expected_req.as_slice());
+            assert_eq!(batch_req.rkyv_encoded_len(), Some(expected_req.len()));
+            let mut vec_req = Vec::new();
+            batch_req.extend_rkyv_into(&mut vec_req)?;
+            assert_eq!(vec_req.as_slice(), expected_req.as_slice());
+            if count > 0 {
+                let archived_req = access_tier_a_batch_request(&fast_req)?;
+                assert_eq!(archived_req.requests.len(), count);
+            }
+
+            let batch_verdict = TierABatchVerdictResponse { verdicts };
+            let expected_verdict = rkyv::to_bytes::<RkyvError>(&batch_verdict)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let fast_verdict = batch_verdict.to_rkyv_bytes()?;
+            assert_eq!(fast_verdict.as_slice(), expected_verdict.as_slice());
+            batch_verdict.encode_rkyv_into_vec(&mut reusable_buf)?;
+            assert_eq!(reusable_buf.as_slice(), expected_verdict.as_slice());
+            if count > 0 {
+                let decoded_verdict = decode_tier_a_batch_verdicts(&fast_verdict)?;
+                assert_eq!(decoded_verdict, batch_verdict);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_hpmx_frame_encoded_matches_buffered_writer_byte_for_byte()
+    -> Result<(), SidecarError> {
+        let mut req = TierAInferenceRequest::boxed_empty();
+        if let Some(first) = req.calldata_tokens.first_mut() {
+            *first = 0xAA;
+        }
+        if let Some(first_meta) = req.tier_a_meta.first_mut() {
+            *first_meta = -12345;
+        }
+        let payload = req.to_rkyv_bytes()?;
+
+        let mut expected_wire = Vec::new();
+        let mut ref_buf = Vec::new();
+        write_hpmx_frame_with_buf(
+            &mut expected_wire,
+            &mut ref_buf,
+            ONNX_LANE_TIER_A,
+            HPMX_FLAG_REQUEST,
+            payload.as_slice(),
+        )
+        .await?;
+
+        let mut actual_wire = Vec::new();
+        let mut direct_buf = vec![0xFFu8; 32];
+        write_hpmx_frame_encoded_with_buf(
+            &mut actual_wire,
+            &mut direct_buf,
+            ONNX_LANE_TIER_A,
+            HPMX_FLAG_REQUEST,
+            TIER_A_ARCHIVED_LEN,
+            |buf| {
+                req.extend_rkyv_into(buf);
+                Ok(())
+            },
+        )
+        .await?;
+
+        assert_eq!(actual_wire, expected_wire);
+        Ok(())
     }
 }

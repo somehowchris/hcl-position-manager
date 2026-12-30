@@ -12,7 +12,7 @@ export interface IndexedFleetRow {
 }
 
 /**
- * One snapshot and sort setting. Filter in snapshot order for locality and stable ties.
+ * One snapshot and sort column. Filter in snapshot order for locality and stable ties.
  * A new order starts with just the matches, so sorting or refreshing a narrow search
  * doesn't pay for a full sort. Any subset of that order is already sorted.
  */
@@ -22,7 +22,7 @@ export function createFleetOrder(
   direction: "asc" | "desc",
   labelCollator: Intl.Collator | null,
 ) {
-  const dir = direction === "desc" ? -1 : 1;
+  let dir = direction === "desc" ? -1 : 1;
   function compare(a: IndexedFleetRow, b: IndexedFleetRow): number {
     if (key === "label") {
       if (labelCollator) return dir * labelCollator.compare(a.row.label, b.row.label);
@@ -38,14 +38,34 @@ export function createFleetOrder(
     return dir * (aValue - bValue);
   }
 
-  // Keep only the last membership and one sorted set of source indices. Never mutate
+  // Reverse groups, preserving snapshot order within ties. The comparator
+  // also recognises distinct spellings that collate to the same label.
+  function reverseLabels(indices: readonly number[]): readonly number[] {
+    const reversed: number[] = [];
+    let end = indices.length;
+    while (end > 0) {
+      let start = end - 1;
+      const last = entries[indices[start]!]!;
+      while (start > 0 && compare(entries[indices[start - 1]!]!, last) === 0) start--;
+      for (let i = start; i < end; i++) reversed.push(indices[i]!);
+      end = start;
+    }
+    return reversed;
+  }
+
+  // Keep only the last membership and at most two directions for one order. Never mutate
   // a returned array: useStableLedger may still be displaying it during inspection.
   const included = new Uint8Array(entries.length);
   let order: readonly number[] = [];
+  let opposite: readonly number[] | undefined;
   let previous: readonly FleetPositionRow[] = [];
 
-  return (matches: (entry: IndexedFleetRow) => boolean): readonly FleetPositionRow[] => {
-    let changed = false;
+  return (
+    matches: (entry: IndexedFleetRow) => boolean,
+    requestedDirection = direction,
+  ): readonly FleetPositionRow[] => {
+    const nextDir = requestedDirection === "desc" ? -1 : 1;
+    let changed = nextDir !== dir;
     let count = 0;
     for (let i = 0; i < entries.length; i += 1) {
       const match = Number(matches(entries[i]!));
@@ -56,6 +76,19 @@ export function createFleetOrder(
     // Preserve the grid's rows and ID map even when the query text changes.
     if (!changed) return previous;
 
+    if (nextDir !== dir) {
+      dir = nextDir;
+      if (key === "label" && count === order.length) {
+        const prior = order;
+        order = opposite ?? reverseLabels(prior);
+        opposite = prior;
+      } else {
+        // Keep the normal filtered sort for numeric columns and narrow matches.
+        order = [];
+        opposite = undefined;
+      }
+    }
+
     let rows: FleetPositionRow[] = [];
     if (count > 0 && count <= order.length) {
       for (const index of order) {
@@ -65,6 +98,7 @@ export function createFleetOrder(
     if (rows.length !== count) {
       // The query grew or switched to rows outside the cached order.
       const sorted = entries.filter((_, i) => included[i]).sort(compare);
+      opposite = undefined;
       order = sorted.map((entry) => entry.sourceIndex);
       rows = sorted.map((entry) => entry.row);
     }

@@ -82,9 +82,29 @@ impl CoreJsonCache {
     }
 }
 
+#[derive(Deserialize)]
+struct FilterCursor {
+    fleet_filter_v1: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FilterUpdate<'a> {
+    revision: u64,
+    slice_revs: SliceRevisions,
+    fleet_filter_v1: FilterFields<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct FilterFields<'a> {
+    search_query: &'a str,
+    chain_filter: Option<&'a str>,
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
+    // One-step proof from the reducer. Never infer row equality from result size.
+    fleet_filter_from: Option<u64>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -409,6 +429,7 @@ impl HpmCoreHandle {
             state: Mutex::new(CoreState {
                 core,
                 cache: CoreJsonCache::default(),
+                fleet_filter_from: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -530,7 +551,8 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
-            let out = state.core.dispatch(cmd);
+            let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
+            state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
                 state
                     .cache
@@ -651,6 +673,8 @@ impl HpmCoreHandle {
     /// Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
     /// `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+    /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
+    /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
     ///
     /// # Errors
     ///
@@ -684,6 +708,24 @@ impl HpmCoreHandle {
                 }
             })?;
         let dirty = diff_slice_revisions_mask(&known, &snap.slice_revs);
+        if dirty.mask == DirtySlices::FLEET
+            && state.fleet_filter_from == Some(known.fleet_rev)
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && serde_json::from_str::<FilterCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_filter_v1)
+        {
+            return serde_json::to_string(&FilterUpdate {
+                revision: snap.revision,
+                slice_revs: snap.slice_revs,
+                fleet_filter_v1: FilterFields {
+                    search_query: &snap.fleet.search_query,
+                    chain_filter: snap.fleet.chain_filter.as_deref(),
+                },
+            })
+            .map(Some)
+            .map_err(|err| HpmFfiError::from_serde(&err));
+        }
         serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
     }
 

@@ -2068,7 +2068,7 @@ impl SigningIntentJournal {
 
     /// Lists all pending (non-terminal) signing intents directly as a compact JSON array ordered
     /// deterministically by `(created_at_unix_ms, intent_id)` in `O(K_pending * log N)` via
-    /// [`PENDING_INDEX_TABLE`], never reading or parsing terminal historical rows.
+    /// `PENDING_INDEX_TABLE`, never reading or parsing terminal historical rows.
     ///
     /// # Errors
     ///

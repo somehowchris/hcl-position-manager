@@ -4448,7 +4448,7 @@ async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_un
         simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
     let exec_id = bundle.compute_execution_id();
 
-    let (saga_a, saga_b, sig1_hashes) = seed_mixed_state_two_boundary_recovery(
+    let (saga_a, saga_b, sig1_hashes) = Box::pin(seed_mixed_state_two_boundary_recovery(
         &dir,
         &url,
         &state,
@@ -4458,7 +4458,7 @@ async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_un
         &att,
         total_debit,
         now,
-    )
+    ))
     .await
     .expect("seed mixed recovery state");
 

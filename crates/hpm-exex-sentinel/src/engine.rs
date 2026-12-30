@@ -3684,17 +3684,30 @@ policy "protect" "onnx_e2e_shield" {{
         let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
         let listener = SecureUdsListener::bind(&onnx_sock, allowlist.clone()).expect("bind onnx");
 
+        // Release the stalled mock sidecar immediately once the engine returns its W9151
+        // degradation instead of burning a fixed 60ms wall-clock sleep.
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_slow_srv = Arc::clone(&release_slow);
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept_verified().await.expect("accept tier b");
-            let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::select! {
+                accepted = listener.accept_verified() => {
+                    let (mut stream, _) = accepted.expect("accept tier b");
+                    let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        release_slow_srv.notified(),
+                    )
+                    .await;
+                }
+                () = release_slow_srv.notified() => {}
+            }
         });
 
         let onnx_client =
             crate::onnx_client::OnnxSidecarClient::new(crate::onnx_client::OnnxClientConfig {
                 socket_path: onnx_sock,
-                tier_a_timeout: Duration::from_millis(15),
-                tier_b_timeout: Duration::from_millis(15),
+                tier_a_timeout: Duration::from_millis(3),
+                tier_b_timeout: Duration::from_millis(3),
                 health_timeout: Duration::from_millis(50),
                 allowed_peer_uids: Some(allowlist),
                 expected_tier_a_sha256: Some([0x11; 32]),
@@ -3725,6 +3738,7 @@ policy "protect" "onnx_e2e_shield" {{
             .evaluate_candidate_tx(&ctx)
             .await
             .expect("degrades safely and dispatches");
+        release_slow.notify_one();
         let warnings = match out {
             CandidateEvalOutcome::DispatchedTier0Webhook { warnings, .. } => Some(warnings),
             _ => None,
@@ -4877,81 +4891,89 @@ policy "protect" "onnx_e2e_shield" {{
         }
     }
 
-    #[tokio::test]
-    async fn reorg_cancel_batch_uds_ipc_r8_and_r64_preserve_order_and_clear_store() {
-        for count in [8u64, 64u64] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
-            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
-            let secret = vec![0x51u8; 32];
-            let now_secs = 1_793_902_100u64;
+    async fn run_reorg_cancel_batch_uds_ipc_case(count: u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x51u8; 32];
+        let now_secs = 1_793_902_100u64;
 
-            let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
-            let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
-            let tip = blocks.last().copied().expect("non-empty");
-            let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
-                socket_path: sock_path.clone(),
-                hmac_secret: Zeroizing::new(secret),
-                allowed_peer_uids: Some(allowlist.clone()),
-                request_timeout: Duration::from_secs(2),
-                intent_ttl_secs: 10,
-            })
-            .expect("dispatcher");
-            let engine = build_reorg_test_engine(
-                store,
-                tip,
-                "tier2_safe_presigned",
-                GuardianDispatchTransport::AuthenticatedUds(dispatcher),
-            );
+        let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
+        let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
+        let tip = blocks.last().copied().expect("non-empty");
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_secs(2),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let engine = build_reorg_test_engine(
+            store,
+            tip,
+            "tier2_safe_presigned",
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        );
 
-            let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
-            let server = tokio::spawn(async move {
-                for expected_seq in 1..=count {
-                    let (mut stream, _) = listener.accept_verified().await.expect("accept");
-                    let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
-                        .await
-                        .expect("read cancel");
-                    let cancel: ProtectionIntentCancel =
-                        frame.deserialize_payload().expect("decode");
-                    assert_eq!(cancel.intent_seq, expected_seq);
-                    assert_eq!(cancel.replacement_uuids.len(), 2);
-                    let ack = ProtectionIntentAck {
-                        intent_seq: cancel.intent_seq,
-                        chain_id: cancel.chain_id,
-                        status: GuardianIntentStatus::Cancelled,
-                        diag_code: None,
-                        tx_hash: None,
-                        detail: "cancelled".to_owned(),
-                    };
-                    write_hpmx_rkyv(
-                        &mut stream,
-                        GUARDIAN_LANE_INTENT_ACK,
-                        HPMX_FLAG_RESPONSE,
-                        &ack,
-                        MAX_GUARDIAN_FRAME_BYTES,
-                    )
+        let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
+        let server = tokio::spawn(async move {
+            for expected_seq in 1..=count {
+                let (mut stream, _) = listener.accept_verified().await.expect("accept");
+                let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
                     .await
-                    .expect("write ack");
-                }
-            });
-
-            let (cancels, acks) = engine
-                .retry_pending_reorg_cancellations(&blocks, now_secs)
+                    .expect("read cancel");
+                let cancel: ProtectionIntentCancel = frame.deserialize_payload().expect("decode");
+                assert_eq!(cancel.intent_seq, expected_seq);
+                assert_eq!(cancel.replacement_uuids.len(), 2);
+                let ack = ProtectionIntentAck {
+                    intent_seq: cancel.intent_seq,
+                    chain_id: cancel.chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: "cancelled".to_owned(),
+                };
+                write_hpmx_rkyv(
+                    &mut stream,
+                    GUARDIAN_LANE_INTENT_ACK,
+                    HPMX_FLAG_RESPONSE,
+                    &ack,
+                    MAX_GUARDIAN_FRAME_BYTES,
+                )
                 .await
-                .expect("ipc batch cancel");
-            assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
-            assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
-            for blk in &blocks {
-                assert_eq!(
-                    engine
-                        .pending_reorg_cancellation_uuids(blk.hash)
-                        .expect("ipc cleared")
-                        .len(),
-                    0
-                );
+                .expect("write ack");
             }
-            server.await.expect("server clean");
+        });
+
+        let (cancels, acks) = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs)
+            .await
+            .expect("ipc batch cancel");
+        assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
+        assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
+        for blk in &blocks {
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(blk.hash)
+                    .expect("ipc cleared")
+                    .len(),
+                0
+            );
         }
+        server.await.expect("server clean");
+    }
+
+    // Keep separate runtimes so synchronous fixture writes cannot stall the other
+    // case's acknowledgement while its request timeout is running.
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r8_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(8).await;
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r64_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(64).await;
     }
 
     async fn serve_cancel_statuses(

@@ -39,6 +39,7 @@ use alloy_primitives::B256;
 use alloy_sol_types::sol;
 use base_common_l1_fees::L1FeeParams;
 use hpm_execution_ir::LoweredBundle;
+use hpm_registry::ContractRegistry;
 use hpm_rpc::{PinnedGasQuote, RollupDaModel};
 
 use crate::access_list::AccessListMode;
@@ -297,19 +298,14 @@ struct OwnedBatchItem {
     balance_range: Option<Range<usize>>,
 }
 
-enum BatchRequests {
-    Single(Box<SimulationRequest<'static>>),
-    Multi(Vec<SimulationRequest<'static>>),
+struct OwnedBatchRequest {
+    req: SimulationRequest<'static>,
+    registry: Option<ContractRegistry>,
 }
 
-impl BatchRequests {
-    #[inline]
-    fn get(&self, idx: usize) -> Option<&SimulationRequest<'static>> {
-        match self {
-            Self::Single(req) => Some(req.as_ref()),
-            Self::Multi(reqs) => reqs.get(idx),
-        }
-    }
+enum BatchRequests {
+    Single(Box<OwnedBatchRequest>),
+    Multi(Vec<OwnedBatchRequest>),
 }
 
 #[repr(align(64))]
@@ -366,6 +362,18 @@ impl BatchSharedJob {
     }
 
     fn run_stealing_loop(&self, lease: &mut Option<PooledWorkerLease>) {
+        // Materialize a stack-borrowed `SimulationRequest<'_>` pointing to the shared
+        // `Arc<ContractRegistry>` at most ONCE per worker in the common `Single` case (zero
+        // per-item cloning and zero extra clones when `registry` is `None`).
+        let single_borrowed = match &self.reqs {
+            BatchRequests::Single(owned) => owned
+                .registry
+                .as_ref()
+                .map(|reg| owned.req.clone_with_registry(Some(reg))),
+            BatchRequests::Multi(_) => None,
+        };
+        let mut multi_borrowed: Option<(usize, SimulationRequest<'_>)> = None;
+
         loop {
             if self.panicked.load(Ordering::Acquire) {
                 break;
@@ -376,7 +384,24 @@ impl BatchSharedJob {
             };
             let active_lease = lease
                 .get_or_insert_with(|| PooledWorkerLease::acquire_pooled(&self.simulator.backend));
-            let res = self.reqs.get(item.req_idx).map_or_else(
+            let req_opt: Option<&SimulationRequest<'_>> = match &self.reqs {
+                BatchRequests::Single(owned) => {
+                    Some(single_borrowed.as_ref().unwrap_or(&owned.req))
+                }
+                BatchRequests::Multi(reqs) => reqs.get(item.req_idx).and_then(|owned| {
+                    owned.registry.as_ref().map_or(Some(&owned.req), |reg| {
+                        let needs_rebuild = multi_borrowed
+                            .as_ref()
+                            .is_none_or(|(cached_idx, _)| *cached_idx != item.req_idx);
+                        if needs_rebuild {
+                            multi_borrowed =
+                                Some((item.req_idx, owned.req.clone_with_registry(Some(reg))));
+                        }
+                        multi_borrowed.as_ref().map(|(_, r)| r)
+                    })
+                }),
+            };
+            let res = req_opt.map_or_else(
                 || {
                     Err(SimError::EvmExecutionError(
                         "missing deduplicated simulation request".to_owned(),
@@ -586,9 +611,12 @@ fn build_remote_owned_batch(
         .all(|&(_, req, _)| core::ptr::eq(req, first_req));
 
     let mut ptrs: Vec<usize> = Vec::new();
-    let mut owned_multi: Vec<SimulationRequest<'static>> = Vec::new();
+    let mut owned_multi: Vec<OwnedBatchRequest> = Vec::new();
     let single_req = if all_same_req {
-        Some(Box::new(first_req.clone_without_registry()?))
+        Some(Box::new(OwnedBatchRequest {
+            req: first_req.clone_with_registry(None),
+            registry: first_req.registry.map(ContractRegistry::share),
+        }))
     } else {
         None
     };
@@ -599,15 +627,16 @@ fn build_remote_owned_batch(
             0
         } else {
             let ptr_addr = core::ptr::from_ref(req).addr();
-            if let Some(pos) = ptrs.iter().position(|&p| p == ptr_addr) {
-                pos
-            } else {
-                let cloned = req.clone_without_registry()?;
+            ptrs.iter().position(|&p| p == ptr_addr).unwrap_or_else(|| {
+                let cloned = OwnedBatchRequest {
+                    req: req.clone_with_registry(None),
+                    registry: req.registry.map(ContractRegistry::share),
+                };
                 let idx = owned_multi.len();
                 ptrs.push(ptr_addr);
                 owned_multi.push(cloned);
                 idx
-            }
+            })
         };
         items.push(OwnedBatchItem {
             bundle: bundle.clone(),
@@ -999,9 +1028,6 @@ impl Simulator {
         worker_count: usize,
         access_list_mode: AccessListMode,
     ) -> Option<Vec<Result<SimulationOutput, SimError>>> {
-        if items.iter().any(|(_, req, _)| req.registry.is_some()) {
-            return None;
-        }
         let (&(first_bundle, first_req, first_range), remote_slice) = items.split_first()?;
         if remote_slice.is_empty() {
             let caches = BatchSimCaches::new();
@@ -2404,5 +2430,100 @@ mod warm_worker_pool_isolation_tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn persistent_worker_pool_certified_registry_batches_match_scoped_bit_for_bit() {
+        let contracts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("contracts");
+        let registry = hpm_registry::ContractRegistry::load_from_dir(&contracts_dir)
+            .expect("load canonical registry");
+
+        let header = mainnet_header();
+        let db = build_db(500, 10_000);
+        let sim = Simulator::new(SimBackendDb::OfflineWitness(db))
+            .with_access_list_mode(AccessListMode::Disabled);
+
+        let mut req_single = build_req(header);
+        req_single.registry = Some(&registry);
+        req_single.registry_enforcement = RegistryEnforcement::RequireManifestForCertification;
+
+        let mut req_alt = build_req(header);
+        req_alt.registry = Some(&registry);
+        req_alt.registry_enforcement = RegistryEnforcement::RequireManifestForCertification;
+        req_alt.max_call_frames = 128;
+
+        let bundles: Vec<LoweredBundle> = (0u64..16)
+            .map(|i| {
+                build_raw_bundle(
+                    u32::try_from(i.saturating_add(1)).expect("u32"),
+                    header,
+                    &[
+                        (VAULT, U256::ZERO, vault_delta_calldata(i.saturating_add(3))),
+                        (RECEIVER, U256::from(1u64), Bytes::new()),
+                    ],
+                )
+            })
+            .collect();
+
+        // 1. Single shared certified request across all 16 candidates.
+        let single_items: Vec<_> = bundles.iter().map(|b| (b, &req_single, None)).collect();
+        let pers_single = sim
+            .try_execute_batch_on_persistent_pool(&single_items, 4, AccessListMode::Disabled)
+            .expect("certified single-request batch MUST execute on persistent pool");
+        let scoped_caches = super::BatchSimCaches::new();
+        let scoped_single =
+            sim.execute_batch_scoped(&single_items, 4, AccessListMode::Disabled, &scoped_caches);
+
+        assert_eq!(pers_single.len(), scoped_single.len());
+        for (idx, (p, s)) in pers_single.iter().zip(scoped_single.iter()).enumerate() {
+            let p_out = p.as_ref().expect("persistent certified candidate ok");
+            let s_out = s.as_ref().expect("scoped certified candidate ok");
+            assert!(p_out.report.success, "candidate {idx} must succeed");
+            assert_eq!(
+                p_out.report.certificate, s_out.report.certificate,
+                "certified single-request candidate {idx} certificate mismatch"
+            );
+            assert_eq!(
+                blake3::hash(&serde_json::to_vec(&p_out.report).expect("json p")),
+                blake3::hash(&serde_json::to_vec(&s_out.report).expect("json s")),
+                "certified single-request candidate {idx} report mismatch"
+            );
+            assert_eq!(p_out.outcome_evidence, s_out.outcome_evidence);
+        }
+
+        // 2. Multi-request certified batch sharing the same `&ContractRegistry` across distinct reqs.
+        let multi_items: Vec<_> = bundles
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let req = if i % 2 == 0 { &req_single } else { &req_alt };
+                (b, req, None)
+            })
+            .collect();
+        let pers_multi = sim
+            .try_execute_batch_on_persistent_pool(&multi_items, 4, AccessListMode::Disabled)
+            .expect("certified multi-request batch MUST execute on persistent pool");
+        let scoped_multi =
+            sim.execute_batch_scoped(&multi_items, 4, AccessListMode::Disabled, &scoped_caches);
+
+        assert_eq!(pers_multi.len(), scoped_multi.len());
+        for (idx, (p, s)) in pers_multi.iter().zip(scoped_multi.iter()).enumerate() {
+            let p_out = p.as_ref().expect("persistent multi certified ok");
+            let s_out = s.as_ref().expect("scoped multi certified ok");
+            assert!(p_out.report.success);
+            assert_eq!(
+                p_out.report.certificate, s_out.report.certificate,
+                "certified multi-request candidate {idx} certificate mismatch"
+            );
+            assert_eq!(
+                blake3::hash(&serde_json::to_vec(&p_out.report).expect("json p")),
+                blake3::hash(&serde_json::to_vec(&s_out.report).expect("json s")),
+                "certified multi-request candidate {idx} report mismatch"
+            );
+            assert_eq!(p_out.outcome_evidence, s_out.outcome_evidence);
+        }
     }
 }

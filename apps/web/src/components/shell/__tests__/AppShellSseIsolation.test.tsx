@@ -244,6 +244,11 @@ class FakeEventSource {
   close(): void {
     this.closed = true;
   }
+  emitResync(reason: string, lastEventId: string): void {
+    for (const notify of this.listeners.get("stream.resync_required") ?? []) {
+      notify({ data: JSON.stringify({ data: { reason } }), lastEventId });
+    }
+  }
   emitMessage(payload: Record<string, unknown>, id: string): void {
     this.onmessage?.({ data: JSON.stringify(payload), lastEventId: id });
   }
@@ -437,6 +442,21 @@ test("AppShell and children render strictly once across 600 SSE ticks while Topb
     }
     assert.equal(appShellRenders, 1, "AppShell must never reconcile on SSE block ticks");
     assert.equal(childRenders, 1, "AppShell children must never reconcile on SSE block ticks");
+
+    // Ordinary eviction preserves the pin. A new sequence must retire both
+    // the displayed pin and the previous stream's queued frame.
+    const pin = () => container.querySelector('[data-slot="snapshot-pin"]')?.textContent ?? "";
+    source.emitResync("last_event_id_evicted_from_ring_buffer", "601");
+    flushRaf();
+    assert.ok(pin().includes("· base"));
+    source.emitMessage({ topic: "snapshot.pinned", block_number: 25_000_601, chain: "base" }, "602");
+    source.emitResync("last_event_id_ahead_of_head", "0");
+    flushRaf();
+    assert.ok(!pin().includes("· base"));
+    assert.equal(container.querySelector('[data-testid="sse-mode-label"]')?.textContent, "Live stream");
+    source.emitMessage({ topic: "snapshot.pinned", block_number: 2, chain: "base" }, "1");
+    flushRaf();
+    assert.ok(pin().includes("#2 · base"));
 
     // Transition 3: EventSource error -> Offline status reflected live, root still 1 render
     flushSync(() => source.onerror?.());
