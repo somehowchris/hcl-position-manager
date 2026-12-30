@@ -2602,7 +2602,7 @@ impl ParentRun {
     }
 
     const fn stride(&self) -> u16 {
-        (self.tx_and_stride >> 12) + 1
+        (self.tx_and_stride >> 12).saturating_add(1)
     }
 
     const fn key(&self, (chain, tx_hash): (Chain, B256), part: u16) -> EarmarkKey {
@@ -2641,7 +2641,7 @@ impl ParentRun {
             && let Some(stride @ 1..=16) = key.part.checked_sub(run.last)
             && (run.first == run.last || run.stride() == stride)
         {
-            run.tx_and_stride = tx | ((stride - 1) << 12);
+            run.tx_and_stride = tx | (stride.saturating_sub(1) << 12);
             run.last = key.part;
         } else {
             if !reserve_parent_slot(runs, spare) {
@@ -2662,7 +2662,10 @@ impl ParentRun {
     /// trigger a read or displace a nonexistent parent.
     fn compare(&self, tx: (Chain, B256), key: EarmarkKey) -> core::cmp::Ordering {
         let part = key.part.clamp(self.first, self.last);
-        let gap = part.saturating_sub(self.first) % self.stride();
+        let gap = part
+            .saturating_sub(self.first)
+            .checked_rem(self.stride())
+            .unwrap_or_default();
         self.key(tx, part.saturating_sub(gap)).cmp(&key)
     }
 }
