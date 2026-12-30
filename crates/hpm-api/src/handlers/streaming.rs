@@ -292,9 +292,14 @@ pub(crate) fn events_response(
     // replay and live tailing!
     let live_rx = state.events().subscribe();
     let replay_opt = last_event_id.map(|cursor| {
+        // A query filter can skip visible events. Keep those comparisons outside
+        // the ring lock and apply the limit after filtering as usual.
+        let replay_limit = query
+            .max_events
+            .filter(|_| query.topic.is_none() && query.plan_id.is_none() && query.run_id.is_none());
         state
             .events()
-            .replay_since_for_session(cursor, session_key.as_str())
+            .replay_for_session_with_limit(cursor, session_key.as_str(), replay_limit)
     });
     let heartbeat_dur = state.config().sse_heartbeat();
 
@@ -785,6 +790,55 @@ async fn send_ws_json(
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn limited_sse_replay_filters_before_counting_and_continues_live() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let publish = |owner: &str, topic: &str, plan: &str, run: &str| {
+        state.publish_session_event(
+            owner,
+            topic,
+            Some(String::from(plan)),
+            Some(String::from(run)),
+            serde_json::Value::Null,
+        )
+    };
+    let _ = publish("other", "plan", "a", "r");
+    let _ = publish("owner", "plan", "b", "r");
+    let _ = publish("owner", "plan", "a", "q");
+    let _ = publish("owner", "other", "a", "r");
+    let _ = publish("owner", "plan", "a", "r");
+
+    let response = get_events_sse(
+        State(state.share()),
+        Some(Extension(AuthenticatedSession {
+            session_key: String::from("owner"),
+        })),
+        HeaderMap::new(),
+        Query(EventsQuery {
+            last_event_id: Some(0),
+            max_events: Some(2),
+            topic: Some(String::from("plan")),
+            plan_id: Some(String::from("a")),
+            run_id: Some(String::from("r")),
+        }),
+    )
+    .await;
+    let _ = publish("other", "plan", "a", "r");
+    let _ = publish("owner", "plan", "a", "r");
+    let _ = publish("owner", "plan", "a", "r");
+    let mut frames = response.into_body().into_data_stream();
+    for id in [5, 7] {
+        let frame = frames.next().await.expect("expected frame").expect("SSE");
+        assert!(frame.starts_with(format!("id: {id}\n").as_bytes()));
+    }
+    assert!(frames.next().await.is_none());
 }
 
 #[cfg(test)]

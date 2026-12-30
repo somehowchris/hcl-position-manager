@@ -431,15 +431,28 @@ impl EventBus {
         last_event_id: u64,
         caller_session_key: &str,
     ) -> ReplayResult {
+        self.replay_for_session_with_limit(last_event_id, caller_session_key, None)
+    }
+
+    /// Stop after the visible frames the caller can deliver. An eviction notice consumes
+    /// one frame. SSE checks the limit after sending, so even a zero limit allows one frame.
+    pub(crate) fn replay_for_session_with_limit(
+        &self,
+        last_event_id: u64,
+        caller_session_key: &str,
+        max_events: Option<usize>,
+    ) -> ReplayResult {
         let ring = self.ring.read();
         let Some(oldest) = ring.front() else {
             return ReplayResult::Events(Vec::new());
         };
         let oldest_seq = oldest.seq;
+        let limit = max_events.unwrap_or(usize::MAX).max(1);
         if last_event_id > 0 && last_event_id.saturating_add(1) < oldest_seq {
             let tail: Vec<Arc<StreamEventEnvelope>> = ring
                 .iter()
                 .filter(|ev| ev.is_visible_to_session(caller_session_key))
+                .take(limit.saturating_sub(1))
                 .map(Arc::clone)
                 .collect();
             return ReplayResult::ResyncRequired {
@@ -451,6 +464,7 @@ impl EventBus {
         let missed: Vec<Arc<StreamEventEnvelope>> = ring
             .range(start..)
             .filter(|ev| ev.is_visible_to_session(caller_session_key))
+            .take(limit)
             .map(Arc::clone)
             .collect();
         ReplayResult::Events(missed)
@@ -695,6 +709,42 @@ mod tests {
             ReplayResult::Events(Vec::new()),
             "cursor past latest_seq must return empty Events"
         );
+    }
+
+    #[test]
+    fn limited_replay_counts_only_visible_events_and_the_resync_notice() {
+        let bus = EventBus::new(16);
+        for seq in 1..=24 {
+            let owner = (seq == 9).then(|| String::from("other"));
+            bus.publish_scoped("plan", seq, None, None, owner, serde_json::Value::Null);
+        }
+        // Sequence 9 is retained but private. An older cursor than 8 needs a resync.
+        for (cursor, max, resync, expected) in [
+            (0, 0, false, vec![10]),
+            (7, 0, true, vec![]),
+            (7, 1, true, vec![]),
+            (7, 2, true, vec![10]),
+            (8, 2, false, vec![10, 11]),
+            (23, usize::MAX, false, vec![24]),
+            (u64::MAX, 1, false, vec![]),
+        ] {
+            let replay = bus.replay_for_session_with_limit(cursor, "owner", Some(max));
+            let events = match replay {
+                ReplayResult::Events(events) => {
+                    assert!(!resync);
+                    events
+                }
+                ReplayResult::ResyncRequired {
+                    oldest_available_seq,
+                    tail,
+                } => {
+                    assert!(resync);
+                    assert_eq!(oldest_available_seq, 9);
+                    tail
+                }
+            };
+            assert_eq!(events.iter().map(|ev| ev.seq).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
