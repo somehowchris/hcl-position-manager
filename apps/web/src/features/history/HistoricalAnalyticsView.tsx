@@ -13,7 +13,7 @@
  * - Browser-local reconcile reports every skipped CSV row and why.
  */
 
-import React, { useCallback, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { DemoModeBanner } from "@/components/glacier/BrandArt";
@@ -153,7 +153,11 @@ export function HistoricalAnalyticsView({
   const focusEditedQuery = useRef(false);
   const [windowTouched, setWindowTouched] = useState(false);
 
-  const requestGeneration = useRef(0);
+  const activeQuery = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    activeQuery.current?.abort();
+    activeQuery.current = null;
+  }, []);
   const [pending, setPending] = useState<HistoryQuery | null>(null);
   const [completed, setCompleted] = useState<{
     query: HistoryQuery;
@@ -195,12 +199,16 @@ export function HistoricalAnalyticsView({
   }, []);
 
   const runQuery = useCallback(async (params: HistoryQuery) => {
-    const generation = ++requestGeneration.current;
+    // History results are local to this view. A discarded query has no other readers.
+    activeQuery.current?.abort();
+    const controller = new AbortController();
+    activeQuery.current = controller;
     setPending(params);
     setFailure(null);
     setExportNotice(null);
-    const res = await analyzeWalletHistory(params);
-    if (requestGeneration.current !== generation) return;
+    const res = await analyzeWalletHistory(params, controller.signal);
+    if (activeQuery.current !== controller) return;
+    activeQuery.current = null;
 
     setPending(null);
     if (res.ok) {
