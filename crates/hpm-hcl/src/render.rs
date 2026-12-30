@@ -37,8 +37,6 @@ const MIETTE_TAB_WIDTH: usize = 4;
 const FAST_MAX_MESSAGE_LEN: usize = 108;
 /// Conservative safe upper bound for printable ASCII help / fix-it lines so `textwrap` is identity.
 const FAST_MAX_HELP_LINE_LEN: usize = 100;
-/// Conservative bound for the text attached to a highlight.
-const FAST_MAX_LABEL_LEN: usize = 100;
 /// Conservative safe upper bound for rendered file path inside the header box.
 const FAST_MAX_PATH_LEN: usize = 80;
 
@@ -125,16 +123,19 @@ fn render_single_into(
     }
 }
 
-fn build_miette_diagnostic(diag: &Diagnostic, source: &SourceFile) -> MietteDiagnostic {
+fn diagnostic_header(diag: &Diagnostic) -> MietteDiagnostic {
     let severity = match diag.severity {
         Severity::Error => MietteSeverity::Error,
         Severity::Warning => MietteSeverity::Warning,
         Severity::Note => MietteSeverity::Advice,
     };
-
-    let mut miette_diag = MietteDiagnostic::new(diag.message.clone())
+    MietteDiagnostic::new(diag.message.clone())
         .with_code(diag.code.as_str())
-        .with_severity(severity);
+        .with_severity(severity)
+}
+
+fn build_miette_diagnostic(diag: &Diagnostic, source: &SourceFile) -> MietteDiagnostic {
+    let mut miette_diag = diagnostic_header(diag);
 
     if let Some(help) = build_help_text(diag) {
         miette_diag = miette_diag.with_help(help);
@@ -442,7 +443,8 @@ fn is_wrap_identity_ascii(s: &str, max_len: usize) -> bool {
 }
 
 fn fast_label_text(message: &str) -> bool {
-    message.len() <= FAST_MAX_LABEL_LEN && is_printable_ascii(message)
+    // A single-line label is never wrapped, even beyond the terminal width.
+    is_printable_ascii(message)
 }
 
 fn help_is_fast_safe(diag: &Diagnostic) -> bool {
@@ -590,10 +592,8 @@ fn plan_fast_snippet<'a>(
     // `miette` never wraps `[path:line:col]`, so allow real OS paths well past `PATH_MAX`
     // while keeping `FAST_MAX_PATH_LEN` anchored.
     let max_path_len = FAST_MAX_PATH_LEN.saturating_mul(64);
-    if path.is_empty() || path.len() > max_path_len || !is_printable_ascii(path) {
-        return None;
-    }
-    if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN) {
+    // The filename is printed directly. It does not participate in source column widths.
+    if path.is_empty() || path.len() > max_path_len || path.contains(char::is_control) {
         return None;
     }
     let help_mode = if help_is_fast_safe(diag) {
@@ -761,7 +761,10 @@ fn try_render_fast_snippet(
         return false;
     };
     let saved_len = out.len();
-    write_fast_header(out, diag, &plan.glyphs);
+    if !write_snippet_header(out, diag, &plan, table, theme) {
+        out.truncate(saved_len);
+        return false;
+    }
     emit_fast_snippet_body(out, &plan);
     match plan.help_mode {
         FastHelpMode::InlineAscii => {
@@ -824,6 +827,28 @@ fn write_numbered_source_line(
     }
     out.push_str(content);
     out.push('\n');
+}
+
+fn write_snippet_header(
+    out: &mut String,
+    diag: &Diagnostic,
+    plan: &FastSnippetPlan<'_>,
+    table: &LineTable,
+    theme: RenderTheme,
+) -> bool {
+    // For wrapped messages ask miette to render only the code and message. Attaching
+    // source text here would rescan it from byte zero for each diagnostic.
+    if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN) {
+        let Ok(mut cache) = table.footer_cache.try_borrow_mut() else {
+            return false;
+        };
+        cache.reset_for_theme(theme);
+        let handler = cache.handler.get_or_insert_with(|| make_handler(theme));
+        let header = diagnostic_header(diag);
+        return handler.render_report(out, &header).is_ok();
+    }
+    write_fast_header(out, diag, &plan.glyphs);
+    true
 }
 
 fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
@@ -1243,8 +1268,8 @@ mod tests {
             (format!("{wide}界here"), "message", "label"),
             (format!("here{wide}\x1f"), "message", "label"),
             (format!("{wide}\x7fhere"), "message", "label"),
-            (format!("{wide}here"), wide.as_str(), "label"),
-            (format!("{wide}here"), "message", wide.as_str()),
+            (format!("{wide}here"), "message", "multi\nline"),
+            (format!("{wide}here"), "message", "tab\tlabel"),
         ] {
             let start = u32::try_from(text.find("here").expect("highlight")).expect("offset");
             let src = SourceFile::new(FileId(0), "wide.hcl", text.as_str()).expect("source");
@@ -1270,6 +1295,48 @@ mod tests {
                     reference_render_envelope(&env, &src, theme),
                     "{theme:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_messages_wide_labels_and_utf8_paths_match_miette() {
+        let wide = "x".repeat(128);
+        let wrapped = "unknown strategy for the requested asset ".repeat(5);
+        for path in ["valid.hcl", "portefeuille_été.hcl", "資産/調整.hcl"] {
+            let src = SourceFile::new(FileId(0), path, "before\nhere\nafter\n").expect("source");
+            let table = LineTable::new(src.text());
+            for (message, label) in [
+                (wide.as_str(), "label"),
+                ("short", wide.as_str()),
+                (wrapped.as_str(), wide.as_str()),
+                ("multiple\nlines", "here"),
+                ("予算", "here"),
+                ("", "label"),
+            ] {
+                for severity in [Severity::Error, Severity::Warning, Severity::Note] {
+                    let diag = make_diag_with_severity(
+                        severity,
+                        DiagCode::E3004,
+                        message,
+                        SourceSpan::new(FileId(0), 7, 11),
+                        Some(label),
+                    )
+                    .with_help(wrapped.as_str());
+                    let mut env = DiagnosticEnvelope::default();
+                    env.push(diag.clone());
+                    for theme in THEMES {
+                        let mut out = String::new();
+                        assert!(try_render_fast_snippet(
+                            &mut out, &diag, &src, &table, theme
+                        ));
+                        assert_eq!(
+                            out,
+                            reference_render_envelope(&env, &src, theme),
+                            "{theme:?} {message:?} {label:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1769,9 +1836,8 @@ mod tests {
                     &table,
                     RenderTheme::UnicodeColor,
                 );
-                let expect_fast = msg_len <= 108;
-                assert_eq!(
-                    hit_fast, expect_fast,
+                assert!(
+                    hit_fast,
                     "unexpected fast-path gate for msg_len={msg_len} help_len={help_len}"
                 );
                 let actual = render_diagnostic(&diag, &src, RenderTheme::UnicodeColor);
