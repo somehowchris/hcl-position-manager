@@ -7,8 +7,7 @@
 //! - Hierarchical semantic symbol outline (`workspace`, `asset`, `position`, `risk_mandate`, `action`, `module`, ...)
 //! - Context-aware cursor completions & top-level block keyword catalog (`BLOCK_SCHEMAS`)
 //! - Flow graph summary (mode, nodes, edges, positions, actions, waves, chains)
-//! - Single-slot cached document skipping redundant re-parses and full-buffer hashing when
-//!   buffer text is unchanged.
+//! - Cached document for cursor motion and a bounded restore point for undoing a typo.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -31,6 +30,11 @@ use serde::{Deserialize, Serialize};
 pub const MAX_HCL_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 const SCORE_COMPLETION_LIMIT: usize = 32;
+
+// A restore point also owns its parsed arena and symbol index. Restrict this extra
+// retention to small documents and drop it on the very next different analysis.
+const MAX_UNDO_SOURCE_BYTES: usize = 128 * 1024;
+const MAX_UNDO_EDIT_BYTES: usize = 4; // One UTF-8 scalar can occupy four bytes.
 
 /// Compact diagnostic severity tag for native shells.
 #[expect(
@@ -163,11 +167,15 @@ pub struct HclAnalysis {
     pub flow_summary: HclFlowSummary,
 }
 
-/// Single-slot parsed document cache avoiding redundant AST re-parses and full re-compilations
-/// when document text & logical path are unchanged.
+/// Parsed document cache with one restore point for undoing a typo.
+///
+/// A small edit that introduces errors can retain a clean draft if both sources
+/// are at most 128 KiB. The next distinct analysis can reuse that draft only
+/// when its normalized path and source bytes match.
 #[derive(Debug, Default)]
 pub struct HclIntelCache {
     slot: Option<CachedHclDoc>,
+    undo: Option<Box<CachedHclDoc>>,
     cursor_slot: Option<ParsedCursorCache>,
     fallback_analysis: Option<HclAnalysis>,
 }
@@ -259,6 +267,35 @@ struct CachedHclDoc {
 }
 
 impl CachedHclDoc {
+    fn can_undo_to(&self, previous: &Self) -> bool {
+        let before = &previous.parsed.source;
+        let after = &self.parsed.source;
+        let longer = before.len().max(after.len());
+        if self.cached_analysis.ok
+            || !previous.cached_analysis.ok
+            || longer > MAX_UNDO_SOURCE_BYTES
+            || before.len().abs_diff(after.len()) > MAX_UNDO_EDIT_BYTES
+            || self.logical_path != previous.logical_path
+        {
+            return false;
+        }
+
+        // A paste can replace the whole document without changing its length.
+        // Keep only edits confined to a small range between unchanged bytes.
+        let prefix = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = before
+            .bytes()
+            .rev()
+            .zip(after.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        longer <= prefix + suffix + MAX_UNDO_EDIT_BYTES
+    }
+
     fn matches_analysis(&self, path: &str, source: &str, analysis: &HclAnalysis) -> bool {
         source.len() <= MAX_HCL_SOURCE_BYTES
             && self.parsed.source.len() == source.len()
@@ -295,17 +332,18 @@ impl CachedHclDoc {
 }
 
 impl HclIntelCache {
-    /// Creates an empty single-slot document cache.
+    /// Creates an empty document cache.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             slot: None,
+            undo: None,
             cursor_slot: None,
             fallback_analysis: None,
         }
     }
 
-    /// Analyzes `source` synchronously (`< 5 ms` target), reusing the internal single-slot
+    /// Analyzes `source` synchronously (`< 5 ms` target), reusing the internal
     /// document cache when `(path, source)` match (recomputing only cursor completions on
     /// cursor-only motions).
     pub fn analyze(
@@ -330,11 +368,7 @@ impl HclIntelCache {
         cursor_utf16: usize,
     ) -> &HclAnalysis {
         let logical_path = normalize_logical_path(path);
-        let is_hit = source.len() <= MAX_HCL_SOURCE_BYTES
-            && self.slot.as_ref().is_some_and(|doc| {
-                doc.logical_path == logical_path && doc.parsed.matches_source(source)
-            });
-        if is_hit {
+        if self.select_cached_document(logical_path, source) {
             if let Some(doc) = self.slot.as_mut() {
                 let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);
                 doc.refresh_completions_for_cursor(source, clamped_cursor);
@@ -342,9 +376,15 @@ impl HclIntelCache {
             }
         } else {
             let (analysis, doc_opt) = analyze_internal(path, source, version, cursor_utf16);
-            self.cursor_slot = None;
             if let Some(doc) = doc_opt {
                 self.fallback_analysis = None;
+                if self
+                    .slot
+                    .as_ref()
+                    .is_some_and(|previous| doc.can_undo_to(previous))
+                {
+                    self.undo = self.slot.take().map(Box::new);
+                }
                 self.slot = Some(doc);
             } else {
                 self.slot = None;
@@ -357,6 +397,26 @@ impl HclIntelCache {
             self.fallback_analysis
                 .get_or_insert_with(HclAnalysis::default)
         }
+    }
+
+    fn select_cached_document(&mut self, logical_path: &str, source: &str) -> bool {
+        let matches = |doc: &CachedHclDoc| {
+            source.len() <= MAX_HCL_SOURCE_BYTES
+                && doc.logical_path == logical_path
+                && doc.parsed.matches_source(source)
+        };
+        if self.slot.as_ref().is_some_and(matches) {
+            return true;
+        }
+
+        // Cursor changes keep the restore point. Any other analysis consumes it,
+        // including a different file, a second error or an oversized buffer.
+        self.cursor_slot = None;
+        let Some(previous) = self.undo.take().filter(|doc| matches(doc)) else {
+            return false;
+        };
+        self.slot = Some(*previous);
+        true
     }
 
     /// Returns the currently cached clamped cursor offset if a parsed document is resident.
@@ -999,6 +1059,128 @@ mod cursor_cache_parity_tests {
     use crate::{
         AppCommand, AppCore, DirtySlices, TestHarnessConfig, fixtures::SAMPLE_HCL_STRATEGY,
     };
+
+    #[test]
+    fn undo_restores_the_clean_document_and_refreshes_cursor_and_version() {
+        let source = format!("# 🚀\n{SAMPLE_HCL_STRATEGY}");
+        let broken = format!("{source}a");
+        let mut cache = HclIntelCache::new();
+        assert!(cache.analyze_ref("", &source, 1, 0).ok);
+        // Verify that the same allocation survives both transitions without timing the test.
+        let original = cache.slot.as_ref().unwrap().parsed.source.as_ptr();
+        assert!(!cache.analyze_ref("strategy.hcl", &broken, 2, 0).ok);
+        assert_eq!(
+            cache.undo.as_ref().unwrap().parsed.source.as_ptr(),
+            original
+        );
+        let _ = cache.analyze_ref("", &broken, 3, usize::MAX);
+        let _ = cache.complete("unrelated", 0);
+        assert!(cache.cursor_slot.is_some());
+        let cursor = source
+            .split_once("asset.usdc_base")
+            .unwrap()
+            .0
+            .encode_utf16()
+            .count()
+            + "asset.".len();
+        let restored = cache.analyze("strategy.hcl", &source, 4, cursor);
+        assert_eq!(restored, analyze_hcl_offline("", &source, 4, cursor));
+        assert_eq!(
+            cache.slot.as_ref().unwrap().parsed.source.as_ptr(),
+            original
+        );
+        assert!(cache.undo.is_none());
+        assert!(cache.cursor_slot.is_none());
+        assert_eq!(cache.cached_clamped_cursor(), Some(cursor));
+        assert_eq!(
+            cache.complete(&source, cursor),
+            complete_at_cursor(&source, cursor, None, None)
+        );
+        assert_eq!(
+            cache.hover(&source, cursor),
+            hover_at_cursor(&source, cursor, None, None)
+        );
+    }
+
+    #[test]
+    fn undo_is_consumed_on_the_next_distinct_analysis_even_on_a_miss() {
+        let mut cache = HclIntelCache::new();
+        let source = SAMPLE_HCL_STRATEGY;
+        let broken = format!("{source}a");
+        let other = source.replace("base_usdc_reserve", "base_usdc_reserv2");
+        assert_eq!(source.len(), other.len());
+        assert_ne!(source, other);
+        assert!(cache.analyze_ref("a.hcl", &other, 0, 0).ok);
+        let oversized = "x".repeat(MAX_HCL_SOURCE_BYTES + 1);
+        for (path, next) in [
+            ("other.hcl", source),
+            ("a.hcl", other.as_str()),
+            ("a.hcl", format!("{source}b").as_str()),
+            ("a.hcl", oversized.as_str()),
+        ] {
+            assert!(cache.analyze_ref("a.hcl", source, 1, 0).ok);
+            assert!(cache.undo.is_none());
+            assert!(!cache.analyze_ref("a.hcl", &broken, 2, 0).ok);
+            assert!(cache.undo.is_some());
+            assert_eq!(
+                cache.analyze(path, next, 3, 1),
+                analyze_hcl_offline(path, next, 3, 1)
+            );
+            assert!(cache.undo.is_none());
+            assert_eq!(
+                cache.slot.as_ref().map(|doc| doc.logical_path.as_str()),
+                (next.len() <= MAX_HCL_SOURCE_BYTES).then_some(path)
+            );
+        }
+    }
+
+    #[test]
+    fn undo_requires_a_local_edit_in_the_same_file_and_caps_both_sources() {
+        let source = SAMPLE_HCL_STRATEGY;
+        let padded = |size| format!("{source}#{}\n", "x".repeat(size - source.len() - 2));
+        let limit = MAX_UNDO_SOURCE_BYTES;
+        let check = |clean: &str, path: &str, broken: &str, eligible: bool| {
+            let mut cache = HclIntelCache::new();
+            assert!(cache.analyze_ref("a.hcl", clean, 1, 0).ok);
+            assert!(!cache.analyze_ref(path, broken, 2, 0).ok);
+            assert_eq!(cache.undo.is_some(), eligible);
+        };
+        check(source, "other.hcl", &format!("{source}a"), false);
+        let paste = source.replacen("asset.", "x y z!", 1);
+        let typo = source.replacen("asset.", "assxt.", 1);
+        check(source, "a.hcl", &paste, false);
+        check(source, "a.hcl", &typo, true);
+        check(source, "a.hcl", &format!("{source}🚀a"), false);
+        let clean = padded(limit - 4);
+        check(&clean, "a.hcl", &format!("{clean}🚀"), true);
+        let full = padded(limit);
+        check(&full, "a.hcl", &format!("{full}a"), false);
+        let over = padded(limit + 1);
+        check(&over, "a.hcl", &over.replacen('}', "", 1), false);
+    }
+
+    #[test]
+    fn undo_restores_score_without_reinstating_review() {
+        let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+        assert!(core.snapshot().review.certificate.is_some());
+        let mut expected = core.snapshot().score.analysis.clone();
+        expected.version += 2;
+        for buffer in [
+            format!("{SAMPLE_HCL_STRATEGY}a"),
+            String::from(SAMPLE_HCL_STRATEGY),
+        ] {
+            let out = core.dispatch(AppCommand::EditHclBuffer {
+                buffer,
+                cursor_utf16: 0,
+            });
+            assert!(out.dirty.contains(DirtySlices::SCORE));
+            assert!(core.snapshot().review.source_stale);
+            assert!(core.snapshot().review.certificate.is_none());
+            assert!(!core.sign_gate().is_ready());
+        }
+        assert_eq!(core.snapshot().score.analysis, expected);
+        assert_eq!(core.snapshot().score.document_version, expected.version);
+    }
 
     #[test]
     fn score_cursor_moves_show_the_first_32_matches_and_keep_the_last_nonempty_list() {
