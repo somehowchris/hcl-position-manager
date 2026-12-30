@@ -464,6 +464,51 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) protocol_legs: BTreeMap<TxLogKey, Vec<ProtocolLifecycleLeg>>,
     /// Decoded DEX `Swap` event corroborations grouped by canonical transaction key (`R3-M6`).
     pub(crate) dex_swaps: BTreeMap<TxLogKey, Vec<DexSwapEvidence>>,
+    pub(crate) log_blocks: LogBlocks,
+}
+
+/// Hash of every block that a log came from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LogBlocks(BTreeMap<u64, B256>);
+
+impl LogBlocks {
+    /// Fails with [`RpcError::ReorgDetected`] if logs of this block came from another branch.
+    pub(crate) fn check_branch(&self, header: &SnapshotHeader) -> Result<(), RpcError> {
+        for (block, hash) in [
+            (Some(header.block_number), header.block_hash),
+            (header.block_number.checked_sub(1), header.parent_hash),
+        ] {
+            let observed = block.and_then(|block| self.0.get(&block));
+            if let Some(&observed) = observed
+                && observed != hash
+            {
+                return Err(RpcError::ReorgDetected {
+                    chain: header.chain,
+                    expected: hash,
+                    observed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the block of a log. Without a hash nothing tells which branch the log belongs to.
+    fn record(&mut self, chain: Chain, block: u64, log: &Log) -> Result<(), RpcError> {
+        let observed = log.block_hash.ok_or(RpcError::BlockContextMismatch {
+            chain,
+            block,
+            detail: "log has no block hash",
+        })?;
+        let expected = *self.0.entry(block).or_insert(observed);
+        if observed != expected {
+            return Err(RpcError::ReorgDetected {
+                chain,
+                expected,
+                observed,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The cursor and its backwards-query fallback must see the same history window.
@@ -811,6 +856,7 @@ impl WalletLogFootprint {
             erc20_transfer_meta: BTreeMap::new(),
             protocol_legs: BTreeMap::new(),
             dex_swaps: BTreeMap::new(),
+            log_blocks: LogBlocks::default(),
         }
     }
 }
@@ -927,6 +973,14 @@ pub(crate) async fn scan_wallet_log_footprint(
         &filters,
     );
 
+    // The gateway keeps logs of unfinalized blocks for some seconds, also after a reorg replaced
+    // those blocks, so read that part past its cache. If this lookup fails, read all of it so.
+    let uncached_from = client
+        .fetch_snapshot_header(spec.chain, BlockNumberOrTag::Finalized)
+        .await
+        .map_or(0, |finalized| finalized.block_number.saturating_add(1));
+
+    let mut footprint = WalletLogFootprint::default();
     // Deduplicate logs across overlapping topic scans by (block, tx_idx, log_idx).
     // Dispatch independent topic batches concurrently (bounded by client-wide RPC semaphore)
     // instead of sequentially, falling back to halved topic0 lists on single-block limit
@@ -936,7 +990,7 @@ pub(crate) async fn scan_wallet_log_footprint(
         4,
         scan_batches
             .into_iter()
-            .map(|scan| execute_wallet_log_scan_batch(client, scan)),
+            .map(|scan| execute_wallet_log_scan_batch(client, scan, uncached_from)),
     )
     .await?;
     for logs in scan_results {
@@ -947,11 +1001,17 @@ pub(crate) async fn scan_wallet_log_footprint(
             let (Some(blk), Some(tx_idx), Some(log_idx)) =
                 (log.block_number, log.transaction_index, log.log_index)
             else {
-                continue;
+                return Err(IndexerError::Rpc(RpcError::BlockContextMismatch {
+                    chain: spec.chain,
+                    block: log.block_number.unwrap_or(to_block),
+                    detail: "log has no position in the chain",
+                }));
             };
+            footprint.log_blocks.record(spec.chain, blk, &log)?;
             deduped.entry((blk, tx_idx, log_idx)).or_insert(log);
         }
     }
+    footprint.log_blocks.check_branch(&bounds.pin_header)?;
     // Re-verify `pin_header` canonicality AFTER adaptive log scanning so torn reorgs fail closed.
     client.verify_header_canonical(&bounds.pin_header).await?;
 
@@ -971,7 +1031,6 @@ pub(crate) async fn scan_wallet_log_footprint(
         }
     }
 
-    let mut footprint = WalletLogFootprint::default();
     let mut contract_index_matches = true;
     let chain_id = spec.chain.chain_id();
 
@@ -1095,6 +1154,7 @@ pub(crate) async fn scan_wallet_log_footprint(
         spec.chain,
         spec.owner,
         initial_chunk_size,
+        uncached_from,
         &mut footprint,
     )
     .await?;
@@ -1139,11 +1199,13 @@ fn make_wallet_log_request(
 async fn execute_wallet_log_scan_batch(
     client: &ErpcClient,
     initial: WalletLogScanBatch,
+    uncached_from: u64,
 ) -> Result<Vec<Log>, IndexerError> {
     let mut stack: Vec<WalletLogScanBatch> = vec![initial];
     let mut out: Vec<Log> = Vec::new();
 
-    while let Some(batch) = stack.pop() {
+    while let Some(mut batch) = stack.pop() {
+        batch.request.uncached_from_block = Some(uncached_from);
         match client.get_logs_adaptive(&batch.request).await {
             Ok(mut logs) => out.append(&mut logs),
             Err(RpcError::ChunkLimitExhausted { block, detail }) => {
@@ -2967,11 +3029,13 @@ async fn execute_counterparty_swap_batch(
     span_cap: u64,
     initial: CounterpartySwapBatch,
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+    uncached_from: u64,
 ) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
     let mut out = Vec::new();
 
-    while let Some(batch) = stack.pop() {
+    while let Some(mut batch) = stack.pop() {
+        batch.request.uncached_from_block = Some(uncached_from);
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
         match client.get_logs_adaptive(&batch.request).await {
@@ -3186,6 +3250,7 @@ async fn fetch_corroborating_counterparty_swaps(
     chain: Chain,
     owner: Address,
     max_span_blocks: u64,
+    uncached_from: u64,
     footprint: &mut WalletLogFootprint,
 ) -> Result<(), IndexerError> {
     let lookups = collect_counterparty_swap_lookups(footprint);
@@ -3197,17 +3262,19 @@ async fn fetch_corroborating_counterparty_swaps(
     let scan_batches = build_counterparty_swap_scan_batches(chain, span_cap, &lookups);
     let batch_results = run_bounded_indexed(
         8,
-        scan_batches
-            .into_iter()
-            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
+        scan_batches.into_iter().map(|batch| {
+            execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups, uncached_from)
+        }),
     )
     .await?;
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
     for matched in batch_results.into_iter().flatten() {
+        let block = matched.tx_key.0;
+        footprint.log_blocks.record(chain, block, &matched.log)?;
         if let (Some(ti), Some(li)) = (matched.log.transaction_index, matched.log.log_index)
-            && !seen_log_ids.insert((matched.tx_key.0, ti, li))
+            && !seen_log_ids.insert((block, ti, li))
         {
             continue;
         }

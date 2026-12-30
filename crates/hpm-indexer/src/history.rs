@@ -2472,7 +2472,13 @@ async fn reconstruct_wallet_history_core(
             .await
             .map(|fp| (fp, None))
         };
-        let (footprint, mut disc_state) = match scan_res {
+        let scan_res = scan_res.and_then(|(footprint, disc_state)| {
+            for checkpoint in &schedule {
+                footprint.log_blocks.check_branch(&checkpoint.header)?;
+            }
+            Ok((footprint, disc_state))
+        });
+        let (mut footprint, mut disc_state) = match scan_res {
             Ok(pair) => pair,
             Err(IndexerError::Rpc(
                 err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
@@ -2503,6 +2509,7 @@ async fn reconstruct_wallet_history_core(
                 .unwrap_or_else(|| footprint.checkpoint_ledger())
                 .interactions,
         );
+        let log_blocks = std::mem::take(&mut footprint.log_blocks);
         let footprint = footprint.into_checkpoint_ledger();
         let ledger = shared.unwrap_or_else(|| footprint.checkpoint_ledger());
 
@@ -2524,7 +2531,12 @@ async fn reconstruct_wallet_history_core(
                 &run_cache,
             )
             .await
-            {
+            .and_then(|headers| {
+                for header in &headers {
+                    log_blocks.check_branch(header)?;
+                }
+                Ok(headers)
+            }) {
                 Ok(headers) => headers,
                 Err(IndexerError::Rpc(
                     err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
@@ -2542,6 +2554,7 @@ async fn reconstruct_wallet_history_core(
                 let _ = block_hdr_map.insert(hdr.block_number, hdr);
             }
         }
+        drop(log_blocks);
 
         // 3. Partition schedule checkpoints into verified warm cache hits vs cold archive probes
         //    BEFORE pricing so canonical oracle pricing (`AaveV3Oracle`), cold checkpoint probes,

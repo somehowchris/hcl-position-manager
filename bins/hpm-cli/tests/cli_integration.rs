@@ -1205,9 +1205,10 @@ async fn diff_with_mock_head(replacement_hash: Option<B256>) -> TestResult<Outpu
         selectors,
         [
             (String::from("latest"), false),
+            (String::from("finalized"), false),
             (format!("0x{HEAD:x}"), true)
         ],
-        "expected one snapshot and one uncached canonical check"
+        "expected one snapshot, one finalized block and one uncached canonical check"
     );
     Ok(out)
 }

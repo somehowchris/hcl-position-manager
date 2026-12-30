@@ -12348,9 +12348,10 @@ async fn history_cold_vs_warm_exact_report_equality_and_multicall_eth_balance_fo
         "all 4 checkpoints must hit redb cache on warm pass"
     );
     // Deduplicated canonical verification: 4 checkpoints (4+4 headers in Step 1) + 1 post-scan
-    // pin + 2 cashflows + 4 full-schedule final live checks = 15 total block header checks.
+    // pin + 2 cashflows + 4 full-schedule final live checks + 1 lookup of the finalized block = 16
+    // total block header reads.
     assert!(
-        hdr_warm_delta <= 15,
+        hdr_warm_delta <= 16,
         "deduplicated warm canonicality checks must avoid redundant re-verifications, got {hdr_warm_delta}"
     );
 
