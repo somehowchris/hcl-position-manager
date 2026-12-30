@@ -2567,7 +2567,10 @@ fn try_resplit_batch(
 /// the shared capacity budget. Only used for nonzero-sized elements.
 fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
     if values.len() == values.capacity() {
-        let add = values.len().max(3).min(*spare / size_of::<T>());
+        let Some(remaining) = spare.checked_div(size_of::<T>()) else {
+            return false;
+        };
+        let add = values.len().max(3).min(remaining);
         if add == 0 {
             return false;
         }
