@@ -23,7 +23,7 @@ use crate::ast::{AstArena, BlockId, BlockKind, ExprId, ExprKind, ObjectKeyKind, 
 use crate::compiler::ModuleResolutionPolicy;
 use crate::eval::{
     ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
-    TypedValue, eval_expr_in_scope,
+    ParameterValue, ParameterValues, TypedValue, eval_expr_in_scope,
 };
 use crate::parser::parse_source;
 use crate::schema::{parse_b256_literal, require_single_label};
@@ -42,7 +42,7 @@ pub(crate) struct ScheduledBlock {
     /// (enables module-local `contract`/`asset`/`local` resolution inside exported templates).
     pub module_namespace: Option<Arc<str>>,
     /// Shared parameter bindings active for this expanded block (`param.<name>` / `var.<name>`).
-    pub param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    pub param_bindings: Option<Arc<ParameterValues>>,
 }
 
 /// Output of Pass 3 template & module expansion.
@@ -71,7 +71,7 @@ struct TemplateEntry {
 struct LoadedModule {
     arena_idx: usize,
     sha256: B256,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Arc<ParameterValues>>,
     max_subtree_depth: usize,
 }
 
@@ -89,7 +89,7 @@ struct PendingModuleUse {
     arena_idx: usize,
     block_id: BlockId,
     module_namespace: Arc<str>,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Arc<ParameterValues>>,
 }
 
 /// Intermediate state between Phase A (recursive `module` loading) and Phase B (`use` expansion),
@@ -313,7 +313,7 @@ struct PreparedUseInvocation {
     tpl_name: String,
     tpl_span: SourceSpan,
     use_span: SourceSpan,
-    param_bindings: BTreeMap<String, TypedValue>,
+    param_bindings: ParameterValues,
 }
 
 struct ModuleHeader {
@@ -323,7 +323,7 @@ struct ModuleHeader {
     pinned_sha: B256,
     sha_span: SourceSpan,
     block_span: SourceSpan,
-    param_bindings: BTreeMap<String, TypedValue>,
+    param_bindings: ParameterValues,
 }
 
 impl LoaderState<'_> {
@@ -624,7 +624,7 @@ impl LoaderState<'_> {
         top_len: usize,
         block_span: SourceSpan,
         canonical_ns: &Arc<str>,
-        shared_bindings: Option<&Arc<BTreeMap<String, TypedValue>>>,
+        shared_bindings: Option<&Arc<ParameterValues>>,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         for idx in 0..top_len {
@@ -1106,10 +1106,7 @@ fn canonical_module_namespace(src_key: &str) -> Arc<str> {
 /// Compares two module parameter binding maps strictly by semantic payload & type (ignoring
 /// cosmetic call-site `SourceSpan` differences so valid diamond re-imports succeed while
 /// conflicting values fail closed).
-fn param_bindings_equal(
-    lhs: Option<&BTreeMap<String, TypedValue>>,
-    rhs: &BTreeMap<String, TypedValue>,
-) -> bool {
+fn param_bindings_equal(lhs: Option<&ParameterValues>, rhs: &ParameterValues) -> bool {
     let Some(lhs) = lhs else {
         return rhs.is_empty();
     };
@@ -1118,14 +1115,25 @@ fn param_bindings_equal(
     }
     lhs.iter().all(|(k, lv)| {
         rhs.get(k)
-            .is_some_and(|rv| lv.ty == rv.ty && lv.payload == rv.payload)
+            .is_some_and(|rv| lv.value.ty == rv.value.ty && lv.value.payload == rv.value.payload)
     })
+}
+
+fn eval_param_value(
+    arena: &AstArena,
+    expr_id: ExprId,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ParameterValue> {
+    scope
+        .forwarded_collection(arena, expr_id)
+        .or_else(|| eval_owned_param(arena, expr_id, scope, diagnostics).map(ParameterValue::from))
 }
 
 /// Evaluates a single `use`/`module` parameter expression, gracefully deferring
 /// `position.<name>` (including nested module paths like `position.weth_pos.inner.wrapped`)
 /// declared later in Pass 5a as symbolic position-name string references.
-fn eval_param_value(
+fn eval_owned_param(
     arena: &AstArena,
     expr_id: ExprId,
     scope: EvalScope<'_>,
@@ -1177,7 +1185,7 @@ fn collect_param_bindings(
     skip_keys: &[&str],
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> BTreeMap<String, TypedValue> {
+) -> ParameterValues {
     let mut param_bindings = BTreeMap::new();
     for &attr_id in arena.child_attrs(block.attrs) {
         let Some(attr) = arena.get_attr(attr_id) else {

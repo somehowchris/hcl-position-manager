@@ -35,10 +35,10 @@ use crate::contracts::{
 };
 use crate::eval::{
     ActionOutputIndex, ActionOutputSlot, AssetDef, ConstMapIndexCache, ConstValue, EvalEnv,
-    EvalPayload, EvalScope, ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag,
-    dep_kind_for_provenance, eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref,
-    is_null_const, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
-    parse_raw_u256,
+    EvalPayload, EvalScope, ParameterValues, ScopedKey, SsaEvalSink, TypedValue,
+    asset_mismatch_diag, dep_kind_for_provenance, eval_expr_in_scope, eval_expr_ssa_in_scope,
+    is_descriptor_ref, is_null_const, join_provenance, materialize_value_in_graph,
+    parse_decimal_to_u256, parse_raw_u256,
 };
 use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
@@ -553,7 +553,7 @@ pub(crate) fn compile_parsed_returning_arena(
 }
 
 type SavedBlockScope = (
-    Option<Arc<BTreeMap<String, TypedValue>>>,
+    Option<Arc<ParameterValues>>,
     Option<Arc<str>>,
     Option<Arc<str>>,
 );
@@ -565,7 +565,7 @@ struct CompilerState<'a> {
     env: EvalEnv,
     action_output_index: ActionOutputIndex,
     map_index_cache: ConstMapIndexCache,
-    active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
+    active_overlay: Option<Arc<ParameterValues>>,
     active_prefix: Option<Arc<str>>,
     active_module_ns: Option<Arc<str>>,
     contracts: BTreeMap<String, CompiledContract>,
@@ -626,7 +626,7 @@ struct DeferredLocal {
     name: String,
     arena_idx: usize,
     expr_id: ExprId,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Arc<ParameterValues>>,
 }
 
 impl<'a> CompilerState<'a> {
@@ -725,8 +725,8 @@ impl<'a> CompilerState<'a> {
 
     fn swap_overlay(
         &mut self,
-        next: Option<&Arc<BTreeMap<String, TypedValue>>>,
-    ) -> Option<Arc<BTreeMap<String, TypedValue>>> {
+        next: Option<&Arc<ParameterValues>>,
+    ) -> Option<Arc<ParameterValues>> {
         core::mem::replace(&mut self.active_overlay, next.map(Arc::clone))
     }
 
@@ -1620,8 +1620,9 @@ impl<'a> CompilerState<'a> {
             .as_deref()
             .and_then(|bindings| bindings.get(raw_name))
         {
-            if check_type_compat_val(declared_ty, tpl_bound, label_span, diagnostics) {
-                self.insert_input(name, tpl_bound.clone());
+            let value = tpl_bound.to_input();
+            if check_type_compat_val(declared_ty, &value, label_span, diagnostics) {
+                self.insert_input(name, value);
             }
             return;
         }
@@ -5406,7 +5407,7 @@ struct PendingLocal {
     arena_idx: usize,
     expr_id: ExprId,
     key_span: SourceSpan,
-    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
+    param_bindings: Option<Arc<ParameterValues>>,
 }
 
 fn collect_pending_locals(
@@ -8358,6 +8359,113 @@ mod tests {
 
     use super::*;
     use crate::compile_str;
+
+    #[test]
+    fn nested_use_shares_parameter_collections_and_keeps_distinct_spans() {
+        let source = SourceFile::new(
+            hpm_domain::FileId(0),
+            "nested.hcl",
+            r#"
+template "row" {
+  output "cap" { value = param.limits[0] }
+}
+template "book" {
+  use "east" {
+    template = "row"
+    limits = param.table
+    map = param.rules
+  }
+  use "west" {
+    template = "row"
+    params = { limits = param.table, map = param.rules }
+  }
+}
+use "run" {
+  template = "book"
+  table = [2, 3]
+  rules = { bonus = 5 }
+}
+"#,
+        )
+        .expect("valid source");
+        let parsed = parse_source(&source);
+        let mut diagnostics = parsed.diagnostics;
+        let env = EvalEnv::default();
+        let modules = load_modules_pass(
+            parsed.arena,
+            &BTreeMap::new(),
+            None,
+            None,
+            ModuleResolutionPolicy::RegistryOnly,
+            &env,
+            &mut diagnostics,
+        );
+        let expanded = expand_uses_pass(modules, &env, &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{diagnostics:?}");
+        let mut blocks = expanded
+            .blocks
+            .iter()
+            .filter_map(|b| b.param_bindings.as_deref());
+        let east = blocks.next().expect("first row");
+        let west = blocks.next().expect("second row");
+        for key in ["limits", "map"] {
+            let first = east.get(key).expect("first parameter");
+            let second = west.get(key).expect("second parameter");
+            assert!(Arc::ptr_eq(&first.value, &second.value));
+            assert_ne!(first.to_input().span, second.to_input().span);
+        }
+    }
+
+    #[test]
+    fn forwarded_parameter_respects_nearest_scope_and_input_diagnostic_span() {
+        let program = r#"
+template "row" {
+  output "cap" { value = param.limits[0] }
+}
+template "sub" {
+  use "a" {
+    template = "row"
+    params { limits = param.table }
+  }
+}
+template "book" {
+  use "one" {
+    template = "sub"
+    table = [5]
+  }
+  use "two" {
+    template = "sub"
+    key = 0
+  }
+}
+use "run" {
+  template = "book"
+  table = [3]
+}
+"#;
+        let result = compile_str("nested.hcl", program, None, &CompileOptions::default());
+        let compiled = result.program.expect("successful compilation");
+        for (name, n) in [("run_one_a_cap", 5_u64), ("run_two_a_cap", 3)] {
+            assert_eq!(
+                compiled.outputs.get(name).expect("row").const_value,
+                Some(ConstValue::Uint256(U256::from(n)))
+            );
+        }
+        let invalid = program.replace(
+            r#"output "cap" { value = param.limits[0] }"#,
+            r#"input "limits" { type = "uint256" }"#,
+        );
+        let result = compile_str("nested.hcl", &invalid, None, &CompileOptions::default());
+        let start =
+            u32::try_from(invalid.find("param.table").expect("parameter")).expect("short source");
+        let end = start.saturating_add(11);
+        let span = SourceSpan::new(hpm_domain::FileId(0), start, end);
+        assert_eq!(result.diagnostics.diagnostics.len(), 2);
+        for d in &result.diagnostics.diagnostics {
+            assert_eq!(d.code, DiagCode::E3004);
+            assert_eq!(d.primary_span, Some(span));
+        }
+    }
 
     #[test]
     fn bound_quantities_and_shares_use_first_alias_after_expansion() {
