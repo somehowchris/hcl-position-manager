@@ -1824,7 +1824,7 @@ impl<'a> DeltaSyncEngine<'a> {
             let events = creations_by_factory
                 .get(&factory)
                 .map_or(&[][..], Vec::as_slice);
-            if !has_pending_creation(working, &mut seed_index, events, floor, block_number)? {
+            if !has_pending_creation(working, &mut seed_index, events, floor, block_number, None)? {
                 updates.push((factory, block_number));
             }
         }
@@ -2278,22 +2278,26 @@ fn group_creations_by_factory(
 }
 
 /// Whether one of a factory's creation `events` in `(floor, block_number]` is still unhydrated and
-/// so blocks advancing its discovery watermark to `block_number`.
+/// so blocks advancing its discovery watermark to `block_number`. When provided, `v4_ids` must
+/// come from the lookup for the current snapshot.
 fn has_pending_creation(
     working: &PoolSnapshot,
     seed_index: &mut SnapshotSeedIndex,
     events: &[&PersistedFactoryCreation],
     floor: u64,
     block_number: u64,
+    v4_ids: Option<&HashMap<B256, u32>>,
 ) -> Result<bool, IndexerError> {
     for ev in events {
         if ev.block_number <= floor || ev.block_number > block_number {
             continue;
         }
-        let pending = if ev.pool_kind == PoolKindTag::CurveNg {
-            ev.block_number < block_number
-        } else {
-            !is_creation_already_indexed(working, ev, seed_index)?
+        let pending = match (ev.pool_kind, v4_ids) {
+            (PoolKindTag::CurveNg, _) => ev.block_number < block_number,
+            (PoolKindTag::UniV4, Some(ids)) => {
+                ev.pool_id.is_none_or(|id| !ids.contains_key(&id.to_b256()))
+            }
+            _ => !is_creation_already_indexed(working, ev, seed_index)?,
         };
         if pending {
             return Ok(true);
@@ -10112,7 +10116,8 @@ mod seed_index_tests {
         ];
         let events = events.iter().collect::<Vec<_>>();
         let pending = |index: &mut SnapshotSeedIndex, floor, tip| {
-            has_pending_creation(&snapshot, index, &events, floor, tip).expect("valid creations")
+            has_pending_creation(&snapshot, index, &events, floor, tip, None)
+                .expect("valid creations")
         };
         let mut index = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES);
 
@@ -10124,6 +10129,62 @@ mod seed_index_tests {
         assert!(matches!(index.uni_v2, LazyColumnSet::Scanned));
         assert!(pending(&mut index, 1_001, 1_003));
         assert!(matches!(index.uni_v2, LazyColumnSet::Indexed(_)));
+    }
+
+    #[test]
+    fn window_watermarks_use_current_v4_ids_without_a_second_index() {
+        let mut snapshot = empty_snapshot();
+        let manager = synthetic_addr(0xf4, 1);
+        let key = |i| UniV4PoolKey {
+            currency0: synthetic_addr(0xe0, 0).into(),
+            currency1: synthetic_addr(0xe1, i).into(),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: Address::ZERO.into(),
+        };
+        snapshot.uni_v4.pool_keys = (0..40).map(key).collect();
+        let event =
+            |block, id| make_creation_record(block, 0, manager, PoolKindTag::UniV4, manager, id);
+        let events = [
+            event(1_001, Some(compute_univ4_pool_id(&key(39)).unwrap())),
+            event(1_002, Some(compute_univ4_pool_id(&key(40)).unwrap())),
+            event(1_003, None),
+        ];
+        let events = events.iter().collect::<Vec<_>>();
+        for admitted in [false, true] {
+            if admitted {
+                snapshot.uni_v4.pool_keys.push(key(40));
+            }
+            let lookup = PoolAddressLookup::from_snapshot(&snapshot, &HashMap::new(), &[]).unwrap();
+            let mut index = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES);
+            let mut fallback = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES);
+            for (floor, tip, expected) in [
+                (1_000, 1_001, false),
+                (1_000, 1_002, !admitted),
+                (1_002, 1_003, true),
+                (1_003, 1_004, false),
+            ] {
+                let pending = |index: &mut SnapshotSeedIndex, ids| {
+                    has_pending_creation(&snapshot, index, &events, floor, tip, ids).unwrap()
+                };
+                assert_eq!(pending(&mut fallback, None), expected);
+                assert_eq!(
+                    pending(&mut index, Some(&lookup.uni_v4_by_id)),
+                    expected,
+                    "admitted={admitted}, range=({floor}, {tip}]"
+                );
+            }
+            assert!(fallback.uni_v4_ids.is_some());
+            assert!(index.uni_v4_ids.is_none());
+        }
+        snapshot.uni_v4.pool_keys.push(UniV4PoolKey {
+            fee: u32::MAX,
+            ..key(41)
+        });
+        assert!(matches!(
+            PoolAddressLookup::from_snapshot(&snapshot, &HashMap::new(), &[]),
+            Err(IndexerError::Overflow("UniV4 fee exceeds uint24"))
+        ));
     }
 
     fn assert_safe_watermark_regime(client: &ErpcClient, pool_count: u32, v4_creations: u32) {

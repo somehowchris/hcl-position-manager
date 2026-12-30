@@ -332,6 +332,10 @@ impl DeltaSyncEngine<'_> {
                         events,
                         reached,
                         block,
+                        // The lookup checked every V4 key before this window and
+                        // is rebuilt after every admission. Reserve and fee
+                        // updates leave the keys unchanged.
+                        Some(&sync.lookup.uni_v4_by_id),
                     )?
                 {
                     reached = block;
