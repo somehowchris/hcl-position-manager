@@ -28,25 +28,29 @@
 //! - **Zero custody (`INV-CLI-06`):** Strictly read-only execution extensions with zero `hpm-exec`
 //!   or private-key dependencies.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use alloy_consensus::transaction::TxHashRef;
 use alloy_consensus::{BlockHeader, Header, Transaction};
 use alloy_eips::BlockNumHash;
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
-use base_common_consensus::{BasePrimitives, BaseTimeUpdateTx, BaseTxEnvelope, Predeploys};
+use base_common_consensus::{
+    BaseBlock, BasePrimitives, BaseTimeUpdateTx, BaseTxEnvelope, Predeploys,
+};
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNodeExtension, BaseNodeRunner, FromExtensionConfig, NodeHooks};
 use futures::TryStreamExt;
 use hpm_domain::{BlockRef, CanonicalWriter, Chain};
 use hpm_exex_core::{
     BundleConditioningMode, CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent,
-    CommittedBlockTransition, DEFAULT_INDEXER_SOCKET_PATH, DEFAULT_STATE_CHANNEL_CAPACITY,
-    DualLaneItem, ExExCheckpoint, ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier,
-    IndexerIpcEvent, OverlayPin, PeerUidAllowlist, ProtocolRiskKind, ProtocolRiskSignal,
-    RawCommittedTx, SentinelWatchlistSync, SharedCodeCache, StateOverlayStack, WatchlistAck,
+    DEFAULT_INDEXER_SOCKET_PATH, DEFAULT_STATE_CHANNEL_CAPACITY, DualLaneItem, ExExCheckpoint,
+    ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OverlayPin,
+    PeerUidAllowlist, ProtocolRiskKind, ProtocolRiskSignal, RawCommittedTx, SentinelWatchlistSync,
+    SharedCodeCache, StateOverlayStack, WatchlistAck,
 };
 use hpm_exex_indexer::{
     DEFAULT_WATCHLIST_CHANNEL_CAPACITY, ExExIndexerConfig, ExExIndexerEngine, ExExIndexerError,
@@ -64,7 +68,8 @@ use hpm_exex_sentinel::{
     PinnedOnnxModelManifest, PoolReserveDrainRule, PositionStateProbe, PrefilterDecision,
     ProtectEconomics, ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule,
     SentinelEngine, SentinelError, SentinelStateStore, Tier0UnsignedWebhookPayload, TriggerClass,
-    TriggerIntentBuildParams, WatchlistRegistry, optimize_protection_exit, select_unwind_pct_bps,
+    TriggerIntentBuildParams, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
+    optimize_protection_exit, select_unwind_pct_bps,
 };
 use hpm_kernel::ConfirmationTier;
 use hpm_rpc::{RollupDaModel, SnapshotHeader};
@@ -73,8 +78,10 @@ use hpm_sim::{
     resolve_base_upgrade,
 };
 use parking_lot::Mutex;
+use reth_execution_types::Chain as RethChain;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
 use reth_node_api::{FullNodeComponents, NodeTypes};
+use reth_primitives_traits::RecoveredBlock;
 use reth_storage_api::{BlockReader, HeaderProvider, StateProviderFactory};
 use smallvec::SmallVec;
 use tokio::sync::{Notify, mpsc, watch};
@@ -86,7 +93,8 @@ pub use crate::bootstrap::{
 };
 use crate::mdbx_bridge::{BaseMdbxStateBridge, MdbxBridgeError, PersistentBaseMdbxBridge};
 pub use crate::transitions::{
-    TierAProbePolicy, chain_to_block_frames, chain_to_block_frames_filtered, chain_to_bundle_diff,
+    TierAProbePolicy, chain_to_block_frames, chain_to_block_frames_filtered,
+    chain_to_block_frames_for_sentinel_with_policy, chain_to_bundle_diff,
     chain_to_committed_transitions, chain_to_committed_transitions_filtered,
     chain_to_committed_transitions_for_sentinel,
     chain_to_committed_transitions_for_sentinel_with_policy,
@@ -311,20 +319,22 @@ pub const fn default_base_post_denim_da_model() -> RollupDaModel {
     }
 }
 
+const DEFAULT_BASE_BID_TIERS: [BidTierSpec; 2] = [
+    BidTierSpec {
+        label: "base_p50",
+        priority_fee_per_gas_wei: 10_000_000,
+        p_incl_bps: 8_500,
+    },
+    BidTierSpec {
+        label: "base_p90",
+        priority_fee_per_gas_wei: 100_000_000,
+        p_incl_bps: 9_800,
+    },
+];
+
 /// Default Base post-Denim priority-fee bid ladder evaluated by `hpm-kernel::protection_math`.
 pub fn default_base_bid_tiers() -> Vec<BidTierSpec> {
-    vec![
-        BidTierSpec {
-            label: "base_p50",
-            priority_fee_per_gas_wei: 10_000_000,
-            p_incl_bps: 8_500,
-        },
-        BidTierSpec {
-            label: "base_p90",
-            priority_fee_per_gas_wei: 100_000_000,
-            p_incl_bps: 9_800,
-        },
-    ]
+    DEFAULT_BASE_BID_TIERS.to_vec()
 }
 
 /// Monitored position configuration enabling [`BaseSentinelExExDriver`] to drive canonical Base
@@ -1162,6 +1172,7 @@ pub struct BaseSentinelExExDriver {
     mdbx_capacity: usize,
     mdbx_bridge: Option<PersistentBaseMdbxBridge>,
     monitored_positions: Vec<BaseMonitoredPosition>,
+    position_index_by_addr: HashMap<Address, SmallVec<[usize; 2]>>,
     base_da_model: RollupDaModel,
     signal_actions: Vec<BaseSentinelSignalAction>,
     emitted_tier0_alerts: Vec<Tier0UnsignedWebhookPayload>,
@@ -1426,6 +1437,9 @@ impl BaseSentinelExExDriver {
         let initial_sync = engine.build_watchlist_sync();
         let _ = bus.watchlist_sender().try_send(initial_sync);
 
+        let monitored_positions = config.monitored_positions.clone();
+        let position_index_by_addr = build_position_address_index(&monitored_positions);
+
         Ok(Self {
             engine,
             bus,
@@ -1435,7 +1449,8 @@ impl BaseSentinelExExDriver {
             subscriber_id,
             mdbx_capacity: config.mdbx_channel_capacity.max(1),
             mdbx_bridge,
-            monitored_positions: config.monitored_positions.clone(),
+            monitored_positions,
+            position_index_by_addr,
             base_da_model: config.base_da_model,
             signal_actions: Vec::new(),
             emitted_tier0_alerts: Vec::new(),
@@ -1548,7 +1563,7 @@ impl BaseSentinelExExDriver {
         let event_arc = match item {
             DualLaneItem::Priority(ev) | DualLaneItem::Bulk(ev) => ev,
         };
-        let event = (*event_arc).clone();
+        let event = Arc::unwrap_or_clone(event_arc);
         let signal_opt = match &event {
             IndexerIpcEvent::ProtocolRiskSignal(sig) => Some(sig.clone()),
             _ => None,
@@ -1625,7 +1640,7 @@ impl BaseSentinelExExDriver {
             let event_arc = match item {
                 DualLaneItem::Priority(ev) | DualLaneItem::Bulk(ev) => ev,
             };
-            let event = (*event_arc).clone();
+            let event = Arc::unwrap_or_clone(event_arc);
             let signal_opt = match &event {
                 IndexerIpcEvent::ProtocolRiskSignal(sig) => Some(sig.clone()),
                 _ => None,
@@ -1751,13 +1766,9 @@ impl BaseSentinelExExDriver {
                 } else {
                     TierAProbePolicy::Include
                 };
-                let transitions = chain_to_committed_transitions_for_sentinel_with_policy(
+                self.handle_committed_chain(
                     new,
-                    self.engine.watchlist(),
                     probe_policy,
-                )?;
-                self.handle_committed_transitions(
-                    transitions,
                     provider,
                     now_unix_secs,
                     &mut signal_actions,
@@ -1772,8 +1783,11 @@ impl BaseSentinelExExDriver {
                     .blocks_iter()
                     .map(|b| recovered_block_to_ref(b))
                     .collect();
-                let frames = chain_to_block_frames_filtered(new, |_, _, _, _, _, _| false);
-                let consolidated_diff = Arc::new(chain_to_bundle_diff(new));
+                // SentinelEngine::handle_canonical_reorged only inspects `committed_blocks.last()`
+                // and `is_empty()`, so emitting a single header-only tip frame avoids O(K*N) dead
+                // `RawCommittedTx` allocations across replacement blocks.
+                let frames = vec![header_only_block_frame(new.tip())];
+                let consolidated_diff = Arc::new(hpm_exex_core::BundleDiffView::default());
                 self.handle_reorged_chain(
                     BASE_CHAIN,
                     reverted_blocks,
@@ -1825,9 +1839,55 @@ impl BaseSentinelExExDriver {
         })
     }
 
-    async fn handle_committed_transitions<P>(
+    async fn flush_committed_header_frames<P>(
         &mut self,
-        transitions: Vec<CommittedBlockTransition>,
+        pending_frames: &mut Vec<CanonicalBlockFrame>,
+        empty_diff: &Arc<hpm_exex_core::BundleDiffView>,
+        provider: &P,
+        now_unix_secs: u64,
+        finished_height: &mut Option<BlockNumHash>,
+        chain_outcomes: &mut Vec<ChainEventOutcome>,
+    ) -> Result<(), BaseExExError>
+    where
+        P: StateProviderFactory,
+    {
+        let Some(tip) = pending_frames.last() else {
+            return Ok(());
+        };
+        let reader = self.switch_mdbx_head(provider, tip.header.number, tip.header.hash)?;
+        let blocks = core::mem::take(pending_frames);
+        let batch_event = ChainFeedEvent::CanonicalCommitted {
+            chain: BASE_CHAIN,
+            blocks,
+            diff: Arc::clone(empty_diff),
+        };
+        let outcome = self
+            .engine
+            .on_chain_event(batch_event, Some(reader), None, now_unix_secs)
+            .await?;
+        if let ChainEventOutcome::CanonicalCommitted {
+            finished_height: token,
+            ..
+        } = &outcome
+        {
+            *finished_height = Some(BlockNumHash::new(token.block_number, token.block_hash));
+        }
+        chain_outcomes.push(outcome);
+        Ok(())
+    }
+
+    /// Direct single-pass canonical `ChainCommitted` handler:
+    /// - Skips allocating dead `Vec<RawCommittedTx>` frames (`SentinelEngine::on_chain_event`
+    ///   never reads `CanonicalBlockFrame.transactions`).
+    /// - Screens borrowed `&BaseTxEnvelope`s in one pass, only computing `tx_hash()`,
+    ///   `encode_2718()`, and lazy `ChainSimulator` construction on admitted candidates.
+    /// - Batches contiguous hit-free runs into ONE `switch_mdbx_head` + ONE `redb`
+    ///   `Durability::Immediate` checkpoint commit while flushing immediately before any
+    ///   candidate-bearing block so pre-block overlay state (`W2-01`/`W2-03`) stays exact.
+    async fn handle_committed_chain<P>(
+        &mut self,
+        chain: &RethChain<BasePrimitives>,
+        probe_policy: TierAProbePolicy,
         provider: &P,
         now_unix_secs: u64,
         signal_actions: &mut Vec<BaseSentinelSignalAction>,
@@ -1835,45 +1895,265 @@ impl BaseSentinelExExDriver {
     where
         P: StateProviderFactory,
     {
-        let mut chain_outcomes = Vec::with_capacity(transitions.len());
-        let mut finished_height: Option<BlockNumHash> = None;
+        if chain.is_empty() {
+            return Err(BaseExExError::EmptyChainNotification);
+        }
 
-        // Step each canonical block sequentially:
-        // 1. Evaluate canonical block transactions touching watched positions against the pre-block
-        //    overlay via `SentinelEngine::evaluate_candidate_tx` (`W2-01`).
-        // 2. Open fail-closed post-block MDBX state reader (`W2-03`) and advance `StateOverlayStack`
-        //    with strict `(prev_number + 1, parent_hash == prev_hash)` continuity (`E9003`).
-        for CommittedBlockTransition { frame, diff } in transitions {
-            let block_actions = self
-                .evaluate_canonical_block_candidates(&frame, now_unix_secs)
-                .await;
+        let mut pending_frames: Vec<CanonicalBlockFrame> = Vec::with_capacity(chain.blocks().len());
+        let mut chain_outcomes: Vec<ChainEventOutcome> = Vec::with_capacity(1);
+        let mut finished_height: Option<BlockNumHash> = None;
+        let empty_diff = Arc::new(hpm_exex_core::BundleDiffView::default());
+        let has_watched = !self.engine.watchlist().all_watched_addresses().is_empty();
+        let mut encode_scratch: Vec<u8> = Vec::new();
+        let mut expected_block = self.engine.overlay_pin().canonical_block_number;
+        let mut expected_parent = self.engine.overlay_pin().canonical_block_hash;
+
+        for block in chain.blocks_iter() {
+            let header_frame = header_only_block_frame(block);
+            let next_expected = expected_block.saturating_add(1);
+            let is_continuous = header_frame.header.number == next_expected
+                && header_frame.header.parent_hash == expected_parent;
+            if !is_continuous {
+                // Flush any valid prefix first so error point & committed prefix match sequential
+                // per-block handling, then immediately submit the discontinuous block to fail
+                // closed without screening it or any trailing blocks.
+                self.flush_committed_header_frames(
+                    &mut pending_frames,
+                    &empty_diff,
+                    provider,
+                    now_unix_secs,
+                    &mut finished_height,
+                    &mut chain_outcomes,
+                )
+                .await?;
+                pending_frames.push(header_frame);
+                self.flush_committed_header_frames(
+                    &mut pending_frames,
+                    &empty_diff,
+                    provider,
+                    now_unix_secs,
+                    &mut finished_height,
+                    &mut chain_outcomes,
+                )
+                .await?;
+                break;
+            }
+            expected_block = header_frame.header.number;
+            expected_parent = header_frame.header.hash;
+
+            if has_watched {
+                self.screen_and_eval_committed_block(
+                    block,
+                    &header_frame,
+                    probe_policy,
+                    provider,
+                    now_unix_secs,
+                    &empty_diff,
+                    &mut encode_scratch,
+                    &mut pending_frames,
+                    &mut finished_height,
+                    &mut chain_outcomes,
+                    signal_actions,
+                )
+                .await?;
+            }
+
+            pending_frames.push(header_frame);
+        }
+
+        self.flush_committed_header_frames(
+            &mut pending_frames,
+            &empty_diff,
+            provider,
+            now_unix_secs,
+            &mut finished_height,
+            &mut chain_outcomes,
+        )
+        .await?;
+
+        Ok((finished_height, chain_outcomes))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-pass borrowed block screener forwarding batch flush state and reusable RLP scratch buffer"
+    )]
+    async fn screen_and_eval_committed_block<P>(
+        &mut self,
+        block: &RecoveredBlock<BaseBlock>,
+        header_frame: &CanonicalBlockFrame,
+        probe_policy: TierAProbePolicy,
+        provider: &P,
+        now_unix_secs: u64,
+        empty_diff: &Arc<hpm_exex_core::BundleDiffView>,
+        encode_scratch: &mut Vec<u8>,
+        pending_frames: &mut Vec<CanonicalBlockFrame>,
+        finished_height: &mut Option<BlockNumHash>,
+        chain_outcomes: &mut Vec<ChainEventOutcome>,
+        signal_actions: &mut Vec<BaseSentinelSignalAction>,
+    ) -> Result<(), BaseExExError>
+    where
+        P: StateProviderFactory,
+    {
+        let mut block_actions = Vec::new();
+        let mut sim_env: Option<(ChainSimulator, ChainFeeEnvironment)> = None;
+        let mut sim_build_failed = false;
+
+        for tx_recovered in block.transactions_recovered() {
+            let sender = tx_recovered.signer();
+            let to = tx_recovered.to();
+            let envelope = tx_recovered.inner();
+            if envelope_can_fast_skip(sender, to, envelope, self.engine.watchlist(), probe_policy) {
+                continue;
+            }
+            let Some((decision, al_addrs, al_slots, is_7702)) = screen_borrowed_base_envelope(
+                sender,
+                to,
+                envelope,
+                self.engine.watchlist(),
+                probe_policy,
+            ) else {
+                continue;
+            };
+
+            if !pending_frames.is_empty() {
+                self.flush_committed_header_frames(
+                    pending_frames,
+                    empty_diff,
+                    provider,
+                    now_unix_secs,
+                    finished_height,
+                    chain_outcomes,
+                )
+                .await?;
+            }
+
+            let pin = self.engine.overlay_pin();
+            if pin.canonical_block_hash != header_frame.header.parent_hash {
+                break;
+            }
+            if sim_env.is_none() && !sim_build_failed {
+                sim_env = self.build_canonical_block_sim_and_fee_env(header_frame, pin);
+                if sim_env.is_none() {
+                    sim_build_failed = true;
+                }
+            }
+            let Some((ref chain_sim, ref fee_env)) = sim_env else {
+                break;
+            };
+
+            let tx_hash = *tx_recovered.tx_hash();
+            encode_scratch.clear();
+            envelope.encode_2718(encode_scratch);
+            let raw_eip2718 = Bytes::copy_from_slice(encode_scratch.as_slice());
+            let raw_calldata: &[u8] = <BaseTxEnvelope as Transaction>::input(envelope).as_ref();
+            let summary = CandidateTxSummary {
+                tx_hash,
+                from: sender,
+                to,
+                input: raw_calldata,
+                gas_limit: <BaseTxEnvelope as Transaction>::gas_limit(envelope),
+                access_list_addresses: &al_addrs,
+                access_list_slots: &al_slots,
+                target_code_len: 0,
+                target_age_blocks: u64::MAX,
+                is_eip7702_delegated: is_7702,
+            };
+            let tx_ref = CandidateTxRef {
+                tx_hash,
+                sender,
+                to,
+                raw_eip2718: &raw_eip2718,
+            };
+            self.dispatch_admitted_candidate(
+                decision,
+                tx_ref,
+                summary,
+                &al_addrs,
+                raw_calldata,
+                chain_sim,
+                fee_env,
+                now_unix_secs,
+                &mut block_actions,
+            )
+            .await;
+        }
+
+        if !block_actions.is_empty() {
             extend_bounded(
                 &mut self.signal_actions,
                 block_actions.iter().cloned(),
                 MAX_RETAINED_SIGNAL_ACTIONS,
             );
             signal_actions.extend(block_actions);
-
-            let reader = self.switch_mdbx_head(provider, frame.header.number, frame.header.hash)?;
-            let single_event = ChainFeedEvent::CanonicalCommitted {
-                chain: BASE_CHAIN,
-                blocks: vec![frame],
-                diff,
-            };
-            let outcome = self
-                .engine
-                .on_chain_event(single_event, Some(reader), None, now_unix_secs)
-                .await?;
-            if let ChainEventOutcome::CanonicalCommitted {
-                finished_height: token,
-                ..
-            } = &outcome
-            {
-                finished_height = Some(BlockNumHash::new(token.block_number, token.block_hash));
-            }
-            chain_outcomes.push(outcome);
         }
-        Ok((finished_height, chain_outcomes))
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared candidate dispatch forwarding pre-screened decision, tx metadata, simulator, and output buffer"
+    )]
+    async fn dispatch_admitted_candidate(
+        &mut self,
+        decision: PrefilterDecision,
+        tx: CandidateTxRef<'_>,
+        summary: CandidateTxSummary<'_>,
+        access_list_addresses: &[Address],
+        raw_calldata: &[u8],
+        chain_sim: &ChainSimulator,
+        fee_env: &ChainFeeEnvironment,
+        now_unix_secs: u64,
+        actions: &mut Vec<BaseSentinelSignalAction>,
+    ) {
+        let matched_indices: SmallVec<[usize; 4]> = match decision {
+            PrefilterDecision::ProbeOnnxTierA { .. } => {
+                (0..self.monitored_positions.len()).collect()
+            }
+            PrefilterDecision::AdmitDirect { .. } => lookup_position_indices_for_tx(
+                &self.position_index_by_addr,
+                tx.to,
+                access_list_addresses,
+            ),
+            PrefilterDecision::Skip => return,
+        };
+
+        if matched_indices.is_empty() {
+            if let Some(action) = Self::evaluate_fallback_watchlist_tx(
+                &mut self.engine,
+                tx,
+                summary,
+                raw_calldata,
+                chain_sim,
+                fee_env,
+                now_unix_secs,
+            )
+            .await
+            {
+                actions.push(action);
+            }
+            return;
+        }
+
+        for idx in matched_indices {
+            let Some(pos) = self.monitored_positions.get(idx) else {
+                continue;
+            };
+            if let Some(action) = Self::evaluate_monitored_position_tx(
+                &mut self.engine,
+                pos,
+                tx,
+                summary,
+                raw_calldata,
+                chain_sim,
+                fee_env,
+                now_unix_secs,
+            )
+            .await
+            {
+                actions.push(action);
+            }
+        }
     }
 
     fn build_canonical_block_sim_and_fee_env(
@@ -1916,6 +2196,13 @@ impl BaseSentinelExExDriver {
         Some((chain_sim, fee_env))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained for unit tests exercising frame-level screening"
+        )
+    )]
     async fn evaluate_canonical_block_candidates(
         &mut self,
         frame: &CanonicalBlockFrame,
@@ -1934,27 +2221,19 @@ impl BaseSentinelExExDriver {
         if pin.canonical_block_hash != frame.header.parent_hash {
             return actions;
         }
-        let Some((chain_sim, fee_env)) = self.build_canonical_block_sim_and_fee_env(frame, pin)
-        else {
-            return actions;
-        };
 
-        let positions = self.monitored_positions.as_slice();
-        let engine = &mut self.engine;
-        let probe_policy = if !engine.is_suspended_for_reorg_sync()
-            && engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled
+        let probe_policy = if !self.engine.is_suspended_for_reorg_sync()
+            && self.engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled
         {
             TierAProbePolicy::Skip
         } else {
             TierAProbePolicy::Include
         };
+        let mut sim_env: Option<(ChainSimulator, ChainFeeEnvironment)> = None;
+        let mut sim_build_failed = false;
 
         for tx in &frame.transactions {
-            // Fast zero-allocation pre-screen: when neither `tx.to` nor `tx.sender` is watched
-            // and the borrowed raw EIP-2718 envelope provably has no access list (and no
-            // unhandled contract-creation / EIP-7702 Tier-A probe), skip `BaseTxEnvelope::decode_2718`
-            // completely (eliminating heap allocations on >99% of Base canonical traffic).
-            if prescreen_committed_base_tx_can_skip(tx, engine.watchlist(), probe_policy) {
+            if prescreen_committed_base_tx_can_skip(tx, self.engine.watchlist(), probe_policy) {
                 continue;
             }
             let parsed = decode_committed_base_tx(tx);
@@ -1970,7 +2249,7 @@ impl BaseSentinelExExDriver {
                 target_age_blocks: u64::MAX,
                 is_eip7702_delegated: parsed.is_eip7702_delegated,
             };
-            let decision = engine.watchlist().filter_tx(&summary);
+            let decision = self.engine.watchlist().filter_tx(&summary);
             if matches!(decision, PrefilterDecision::Skip)
                 || (matches!(probe_policy, TierAProbePolicy::Skip)
                     && matches!(decision, PrefilterDecision::ProbeOnnxTierA { .. }))
@@ -1978,48 +2257,34 @@ impl BaseSentinelExExDriver {
                 continue;
             }
 
-            let matched_positions: SmallVec<[&BaseMonitoredPosition; 4]> = match decision {
-                PrefilterDecision::ProbeOnnxTierA { .. } => positions.iter().collect(),
-                PrefilterDecision::AdmitDirect { .. } => positions
-                    .iter()
-                    .filter(|pos| position_matches_tx(pos, tx, &parsed.access_list_addresses))
-                    .collect(),
-                PrefilterDecision::Skip => continue,
+            if sim_env.is_none() && !sim_build_failed {
+                sim_env = self.build_canonical_block_sim_and_fee_env(frame, pin);
+                if sim_env.is_none() {
+                    sim_build_failed = true;
+                }
+            }
+            let Some((ref chain_sim, ref fee_env)) = sim_env else {
+                break;
             };
 
-            if matched_positions.is_empty() {
-                if let Some(action) = Self::evaluate_fallback_watchlist_tx(
-                    engine,
-                    tx,
-                    summary,
-                    parsed.input.as_ref(),
-                    &chain_sim,
-                    &fee_env,
-                    now_unix_secs,
-                )
-                .await
-                {
-                    actions.push(action);
-                }
-                continue;
-            }
-
-            for pos in matched_positions {
-                if let Some(action) = Self::evaluate_monitored_position_tx(
-                    engine,
-                    pos,
-                    tx,
-                    summary,
-                    parsed.input.as_ref(),
-                    &chain_sim,
-                    &fee_env,
-                    now_unix_secs,
-                )
-                .await
-                {
-                    actions.push(action);
-                }
-            }
+            let tx_ref = CandidateTxRef {
+                tx_hash: tx.tx_hash,
+                sender: tx.sender,
+                to: tx.to,
+                raw_eip2718: &tx.raw_eip2718,
+            };
+            self.dispatch_admitted_candidate(
+                decision,
+                tx_ref,
+                summary,
+                &parsed.access_list_addresses,
+                parsed.input.as_ref(),
+                chain_sim,
+                fee_env,
+                now_unix_secs,
+                &mut actions,
+            )
+            .await;
         }
 
         actions
@@ -2027,7 +2292,7 @@ impl BaseSentinelExExDriver {
 
     async fn evaluate_fallback_watchlist_tx(
         engine: &mut SentinelEngine,
-        tx: &RawCommittedTx,
+        tx: CandidateTxRef<'_>,
         summary: CandidateTxSummary<'_>,
         raw_calldata: &[u8],
         chain_sim: &ChainSimulator,
@@ -2037,7 +2302,6 @@ impl BaseSentinelExExDriver {
         let default_probes: Vec<PositionStateProbe> = tx
             .to
             .map_or_default(|target| vec![PositionStateProbe::ProxyAndCodehash { target }]);
-        let default_tiers = default_base_bid_tiers();
         let eval_ctx = CandidateEvalContext {
             position_key: B256::ZERO,
             holder: Address::ZERO,
@@ -2048,7 +2312,7 @@ impl BaseSentinelExExDriver {
             target_code: &[],
             tx_input: CounterfactualTxInput::RawEip2718 {
                 tx_hash: tx.tx_hash,
-                raw_eip2718: Bytes::clone(&tx.raw_eip2718),
+                raw_eip2718: Bytes::clone(tx.raw_eip2718),
                 sender_override: Some(tx.sender),
             },
             chain_sim: chain_sim.share(),
@@ -2061,7 +2325,7 @@ impl BaseSentinelExExDriver {
             forgone_yield_base: U256::ZERO,
             reentry_gas_limit: 250_000,
             base_p_material_bps: 10_000,
-            bid_tiers: &default_tiers,
+            bid_tiers: &DEFAULT_BASE_BID_TIERS,
             frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
             standalone_credibility: None,
             guard_v2_address: None,
@@ -2089,7 +2353,7 @@ impl BaseSentinelExExDriver {
     async fn evaluate_monitored_position_tx(
         engine: &mut SentinelEngine,
         pos: &BaseMonitoredPosition,
-        tx: &RawCommittedTx,
+        tx: CandidateTxRef<'_>,
         summary: CandidateTxSummary<'_>,
         raw_calldata: &[u8],
         chain_sim: &ChainSimulator,
@@ -2106,7 +2370,7 @@ impl BaseSentinelExExDriver {
             target_code: &[],
             tx_input: CounterfactualTxInput::RawEip2718 {
                 tx_hash: tx.tx_hash,
-                raw_eip2718: Bytes::clone(&tx.raw_eip2718),
+                raw_eip2718: Bytes::clone(tx.raw_eip2718),
                 sender_override: Some(tx.sender),
             },
             chain_sim: chain_sim.share(),
@@ -2160,13 +2424,8 @@ impl BaseSentinelExExDriver {
         }
 
         let subjects = risk_signal_subject_addresses(&signal.kind);
-        let matched_indices: Vec<usize> = self
-            .monitored_positions
-            .iter()
-            .enumerate()
-            .filter(|(_, pos)| position_matches_risk_subjects(pos, &subjects))
-            .map(|(i, _)| i)
-            .collect();
+        let matched_indices =
+            lookup_position_indices_for_addrs(&self.position_index_by_addr, &subjects);
 
         if matched_indices.is_empty() {
             return vec![BaseSentinelSignalAction::AlertOnly {
@@ -2670,39 +2929,206 @@ fn decode_committed_base_tx(tx: &RawCommittedTx) -> DecodedCommittedBaseTx {
     }
 }
 
-fn position_matches_tx(
-    pos: &BaseMonitoredPosition,
-    tx: &RawCommittedTx,
-    access_list_addresses: &[Address],
-) -> bool {
-    let probe_matches = |addr: Address| -> bool {
-        if pos.watched_addresses.contains(&addr) {
-            return true;
-        }
-        pos.probes.iter().any(|probe| match probe {
-            PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
-                *pool == addr || *token == addr
-            }
-            PositionStateProbe::VaultShareRate { vault, .. } => *vault == addr,
-            PositionStateProbe::ProxyAndCodehash { target } => *target == addr,
-            PositionStateProbe::SpotTwapDepeg { pool, .. }
-            | PositionStateProbe::LpRange { pool, .. }
-            | PositionStateProbe::LendingHealth { pool, .. } => *pool == addr,
-            PositionStateProbe::OracleFeed {
-                oracle,
-                sequencer_uptime_feed,
-                ..
-            } => *oracle == addr || *sequencer_uptime_feed == Some(addr),
-            _ => false,
-        })
-    };
+#[derive(Clone, Copy)]
+struct CandidateTxRef<'a> {
+    tx_hash: B256,
+    sender: Address,
+    to: Option<Address>,
+    raw_eip2718: &'a Bytes,
+}
 
-    if let Some(to) = tx.to
-        && probe_matches(to)
+fn header_only_block_frame(block: &RecoveredBlock<BaseBlock>) -> CanonicalBlockFrame {
+    let header = block.header();
+    CanonicalBlockFrame {
+        header: recovered_block_to_ref(block),
+        base_fee_per_gas: u128::from(header.base_fee_per_gas().unwrap_or(0)),
+        excess_blob_gas: header.excess_blob_gas(),
+        prevrandao: header.mix_hash().unwrap_or(B256::ZERO),
+        timestamp_ms: extract_base_timestamp_ms(block),
+        transactions: Vec::new(),
+    }
+}
+
+/// Zero-allocation borrowed pre-screen directly on `&BaseTxEnvelope`, proving that
+/// `watchlist.filter_tx` (with `target_code_len = 0`, `target_age_blocks = u64::MAX`)
+/// will strictly return `Skip` (or an ignored `ProbeOnnxTierA` when `probe_policy == Skip`).
+fn envelope_can_fast_skip(
+    sender: Address,
+    to: Option<Address>,
+    envelope: &BaseTxEnvelope,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+) -> bool {
+    if to.is_some_and(|target| watchlist.is_watched_address(target))
+        || watchlist.is_watched_address(sender)
+    {
+        return false;
+    }
+    if let Some(al) = envelope.access_list() {
+        let has_watched = !watchlist.all_watched_addresses().is_empty();
+        for item in &al.0 {
+            if (has_watched && watchlist.is_watched_address(item.address))
+                || !item.storage_keys.is_empty()
+            {
+                return false;
+            }
+        }
+    }
+    if matches!(probe_policy, TierAProbePolicy::Skip)
+        || envelope.gas_limit() < WRAPPER_PROMOTION_MIN_GAS_LIMIT
     {
         return true;
     }
-    access_list_addresses.iter().copied().any(probe_matches)
+    if to.is_none()
+        || envelope
+            .authorization_list()
+            .is_some_and(|auths| !auths.is_empty())
+    {
+        return false;
+    }
+    true
+}
+
+type ScreenedBorrowedTx = (
+    PrefilterDecision,
+    SmallVec<[Address; 4]>,
+    SmallVec<[(Address, B256); 4]>,
+    bool,
+);
+
+fn screen_borrowed_base_envelope(
+    sender: Address,
+    to: Option<Address>,
+    envelope: &BaseTxEnvelope,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+) -> Option<ScreenedBorrowedTx> {
+    let mut al_addrs: SmallVec<[Address; 4]> = SmallVec::new();
+    let mut al_slots: SmallVec<[(Address, B256); 4]> = SmallVec::new();
+    if let Some(al) = envelope.access_list() {
+        for item in &al.0 {
+            al_addrs.push(item.address);
+            for &key in &item.storage_keys {
+                al_slots.push((item.address, key));
+            }
+        }
+    }
+    let is_7702 = envelope
+        .authorization_list()
+        .is_some_and(|auths| !auths.is_empty());
+    let summary = CandidateTxSummary {
+        tx_hash: B256::ZERO,
+        from: sender,
+        to,
+        input: Transaction::input(envelope).as_ref(),
+        gas_limit: Transaction::gas_limit(envelope),
+        access_list_addresses: &al_addrs,
+        access_list_slots: &al_slots,
+        target_code_len: 0,
+        target_age_blocks: u64::MAX,
+        is_eip7702_delegated: is_7702,
+    };
+    let decision = watchlist.filter_tx(&summary);
+    if matches!(decision, PrefilterDecision::Skip)
+        || (matches!(probe_policy, TierAProbePolicy::Skip)
+            && matches!(decision, PrefilterDecision::ProbeOnnxTierA { .. }))
+    {
+        return None;
+    }
+    Some((decision, al_addrs, al_slots, is_7702))
+}
+
+fn build_position_address_index(
+    positions: &[BaseMonitoredPosition],
+) -> HashMap<Address, SmallVec<[usize; 2]>> {
+    let mut index: HashMap<Address, SmallVec<[usize; 2]>> = HashMap::new();
+    let mut insert = |addr: Address, pos_idx: usize| {
+        let entry = index.entry(addr).or_default();
+        if entry.last().copied() != Some(pos_idx) {
+            entry.push(pos_idx);
+        }
+    };
+    for (pos_idx, pos) in positions.iter().enumerate() {
+        for &addr in &pos.watched_addresses {
+            insert(addr, pos_idx);
+        }
+        for probe in &pos.probes {
+            match probe {
+                PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
+                    insert(*pool, pos_idx);
+                    insert(*token, pos_idx);
+                }
+                PositionStateProbe::VaultShareRate { vault, .. } => insert(*vault, pos_idx),
+                PositionStateProbe::ProxyAndCodehash { target } => insert(*target, pos_idx),
+                PositionStateProbe::SpotTwapDepeg { pool, .. }
+                | PositionStateProbe::LpRange { pool, .. }
+                | PositionStateProbe::LendingHealth { pool, .. } => insert(*pool, pos_idx),
+                PositionStateProbe::OracleFeed {
+                    oracle,
+                    sequencer_uptime_feed,
+                    ..
+                } => {
+                    insert(*oracle, pos_idx);
+                    if let Some(feed) = sequencer_uptime_feed {
+                        insert(*feed, pos_idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    index
+}
+
+fn lookup_position_indices_for_tx(
+    index: &HashMap<Address, SmallVec<[usize; 2]>>,
+    to: Option<Address>,
+    access_list_addresses: &[Address],
+) -> SmallVec<[usize; 4]> {
+    if index.is_empty() {
+        return SmallVec::new();
+    }
+    let mut out: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut matched_lists: usize = 0;
+    if let Some(target) = to
+        && let Some(list) = index.get(&target)
+    {
+        out.extend_from_slice(list);
+        matched_lists = matched_lists.saturating_add(1);
+    }
+    for addr in access_list_addresses {
+        if let Some(list) = index.get(addr) {
+            out.extend_from_slice(list);
+            matched_lists = matched_lists.saturating_add(1);
+        }
+    }
+    if matched_lists > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
+}
+
+fn lookup_position_indices_for_addrs(
+    index: &HashMap<Address, SmallVec<[usize; 2]>>,
+    addrs: &[Address],
+) -> SmallVec<[usize; 4]> {
+    if index.is_empty() {
+        return SmallVec::new();
+    }
+    let mut out: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut matched_lists: usize = 0;
+    for addr in addrs {
+        if let Some(list) = index.get(addr) {
+            out.extend_from_slice(list);
+            matched_lists = matched_lists.saturating_add(1);
+        }
+    }
+    if matched_lists > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
 }
 
 fn risk_signal_subject_addresses(kind: &ProtocolRiskKind) -> SmallVec<[Address; 2]> {
@@ -2737,28 +3163,6 @@ fn risk_signal_subject_addresses(kind: &ProtocolRiskKind) -> SmallVec<[Address; 
         }
     }
     out
-}
-
-fn position_matches_risk_subjects(pos: &BaseMonitoredPosition, subjects: &[Address]) -> bool {
-    subjects.iter().copied().any(|addr| {
-        pos.watched_addresses.contains(&addr)
-            || pos.probes.iter().any(|probe| match probe {
-                PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
-                    *pool == addr || *token == addr
-                }
-                PositionStateProbe::VaultShareRate { vault, .. } => *vault == addr,
-                PositionStateProbe::ProxyAndCodehash { target } => *target == addr,
-                PositionStateProbe::SpotTwapDepeg { pool, .. }
-                | PositionStateProbe::LpRange { pool, .. }
-                | PositionStateProbe::LendingHealth { pool, .. } => *pool == addr,
-                PositionStateProbe::OracleFeed {
-                    oracle,
-                    sequencer_uptime_feed,
-                    ..
-                } => *oracle == addr || *sequencer_uptime_feed == Some(addr),
-                _ => false,
-            })
-    })
 }
 
 fn estimate_risk_signal_loss(v_pre_base: U256, kind: &ProtocolRiskKind) -> (U256, U256, u16) {
@@ -3864,5 +4268,172 @@ mod base_screening_tests {
             Some(4_000u64.saturating_sub(u64::try_from(MAX_RETAINED_TIER0_ALERTS).expect("u64")))
         );
         assert_eq!(alerts.last().copied(), Some(3_999));
+    }
+
+    #[test]
+    fn position_address_index_matches_linear_scan() {
+        let mk_addr = |n: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&n.to_be_bytes());
+            }
+            Address::from(b)
+        };
+
+        let mut positions = Vec::with_capacity(64);
+        for i in 0u32..64 {
+            let mut pos = make_monitored_pos(u8::try_from(i).unwrap_or(0));
+            pos.position_key = B256::from(U256::from(i));
+            pos.watched_addresses = vec![mk_addr(100u32.saturating_add(i % 16))];
+            pos.probes = vec![
+                PositionStateProbe::PoolTokenBalance {
+                    pool: mk_addr(200u32.saturating_add(i % 8)),
+                    token: mk_addr(300u32.saturating_add(i % 4)),
+                    fallback_storage_slot: None,
+                    position_share_bps: 10_000,
+                    unit_price_base_num: U256::from(1u64),
+                    unit_price_base_den: U256::from(1u64),
+                },
+                PositionStateProbe::OracleFeed {
+                    oracle: mk_addr(400u32.saturating_add(i % 12)),
+                    price_call_data: Bytes::new(),
+                    price_word_offset: 0,
+                    updated_at_word_offset: Some(1),
+                    feed_decimals: 8,
+                    sequencer_uptime_feed: Some(mk_addr(500u32.saturating_add(i % 5))),
+                },
+            ];
+            positions.push(pos);
+        }
+        let idx = build_position_address_index(&positions);
+
+        let ref_match_addr = |pos: &BaseMonitoredPosition, addr: Address| -> bool {
+            pos.watched_addresses.contains(&addr)
+                || pos.probes.iter().any(|p| match p {
+                    PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
+                        *pool == addr || *token == addr
+                    }
+                    PositionStateProbe::OracleFeed {
+                        oracle,
+                        sequencer_uptime_feed,
+                        ..
+                    } => *oracle == addr || *sequencer_uptime_feed == Some(addr),
+                    _ => false,
+                })
+        };
+
+        for (to_opt, al) in [
+            (Some(mk_addr(103)), vec![]),
+            (Some(mk_addr(202)), vec![mk_addr(301), mk_addr(504)]),
+            (None, vec![mk_addr(405), mk_addr(103), mk_addr(202)]),
+            (Some(mk_addr(999)), vec![mk_addr(998)]),
+        ] {
+            let got = lookup_position_indices_for_tx(&idx, to_opt, &al);
+            let want: SmallVec<[usize; 4]> = positions
+                .iter()
+                .enumerate()
+                .filter(|(_, pos)| {
+                    to_opt.is_some_and(|a| ref_match_addr(pos, a))
+                        || al.iter().copied().any(|a| ref_match_addr(pos, a))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(got, want, "tx index mismatch for to={to_opt:?} al={al:?}");
+        }
+
+        let subjects = [mk_addr(405), mk_addr(504)];
+        let got_subj = lookup_position_indices_for_addrs(&idx, &subjects);
+        let want_subj: SmallVec<[usize; 4]> = positions
+            .iter()
+            .enumerate()
+            .filter(|(_, pos)| subjects.iter().copied().any(|a| ref_match_addr(pos, a)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(got_subj, want_subj);
+    }
+
+    #[test]
+    fn borrowed_envelope_fast_skip_matches_full_screen() {
+        use alloy_consensus::{Signed, TxEip1559};
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_primitives::{Signature, TxKind};
+
+        let watched_to = Address::repeat_byte(0x11);
+        let watched_sender = Address::repeat_byte(0x22);
+        let slot_addr = Address::repeat_byte(0x33);
+        let watched_slot = B256::repeat_byte(0x55);
+        let plain = Address::repeat_byte(0x44);
+        let mut wl = WatchlistRegistry::new(BASE_CHAIN);
+        wl.watch_protocol_or_proxy(watched_to);
+        wl.watch_custody_account(watched_sender);
+        wl.watch_storage_slot(slot_addr, watched_slot);
+
+        let mk_env = |to: TxKind, gas: u64, al: AccessList| -> BaseTxEnvelope {
+            BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                TxEip1559 {
+                    chain_id: 8453,
+                    nonce: 1,
+                    gas_limit: gas,
+                    max_fee_per_gas: 1_000_000,
+                    max_priority_fee_per_gas: 100_000,
+                    to,
+                    value: U256::ZERO,
+                    access_list: al,
+                    input: Bytes::from_static(&[0x01, 0x02, 0x03, 0x04]),
+                },
+                Signature::test_signature(),
+            ))
+        };
+
+        let tx_cases = [
+            (
+                plain,
+                Some(plain),
+                mk_env(TxKind::Call(plain), 21_000, AccessList::default()),
+            ),
+            (
+                plain,
+                Some(plain),
+                mk_env(TxKind::Call(plain), 300_000, AccessList::default()),
+            ),
+            (
+                plain,
+                None,
+                mk_env(TxKind::Create, 300_000, AccessList::default()),
+            ),
+            (
+                plain,
+                Some(watched_to),
+                mk_env(TxKind::Call(watched_to), 50_000, AccessList::default()),
+            ),
+            (
+                watched_sender,
+                Some(plain),
+                mk_env(TxKind::Call(plain), 21_000, AccessList::default()),
+            ),
+            (
+                plain,
+                Some(plain),
+                mk_env(
+                    TxKind::Call(plain),
+                    50_000,
+                    AccessList(vec![AccessListItem {
+                        address: slot_addr,
+                        storage_keys: vec![watched_slot],
+                    }]),
+                ),
+            ),
+        ];
+
+        for policy in [TierAProbePolicy::Skip, TierAProbePolicy::Include] {
+            for (sender, to, env) in &tx_cases {
+                let fast_skip = envelope_can_fast_skip(*sender, *to, env, &wl, policy);
+                let ref_admitted =
+                    screen_borrowed_base_envelope(*sender, *to, env, &wl, policy).is_some();
+                if fast_skip {
+                    assert!(!ref_admitted, "fast_skip must never skip admitted tx");
+                }
+            }
+        }
     }
 }

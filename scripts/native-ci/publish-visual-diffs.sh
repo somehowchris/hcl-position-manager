@@ -116,32 +116,41 @@ PR_DIR="pr-${PR_NUMBER}"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "${WORKDIR}"' EXIT
 
-VALIDATED_JSON="${WORKDIR}/validated-attachments.json"
-
-# Pass 1: validate manifest schema, streaming PNG magic bytes + SHA-256 (64 KiB chunks),
-# path safety, and byte budgets; emit published-urls.json directly for all fast-exit modes
-# (clean-no-upload, dry-run, fork/missing-token artifact-fallback) in a single Python process.
-python3 - "${MANIFEST}" "${VALIDATED_JSON}" "${MAX_FILE_BYTES}" "${MAX_TOTAL_BYTES}" \
-  "${OUTPUT_MAP}" "${BRANCH}" "${PR_NUMBER}" "${RUN_ID}" "${REPO}" "${RUN_ARTIFACTS_URL}" \
-  "${PR_DIR}" "${RAW_BASE_OVERRIDE}" "${DRY_RUN}" "${IS_FORK}" "${LOCAL_REMOTE}" <<'PYEOF'
-import hashlib, json, os, re, sys
+# Single-process validation, zero-checkout bare git object plumbing (partial blob-limit fetch
+# skipping existing PNG blobs + single batched metadata.json read + mktree + uncompressed PNG
+# pack push), retention pruning, and published-urls.json emission.
+python3 - "${MANIFEST}" "${WORKDIR}" "${MAX_FILE_BYTES}" "${MAX_TOTAL_BYTES}" \
+  "${OUTPUT_MAP}" "${BRANCH}" "${PR_NUMBER}" "${RUN_ID}" "${HEAD_SHA}" "${REPO}" \
+  "${RUN_ARTIFACTS_URL}" "${PR_DIR}" "${RETENTION_DAYS}" "${MAX_PRS}" \
+  "${RAW_BASE_OVERRIDE}" "${DRY_RUN}" "${IS_FORK}" "${LOCAL_REMOTE}" <<'PYEOF'
+import base64, hashlib, json, os, re, shutil, subprocess, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 
 (
-    manifest_arg, validated_arg, max_file_s, max_total_s,
-    out_map_arg, branch, pr_num, run_id, repo, run_artifacts_url,
-    pr_dir, raw_base_override, dry_run_s, is_fork, local_remote,
+    manifest_arg, workdir_arg, max_file_s, max_total_s,
+    out_map_arg, branch, pr_num, run_id, head_sha, repo,
+    run_artifacts_url, pr_dir_name, retention_days_s, max_prs_s,
+    raw_base_override, dry_run_s, is_fork, local_remote,
 ) = sys.argv[1:]
 
 manifest_path = Path(manifest_arg).resolve()
-validated_path = Path(validated_arg)
+workdir = Path(workdir_arg)
 max_file_bytes = int(max_file_s)
 max_total_bytes = int(max_total_s)
+retention_secs = int(retention_days_s) * 86400
+max_prs = int(max_prs_s)
 dry_run = dry_run_s == "1"
 
 PNG_MAGIC = bytes([137, 80, 78, 71, 13, 10, 26, 10])
 CHUNK_SIZE = 65536
 SAFE_REL_RE = re.compile(r"^[A-Za-z0-9._/-]+\.png$")
+README_TEXT = (
+    "# hpm-visual-diffs (Automated Orphan Preview Branch)\n\n"
+    "Ephemeral, single-commit orphan branch storing PR visual-diff PNG previews\n"
+    "for HCL Position Manager native UI CI. History is intentionally squashed to\n"
+    "a single commit on every publish and old PR directories are pruned automatically.\n"
+)
 
 
 def emit_map(mode, reason, commit_sha, base_raw_url, pruned_entries, files):
@@ -165,7 +174,6 @@ def emit_map(mode, reason, commit_sha, base_raw_url, pruned_entries, files):
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 raw_attachments = manifest.get("attachments", [])
-visual_changes = bool(manifest.get("visual_changes_detected", False))
 
 validated = []
 total_bytes = 0
@@ -225,10 +233,6 @@ for idx, item in enumerate(raw_attachments):
         "publish_rel_path": rel,
         "sha256": actual_sha,
         "bytes": size,
-        "platform": str(item.get("platform", "")),
-        "scenario_id": str(item.get("scenario_id", "")),
-        "step_id": str(item.get("step_id", "")),
-        "kind": str(item.get("kind", "")),
     })
 
 count = len(validated)
@@ -241,9 +245,9 @@ if count == 0:
 if dry_run:
     dry_sha = "dryrun0000000000000000000000000000000000"
     if raw_base_override:
-        base_url = f"{raw_base_override.rstrip('/')}/{dry_sha}/{pr_dir}/{run_id}"
+        base_url = f"{raw_base_override.rstrip('/')}/{dry_sha}/{pr_dir_name}/{run_id}"
     else:
-        base_url = f"https://raw.githubusercontent.com/{repo}/{dry_sha}/{pr_dir}/{run_id}"
+        base_url = f"https://raw.githubusercontent.com/{repo}/{dry_sha}/{pr_dir_name}/{run_id}"
     base_clean = base_url.rstrip("/")
     files = {a["publish_rel_path"]: f"{base_clean}/{a['publish_rel_path']}" for a in validated}
     emit_map("dry-run", "dry-run-requested", dry_sha, base_url, [], files)
@@ -266,158 +270,13 @@ if not local_remote and not os.environ.get("GITHUB_TOKEN", ""):
     emit_map("artifact-fallback", "missing-github-token", "", "", [], {})
     raise SystemExit(0)
 
-validated_path.write_text(
-    json.dumps({
-        "visual_changes_detected": visual_changes,
-        "count": count,
-        "total_bytes": total_bytes,
-        "attachments": validated,
-    }, indent=2) + "\n",
-    encoding="utf-8",
-)
-PYEOF
-
-# Pass 1 handles all fast-exit modes without writing VALIDATED_JSON.
-if [[ ! -f "${VALIDATED_JSON}" ]]; then
-  exit 0
-fi
-
-# Build isolated staging repository and publish a single-commit orphan snapshot.
-STAGE="${WORKDIR}/stage"
-mkdir -p "${STAGE}"
-git -C "${STAGE}" init -q
-
-GIT_AUTH_ARGS=()
-if [[ -n "${LOCAL_REMOTE}" ]]; then
-  REMOTE_URL="${LOCAL_REMOTE}"
-else
-  REMOTE_URL="https://github.com/${REPO}.git"
-  BASIC_AUTH="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
-  GIT_AUTH_ARGS=(-c "http.extraheader=AUTHORIZATION: basic ${BASIC_AUTH}")
-fi
-
-# Fetch existing orphan branch tip (depth 1) if present so other active PR previews stay live.
-if git -C "${STAGE}" "${GIT_AUTH_ARGS[@]}" fetch --depth 1 "${REMOTE_URL}" "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" >/dev/null 2>&1; then
-  git -C "${STAGE}" checkout -q --detach "refs/remotes/origin/${BRANCH}"
-else
-  echo "Initializing new orphan visual preview branch '${BRANCH}'."
-fi
-
-# Replace only this PR's preview directory so repeated pushes to the same PR never accumulate bloat.
-rm -rf "${STAGE:?}/${PR_DIR}"
-mkdir -p "${STAGE}/${PR_DIR}/${RUN_ID}"
-
-# Pass 2: copy validated PNGs, prune retained previews, commit orphan snapshot, push, and emit map.
-python3 - "${VALIDATED_JSON}" "${STAGE}" "${PR_DIR}" "${RUN_ID}" \
-  "${PR_NUMBER}" "${HEAD_SHA}" "${RETENTION_DAYS}" "${MAX_PRS}" \
-  "${OUTPUT_MAP}" "${BRANCH}" "${REPO}" "${RUN_ARTIFACTS_URL}" \
-  "${RAW_BASE_OVERRIDE}" "${LOCAL_REMOTE}" "${REMOTE_URL}" <<'PYEOF'
-import base64, json, os, shutil, subprocess, sys, time
-from datetime import datetime, timezone
-from pathlib import Path
-
-(
-    val_path, stage_str, pr_dir_name, run_id, pr_num, head_sha,
-    retention_days_s, max_prs_s, out_map_arg, branch, repo,
-    run_artifacts_url, raw_base_override, local_remote, remote_url,
-) = sys.argv[1:]
-
-stage = Path(stage_str)
-target_run_dir = stage / pr_dir_name / run_id
-val = json.loads(Path(val_path).read_text(encoding="utf-8"))
-
-for att in val["attachments"]:
-    dest = target_run_dir / att["publish_rel_path"]
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(att["source_path"], dest)
-
-now_epoch = int(time.time())
-now_utc = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-meta = {
-    "schema_version": "1.0.0",
-    "pr_number": pr_num,
-    "run_id": run_id,
-    "head_sha": head_sha,
-    "published_at_epoch": now_epoch,
-    "published_at_utc": now_utc,
-    "file_count": val["count"],
-    "total_bytes": val["total_bytes"],
-}
-(stage / pr_dir_name / "metadata.json").write_text(
-    json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-)
-
-# Write branch README explaining this isolated orphan store
-readme = stage / "README.md"
-readme.write_text(
-    "# hpm-visual-diffs (Automated Orphan Preview Branch)\n\n"
-    "Ephemeral, single-commit orphan branch storing PR visual-diff PNG previews\n"
-    "for HCL Position Manager native UI CI. History is intentionally squashed to\n"
-    "a single commit on every publish and old PR directories are pruned automatically.\n",
-    encoding="utf-8",
-)
-
-# Bounded retention pruning across other pr-* directories
-retention_secs = int(retention_days_s) * 86400
-max_prs = int(max_prs_s)
-pruned = []
-survivors = []
-
-for entry in sorted(stage.iterdir()):
-    if not entry.is_dir() or not entry.name.startswith("pr-"):
-        continue
-    if entry.name == pr_dir_name:
-        survivors.append((now_epoch, entry.name, entry))
-        continue
-    meta_file = entry / "metadata.json"
-    ts = 0
-    if meta_file.is_file():
-        try:
-            ts = int(json.loads(meta_file.read_text(encoding="utf-8")).get("published_at_epoch", 0))
-        except (ValueError, OSError, json.JSONDecodeError):
-            ts = 0
-    if ts == 0 or (now_epoch - ts) > retention_secs:
-        shutil.rmtree(entry, ignore_errors=True)
-        pruned.append(entry.name)
-    else:
-        survivors.append((ts, entry.name, entry))
-
-if max_prs > 0 and len(survivors) > max_prs:
-    # Sort oldest first, never prune current PR
-    others = sorted((s for s in survivors if s[1] != pr_dir_name), key=lambda x: (x[0], x[1]))
-    excess = len(survivors) - max_prs
-    for _, name, path in others[:excess]:
-        shutil.rmtree(path, ignore_errors=True)
-        pruned.append(name)
-
-pruned.sort()
-
-
-def emit_map(mode, reason, commit_sha, base_raw_url, files):
-    payload = {
-        "schema_version": "1.0.0",
-        "mode": mode,
-        "reason": reason,
-        "branch": branch,
-        "commit_sha": commit_sha,
-        "pr_number": pr_num,
-        "run_id": run_id,
-        "base_raw_url": base_raw_url,
-        "run_artifacts_url": run_artifacts_url,
-        "pruned_entries": pruned,
-        "files": files,
-    }
-    with open(out_map_arg, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-
-
-# Build a single parentless orphan commit so binary PNG history stays O(1) commit forever.
-subprocess.run(["git", "-C", stage_str, "add", "-A"], check=True)
-tree_sha = subprocess.check_output(
-    ["git", "-C", stage_str, "write-tree"], text=True
-).strip()
+remote_url = local_remote if local_remote else f"https://github.com/{repo}.git"
+git_auth_args = []
+if not local_remote:
+    basic = base64.b64encode(
+        f"x-access-token:{os.environ.get('GITHUB_TOKEN', '')}".encode("utf-8")
+    ).decode("ascii")
+    git_auth_args = ["-c", f"http.extraheader=AUTHORIZATION: basic {basic}"]
 
 commit_env = os.environ.copy()
 commit_env.update({
@@ -427,32 +286,275 @@ commit_env.update({
     "GIT_COMMITTER_EMAIL": "hpm-native-ci[bot]@users.noreply.github.com",
 })
 commit_msg = f"chore(native-ci): publish visual diffs for {pr_dir_name} (run {run_id}, sha {head_sha[:12]})"
-commit_sha = subprocess.check_output(
-    ["git", "-C", stage_str, "commit-tree", tree_sha, "-m", commit_msg],
-    text=True,
-    env=commit_env,
-).strip()
 
-git_auth_args = []
-if not local_remote:
-    basic = base64.b64encode(
-        f"x-access-token:{os.environ.get('GITHUB_TOKEN', '')}".encode("utf-8")
-    ).decode("ascii")
-    git_auth_args = ["-c", f"http.extraheader=AUTHORIZATION: basic {basic}"]
 
-push_res = subprocess.run(
-    ["git", "-C", stage_str, *git_auth_args, "push", "--force", remote_url, f"{commit_sha}:refs/heads/{branch}"],
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    check=False,
-)
+def hash_bytes(stage_dir, payload_bytes):
+    res = subprocess.run(
+        ["git", "-C", stage_dir, "hash-object", "-w", "--stdin"],
+        input=payload_bytes,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    return res.stdout.decode("ascii").strip()
+
+
+def hash_png_files(stage_dir, source_paths):
+    oids = []
+    # PNGs are already zlib-compressed; core.compression=0 avoids burning CPU on recompression.
+    for start in range(0, len(source_paths), 500):
+        batch = source_paths[start:start + 500]
+        res = subprocess.run(
+            ["git", "-C", stage_dir, "-c", "core.compression=0", "hash-object", "-w", "--no-filters", "--", *batch],
+            stdout=subprocess.PIPE,
+            check=True,
+        )
+        oids.extend(res.stdout.decode("ascii").splitlines())
+    return oids
+
+
+def mktree(stage_dir, entries):
+    # entries: iterable of (mode_str, obj_type_str, oid_str, name_bytes)
+    buf = bytearray()
+    for mode, obj_type, oid, name_b in entries:
+        buf.extend(f"{mode} {obj_type} {oid}\t".encode("ascii"))
+        buf.extend(name_b)
+        buf.append(0)
+    res = subprocess.run(
+        ["git", "-C", stage_dir, "mktree", "-z"],
+        input=bytes(buf),
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    return res.stdout.decode("ascii").strip()
+
+
+def build_nested_tree(stage_dir, tree_dict):
+    entries = []
+    for name, val in tree_dict.items():
+        name_b = name.encode("utf-8")
+        if isinstance(val, dict):
+            sub_oid = build_nested_tree(stage_dir, val)
+            entries.append(("040000", "tree", sub_oid, name_b))
+        else:
+            entries.append(("100644", "blob", val, name_b))
+    return mktree(stage_dir, entries)
+
+
+def read_metadata_timestamps(stage_dir, other_pr_trees, pr_names):
+    if not pr_names:
+        return {}
+    req_lines = "".join(f"{other_pr_trees[name]}:metadata.json\n" for name in pr_names).encode("ascii")
+    proc = subprocess.run(
+        ["git", "-C", stage_dir, *git_auth_args, "cat-file", "--batch"],
+        input=req_lines,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    data = proc.stdout
+    pos = 0
+    n = len(data)
+    timestamps = {}
+    for name in pr_names:
+        nl = data.find(b"\n", pos)
+        if nl == -1:
+            timestamps[name] = 0
+            break
+        header = data[pos:nl]
+        pos = nl + 1
+        if (
+            header.endswith(b" missing")
+            or header.endswith(b" ambiguous")
+            or header.endswith(b" excluded")
+        ):
+            timestamps[name] = 0
+            continue
+        parts = header.split(b" ", 2)
+        if len(parts) != 3:
+            timestamps[name] = 0
+            continue
+        obj_type, size_b = parts[1], parts[2]
+        size = int(size_b)
+        body = data[pos:pos + size]
+        pos += size + 1  # skip trailing newline emitted by cat-file --batch
+        if obj_type != b"blob" or pos > n + 1:
+            timestamps[name] = 0
+            continue
+        try:
+            timestamps[name] = int(json.loads(body.decode("utf-8")).get("published_at_epoch", 0))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            timestamps[name] = 0
+    return timestamps
+
+
+def publish_once(stage_path, use_partial_filter):
+    if stage_path.exists():
+        shutil.rmtree(stage_path)
+    stage_path.mkdir(parents=True)
+    stage_str = str(stage_path)
+    remote_ref = f"refs/remotes/origin/{branch}"
+    refspec = f"refs/heads/{branch}:{remote_ref}"
+
+    subprocess.run(["git", "-C", stage_str, "init", "--bare", "-q"], check=True)
+    subprocess.run(["git", "-C", stage_str, "remote", "add", "origin", remote_url], check=True)
+
+    has_existing = False
+    used_partial = False
+    if use_partial_filter:
+        # Fetch commit, trees, and tiny metadata.json/README blobs (< 4 KiB) while skipping
+        # existing PNG screenshots from other active PRs.
+        fetch_res = subprocess.run(
+            ["git", "-C", stage_str, *git_auth_args, "fetch", "--depth", "1", "--filter=blob:limit=4k", "origin", refspec],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if fetch_res.returncode == 0:
+            has_existing = True
+            used_partial = "filtering not recognized" not in fetch_res.stderr.lower()
+        elif "couldn't find remote ref" not in fetch_res.stderr.lower():
+            # Fallback for servers that reject --filter outright.
+            fallback_res = subprocess.run(
+                ["git", "-C", stage_str, *git_auth_args, "fetch", "--depth", "1", "origin", refspec],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            has_existing = fallback_res.returncode == 0
+    else:
+        fetch_res = subprocess.run(
+            ["git", "-C", stage_str, *git_auth_args, "fetch", "--depth", "1", "origin", refspec],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        has_existing = fetch_res.returncode == 0
+
+    if not has_existing and use_partial_filter:
+        print(f"Initializing new orphan visual preview branch '{branch}'.")
+
+    preserved_root = []
+    other_pr_trees = {}
+    if has_existing:
+        ls_raw = subprocess.check_output(["git", "-C", stage_str, "ls-tree", "-z", remote_ref])
+        for rec in ls_raw.split(b"\0"):
+            if not rec:
+                continue
+            meta_b, name_b = rec.split(b"\t", 1)
+            mode_b, obj_type_b, oid_b = meta_b.split(b" ", 2)
+            mode = mode_b.decode("ascii")
+            obj_type = obj_type_b.decode("ascii")
+            oid = oid_b.decode("ascii")
+            name_str = name_b.decode("utf-8", errors="surrogateescape")
+            if name_str == pr_dir_name or name_str == "README.md":
+                continue
+            if obj_type == "tree" and name_str.startswith("pr-"):
+                other_pr_trees[name_str] = oid
+            else:
+                preserved_root.append((mode, obj_type, oid, name_b))
+
+    now_epoch = int(time.time())
+    now_utc = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta = {
+        "schema_version": "1.0.0",
+        "pr_number": pr_num,
+        "run_id": run_id,
+        "head_sha": head_sha,
+        "published_at_epoch": now_epoch,
+        "published_at_utc": now_utc,
+        "file_count": count,
+        "total_bytes": total_bytes,
+    }
+    meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    png_oids = hash_png_files(stage_str, [a["source_path"] for a in validated])
+    run_tree_dict = {}
+    for att, oid in zip(validated, png_oids):
+        parts = att["publish_rel_path"].split("/")
+        cur = run_tree_dict
+        for seg in parts[:-1]:
+            cur = cur.setdefault(seg, {})
+        cur[parts[-1]] = oid
+
+    run_tree_oid = build_nested_tree(stage_str, run_tree_dict)
+    meta_oid = hash_bytes(stage_str, meta_bytes)
+    pr_tree_oid = mktree(
+        stage_str,
+        [
+            ("040000", "tree", run_tree_oid, run_id.encode("utf-8")),
+            ("100644", "blob", meta_oid, b"metadata.json"),
+        ],
+    )
+    readme_oid = hash_bytes(stage_str, README_TEXT.encode("utf-8"))
+
+    # Bounded retention pruning across other pr-* directories
+    pruned = []
+    survivors = [(now_epoch, pr_dir_name, pr_tree_oid)]
+    sorted_others = sorted(other_pr_trees)
+    timestamps = read_metadata_timestamps(stage_str, other_pr_trees, sorted_others) if has_existing else {}
+
+    for name in sorted_others:
+        ts = timestamps.get(name, 0)
+        if ts == 0 or (now_epoch - ts) > retention_secs:
+            pruned.append(name)
+        else:
+            survivors.append((ts, name, other_pr_trees[name]))
+
+    if max_prs > 0 and len(survivors) > max_prs:
+        others = sorted((s for s in survivors if s[1] != pr_dir_name), key=lambda x: (x[0], x[1]))
+        excess = len(survivors) - max_prs
+        pruned_excess = set()
+        for _, name, _ in others[:excess]:
+            pruned.append(name)
+            pruned_excess.add(name)
+        survivors = [s for s in survivors if s[1] not in pruned_excess]
+
+    pruned.sort()
+
+    root_entries = list(preserved_root)
+    root_entries.append(("100644", "blob", readme_oid, b"README.md"))
+    for _, name, toid in survivors:
+        root_entries.append(("040000", "tree", toid, name.encode("utf-8")))
+
+    tree_sha = mktree(stage_str, root_entries)
+    commit_sha = subprocess.check_output(
+        ["git", "-C", stage_str, "commit-tree", tree_sha, "-m", commit_msg],
+        text=True,
+        env=commit_env,
+    ).strip()
+
+    push_res = subprocess.run(
+        [
+            "git", "-C", stage_str,
+            "-c", "pack.compression=0",
+            "-c", "pack.window=0",
+            *git_auth_args,
+            "push", "--force", "origin", f"{commit_sha}:refs/heads/{branch}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    return push_res, commit_sha, pruned, used_partial
+
+
+push_res, commit_sha, pruned, used_partial = publish_once(workdir / "stage.git", use_partial_filter=True)
+if push_res.returncode != 0 and used_partial:
+    # If a concurrent force-push invalidated a promisor object referenced from the prior tip,
+    # retry once with a full depth-1 fetch before degrading to artifact-fallback.
+    err_lower = push_res.stderr.lower()
+    if any(tok in err_lower for tok in ("missing", "promisor", "bad object", "unable to read", "did not send")):
+        push_res, commit_sha, pruned, _ = publish_once(workdir / "stage-full.git", use_partial_filter=False)
+
 if push_res.returncode != 0:
     print(
         "::notice title=Visual-diff push fallback::"
         f"Push to refs/heads/{branch} was declined (read-only token or branch protection); "
         "falling back to workflow artifact links."
     )
-    emit_map("artifact-fallback", "push-declined-fallback", "", "", {})
+    emit_map("artifact-fallback", "push-declined-fallback", "", "", pruned, {})
     raise SystemExit(0)
 
 if raw_base_override:
@@ -463,10 +565,10 @@ else:
     base_raw_url = f"https://raw.githubusercontent.com/{repo}/{commit_sha}/{pr_dir_name}/{run_id}"
 
 base_clean = base_raw_url.rstrip("/")
-files = {a["publish_rel_path"]: f"{base_clean}/{a['publish_rel_path']}" for a in val["attachments"]}
-emit_map("published", "orphan-branch-published", commit_sha, base_raw_url, files)
+files = {a["publish_rel_path"]: f"{base_clean}/{a['publish_rel_path']}" for a in validated}
+emit_map("published", "orphan-branch-published", commit_sha, base_raw_url, pruned, files)
 print(
-    f"Published {val['count']} visual diff PNGs ({val['total_bytes']} bytes) to "
+    f"Published {count} visual diff PNGs ({total_bytes} bytes) to "
     f"{branch}@{commit_sha[:12]} (pruned={json.dumps(pruned)})."
 )
 PYEOF

@@ -3,11 +3,32 @@ import { buildReviewLatestFixture, buildUnsignedExecuteFixture, FROZEN_ISO, FROZ
 
 type Wire = Record<string, unknown>;
 
+test.beforeEach(async ({ page }) => {
+  // These tests control review changes explicitly. The default one-event stream
+  // reconnects and can invalidate a pending export or repeat the simulated transit.
+  await page.addInitScript(() => {
+    class QuietStream extends EventTarget {
+      onopen: (() => void) | null = null;
+      constructor() {
+        super();
+        queueMicrotask(() => this.onopen?.());
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: QuietStream });
+  });
+});
+
 test("Review counts transit and the shorter Execute lifetime before releasing cached JSON", async ({ page }) => {
-  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  // The Execute fixture has just one second left. Only the simulated transit
+  // and expiry below should consume certificate time on a busy runner.
+  await page.clock.install({ time: new Date((FROZEN_UNIX_SECS - 60) * 1000) });
+  await page.clock.pauseAt(new Date(FROZEN_ISO));
   await installFixtureRoutes(page);
+  let reviews = 0;
   let executions = 0;
   await page.route("**/api/hpm/v1/review/latest", async route => {
+    reviews++;
     await page.clock.fastForward(3100);
     await route.fulfill({ json: buildReviewLatestFixture("expiring", { ttlRemainingSecs: 6 }) });
   });
@@ -22,10 +43,12 @@ test("Review counts transit and the shorter Execute lifetime before releasing ca
   const download = page.getByTestId("download-unsigned-btn");
   await Promise.all([page.waitForEvent("download"), download.click()]);
   await expect(page.getByTestId("sealed-confirmation")).toBeVisible();
+  await expect(page.getByTestId("certificate-countdown-time")).toContainText("0:01");
   await page.clock.fastForward(1100);
   await expect(page.getByTestId("sealed-confirmation")).toHaveCount(0);
   await expect(download).toBeDisabled();
   await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  expect(reviews).toBe(1);
   expect(executions).toBe(1);
 });
 

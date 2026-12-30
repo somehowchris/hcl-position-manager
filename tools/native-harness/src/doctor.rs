@@ -323,10 +323,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_tools_parallel_preserves_canonical_order_under_staggered_latencies() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = tempfile::TempDir::new().expect("tempdir");
         let definitions = [
             ("tool-0", "0.09"),
             ("tool-1", "0.01"),
@@ -335,25 +331,20 @@ mod tests {
             ("tool-4", "0.05"),
         ];
 
-        let mut paths = Vec::with_capacity(definitions.len());
-        for (name, delay) in definitions {
-            let script_path = tmp.path().join(name);
-            fs::write(
-                &script_path,
-                format!("#!/bin/sh\nsleep {delay}\necho '{name} v1.2.3'\n"),
-            )
-            .expect("write script");
-            let mut perms = fs::metadata(&script_path).expect("metadata").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script_path, perms).expect("chmod");
-            paths.push(script_path.display().to_string());
-        }
-
-        let mut specs: Vec<(&str, &str, &[&str])> = Vec::with_capacity(definitions.len() + 1);
-        for (idx, (name, _)) in definitions.iter().enumerate() {
-            let exe = paths.get(idx).map_or("", String::as_str);
-            specs.push((name, exe, &["--version"]));
-        }
+        let args = definitions.map(|(name, delay)| {
+            [
+                "-c",
+                r#"sleep "$1"; echo "$2 v1.2.3""#,
+                "fixture",
+                delay,
+                name,
+            ]
+        });
+        let mut specs: Vec<_> = definitions
+            .iter()
+            .zip(&args)
+            .map(|(&(name, _), argv)| (name, "/bin/sh", argv.as_slice()))
+            .collect();
         specs.push((
             "missing-last",
             "/nonexistent/hpm/missing-last",

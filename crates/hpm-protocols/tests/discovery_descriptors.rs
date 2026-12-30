@@ -3,8 +3,9 @@
 //! Proves zero hardcoded wallet addresses, complete factory/event/Multicall3 probe coverage across
 //! Ethereum Mainnet, Base, and Optimism, and exact `Multicall3.aggregate3` ABI round-tripping.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use alloy_primitives::{Address, B256};
 use alloy_sol_types::SolCall;
@@ -14,20 +15,36 @@ use hpm_protocols::{
     ProtocolAdapter, ProtocolError, all_position_log_filters, build_chain_discovery_spec,
     encode_multicall3_aggregate3, factories_for_chain,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 
 #[expect(
     clippy::unwrap_used,
     reason = "integration test registry fixture loader"
 )]
-fn load_registry() -> ContractRegistry {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let contracts_dir = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap()
-        .join("contracts");
-    ContractRegistry::load_from_dir(&contracts_dir).unwrap()
+fn load_registry() -> &'static ContractRegistry {
+    static REG: OnceLock<ContractRegistry> = OnceLock::new();
+    REG.get_or_init(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let contracts_dir = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("contracts");
+        let manifest_json = std::fs::read_to_string(contracts_dir.join("manifest.json")).unwrap();
+        let manifest = ManifestFile::from_json_str(&manifest_json).unwrap();
+        let mut abis = BTreeMap::new();
+        for std_entry in &manifest.standards {
+            abis.entry(std_entry.abi_path.clone()).or_default();
+        }
+        for entry in &manifest.contracts {
+            abis.entry(entry.abi_path.clone()).or_default();
+        }
+        // Full manifest validation (verified blocks, EIP-55 addresses, runtime codehashes,
+        // proxy/beacon pins, CREATE2 recipes, duplicate checks, and ABI pin consistency);
+        // discovery descriptor tests never dereference raw ABI JSONs and fail closed if any
+        // unexpected ABI lookup occurs.
+        ContractRegistry::from_in_memory_lazy(&manifest_json, abis).unwrap()
+    })
 }
 
 #[test]
@@ -38,13 +55,13 @@ fn discovery_works_for_arbitrary_wallets_with_zero_hardcoding() {
 
     // Rejects zero owner address fail-closed.
     assert!(matches!(
-        build_chain_discovery_spec(&reg, Chain::Base, Address::ZERO, &[]),
+        build_chain_discovery_spec(reg, Chain::Base, Address::ZERO, &[]),
         Err(ProtocolError::InvalidParameters(_))
     ));
 
     for chain in [Chain::EthereumMainnet, Chain::Base, Chain::Optimism] {
-        let spec_a = build_chain_discovery_spec(&reg, chain, wallet_a, &[]).unwrap();
-        let spec_b = build_chain_discovery_spec(&reg, chain, wallet_b, &[]).unwrap();
+        let spec_a = build_chain_discovery_spec(reg, chain, wallet_a, &[]).unwrap();
+        let spec_b = build_chain_discovery_spec(reg, chain, wallet_b, &[]).unwrap();
 
         assert_eq!(spec_a.chain, chain);
         assert_eq!(spec_a.owner, wallet_a);
@@ -95,9 +112,9 @@ fn discovery_factory_and_topic0_completeness() {
         "duplicate event_name in log filters"
     );
 
-    let eth_factories = factories_for_chain(&reg, Chain::EthereumMainnet);
-    let base_factories = factories_for_chain(&reg, Chain::Base);
-    let op_factories = factories_for_chain(&reg, Chain::Optimism);
+    let eth_factories = factories_for_chain(reg, Chain::EthereumMainnet);
+    let base_factories = factories_for_chain(reg, Chain::Base);
+    let op_factories = factories_for_chain(reg, Chain::Optimism);
 
     assert!(
         eth_factories
@@ -162,12 +179,12 @@ fn discovery_factory_and_topic0_completeness() {
         ProtocolAdapter::AerodromeV2.discover_positions(
             Chain::EthereumMainnet,
             Address::repeat_byte(0x11),
-            &reg
+            reg
         ),
         Err(ProtocolError::UnsupportedChain { .. })
     ));
     let aero_spec = ProtocolAdapter::AerodromeV2
-        .discover_positions(Chain::Base, Address::repeat_byte(0x11), &reg)
+        .discover_positions(Chain::Base, Address::repeat_byte(0x11), reg)
         .unwrap();
     assert_ne!(aero_spec.multicall_probes.len(), 0);
 }

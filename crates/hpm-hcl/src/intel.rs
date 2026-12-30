@@ -589,6 +589,15 @@ impl Utf16LineIndex {
     pub const fn total_utf16(&self) -> usize {
         self.total_utf16
     }
+
+    /// UTF-16 offset of a zero-based line start, or the end of the document past the last line.
+    #[must_use]
+    pub fn line_start_utf16(&self, line_idx: usize) -> usize {
+        self.line_utf16_starts
+            .get(line_idx)
+            .copied()
+            .unwrap_or(self.total_utf16)
+    }
 }
 
 #[derive(Debug)]
@@ -2197,6 +2206,68 @@ pub fn complete_at_cursor_with_arena(
     catalog: Option<&ProtocolCatalogIndex>,
     registry: Option<&ContractRegistry>,
 ) -> HclCompletionsResponse {
+    complete_with_arena(
+        source,
+        cursor_utf16,
+        mapper,
+        arena,
+        syms,
+        CompletionOptions {
+            catalog,
+            registry,
+            limit: usize::MAX,
+        },
+    )
+}
+
+/// Native editor bridge for the first `limit` local completions, in the same order as
+/// [`complete_at_cursor_with_arena`] with no catalog or registry.
+#[doc(hidden)]
+#[must_use]
+pub fn complete_local_at_cursor_with_limit(
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    limit: usize,
+) -> HclCompletionsResponse {
+    let mut response = complete_with_arena(
+        mapper.text(),
+        cursor_utf16,
+        mapper,
+        arena,
+        syms,
+        CompletionOptions {
+            catalog: None,
+            registry: None,
+            limit,
+        },
+    );
+    // Also bound fixed lists and any context that must finish ranking before truncation.
+    response.items.truncate(limit);
+    response
+}
+
+#[derive(Clone, Copy)]
+struct CompletionOptions<'a> {
+    catalog: Option<&'a ProtocolCatalogIndex>,
+    registry: Option<&'a ContractRegistry>,
+    limit: usize,
+}
+
+fn complete_with_arena(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    options: CompletionOptions<'_>,
+) -> HclCompletionsResponse {
+    let CompletionOptions {
+        catalog,
+        registry,
+        limit,
+    } = options;
     let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
     let prefix_text = source.get(..cursor_byte).unwrap_or("");
     let line_start = prefix_text.rfind('\n').map_or(0, |i| i.saturating_add(1));
@@ -2234,8 +2305,7 @@ pub fn complete_at_cursor_with_arena(
             enclosing_block,
             arena,
             syms,
-            catalog,
-            registry,
+            options,
         );
         return HclCompletionsResponse {
             items,
@@ -2247,7 +2317,7 @@ pub fn complete_at_cursor_with_arena(
     if let Some((root_ident, member_prefix, replace_from_byte)) =
         detect_member_access_prefix(line_start, line_before)
     {
-        let items = complete_member_access(root_ident, member_prefix, syms, catalog);
+        let items = complete_member_access(root_ident, member_prefix, syms, catalog, limit);
         return HclCompletionsResponse {
             items,
             replace_from_utf16: mapper.byte_to_utf16(replace_from_byte),
@@ -2261,7 +2331,7 @@ pub fn complete_at_cursor_with_arena(
     // 4. Inside `params = { ... }` or `params { ... }` of a `use` block!
     if let Some(use_block) = find_enclosing_use_params(source, cursor_byte, arena) {
         let items =
-            complete_use_param_keys(use_block, word_prefix, line_before, arena, syms, catalog);
+            complete_use_param_keys(use_block, word_prefix, line_before, arena, syms, options);
         if !items.is_empty() {
             return HclCompletionsResponse {
                 items,
@@ -2279,7 +2349,7 @@ pub fn complete_at_cursor_with_arena(
             };
         }
         let attr_key = extract_lhs_attr_key(line_before);
-        let items = complete_expr_values(attr_key, word_prefix, syms, catalog);
+        let items = complete_expr_values(attr_key, word_prefix, syms, catalog, limit);
         return HclCompletionsResponse {
             items,
             replace_from_utf16,
@@ -2490,9 +2560,13 @@ fn complete_string_attr_value(
     enclosing: Option<&BlockNode>,
     arena: &AstArena,
     syms: &DocumentSymbols,
-    catalog: Option<&ProtocolCatalogIndex>,
-    registry: Option<&ContractRegistry>,
+    options: CompletionOptions<'_>,
 ) -> Vec<CompletionItemDto> {
+    let CompletionOptions {
+        catalog,
+        registry,
+        limit,
+    } = options;
     let mut items = Vec::new();
 
     match attr_name {
@@ -2629,6 +2703,9 @@ fn complete_string_attr_value(
         "template" => {
             // Local templates + imported module templates
             for (name, tpl) in &syms.templates {
+                if items.len() == limit {
+                    return items;
+                }
                 if contains_ascii_ci(name.as_str(), prefix) {
                     let params_doc = format_param_list(&tpl.params);
                     items.push(CompletionItemDto {
@@ -2757,6 +2834,20 @@ fn complete_string_attr_value(
     items
 }
 
+// Each document symbol is keyed by its declared name (or module alias). Count
+// matches, not declarations, so even a narrow prefix can reach the last symbol.
+fn matching_members<'a, T>(
+    symbols: &'a BTreeMap<String, T>,
+    prefix: &'a str,
+    limit: usize,
+) -> impl Iterator<Item = &'a T> {
+    symbols
+        .iter()
+        .filter(move |(name, _)| starts_with_ascii_ci(name, prefix))
+        .take(limit)
+        .map(|(_, symbol)| symbol)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single dispatch across all HCL member namespaces (asset, position, module, var, locals, read, action, use)"
@@ -2766,15 +2857,13 @@ fn complete_member_access(
     prefix: &str,
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
+    limit: usize,
 ) -> Vec<CompletionItemDto> {
     let mut items = Vec::new();
 
     match root {
         "asset" => {
-            for asset in syms.assets.values() {
-                if !starts_with_ascii_ci(asset.name.as_str(), prefix) {
-                    continue;
-                }
+            for asset in matching_members(&syms.assets, prefix, limit) {
                 let chain = asset.chain.as_deref().unwrap_or("unknown");
                 let dec = asset
                     .decimals
@@ -2799,10 +2888,7 @@ fn complete_member_access(
             }
         }
         "position" => {
-            for pos in syms.positions.values() {
-                if !starts_with_ascii_ci(pos.name.as_str(), prefix) {
-                    continue;
-                }
+            for pos in matching_members(&syms.positions, prefix, limit) {
                 let chain = pos.chain.as_deref().unwrap_or("unknown");
                 let layer = pos.layer_kind.as_deref().unwrap_or("position");
                 items.push(CompletionItemDto {
@@ -2821,10 +2907,7 @@ fn complete_member_access(
             }
         }
         "module" => {
-            for m in syms.modules.values() {
-                if !starts_with_ascii_ci(m.alias.as_str(), prefix) {
-                    continue;
-                }
+            for m in matching_members(&syms.modules, prefix, limit) {
                 let src = m.source.as_deref().unwrap_or("");
                 let tpl_count = catalog
                     .and_then(|c| c.get_module(src))
@@ -2841,10 +2924,7 @@ fn complete_member_access(
             }
         }
         "var" | "input" | "variable" => {
-            for inp in syms.inputs.values() {
-                if !starts_with_ascii_ci(inp.name.as_str(), prefix) {
-                    continue;
-                }
+            for inp in matching_members(&syms.inputs, prefix, limit) {
                 items.push(CompletionItemDto {
                     label: String::from(inp.name.as_str()),
                     insert_text: String::from(inp.name.as_str()),
@@ -2860,10 +2940,7 @@ fn complete_member_access(
             }
         }
         "locals" | "local" => {
-            for loc in syms.locals.values() {
-                if !starts_with_ascii_ci(loc.name.as_str(), prefix) {
-                    continue;
-                }
+            for loc in matching_members(&syms.locals, prefix, limit) {
                 items.push(CompletionItemDto {
                     label: String::from(loc.name.as_str()),
                     insert_text: String::from(loc.name.as_str()),
@@ -2876,10 +2953,7 @@ fn complete_member_access(
             }
         }
         "read" => {
-            for r in syms.reads.values() {
-                if !starts_with_ascii_ci(r.name.as_str(), prefix) {
-                    continue;
-                }
+            for r in matching_members(&syms.reads, prefix, limit) {
                 items.push(CompletionItemDto {
                     label: String::from(r.name.as_str()),
                     insert_text: String::from(r.name.as_str()),
@@ -2892,10 +2966,7 @@ fn complete_member_access(
             }
         }
         "action" => {
-            for act in syms.actions.values() {
-                if !starts_with_ascii_ci(act.name.as_str(), prefix) {
-                    continue;
-                }
+            for act in matching_members(&syms.actions, prefix, limit) {
                 items.push(CompletionItemDto {
                     label: String::from(act.name.as_str()),
                     insert_text: String::from(act.name.as_str()),
@@ -2912,10 +2983,7 @@ fn complete_member_access(
             }
         }
         "use" => {
-            for u in syms.uses.values() {
-                if !starts_with_ascii_ci(u.name.as_str(), prefix) {
-                    continue;
-                }
+            for u in matching_members(&syms.uses, prefix, limit) {
                 items.push(CompletionItemDto {
                     label: String::from(u.name.as_str()),
                     insert_text: String::from(u.name.as_str()),
@@ -2969,7 +3037,7 @@ fn complete_use_param_keys(
     line_before: &str,
     arena: &AstArena,
     syms: &DocumentSymbols,
-    catalog: Option<&ProtocolCatalogIndex>,
+    options: CompletionOptions<'_>,
 ) -> Vec<CompletionItemDto> {
     if line_before.contains('=') {
         return Vec::new();
@@ -2977,10 +3045,11 @@ fn complete_use_param_keys(
     let Some(tpl_ref) = find_string_attr(arena, use_block, "template") else {
         return Vec::new();
     };
-    let expected = resolve_template_params(tpl_ref, syms, catalog);
-    if expected.is_empty() {
+    let Some(expected) =
+        resolve_template_params(tpl_ref, syms, options.catalog).filter(|params| !params.is_empty())
+    else {
         return Vec::new();
-    }
+    };
 
     // Collect already-specified keys in `params = { ... }` or `params { ... }`.
     let mut existing: BTreeSet<&str> = BTreeSet::new();
@@ -3010,6 +3079,9 @@ fn complete_use_param_keys(
 
     let mut items = Vec::new();
     for key in expected {
+        if items.len() == options.limit {
+            break;
+        }
         if existing.contains(key.as_str()) {
             continue;
         }
@@ -3040,6 +3112,7 @@ fn complete_expr_values(
     prefix: &str,
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
+    limit: usize,
 ) -> Vec<CompletionItemDto> {
     let mut items = Vec::new();
 
@@ -3078,6 +3151,9 @@ fn complete_expr_values(
 
     if wants_bool {
         for b in ["true", "false"] {
+            if items.len() == limit {
+                return items;
+            }
             if starts_with_ascii_ci(b, prefix) {
                 items.push(value_item(b, "Boolean literal", 75));
             }
@@ -3085,6 +3161,9 @@ fn complete_expr_values(
     }
 
     for asset in syms.assets.values() {
+        if items.len() == limit {
+            return items;
+        }
         if starts_with_dotted_ascii_ci("asset", asset.name.as_str(), prefix)
             || starts_with_ascii_ci(asset.name.as_str(), prefix)
         {
@@ -3106,6 +3185,9 @@ fn complete_expr_values(
     }
 
     for pos in syms.positions.values() {
+        if items.len() == limit {
+            return items;
+        }
         if starts_with_dotted_ascii_ci("position", pos.name.as_str(), prefix)
             || starts_with_ascii_ci(pos.name.as_str(), prefix)
         {
@@ -3123,6 +3205,9 @@ fn complete_expr_values(
     }
 
     for inp in syms.inputs.values() {
+        if items.len() == limit {
+            return items;
+        }
         if starts_with_dotted_ascii_ci("var", inp.name.as_str(), prefix) {
             let full = format!("var.{}", inp.name);
             items.push(CompletionItemDto {
@@ -3138,6 +3223,9 @@ fn complete_expr_values(
     }
 
     for loc in syms.locals.values() {
+        if items.len() == limit {
+            return items;
+        }
         if starts_with_dotted_ascii_ci("locals", loc.name.as_str(), prefix) {
             let full = format!("locals.{}", loc.name);
             items.push(CompletionItemDto {
@@ -3154,6 +3242,9 @@ fn complete_expr_values(
 
     // All 19 Stage-0 pure builtins.
     for spec in BUILTIN_SPECS {
+        if items.len() == limit {
+            return items;
+        }
         if starts_with_ascii_ci(spec.name, prefix) {
             items.push(CompletionItemDto {
                 label: String::from(spec.name),
@@ -3171,6 +3262,9 @@ fn complete_expr_values(
     if attr_key == Some("call") {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for c in syms.contracts.values() {
+            if items.len() == limit {
+                return items;
+            }
             if starts_with_ascii_ci(c.alias.as_str(), prefix) && seen.insert(c.alias.as_str()) {
                 items.push(CompletionItemDto {
                     label: format!("{}::", c.alias),
@@ -5564,30 +5658,17 @@ fn existing_attr_keys(arena: &AstArena, block: &BlockNode) -> BTreeSet<String> {
     keys
 }
 
-fn resolve_template_params(
+fn resolve_template_params<'a>(
     tpl_ref: &str,
-    syms: &DocumentSymbols,
-    catalog: Option<&ProtocolCatalogIndex>,
-) -> BTreeSet<String> {
+    syms: &'a DocumentSymbols,
+    catalog: Option<&'a ProtocolCatalogIndex>,
+) -> Option<&'a BTreeSet<String>> {
     if let Some(local) = syms.templates.get(tpl_ref) {
-        return local
-            .params
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
+        return Some(&local.params);
     }
-    if let Some((alias, rest)) = tpl_ref.split_once('.')
-        && let Some(m) = syms.modules.get(alias)
-        && let Some(src) = m.source.as_deref()
-        && let Some(tpl) = catalog.and_then(|c| c.resolve_template(src, rest))
-    {
-        return tpl
-            .params
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
-    }
-    BTreeSet::new()
+    let (alias, rest) = tpl_ref.split_once('.')?;
+    let src = syms.modules.get(alias)?.source.as_deref()?;
+    Some(&catalog?.resolve_template(src, rest)?.params)
 }
 
 fn resolve_contract_abi<'a>(
@@ -6495,6 +6576,70 @@ mod tests {
     }
 
     #[test]
+    fn local_completion_limits_preserve_order_metadata_and_utf16_replacement() {
+        let mut source = String::from("# café 🚀\n");
+        for i in (0..36).rev() {
+            for kind in [
+                "asset", "position", "input", "module", "read", "call", "use", "template",
+            ] {
+                writeln!(source, "{kind} \"Entry_{i:02}\" {{}}").unwrap();
+            }
+            writeln!(source, "contract \"Vault_{i:02}\" {{}}").unwrap();
+        }
+        source.push_str("locals {\n");
+        for i in 0..36 {
+            writeln!(source, "  Entry_{i:02} = {i}").unwrap();
+        }
+        source.push_str("}\ntemplate \"example\" {\n  params {\n");
+        for i in 0..36 {
+            writeln!(source, "    arg_{i:02} = {i}").unwrap();
+        }
+        source.push_str("  }\n}\nuse \"example\" {\n  template = \"example\"\n  params = {\n    arg_00 = 0\n    \n  }\n}\n");
+        let mut cursors = vec![(source.find("    \n").unwrap() + 4, 35)];
+        source.push_str("call \"test\" {\n");
+        for root in [
+            "asset", "position", "module", "var", "locals", "read", "action", "use",
+        ] {
+            write!(source, "  value_{root} = {root}.eNtRy_").unwrap();
+            cursors.push((source.len(), 36));
+            source.push('3');
+            cursors.push((source.len(), 6));
+            source.push_str("5\n");
+        }
+        for (line, matches) in [
+            ("  call = VAULT_", 36),
+            ("  template = \"entry_", 36),
+            ("  parent = Entry_", 72),
+            ("  native = tr", 1),
+            ("  chain = \"", 4),
+            ("  # no suggestions", 0),
+        ] {
+            source.push_str(line);
+            cursors.push((source.len(), matches));
+            if line.contains('"') {
+                source.push('"');
+            }
+            source.push('\n');
+        }
+        source.push_str("}\n");
+        let mapper = Utf16Mapper::new(&source);
+        let arena = parse_best_effort(&source, None);
+        let syms = DocumentSymbols::from_arena(&arena);
+        for (byte, matches) in cursors {
+            let cursor = mapper.byte_to_utf16(byte);
+            let mut full =
+                complete_at_cursor_with_arena(&source, cursor, &mapper, &arena, &syms, None, None);
+            assert_eq!(full.items.len(), matches, "fixture at byte {byte}");
+            for limit in [33, 32, 31, 1, 0] {
+                full.items.truncate(limit);
+                let bounded =
+                    complete_local_at_cursor_with_limit(cursor, &mapper, &arena, &syms, limit);
+                assert_eq!(bounded, full, "byte={byte}, limit={limit}");
+            }
+        }
+    }
+
+    #[test]
     fn completion_parity_on_large_symbol_workload() {
         let mut big = String::new();
         for i in 0..250 {
@@ -7204,6 +7349,18 @@ call "wrap" {
             Some(("abxx", 2)),
             "equal-distance d=2 must preserve first-winner tie-breaking"
         );
+    }
+
+    #[test]
+    fn utf16_line_starts_count_cr_and_surrogate_pairs_and_clamp_to_eof() {
+        let index = Utf16LineIndex::new("a\r\n📈\n\né\rX");
+        assert_eq!(
+            [0, 1, 2, 3, 4, usize::MAX].map(|line| index.line_start_utf16(line)),
+            [0, 3, 6, 7, 10, 10]
+        );
+        let trailing = Utf16LineIndex::new("ab\n");
+        assert_eq!(trailing.line_start_utf16(1), 3);
+        assert_eq!(Utf16LineIndex::new("").line_start_utf16(1), 0);
     }
 
     #[test]

@@ -386,12 +386,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+          key: playwright-chromium-no-shell-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
       - name: Install Chromium for Web UI Tests
         run: |
           set -euo pipefail
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            npx playwright install --with-deps chromium
+            npx playwright install --with-deps --no-shell chromium
           else
             npx playwright install-deps chromium
           fi
@@ -457,12 +457,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+          key: playwright-chromium-no-shell-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
       - name: Install Chromium for Storybook Tests
         run: |
           set -euo pipefail
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            npx playwright install --with-deps chromium
+            npx playwright install --with-deps --no-shell chromium
           else
             npx playwright install-deps chromium
           fi

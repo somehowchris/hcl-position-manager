@@ -22,10 +22,12 @@ pub mod rpc_bridge;
 pub mod tty;
 pub mod workspace;
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tokio::runtime::Builder;
 
 use crate::commands::{
     analyze::AnalyzeArgs, check::CheckArgs, diff::DiffArgs, execute::ExecuteArgs, index::IndexArgs,
@@ -167,16 +169,18 @@ pub enum Command {
     Analyze(AnalyzeArgs),
 }
 
-/// Executes a parsed [`Cli`] command asynchronously and returns a concrete [`CliError`] on failure.
-///
-/// # Errors
-///
-/// Returns [`CliError`] mapped to `SPEC-09 §3.1` exit codes `1..=7`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "central top-level CLI dispatcher resolving env fallbacks and routing all 11 SPEC-09 subcommands"
-)]
-pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
+struct PreparedDispatch {
+    workspace_root: Option<PathBuf>,
+    data_dir: PathBuf,
+    base_currency: String,
+    effective_erpc: String,
+    interactive: InteractivePolicy,
+    format: OutputFormat,
+    style: TerminalStyle,
+    command: Command,
+}
+
+fn prepare_dispatch(cli: Cli) -> Result<PreparedDispatch, CliError> {
     let verbosity = if cli.verbose {
         TracingVerbosity::Verbose
     } else {
@@ -190,124 +194,208 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
         InteractivePolicy::Interactive
     };
 
-    let config_path = cli.config;
-    let workspace_root = cli.workspace_root;
-    let data_dir = cli.data_dir;
-    let base_currency = cli.base_currency;
-    let erpc_override = cli.erpc_url;
-
     let style = TerminalStyle::resolve(cli.color, cli.theme);
-    let project_cfg = workspace::load_project_config(&config_path)?;
-    let effective_erpc = if erpc_override == hpm_rpc::DEFAULT_ERPC_BASE_URL
+    let project_cfg = workspace::load_project_config(&cli.config)?;
+    let effective_erpc = if cli.erpc_url == hpm_rpc::DEFAULT_ERPC_BASE_URL
         && project_cfg.erpc_url != hpm_rpc::DEFAULT_ERPC_BASE_URL
     {
-        project_cfg.erpc_url.as_str()
+        project_cfg.erpc_url
     } else {
-        erpc_override.as_str()
+        cli.erpc_url
     };
 
-    match cli.command {
-        Command::Init(ref args) => commands::init::run(
+    Ok(PreparedDispatch {
+        workspace_root: cli.workspace_root,
+        data_dir: cli.data_dir,
+        base_currency: cli.base_currency,
+        effective_erpc,
+        interactive,
+        format: cli.format,
+        style,
+        command: cli.command,
+    })
+}
+
+fn try_dispatch_sync_command(prepared: &PreparedDispatch) -> Option<Result<(), CliError>> {
+    match prepared.command {
+        Command::Init(ref args) => Some(commands::init::run(
             args,
-            workspace_root.as_deref(),
-            effective_erpc,
-            &base_currency,
-            cli.format,
-            style,
-        ),
-        Command::Check(ref args) => {
-            commands::check::run(args, workspace_root.as_deref(), cli.format, style)
-        }
-        Command::Protocols(ref args) => {
-            commands::protocols::run(args, workspace_root.as_deref(), cli.format, style)
-        }
+            prepared.workspace_root.as_deref(),
+            &prepared.effective_erpc,
+            &prepared.base_currency,
+            prepared.format,
+            prepared.style,
+        )),
+        Command::Check(ref args) => Some(commands::check::run(
+            args,
+            prepared.workspace_root.as_deref(),
+            prepared.format,
+            prepared.style,
+        )),
+        Command::Protocols(ref args) => Some(commands::protocols::run(
+            args,
+            prepared.workspace_root.as_deref(),
+            prepared.format,
+            prepared.style,
+        )),
+        Command::Status(ref args) => Some(commands::status::run(
+            args,
+            &prepared.data_dir,
+            prepared.format,
+            prepared.style,
+        )),
+        Command::Index(_)
+        | Command::Plan(_)
+        | Command::Simulate(_)
+        | Command::Diff(_)
+        | Command::Execute(_)
+        | Command::Serve(_)
+        | Command::Analyze(_) => None,
+    }
+}
+
+async fn dispatch_async_prepared(prepared: PreparedDispatch) -> Result<(), CliError> {
+    if let Some(sync_res) = try_dispatch_sync_command(&prepared) {
+        return sync_res;
+    }
+
+    match prepared.command {
         Command::Index(ref args) => {
             commands::index::run(
                 args,
-                workspace_root.as_deref(),
-                &data_dir,
-                effective_erpc,
-                cli.format,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.data_dir,
+                &prepared.effective_erpc,
+                prepared.format,
+                prepared.style,
             )
             .await
         }
         Command::Plan(ref args) => {
             Box::pin(commands::plan::run(
                 args,
-                workspace_root.as_deref(),
-                &data_dir,
-                effective_erpc,
-                &base_currency,
-                cli.format,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.data_dir,
+                &prepared.effective_erpc,
+                &prepared.base_currency,
+                prepared.format,
+                prepared.style,
             ))
             .await
         }
         Command::Simulate(ref args) => {
             commands::simulate::run(
                 args,
-                workspace_root.as_deref(),
-                effective_erpc,
-                &base_currency,
-                cli.format,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.effective_erpc,
+                &prepared.base_currency,
+                prepared.format,
+                prepared.style,
             )
             .await
         }
         Command::Diff(ref args) => {
             commands::diff::run(
                 args,
-                workspace_root.as_deref(),
-                effective_erpc,
-                cli.format,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.effective_erpc,
+                prepared.format,
+                prepared.style,
             )
             .await
         }
         Command::Execute(ref args) => {
             let ctx = ExecuteContext {
-                workspace_root: workspace_root.as_deref(),
-                data_dir: &data_dir,
-                erpc_base_url: effective_erpc,
-                base_currency_raw: &base_currency,
-                interactive,
-                global_format: cli.format,
-                style,
+                workspace_root: prepared.workspace_root.as_deref(),
+                data_dir: &prepared.data_dir,
+                erpc_base_url: &prepared.effective_erpc,
+                base_currency_raw: &prepared.base_currency,
+                interactive: prepared.interactive,
+                global_format: prepared.format,
+                style: prepared.style,
             };
             Box::pin(commands::execute::run(args, ctx)).await
         }
-        Command::Status(ref args) => commands::status::run(args, &data_dir, cli.format, style),
         Command::Serve(ref args) => {
             commands::serve::run(
                 args,
-                workspace_root.as_deref(),
-                &data_dir,
-                effective_erpc,
-                &base_currency,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.data_dir,
+                &prepared.effective_erpc,
+                &prepared.base_currency,
+                prepared.style,
             )
             .await
         }
         Command::Analyze(ref args) => {
             commands::analyze::run(
                 args,
-                workspace_root.as_deref(),
-                &data_dir,
-                effective_erpc,
-                &base_currency,
-                cli.format,
-                style,
+                prepared.workspace_root.as_deref(),
+                &prepared.data_dir,
+                &prepared.effective_erpc,
+                &prepared.base_currency,
+                prepared.format,
+                prepared.style,
             )
             .await
         }
+        Command::Init(_) | Command::Check(_) | Command::Protocols(_) | Command::Status(_) => Ok(()),
     }
 }
 
-/// Entrypoint invoked by `src/main.rs` returning a canonical `SPEC-09 §3.1` [`ExitCode`].
-pub async fn run_cli() -> ExitCode {
-    let cli = match Cli::try_parse() {
-        Ok(parsed) => parsed,
+/// Executes a parsed [`Cli`] command asynchronously and returns a concrete [`CliError`] on failure.
+///
+/// # Errors
+///
+/// Returns [`CliError`] mapped to `SPEC-09 §3.1` exit codes `1..=7`.
+pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
+    let prepared = prepare_dispatch(cli)?;
+    Box::pin(dispatch_async_prepared(prepared)).await
+}
+
+fn cli_runtime_builder(command: &Command, worker_threads_env: Option<&OsStr>) -> Builder {
+    // Index status returns before connecting. Diff and simulate require an explicit
+    // --rpc-url for live reads, and simulate rejects routed swaps without one.
+    // Live fork reads can block while a loopback relay needs a separate worker.
+    let offline = matches!(
+        command,
+        Command::Index(IndexArgs { status: true, .. })
+            | Command::Diff(DiffArgs { rpc_url: None, .. })
+            | Command::Simulate(SimulateArgs { rpc_url: None, .. })
+    );
+    if offline && worker_threads_env.is_none() {
+        Builder::new_current_thread()
+    } else {
+        // Leave any explicit worker count and its validation to Tokio.
+        Builder::new_multi_thread()
+    }
+}
+
+/// Executes a parsed [`Cli`] command synchronously when possible.
+///
+/// `Init`, `Check`, `Protocols`, and `Status` run without Tokio. By default, `index --status`
+/// and offline `diff` and `simulate` run on the calling thread. Other async commands and
+/// explicit `TOKIO_WORKER_THREADS` settings use Tokio's multi-thread runtime.
+///
+/// # Errors
+///
+/// Returns [`CliError`] mapped to `SPEC-09 §3.1` exit codes `1..=7`.
+pub fn dispatch_sync(cli: Cli) -> Result<(), CliError> {
+    let prepared = prepare_dispatch(cli)?;
+    if let Some(sync_res) = try_dispatch_sync_command(&prepared) {
+        return sync_res;
+    }
+    let worker_threads = std::env::var_os("TOKIO_WORKER_THREADS");
+    let runtime = cli_runtime_builder(&prepared.command, worker_threads.as_deref())
+        .enable_all()
+        .build()
+        .map_err(|err| CliError::io("initialize async runtime", err))?;
+    runtime.block_on(Box::pin(dispatch_async_prepared(prepared)))
+}
+
+fn parse_cli_or_exit() -> Result<Cli, ExitCode> {
+    match Cli::try_parse() {
+        Ok(parsed) => Ok(parsed),
         Err(clap_err) => {
             let is_help_or_version = matches!(
                 clap_err.kind(),
@@ -318,21 +406,44 @@ pub async fn run_cli() -> ExitCode {
             } else {
                 write_stderr_line(&format!("{clap_err}"))
             };
-            return if is_help_or_version {
+            Err(if is_help_or_version {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(error::EXIT_USAGE_ERROR)
-            };
+            })
         }
-    };
+    }
+}
 
-    match Box::pin(dispatch(cli)).await {
+fn finish_cli_result(res: Result<(), CliError>) -> ExitCode {
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = write_stderr_line(&format!("error [exit {}]: {err}", err.exit_code_u8()));
             err.exit_code()
         }
     }
+}
+
+/// Synchronous entrypoint invoked by `src/main.rs` returning a canonical `SPEC-09 §3.1` [`ExitCode`].
+///
+/// Parses CLI arguments and executes synchronous subcommands (`--help`, `--version`, `init`,
+/// `check`, `protocols`, `status`) directly without spawning a Tokio thread pool.
+pub fn run_cli_sync() -> ExitCode {
+    let cli = match parse_cli_or_exit() {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    finish_cli_result(dispatch_sync(cli))
+}
+
+/// Async entrypoint preserved for library callers returning a canonical `SPEC-09 §3.1` [`ExitCode`].
+pub async fn run_cli() -> ExitCode {
+    let cli = match parse_cli_or_exit() {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    finish_cli_result(Box::pin(dispatch(cli)).await)
 }
 
 fn init_tracing(verbosity: TracingVerbosity) {
@@ -347,4 +458,48 @@ fn init_tracing(verbosity: TracingVerbosity) {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::RuntimeFlavor::{CurrentThread, MultiThread};
+
+    use super::*;
+
+    #[test]
+    fn only_local_commands_default_to_the_current_thread() {
+        for (args, default) in [
+            ("hpm index --status", CurrentThread),
+            (
+                "hpm index --status --rpc-url http://localhost",
+                CurrentThread,
+            ),
+            ("hpm diff file.hcl", CurrentThread),
+            ("hpm simulate file.hcl", CurrentThread),
+            ("hpm index", MultiThread),
+            ("hpm diff file.hcl --rpc-url http://localhost", MultiThread),
+            (
+                "hpm simulate file.hcl --rpc-url http://localhost",
+                MultiThread,
+            ),
+            ("hpm plan file.hcl", MultiThread),
+            ("hpm execute file.hcl --unsigned-out out", MultiThread),
+            ("hpm serve", MultiThread),
+            ("hpm analyze --address 0x0 --from 1 --to 2", MultiThread),
+        ] {
+            let cli = Cli::try_parse_from(args.split_whitespace()).expect("valid command");
+            for (setting, expected) in [(None, default), (Some(OsStr::new("1")), MultiThread)] {
+                // Bound the test's pool size. This has no effect on a current-thread runtime.
+                let rt = cli_runtime_builder(&cli.command, setting)
+                    .worker_threads(1)
+                    .build()
+                    .expect("build CLI runtime");
+                assert_eq!(
+                    rt.handle().runtime_flavor(),
+                    expected,
+                    "{args:?} {setting:?}"
+                );
+            }
+        }
+    }
 }

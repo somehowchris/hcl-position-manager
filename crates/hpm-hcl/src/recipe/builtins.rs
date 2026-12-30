@@ -567,11 +567,17 @@ pub(super) fn apply(
     match id {
         BuiltinId::Min => Ok(uint(args.uint()?.min(args.uint()?))),
         BuiltinId::Max => Ok(uint(args.uint()?.max(args.uint()?))),
-        BuiltinId::MulDiv => mul_div(name, args.uints()?, Rounding::Down).map(uint),
-        BuiltinId::MulDivUp => mul_div(name, args.uints()?, Rounding::Up).map(uint),
-        BuiltinId::ApplyBps => apply_bps(name, args.uint()?, args.uint()?).map(uint),
-        BuiltinId::MinOut => min_out(name, args.uint()?, scope.max_slippage_bps()).map(uint),
-        BuiltinId::MaxIn => max_in(name, args.uint()?, scope.max_slippage_bps()).map(uint),
+        BuiltinId::MulDiv => {
+            let [a, b, d] = args.uints()?;
+            mul_div_u256(name, a, b, d, Rounding::Down).map(uint)
+        }
+        BuiltinId::MulDivUp => {
+            let [a, b, d] = args.uints()?;
+            mul_div_u256(name, a, b, d, Rounding::Up).map(uint)
+        }
+        BuiltinId::ApplyBps => apply_bps_u256(name, args.uint()?, args.uint()?).map(uint),
+        BuiltinId::MinOut => min_out_u256(name, args.uint()?, scope.max_slippage_bps()).map(uint),
+        BuiltinId::MaxIn => max_in_u256(name, args.uint()?, scope.max_slippage_bps()).map(uint),
         BuiltinId::Sum => sum(name, args.list()?).map(uint),
         BuiltinId::Uint => super::decimal(&args.text()?)
             .map(uint)
@@ -753,48 +759,197 @@ impl Args {
     }
 }
 
-/// `⌊a·b/d⌋` or `⌈a·b/d⌉` with an exact 512-bit product (kernel `checked_mul_div_u256`).
-fn mul_div(
+const BPS_DENOM_U64: u64 = 10_000;
+const BPS_DENOM_U128: u128 = 10_000;
+const _: () = assert!(
+    BPS_DENOMINATOR == 10_000,
+    "BPS_DENOMINATOR must remain 10_000"
+);
+
+#[inline]
+fn u256_as_u128(v: U256) -> Option<u128> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l2 | l3) == 0 {
+        Some(u128::from(l0) | (u128::from(l1) << 64))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn div_limb(rem: u128, limb: u64, d: u128) -> (u64, u128) {
+    if rem == 0 && limb == 0 {
+        return (0, 0);
+    }
+    let num = (rem << 64) | u128::from(limb);
+    let q = num.checked_div(d).unwrap_or(0);
+    let r = num.saturating_sub(q.saturating_mul(d));
+    (u64::try_from(q).unwrap_or(0), r)
+}
+
+#[inline]
+fn div_u256_by_u64(n: U256, d: u64, rounding: Rounding) -> U256 {
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    let d128 = u128::from(d);
+    let (q3, r3) = div_limb(0, l3, d128);
+    let (q2, r2) = div_limb(r3, l2, d128);
+    let (q1, r1) = div_limb(r2, l1, d128);
+    let (q0, r0) = div_limb(r1, l0, d128);
+    let q = U256::from_limbs([q0, q1, q2, q3]);
+    if matches!(rounding, Rounding::Up) && r0 != 0 {
+        q.saturating_add(U256::from(1_u64))
+    } else {
+        q
+    }
+}
+
+#[inline]
+fn mul_div_512(
     name: &'static str,
-    [a, b, d]: [U256; 3],
+    lhs: U256,
+    rhs: U256,
+    denom: U256,
     rounding: Rounding,
 ) -> Result<U256, RecipeError> {
-    checked_mul_div_u256(*a.as_limbs(), *b.as_limbs(), *d.as_limbs(), rounding)
-        .map(U256::from_limbs)
-        .map_err(|err| match err {
-            KernelMathError::DivisionByZero => RecipeError::DivisionByZero,
-            KernelMathError::Underflow => RecipeError::Negative { op: name },
-            KernelMathError::Overflow
-            | KernelMathError::InvalidBps
-            | KernelMathError::InvalidInput => RecipeError::Overflow { op: name },
-        })
+    checked_mul_div_u256(
+        *lhs.as_limbs(),
+        *rhs.as_limbs(),
+        *denom.as_limbs(),
+        rounding,
+    )
+    .map(U256::from_limbs)
+    .map_err(|err| match err {
+        KernelMathError::DivisionByZero => RecipeError::DivisionByZero,
+        KernelMathError::Underflow => RecipeError::Negative { op: name },
+        KernelMathError::Overflow | KernelMathError::InvalidBps | KernelMathError::InvalidInput => {
+            RecipeError::Overflow { op: name }
+        }
+    })
+}
+
+/// `⌊lhs·rhs/denom⌋` or `⌈lhs·rhs/denom⌉` with an exact 512-bit product (kernel
+/// `checked_mul_div_u256`), accelerating non-overflowing `u128` and `U256` products with
+/// bit-exact arithmetic.
+#[inline]
+pub(super) fn mul_div_u256(
+    name: &'static str,
+    lhs: U256,
+    rhs: U256,
+    denom: U256,
+    rounding: Rounding,
+) -> Result<U256, RecipeError> {
+    if denom.is_zero() {
+        return Err(RecipeError::DivisionByZero);
+    }
+    if lhs.is_zero() || rhs.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if let (Some(lhs128), Some(rhs128), Some(denom128)) =
+        (u256_as_u128(lhs), u256_as_u128(rhs), u256_as_u128(denom))
+        && let Some(prod) = lhs128.checked_mul(rhs128)
+    {
+        let quot = prod.checked_div(denom128).unwrap_or(0);
+        let res = if matches!(rounding, Rounding::Up) && prod != quot.saturating_mul(denom128) {
+            quot.saturating_add(1)
+        } else {
+            quot
+        };
+        return Ok(U256::from(res));
+    }
+    if let Some(prod) = lhs.checked_mul(rhs) {
+        let [d0, d1, d2, d3] = *denom.as_limbs();
+        if (d1 | d2 | d3) == 0 {
+            return Ok(div_u256_by_u64(prod, d0, rounding));
+        }
+        let (quot, rem) = prod.div_rem(denom);
+        return Ok(if matches!(rounding, Rounding::Up) && !rem.is_zero() {
+            quot.saturating_add(U256::from(1_u64))
+        } else {
+            quot
+        });
+    }
+    mul_div_512(name, lhs, rhs, denom, rounding)
+}
+
+#[inline]
+fn bps_scale_u256(
+    name: &'static str,
+    x: U256,
+    factor: u64,
+    rounding: Rounding,
+) -> Result<U256, RecipeError> {
+    if x.is_zero() || factor == 0 {
+        return Ok(U256::ZERO);
+    }
+    if let Some(x128) = u256_as_u128(x)
+        && let Some(prod) = x128.checked_mul(u128::from(factor))
+    {
+        let res = match rounding {
+            Rounding::Down => prod.checked_div(BPS_DENOM_U128).unwrap_or(0),
+            Rounding::Up => prod
+                .checked_add(BPS_DENOM_U128.saturating_sub(1))
+                .map_or_else(
+                    || {
+                        let q = prod.checked_div(BPS_DENOM_U128).unwrap_or(0);
+                        if prod == q.saturating_mul(BPS_DENOM_U128) {
+                            q
+                        } else {
+                            q.saturating_add(1)
+                        }
+                    },
+                    |num| num.checked_div(BPS_DENOM_U128).unwrap_or(0),
+                ),
+        };
+        return Ok(U256::from(res));
+    }
+    if let Some(prod) = x.checked_mul(U256::from(factor)) {
+        return Ok(div_u256_by_u64(prod, BPS_DENOM_U64, rounding));
+    }
+    mul_div_512(
+        name,
+        x,
+        U256::from(factor),
+        U256::from(BPS_DENOMINATOR),
+        rounding,
+    )
 }
 
 /// `⌊amount·bps/10000⌋`; basis points over 10000 are refused.
-fn apply_bps(name: &'static str, amount: U256, bps: U256) -> Result<U256, RecipeError> {
-    let denominator = U256::from(BPS_DENOMINATOR);
-    if bps > denominator {
+#[inline]
+pub(super) fn apply_bps_u256(
+    name: &'static str,
+    amount: U256,
+    bps: U256,
+) -> Result<U256, RecipeError> {
+    let Ok(bps_u64) = u64::try_from(bps) else {
+        return Err(RecipeError::invalid(name, "basis points exceed 10000"));
+    };
+    if bps_u64 > u64::from(BPS_DENOMINATOR) {
         return Err(RecipeError::invalid(name, "basis points exceed 10000"));
     }
-    mul_div(name, [amount, bps, denominator], Rounding::Down)
+    bps_scale_u256(name, amount, bps_u64, Rounding::Down)
 }
 
 /// `⌊x·(10000 − slippage)/10000⌋`.
-fn min_out(name: &'static str, x: U256, slippage: Bps) -> Result<U256, RecipeError> {
-    let denominator = U256::from(BPS_DENOMINATOR);
-    let keep = denominator
-        .checked_sub(U256::from(slippage.raw()))
+#[inline]
+pub(super) fn min_out_u256(
+    name: &'static str,
+    x: U256,
+    slippage: Bps,
+) -> Result<U256, RecipeError> {
+    let keep = u64::from(BPS_DENOMINATOR)
+        .checked_sub(u64::from(slippage.raw()))
         .ok_or(RecipeError::Negative { op: name })?;
-    mul_div(name, [x, keep, denominator], Rounding::Down)
+    bps_scale_u256(name, x, keep, Rounding::Down)
 }
 
 /// `⌈x·(10000 + slippage)/10000⌉`.
-fn max_in(name: &'static str, x: U256, slippage: Bps) -> Result<U256, RecipeError> {
-    let denominator = U256::from(BPS_DENOMINATOR);
-    let pay = denominator
-        .checked_add(U256::from(slippage.raw()))
+#[inline]
+pub(super) fn max_in_u256(name: &'static str, x: U256, slippage: Bps) -> Result<U256, RecipeError> {
+    let pay = u64::from(BPS_DENOMINATOR)
+        .checked_add(u64::from(slippage.raw()))
         .ok_or(RecipeError::Overflow { op: name })?;
-    mul_div(name, [x, pay, denominator], Rounding::Up)
+    bps_scale_u256(name, x, pay, Rounding::Up)
 }
 
 fn sum(name: &'static str, items: Vec<RecipeValue>) -> Result<U256, RecipeError> {
@@ -1061,7 +1216,7 @@ fn same_address_set(left: Vec<RecipeValue>, right: Vec<RecipeValue>) -> Result<b
 }
 
 /// Decodes hex text with an optional `0x` prefix; the empty text is empty bytes.
-fn decode_hex(text: &str) -> Option<Bytes> {
+pub(super) fn decode_hex(text: &str) -> Option<Bytes> {
     let digits = text.strip_prefix("0x").unwrap_or(text);
     hex::decode(digits).ok().map(Bytes::from)
 }
@@ -1676,5 +1831,104 @@ mod tests {
             ),
             Err(RecipeError::Kind { expected: "a list" }),
         );
+    }
+
+    #[test]
+    fn fast_mul_div_and_bps_math_matches_kernel_across_all_tiers() {
+        let e18 = U256::from(1_000_000_000_000_000_000_u128);
+        let samples = [
+            U256::ZERO,
+            U256::from(1_u64),
+            U256::from(9_999_u64),
+            U256::from(10_000_u64),
+            U256::from(10_001_u64),
+            e18,
+            e18 * U256::from(1_234_567_891_u64),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX / 10_000),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1_u64),
+            U256::from_limbs([0x1234_5678, 0x9abc_def0, 0x0fed_cba9, 0]),
+            U256::MAX / U256::from(20_000_u64),
+            U256::MAX / U256::from(2_u64),
+            U256::MAX - U256::from(1_u64),
+            U256::MAX,
+        ];
+        let denoms = [
+            U256::ZERO,
+            U256::from(1_u64),
+            U256::from(3_u64),
+            U256::from(10_000_u64),
+            U256::from(u64::MAX),
+            e18,
+            U256::from(u128::MAX),
+            U256::from_limbs([7, 0, 1, 0]),
+            U256::MAX,
+        ];
+
+        for &lhs in &samples {
+            for &rhs in &samples {
+                for &denom in &denoms {
+                    for rounding in [Rounding::Down, Rounding::Up] {
+                        let got = mul_div_u256("mul_div", lhs, rhs, denom, rounding);
+                        let want = mul_div_512("mul_div", lhs, rhs, denom, rounding);
+                        assert_eq!(got, want, "lhs={lhs} rhs={rhs} d={denom} r={rounding:?}");
+                    }
+                }
+            }
+        }
+
+        for &amount in &samples {
+            for bps_raw in [0_u32, 1, 33, 50, 250, 9_999, 10_000] {
+                let bps = Bps::new(bps_raw).expect("valid bps");
+                assert_eq!(
+                    apply_bps_u256("apply_bps", amount, U256::from(bps_raw)),
+                    mul_div_512(
+                        "apply_bps",
+                        amount,
+                        U256::from(bps_raw),
+                        U256::from(BPS_DENOMINATOR),
+                        Rounding::Down,
+                    ),
+                    "apply_bps amount={amount} bps={bps_raw}"
+                );
+                assert_eq!(
+                    min_out_u256("min_out", amount, bps),
+                    mul_div_512(
+                        "min_out",
+                        amount,
+                        U256::from(BPS_DENOMINATOR - bps_raw),
+                        U256::from(BPS_DENOMINATOR),
+                        Rounding::Down,
+                    ),
+                    "min_out amount={amount} bps={bps_raw}"
+                );
+                assert_eq!(
+                    max_in_u256("max_in", amount, bps),
+                    mul_div_512(
+                        "max_in",
+                        amount,
+                        U256::from(BPS_DENOMINATOR + bps_raw),
+                        U256::from(BPS_DENOMINATOR),
+                        Rounding::Up,
+                    ),
+                    "max_in amount={amount} bps={bps_raw}"
+                );
+            }
+            assert_eq!(
+                apply_bps_u256("apply_bps", amount, U256::from(10_001_u64)),
+                Err(RecipeError::invalid(
+                    "apply_bps",
+                    "basis points exceed 10000"
+                ))
+            );
+            assert_eq!(
+                apply_bps_u256("apply_bps", amount, U256::MAX),
+                Err(RecipeError::invalid(
+                    "apply_bps",
+                    "basis points exceed 10000"
+                ))
+            );
+        }
     }
 }

@@ -16,8 +16,8 @@ use crate::ast::{
     AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind,
 };
 use crate::eval::{
-    AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope, eval_expr_in_scope,
-    parse_decimal_to_u256,
+    AssetDef, ConstMapIndexCache, ConstValue, EvalEnv, EvalPayload, EvalScope, TypedValue,
+    eval_expr_in_scope, parse_decimal_to_u256,
 };
 use crate::schema::{
     BlockLabel, check_allowed_attributes, parse_chain_slug, parse_checked_address,
@@ -125,14 +125,35 @@ pub(super) fn parse_v2_address(
     parse_checked_address(raw, span, diagnostics)
 }
 
+/// Owns the bindings and their lazy map indexes for exactly one V2 strategy.
+/// Inserting a local may move a `Vec` header, but its entry buffer stays put.
+pub(super) struct StrategyEnv {
+    values: EvalEnv,
+    map_indexes: ConstMapIndexCache,
+}
+
+impl StrategyEnv {
+    const fn scope(&self) -> EvalScope<'_> {
+        // Budgets and temporary bindings still get fresh state per expression.
+        EvalScope::from_env(&self.values).with_map_cache(&self.map_indexes)
+    }
+
+    fn insert_local(&mut self, name: &str, value: TypedValue) {
+        if self.values.locals.insert(name.to_owned(), value).is_some() {
+            // Replacing a value frees its map buffers, whose addresses can be reused.
+            self.map_indexes.clear();
+        }
+    }
+}
+
 /// Evaluates an expression as a pure Stage-0 constant in `env`.
 pub(super) fn eval_const(
     arena: &AstArena,
     expr_id: ExprId,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ConstValue> {
-    let tv = eval_expr_in_scope(arena, expr_id, EvalScope::from_env(env), diagnostics)?;
+    let tv = eval_expr_in_scope(arena, expr_id, env.scope(), diagnostics)?;
     match tv.payload {
         EvalPayload::Const(val) => Some(val),
         EvalPayload::Symbolic { .. } | EvalPayload::ParamHole { .. } => {
@@ -418,9 +439,13 @@ fn parse_asset_decimals(
 /// Evaluates all top-level `locals` blocks iteratively in dependency order (cycle -> `E2003`).
 pub(super) fn compile_locals(
     arena: &AstArena,
-    env: &mut EvalEnv,
+    values: EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
-) {
+) -> StrategyEnv {
+    let mut env = StrategyEnv {
+        values,
+        map_indexes: ConstMapIndexCache::new(),
+    };
     let mut raw_locals: BTreeMap<&str, (ExprId, SourceSpan)> = BTreeMap::new();
     for block in arena
         .blocks(&arena.top_blocks)
@@ -450,7 +475,7 @@ pub(super) fn compile_locals(
     }
 
     if raw_locals.is_empty() {
-        return;
+        return env;
     }
 
     let local_count = raw_locals.len();
@@ -482,11 +507,11 @@ pub(super) fn compile_locals(
         let Some(&name) = names.get(id) else {
             continue;
         };
-        if let Some(tv) = eval_expr_in_scope(arena, expr_id, EvalScope::from_env(env), diagnostics)
-        {
-            env.locals.insert(String::from(name), tv);
+        if let Some(tv) = eval_expr_in_scope(arena, expr_id, env.scope(), diagnostics) {
+            env.insert_local(name, tv);
         }
     }
+    env
 }
 
 fn topo_sort_locals(
@@ -645,7 +670,7 @@ fn collect_local_refs(
 /// Compiles the `workspace` block of a schema 2.0.0 strategy (`E1202` for removed attributes).
 pub(super) fn compile_workspace(
     arena: &AstArena,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<V2Workspace> {
     let mut workspaces = arena
@@ -742,7 +767,7 @@ pub(super) fn compile_workspace(
 /// Compiles all top-level `account` blocks (`AccountDecl::Eoa`; `safe`/`makina` -> `E1208`).
 pub(super) fn compile_accounts(
     arena: &AstArena,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeMap<String, CompiledAccount> {
@@ -798,7 +823,7 @@ fn compile_one_account(
     block: &BlockNode,
     name: &str,
     label_span: SourceSpan,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<CompiledAccount> {
@@ -904,7 +929,7 @@ fn parse_chain_list(
     arena: &AstArena,
     expr_id: ExprId,
     fallback: SourceSpan,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<BTreeSet<Chain>> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -955,7 +980,7 @@ fn parse_gas_reserve(
     arena: &AstArena,
     expr_id: ExprId,
     fallback: SourceSpan,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<U256> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -991,7 +1016,7 @@ fn parse_reserves(
     arena: &AstArena,
     expr_id: ExprId,
     fallback: SourceSpan,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<Reserve>> {
@@ -1096,7 +1121,7 @@ pub(super) fn parse_asset_amount(
     expr_id: ExprId,
     fallback: SourceSpan,
     expected_asset: AssetId,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<U256> {
@@ -1196,7 +1221,7 @@ pub(super) fn eval_bps(
     expr_id: ExprId,
     fallback: SourceSpan,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<hpm_domain::Bps> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -1254,7 +1279,7 @@ mod tests {
     use super::*;
     use crate::parser::parse_source;
 
-    fn run_locals(src: &str) -> (EvalEnv, DiagnosticEnvelope) {
+    fn parse_locals(src: &str) -> AstArena {
         let file = SourceFile::new(FileId(0), "locals_test.hcl", src).expect("valid source");
         let parsed = parse_source(&file);
         assert!(
@@ -1262,10 +1287,105 @@ mod tests {
             "parse errors: {:?}",
             parsed.diagnostics
         );
-        let mut env = EvalEnv::default();
+        parsed.arena
+    }
+
+    fn run_locals(src: &str) -> (StrategyEnv, DiagnosticEnvelope) {
         let mut diags = DiagnosticEnvelope::new();
-        compile_locals(&parsed.arena, &mut env, &mut diags);
+        let env = compile_locals(&parse_locals(src), EvalEnv::default(), &mut diags);
         (env, diags)
+    }
+
+    const PADDING: &str = "a=0,b=1,c=2,d=3,e=4,f=5,g=6,h=7,i=8,j=9,k=10,l=11,m=12,n=13,";
+
+    #[test]
+    fn map_indexes_follow_their_bindings_and_are_cleared_on_replacement() {
+        let arena = parse_locals("locals { probe = local.left[local.key] }");
+        let probe = arena
+            .blocks(&arena.top_blocks)
+            .find_map(|block| arena.find_attr(block, "probe"))
+            .expect("probe expression")
+            .value;
+        for (padding, expected_indexes) in [("", 0), (PADDING, 3)] {
+            let (mut env, mut diags) = run_locals(&format!(
+                r#"locals {{
+                    key = "café"
+                    left = {{ {padding} "café" = 1, (local.key) = 99 }}
+                    right = {{ "café" = 2, {padding} other = 3 }}
+                    alias = local.left
+                    first = local.left[local.key]
+                    second = local.right["café"]
+                    third = local.alias["café"]
+                    repeated = locals.left["café"]
+                    temporary = [for left in [local.right, local.left] : left[local.key]]
+                }}"#
+            ));
+            assert!(!diags.has_errors(), "unexpected diagnostics: {diags:?}");
+            let number = |n: u64| ConstValue::Uint256(U256::from(n));
+            let value = |name: &str| env.values.locals.get(name).and_then(TypedValue::as_const);
+            for name in ["first", "third", "repeated"] {
+                assert_eq!(value(name), Some(&number(1)), "first key wins for {name}");
+            }
+            assert_eq!(value("second"), Some(&number(2)));
+            assert_eq!(
+                value("temporary"),
+                Some(&ConstValue::List(vec![number(2), number(1)]))
+            );
+            // Only the three named maps can outlive an expression.
+            assert_eq!(env.map_indexes.indexed_map_count(), expected_indexes);
+            let replacement = env.values.locals.get("right").expect("right map").clone();
+            env.insert_local("left", replacement);
+            assert_eq!(env.map_indexes.indexed_map_count(), 0);
+            assert_eq!(eval_const(&arena, probe, &env, &mut diags), Some(number(2)));
+            assert_eq!(
+                env.map_indexes.indexed_map_count(),
+                usize::from(!padding.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn cached_map_misses_keep_the_diagnostic_and_traversal_span() {
+        for padding in ["", PADDING] {
+            let source = format!(
+                r#"locals {{
+                    table = {{ {padding} hit = 1, extra = 2 }}
+                    a = local.table.hit
+                    b = local.table.absent
+                    c = local.table["雪"]
+                    d = local.table[0]
+                    e = local.table["hit"]
+                }}"#
+            );
+            let (env, diags) = run_locals(&source);
+            assert_eq!(diags.diagnostics.len(), 3, "{diags:?}");
+            for (diag, (code, message, expr)) in diags.diagnostics.iter().zip([
+                (
+                    DiagCode::E2002,
+                    "unresolved field `absent`",
+                    "local.table.absent",
+                ),
+                (
+                    DiagCode::E2002,
+                    "unresolved key `雪`",
+                    r#"local.table["雪"]"#,
+                ),
+                (
+                    DiagCode::E3004,
+                    "an object is indexed by a string key",
+                    "local.table[0]",
+                ),
+            ]) {
+                assert_eq!((diag.code, diag.message.as_str()), (code, message));
+                let span = diag.primary_span.expect("traversal span");
+                let start = usize::try_from(span.start).expect("offset");
+                let end = usize::try_from(span.end).expect("offset");
+                assert_eq!(source.get(start..end), Some(expr));
+            }
+            let value = |name: &str| env.values.locals.get(name).and_then(TypedValue::as_const);
+            assert_eq!(value("a"), Some(&ConstValue::Uint256(U256::from(1u64))));
+            assert_eq!(value("e"), value("a"));
+        }
     }
 
     #[test]
@@ -1281,6 +1401,7 @@ mod tests {
             ",
         );
         assert!(!diags.has_errors(), "unexpected diagnostics: {diags:?}");
+        let env = env.values;
         assert_eq!(
             env.locals.get("a").map(|v| &v.payload),
             Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(10u64))))

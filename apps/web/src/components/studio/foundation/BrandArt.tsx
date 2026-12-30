@@ -1,40 +1,117 @@
 import { useId, useState } from "react";
+import { MAX_FIXED1_BYTES, decodeAscii, ensureByteCapacity, writeFixed1 } from "../fixed1";
 import { Action, Block, Brand, Icon, Ledger, Lock, type Option, type Specimen } from "./shared";
 import "./print.css";
 
 const ENGRAVE_RADII = [58, 94, 112, 165, 200, 216, 274, 292, 352, 425, 448, 505, 584, 665, 710, 804] as const;
+const INV_2_32 = 1 / 4294967296;
+const TAU_OVER_2_32 = (Math.PI * 2) / 4294967296;
+const SEGMENT_HEADROOM = MAX_FIXED1_BYTES * 2 + 8;
+
+const ASCII_M = 77;
+const ASCII_SPACE = 32;
+const ASCII_H = 104;
+const ASCII_DOT = 46;
+const ASCII_ONE = 49;
 
 let cachedPlates: readonly [string, string, string] | null = null;
 
 // Broken elliptical strata, printed with a repeatable distribution of fine and coarse dots.
 // Use three compound paths, keeping tens of thousands of points out of the DOM.
-function engrave(): readonly [string, string, string] {
+export function buildBrandArtPlates(): readonly [string, string, string] {
   let seed = 8453;
-  const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
-  const p0: string[] = [];
-  const p1: string[] = [];
-  const p2: string[] = [];
-  for (const radius of ENGRAVE_RADII) {
-    for (let i = 0; i < radius * 5; i++) {
-      const t = random() * Math.PI * 2;
-      const wave = Math.sin(5 * t + radius) + Math.sin(11 * t + radius * 0.1);
-      const scatter = Math.pow(random(), 3) * (random() - 0.5);
-      const r = radius + wave * 3 + scatter * (80 + radius * 0.1) + random() * 7;
-      const x = 720 + r * Math.cos(t);
-      const y = 110 + r * 0.141 * Math.sin(t) + scatter * 7;
-      const size = random() + wave * 0.12 - Math.abs(scatter) - radius / 3200;
-      const seg = `M${x.toFixed(1)} ${y.toFixed(1)}h.1`;
-      if (size > 0.6) p2.push(seg);
-      else if (size > 0.2) p1.push(seg);
-      else p0.push(seg);
+  // Exact plate lengths are 183,604 / 169,212 / 83,079 bytes; pre-size with headroom and grow-guard.
+  let b0 = new Uint8Array(196_608);
+  let b1 = new Uint8Array(196_608);
+  let b2 = new Uint8Array(98_304);
+  let l0 = 0;
+  let l1 = 0;
+  let l2 = 0;
+
+  for (let ri = 0; ri < ENGRAVE_RADII.length; ri++) {
+    const radius = ENGRAVE_RADII[ri]!;
+    const count = radius * 5;
+    const cosR = Math.cos(radius);
+    const sinR = Math.sin(radius);
+    const r01 = radius * 0.1;
+    const cosR01 = Math.cos(r01);
+    const sinR01 = Math.sin(r01);
+    const scatterScale = 80 + r01;
+    const radiusPenalty = radius / 3200;
+
+    for (let i = 0; i < count; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const t = seed * TAU_OVER_2_32;
+      const c = Math.cos(t);
+      const s = Math.sin(t);
+      // Derive sin(5t + r) and sin(11t + 0.1r) from (cos t, sin t) via angle-addition identities,
+      // halving transcendental trig calls across all 29,520 engraved dots.
+      const c2 = c * c - s * s;
+      const s2 = 2 * s * c;
+      const c4 = c2 * c2 - s2 * s2;
+      const s4 = 2 * s2 * c2;
+      const c5 = c4 * c - s4 * s;
+      const s5 = s4 * c + c4 * s;
+      const c10 = c5 * c5 - s5 * s5;
+      const s10 = 2 * s5 * c5;
+      const c11 = c10 * c - s10 * s;
+      const s11 = s10 * c + c10 * s;
+      const wave = (s5 * cosR + c5 * sinR) + (s11 * cosR01 + c11 * sinR01);
+
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const u1 = seed * INV_2_32;
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const u2 = seed * INV_2_32;
+      const scatter = u1 * u1 * u1 * (u2 - 0.5);
+
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const u3 = seed * INV_2_32;
+      const r = radius + wave * 3 + scatter * scatterScale + u3 * 7;
+      const x = 720 + r * c;
+      const y = 110 + r * 0.141 * s + scatter * 7;
+
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const size = seed * INV_2_32 + wave * 0.12 - (scatter < 0 ? -scatter : scatter) - radiusPenalty;
+
+      if (size > 0.6) {
+        if (l2 + SEGMENT_HEADROOM > b2.length) b2 = ensureByteCapacity(b2, l2, SEGMENT_HEADROOM);
+        b2[l2++] = ASCII_M;
+        l2 = writeFixed1(b2, l2, x);
+        b2[l2++] = ASCII_SPACE;
+        l2 = writeFixed1(b2, l2, y);
+        b2[l2] = ASCII_H;
+        b2[l2 + 1] = ASCII_DOT;
+        b2[l2 + 2] = ASCII_ONE;
+        l2 += 3;
+      } else if (size > 0.2) {
+        if (l1 + SEGMENT_HEADROOM > b1.length) b1 = ensureByteCapacity(b1, l1, SEGMENT_HEADROOM);
+        b1[l1++] = ASCII_M;
+        l1 = writeFixed1(b1, l1, x);
+        b1[l1++] = ASCII_SPACE;
+        l1 = writeFixed1(b1, l1, y);
+        b1[l1] = ASCII_H;
+        b1[l1 + 1] = ASCII_DOT;
+        b1[l1 + 2] = ASCII_ONE;
+        l1 += 3;
+      } else {
+        if (l0 + SEGMENT_HEADROOM > b0.length) b0 = ensureByteCapacity(b0, l0, SEGMENT_HEADROOM);
+        b0[l0++] = ASCII_M;
+        l0 = writeFixed1(b0, l0, x);
+        b0[l0++] = ASCII_SPACE;
+        l0 = writeFixed1(b0, l0, y);
+        b0[l0] = ASCII_H;
+        b0[l0 + 1] = ASCII_DOT;
+        b0[l0 + 2] = ASCII_ONE;
+        l0 += 3;
+      }
     }
   }
-  return [p0.join(""), p1.join(""), p2.join("")];
+  return [decodeAscii(b0, l0), decodeAscii(b1, l1), decodeAscii(b2, l2)];
 }
 
 export function getBrandArtPlates(): readonly [string, string, string] {
   if (cachedPlates === null) {
-    cachedPlates = engrave();
+    cachedPlates = buildBrandArtPlates();
   }
   return cachedPlates;
 }

@@ -34,6 +34,16 @@ use crate::passes::{
 /// Conservative per-extra-leg gas overhead saved by consolidating same-pair swaps in one route.
 const CONSERVATIVE_PER_LEG_GAS_OVERHEAD: u64 = 65_000;
 
+/// Vertex degree bit: vertex has at least one valid outgoing edge.
+const DEG_HAS_OUT: u8 = 1 << 0;
+
+/// Vertex degree bit: vertex has at least one valid incoming edge.
+const DEG_HAS_IN: u8 = 1 << 1;
+
+/// Maximum Bellman-Ford relaxation passes attempted to certify a strict topological leveling
+/// without building full adjacency structures.
+const MAX_LEVEL_RELAX_PASSES: usize = 6;
+
 /// Runs Pass 3 (Unified Swap Consolidation) on `arena`.
 ///
 /// # Errors
@@ -56,7 +66,152 @@ struct SwapGroupBucket {
     members: Vec<GraphIdx>,
 }
 
-fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
+enum ExplicitQuoteScan {
+    /// Policy can merge without an explicit table entry, or canonical/overflow invariants did not
+    /// hold and full unpruned grouping is required.
+    FullGrouping,
+    /// Canonical IDs and non-overflowing global sums hold, and fewer than two eligible swaps match
+    /// any explicit quote pair (including empty tables); Pass 3 is a guaranteed no-op.
+    SkipPass,
+    /// Canonical IDs and non-overflowing global sums hold; only swaps matching an explicit table
+    /// `(chain, asset_in, asset_out)` pair can ever resolve a quote.
+    FilterByTablePairs,
+}
+
+enum GroupSlots {
+    One(GraphIdx),
+    Many(Vec<GraphIdx>),
+}
+
+struct GroupAccum {
+    slots: GroupSlots,
+    total_in: u128,
+}
+
+fn policy_has_pair(
+    policy: &SwapMergePolicy,
+    chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+) -> bool {
+    let lo = (chain, asset_in, asset_out, 0u128);
+    let hi = (chain, asset_in, asset_out, u128::MAX);
+    match policy {
+        SwapMergePolicy::ExplicitQuotes(table) => table.range(lo..=hi).next().is_some(),
+        SwapMergePolicy::ExplicitPricedQuotes(table) => table.range(lo..=hi).next().is_some(),
+        SwapMergePolicy::SimulatedConservativeEstimate => true,
+    }
+}
+
+fn policy_has_exact_quote(
+    policy: &SwapMergePolicy,
+    chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+    total_in: u128,
+) -> bool {
+    let key = (chain, asset_in, asset_out, total_in);
+    match policy {
+        SwapMergePolicy::ExplicitQuotes(table) => table.contains_key(&key),
+        SwapMergePolicy::ExplicitPricedQuotes(table) => table.contains_key(&key),
+        SwapMergePolicy::SimulatedConservativeEstimate => true,
+    }
+}
+
+fn cached_policy_has_pair(
+    policy: &SwapMergePolicy,
+    pair: (Chain, AssetId, AssetId),
+    last_pair: &mut Option<((Chain, AssetId, AssetId), bool)>,
+) -> bool {
+    match *last_pair {
+        Some((cached, hit)) if cached == pair => hit,
+        _ => {
+            let hit = policy_has_pair(policy, pair.0, pair.1, pair.2);
+            *last_pair = Some((pair, hit));
+            hit
+        }
+    }
+}
+
+/// Zero-allocation pre-screen for explicit-quote policies.
+///
+/// Proves canonical vertex IDs (`v.idx == GraphIdx(slot)`) and non-overflowing global `amount_in`
+/// and `expected_out` sums so Pass 3 can safely skip no-op work or restrict grouping to pairs
+/// present in the quote table without changing overflow or aliased-ID error behavior.
+fn scan_explicit_quote_feasibility(
+    arena: &FlowDagArena,
+    policy: &SwapMergePolicy,
+) -> ExplicitQuoteScan {
+    let table_is_empty = match policy {
+        SwapMergePolicy::ExplicitQuotes(table) => table.is_empty(),
+        SwapMergePolicy::ExplicitPricedQuotes(table) => table.is_empty(),
+        SwapMergePolicy::SimulatedConservativeEstimate => return ExplicitQuoteScan::FullGrouping,
+    };
+
+    let mut global_in: u128 = 0;
+    let mut global_out: u128 = 0;
+    let mut matching_swaps: usize = 0;
+    let mut last_pair: Option<((Chain, AssetId, AssetId), bool)> = None;
+
+    for (slot, vertex) in arena.vertices().iter().enumerate() {
+        if usize::try_from(vertex.idx.0) != Ok(slot) {
+            return ExplicitQuoteScan::FullGrouping;
+        }
+        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
+            continue;
+        }
+        if let FlowNodePayload::SwapLeg {
+            asset_in,
+            asset_out,
+            amount_in,
+            expected_out,
+            exact_min_amount_out,
+            ..
+        } = vertex.payload
+        {
+            if amount_in == 0 || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err()) {
+                continue;
+            }
+            let Some(next_in) = global_in.checked_add(amount_in) else {
+                return ExplicitQuoteScan::FullGrouping;
+            };
+            let Some(next_out) = global_out.checked_add(expected_out) else {
+                return ExplicitQuoteScan::FullGrouping;
+            };
+            global_in = next_in;
+            global_out = next_out;
+
+            if !table_is_empty
+                && matching_swaps < 2
+                && cached_policy_has_pair(
+                    policy,
+                    (vertex.chain, asset_in, asset_out),
+                    &mut last_pair,
+                )
+            {
+                matching_swaps = matching_swaps.saturating_add(1);
+            }
+        }
+    }
+
+    if table_is_empty || matching_swaps < 2 {
+        ExplicitQuoteScan::SkipPass
+    } else {
+        ExplicitQuoteScan::FilterByTablePairs
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupFilter {
+    Unfiltered,
+    ExplicitTablePairs,
+}
+
+fn collect_swap_groups(
+    arena: &FlowDagArena,
+    policy: &SwapMergePolicy,
+    filter: GroupFilter,
+) -> (Vec<SwapGroupBucket>, bool) {
     type SwapKey<'a> = (
         Chain,
         CustodyKeyRef<'a>,
@@ -67,9 +222,14 @@ fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
         u32,
     );
 
-    let mut groups: BTreeMap<SwapKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+    let mut groups: BTreeMap<SwapKey<'_>, GroupAccum> = BTreeMap::new();
+    let mut canonical_ids = true;
+    let mut last_pair: Option<((Chain, AssetId, AssetId), bool)> = None;
 
-    for vertex in arena.vertices() {
+    for (slot, vertex) in arena.vertices().iter().enumerate() {
+        if usize::try_from(vertex.idx.0) != Ok(slot) {
+            canonical_ids = false;
+        }
         if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
             continue;
         }
@@ -85,6 +245,15 @@ fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
             if amount_in == 0 || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err()) {
                 continue;
             }
+            if filter == GroupFilter::ExplicitTablePairs
+                && !cached_policy_has_pair(
+                    policy,
+                    (vertex.chain, asset_in, asset_out),
+                    &mut last_pair,
+                )
+            {
+                continue;
+            }
             let key = (
                 vertex.chain,
                 CustodyKeyRef::from_vertex(vertex),
@@ -94,24 +263,184 @@ fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
                 asset_out,
                 max_slippage_bps,
             );
-            groups.entry(key).or_default().push(vertex.idx);
+            match groups.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot_entry) => {
+                    slot_entry.insert(GroupAccum {
+                        slots: GroupSlots::One(vertex.idx),
+                        total_in: amount_in,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot_entry) => {
+                    let accum = slot_entry.get_mut();
+                    accum.total_in = accum.total_in.saturating_add(amount_in);
+                    match &mut accum.slots {
+                        GroupSlots::One(first) => {
+                            let first_idx = *first;
+                            accum.slots = GroupSlots::Many(vec![first_idx, vertex.idx]);
+                        }
+                        GroupSlots::Many(members) => members.push(vertex.idx),
+                    }
+                }
+            }
         }
     }
-    groups
+    let buckets = groups
         .into_iter()
-        .filter(|(_, members)| members.len() >= 2)
-        .map(
-            |((chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps), members)| {
-                SwapGroupBucket {
+        .filter_map(
+            |((chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps), accum)| {
+                let GroupSlots::Many(members) = accum.slots else {
+                    return None;
+                };
+                if filter == GroupFilter::ExplicitTablePairs
+                    && !policy_has_exact_quote(policy, chain, asset_in, asset_out, accum.total_in)
+                {
+                    return None;
+                }
+                Some(SwapGroupBucket {
                     chain,
                     asset_in,
                     asset_out,
                     max_slippage_bps,
                     members,
-                }
+                })
             },
         )
-        .collect()
+        .collect();
+    (buckets, canonical_ids)
+}
+
+/// Attempts to certify a strict topological leveling (`levels[u] < levels[v]` for every edge
+/// `u -> v`) and collect per-vertex in/out degree flags directly from `arena.edges()` without
+/// building adjacency lists.
+///
+/// Returns `None` if any edge handle is invalid, counts exceed `u32::MAX`, or relaxation does not
+/// converge within [`MAX_LEVEL_RELAX_PASSES`] passes (e.g., cycles or deep reverse-ordered DAGs).
+fn try_compute_strict_levels_and_degrees(arena: &FlowDagArena) -> Option<(Vec<u32>, Vec<u8>)> {
+    let n = arena.node_count();
+    let _ = u32::try_from(n).ok()?;
+    let _ = u32::try_from(arena.edge_count()).ok()?;
+
+    let mut levels = vec![0u32; n];
+    let mut deg_flags = vec![0u8; n];
+
+    for pass in 0..MAX_LEVEL_RELAX_PASSES {
+        let mut changed = false;
+        for edge in arena.edges() {
+            let u = usize::try_from(edge.from.0).ok()?;
+            let v = usize::try_from(edge.to.0).ok()?;
+            if pass == 0 {
+                let u_flag = deg_flags.get_mut(u)?;
+                *u_flag |= DEG_HAS_OUT;
+                let v_flag = deg_flags.get_mut(v)?;
+                *v_flag |= DEG_HAS_IN;
+            }
+            let lu = levels.get(u).copied()?;
+            let next = lu.checked_add(1)?;
+            let lv = levels.get_mut(v)?;
+            if *lv < next {
+                *lv = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some((levels, deg_flags));
+        }
+    }
+
+    None
+}
+
+/// Returns `true` iff every member of `members` shares the same strict topological level, OR every
+/// member is a pure sink (`!DEG_HAS_OUT`), OR every member is a pure source (`!DEG_HAS_IN`).
+///
+/// Contracting any disjoint collection of such groups in sequence preserves the strict leveling
+/// `levels[u] < levels[v]` across every remaining edge and can never introduce a cycle.
+fn group_is_level_preserving(members: &[GraphIdx], levels: &[u32], deg_flags: &[u8]) -> bool {
+    let Some((&first, rest)) = members.split_first() else {
+        return false;
+    };
+    let Ok(first_i) = usize::try_from(first.0) else {
+        return false;
+    };
+    let (Some(&first_lvl), Some(&first_flags)) = (levels.get(first_i), deg_flags.get(first_i))
+    else {
+        return false;
+    };
+    let mut same_level = true;
+    let mut union_flags = first_flags;
+    for &m in rest {
+        let Ok(m_i) = usize::try_from(m.0) else {
+            return false;
+        };
+        let (Some(&lvl), Some(&flags)) = (levels.get(m_i), deg_flags.get(m_i)) else {
+            return false;
+        };
+        if lvl != first_lvl {
+            same_level = false;
+        }
+        union_flags |= flags;
+    }
+    same_level || (union_flags & DEG_HAS_OUT) == 0 || (union_flags & DEG_HAS_IN) == 0
+}
+
+fn run_level_preserving_groups(
+    arena: &mut FlowDagArena,
+    config: &FlowPlannerConfig,
+    acc: &mut OptimizationAccumulator,
+    grouped: Vec<SwapGroupBucket>,
+) -> Result<TopologyChange, FlowGraphError> {
+    let initial_n = arena.node_count();
+    let mut replacements: Vec<Option<GraphIdx>> = Vec::new();
+    let mut mutated = TopologyChange::Unchanged;
+    let mut eval_scratch = SwapEvalScratch::default();
+
+    for group in grouped {
+        if let Some(consolidated_idx) = try_consolidate_group(
+            arena,
+            config,
+            acc,
+            group.chain,
+            group.asset_in,
+            group.asset_out,
+            group.max_slippage_bps,
+            &group.members,
+            &mut eval_scratch,
+        )? {
+            if replacements.is_empty() {
+                replacements.resize(initial_n, None);
+            }
+            mutated = TopologyChange::Mutated;
+            for &m_idx in &group.members {
+                if let Ok(m_i) = usize::try_from(m_idx.0)
+                    && let Some(slot) = replacements.get_mut(m_i)
+                {
+                    *slot = Some(consolidated_idx);
+                }
+            }
+        }
+    }
+
+    if mutated == TopologyChange::Mutated {
+        arena.redirect_edges_table(&replacements);
+    }
+    Ok(mutated)
+}
+
+/// If the edges connect every consecutive pair in the verified order, every pair of
+/// distinct vertices has a dependency path. No swap group can pass the cycle check.
+fn edges_form_chain(arena: &FlowDagArena, topo: &[GraphIdx]) -> bool {
+    topo.len() == arena.node_count()
+        && arena.edge_count() == topo.len().saturating_sub(1)
+        && topo
+            .array_windows()
+            .zip(arena.edges())
+            .all(|(&[from, to], edge)| edge.from == from && edge.to == to)
+        // Groups use the mutable vertex IDs. Aliased IDs need the original checks.
+        && arena
+            .vertices()
+            .iter()
+            .enumerate()
+            .all(|(slot, v)| usize::try_from(v.idx.0) == Ok(slot))
 }
 
 /// Runs Pass 3 while reusing and maintaining `cached_topo`, recomputing topological order and
@@ -122,9 +451,34 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     acc: &mut OptimizationAccumulator,
     cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<(), FlowGraphError> {
-    let grouped = collect_swap_groups(arena);
+    let group_filter = match scan_explicit_quote_feasibility(arena, &config.swap_merge_policy) {
+        ExplicitQuoteScan::SkipPass => return Ok(()),
+        ExplicitQuoteScan::FilterByTablePairs => GroupFilter::ExplicitTablePairs,
+        ExplicitQuoteScan::FullGrouping => GroupFilter::Unfiltered,
+    };
+
+    if let Some(topo) = cached_topo.as_deref()
+        && edges_form_chain(arena, topo)
+    {
+        return Ok(());
+    }
+
+    let (grouped, canonical_ids) =
+        collect_swap_groups(arena, &config.swap_merge_policy, group_filter);
 
     if grouped.is_empty() {
+        return Ok(());
+    }
+
+    if canonical_ids
+        && let Some((levels, deg_flags)) = try_compute_strict_levels_and_degrees(arena)
+        && grouped
+            .iter()
+            .all(|group| group_is_level_preserving(&group.members, &levels, &deg_flags))
+    {
+        if run_level_preserving_groups(arena, config, acc, grouped)? == TopologyChange::Mutated {
+            *cached_topo = None;
+        }
         return Ok(());
     }
 
@@ -141,12 +495,14 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     let initial_n = arena.node_count();
     let total_groups = grouped.len();
     let mut state = SwapContractionState::new(arena, initial_topo, total_groups);
-    let mut replacements: Vec<Option<GraphIdx>> = vec![None; initial_n];
+    let mut replacements: Vec<Option<GraphIdx>> = Vec::new();
     let mut mutated = TopologyChange::Unchanged;
     let mut eval_scratch = SwapEvalScratch::default();
 
     for (group_pos, mut group) in grouped.into_iter().enumerate() {
-        group.members.sort_unstable();
+        if !canonical_ids {
+            group.members.sort_unstable();
+        }
 
         let Some((min_lvl, max_lvl)) = state.check_group_merge_cycle_safe(&group.members) else {
             continue;
@@ -163,6 +519,9 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
             &group.members,
             &mut eval_scratch,
         )? {
+            if replacements.is_empty() {
+                replacements.resize(initial_n, None);
+            }
             mutated = TopologyChange::Mutated;
             for &m_idx in &group.members {
                 if let Ok(m_i) = usize::try_from(m_idx.0)
@@ -172,7 +531,13 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
                 }
             }
             if group_pos.saturating_add(1) < total_groups {
-                state.record_group_contraction(consolidated_idx, &group.members, min_lvl, max_lvl);
+                state.record_group_contraction(
+                    arena,
+                    consolidated_idx,
+                    &group.members,
+                    min_lvl,
+                    max_lvl,
+                );
             }
         }
     }
@@ -198,7 +563,9 @@ struct SwapEvalScratch {
 /// topo rebuilds, full-edge deduplications, and `O(M^2)` hub-list `retain` scans.
 struct SwapContractionState {
     out_adj: IndexedAdjacency,
-    in_adj: IndexedAdjacency,
+    in_adj: Option<IndexedAdjacency>,
+    initial_has_in: Vec<bool>,
+    max_extra_groups: usize,
     levels: Vec<u32>,
     scratch: ReachabilityScratch,
     level_heap: BinaryHeap<Reverse<(u32, usize)>>,
@@ -209,9 +576,18 @@ impl SwapContractionState {
         let n = arena.node_count();
         let total_cap = n.saturating_add(max_extra_groups);
         let mut out_adj = IndexedAdjacency::from_lists(arena.build_out_adjacency());
-        let mut in_adj = IndexedAdjacency::from_lists(arena.build_in_adjacency());
         out_adj.reserve_nodes(max_extra_groups);
-        in_adj.reserve_nodes(max_extra_groups);
+
+        let mut initial_has_in = vec![false; n];
+        for u_i in 0..n {
+            if let Some(nbrs) = out_adj.get(u_i) {
+                for &v in nbrs {
+                    if let Some(flag) = initial_has_in.get_mut(v) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
 
         let mut levels = Vec::with_capacity(total_cap);
         levels.resize(n, 0u32);
@@ -233,7 +609,9 @@ impl SwapContractionState {
 
         Self {
             out_adj,
-            in_adj,
+            in_adj: None,
+            initial_has_in,
+            max_extra_groups,
             levels,
             scratch: ReachabilityScratch::with_nodes(total_cap),
             level_heap: BinaryHeap::new(),
@@ -264,7 +642,11 @@ impl SwapContractionState {
                 out_active = out_active.saturating_add(1);
                 single_out = Some(m_i);
             }
-            if self.in_adj.get(m_i).is_some_and(|n| !n.is_empty()) {
+            let has_in = match self.in_adj.as_ref() {
+                Some(in_adj) => in_adj.get(m_i).is_some_and(|n| !n.is_empty()),
+                None => self.initial_has_in.get(m_i).copied().unwrap_or(false),
+            };
+            if has_in {
                 in_active = in_active.saturating_add(1);
                 single_in = Some(m_i);
             }
@@ -297,6 +679,7 @@ impl SwapContractionState {
     /// adjacency symmetry and the strict `levels[u] < levels[v]` DAG invariant.
     fn record_group_contraction(
         &mut self,
+        arena: &FlowDagArena,
         consolidated_idx: GraphIdx,
         members: &[GraphIdx],
         min_lvl: u32,
@@ -305,8 +688,15 @@ impl SwapContractionState {
         let Ok(c_i) = usize::try_from(consolidated_idx.0) else {
             return;
         };
+        if self.in_adj.is_none() {
+            let mut in_adj = IndexedAdjacency::from_lists(arena.build_in_adjacency());
+            in_adj.reserve_nodes(self.max_extra_groups);
+            self.in_adj = Some(in_adj);
+        }
         self.out_adj.ensure_node(c_i);
-        self.in_adj.ensure_node(c_i);
+        if let Some(in_adj) = self.in_adj.as_mut() {
+            in_adj.ensure_node(c_i);
+        }
         while self.levels.len() <= c_i {
             self.levels.push(0);
         }
@@ -330,14 +720,17 @@ impl SwapContractionState {
     }
 
     fn redirect_member_into_consolidated(&mut self, c_i: usize, m_i: usize) {
+        let Some(in_adj) = self.in_adj.as_mut() else {
+            return;
+        };
         let m_outs = self.out_adj.take_node(m_i);
-        let m_ins = self.in_adj.take_node(m_i);
+        let m_ins = in_adj.take_node(m_i);
 
         for dst in m_outs {
             if dst == m_i || dst == c_i {
                 continue;
             }
-            if self.in_adj.replace_neighbor(dst, m_i, c_i) {
+            if in_adj.replace_neighbor(dst, m_i, c_i) {
                 self.out_adj.push_absent(c_i, dst);
             }
         }
@@ -347,7 +740,7 @@ impl SwapContractionState {
                 continue;
             }
             if self.out_adj.replace_neighbor(src, m_i, c_i) {
-                self.in_adj.push_absent(c_i, src);
+                in_adj.push_absent(c_i, src);
             }
         }
     }
@@ -1147,6 +1540,71 @@ mod vertex_dedup_parity_tests {
     }
 
     #[test]
+    fn cached_pass3_distinguishes_an_indirect_chain_from_a_shared_sink() {
+        let (mut arena, _) = build_swap_arena_for_parity(2);
+        let mut config = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        config.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+
+        // Both swaps feed the sink. Even with n - 1 edges they can still merge.
+        let mut fork = arena.clone();
+        let order = fork.topo_order_verified().expect("valid fork");
+        assert!(!edges_form_chain(&fork, &order));
+        let mut cache = Some(order);
+        run_pass3_swap_merge_with_topo(&mut fork, &config, &mut acc, &mut cache)
+            .expect("independent swaps");
+        assert_eq!(acc.merged_swap_groups, 1);
+        assert_eq!(acc.diagnostics.len(), 1);
+        assert!(cache.is_none());
+
+        // Turn 0 -> 2 <- 1 into 1 -> 2 -> 0, in non-arena order.
+        arena.edges_mut().reverse();
+        let edge = arena.edges_mut().last_mut().expect("edge to sink");
+        std::mem::swap(&mut edge.from, &mut edge.to);
+        let order = arena.topo_order_verified().expect("valid chain");
+        assert!(edges_form_chain(&arena, &order));
+        let mut cache = Some(order.clone());
+        let original = arena.clone();
+        let before = acc.clone();
+        run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache)
+            .expect("dependent swaps");
+        assert_eq!(cache, Some(order));
+        assert_eq!(acc, before);
+        assert_eq!(arena, original);
+    }
+
+    #[test]
+    fn cached_pass3_preserves_overflow_before_quote_lookup() {
+        let (mut arena, _) = build_swap_arena_for_parity(2);
+        let config = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut acc = OptimizationAccumulator::default();
+        let swap = arena.get_mut(GraphIdx(0)).expect("first swap");
+        if let FlowNodePayload::SwapLeg { amount_in, .. } = &mut swap.payload {
+            *amount_in = u128::MAX;
+        }
+        let mut cache = Some(arena.topo_order_verified().expect("valid fork"));
+        assert_eq!(
+            run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache),
+            Err(FlowGraphError::CapacityExceeded)
+        );
+
+        // The path 0 -> 2 -> 1 rejects the group before summing its amounts.
+        let edge = arena.edges_mut().last_mut().expect("edge to sink");
+        std::mem::swap(&mut edge.from, &mut edge.to);
+        let mut cache = Some(arena.topo_order_verified().expect("valid chain"));
+        run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache)
+            .expect("dependent swaps");
+
+        // Mutating the second ID to alias the first defeats the distinctness proof.
+        arena.get_mut(GraphIdx(1)).expect("second swap").idx = GraphIdx(0);
+        assert_eq!(
+            run_pass3_swap_merge_with_topo(&mut arena, &config, &mut acc, &mut cache),
+            Err(FlowGraphError::CapacityExceeded)
+        );
+        assert_eq!(acc, OptimizationAccumulator::default());
+    }
+
+    #[test]
     fn consolidated_vertex_dedup_matches_linear_reference_small_boundary_and_large() {
         for member_count in [10usize, 32, 33, 64, 65, 1_000] {
             let (arena, members) = build_swap_arena_for_parity(member_count);
@@ -1324,5 +1782,262 @@ mod vertex_dedup_parity_tests {
             arena.topo_order_verified().is_ok(),
             "DAG must remain strictly acyclic after cross-group hub contraction"
         );
+    }
+
+    #[test]
+    fn empty_explicit_quotes_skips_cleanly_and_preserves_overflow_cyclic_and_alias_parity() {
+        let base_currency = AssetId::erc20(Chain::Base, Address::repeat_byte(0x22));
+        for policy in [
+            SwapMergePolicy::ExplicitQuotes(BTreeMap::new()),
+            SwapMergePolicy::ExplicitPricedQuotes(BTreeMap::new()),
+        ] {
+            let mut config = FlowPlannerConfig::new(base_currency);
+            config.swap_merge_policy = policy;
+
+            // 1. Normal fork with empty quote table -> no-op Ok(()).
+            let (mut arena, _) = build_swap_arena_for_parity(4);
+            let before = arena.clone();
+            let mut acc = OptimizationAccumulator::default();
+            run_pass3_swap_merge(&mut arena, &config, &mut acc).expect("empty table no-op");
+            assert_eq!(arena, before);
+            assert_eq!(acc, OptimizationAccumulator::default());
+
+            // 2. Overflow in `expected_out` still returns CapacityExceeded before quote lookup.
+            if let FlowNodePayload::SwapLeg { expected_out, .. } =
+                &mut arena.get_mut(GraphIdx(0)).expect("swap 0").payload
+            {
+                *expected_out = u128::MAX;
+            }
+            assert_eq!(
+                run_pass3_swap_merge(&mut arena, &config, &mut acc),
+                Err(FlowGraphError::CapacityExceeded)
+            );
+
+            // 3. Cyclic arena with overflow still returns Ok(()) because topo_order_verified fails first.
+            let sink_idx = GraphIdx(4);
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: sink_idx,
+                    to: GraphIdx(0),
+                    kind: DependencyKind::ResourceOrder,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .expect("create cycle");
+            run_pass3_swap_merge(&mut arena, &config, &mut acc)
+                .expect("cyclic arena exits cleanly before overflow");
+            assert_eq!(acc, OptimizationAccumulator::default());
+        }
+    }
+
+    #[test]
+    fn sparse_explicit_quotes_prefilter_matches_exact_quotes_and_preserves_other_group_overflow() {
+        let sender = Address::repeat_byte(0x22);
+        let chain = Chain::Base;
+        let a_in = AssetId::erc20(chain, Address::repeat_byte(0x11));
+        let a_out = AssetId::erc20(chain, Address::repeat_byte(0x12));
+        let b_in = AssetId::erc20(chain, Address::repeat_byte(0x21));
+        let b_out = AssetId::erc20(chain, Address::repeat_byte(0x22));
+
+        let mk_swap = |label: &str, ai: AssetId, ao: AssetId, amt: u128, exp: u128| {
+            make_test_vertex(
+                label.to_owned(),
+                FlowNodeKind::ConvexSwap,
+                chain,
+                sender,
+                FlowNodePayload::SwapLeg {
+                    asset_in: ai,
+                    asset_out: ao,
+                    amount_in: amt,
+                    expected_out: exp,
+                    min_amount_out: 0,
+                    exact_min_amount_out: None,
+                    max_slippage_bps: 100,
+                    isolated_gas_units: 120_000,
+                },
+            )
+        };
+
+        let mut arena = FlowDagArena::new();
+        let _ = arena
+            .push_vertex(mk_swap("a0", a_in, a_out, 500, 490))
+            .expect("a0");
+        let _ = arena
+            .push_vertex(mk_swap("a1", a_in, a_out, 500, 490))
+            .expect("a1");
+        let b0 = arena
+            .push_vertex(mk_swap("b0", b_in, b_out, 300, 290))
+            .expect("b0");
+        let _ = arena
+            .push_vertex(mk_swap("b1", b_in, b_out, 300, 290))
+            .expect("b1");
+
+        let quote = SwapGroupQuote {
+            merged_expected_out: 990,
+            merged_gas_units: 140_000,
+            gas_price_out_num: 1,
+            gas_price_out_den: 10_000,
+        };
+
+        // 1. Table has pair (a_in, a_out) with wrong total_in -> exact-quote filter drops group.
+        let mut wrong_amt_tbl = BTreeMap::new();
+        wrong_amt_tbl.insert((chain, a_in, a_out, 999u128), quote);
+        let mut cfg_wrong = FlowPlannerConfig::new(a_out);
+        cfg_wrong.swap_merge_policy = SwapMergePolicy::ExplicitQuotes(wrong_amt_tbl);
+        let mut arena_wrong = arena.clone();
+        let mut acc_wrong = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut arena_wrong, &cfg_wrong, &mut acc_wrong)
+            .expect("wrong total_in no-op");
+        assert_eq!(acc_wrong.merged_swap_groups, 0);
+        assert_eq!(arena_wrong, arena);
+
+        // 2. Priced table matches group A only -> consolidates group A and leaves group B untouched.
+        let mut priced_tbl = BTreeMap::new();
+        priced_tbl.insert(
+            (chain, a_in, a_out, 1_000u128),
+            (quote, SwapGroupFeeDelta::default()),
+        );
+        let mut cfg_hit = FlowPlannerConfig::new(a_out);
+        cfg_hit.swap_merge_policy = SwapMergePolicy::ExplicitPricedQuotes(priced_tbl);
+        let mut arena_hit = arena.clone();
+        let mut acc_hit = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut arena_hit, &cfg_hit, &mut acc_hit).expect("group A merges");
+        assert_eq!(acc_hit.merged_swap_groups, 1);
+        assert_eq!(
+            acc_hit
+                .swap_consolidations
+                .first()
+                .map(|c| c.total_amount_in),
+            Some(1_000)
+        );
+
+        // 3. Unquoted group B overflowing `amount_in` MUST still return CapacityExceeded!
+        if let FlowNodePayload::SwapLeg { amount_in, .. } =
+            &mut arena.get_mut(b0).expect("b0").payload
+        {
+            *amount_in = u128::MAX;
+        }
+        let mut acc_ovf = OptimizationAccumulator::default();
+        assert_eq!(
+            run_pass3_swap_merge(&mut arena, &cfg_hit, &mut acc_ovf),
+            Err(FlowGraphError::CapacityExceeded)
+        );
+    }
+
+    #[test]
+    fn level_preserving_fast_path_handles_pure_sink_pure_source_mixed_levels_and_rejects_cycles() {
+        let sender = Address::repeat_byte(0x33);
+        let chain = Chain::Base;
+        let a_in = AssetId::erc20(chain, Address::repeat_byte(0x11));
+        let a_out = AssetId::erc20(chain, Address::repeat_byte(0x12));
+        let b_in = AssetId::erc20(chain, Address::repeat_byte(0x21));
+        let b_out = AssetId::erc20(chain, Address::repeat_byte(0x22));
+        let c_in = AssetId::erc20(chain, Address::repeat_byte(0x31));
+        let c_out = AssetId::erc20(chain, Address::repeat_byte(0x32));
+
+        let mk_swap = |label: &str, ai: AssetId, ao: AssetId| {
+            make_test_vertex(
+                label.to_owned(),
+                FlowNodeKind::ConvexSwap,
+                chain,
+                sender,
+                FlowNodePayload::SwapLeg {
+                    asset_in: ai,
+                    asset_out: ao,
+                    amount_in: 1_000,
+                    expected_out: 990,
+                    min_amount_out: 980,
+                    exact_min_amount_out: None,
+                    max_slippage_bps: 100,
+                    isolated_gas_units: 120_000,
+                },
+            )
+        };
+        let mk_node = |label: &str| {
+            make_test_vertex(
+                label.to_owned(),
+                FlowNodeKind::Deposit,
+                chain,
+                sender,
+                FlowNodePayload::Generic,
+            )
+        };
+        let mk_edge = |from: GraphIdx, to: GraphIdx| FlowGraphEdge {
+            from,
+            to,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+
+        let mut arena = FlowDagArena::new();
+        let n0 = arena.push_vertex(mk_node("n0")).expect("n0");
+        let n1 = arena.push_vertex(mk_node("n1")).expect("n1");
+        let n2 = arena.push_vertex(mk_node("n2")).expect("n2");
+        let tail = arena.push_vertex(mk_node("tail")).expect("tail");
+        // Chain n0 -> n1 -> n2 -> tail (levels 0, 1, 2, 3)
+        arena.push_edge(mk_edge(n0, n1)).expect("e01");
+        arena.push_edge(mk_edge(n1, n2)).expect("e12");
+        arena.push_edge(mk_edge(n2, tail)).expect("e2t");
+
+        // Group A: pure-sink swaps at DIFFERENT levels (level 1 and level 3).
+        let sink_a0 = arena.push_vertex(mk_swap("sa0", a_in, a_out)).expect("sa0");
+        let sink_a1 = arena.push_vertex(mk_swap("sa1", a_in, a_out)).expect("sa1");
+        arena.push_edge(mk_edge(n0, sink_a0)).expect("n0->sa0");
+        arena.push_edge(mk_edge(n2, sink_a1)).expect("n2->sa1");
+
+        // Group B: pure-source swaps feeding different downstream nodes (both level 0, in_deg == 0).
+        let src_b0 = arena.push_vertex(mk_swap("sb0", b_in, b_out)).expect("sb0");
+        let src_b1 = arena.push_vertex(mk_swap("sb1", b_in, b_out)).expect("sb1");
+        arena.push_edge(mk_edge(src_b0, n1)).expect("sb0->n1");
+        arena.push_edge(mk_edge(src_b1, tail)).expect("sb1->tail");
+
+        // Group C: interior same-level swaps (both level 2: n1 -> sc* -> tail).
+        let mid_c0 = arena.push_vertex(mk_swap("sc0", c_in, c_out)).expect("sc0");
+        let mid_c1 = arena.push_vertex(mk_swap("sc1", c_in, c_out)).expect("sc1");
+        arena.push_edge(mk_edge(n1, mid_c0)).expect("n1->sc0");
+        arena.push_edge(mk_edge(mid_c0, tail)).expect("sc0->tail");
+        arena.push_edge(mk_edge(n1, mid_c1)).expect("n1->sc1");
+        arena.push_edge(mk_edge(mid_c1, tail)).expect("sc1->tail");
+
+        let (levels, deg_flags) =
+            try_compute_strict_levels_and_degrees(&arena).expect("strict leveling converges");
+        assert!(group_is_level_preserving(
+            &[sink_a0, sink_a1],
+            &levels,
+            &deg_flags
+        ));
+        assert!(group_is_level_preserving(
+            &[src_b0, src_b1],
+            &levels,
+            &deg_flags
+        ));
+        assert!(group_is_level_preserving(
+            &[mid_c0, mid_c1],
+            &levels,
+            &deg_flags
+        ));
+
+        let mut cfg = FlowPlannerConfig::new(a_out);
+        cfg.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+        let mut cyclic = arena.clone();
+        run_pass3_swap_merge(&mut arena, &cfg, &mut acc).expect("mixed level-preserving merges");
+        assert_eq!(acc.merged_swap_groups, 3);
+        assert!(
+            arena.topo_order_verified().is_ok(),
+            "all 3 level-preserving contractions must remain strictly acyclic"
+        );
+
+        // Introducing a cycle causes strict leveling to bail out and Pass 3 to make zero mutations.
+        cyclic.push_edge(mk_edge(tail, n0)).expect("back-edge");
+        assert!(try_compute_strict_levels_and_degrees(&cyclic).is_none());
+        let cyclic_before = cyclic.clone();
+        let mut cyclic_acc = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut cyclic, &cfg, &mut cyclic_acc).expect("cyclic arena no-op");
+        assert_eq!(cyclic_acc.merged_swap_groups, 0);
+        assert_eq!(cyclic, cyclic_before);
     }
 }

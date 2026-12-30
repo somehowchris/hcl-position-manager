@@ -24,6 +24,34 @@
 | Compiled Rust SDK examples | `examples/rust/src/lib.rs` | Embedded in `apps/docs/docs/pages/guides/rust-sdk.mdx` |
 | Formal proofs (Z3 / Creusot / TLA+) | `verification/smt/verify-z3.sh`, `verification/creusot/check-kernel-sync.py`, `verification/tla/CrossChainSagaProofs.tla` | CI gates in `.github/workflows/evm-security.yml` |
 
+### Sharing a host across agents
+
+On a busy Unix host, use the optional foreground launcher for expensive
+builds, tests and cold semantic indexing. Run it from the repository root.
+
+```bash
+python3 scripts/agent_run.py cargo test --locked -p hpm-domain --lib
+python3 scripts/agent_run.py colgrep "rounding" crates/hpm-kernel
+```
+
+Two participating commands can run at once across worktrees sharing a
+local home directory. The launcher sets Cargo, libtest, nextest and Rayon
+worker defaults to two, preserving a limit of one. Explicit command flags
+can override these defaults. Other tools and unwrapped processes run
+independently. Use the ordinary commands for performance measurements.
+
+The launcher tests a small write and reports free space in the temporary
+directory and, for Cargo, the default or `CARGO_TARGET_DIR` location.
+Check any custom build paths separately. A successful probe cannot
+guarantee room for the whole build. RAM-backed targets consume memory
+alongside compilers, test workers and search indexes.
+
+Share results for identical revisions, commands, inputs and environments.
+Let one agent run the full verification and collect hosted results. Avoid
+concurrent Cargo invocations against one target and repeated indexing of
+an unchanged checkout. When a provider reports a quota reset, defer
+retries until then.
+
 ### Optional Cargo warm start for a new worktree
 
 On Unix with Python 3.11+ and Cargo 1.100, use a **trusted, idle local build
@@ -35,6 +63,8 @@ Before your first build, run
 Use the actual new target directory if you set `CARGO_TARGET_DIR`. It must
 not exist. For a custom source target, pass `--source-lockfile` with the
 original workspace's lockfile. Use `--profile release` for release builds.
+For a first `cargo policy` check, use `--profile policy` with a source that
+has already run `cargo policy`. Each profile reads only its own artifacts.
 
 For a focused build, append `-p hpm-rpc` (repeat `-p` for more packages)
 to copy only dependencies listed by `cargo tree --locked --offline` for
@@ -54,8 +84,16 @@ After a merge or rebase, run `./scripts/check-rust-conflicts.sh` before a
 long Cargo build. It checks tracked Rust files, including markers that
 were committed earlier. Run the usual verification commands once it passes.
 
+For a one-off test on a cold target with no usable warm start, try
+`cargo test --locked --profile lean -p hpm-hcl --lib`. This opt-in profile
+keeps debug assertions and overflow checks, skips dependency optimization
+and omits debug info and incremental artifacts. It writes to `target/lean`.
+Use the normal test profile for repeated edits, debugging and CPU-heavy
+tests. Switching profiles builds a separate set of dependencies.
+Use the standard gates below for final verification.
+
 For a focused check on a cold target, use `cargo policy check-signer-isolation`,
-`cargo policy no-dyn`, `cargo policy verify-models`, or
+`cargo policy check-heldout`, `cargo policy no-dyn`, `cargo policy verify-models`, or
 `cargo policy alloc-budget --fail-on-regression`. These run the same checks
 with a smaller, locked build of xtask in a separate Cargo profile. Use the
 standard commands below for the full suite or when xtask is already built.
@@ -110,3 +148,23 @@ the rustdoc helper without building or updating an index, run
 `git grep -nF 'fn build_and_mount_rustdoc' -- xtask/src/docs/assemble.rs`.
 This searches tracked files only. Use `colgrep` when you need related code
 or want to rank matches by meaning.
+
+### Batch known patterns and source excerpts
+
+For a **pattern-only** lookup across tracked files, combine known symbols
+and ask for context in one pass. For example, to see the definition and
+uses together, with case-insensitive matching like `colgrep -e`, run
+
+```bash
+git grep -inE -C 2 -e 'ErpcClient|ErpcForkDb' -- crates/hpm-rpc/src
+```
+
+Use `-F` with repeated `-e` for literal names. This reads the tracked
+working tree, including unstaged changes. It omits new untracked files,
+uses Git's regex syntax and returns matching lines in file order. Keep
+using `colgrep` for discovery, semantic ranking and hybrid queries.
+
+If you already know several non-overlapping line ranges in the same file,
+read them in source order with one call. For example, run
+`sed -n '1,20p;80,100p;160,180p' xtask/src/main.rs`. This also works on
+new files. Split the call if its combined output would be truncated.

@@ -16,9 +16,9 @@ use hpm_domain::{FileId, SourceFile};
 use hpm_hcl::intel::{
     CompletionItemDto, DiagnosticSeverityDto, DocumentSymbols, HclCompletionsResponse,
     HclHoverResponse, IntelDiagnosticDto, Utf16LineIndex, Utf16Mapper, build_diagnostics,
-    complete_at_cursor, complete_at_cursor_with_arena, cursor_recovery_patch_key,
-    extract_ast_fallback_summary_from_arena, hover_at_cursor, hover_at_cursor_with_arena,
-    recover_parsed_arena,
+    complete_at_cursor, complete_at_cursor_with_arena, complete_local_at_cursor_with_limit,
+    cursor_recovery_patch_key, extract_ast_fallback_summary_from_arena, hover_at_cursor,
+    hover_at_cursor_with_arena, recover_parsed_arena,
 };
 use hpm_hcl::{
     AstArena, BLOCK_SCHEMAS, BlockId, BlockKind, CompileMode, CompileOptions, CompiledFile,
@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 
 /// Defensive upper cap on HCL editor source bytes analyzed synchronously (`2 MiB`).
 pub const MAX_HCL_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+const SCORE_COMPLETION_LIMIT: usize = 32;
 
 /// Compact diagnostic severity tag for native shells.
 #[expect(
@@ -257,6 +259,14 @@ struct CachedHclDoc {
 }
 
 impl CachedHclDoc {
+    fn matches_analysis(&self, path: &str, source: &str, analysis: &HclAnalysis) -> bool {
+        source.len() <= MAX_HCL_SOURCE_BYTES
+            && self.parsed.source_len == source.len()
+            && self.logical_path == normalize_logical_path(path)
+            && !analysis.source_blake3_hex.is_empty()
+            && self.cached_analysis.source_blake3_hex == analysis.source_blake3_hex
+    }
+
     fn clamped_cursor(&self, source: &str, cursor_utf16: usize) -> usize {
         let mapper = Utf16Mapper::from_index(source, &self.parsed.line_index);
         cursor_utf16.min(mapper.total_utf16())
@@ -353,6 +363,26 @@ impl HclIntelCache {
         self.slot.as_ref().and_then(|doc| doc.cached_clamped_cursor)
     }
 
+    /// The editor updates its buffer and analysis together. Ad hoc analysis can replace the
+    /// cache slot at the same version, so check the stored source digest before using its index.
+    pub(crate) fn score_line_start_utf16(
+        &self,
+        score: &crate::model::ScoreSlice,
+        line_idx: usize,
+    ) -> usize {
+        if let Some(doc) = &self.slot
+            && doc.matches_analysis(&score.file_path, &score.buffer, &score.analysis)
+        {
+            return doc.parsed.line_index.line_start_utf16(line_idx);
+        }
+        score
+            .buffer
+            .split_inclusive('\n')
+            .take(line_idx)
+            .map(|seg| seg.encode_utf16().count())
+            .sum()
+    }
+
     /// Updates an existing `target` [`HclAnalysis`] in place when `source` is known byte-equal to
     /// the previously analyzed buffer (`!text_changed` in `AppCore::dispatch(EditHclBuffer)`),
     /// skipping BLAKE3 re-hashing, parsing, compilation, diagnostics, outline, flow summary, and
@@ -368,15 +398,8 @@ impl HclIntelCache {
         target_synced_cursor: Option<usize>,
         target: &mut HclAnalysis,
     ) -> Option<usize> {
-        if source.len() > MAX_HCL_SOURCE_BYTES || target.source_blake3_hex.is_empty() {
-            return None;
-        }
-        let logical_path = normalize_logical_path(path);
         let doc = self.slot.as_mut()?;
-        if doc.parsed.source_len != source.len()
-            || doc.logical_path != logical_path
-            || doc.cached_analysis.source_blake3_hex != target.source_blake3_hex
-        {
+        if !doc.matches_analysis(path, source, target) {
             return None;
         }
         let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);
@@ -415,6 +438,28 @@ impl HclIntelCache {
     /// Computes context-aware completions reusing the cached [`AstArena`] when `source` matches.
     #[must_use]
     pub fn complete(&mut self, source: &str, cursor_utf16: usize) -> HclCompletionsResponse {
+        self.complete_with_limit(source, cursor_utf16, usize::MAX)
+    }
+
+    pub(crate) fn score_completions(
+        &mut self,
+        source: &str,
+        cursor_utf16: usize,
+    ) -> Vec<HclCompletionItem> {
+        let response = self.complete_with_limit(source, cursor_utf16, SCORE_COMPLETION_LIMIT);
+        response
+            .items
+            .into_iter()
+            .map(project_completion_owned)
+            .collect()
+    }
+
+    fn complete_with_limit(
+        &mut self,
+        source: &str,
+        cursor_utf16: usize,
+        limit: usize,
+    ) -> HclCompletionsResponse {
         if source.len() > MAX_HCL_SOURCE_BYTES {
             return HclCompletionsResponse {
                 items: Vec::new(),
@@ -429,17 +474,11 @@ impl HclIntelCache {
             };
             let (arena, syms, line_index) = parsed.ensure_cursor_view(source, cursor_byte);
             let mapper = Utf16Mapper::from_index(source, line_index);
-            return complete_at_cursor_with_arena(
-                source,
-                cursor_utf16,
-                &mapper,
-                arena,
-                syms,
-                None,
-                None,
-            );
+            return complete_local_at_cursor_with_limit(cursor_utf16, &mapper, arena, syms, limit);
         }
-        complete_at_cursor(source, cursor_utf16, None, None)
+        let mut response = complete_at_cursor(source, cursor_utf16, None, None);
+        response.items.truncate(limit);
+        response
     }
 
     /// Computes hover card metadata reusing the cached [`AstArena`] when `source` matches.
@@ -485,7 +524,7 @@ fn project_completions_or_keywords(resp: HclCompletionsResponse) -> Vec<HclCompl
     } else {
         resp.items
             .into_iter()
-            .take(32)
+            .take(SCORE_COMPLETION_LIMIT)
             .map(project_completion_owned)
             .collect()
     }
@@ -964,7 +1003,74 @@ fn detect_v2_schema(arena: &AstArena) -> bool {
 
 #[cfg(test)]
 mod cursor_cache_parity_tests {
+    use std::fmt::Write as _;
+
     use super::*;
+    use crate::{
+        AppCommand, AppCore, DirtySlices, TestHarnessConfig, fixtures::SAMPLE_HCL_STRATEGY,
+    };
+
+    #[test]
+    fn score_cursor_moves_show_the_first_32_matches_and_keep_the_last_nonempty_list() {
+        for count in [3, 30, 31, 64] {
+            let mut source = String::from(SAMPLE_HCL_STRATEGY);
+            for i in (0..count).rev() {
+                writeln!(
+                    source,
+                    "position \"reserve_{i:05}\" {{\n chain = \"base\"\n layer_kind = \"underlying\"\n receipt_asset = asset.usdc_base\n}}"
+                )
+                .unwrap();
+            }
+            source.push_str("# 🚀 treasury\nposition \"wrapped\" {\n parent = ");
+            let start = source.encode_utf16().count();
+            let member = start + "position.".len();
+            source.push_str("position.reserve_00001");
+            let end = source.encode_utf16().count();
+            source.push_str(" # parent\n chain = \"base\"\n layer_kind = \"underlying\"\n receipt_asset = asset.usdc_base\n}\n");
+
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            let _ = core.dispatch(AppCommand::EditHclBuffer {
+                buffer: source,
+                cursor_utf16: 0,
+            });
+            let analysis = &core.snapshot().score.analysis;
+            assert!(
+                analysis.ok && analysis.diagnostics.is_empty(),
+                "valid strategy"
+            );
+            let mut expected = analysis.completions.clone();
+            let mut reference = HclIntelCache::new();
+            for cursor_utf16 in (start..=end).chain([member, end + 3, usize::MAX]) {
+                let full = reference.complete(&core.snapshot().score.buffer, cursor_utf16);
+                if cursor_utf16 == member {
+                    assert_eq!(full.items.len(), count + 2, "public response is unlimited");
+                }
+                if !full.items.is_empty() {
+                    expected = full
+                        .items
+                        .into_iter()
+                        .take(32)
+                        .map(|item| HclCompletionItem {
+                            label: item.label,
+                            insert_text: item.insert_text,
+                            kind: format!("{:?}", item.kind).to_ascii_lowercase(),
+                            detail: item.detail,
+                        })
+                        .collect();
+                }
+                let move_cursor = AppCommand::MoveHclCursor { cursor_utf16 };
+                let out = core.dispatch(move_cursor);
+                assert_eq!(out.dirty.mask, DirtySlices::SCORE);
+                assert_eq!(
+                    core.snapshot().score.analysis.completions,
+                    expected,
+                    "count={count}, cursor={cursor_utf16}"
+                );
+                let repeat = core.dispatch(AppCommand::MoveHclCursor { cursor_utf16 });
+                assert_eq!(repeat.dirty.mask, 0, "same cursor is a no-op");
+            }
+        }
+    }
 
     #[test]
     fn cursor_slot_matches_stateless_complete_and_hover_across_valid_and_broken_buffers() {
@@ -977,6 +1083,9 @@ mod cursor_cache_parity_tests {
                 let got_c = cache.complete(src, cursor);
                 let ref_c = complete_at_cursor(src, cursor, None, None);
                 assert_eq!(got_c, ref_c, "complete parity mismatch at cursor={cursor}");
+                let mut expected = ref_c;
+                expected.items.truncate(1);
+                assert_eq!(cache.complete_with_limit(src, cursor, 1), expected);
 
                 let got_h = cache.hover(src, cursor);
                 let ref_h = hover_at_cursor(src, cursor, None, None);

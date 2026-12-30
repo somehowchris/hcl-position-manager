@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, address, keccak256};
@@ -191,7 +191,7 @@ fn confirm_across_source_via_mock_rpc(
     let srv = thread::spawn(move || {
         while !stop_srv.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(std::time::Duration::from_millis(2));
+                thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             };
             let _ = stream.set_nonblocking(false);
@@ -374,7 +374,7 @@ fn verify_across_arrival_via_mock_rpc(
     let srv = thread::spawn(move || {
         while !stop_srv.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(std::time::Duration::from_millis(2));
+                thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             };
             let _ = stream.set_nonblocking(false);
@@ -497,32 +497,67 @@ fn smallvec_demand(demand: TokenDemand) -> smallvec::SmallVec<[TokenDemand; 8]> 
     v
 }
 
+fn collect_abi_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+    for entry in std::fs::read_dir(dir).expect("read contracts/abis directory") {
+        let entry = entry.expect("read dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_abi_files(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let rel = path
+                .strip_prefix(root)
+                .expect("abi path relative to contracts/")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let raw = std::fs::read_to_string(&path).expect("read ABI json");
+            out.insert(rel, raw);
+        }
+    }
+}
+
 fn load_workspace_registry() -> Arc<ContractRegistry> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    Arc::new(ContractRegistry::load_from_dir(&dir).expect("load workspace contracts/manifest.toml"))
+    static REGISTRY: OnceLock<Arc<ContractRegistry>> = OnceLock::new();
+    Arc::clone(REGISTRY.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let manifest_json = std::fs::read_to_string(dir.join("manifest.json"))
+            .expect("read workspace contracts/manifest.json");
+        let mut abis = BTreeMap::new();
+        collect_abi_files(&dir, &dir.join("abis"), &mut abis);
+        Arc::new(
+            ContractRegistry::from_in_memory_lazy(&manifest_json, abis)
+                .expect("load workspace contracts/manifest.json"),
+        )
+    }))
 }
 
 /// Minimal Multicall3 + `MockERC20` runtime bytecode fixtures (reads `contracts/out/` when present,
 /// falling back to exact embedded Solc-compiled runtime bytecode so `hpm-runtime` tests pass even
 /// without running `forge build` first, `R3-CI`).
 fn minimal_multicall3_and_mintable_erc20() -> (Vec<u8>, Vec<u8>) {
-    let mock_erc20 = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts/out/HpmPostConditionGuard.t.sol/MockERC20.json");
-    let erc20_bytes = if mock_erc20.exists() {
-        let raw = std::fs::read_to_string(&mock_erc20).expect("read MockERC20.json");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse MockERC20.json");
-        let hex_str = parsed["deployedBytecode"]["object"]
-            .as_str()
-            .expect("MockERC20 deployedBytecode.object");
-        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str)).expect("decode MockERC20")
-    } else {
-        hex::decode(FALLBACK_MOCK_ERC20_RUNTIME_HEX)
-            .expect("decode embedded fallback MockERC20 runtime hex")
-    };
-    (
-        hex::decode(PROOF_MULTICALL3_RUNTIME_HEX).expect("decode multicall3"),
-        erc20_bytes,
-    )
+    static BYTECODES: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    BYTECODES
+        .get_or_init(|| {
+            let mock_erc20 = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../contracts/out/HpmPostConditionGuard.t.sol/MockERC20.json");
+            let erc20_bytes = if mock_erc20.exists() {
+                let raw = std::fs::read_to_string(&mock_erc20).expect("read MockERC20.json");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw).expect("parse MockERC20.json");
+                let hex_str = parsed["deployedBytecode"]["object"]
+                    .as_str()
+                    .expect("MockERC20 deployedBytecode.object");
+                hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
+                    .expect("decode MockERC20")
+            } else {
+                hex::decode(FALLBACK_MOCK_ERC20_RUNTIME_HEX)
+                    .expect("decode embedded fallback MockERC20 runtime hex")
+            };
+            (
+                hex::decode(PROOF_MULTICALL3_RUNTIME_HEX).expect("decode multicall3"),
+                erc20_bytes,
+            )
+        })
+        .clone()
 }
 
 // Embedded Solc-compiled runtime bytecode fallback of MockERC20 (`R3-CI`).
@@ -662,8 +697,7 @@ async fn live_planning_hydrates_candidate_tick_and_bin_pages_at_the_pinned_block
     snapshot
         .validate_invariants()
         .expect("valid header-only snapshot");
-    let store_dir = TempDir::new().expect("index directory");
-    let store = Arc::new(IndexerStore::open(store_dir.path()).expect("open indexer store"));
+    let store = Arc::new(IndexerStore::open_in_memory().expect("open indexer store"));
     store
         .set_active_snapshot_in_memory(chain, snapshot)
         .expect("publish header-only snapshot");
@@ -915,8 +949,7 @@ fn compile_hcl_plan_and_route_uses_indexer_snapshot_without_self_approving() {
     let base_currency = AssetId::native(Chain::EthereumMainnet);
     let config = RuntimeConfig::strict_defaults(base_currency).expect("default config");
 
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Arc::new(IndexerStore::open(tmp.path()).expect("open indexer store"));
+    let store = Arc::new(IndexerStore::open_in_memory().expect("open indexer store"));
     let header = mainnet_header();
     let snap = build_test_univ2_snapshot(header);
     let _ = store
@@ -1483,10 +1516,7 @@ deposit "enter_p" {{
 
 #[test]
 fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() {
-    let tmp = TempDir::new().expect("tempdir");
-    let saga_store = Arc::new(
-        CrossChainSagaStore::open(tmp.path().join("sagas.redb")).expect("open saga store"),
-    );
+    let saga_store = Arc::new(CrossChainSagaStore::open_in_memory().expect("open saga store"));
 
     let mut endpoints = BTreeMap::new();
     endpoints.insert(
@@ -1985,12 +2015,8 @@ fn execute_approved_releases_unpersisted_claim_on_already_journaled_retry() {
     let signer = ExecutionSigner::LocalPrivateKey(local_signer);
 
     let tmp = TempDir::new().expect("tempdir");
-    let saga_store_1 = Arc::new(
-        CrossChainSagaStore::open(tmp.path().join("saga1.redb")).expect("open saga_store_1"),
-    );
-    let saga_store_2 = Arc::new(
-        CrossChainSagaStore::open(tmp.path().join("saga2.redb")).expect("open saga_store_2"),
-    );
+    let saga_store_1 = Arc::new(CrossChainSagaStore::open_in_memory().expect("open saga_store_1"));
+    let saga_store_2 = Arc::new(CrossChainSagaStore::open_in_memory().expect("open saga_store_2"));
 
     let make_erpc = || {
         let mut endpoints = BTreeMap::new();
@@ -2406,9 +2432,7 @@ fn advance_cross_chain_saga_rejects_mismatched_arrival_request_before_rpc_or_mut
     let base_currency = AssetId::native(Chain::Base);
     let config = RuntimeConfig::strict_defaults(base_currency).expect("config");
 
-    let tmp = TempDir::new().expect("tempdir");
-    let saga_store =
-        Arc::new(CrossChainSagaStore::open(tmp.path().join("saga_mismatch.redb")).expect("saga"));
+    let saga_store = Arc::new(CrossChainSagaStore::open_in_memory().expect("saga"));
 
     let mut endpoints = BTreeMap::new();
     endpoints.insert(
@@ -3249,7 +3273,7 @@ fn analyze_wallet_history_shares_single_log_footprint_and_harmonizes_chunks() {
                     let _ = stream.write_all(resp.as_bytes());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(2));
+                    thread::sleep(std::time::Duration::from_micros(200));
                 }
                 Err(_) => break,
             }
@@ -3268,8 +3292,7 @@ fn analyze_wallet_history_shares_single_log_footprint_and_harmonizes_chunks() {
         )
         .expect("erpc"),
     );
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Arc::new(IndexerStore::open(tmp.path()).expect("store"));
+    let store = Arc::new(IndexerStore::open_in_memory().expect("store"));
 
     let config = RuntimeConfig::strict_defaults(base_currency).expect("config");
     let runtime = HpmRuntime::new(config, registry)

@@ -35,7 +35,8 @@
 //!   `revertingTxHashes`/`droppingTxHashes`, `eth_cancelBundle` on `ProtectionIntentCancel`) and
 //!   direct L2 sequencer `eth_sendRawTransaction` (Base, Optimism, Arbitrum One PGA / FCFS).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -656,6 +657,708 @@ pub struct ActiveL2ExitRecord {
     pub intent_seq: u64,
 }
 
+/// Zero-DOM SWAR JSON codecs for persisted guardian write-ahead records (`ActiveL2ExitRecord`,
+/// `ActiveBundleRecord`, borrowed cancel-target builders) and 64-tx L2 cancel JSON-RPC batch
+/// responses.
+///
+/// Encoders emit byte-for-byte identical compact JSON to `serde_json::to_vec` in one pre-sized
+/// allocation. Decoders validate every field strictly on the canonical path with zero intermediate
+/// `serde_json::Value` DOM or `BTreeMap` allocations, and fall back to `serde_json` on any
+/// non-canonical whitespace, escapes, reordered/unknown fields, RPC errors, or malformed input.
+mod guardian_fast_json {
+    use std::borrow::Cow;
+
+    use alloy_primitives::{Address, B256, hex as alloy_hex};
+    use hpm_domain::{Chain, ExecutableId};
+    use hpm_execution_ir::model::FeeCeiling;
+
+    use super::{
+        ActiveBundleRecord, ActiveBundleRecordBorrowed, ActiveL2ExitRecord,
+        GuardianBroadcastOutcome, GuardianError, MAX_L2_CANCEL_BATCH_SIZE,
+        parse_l2_send_raw_response,
+    };
+
+    const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+    const INLINE_BUILDER_CAP: usize = 8;
+
+    /// Stack-inline borrowed builder URLs decoded from an [`ActiveBundleRecord`] row without heap
+    /// allocation on the common (`<= 8` unescaped URLs) path.
+    pub(super) enum BorrowedBundleBuilders<'a> {
+        Inline {
+            len: usize,
+            items: [&'a str; INLINE_BUILDER_CAP],
+        },
+        Fallback(Vec<Cow<'a, str>>),
+    }
+
+    impl BorrowedBundleBuilders<'_> {
+        #[inline]
+        pub(super) const fn len(&self) -> usize {
+            match self {
+                Self::Inline { len, .. } => *len,
+                Self::Fallback(v) => v.len(),
+            }
+        }
+
+        #[inline]
+        pub(super) fn get(&self, idx: usize) -> Option<&str> {
+            match self {
+                Self::Inline { len, items } => (idx < *len).then(|| items.get(idx).copied())?,
+                Self::Fallback(v) => v.get(idx).map(Cow::as_ref),
+            }
+        }
+
+        #[inline]
+        pub(super) fn matches_by<T>(&self, other: &[T], as_str: impl Fn(&T) -> &str) -> bool {
+            self.len() == other.len()
+                && other
+                    .iter()
+                    .enumerate()
+                    .all(|(i, item)| self.get(i) == Some(as_str(item)))
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_u64_dec(buf: &mut Vec<u8>, mut v: u64) {
+        if v < 10 {
+            buf.push(b'0'.saturating_add(u8::try_from(v).unwrap_or(0)));
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut pos = tmp.len();
+        while v != 0 {
+            pos = pos.saturating_sub(1);
+            if let Some(slot) = tmp.get_mut(pos) {
+                *slot = b'0'.saturating_add(u8::try_from(v % 10).unwrap_or(0));
+            }
+            v /= 10;
+        }
+        if let Some(slice) = tmp.get(pos..) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    #[inline]
+    fn push_u128_dec(buf: &mut Vec<u8>, v: u128) {
+        if let Ok(small) = u64::try_from(v) {
+            push_u64_dec(buf, small);
+        } else {
+            let _ = std::io::Write::write_fmt(buf, format_args!("{v}"));
+        }
+    }
+
+    #[inline]
+    fn push_u128_hex_quoted(buf: &mut Vec<u8>, mut v: u128) {
+        if v == 0 {
+            buf.extend_from_slice(br#""0x0""#);
+            return;
+        }
+        let mut tmp = [0u8; 36];
+        let mut pos = 35usize;
+        if let Some(slot) = tmp.get_mut(pos) {
+            *slot = b'"';
+        }
+        while v != 0 {
+            pos = pos.saturating_sub(1);
+            let nib = usize::try_from(v & 0x0f).unwrap_or(0);
+            v >>= 4;
+            if let (Some(slot), Some(&ch)) = (tmp.get_mut(pos), HEX_LOWER.get(nib)) {
+                *slot = ch;
+            }
+        }
+        pos = pos.saturating_sub(3);
+        if let Some(prefix) = tmp.get_mut(pos..pos.saturating_add(3)) {
+            prefix.copy_from_slice(br#""0x"#);
+        }
+        if let Some(slice) = tmp.get(pos..36) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    #[inline]
+    fn push_hex_quoted(buf: &mut Vec<u8>, raw: &[u8]) {
+        let mut tmp = [0u8; 68];
+        let hex_len = raw.len().saturating_mul(2);
+        let end = hex_len.saturating_add(3);
+        if let Some(p) = tmp.get_mut(0..3) {
+            p.copy_from_slice(br#""0x"#);
+        }
+        if let Some(dst) = tmp.get_mut(3..end) {
+            let _ = alloy_hex::encode_to_slice(raw, dst);
+        }
+        if let Some(q) = tmp.get_mut(end) {
+            *q = b'"';
+        }
+        if let Some(slice) = tmp.get(..end.saturating_add(1)) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    #[inline]
+    const fn swar_needs_json_escape(w: u64) -> bool {
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+        let q = w ^ 0x2222_2222_2222_2222;
+        let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+        let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & 0x8080_8080_8080_8080;
+        (ctrl | quote | slash) != 0
+    }
+
+    #[inline]
+    fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        let dirty = chunks
+            .iter()
+            .any(|&c| swar_needs_json_escape(u64::from_ne_bytes(c)))
+            || rem.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
+        if !dirty {
+            buf.push(b'"');
+            buf.extend_from_slice(bytes);
+            buf.push(b'"');
+            return;
+        }
+        let _ = serde_json::to_writer(buf, s);
+    }
+
+    pub(super) fn encode_active_l2_exit_record(record: &ActiveL2ExitRecord) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(460);
+        buf.extend_from_slice(br#"{"chain":""#);
+        buf.extend_from_slice(record.chain.slug().as_bytes());
+        buf.extend_from_slice(br#"","pinned_block_hash":"#);
+        push_hex_quoted(&mut buf, record.pinned_block_hash.as_slice());
+        buf.extend_from_slice(br#","executable_id":"#);
+        push_hex_quoted(&mut buf, record.executable_id.0.as_slice());
+        buf.extend_from_slice(br#","sender":"#);
+        push_hex_quoted(&mut buf, record.sender.as_slice());
+        buf.extend_from_slice(br#","nonce":"#);
+        push_u64_dec(&mut buf, record.nonce);
+        buf.extend_from_slice(br#","tx_hash":"#);
+        push_hex_quoted(&mut buf, record.tx_hash.as_slice());
+        buf.extend_from_slice(br#","max_fee_per_gas":"#);
+        push_u128_dec(&mut buf, record.max_fee_per_gas);
+        buf.extend_from_slice(br#","max_priority_fee_per_gas":"#);
+        push_u128_dec(&mut buf, record.max_priority_fee_per_gas);
+        buf.extend_from_slice(br#","cancel_fee_ceiling":{"max_fee_per_gas":"#);
+        push_u128_hex_quoted(&mut buf, record.cancel_fee_ceiling.max_fee_per_gas);
+        buf.extend_from_slice(br#","max_priority_fee_per_gas":"#);
+        push_u128_hex_quoted(&mut buf, record.cancel_fee_ceiling.max_priority_fee_per_gas);
+        buf.extend_from_slice(br#"},"intent_seq":"#);
+        push_u64_dec(&mut buf, record.intent_seq);
+        buf.push(b'}');
+        buf
+    }
+
+    pub(super) fn encode_active_bundle_record(record: &ActiveBundleRecord) -> Vec<u8> {
+        let builders_bytes: usize = record.outstanding_builders.iter().fold(0usize, |acc, b| {
+            acc.saturating_add(b.len().saturating_add(3))
+        });
+        let mut buf = Vec::with_capacity(420usize.saturating_add(builders_bytes));
+        buf.extend_from_slice(br#"{"replacement_uuid":["#);
+        for (idx, &byte) in record.replacement_uuid.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            push_u64_dec(&mut buf, u64::from(byte));
+        }
+        buf.extend_from_slice(br#"],"chain":""#);
+        buf.extend_from_slice(record.chain.slug().as_bytes());
+        buf.extend_from_slice(br#"","pinned_block_hash":"#);
+        push_hex_quoted(&mut buf, record.pinned_block_hash.as_slice());
+        buf.extend_from_slice(br#","tx_hash":"#);
+        push_hex_quoted(&mut buf, record.tx_hash.as_slice());
+        buf.extend_from_slice(br#","executable_id":"#);
+        push_hex_quoted(&mut buf, record.executable_id.0.as_slice());
+        buf.extend_from_slice(br#","intent_seq":"#);
+        push_u64_dec(&mut buf, record.intent_seq);
+        buf.extend_from_slice(br#","outstanding_builders":["#);
+        for (idx, builder) in record.outstanding_builders.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            push_json_str(&mut buf, builder.as_str());
+        }
+        buf.extend_from_slice(b"]}");
+        buf
+    }
+
+    struct SliceCursor<'a>(&'a [u8]);
+
+    impl<'a> SliceCursor<'a> {
+        #[inline]
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            self.0.strip_prefix(lit).is_some_and(|rest| {
+                self.0 = rest;
+                true
+            })
+        }
+
+        #[inline]
+        fn expect(&mut self, lit: &[u8]) -> Option<()> {
+            self.eat(lit).then_some(())
+        }
+
+        #[inline]
+        const fn skip_ws(&mut self) {
+            while let Some((&b, rest)) = self.0.split_first() {
+                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    self.0 = rest;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        #[inline]
+        fn read_chain(&mut self) -> Option<Chain> {
+            for (lit, chain) in [
+                (br#""mainnet""#.as_slice(), Chain::EthereumMainnet),
+                (br#""base""#.as_slice(), Chain::Base),
+                (br#""optimism""#.as_slice(), Chain::Optimism),
+                (br#""arbitrum""#.as_slice(), Chain::ArbitrumOne),
+            ] {
+                if self.eat(lit) {
+                    return Some(chain);
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn read_hex_fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+            self.expect(br#""0x"#)?;
+            let hex_len = N.checked_mul(2)?;
+            (self.0.get(hex_len).copied() == Some(b'"')).then_some(())?;
+            let mut out = [0u8; N];
+            alloy_hex::decode_to_slice(self.0.get(..hex_len)?, &mut out).ok()?;
+            self.0 = self.0.get(hex_len.checked_add(1)?..)?;
+            Some(out)
+        }
+
+        #[inline]
+        fn read_u128(&mut self) -> Option<u128> {
+            let first = *self.0.first()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            if first == b'0' {
+                let bad = self
+                    .0
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                if bad {
+                    return None;
+                }
+                self.0 = self.0.get(1..)?;
+                return Some(0);
+            }
+            let mut val = u128::from(first.saturating_sub(b'0'));
+            let mut idx = 1usize;
+            while let Some(&b) = self.0.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                val = val
+                    .checked_mul(10)?
+                    .checked_add(u128::from(b.saturating_sub(b'0')))?;
+                idx = idx.checked_add(1)?;
+            }
+            self.0 = self.0.get(idx..)?;
+            Some(val)
+        }
+
+        #[inline]
+        fn read_u64(&mut self) -> Option<u64> {
+            u64::try_from(self.read_u128()?).ok()
+        }
+
+        #[inline]
+        fn read_u128_hex_quoted(&mut self) -> Option<u128> {
+            self.expect(br#""0x"#)?;
+            let mut val = 0u128;
+            let mut digits = 0usize;
+            while let Some(&b) = self.0.get(digits) {
+                if b == b'"' {
+                    if digits == 0 {
+                        return None;
+                    }
+                    self.0 = self.0.get(digits.checked_add(1)?..)?;
+                    return Some(val);
+                }
+                if digits >= 32 {
+                    return None;
+                }
+                let nib = match b {
+                    b'0'..=b'9' => b.saturating_sub(b'0'),
+                    b'a'..=b'f' => b.saturating_sub(b'a').saturating_add(10),
+                    b'A'..=b'F' => b.saturating_sub(b'A').saturating_add(10),
+                    _ => return None,
+                };
+                val = (val << 4) | u128::from(nib);
+                digits = digits.checked_add(1)?;
+            }
+            None
+        }
+
+        #[inline]
+        fn read_plain_str(&mut self) -> Option<&'a str> {
+            self.expect(b"\"")?;
+            let mut offset = 0usize;
+            let (chunks, _) = self.0.as_chunks::<8>();
+            for &chunk in chunks {
+                if swar_needs_json_escape(u64::from_ne_bytes(chunk)) {
+                    break;
+                }
+                offset = offset.checked_add(8)?;
+            }
+            for &b in self.0.get(offset..)? {
+                if b == b'"' {
+                    let s = core::str::from_utf8(self.0.get(..offset)?).ok()?;
+                    self.0 = self.0.get(offset.checked_add(1)?..)?;
+                    return Some(s);
+                }
+                if b < 0x20 || b == b'\\' {
+                    return None;
+                }
+                offset = offset.checked_add(1)?;
+            }
+            None
+        }
+
+        #[inline]
+        fn read_uuid_array(&mut self) -> Option<[u8; 16]> {
+            self.expect(b"[")?;
+            let mut uuid = [0u8; 16];
+            for (idx, slot) in uuid.iter_mut().enumerate() {
+                if idx > 0 {
+                    self.expect(b",")?;
+                }
+                *slot = u8::try_from(self.read_u128()?).ok()?;
+            }
+            self.expect(b"]")?;
+            Some(uuid)
+        }
+    }
+
+    fn try_decode_active_l2_exit(bytes: &[u8]) -> Option<ActiveL2ExitRecord> {
+        let mut c = SliceCursor(bytes);
+        c.expect(br#"{"chain":"#)?;
+        let chain = c.read_chain()?;
+        c.expect(br#","pinned_block_hash":"#)?;
+        let pinned_block_hash = B256::from(c.read_hex_fixed::<32>()?);
+        c.expect(br#","executable_id":"#)?;
+        let executable_id = ExecutableId(B256::from(c.read_hex_fixed::<32>()?));
+        c.expect(br#","sender":"#)?;
+        let sender = Address::from(c.read_hex_fixed::<20>()?);
+        c.expect(br#","nonce":"#)?;
+        let nonce = c.read_u64()?;
+        c.expect(br#","tx_hash":"#)?;
+        let tx_hash = B256::from(c.read_hex_fixed::<32>()?);
+        c.expect(br#","max_fee_per_gas":"#)?;
+        let max_fee_per_gas = c.read_u128()?;
+        c.expect(br#","max_priority_fee_per_gas":"#)?;
+        let max_priority_fee_per_gas = c.read_u128()?;
+        c.expect(br#","cancel_fee_ceiling":{"max_fee_per_gas":"#)?;
+        let ceil_max_fee = c.read_u128_hex_quoted()?;
+        c.expect(br#","max_priority_fee_per_gas":"#)?;
+        let ceil_priority_fee = c.read_u128_hex_quoted()?;
+        c.expect(br#"},"intent_seq":"#)?;
+        let intent_seq = c.read_u64()?;
+        c.expect(b"}")?;
+        c.0.is_empty().then_some(ActiveL2ExitRecord {
+            chain,
+            pinned_block_hash,
+            executable_id,
+            sender,
+            nonce,
+            tx_hash,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            cancel_fee_ceiling: FeeCeiling {
+                max_fee_per_gas: ceil_max_fee,
+                max_priority_fee_per_gas: ceil_priority_fee,
+            },
+            intent_seq,
+        })
+    }
+
+    pub(super) fn decode_active_l2_exit_record(
+        bytes: &[u8],
+    ) -> Result<ActiveL2ExitRecord, GuardianError> {
+        if let Some(rec) = try_decode_active_l2_exit(bytes) {
+            return Ok(rec);
+        }
+        serde_json::from_slice(bytes)
+            .map_err(|e| GuardianError::Storage(format!("decode ActiveL2ExitRecord failed: {e}")))
+    }
+
+    fn try_read_bundle_and_builders<'a>(
+        bytes: &'a [u8],
+        mut push_builder: impl FnMut(&'a str) -> Option<()>,
+    ) -> Option<ActiveBundleRecord> {
+        let mut c = SliceCursor(bytes);
+        c.expect(br#"{"replacement_uuid":"#)?;
+        let replacement_uuid = c.read_uuid_array()?;
+        c.expect(br#","chain":"#)?;
+        let chain = c.read_chain()?;
+        c.expect(br#","pinned_block_hash":"#)?;
+        let pinned_block_hash = B256::from(c.read_hex_fixed::<32>()?);
+        c.expect(br#","tx_hash":"#)?;
+        let tx_hash = B256::from(c.read_hex_fixed::<32>()?);
+        c.expect(br#","executable_id":"#)?;
+        let executable_id = ExecutableId(B256::from(c.read_hex_fixed::<32>()?));
+        c.expect(br#","intent_seq":"#)?;
+        let intent_seq = c.read_u64()?;
+        if !c.eat(b"}") {
+            c.expect(br#","outstanding_builders":["#)?;
+            if !c.eat(b"]}") {
+                loop {
+                    push_builder(c.read_plain_str()?)?;
+                    if !c.eat(b",") {
+                        c.expect(b"]}")?;
+                        break;
+                    }
+                }
+            }
+        }
+        c.0.is_empty().then_some(ActiveBundleRecord {
+            replacement_uuid,
+            chain,
+            pinned_block_hash,
+            tx_hash,
+            executable_id,
+            intent_seq,
+            outstanding_builders: Vec::new(),
+        })
+    }
+
+    pub(super) fn decode_active_bundle_record(
+        bytes: &[u8],
+    ) -> Result<ActiveBundleRecord, GuardianError> {
+        let mut outstanding_builders = Vec::new();
+        if let Some(mut rec) = try_read_bundle_and_builders(bytes, |s| {
+            outstanding_builders.push(String::from(s));
+            Some(())
+        }) {
+            rec.outstanding_builders = outstanding_builders;
+            return Ok(rec);
+        }
+        serde_json::from_slice(bytes)
+            .map_err(|e| GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}")))
+    }
+
+    pub(super) fn decode_active_bundle_builders_borrowed(
+        bytes: &[u8],
+    ) -> Result<BorrowedBundleBuilders<'_>, GuardianError> {
+        let mut items = [""; INLINE_BUILDER_CAP];
+        let mut len = 0usize;
+        if try_read_bundle_and_builders(bytes, |s| {
+            let slot = items.get_mut(len)?;
+            *slot = s;
+            len = len.saturating_add(1);
+            Some(())
+        })
+        .is_some()
+        {
+            return Ok(BorrowedBundleBuilders::Inline { len, items });
+        }
+        let rec: ActiveBundleRecordBorrowed<'_> = serde_json::from_slice(bytes).map_err(|e| {
+            GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+        })?;
+        Ok(BorrowedBundleBuilders::Fallback(rec.outstanding_builders))
+    }
+
+    #[derive(Clone, Copy)]
+    enum BatchRespSlot {
+        Missing,
+        Hash(B256),
+        Duplicate,
+    }
+
+    fn read_l2_batch_item(c: &mut SliceCursor<'_>) -> Option<(u64, B256)> {
+        c.skip_ws();
+        c.expect(b"{")?;
+        c.skip_ws();
+        let (mut seen_rpc, mut seen_id, mut seen_res, mut seen_err) = (false, false, false, false);
+        let (mut item_id, mut item_hash) = (0u64, B256::ZERO);
+        if !c.eat(b"}") {
+            loop {
+                c.skip_ws();
+                let key = if c.eat(br#""id""#) {
+                    1u8
+                } else if c.eat(br#""result""#) {
+                    2
+                } else if c.eat(br#""jsonrpc""#) {
+                    3
+                } else if c.eat(br#""error""#) {
+                    4
+                } else {
+                    return None;
+                };
+                c.skip_ws();
+                c.expect(b":")?;
+                c.skip_ws();
+                match key {
+                    1 if !seen_id => {
+                        item_id = c.read_u64()?;
+                        seen_id = true;
+                    }
+                    2 if !seen_res => {
+                        item_hash = B256::from(c.read_hex_fixed::<32>()?);
+                        seen_res = true;
+                    }
+                    3 if !seen_rpc => {
+                        let _ = c.read_plain_str()?;
+                        seen_rpc = true;
+                    }
+                    4 if !seen_err => {
+                        c.expect(b"null")?;
+                        seen_err = true;
+                    }
+                    _ => return None,
+                }
+                c.skip_ws();
+                if !c.eat(b",") {
+                    c.expect(b"}")?;
+                    break;
+                }
+            }
+        }
+        (seen_id && seen_res).then_some((item_id, item_hash))
+    }
+
+    fn try_parse_l2_cancel_batch_fast(
+        chain: Chain,
+        chunk: &[(B256, &[u8])],
+        bytes: &[u8],
+    ) -> Option<Vec<Result<GuardianBroadcastOutcome, GuardianError>>> {
+        (chunk.len() <= MAX_L2_CANCEL_BATCH_SIZE).then_some(())?;
+        let mut c = SliceCursor(bytes);
+        c.skip_ws();
+        c.expect(b"[")?;
+        c.skip_ws();
+        let mut slots = [BatchRespSlot::Missing; MAX_L2_CANCEL_BATCH_SIZE];
+        if !c.eat(b"]") {
+            loop {
+                let (item_id, item_hash) = read_l2_batch_item(&mut c)?;
+                let slot_idx = usize::try_from(item_id.checked_sub(1)?).ok()?;
+                (slot_idx < chunk.len()).then_some(())?;
+                let slot = slots.get_mut(slot_idx)?;
+                *slot = match *slot {
+                    BatchRespSlot::Missing => BatchRespSlot::Hash(item_hash),
+                    BatchRespSlot::Hash(_) | BatchRespSlot::Duplicate => BatchRespSlot::Duplicate,
+                };
+                c.skip_ws();
+                if !c.eat(b",") {
+                    c.expect(b"]")?;
+                    break;
+                }
+            }
+        }
+        c.skip_ws();
+        c.0.is_empty().then_some(())?;
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        for (idx, &(expected_tx_hash, _raw)) in chunk.iter().enumerate() {
+            let expected_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let outcome = match slots.get(idx).copied().unwrap_or(BatchRespSlot::Missing) {
+                BatchRespSlot::Hash(h) if h == expected_tx_hash => Ok(GuardianBroadcastOutcome {
+                    tx_hash: expected_tx_hash,
+                    accepted_endpoints: 1,
+                    replacement_uuid: None,
+                }),
+                other => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: match other {
+                        BatchRespSlot::Missing => {
+                            format!("missing JSON-RPC batch response for id {expected_id}")
+                        }
+                        BatchRespSlot::Duplicate => {
+                            format!("duplicate JSON-RPC batch response for id {expected_id}")
+                        }
+                        BatchRespSlot::Hash(h) => format!(
+                            "eth_sendRawTransaction returned hash {h}, expected {expected_tx_hash}"
+                        ),
+                    },
+                }),
+            };
+            outcomes.push(outcome);
+        }
+        Some(outcomes)
+    }
+
+    pub(super) fn parse_l2_cancel_batch_response(
+        chain: Chain,
+        chunk: &[(B256, &[u8])],
+        text: &str,
+    ) -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+        if let Some(outcomes) = try_parse_l2_cancel_batch_fast(chain, chunk, text.as_bytes()) {
+            return outcomes;
+        }
+        let fail_all = |detail: &str| -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+            (0..chunk.len())
+                .map(|_| {
+                    Err(GuardianError::SequencerBroadcastFailed {
+                        chain,
+                        detail: detail.to_owned(),
+                    })
+                })
+                .collect()
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(text) {
+            Ok(val) => val,
+            Err(err) => return fail_all(&format!("invalid JSON-RPC batch response: {err}")),
+        };
+        let Some(resp_items) = parsed.as_array() else {
+            if let Some(rpc_err) = parsed.get("error")
+                && !rpc_err.is_null()
+            {
+                return fail_all(&format!("JSON-RPC batch error: {rpc_err}"));
+            }
+            return fail_all(&format!(
+                "expected JSON-RPC batch array response, received: {parsed}"
+            ));
+        };
+
+        let mut by_id: std::collections::BTreeMap<u64, Result<&serde_json::Value, ()>> =
+            std::collections::BTreeMap::new();
+        for item in resp_items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) {
+                by_id
+                    .entry(id)
+                    .and_modify(|slot| *slot = Err(()))
+                    .or_insert(Ok(item));
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        for (idx, &(expected_tx_hash, _raw)) in chunk.iter().enumerate() {
+            let expected_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let outcome = match by_id.get(&expected_id) {
+                None => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("missing JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Err(())) => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("duplicate JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Ok(resp_obj)) => parse_l2_send_raw_response(chain, expected_tx_hash, resp_obj),
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+}
+
+use guardian_fast_json::{
+    decode_active_bundle_builders_borrowed, decode_active_bundle_record,
+    decode_active_l2_exit_record, encode_active_bundle_record, encode_active_l2_exit_record,
+    parse_l2_cancel_batch_response, push_u64_dec,
+};
+
 const fn encode_bundle_block_key(chain: Chain, block_hash: B256, uuid: [u8; 16]) -> [u8; 56] {
     let mut key = [0u8; 56];
     let (chain_slice, rest) = key.split_at_mut(8);
@@ -825,9 +1528,7 @@ fn init_guardian_tables(
         {
             let (_k, v) =
                 row.map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?;
-            let rec: ActiveBundleRecord = serde_json::from_slice(v.value()).map_err(|e| {
-                GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-            })?;
+            let rec = decode_active_bundle_record(v.value())?;
             let idx_key =
                 encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
             let _ = by_block.insert(&idx_key, ()).map_err(|e| {
@@ -955,8 +1656,7 @@ fn persist_active_bundle(
     journal: &ExecutionJournal,
     record: &ActiveBundleRecord,
 ) -> Result<(), GuardianError> {
-    let encoded = serde_json::to_vec(record)
-        .map_err(|e| GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}")))?;
+    let encoded = encode_active_bundle_record(record);
     let db = journal.database();
     let mut write_txn = db
         .begin_write()
@@ -978,10 +1678,7 @@ fn persist_active_bundle(
                 .get(&record.replacement_uuid)
                 .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
             {
-                let prev: ActiveBundleRecord =
-                    serde_json::from_slice(existing.value()).map_err(|e| {
-                        GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-                    })?;
+                let prev = decode_active_bundle_record(existing.value())?;
                 if prev.chain != record.chain || prev.pinned_block_hash != record.pinned_block_hash
                 {
                     Some(encode_bundle_block_key(
@@ -1036,11 +1733,47 @@ fn load_active_bundle_record(
     else {
         return Ok(None);
     };
-    let rec: ActiveBundleRecord = serde_json::from_slice(guard.value())
-        .map_err(|e| GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}")))?;
+    let rec = decode_active_bundle_record(guard.value())?;
     Ok(Some(rec))
 }
 
+#[derive(Deserialize)]
+struct ActiveBundleRecordBorrowed<'a> {
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    replacement_uuid: [u8; 16],
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    chain: Chain,
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    pinned_block_hash: B256,
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    tx_hash: B256,
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    executable_id: ExecutableId,
+    #[expect(
+        dead_code,
+        reason = "deserialized to preserve strict schema validation on persisted ActiveBundleRecord rows"
+    )]
+    intent_seq: u64,
+    #[serde(default, borrow)]
+    outstanding_builders: Vec<Cow<'a, str>>,
+}
+
+#[cfg(test)]
 fn collect_active_bundles_for_block(
     journal: &ExecutionJournal,
     chain: Chain,
@@ -1068,6 +1801,186 @@ fn collect_active_bundles_for_block(
         matching.push(decode_bundle_uuid_from_block_key(k.value()));
     }
     Ok(matching)
+}
+
+#[derive(Debug)]
+enum L1CancelBuilders {
+    /// Targets every builder in `GuardianBroadcasterConfig::ethereum_builders` in exact order.
+    Configured,
+    /// Indices into `[configured_builders..., extra_urls...]`.
+    Indexed(Arc<[usize]>),
+}
+
+#[derive(Debug)]
+struct PreparedL1CancelPlan {
+    /// Distinct non-configured persisted builder URLs parsed at most once across the batch.
+    extra_urls: Vec<Url>,
+    /// Strictly ascending deduplicated `(replacement_uuid, builder_set)` targets.
+    targets: Vec<([u8; 16], L1CancelBuilders)>,
+}
+
+#[derive(Clone, Copy)]
+enum CancelTargetBuilders<'a> {
+    Slice(&'a [Url]),
+    Indexed {
+        configured: &'a [Url],
+        extra: &'a [Url],
+        indices: &'a [usize],
+    },
+}
+
+impl<'a> CancelTargetBuilders<'a> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Slice(urls) => urls.len(),
+            Self::Indexed { indices, .. } => indices.len(),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn url_at(&self, pos: usize) -> Option<&'a Url> {
+        match self {
+            Self::Slice(urls) => urls.get(pos),
+            Self::Indexed {
+                configured,
+                extra,
+                indices,
+            } => {
+                let idx = *indices.get(pos)?;
+                configured
+                    .get(idx)
+                    .or_else(|| extra.get(idx.saturating_sub(configured.len())))
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-snapshot L1 cancel target resolution with zero Url::clone deduplication and strict schema/URL validation"
+)]
+fn resolve_l1_cancel_targets(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    orphaned_block: B256,
+    explicit_uuids: &[[u8; 16]],
+    configured_builders: &[Url],
+) -> Result<PreparedL1CancelPlan, GuardianError> {
+    let read_txn = journal
+        .database()
+        .begin_read()
+        .map_err(|e| GuardianError::Storage(format!("begin_read failed: {e}")))?;
+    let by_block = read_txn
+        .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+        .map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+        })?;
+    let bundles_table = read_txn
+        .open_table(GUARDIAN_BUNDLES_TABLE)
+        .map_err(|e| GuardianError::Storage(format!("open guardian_active_bundles failed: {e}")))?;
+
+    let start_key = encode_bundle_block_key(chain, orphaned_block, [0x00u8; 16]);
+    let end_key = encode_bundle_block_key(chain, orphaned_block, [0xffu8; 16]);
+    let mut all_uuids: Vec<[u8; 16]> = Vec::with_capacity(explicit_uuids.len());
+    for entry in by_block
+        .range(&start_key..=&end_key)
+        .map_err(|e| GuardianError::Storage(format!("scan active bundles by block failed: {e}")))?
+    {
+        let (k, _) = entry
+            .map_err(|e| GuardianError::Storage(format!("iter active bundle index failed: {e}")))?;
+        all_uuids.push(decode_bundle_uuid_from_block_key(k.value()));
+    }
+    if !explicit_uuids.is_empty() {
+        all_uuids.extend_from_slice(explicit_uuids);
+        all_uuids.sort_unstable();
+        all_uuids.dedup();
+    }
+    if all_uuids.is_empty() {
+        return Ok(PreparedL1CancelPlan {
+            extra_urls: Vec::new(),
+            targets: Vec::new(),
+        });
+    }
+
+    let mut extra_urls: Vec<Url> = Vec::new();
+    let mut extra_url_index: HashMap<String, usize> = HashMap::new();
+    let mut last_custom: Option<(Vec<String>, Arc<[usize]>)> = None;
+    let mut targets: Vec<([u8; 16], L1CancelBuilders)> = Vec::with_capacity(all_uuids.len());
+
+    for uuid in all_uuids {
+        let builders: L1CancelBuilders = if let Some(guard) = bundles_table
+            .get(&uuid)
+            .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+        {
+            let persisted_builders = decode_active_bundle_builders_borrowed(guard.value())?;
+            if persisted_builders.len() == 0
+                || persisted_builders.matches_by(configured_builders, Url::as_str)
+            {
+                L1CancelBuilders::Configured
+            } else if let Some((prev_urls, prev_indices)) = &last_custom
+                && persisted_builders.matches_by(prev_urls, String::as_str)
+            {
+                L1CancelBuilders::Indexed(Arc::clone(prev_indices))
+            } else {
+                let mut indices = Vec::with_capacity(persisted_builders.len());
+                let mut cache_keys = Vec::with_capacity(persisted_builders.len());
+                for b_idx in 0..persisted_builders.len() {
+                    let Some(url_str) = persisted_builders.get(b_idx) else {
+                        break;
+                    };
+                    let idx = if let Some(pos) = configured_builders
+                        .iter()
+                        .position(|cfg| cfg.as_str() == url_str)
+                    {
+                        pos
+                    } else if let Some(&cached_idx) = extra_url_index.get(url_str) {
+                        cached_idx
+                    } else {
+                        let parsed = Url::parse(url_str).map_err(|err| {
+                            GuardianError::Storage(format!(
+                                "invalid persisted builder URL `{url_str}` in ActiveBundleRecord: {err}"
+                            ))
+                        })?;
+                        let new_idx = configured_builders.len().saturating_add(extra_urls.len());
+                        extra_urls.push(parsed);
+                        extra_url_index.insert(url_str.to_owned(), new_idx);
+                        new_idx
+                    };
+                    indices.push(idx);
+                    cache_keys.push(url_str.to_owned());
+                }
+                let shared: Arc<[usize]> = Arc::from(indices);
+                last_custom = Some((cache_keys, Arc::clone(&shared)));
+                L1CancelBuilders::Indexed(shared)
+            }
+        } else {
+            L1CancelBuilders::Configured
+        };
+
+        // `C2-13`: Fail closed if there are active UUIDs to cancel but zero builder URLs.
+        let builder_count = match &builders {
+            L1CancelBuilders::Configured => configured_builders.len(),
+            L1CancelBuilders::Indexed(indices) => indices.len(),
+        };
+        if builder_count == 0 {
+            return Err(GuardianError::BuilderBroadcastFailed {
+                endpoint: "<none>".to_owned(),
+                detail: format!(
+                    "cannot cancel L1 bundle {}: no Ethereum L1 builder URLs configured",
+                    GuardianBroadcaster::format_replacement_uuid(uuid)
+                ),
+            });
+        }
+        targets.push((uuid, builders));
+    }
+
+    Ok(PreparedL1CancelPlan {
+        extra_urls,
+        targets,
+    })
 }
 
 fn update_active_bundle_builders(
@@ -1128,10 +2041,7 @@ fn remove_active_bundles(
                 .remove(uuid)
                 .map_err(|e| GuardianError::Storage(format!("remove active bundle failed: {e}")))?
             {
-                let rec: ActiveBundleRecord =
-                    serde_json::from_slice(removed.value()).map_err(|e| {
-                        GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-                    })?;
+                let rec = decode_active_bundle_record(removed.value())?;
                 let idx_key =
                     encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
                 let _ = by_block.remove(&idx_key).map_err(|e| {
@@ -1150,8 +2060,7 @@ fn persist_active_l2_exit(
     journal: &ExecutionJournal,
     record: &ActiveL2ExitRecord,
 ) -> Result<(), GuardianError> {
-    let encoded = serde_json::to_vec(record)
-        .map_err(|e| GuardianError::Storage(format!("serialize ActiveL2ExitRecord failed: {e}")))?;
+    let encoded = encode_active_l2_exit_record(record);
     let key = encode_l2_exit_key(record.chain, record.pinned_block_hash, record.executable_id);
     let db = journal.database();
     let mut write_txn = db
@@ -1199,9 +2108,7 @@ fn collect_active_l2_exits_for_block(
     {
         let (_k, v) = entry
             .map_err(|e| GuardianError::Storage(format!("read active l2 exit failed: {e}")))?;
-        let rec: ActiveL2ExitRecord = serde_json::from_slice(v.value()).map_err(|e| {
-            GuardianError::Storage(format!("decode ActiveL2ExitRecord failed: {e}"))
-        })?;
+        let rec = decode_active_l2_exit_record(v.value())?;
         records.push(rec);
     }
     Ok(records)
@@ -5614,16 +6521,123 @@ impl GuardianBroadcaster {
         &self.config
     }
 
+    /// Formats a 16-byte UUID into canonical lowercase RFC-4122 hyphenated ASCII bytes on the
+    /// stack without heap allocations.
+    #[must_use]
+    fn format_replacement_uuid_bytes(uuid: [u8; 16]) -> [u8; 36] {
+        let mut raw_hex = [0u8; 32];
+        let _ = hex::encode_to_slice(uuid, &mut raw_hex);
+        let mut out = [b'-'; 36];
+        if let (Some(dst), Some(src)) = (out.get_mut(0..8), raw_hex.get(0..8)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (out.get_mut(9..13), raw_hex.get(8..12)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (out.get_mut(14..18), raw_hex.get(12..16)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (out.get_mut(19..23), raw_hex.get(16..20)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (out.get_mut(24..36), raw_hex.get(20..32)) {
+            dst.copy_from_slice(src);
+        }
+        out
+    }
+
     /// Formats a 16-byte UUID into canonical lowercase RFC-4122 hyphenated form.
     #[must_use]
     pub fn format_replacement_uuid(uuid: [u8; 16]) -> String {
-        let h = hex::encode(uuid);
-        let p1 = h.get(0..8).unwrap_or("");
-        let p2 = h.get(8..12).unwrap_or("");
-        let p3 = h.get(12..16).unwrap_or("");
-        let p4 = h.get(16..20).unwrap_or("");
-        let p5 = h.get(20..32).unwrap_or("");
-        format!("{p1}-{p2}-{p3}-{p4}-{p5}")
+        let bytes = Self::format_replacement_uuid_bytes(uuid);
+        String::from_utf8(bytes.to_vec()).unwrap_or_default()
+    }
+
+    /// Directly encodes the exact canonical Ethereum L1 PBS JSON-RPC request body (`eth_sendBundle`
+    /// or `mev_sendBundle`) into a single pre-sized [`Bytes`] buffer without constructing an
+    /// intermediate `serde_json::Value` DOM.
+    ///
+    /// Byte-for-byte identical to `serde_json::to_vec(&Self::build_l1_bundle_rpc_body(...))`.
+    #[must_use]
+    pub fn build_l1_bundle_rpc_body_bytes(
+        method: L1BuilderMethod,
+        ordered_raw_txs: &[&[u8]],
+        target_block_number: u64,
+        replacement_uuid: Option<[u8; 16]>,
+    ) -> Bytes {
+        let mut total_raw_bytes: usize = 0;
+        for raw in ordered_raw_txs {
+            total_raw_bytes = total_raw_bytes.saturating_add(raw.len());
+        }
+        let capacity = 256usize
+            .saturating_add(total_raw_bytes.saturating_mul(2))
+            .saturating_add(ordered_raw_txs.len().saturating_mul(32));
+        let mut buf = Vec::with_capacity(capacity);
+        match method {
+            L1BuilderMethod::EthSendBundle => {
+                buf.extend_from_slice(
+                    br#"{"id":1,"jsonrpc":"2.0","method":"eth_sendBundle","params":[{"blockNumber":"0x"#,
+                );
+                Self::push_u64_hex_lower(&mut buf, target_block_number);
+                buf.extend_from_slice(br#"","canRevert":false,"droppingTxHashes":[],"#);
+                if let Some(uuid) = replacement_uuid {
+                    buf.extend_from_slice(br#""replacementUuid":""#);
+                    let uuid_bytes = Self::format_replacement_uuid_bytes(uuid);
+                    buf.extend_from_slice(&uuid_bytes);
+                    buf.extend_from_slice(br#"","#);
+                }
+                buf.extend_from_slice(br#""revertingTxHashes":[],"txs":["#);
+                for (idx, raw) in ordered_raw_txs.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push(b',');
+                    }
+                    buf.extend_from_slice(br#""0x"#);
+                    Self::push_hex_lower(&mut buf, raw);
+                    buf.push(b'"');
+                }
+                buf.extend_from_slice(b"]}]}");
+            }
+            L1BuilderMethod::MevSendBundle => {
+                buf.extend_from_slice(
+                    br#"{"id":1,"jsonrpc":"2.0","method":"mev_sendBundle","params":[{"body":["#,
+                );
+                for (idx, raw) in ordered_raw_txs.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push(b',');
+                    }
+                    buf.extend_from_slice(br#"{"canRevert":false,"tx":"0x"#);
+                    Self::push_hex_lower(&mut buf, raw);
+                    buf.extend_from_slice(br#""}"#);
+                }
+                buf.extend_from_slice(br#"],"inclusion":{"block":"0x"#);
+                Self::push_u64_hex_lower(&mut buf, target_block_number);
+                buf.extend_from_slice(br#"","maxBlock":"0x"#);
+                Self::push_u64_hex_lower(&mut buf, target_block_number.saturating_add(1));
+                buf.extend_from_slice(br#""}"#);
+                if let Some(uuid) = replacement_uuid {
+                    buf.extend_from_slice(br#","replacementUuid":""#);
+                    let uuid_bytes = Self::format_replacement_uuid_bytes(uuid);
+                    buf.extend_from_slice(&uuid_bytes);
+                    buf.push(b'"');
+                }
+                buf.extend_from_slice(br#","version":"v0.1"}]}"#);
+            }
+        }
+        Bytes::from(buf)
+    }
+
+    /// Directly encodes the exact canonical `eth_cancelBundle` JSON-RPC request body into a single
+    /// pre-sized [`Bytes`] buffer without constructing an intermediate `serde_json::Value` DOM.
+    #[must_use]
+    pub fn build_l1_cancel_rpc_body_bytes(uuid: [u8; 16]) -> Bytes {
+        let mut buf = Vec::with_capacity(112);
+        buf.extend_from_slice(
+            br#"{"id":1,"jsonrpc":"2.0","method":"eth_cancelBundle","params":[{"replacementUuid":""#,
+        );
+        let uuid_bytes = Self::format_replacement_uuid_bytes(uuid);
+        buf.extend_from_slice(&uuid_bytes);
+        buf.extend_from_slice(br#""}]}"#);
+        Bytes::from(buf)
     }
 
     /// Builds the exact Ethereum L1 PBS JSON-RPC request body (`eth_sendBundle` or
@@ -5791,18 +6805,12 @@ impl GuardianBroadcaster {
             | BundleConditioningMode::L2SequencerPga => vec![exit_raw],
         };
 
-        let body = Self::build_l1_bundle_rpc_body(
+        let body_bytes = Self::build_l1_bundle_rpc_body_bytes(
             self.config.ethereum_bundle_method,
             &ordered_txs,
             target_block_number,
             replacement_uuid,
         );
-        let body_bytes = Self::serialize_json_rpc_body(&body).map_err(|detail| {
-            GuardianError::BuilderBroadcastFailed {
-                endpoint: "<pre-flight>".to_owned(),
-                detail,
-            }
-        })?;
         let flashbots_sig = self.compute_flashbots_signature(body_bytes.as_ref())?;
 
         // Fan out across all configured L1 builders concurrently using the shared pre-serialized
@@ -5865,36 +6873,40 @@ impl GuardianBroadcaster {
         &self,
         targets: &[BundleCancelTarget],
     ) -> Result<Vec<BundleCancelResult>, GuardianError> {
-        let refs: Vec<([u8; 16], &[Url])> = targets
+        let refs: Vec<([u8; 16], CancelTargetBuilders<'_>)> = targets
             .iter()
-            .map(|target| (target.replacement_uuid, target.builders.as_slice()))
+            .map(|target| {
+                (
+                    target.replacement_uuid,
+                    CancelTargetBuilders::Slice(target.builders.as_slice()),
+                )
+            })
             .collect();
         self.cancel_l1_bundle_refs(&refs).await
     }
 
     async fn cancel_l1_bundle_refs(
         &self,
-        targets: &[([u8; 16], &[Url])],
+        targets: &[([u8; 16], CancelTargetBuilders<'_>)],
     ) -> Result<Vec<BundleCancelResult>, GuardianError> {
         struct PreparedCancelRequest<'a> {
             uuid: [u8; 16],
-            uuid_str: String,
             body_bytes: Bytes,
             flashbots_sig: Option<String>,
-            builders: &'a [Url],
+            builders: CancelTargetBuilders<'a>,
         }
 
         if targets.is_empty() {
             return Ok(Vec::new());
         }
         // Fail closed if any UUID lacks target builder endpoints (`C2-13`).
-        for (uuid, builders) in targets {
+        for &(uuid, builders) in targets {
             if builders.is_empty() {
                 return Err(GuardianError::BuilderBroadcastFailed {
                     endpoint: "<none>".to_owned(),
                     detail: format!(
                         "cannot cancel L1 bundle {}: no Ethereum L1 builder URLs configured",
-                        Self::format_replacement_uuid(*uuid)
+                        Self::format_replacement_uuid(uuid)
                     ),
                 });
             }
@@ -5904,24 +6916,11 @@ impl GuardianBroadcaster {
         let mut prepared: Vec<PreparedCancelRequest<'_>> = Vec::with_capacity(targets.len());
         let mut total_calls: usize = 0;
         for &(uuid, builders) in targets {
-            let uuid_str = Self::format_replacement_uuid(uuid);
-            let body = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1u64,
-                "method": "eth_cancelBundle",
-                "params": [{ "replacementUuid": uuid_str }]
-            });
-            let body_bytes = Self::serialize_json_rpc_body(&body).map_err(|detail| {
-                GuardianError::BuilderBroadcastFailed {
-                    endpoint: "<pre-flight>".to_owned(),
-                    detail,
-                }
-            })?;
+            let body_bytes = Self::build_l1_cancel_rpc_body_bytes(uuid);
             let flashbots_sig = self.compute_flashbots_signature(body_bytes.as_ref())?;
             total_calls = total_calls.saturating_add(builders.len());
             prepared.push(PreparedCancelRequest {
                 uuid,
-                uuid_str,
                 body_bytes,
                 flashbots_sig,
                 builders,
@@ -5930,12 +6929,14 @@ impl GuardianBroadcaster {
 
         let mut tasks = Vec::with_capacity(total_calls);
         for req in &prepared {
-            for builder_url in req.builders {
-                tasks.push(self.post_json_rpc_bytes(
-                    builder_url,
-                    Bytes::clone(&req.body_bytes),
-                    req.flashbots_sig.as_deref(),
-                ));
+            for pos in 0..req.builders.len() {
+                if let Some(builder_url) = req.builders.url_at(pos) {
+                    tasks.push(self.post_json_rpc_bytes(
+                        builder_url,
+                        Bytes::clone(&req.body_bytes),
+                        req.flashbots_sig.as_deref(),
+                    ));
+                }
             }
         }
         let outcomes = join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await;
@@ -5945,7 +6946,10 @@ impl GuardianBroadcaster {
         for req in &prepared {
             let mut acknowledged_builders = Vec::new();
             let mut failed_builders = Vec::new();
-            for builder_url in req.builders {
+            for pos in 0..req.builders.len() {
+                let Some(builder_url) = req.builders.url_at(pos) else {
+                    continue;
+                };
                 let outcome = outcomes_iter.next().unwrap_or_else(|| {
                     Err(RpcPostError::Ambiguous(
                         "missing builder cancel response".to_owned(),
@@ -5957,9 +6961,10 @@ impl GuardianBroadcaster {
                     }
                     Err(err) => {
                         let detail = err.into_detail();
+                        let uuid_str = Self::format_replacement_uuid(req.uuid);
                         tracing::warn!(
                             endpoint = %builder_url,
-                            replacement_uuid = %req.uuid_str,
+                            replacement_uuid = %uuid_str,
                             error = %detail,
                             "Ethereum L1 builder eth_cancelBundle failed"
                         );
@@ -5990,8 +6995,9 @@ impl GuardianBroadcaster {
         if uuids.is_empty() {
             return Ok(0);
         }
-        let builders = self.config.ethereum_builders.as_slice();
-        let refs: Vec<([u8; 16], &[Url])> = uuids.iter().map(|&uuid| (uuid, builders)).collect();
+        let builders = CancelTargetBuilders::Slice(self.config.ethereum_builders.as_slice());
+        let refs: Vec<([u8; 16], CancelTargetBuilders<'_>)> =
+            uuids.iter().map(|&uuid| (uuid, builders)).collect();
         let results = self.cancel_l1_bundle_refs(&refs).await?;
         for res in &results {
             if let Some((endpoint, detail)) = res.failed_builders.first() {
@@ -6045,15 +7051,7 @@ impl GuardianBroadcaster {
                 detail: format!("no sequencer/local RPC URL configured for {chain}"),
             });
         };
-        let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1u64,
-            "method": "eth_sendRawTransaction",
-            "params": [raw_hex]
-        });
-        let body_bytes = Self::serialize_json_rpc_body(&body)
-            .map_err(|detail| GuardianError::SequencerBroadcastFailed { chain, detail })?;
+        let body_bytes = Self::build_l2_single_raw_tx_body(raw_eip2718);
         let result = self
             .post_json_rpc_bytes(rpc_url, body_bytes, None)
             .await
@@ -6241,20 +7239,36 @@ impl GuardianBroadcaster {
         }
     }
 
-    fn push_u64_ascii(buf: &mut Vec<u8>, mut value: u64) {
+    fn push_u64_ascii(buf: &mut Vec<u8>, value: u64) {
+        push_u64_dec(buf, value);
+    }
+
+    fn push_hex_lower(buf: &mut Vec<u8>, bytes: &[u8]) {
+        let mut chunk_buf = [0u8; 256];
+        for chunk in bytes.chunks(128) {
+            let encoded_len = chunk.len().saturating_mul(2);
+            if let Some(dst) = chunk_buf.get_mut(..encoded_len)
+                && hex::encode_to_slice(chunk, dst).is_ok()
+            {
+                buf.extend_from_slice(dst);
+            }
+        }
+    }
+
+    fn push_u64_hex_lower(buf: &mut Vec<u8>, mut value: u64) {
         if value == 0 {
             buf.push(b'0');
             return;
         }
-        let mut digits = [0u8; 20];
+        let mut digits = [0u8; 16];
         let mut written: usize = 0;
         for slot in digits.iter_mut().rev() {
             if value == 0 {
                 break;
             }
-            let rem = value % 10;
-            value /= 10;
-            *slot = b'0'.saturating_add(u8::try_from(rem).unwrap_or(0));
+            let nibble = u8::try_from(value & 0x0f).unwrap_or(0);
+            value >>= 4;
+            *slot = Self::hex_nibble_lower(nibble);
             written = written.saturating_add(1);
         }
         let start = digits.len().saturating_sub(written);
@@ -6269,11 +7283,15 @@ impl GuardianBroadcaster {
         buf.extend_from_slice(
             br#","jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x"#,
         );
-        for &byte in raw_eip2718 {
-            buf.push(Self::hex_nibble_lower(byte >> 4));
-            buf.push(Self::hex_nibble_lower(byte));
-        }
+        Self::push_hex_lower(buf, raw_eip2718);
         buf.extend_from_slice(br#""]}"#);
+    }
+
+    fn build_l2_single_raw_tx_body(raw_eip2718: &[u8]) -> Bytes {
+        let capacity = 84usize.saturating_add(raw_eip2718.len().saturating_mul(2));
+        let mut buf = Vec::with_capacity(capacity);
+        Self::encode_l2_batch_entry(&mut buf, 1, raw_eip2718);
+        Bytes::from(buf)
     }
 
     fn build_l2_batch_body(chunk: &[(B256, &[u8])]) -> Bytes {
@@ -6334,50 +7352,10 @@ impl GuardianBroadcaster {
         if !status.is_success() {
             return fail_all(&format!("HTTP {status}: {text}"));
         }
-        let parsed: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(val) => val,
-            Err(err) => return fail_all(&format!("invalid JSON-RPC batch response: {err}")),
-        };
-        let Some(resp_items) = parsed.as_array() else {
-            if let Some(rpc_err) = parsed.get("error")
-                && !rpc_err.is_null()
-            {
-                return fail_all(&format!("JSON-RPC batch error: {rpc_err}"));
-            }
-            return fail_all(&format!(
-                "expected JSON-RPC batch array response, received: {parsed}"
-            ));
-        };
-
-        let mut by_id: BTreeMap<u64, Result<&serde_json::Value, ()>> = BTreeMap::new();
-        for item in resp_items {
-            if let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) {
-                by_id
-                    .entry(id)
-                    .and_modify(|slot| *slot = Err(()))
-                    .or_insert(Ok(item));
-            }
-        }
-
-        let mut outcomes = Vec::with_capacity(chunk.len());
-        for (idx, &(expected_tx_hash, _raw)) in chunk.iter().enumerate() {
-            let expected_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
-            let outcome = match by_id.get(&expected_id) {
-                None => Err(GuardianError::SequencerBroadcastFailed {
-                    chain,
-                    detail: format!("missing JSON-RPC batch response for id {expected_id}"),
-                }),
-                Some(Err(())) => Err(GuardianError::SequencerBroadcastFailed {
-                    chain,
-                    detail: format!("duplicate JSON-RPC batch response for id {expected_id}"),
-                }),
-                Some(Ok(resp_obj)) => parse_l2_send_raw_response(chain, expected_tx_hash, resp_obj),
-            };
-            outcomes.push(outcome);
-        }
-        outcomes
+        parse_l2_cancel_batch_response(chain, chunk, &text)
     }
 
+    #[cfg(test)]
     fn serialize_json_rpc_body(body: &serde_json::Value) -> Result<Bytes, String> {
         serde_json::to_vec(body)
             .map(Bytes::from)
@@ -6391,19 +7369,25 @@ impl GuardianBroadcaster {
         let Some(signer) = self.flashbots_signer.as_ref() else {
             return Ok(None);
         };
-        let body_hash_hex = format!("0x{}", hex::encode(keccak256(body_bytes)));
-        let eip191_digest = eip191_hash_message(body_hash_hex.as_bytes());
+        let digest = keccak256(body_bytes);
+        let mut body_hash_hex = [0u8; 66];
+        if let Some(prefix) = body_hash_hex.get_mut(0..2) {
+            prefix.copy_from_slice(b"0x");
+        }
+        if let Some(dst) = body_hash_hex.get_mut(2..66) {
+            let _ = hex::encode_to_slice(digest.as_slice(), dst);
+        }
+        let eip191_digest = eip191_hash_message(body_hash_hex);
         let sig = signer.sign_prehash(&eip191_digest).map_err(|err| {
             GuardianError::BuilderBroadcastFailed {
                 endpoint: "<flashbots-auth>".to_owned(),
                 detail: format!("failed signing X-Flashbots-Signature: {err}"),
             }
         })?;
-        Ok(Some(format!(
-            "{}:0x{}",
-            signer.address(),
-            hex::encode(sig.as_bytes())
-        )))
+        let mut sig_hex = [0u8; 130];
+        let _ = hex::encode_to_slice(sig.as_bytes(), &mut sig_hex);
+        let sig_hex_str = std::str::from_utf8(&sig_hex).unwrap_or("");
+        Ok(Some(format!("{}:0x{sig_hex_str}", signer.address())))
     }
 
     async fn post_json_rpc_bytes(
@@ -6802,7 +7786,7 @@ enum PreparedCancelTask {
         chain: Chain,
         orphaned_block_hash: B256,
         reorg_epoch: u64,
-        targets: Vec<BundleCancelTarget>,
+        plan: PreparedL1CancelPlan,
     },
     L2Replacements {
         journal: Arc<ExecutionJournal>,
@@ -6997,9 +7981,7 @@ fn apply_l1_bundle_partial_failure(
             .remove(&uuid)
             .map_err(|e| GuardianError::Storage(format!("remove active bundle failed: {e}")))?
         {
-            let rec: ActiveBundleRecord = serde_json::from_slice(removed.value()).map_err(|e| {
-                GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-            })?;
+            let rec = decode_active_bundle_record(removed.value())?;
             let idx_key =
                 encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
             let _ = by_block.remove(&idx_key).map_err(|e| {
@@ -7014,10 +7996,7 @@ fn apply_l1_bundle_partial_failure(
             .get(&uuid)
             .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
         {
-            let mut prev: ActiveBundleRecord =
-                serde_json::from_slice(existing.value()).map_err(|e| {
-                    GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-                })?;
+            let mut prev = decode_active_bundle_record(existing.value())?;
             let prev_key =
                 encode_bundle_block_key(prev.chain, prev.pinned_block_hash, prev.replacement_uuid);
             prev.outstanding_builders = remaining_builders;
@@ -7038,8 +8017,7 @@ fn apply_l1_bundle_partial_failure(
         }
     };
 
-    let encoded = serde_json::to_vec(&updated)
-        .map_err(|e| GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}")))?;
+    let encoded = encode_active_bundle_record(&updated);
     let new_idx_key = encode_bundle_block_key(
         updated.chain,
         updated.pinned_block_hash,
@@ -7100,10 +8078,7 @@ fn reconcile_l1_bundle_cancellations_atomic(
                 if let Some(removed) = table.remove(&res.replacement_uuid).map_err(|e| {
                     GuardianError::Storage(format!("remove active bundle failed: {e}"))
                 })? {
-                    let rec: ActiveBundleRecord =
-                        serde_json::from_slice(removed.value()).map_err(|e| {
-                            GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-                        })?;
+                    let rec = decode_active_bundle_record(removed.value())?;
                     let idx_key = encode_bundle_block_key(
                         rec.chain,
                         rec.pinned_block_hash,
@@ -7170,9 +8145,9 @@ async fn execute_prepared_cancel(
             chain,
             orphaned_block_hash,
             reorg_epoch,
-            targets,
+            plan,
         } => {
-            if targets.is_empty() {
+            if plan.targets.is_empty() {
                 return Ok(ProtectionIntentAck {
                     intent_seq,
                     chain_id,
@@ -7184,7 +8159,23 @@ async fn execute_prepared_cancel(
                     ),
                 });
             }
-            let results = broadcaster.cancel_l1_bundle_targets(&targets).await?;
+            let configured = broadcaster.config().ethereum_builders.as_slice();
+            let refs: Vec<([u8; 16], CancelTargetBuilders<'_>)> = plan
+                .targets
+                .iter()
+                .map(|(uuid, builders)| {
+                    let target_urls = match builders {
+                        L1CancelBuilders::Configured => CancelTargetBuilders::Slice(configured),
+                        L1CancelBuilders::Indexed(indices) => CancelTargetBuilders::Indexed {
+                            configured,
+                            extra: plan.extra_urls.as_slice(),
+                            indices: indices.as_ref(),
+                        },
+                    };
+                    (*uuid, target_urls)
+                })
+                .collect();
+            let results = broadcaster.cancel_l1_bundle_refs(&refs).await?;
             let (fully_cancelled, first_failure) = reconcile_l1_bundle_cancellations_atomic(
                 &journal,
                 chain,
@@ -8453,61 +9444,13 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
 
         let orphaned_block = cancel.orphaned_block_hash.to_b256();
         if chain == Chain::EthereumMainnet {
-            let persisted_uuids =
-                collect_active_bundles_for_block(&self.journal, chain, orphaned_block)?;
-            let mut all_uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
-            for &uuid in &cancel.replacement_uuids {
-                all_uuids.insert(uuid);
-            }
-            for uuid in persisted_uuids {
-                all_uuids.insert(uuid);
-            }
-
-            let mut targets = Vec::with_capacity(all_uuids.len());
-            for uuid in all_uuids {
-                let record = load_active_bundle_record(&self.journal, &uuid)?;
-                let builders: Vec<Url> = if let Some(rec) = record
-                    && !rec.outstanding_builders.is_empty()
-                {
-                    let mut parsed = Vec::with_capacity(rec.outstanding_builders.len());
-                    for url_str in &rec.outstanding_builders {
-                        let url = Url::parse(url_str).map_err(|err| {
-                            GuardianError::Storage(format!(
-                                "invalid persisted builder URL `{url_str}` in ActiveBundleRecord: {err}"
-                            ))
-                        })?;
-                        parsed.push(url);
-                    }
-                    parsed
-                } else {
-                    let mut configured =
-                        Vec::with_capacity(self.broadcaster.config().ethereum_builders.len());
-                    for url in &self.broadcaster.config().ethereum_builders {
-                        let parsed = Url::parse(url.as_str()).map_err(|err| {
-                            GuardianError::BuilderBroadcastFailed {
-                                endpoint: url.as_str().to_owned(),
-                                detail: format!("invalid configured builder URL: {err}"),
-                            }
-                        })?;
-                        configured.push(parsed);
-                    }
-                    configured
-                };
-                // `C2-13`: Fail closed if there are active UUIDs to cancel but zero builder URLs.
-                if builders.is_empty() {
-                    return Err(GuardianError::BuilderBroadcastFailed {
-                        endpoint: "<none>".to_owned(),
-                        detail: format!(
-                            "cannot cancel L1 bundle {}: no Ethereum L1 builder URLs configured",
-                            GuardianBroadcaster::format_replacement_uuid(uuid)
-                        ),
-                    });
-                }
-                targets.push(BundleCancelTarget {
-                    replacement_uuid: uuid,
-                    builders,
-                });
-            }
+            let plan = resolve_l1_cancel_targets(
+                &self.journal,
+                chain,
+                orphaned_block,
+                &cancel.replacement_uuids,
+                &self.broadcaster.config().ethereum_builders,
+            )?;
 
             return Ok(PreparedCancelTask::L1Bundles {
                 journal: Arc::clone(&self.journal),
@@ -8517,7 +9460,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                 chain,
                 orphaned_block_hash: orphaned_block,
                 reorg_epoch: cancel.reorg_epoch,
-                targets,
+                plan,
             });
         }
 
@@ -9294,6 +10237,7 @@ fn write_unsigned_export_file(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -9308,6 +10252,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::signer::{LocalPrivateKeySigner, TxFees, sign_eoa_executable};
@@ -10017,8 +10962,57 @@ mod tests {
         Reject,
     }
 
-    async fn spawn_delayed_builder(
-        delay_ms: u64,
+    struct MockBuilderBarrier {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        target: AtomicUsize,
+        notify: Notify,
+    }
+
+    impl MockBuilderBarrier {
+        fn new(target: usize) -> Self {
+            Self {
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                target: AtomicUsize::new(target),
+                notify: Notify::new(),
+            }
+        }
+
+        fn reset(&self, target: usize) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.target.store(target, Ordering::SeqCst);
+        }
+
+        fn max_seen(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+
+        async fn arrive_and_wait(&self, timeout: Duration) {
+            let cur = self
+                .in_flight
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            let prev_max = self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            let target = self.target.load(Ordering::SeqCst);
+            if target > 0 {
+                if prev_max.max(cur) >= target {
+                    self.notify.notify_waiters();
+                } else {
+                    let mut notified = pin!(self.notify.notified());
+                    notified.as_mut().enable();
+                    if self.max_in_flight.load(Ordering::SeqCst) < target {
+                        let _ = tokio::time::timeout(timeout, notified).await;
+                    }
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_mock_builder(
+        barrier: Option<Arc<MockBuilderBarrier>>,
         behavior: MockBuilderBehavior,
     ) -> (Url, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -10030,7 +11024,9 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = sock.set_nodelay(true);
                 let cap = Arc::clone(&cap_clone);
+                let barrier = barrier.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65_536];
                     let Ok(n) = sock.read(&mut buf).await else {
@@ -10048,8 +11044,8 @@ mod tests {
                         })
                         .unwrap_or_default();
                     cap.lock().await.push((sig_hdr, body.to_owned()));
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(gate) = barrier {
+                        gate.arrive_and_wait(Duration::from_millis(500)).await;
                     }
                     let resp_body = match behavior {
                         MockBuilderBehavior::Reject => {
@@ -10077,9 +11073,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_l1_bundle_submit_and_cancel_fan_out_in_parallel_with_single_flashbots_sig()
     {
-        let (url_a, cap_a) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
-        let (url_b, cap_b) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
-        let (url_c, cap_c) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
+        let barrier = Arc::new(MockBuilderBarrier::new(3));
+        let (url_a, cap_a) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
+        let (url_b, cap_b) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
+        let (url_c, cap_c) =
+            spawn_mock_builder(Some(Arc::clone(&barrier)), MockBuilderBehavior::Accept).await;
 
         let auth_signer = LocalPrivateKeySigner::random_ephemeral().expect("auth signer");
         let auth_addr = auth_signer.address();
@@ -10120,8 +11120,13 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_millis();
         assert_eq!(outcome.accepted_endpoints, 3, "all 3 builders accepted");
         assert!(
+            barrier.max_seen() >= 3,
+            "all 3 builders must overlap concurrently, saw max_in_flight={}",
+            barrier.max_seen()
+        );
+        assert!(
             elapsed_ms < 450,
-            "3x180ms builders must fan out concurrently (<450ms), took {elapsed_ms}ms"
+            "3 builders must fan out concurrently (<450ms), took {elapsed_ms}ms"
         );
 
         // All 3 builders received the exact same pre-serialized body AND identical valid
@@ -10158,7 +11163,8 @@ mod tests {
         drop(b_reqs);
         drop(c_reqs);
 
-        // Concurrent cancellation across 2 UUIDs x 3 builders = 6 calls in ~180ms (NOT 1080ms!).
+        // Concurrent cancellation across 2 UUIDs x 3 builders = 6 calls overlapping in parallel.
+        barrier.reset(6);
         let t1 = Instant::now();
         let cancelled = broadcaster
             .cancel_l1_bundles(&[uuid, [0x43u8; 16]])
@@ -10167,8 +11173,13 @@ mod tests {
         let cancel_ms = t1.elapsed().as_millis();
         assert_eq!(cancelled, 2, "both UUIDs cancelled");
         assert!(
+            barrier.max_seen() >= 6,
+            "all 6 builder cancel requests must overlap concurrently, saw max_in_flight={}",
+            barrier.max_seen()
+        );
+        assert!(
             cancel_ms < 500,
-            "2x3x180ms cancels must fan out concurrently (<500ms), took {cancel_ms}ms"
+            "2x3 cancels must fan out concurrently (<500ms), took {cancel_ms}ms"
         );
     }
 
@@ -10188,8 +11199,8 @@ mod tests {
         )
         .expect("sign");
 
-        let (rej_a, _cap_ra) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
-        let (rej_b, _cap_rb) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
+        let (rej_a, _cap_ra) = spawn_mock_builder(None, MockBuilderBehavior::Reject).await;
+        let (rej_b, _cap_rb) = spawn_mock_builder(None, MockBuilderBehavior::Reject).await;
         let rej_b_str = rej_b.as_str().to_owned();
         let failing = GuardianBroadcaster::new(GuardianBroadcasterConfig {
             ethereum_builders: vec![rej_a, rej_b],
@@ -10227,8 +11238,9 @@ mod tests {
                 async move {
                     let cur = active_ref.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                     max_ref.fetch_max(cur, Ordering::SeqCst);
-                    let delay = u64::try_from(10usize.saturating_sub(idx)).unwrap_or(1);
-                    tokio::time::sleep(Duration::from_millis(delay.saturating_mul(5))).await;
+                    for _ in 0..10usize.saturating_sub(idx) {
+                        tokio::task::yield_now().await;
+                    }
                     active_ref.fetch_sub(1, Ordering::SeqCst);
                     idx.saturating_mul(10)
                 }
@@ -10240,9 +11252,10 @@ mod tests {
             vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90],
             "results must match exact input order regardless of completion order"
         );
-        assert!(
-            max_seen.load(Ordering::SeqCst) <= 3,
-            "concurrency must stay <= max_in_flight (3)"
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            3,
+            "concurrency must reach and stay bounded by max_in_flight (3)"
         );
     }
 
@@ -10579,5 +11592,628 @@ mod tests {
                 && cache.verified_codehashes.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
                 && cache.verified_view_targets.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
         );
+    }
+
+    #[test]
+    fn direct_l1_bundle_and_cancel_rpc_bodies_match_dom_serialization_byte_for_byte() {
+        let empty: Vec<u8> = Vec::new();
+        let small = vec![0x00u8, 0x0f, 0xf0, 0xff, 0x12, 0xab];
+        let multi_chunk: Vec<u8> = (0u16..317u16)
+            .map(|i| u8::try_from(i & 0xff).unwrap_or(0))
+            .collect();
+        let long_tx: Vec<u8> = (0u16..1_029u16)
+            .map(|i| u8::try_from((i.wrapping_mul(37)) & 0xff).unwrap_or(0))
+            .collect();
+        let tx_sets: Vec<Vec<&[u8]>> = vec![
+            vec![],
+            vec![empty.as_slice()],
+            vec![small.as_slice()],
+            vec![multi_chunk.as_slice(), long_tx.as_slice()],
+            vec![small.as_slice(), multi_chunk.as_slice(), long_tx.as_slice()],
+        ];
+        let blocks = [0u64, 1, 0xf, 0x10, 21_500_000, u64::MAX - 1, u64::MAX];
+        let uuids = [
+            None,
+            Some([0x00u8; 16]),
+            Some([0xffu8; 16]),
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+                0x32, 0x10,
+            ]),
+        ];
+
+        for method in [
+            L1BuilderMethod::EthSendBundle,
+            L1BuilderMethod::MevSendBundle,
+        ] {
+            for txs in &tx_sets {
+                for &block in &blocks {
+                    for &uuid in &uuids {
+                        let dom =
+                            GuardianBroadcaster::build_l1_bundle_rpc_body(method, txs, block, uuid);
+                        let dom_bytes = GuardianBroadcaster::serialize_json_rpc_body(&dom)
+                            .expect("DOM serialize");
+                        let direct_bytes = GuardianBroadcaster::build_l1_bundle_rpc_body_bytes(
+                            method, txs, block, uuid,
+                        );
+                        assert_eq!(
+                            direct_bytes.as_ref(),
+                            dom_bytes.as_ref(),
+                            "byte mismatch for method={method:?}, n_txs={}, block={block}, uuid={uuid:?}",
+                            txs.len()
+                        );
+                    }
+                }
+            }
+        }
+
+        for uuid in uuids.into_iter().flatten() {
+            let expected_uuid = {
+                let h = hex::encode(uuid);
+                format!(
+                    "{}-{}-{}-{}-{}",
+                    &h[0..8],
+                    &h[8..12],
+                    &h[12..16],
+                    &h[16..20],
+                    &h[20..32]
+                )
+            };
+            assert_eq!(
+                GuardianBroadcaster::format_replacement_uuid(uuid),
+                expected_uuid
+            );
+            let dom_cancel = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1u64,
+                "method": "eth_cancelBundle",
+                "params": [{ "replacementUuid": expected_uuid }]
+            });
+            let dom_cancel_bytes = GuardianBroadcaster::serialize_json_rpc_body(&dom_cancel)
+                .expect("DOM cancel serialize");
+            let direct_cancel = GuardianBroadcaster::build_l1_cancel_rpc_body_bytes(uuid);
+            assert_eq!(direct_cancel.as_ref(), dom_cancel_bytes.as_ref());
+        }
+
+        for raw in [
+            empty.as_slice(),
+            small.as_slice(),
+            multi_chunk.as_slice(),
+            long_tx.as_slice(),
+        ] {
+            let dom_l2 = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1u64,
+                "method": "eth_sendRawTransaction",
+                "params": [format!("0x{}", hex::encode(raw))]
+            });
+            let dom_l2_bytes =
+                GuardianBroadcaster::serialize_json_rpc_body(&dom_l2).expect("DOM L2 serialize");
+            let direct_l2 = GuardianBroadcaster::build_l2_single_raw_tx_body(raw);
+            assert_eq!(direct_l2.as_ref(), dom_l2_bytes.as_ref());
+        }
+    }
+
+    #[test]
+    fn flashbots_signature_matches_reference_eip191_format_byte_for_byte() {
+        let mut raw_key = [0x42u8; 32];
+        let local =
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut raw_key).expect("valid test key");
+        let signer = ExecutionSigner::LocalPrivateKey(local);
+        let signer_addr = signer.address();
+        let mut ref_raw = [0x42u8; 32];
+        let ref_local =
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut ref_raw).expect("valid ref key");
+        let ref_signer = ExecutionSigner::LocalPrivateKey(ref_local);
+
+        let broadcaster = GuardianBroadcaster::new(GuardianBroadcasterConfig::default())
+            .expect("broadcaster")
+            .with_flashbots_signer(signer);
+        let payload = br#"{"id":1,"jsonrpc":"2.0","method":"eth_cancelBundle","params":[{"replacementUuid":"01234567-89ab-cdef-fedc-ba9876543210"}]}"#;
+        let got = broadcaster
+            .compute_flashbots_signature(payload)
+            .expect("sig ok")
+            .expect("signer attached");
+
+        let ref_body_hash_hex = format!("0x{}", hex::encode(keccak256(payload)));
+        let ref_eip191 = eip191_hash_message(ref_body_hash_hex.as_bytes());
+        let ref_sig = ref_signer.sign_prehash(&ref_eip191).expect("ref sign");
+        let expected = format!("{signer_addr}:0x{}", hex::encode(ref_sig.as_bytes()));
+        assert_eq!(got, expected);
+    }
+
+    fn persist_test_l1_bundle(
+        journal: &ExecutionJournal,
+        blk: B256,
+        uuid: [u8; 16],
+        seq: u64,
+        builders: Vec<String>,
+    ) {
+        persist_active_bundle(
+            journal,
+            &ActiveBundleRecord {
+                replacement_uuid: uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(0xaa),
+                executable_id: ExecutableId(B256::repeat_byte(0xbb)),
+                intent_seq: seq,
+                outstanding_builders: builders,
+            },
+        )
+        .expect("persist bundle");
+    }
+
+    fn plan_target_urls(
+        plan: &PreparedL1CancelPlan,
+        cfg_urls: &[Url],
+        builders: &L1CancelBuilders,
+    ) -> Vec<Url> {
+        let view = match builders {
+            L1CancelBuilders::Configured => CancelTargetBuilders::Slice(cfg_urls),
+            L1CancelBuilders::Indexed(indices) => CancelTargetBuilders::Indexed {
+                configured: cfg_urls,
+                extra: plan.extra_urls.as_slice(),
+                indices: indices.as_ref(),
+            },
+        };
+        (0..view.len())
+            .filter_map(|i| view.url_at(i).cloned())
+            .collect()
+    }
+
+    #[test]
+    fn resolve_l1_cancel_targets_handles_dedup_subset_cache_and_escaped_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("journal.redb")).expect("journal");
+        let _ = init_guardian_tables(&journal).expect("init tables");
+
+        let blk = b256!("1111111111111111111111111111111111111111111111111111111111111111");
+        let cfg_urls = vec![
+            Url::parse("https://b1.example.invalid/rpc").expect("u1"),
+            Url::parse("https://b2.example.invalid/rpc").expect("u2"),
+            Url::parse("https://b3.example.invalid/rpc").expect("u3"),
+        ];
+        let (u_explicit_only, u_cfg_match, u_subset_a, u_subset_b, u_non_canonical, u_escaped) = (
+            [0x05u8; 16],
+            [0x10u8; 16],
+            [0x20u8; 16],
+            [0x21u8; 16],
+            [0x30u8; 16],
+            [0x40u8; 16],
+        );
+
+        persist_test_l1_bundle(
+            &journal,
+            blk,
+            u_cfg_match,
+            1,
+            cfg_urls.iter().map(|u| u.as_str().to_owned()).collect(),
+        );
+        let custom_subset = vec![
+            "https://b2.example.invalid/rpc".to_owned(),
+            "https://custom-relay.example.invalid/rpc".to_owned(),
+        ];
+        persist_test_l1_bundle(&journal, blk, u_subset_a, 2, custom_subset.clone());
+        persist_test_l1_bundle(&journal, blk, u_subset_b, 3, custom_subset);
+        persist_test_l1_bundle(
+            &journal,
+            blk,
+            u_non_canonical,
+            4,
+            vec!["https://B1.EXAMPLE.INVALID:443/rpc".to_owned()],
+        );
+        {
+            let mut w = journal.database().begin_write().expect("w");
+            w.set_durability(Durability::Immediate).expect("dur");
+            {
+                let mut t = w.open_table(GUARDIAN_BUNDLES_TABLE).expect("t");
+                let mut idx = w.open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE).expect("idx");
+                let escaped_json = br#"{"replacement_uuid":[64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64],"chain":"mainnet","pinned_block_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","tx_hash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_id":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","intent_seq":5,"outstanding_builders":["https:\/\/escaped.example.invalid\/rpc"]}"#;
+                let _ = t.insert(&u_escaped, escaped_json.as_slice()).expect("ins");
+                let k = encode_bundle_block_key(Chain::EthereumMainnet, blk, u_escaped);
+                let _ = idx.insert(&k, ()).expect("ins idx");
+            }
+            w.commit().expect("commit");
+        }
+
+        let explicit = [u_cfg_match, u_explicit_only, u_explicit_only];
+        let plan =
+            resolve_l1_cancel_targets(&journal, Chain::EthereumMainnet, blk, &explicit, &cfg_urls)
+                .expect("resolve ok");
+        assert_eq!(plan.targets.len(), 6);
+        let r0 = plan.targets.first().expect("r0");
+        let r1 = plan.targets.get(1).expect("r1");
+        let r2 = plan.targets.get(2).expect("r2");
+        let r3 = plan.targets.get(3).expect("r3");
+        let r4 = plan.targets.get(4).expect("r4");
+        let r5 = plan.targets.get(5).expect("r5");
+        assert_eq!(
+            [r0.0, r1.0, r2.0, r3.0, r4.0, r5.0],
+            [
+                u_explicit_only,
+                u_cfg_match,
+                u_subset_a,
+                u_subset_b,
+                u_non_canonical,
+                u_escaped,
+            ]
+        );
+        assert!(matches!(r0.1, L1CancelBuilders::Configured));
+        assert!(matches!(r1.1, L1CancelBuilders::Configured));
+        if let (L1CancelBuilders::Indexed(a), L1CancelBuilders::Indexed(b)) = (&r2.1, &r3.1) {
+            assert!(Arc::ptr_eq(a, b));
+        } else {
+            assert!(matches!(r2.1, L1CancelBuilders::Indexed(_)));
+            assert!(matches!(r3.1, L1CancelBuilders::Indexed(_)));
+        }
+        assert_eq!(plan_target_urls(&plan, &cfg_urls, &r1.1), cfg_urls);
+        assert_eq!(
+            plan_target_urls(&plan, &cfg_urls, &r2.1),
+            vec![
+                Url::parse("https://b2.example.invalid/rpc").expect("u"),
+                Url::parse("https://custom-relay.example.invalid/rpc").expect("u"),
+            ]
+        );
+        assert_eq!(
+            plan_target_urls(&plan, &cfg_urls, &r4.1),
+            vec![Url::parse("https://b1.example.invalid/rpc").expect("u")]
+        );
+        assert_eq!(
+            plan_target_urls(&plan, &cfg_urls, &r5.1),
+            vec![Url::parse("https://escaped.example.invalid/rpc").expect("u")]
+        );
+    }
+
+    #[test]
+    fn resolve_l1_cancel_targets_fails_closed_on_empty_builders_bad_url_and_corrupt_schema() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("journal.redb")).expect("journal");
+        let _ = init_guardian_tables(&journal).expect("init tables");
+
+        let blk = b256!("1111111111111111111111111111111111111111111111111111111111111111");
+        let cfg_urls = vec![Url::parse("https://b1.example.invalid/rpc").expect("u1")];
+        let u_explicit_only = [0x05u8; 16];
+
+        // Fail closed when configured_builders is empty and explicit UUID has no record (`C2-13`).
+        let empty_cfg_err = resolve_l1_cancel_targets(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            &[u_explicit_only],
+            &[],
+        )
+        .expect_err("must fail closed with zero builders");
+        assert!(matches!(
+            empty_cfg_err,
+            GuardianError::BuilderBroadcastFailed { .. }
+        ));
+
+        // Fail closed on invalid persisted URL.
+        let u_bad_url = [0x90u8; 16];
+        persist_active_bundle(
+            &journal,
+            &ActiveBundleRecord {
+                replacement_uuid: u_bad_url,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(0xaa),
+                executable_id: ExecutableId(B256::repeat_byte(0xbb)),
+                intent_seq: 6,
+                outstanding_builders: vec![":::not-a-valid-url".to_owned()],
+            },
+        )
+        .expect("persist bad url");
+        let bad_url_err =
+            resolve_l1_cancel_targets(&journal, Chain::EthereumMainnet, blk, &[], &cfg_urls)
+                .expect_err("invalid persisted URL must fail closed");
+        assert!(matches!(bad_url_err, GuardianError::Storage(_)));
+
+        // Remove bad_url, verify legacy row omitting `outstanding_builders` defaults cleanly to
+        // configured builders, and then verify corrupt non-builder field (`tx_hash`) fails closed!
+        remove_active_bundles(&journal, &[u_bad_url]).expect("remove bad_url");
+        let u_legacy = [0x92u8; 16];
+        {
+            let mut w = journal.database().begin_write().expect("w");
+            w.set_durability(Durability::Immediate).expect("dur");
+            {
+                let mut t = w.open_table(GUARDIAN_BUNDLES_TABLE).expect("t");
+                let mut idx = w.open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE).expect("idx");
+                let legacy_json = br#"{"replacement_uuid":[146,146,146,146,146,146,146,146,146,146,146,146,146,146,146,146],"chain":"mainnet","pinned_block_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","tx_hash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_id":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","intent_seq":8}"#;
+                let _ = t
+                    .insert(&u_legacy, legacy_json.as_slice())
+                    .expect("ins legacy");
+                let k = encode_bundle_block_key(Chain::EthereumMainnet, blk, u_legacy);
+                let _ = idx.insert(&k, ()).expect("ins legacy idx");
+            }
+            w.commit().expect("commit");
+        }
+        let legacy_resolved =
+            resolve_l1_cancel_targets(&journal, Chain::EthereumMainnet, blk, &[], &cfg_urls)
+                .expect("legacy row without outstanding_builders must default to configured");
+        assert_eq!(legacy_resolved.targets.len(), 1);
+        assert!(matches!(
+            legacy_resolved.targets.first().expect("row").1,
+            L1CancelBuilders::Configured
+        ));
+
+        let u_corrupt = [0x91u8; 16];
+        {
+            let mut w = journal.database().begin_write().expect("w");
+            w.set_durability(Durability::Immediate).expect("dur");
+            {
+                let mut t = w.open_table(GUARDIAN_BUNDLES_TABLE).expect("t");
+                let mut idx = w.open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE).expect("idx");
+                let corrupt_json = br#"{"replacement_uuid":[145,145,145,145,145,145,145,145,145,145,145,145,145,145,145,145],"chain":"mainnet","pinned_block_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","tx_hash":"not-hex","executable_id":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","intent_seq":7,"outstanding_builders":["https://b1.example.invalid/rpc"]}"#;
+                let _ = t.insert(&u_corrupt, corrupt_json.as_slice()).expect("ins");
+                let k = encode_bundle_block_key(Chain::EthereumMainnet, blk, u_corrupt);
+                let _ = idx.insert(&k, ()).expect("ins idx");
+            }
+            w.commit().expect("commit");
+        }
+        let corrupt_err =
+            resolve_l1_cancel_targets(&journal, Chain::EthereumMainnet, blk, &[], &cfg_urls)
+                .expect_err("corrupt ActiveBundleRecord non-builder field must fail closed");
+        assert!(matches!(corrupt_err, GuardianError::Storage(_)));
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("decode ActiveBundleRecord failed"),
+            "unexpected error: {corrupt_err}"
+        );
+    }
+
+    #[test]
+    fn fast_json_active_l2_exit_matches_serde_byte_for_byte_and_fallbacks() {
+        let cases = [
+            ActiveL2ExitRecord {
+                chain: Chain::Base,
+                pinned_block_hash: B256::ZERO,
+                executable_id: ExecutableId(B256::repeat_byte(0x11)),
+                sender: Address::ZERO,
+                nonce: 0,
+                tx_hash: B256::repeat_byte(0x22),
+                max_fee_per_gas: 0,
+                max_priority_fee_per_gas: 0,
+                cancel_fee_ceiling: FeeCeiling {
+                    max_fee_per_gas: 0,
+                    max_priority_fee_per_gas: 0,
+                },
+                intent_seq: 0,
+            },
+            ActiveL2ExitRecord {
+                chain: Chain::Optimism,
+                pinned_block_hash: B256::repeat_byte(0xaa),
+                executable_id: ExecutableId(B256::repeat_byte(0xbb)),
+                sender: Address::repeat_byte(0xcc),
+                nonce: u64::MAX,
+                tx_hash: B256::repeat_byte(0xdd),
+                max_fee_per_gas: u128::MAX,
+                max_priority_fee_per_gas: 1_234_567_890_123_456_789_012_345,
+                cancel_fee_ceiling: FeeCeiling {
+                    max_fee_per_gas: u128::MAX,
+                    max_priority_fee_per_gas: 0x0123_4567_89ab_cdef_u128,
+                },
+                intent_seq: u64::MAX - 1,
+            },
+            ActiveL2ExitRecord {
+                chain: Chain::ArbitrumOne,
+                pinned_block_hash: B256::repeat_byte(0x33),
+                executable_id: ExecutableId(B256::repeat_byte(0x44)),
+                sender: Address::repeat_byte(0x55),
+                nonce: 42,
+                tx_hash: B256::repeat_byte(0x66),
+                max_fee_per_gas: 100_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+                cancel_fee_ceiling: FeeCeiling {
+                    max_fee_per_gas: 16,
+                    max_priority_fee_per_gas: 1,
+                },
+                intent_seq: 9,
+            },
+            ActiveL2ExitRecord {
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: B256::repeat_byte(0x77),
+                executable_id: ExecutableId(B256::repeat_byte(0x88)),
+                sender: Address::repeat_byte(0x99),
+                nonce: 7,
+                tx_hash: B256::repeat_byte(0xef),
+                max_fee_per_gas: 9,
+                max_priority_fee_per_gas: 10,
+                cancel_fee_ceiling: FeeCeiling {
+                    max_fee_per_gas: 15,
+                    max_priority_fee_per_gas: 255,
+                },
+                intent_seq: 100,
+            },
+        ];
+
+        for rec in &cases {
+            let fast = encode_active_l2_exit_record(rec);
+            let reference = serde_json::to_vec(rec).expect("serde encode l2 exit");
+            assert_eq!(fast, reference, "encode byte parity for {:?}", rec.chain);
+
+            let decoded = decode_active_l2_exit_record(&fast).expect("fast decode l2 exit");
+            assert_eq!(&decoded, rec);
+
+            // Pretty-printed JSON must also decode identically via serde fallback.
+            let pretty = serde_json::to_vec_pretty(rec).expect("pretty encode");
+            let decoded_pretty =
+                decode_active_l2_exit_record(&pretty).expect("pretty fallback decode");
+            assert_eq!(&decoded_pretty, rec);
+        }
+
+        // Trailing garbage and malformed fields must fail closed identically to serde_json.
+        let mut with_trailing = encode_active_l2_exit_record(cases.first().expect("case 0"));
+        with_trailing.extend_from_slice(b" trailing");
+        assert!(decode_active_l2_exit_record(&with_trailing).is_err());
+        assert!(decode_active_l2_exit_record(br#"{"chain":"base"}"#).is_err());
+    }
+
+    #[test]
+    fn fast_json_active_bundle_matches_serde_including_escapes_and_overflow_builders() {
+        let ctrl_str = String::from_utf8(vec![
+            b'h', b't', b't', b'p', b's', b':', b'/', b'/', b'"', b'\\', 0x01, 0x08, 0x0c, b'\n',
+            b'\r', b'\t', b'x',
+        ])
+        .expect("valid utf8");
+        let many_builders: Vec<String> = (0..10)
+            .map(|i| format!("https://builder-{i}.example.invalid/rpc"))
+            .collect();
+
+        let cases = [
+            ActiveBundleRecord {
+                replacement_uuid: [0u8; 16],
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: B256::repeat_byte(0x12),
+                tx_hash: B256::repeat_byte(0x34),
+                executable_id: ExecutableId(B256::repeat_byte(0x56)),
+                intent_seq: 0,
+                outstanding_builders: vec![],
+            },
+            ActiveBundleRecord {
+                replacement_uuid: [
+                    0, 1, 9, 10, 99, 100, 199, 200, 254, 255, 42, 7, 13, 88, 128, 201,
+                ],
+                chain: Chain::Base,
+                pinned_block_hash: B256::repeat_byte(0xab),
+                tx_hash: B256::repeat_byte(0xcd),
+                executable_id: ExecutableId(B256::repeat_byte(0xef)),
+                intent_seq: u64::MAX,
+                outstanding_builders: vec![
+                    ctrl_str,
+                    "https://plain.example.invalid/rpc".to_owned(),
+                ],
+            },
+            ActiveBundleRecord {
+                replacement_uuid: [0x55; 16],
+                chain: Chain::Optimism,
+                pinned_block_hash: B256::repeat_byte(0x21),
+                tx_hash: B256::repeat_byte(0x43),
+                executable_id: ExecutableId(B256::repeat_byte(0x65)),
+                intent_seq: 777,
+                outstanding_builders: many_builders,
+            },
+        ];
+
+        for rec in &cases {
+            let fast = encode_active_bundle_record(rec);
+            let reference = serde_json::to_vec(rec).expect("serde encode bundle");
+            assert_eq!(fast, reference, "bundle encode parity");
+
+            let decoded = decode_active_bundle_record(&fast).expect("decode bundle");
+            assert_eq!(&decoded, rec);
+
+            let borrowed =
+                decode_active_bundle_builders_borrowed(&fast).expect("decode borrowed builders");
+            assert_eq!(borrowed.len(), rec.outstanding_builders.len());
+            assert!(borrowed.matches_by(&rec.outstanding_builders, String::as_str));
+        }
+
+        // Legacy row without `outstanding_builders` and corrupt row fail-closed parity.
+        let legacy = br#"{"replacement_uuid":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"chain":"mainnet","pinned_block_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","tx_hash":"0x2222222222222222222222222222222222222222222222222222222222222222","executable_id":"0x3333333333333333333333333333333333333333333333333333333333333333","intent_seq":5}"#;
+        let dec_legacy = decode_active_bundle_record(legacy).expect("legacy bundle");
+        assert_eq!(dec_legacy.outstanding_builders.len(), 0);
+        assert_eq!(
+            decode_active_bundle_builders_borrowed(legacy)
+                .expect("legacy borrowed")
+                .len(),
+            0
+        );
+
+        let corrupt_uuid = br#"{"replacement_uuid":[256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"chain":"mainnet","pinned_block_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","tx_hash":"0x2222222222222222222222222222222222222222222222222222222222222222","executable_id":"0x3333333333333333333333333333333333333333333333333333333333333333","intent_seq":5}"#;
+        assert!(decode_active_bundle_record(corrupt_uuid).is_err());
+        assert!(decode_active_bundle_builders_borrowed(corrupt_uuid).is_err());
+    }
+
+    #[test]
+    fn fast_json_l2_cancel_batch_response_matches_value_dom_on_all_edge_cases() {
+        let h1 = B256::repeat_byte(0x11);
+        let h2 = B256::repeat_byte(0x22);
+        let h3 = B256::repeat_byte(0x33);
+        let wrong = B256::repeat_byte(0xff);
+        let raw: &[u8] = &[0x02];
+        let chunk = [(h1, raw), (h2, raw), (h3, raw)];
+
+        // Permuted IDs, mixed key order, whitespace, and `"error": null`.
+        let ok_json = format!(
+            "[\n  {{\"result\": \"{h3}\", \"id\": 3, \"jsonrpc\": \"2.0\", \"error\": null}},\n  {{\"id\": 1, \"jsonrpc\": \"2.0\", \"result\": \"{h1}\"}},\n  {{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": \"{h2}\"}}\n]"
+        );
+        let ok_res = parse_l2_cancel_batch_response(Chain::Base, &chunk, &ok_json);
+        assert_eq!(ok_res.len(), 3);
+        assert_eq!(
+            ok_res.first().expect("0").as_ref().expect("tx1").tx_hash,
+            h1
+        );
+        assert_eq!(ok_res.get(1).expect("1").as_ref().expect("tx2").tx_hash, h2);
+        assert_eq!(ok_res.get(2).expect("2").as_ref().expect("tx3").tx_hash, h3);
+
+        // Missing id 2, duplicate id 1, mismatched hash on id 3.
+        let mixed_json = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"result":"{h1}"}},{{"jsonrpc":"2.0","id":1,"result":"{h1}"}},{{"jsonrpc":"2.0","id":3,"result":"{wrong}"}}]"#
+        );
+        let mixed_res = parse_l2_cancel_batch_response(Chain::Optimism, &chunk, &mixed_json);
+        assert!(
+            mixed_res
+                .first()
+                .expect("0")
+                .as_ref()
+                .expect_err("dup 1")
+                .to_string()
+                .contains("duplicate JSON-RPC batch response for id 1")
+        );
+        assert!(
+            mixed_res
+                .get(1)
+                .expect("1")
+                .as_ref()
+                .expect_err("missing 2")
+                .to_string()
+                .contains("missing JSON-RPC batch response for id 2")
+        );
+        assert!(
+            mixed_res
+                .get(2)
+                .expect("2")
+                .as_ref()
+                .expect_err("mismatch 3")
+                .to_string()
+                .contains("returned hash")
+        );
+
+        // Non-null RPC error, unknown key, batch-level error object, and invalid JSON fallbacks.
+        let rpc_err_json = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"nonce too low"}}}},{{"jsonrpc":"2.0","id":2,"result":"{h2}","extra":true}},{{"jsonrpc":"2.0","id":3,"result":"{h3}"}}]"#
+        );
+        let err_res = parse_l2_cancel_batch_response(Chain::ArbitrumOne, &chunk, &rpc_err_json);
+        assert!(err_res.first().expect("0").is_err());
+        assert_eq!(
+            err_res
+                .get(1)
+                .expect("1")
+                .as_ref()
+                .expect("tx2 fallback")
+                .tx_hash,
+            h2
+        );
+        assert_eq!(
+            err_res
+                .get(2)
+                .expect("2")
+                .as_ref()
+                .expect("tx3 fallback")
+                .tx_hash,
+            h3
+        );
+
+        let batch_err = parse_l2_cancel_batch_response(
+            Chain::Base,
+            &chunk,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch disabled"}}"#,
+        );
+        assert!(batch_err.iter().all(Result::is_err));
+
+        let malformed = parse_l2_cancel_batch_response(Chain::Base, &chunk, "not-json");
+        assert!(malformed.iter().all(Result::is_err));
     }
 }

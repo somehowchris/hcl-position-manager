@@ -2531,6 +2531,9 @@ mod tests {
 
     #[test]
     fn fast_lexical_scanner_matches_raw_syn_across_every_workspace_source_file() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let ws_root = manifest_dir.parent().unwrap_or(&manifest_dir);
         let mut all_jobs = Vec::new();
@@ -2546,23 +2549,57 @@ mod tests {
             "expected >= 250 workspace .rs files, found {}",
             all_jobs.len()
         );
-        let mut fast_hits = 0usize;
-        for job in &all_jobs {
-            let src = std::fs::read_to_string(&job.path).expect("read ws file");
-            let raw = scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
-                .expect("raw syn ws file");
-            let actual = scan_source_fast(&src, &job.module_path).map_or_else(
-                || {
-                    scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
-                        .expect("fallback syn ws file")
-                },
-                |api| {
-                    fast_hits = fast_hits.saturating_add(1);
-                    api
-                },
-            );
-            assert_public_api_eq(&actual, &raw);
-        }
+
+        // Schedule largest files first (LPT) so heavy syn parses never become a tail straggler.
+        all_jobs.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(super::MAX_WORKERS)
+            .min(all_jobs.len());
+        let cursor = AtomicUsize::new(0);
+        let fast_hits = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let jobs = &all_jobs;
+            let cursor = &cursor;
+            let fast_hits = &fast_hits;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut src = String::with_capacity(64 * 1024);
+                        let mut local_hits = 0usize;
+                        loop {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = jobs.get(idx) else {
+                                break;
+                            };
+                            src.clear();
+                            let mut file = std::fs::File::open(&job.path).expect("open ws file");
+                            file.read_to_string(&mut src).expect("read ws file");
+                            let raw = scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                                .expect("raw syn ws file");
+                            let actual = scan_source_fast(&src, &job.module_path).map_or_else(
+                                || {
+                                    scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                                        .expect("fallback syn ws file")
+                                },
+                                |api| {
+                                    local_hits = local_hits.saturating_add(1);
+                                    api
+                                },
+                            );
+                            assert_public_api_eq(&actual, &raw);
+                        }
+                        fast_hits.fetch_add(local_hits, Ordering::Relaxed);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("syn parity worker panicked");
+            }
+        });
+
+        let fast_hits = fast_hits.load(Ordering::Relaxed);
         assert!(
             fast_hits.saturating_mul(100) >= all_jobs.len().saturating_mul(95),
             "expected >= 95% fast lexical scan hit rate across workspace, got {fast_hits}/{}",

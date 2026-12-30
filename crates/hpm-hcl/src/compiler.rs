@@ -1533,6 +1533,8 @@ impl<'a> CompilerState<'a> {
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
+        // Root, module and template assets are all final for this pass.
+        let mut decimals = InputDecimals::default();
         for sb in blocks {
             let Some(arena) = arenas.get(sb.arena_idx) else {
                 continue;
@@ -1544,7 +1546,7 @@ impl<'a> CompilerState<'a> {
                 continue;
             }
             let prev = self.swap_block_scope(sb);
-            self.compile_single_input(arena, block, sb, diagnostics);
+            self.compile_single_input(arena, block, sb, &mut decimals, diagnostics);
             self.restore_block_scope(prev);
         }
     }
@@ -1554,6 +1556,7 @@ impl<'a> CompilerState<'a> {
         arena: &AstArena,
         block: &BlockNode,
         sb: &ScheduledBlock,
+        decimals: &mut InputDecimals,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let kw = arena.resolve(block.ident).unwrap_or("input");
@@ -1604,7 +1607,7 @@ impl<'a> CompilerState<'a> {
                 declared_ty,
                 bytes_mode,
                 label_span,
-                &self.env,
+                |asset| decimals.get(asset, &self.env.assets),
                 diagnostics,
             ) {
                 self.insert_input(name, val);
@@ -7841,12 +7844,56 @@ fn parse_bound_bytes_or_word(
     }
 }
 
+/// Cache only requested IDs while lookups are cheap. The first distinct ID
+/// needs no heap allocation.
+#[derive(Default)]
+struct InputDecimals {
+    first: Option<(AssetId, u8)>,
+    by_asset: BTreeMap<AssetId, u8>,
+    scanned: usize,
+}
+
+impl InputDecimals {
+    fn get(&mut self, asset: AssetId, assets: &BTreeMap<String, AssetDef>) -> u8 {
+        if let Some((id, decimals)) = self.first
+            && id == asset
+        {
+            return decimals;
+        }
+        if let Some(&decimals) = self.by_asset.get(&asset) {
+            return decimals;
+        }
+        // Building the tree costs several full scans. Count entries visited
+        // so even many hits near the start of a large catalog stay cheap.
+        if self.scanned < assets.len().saturating_mul(8) {
+            let (visits, decimals) = assets
+                .values()
+                .enumerate()
+                .find(|(_, def)| def.asset_id == asset)
+                .map_or((assets.len(), 18), |(i, def)| (i + 1, def.decimals));
+            self.scanned = self.scanned.saturating_add(visits);
+            if self.first.is_none() {
+                self.first = Some((asset, decimals));
+            } else {
+                self.by_asset.insert(asset, decimals);
+            }
+            return decimals;
+        }
+        // Type resolution only yields declared IDs, so all later lookups hit.
+        // Keep the lexicographically first alias, just as the scan does.
+        for def in assets.values() {
+            self.by_asset.entry(def.asset_id).or_insert(def.decimals);
+        }
+        self.by_asset.get(&asset).copied().unwrap_or(18)
+    }
+}
+
 fn parse_bound_input_value(
     raw: &str,
     expected_ty: IrType,
     bytes_mode: BytesBindingMode,
     span: SourceSpan,
-    env: &EvalEnv,
+    decimals: impl FnOnce(AssetId) -> u8,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     match expected_ty {
@@ -7870,14 +7917,10 @@ fn parse_bound_input_value(
             }
         },
         IrType::Quantity { asset } | IrType::Shares { vault: asset } => {
-            let decimals = env
-                .assets
-                .values()
-                .find(|a| a.asset_id == asset)
-                .map_or(18, |a| a.decimals);
-            let parsed = raw
-                .strip_prefix("raw:")
-                .map_or_else(|| parse_decimal_to_u256(raw, decimals), parse_raw_u256);
+            let parsed = raw.strip_prefix("raw:").map_or_else(
+                || parse_decimal_to_u256(raw, decimals(asset)),
+                parse_raw_u256,
+            );
             match parsed {
                 Ok(u) => Some(TypedValue::constant(
                     ConstValue::Quantity(Quantity::new(asset, u)),
@@ -8315,6 +8358,141 @@ mod tests {
 
     use super::*;
     use crate::compile_str;
+
+    #[test]
+    fn bound_quantities_and_shares_use_first_alias_after_expansion() {
+        // Both root names sort after the aliases added by the module and template.
+        let module = r#"
+asset "coin" {
+  chain = "base"
+  native = true
+  decimals = 6
+}
+"#;
+        let digest = hex::encode(Sha256::digest(module.as_bytes()));
+        let mut opts = CompileOptions {
+            modules: BTreeMap::from([("coins.hcl".to_owned(), module.to_owned())]),
+            input_bindings: BTreeMap::from([
+                ("amount".to_owned(), "1.25".to_owned()),
+                ("receipt".to_owned(), "2.5".to_owned()),
+                ("raw".to_owned(), "raw:0x2a".to_owned()),
+                ("again".to_owned(), "0.001".to_owned()),
+            ]),
+            ..CompileOptions::default()
+        };
+        // Enough distinct bindings to exercise the initial scan for amount
+        // and the full reverse index for receipt.
+        let mut extra = String::new();
+        for i in 1..=24 {
+            let _ = writeln!(
+                extra,
+                r#"asset "t{i}" {{
+  chain = "base"
+  address = "0x{i:040}"
+  decimals = 6
+}}
+input "v{i}" {{ type = "quantity(t{i})" }}"#
+            );
+            opts.input_bindings.insert(format!("v{i}"), "1".to_owned());
+        }
+        let root = format!(
+            r#"
+asset "z_base" {{
+  chain = "base"
+  native = true
+  decimals = 18
+}}
+asset "z_main" {{
+  chain = "mainnet"
+  native = true
+  decimals = 18
+}}
+input "amount" {{ type = "quantity(asset.z_base)" }}
+{extra}
+var "receipt" {{ type = "shares<asset.z_main>" }}
+input "raw" {{ type = "shares(asset.z_base)" }}
+input "again" {{ type = "quantity<asset.z_main>" }}
+module "coins" {{
+  source = "coins.hcl"
+  sha256 = "sha256:{digest}"
+}}
+template "assets" {{
+  asset "coin" {{
+    chain = "mainnet"
+    native = true
+    decimals = 3
+  }}
+}}
+use "desk" {{ template = "assets" }}
+output "amount" {{ value = input.amount }}
+output "receipt" {{ value = var.receipt }}
+output "raw" {{ value = input.raw }}
+output "again" {{ value = input.again }}
+"#
+        );
+        let out = compile_str("root.hcl", root, None, &opts);
+        let program = out.program.expect("mixed bindings compile");
+        let base = AssetId::native(Chain::Base);
+        let main = AssetId::native(Chain::EthereumMainnet);
+        for (name, asset, units, ty) in [
+            (
+                "amount",
+                base,
+                1_250_000_u64,
+                IrType::Quantity { asset: base },
+            ),
+            ("receipt", main, 2_500, IrType::Shares { vault: main }),
+            ("raw", base, 42, IrType::Shares { vault: base }),
+            ("again", main, 1, IrType::Quantity { asset: main }),
+        ] {
+            let output = program.outputs.get(name).expect("compiled output");
+            assert_eq!(output.ty, ty, "type of {name}");
+            let quantity = Quantity::new(asset, U256::from(units));
+            assert_eq!(
+                output.const_value,
+                Some(ConstValue::Quantity(quantity)),
+                "value of {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_input_asset_defaults_to_eighteen_decimals() {
+        let mut decimals = InputDecimals::default();
+        let assets = BTreeMap::new();
+        for i in 0..10 {
+            let asset = AssetId::erc20(Chain::Base, Address::repeat_byte(i));
+            assert_eq!(decimals.get(asset, &assets), 18, "fallback for {asset}");
+        }
+    }
+
+    #[test]
+    fn invalid_raw_binding_skips_decimals_and_keeps_parse_diagnostic() {
+        let span = SourceSpan::new(hpm_domain::FileId(0), 2, 5);
+        let mut diagnostics = DiagnosticEnvelope::new();
+        let mut lookups = 0;
+        let value = parse_bound_input_value(
+            "raw:1.5",
+            IrType::Shares {
+                vault: AssetId::native(Chain::Base),
+            },
+            BytesBindingMode::Utf8String,
+            span,
+            |_| {
+                lookups += 1;
+                6
+            },
+            &mut diagnostics,
+        );
+        assert!(value.is_none(), "raw amounts must be integers");
+        assert_eq!(lookups, 0, "raw amounts never need asset decimals");
+        let error = parse_raw_u256("1.5").unwrap_err();
+        assert_eq!(
+            diagnostics.diagnostics,
+            [Diagnostic::new(DiagCode::E0103, error.to_string()).with_span(span)],
+            "preserve the parser error at the input label"
+        );
+    }
 
     #[test]
     fn shared_virtual_modules_resolves_and_respects_per_call_override() {
