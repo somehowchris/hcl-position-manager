@@ -2555,8 +2555,9 @@ fn try_resplit_batch(
         return Ok(true);
     }
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
-        // Children can only reuse keys within their receipt log. Within a log
-        // the active index and EarmarkKey both order parents by leg, then part.
+        // Group by final log. Any earlier logs in a run have just one
+        // selected key apiece. Only the final log can have more parents
+        // that a child might displace, ordered by leg and then part.
         for log in keys.chunk_by_mut(|a, b| a.tx() == b.tx() && a.log_index == b.log_index) {
             let &transaction = log
                 .first()
@@ -2593,7 +2594,7 @@ fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
     true
 }
 
-/// An evenly spaced sequence of selected parts on the same leg. Active keys
+/// An evenly spaced sequence of selected parts or receipt logs. Active keys
 /// are grouped by chain and transaction, so all targets can share one
 /// copy of the transaction hash without a second lookup map.
 struct ParentRun {
@@ -2628,6 +2629,46 @@ impl ParentRun {
         }
     }
 
+    // Log runs store (distance to the first log, gap minus one) in
+    // (first, last), so first > last distinguishes them from part runs.
+    // Only combine leg 0, part 0. This is the first possible key of a log,
+    // and extending it into the next log proves it was the only selection.
+    fn extend_log(&mut self, key: EarmarkKey) -> bool {
+        if self.leg != 0 || key.leg != 0 || key.part != 0 {
+            return false;
+        }
+        let Some(gap) = key
+            .log_index
+            .checked_sub(self.log_index)
+            .and_then(|gap| u16::try_from(gap).ok())
+        else {
+            return false;
+        };
+        if gap == 0
+            || (self.first <= self.last && self.last != 0)
+            || (self.first > self.last && gap != self.last.saturating_add(1))
+        {
+            return false;
+        }
+        let Some(distance) = self.first.checked_add(gap) else {
+            return false;
+        };
+        self.log_index = key.log_index;
+        self.first = distance;
+        self.last = gap.saturating_sub(1);
+        true
+    }
+
+    fn pop_log(&mut self, tx: (Chain, B256)) -> EarmarkKey {
+        let mut key = self.key(tx, 0);
+        key.log_index = self.log_index.saturating_sub(u32::from(self.first));
+        self.first = self.first.saturating_sub(self.last.saturating_add(1));
+        if self.first == 0 {
+            self.last = 0;
+        }
+        key
+    }
+
     fn push(
         runs: &mut Vec<Self>,
         key: EarmarkKey,
@@ -2649,7 +2690,14 @@ impl ParentRun {
         }
         if let Some(run) = runs.last_mut()
             && run.tx() == tx
+            && run.extend_log(key)
+        {
+            return true;
+        }
+        if let Some(run) = runs.last_mut()
+            && run.tx() == tx
             && run.log_index == key.log_index
+            && run.first <= run.last
             && run.leg == key.leg
             && let Some(stride @ 1..=16) = key.part.checked_sub(run.last)
             && (run.first == run.last || run.stride() == stride)
@@ -2674,6 +2722,10 @@ impl ParentRun {
     /// Round down to a selected part. A child in a gap must not
     /// trigger a read or displace a nonexistent parent.
     fn compare(&self, tx: (Chain, B256), key: EarmarkKey) -> core::cmp::Ordering {
+        if self.first > self.last {
+            // The current log's sole parent has already been consumed.
+            return core::cmp::Ordering::Greater;
+        }
         let part = key.part.clamp(self.first, self.last);
         let gap = part
             .saturating_sub(self.first)
@@ -2720,6 +2772,38 @@ fn parent_runs_keep_gaps_and_transactions_distinct() {
 }
 
 #[test]
+fn parent_runs_bound_the_log_span_and_preserve_changes_of_gap() {
+    let mut transactions = Vec::new();
+    let mut runs = Vec::with_capacity(1);
+    let mut spare = 4096 - size_of::<ParentRun>();
+    let key = |log_index| EarmarkKey {
+        chain: Chain::Base,
+        tx_hash: B256::ZERO,
+        log_index,
+        leg: 0,
+        part: 0,
+    };
+    let logs = [0, 256, 512, 513, 65_535, 65_536, 131_071, 196_606, u32::MAX];
+    for log in logs {
+        assert!(
+            ParentRun::push(&mut runs, key(log), &mut transactions, &mut spare),
+            "small selection fits"
+        );
+    }
+    assert_eq!(runs.len(), 5, "split on changes of gap and on overflow");
+    let tx = (Chain::Base, B256::ZERO);
+    let mut actual = Vec::new();
+    for mut run in runs {
+        while run.first > run.last {
+            actual.push(run.pop_log(tx));
+        }
+        assert_eq!((run.first, run.last), (0, 0));
+        actual.push(run.key(tx, 0));
+    }
+    assert_eq!(actual, logs.map(key));
+}
+
+#[test]
 fn parent_run_capacity_charges_hashes_and_intervals_before_growth() {
     const BUDGET: usize = 4096;
     for logs_per_transaction in [1, 8, 512] {
@@ -2732,7 +2816,7 @@ fn parent_run_capacity_charges_hashes_and_intervals_before_growth() {
                 chain: Chain::Base,
                 tx_hash: B256::left_padding_from(&(log_index / logs_per_transaction).to_be_bytes()),
                 log_index,
-                leg: 0,
+                leg: 1, // force separate runs even at regular log intervals
                 part: 0,
             };
             limited = !ParentRun::push(&mut runs, key, &mut transactions, &mut spare);
@@ -2808,12 +2892,17 @@ impl ResplitParents<'_> {
                 displaced,
             } => {
                 while let Some(run) = keys.first_mut() {
-                    let key = run.key(*transaction, run.first);
-                    if key.part == run.last {
-                        let _ = keys.split_off_first_mut();
+                    let key = if run.first > run.last {
+                        run.pop_log(*transaction)
                     } else {
-                        run.first = run.first.saturating_add(run.stride());
-                    }
+                        let key = run.key(*transaction, run.first);
+                        if key.part == run.last {
+                            let _ = keys.split_off_first_mut();
+                        } else {
+                            run.first = run.first.saturating_add(run.stride());
+                        }
+                        key
+                    };
                     let row = match displaced.remove(&key) {
                         Some(saved) => saved,
                         None => holder_earmark(&earmarks.primary, holder, &key)?,

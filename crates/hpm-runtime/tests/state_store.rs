@@ -2143,6 +2143,58 @@ fn state_store_resplit_batch_matches_individual_selection_when_a_child_reuses_a_
 }
 
 #[test]
+fn state_store_resplit_keeps_pending_parts_in_the_last_of_several_logs() {
+    let fixture = Fixture::new();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |log_index, part| EarmarkKey {
+        log_index,
+        part,
+        ..earmark_key_of(source, 0, 1, 0)
+    };
+    let last = u32::MAX;
+    let mut rows: Vec<_> = [6, 4, 2, 0]
+        .map(|offset| {
+            earmark(
+                key(last - offset, 0),
+                "compound",
+                at,
+                100 + u128::from(offset),
+            )
+        })
+        .into();
+    let pending = key(last, 2);
+    rows.push(earmark(pending, "compound", at, 200));
+    harvest(&fixture.open(), source, HOLDER, at, rows);
+    let run = run_id(0xa1);
+    fixture
+        .open()
+        .begin_run(&apply_run(run, HOLDER, 0))
+        .expect("begin");
+    fixture
+        .open()
+        .reserve_earmarks(run, &[(pending, 40)])
+        .expect("reserve");
+    // The first child in the last log reuses part 2. That original parent
+    // must survive even though part 0 ends a run across several logs.
+    overwrite_earmark(
+        &fixture,
+        &key(last, 3),
+        &earmark(key(last, 1), "compound", at, 1),
+    );
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+}
+
+#[test]
 fn state_store_resplit_displaces_pending_parents_on_several_legs() {
     let fixture = Fixture::new();
     let store = fixture.open();
