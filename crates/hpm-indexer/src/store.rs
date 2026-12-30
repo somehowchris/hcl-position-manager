@@ -5278,6 +5278,21 @@ impl IndexerStore {
                 touched.push(pid);
             }
         }
+        // A mint outside the active range can change ticks without a primary CLMM delta.
+        for d in &aux.clmm_tick_net_deltas {
+            let ids = match d.protocol {
+                PoolKindTag::UniV3 => &snapshot.uni_v3.pool_ids,
+                PoolKindTag::AeroCl => &snapshot.aero_cl.pool_ids,
+                PoolKindTag::UniV4 => &snapshot.uni_v4.clmm.pool_ids,
+                _ => continue, // Already rejected by the atomic tick writer.
+            };
+            if let Ok(row) = usize::try_from(d.pool_row_index)
+                && let Some(&pid) = ids.get(row)
+                && touched.last() != Some(&pid)
+            {
+                touched.push(pid);
+            }
+        }
         for d in &aux.erc4626_deltas {
             if let Ok(row) = usize::try_from(d.row_index)
                 && let Some(&pid) = snapshot.erc4626.pool_ids.get(row)
@@ -5306,6 +5321,27 @@ impl IndexerStore {
                 touched.push(pid);
             }
         }
+    }
+
+    // Starting from a validated snapshot, the atomic tick writer checks the old
+    // values. Positive gross amounts on both sides preserve tick order, page
+    // lengths and the nonzero-gross invariant. Keep full checks for structural,
+    // mixed and large tick batches and always validate the completed replay.
+    fn can_replay_incrementally(aux: &ReversibleAuxiliaryDelta, final_block: u64) -> bool {
+        if aux.structural_swap.is_some() || !aux.extended_pool_deltas.is_empty() {
+            return false;
+        }
+        let ticks = &aux.clmm_tick_net_deltas;
+        if ticks.is_empty() {
+            return !aux.balancer_deltas.iter().any(|d| d.parameters.is_some());
+        }
+        // The last block always gets a full check, even for a single tick update.
+        aux.block_number != final_block
+            && ticks.len() <= 32
+            && aux.total_updates() == ticks.len()
+            && ticks
+                .iter()
+                .all(|d| d.prev_liquidity_gross > 0 && d.next_liquidity_gross > 0)
     }
 
     fn replay_ahead_of_snapshot_journal(
@@ -5360,12 +5396,7 @@ impl IndexerStore {
                 )));
             }
 
-            let is_pure_reserve = aux.structural_swap.is_none()
-                && aux.clmm_tick_net_deltas.is_empty()
-                && aux.extended_pool_deltas.is_empty()
-                && !aux.balancer_deltas.iter().any(|d| d.parameters.is_some());
-
-            if is_pure_reserve {
+            if Self::can_replay_incrementally(&aux, final_block) {
                 touched.clear();
                 Self::apply_forward_delta_in_place(&mut working, &delta, &mut touched)?;
                 crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
