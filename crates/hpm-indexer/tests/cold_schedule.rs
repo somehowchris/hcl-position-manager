@@ -105,6 +105,7 @@ impl Default for Archive {
 struct Trace {
     sizes: Vec<usize>,
     requests: BTreeMap<u64, usize>,
+    live_checks: BTreeMap<u64, usize>,
     fifth_post: Vec<u64>,
     max_bytes: usize,
     max_after_jump: usize,
@@ -283,6 +284,7 @@ impl Archive {
         let mut reader = BufReader::new(stream);
         loop {
             let mut len = 0;
+            let mut bypass_cache = false;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.unwrap_or_default() == 0 {
@@ -291,10 +293,12 @@ impl Archive {
                 if line == "\r\n" {
                     break;
                 }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    len = value.trim().parse().unwrap();
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    } else if name.eq_ignore_ascii_case("x-erpc-skip-cache-read") {
+                        bypass_cache = value.trim() == "true";
+                    }
                 }
             }
             let mut body = vec![0; len];
@@ -306,7 +310,11 @@ impl Archive {
                     .as_array()
                     .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
                 for item in items {
-                    *log.requests.entry(height(item)).or_default() += 1;
+                    let n = height(item);
+                    *log.requests.entry(n).or_default() += 1;
+                    if bypass_cache {
+                        *log.live_checks.entry(n).or_default() += 1;
+                    }
                 }
                 log.sizes.push(items.len());
                 if log.sizes.len() == 5 {
@@ -619,6 +627,170 @@ async fn resolved_window_projects_only_the_empty_interior() {
             assert_eq!(trace.requests.len(), 3 + 2 * (times.len() - 2));
             assert!(trace.requests.values().all(|&calls| calls == 1));
         }
+    }
+}
+
+async fn hourly_cache(archive: Archive) -> (IndexerStore, Vec<TimestampBlockResolution>) {
+    let (client, _) = archive.start().await;
+    let low = LOW + 3;
+    let high = low + COUNT * 4 * STEP;
+    let from = (archive.timestamp)(low);
+    let to = (archive.timestamp)(high);
+    let store = IndexerStore::open_in_memory().unwrap();
+    for ts in [from, to] {
+        hpm_indexer::resolve_block_by_timestamp_cached(&client, &store, CHAIN, ts, low, high)
+            .await
+            .unwrap();
+    }
+    let coarse = resolve_checkpoint_schedule(
+        &client,
+        &store,
+        CHAIN,
+        from,
+        to,
+        &CheckpointCadence::Hourly,
+        low,
+        high,
+    )
+    .await
+    .unwrap();
+    (store, coarse)
+}
+
+#[tokio::test]
+async fn finer_cadence_projects_empty_gaps_between_verified_checkpoints() {
+    let archive = Archive {
+        timestamp: |n| 1_700_000_000 + n / 4,
+        ..Archive::default()
+    };
+    let interval = STEP / 3;
+    for partial in [false, true] {
+        let (store, coarse) = hourly_cache(archive).await;
+        let (client, log) = archive.start().await;
+        let first = coarse[0].header;
+        let last = coarse.last().unwrap().header;
+        let extra = first.block_number + 4 * interval;
+        if partial {
+            // A header without a timestamp resolution still needs live verification.
+            let anchor = client
+                .fetch_snapshot_header(CHAIN, alloy_eips::BlockNumberOrTag::Number(extra))
+                .await
+                .unwrap();
+            store.cache_block_header(&anchor).unwrap();
+            *log.lock() = Trace::default();
+        }
+        let fine = resolve_checkpoint_schedule(
+            &client,
+            &store,
+            CHAIN,
+            first.timestamp,
+            last.timestamp,
+            &CheckpointCadence::CustomIntervalSecs(interval),
+            first.block_number,
+            last.block_number,
+        )
+        .await
+        .unwrap();
+        let trace = log.lock();
+        let count = usize::try_from(COUNT).unwrap();
+        assert_eq!(fine.len(), count * 3 + 1);
+        for (i, item) in fine.iter().enumerate() {
+            let offset = u64::try_from(i).unwrap() * interval;
+            assert_eq!(item.target_unix_secs, first.timestamp + offset);
+            assert_eq!(
+                item.header.block_hash,
+                hash(first.block_number + 4 * offset)
+            );
+            if i.is_multiple_of(3) {
+                let previous = coarse[i / 3].header;
+                assert_eq!(item.header.block_number, previous.block_number);
+                assert_eq!(item.header.block_hash, previous.block_hash);
+                assert_eq!(item.header.state_root, previous.state_root);
+                assert_eq!(item.origin, CacheOrigin::RedbCache);
+                assert_eq!(item.rpc_calls_used, 0);
+            }
+        }
+        for anchor in &coarse {
+            let n = anchor.header.block_number;
+            assert_eq!(trace.live_checks[&n], 1);
+            if n < last.block_number {
+                assert_eq!(trace.live_checks[&(n + 1)], 1);
+            }
+        }
+        assert!(trace.sizes.len() < count);
+        assert_eq!(trace.sizes.contains(&1), partial);
+        if partial {
+            assert!(trace.live_checks.contains_key(&extra));
+        } else {
+            assert_eq!(trace.requests.len(), fine.len() * 2 - 1);
+            assert_eq!(
+                fine.iter().map(|r| r.rpc_calls_used).sum::<usize>(),
+                count * 4
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gap_probes_recover_missing_members_and_discard_failed_writes() {
+    let archive = Archive {
+        timestamp: |n| 1_700_000_000 + n / 4,
+        ..Archive::default()
+    };
+    for fault in [Fault::Omit, Fault::Null, Fault::Reorg] {
+        let (store, coarse) = hourly_cache(archive).await;
+        let (client, log) = Archive { fault, ..archive }.start().await;
+        // Refine the first day. Its 49 anchors take two live batches, so the
+        // fixture's third POST fault hits the first projected pair.
+        let first = coarse[0].header;
+        let last = coarse[24].header;
+        let interval = STEP / 4;
+        let result = resolve_checkpoint_schedule(
+            &client,
+            &store,
+            CHAIN,
+            first.timestamp,
+            last.timestamp,
+            &CheckpointCadence::CustomIntervalSecs(interval),
+            first.block_number,
+            last.block_number,
+        )
+        .await;
+        let trace = log.lock();
+        assert_eq!(&trace.sizes[..3], &[16, 33, 4]);
+        let probe = first.block_number + 4 * interval;
+        if fault == Fault::Omit {
+            let fine = result.unwrap();
+            assert_eq!(fine.len(), 97);
+            assert_eq!(fine[1].header.block_hash, hash(probe));
+            assert_eq!(trace.requests[&probe], 2);
+            continue;
+        }
+        let err = result.expect_err("a failed pair must abort the schedule");
+        if fault == Fault::Null {
+            assert!(matches!(
+                err,
+                IndexerError::Rpc(RpcError::BlockNotFound { .. })
+            ));
+        } else {
+            assert!(matches!(
+                err,
+                IndexerError::Rpc(RpcError::ReorgDetected { .. })
+            ));
+        }
+        assert_eq!(store.get_cached_block_header(CHAIN, probe).unwrap(), None);
+        assert_eq!(
+            store
+                .get_cached_ts_resolution(CHAIN, first.timestamp + interval)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_cached_ts_resolution(CHAIN, first.timestamp)
+                .unwrap(),
+            Some(first)
+        );
     }
 }
 
