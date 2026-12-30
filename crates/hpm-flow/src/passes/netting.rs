@@ -695,6 +695,7 @@ impl PrunedAncReach {
 ///   `ScheduledOnchainCheckpoint` node (`cached_checkpoint_node`), turning `O(S * D * (V + E))`
 ///   checkpoint reachability checks into O(1) lookups with O(V + E) incremental edge updates.
 struct Pass2GraphState {
+    forward: bool,
     has_out_edge: Vec<bool>,
     in_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
     out_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
@@ -706,7 +707,9 @@ struct Pass2GraphState {
 impl Pass2GraphState {
     fn new(arena: &FlowDagArena) -> Self {
         let mut has_out_edge = vec![false; arena.node_count()];
+        let mut forward = true;
         for edge in arena.edges() {
+            forward &= edge.from < edge.to;
             if let Ok(from) = usize::try_from(edge.from.0)
                 && let Some(slot) = has_out_edge.get_mut(from)
             {
@@ -714,6 +717,7 @@ impl Pass2GraphState {
             }
         }
         Self {
+            forward,
             has_out_edge,
             in_adj: Vec::new(),
             out_adj: Vec::new(),
@@ -775,6 +779,7 @@ impl Pass2GraphState {
     /// [`TargetOutEdges::Present`] iff `c_i` already has outgoing edges (so downstream ancestor
     /// caches must invalidate).
     fn on_edge_added(&mut self, s_i: usize, c_i: usize, dem_reach: DemReachMode) -> TargetOutEdges {
+        self.forward &= s_i < c_i;
         let target_has_out = if self.has_out_edge.get(c_i).copied().unwrap_or(false) {
             TargetOutEdges::Present
         } else {
@@ -889,7 +894,14 @@ fn net_compatible_bucket(
     if matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }) {
         graph.ensure_out_adj(arena);
     }
-    let dem_reach_mode = if any_dem_has_out {
+    // With only forward edges and every supply before every demand, no demand
+    // can reach a supply. All new edges in this sorted bucket preserve that order.
+    let supplies_first = graph.forward
+        && sup_list
+            .last()
+            .zip(dem_list.first())
+            .is_some_and(|(s, d)| s < d);
+    let dem_reach_mode = if any_dem_has_out && !supplies_first {
         graph.ensure_in_out_adj(arena);
         if graph.seed_dem_reach(dem_list) {
             DemReachMode::Active
@@ -1794,6 +1806,46 @@ mod pass2_reachability_tests {
                 checkpoint,
             },
         )
+    }
+
+    #[test]
+    fn ordered_supply_shortcut_expires_after_a_backward_netting_edge() {
+        let asset = |tag| AssetId::erc20(Chain::Base, Address::repeat_byte(tag));
+        let cfg = FlowPlannerConfig::new(asset(1));
+        let mut arena = FlowDagArena::new();
+        let mut add = |label: &str, tag, direction| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    asset(tag),
+                    direction,
+                    100,
+                    0,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("obligation")
+        };
+        let first_sup = add("first_sup", 1, FlowDirection::Supply);
+        let first_dem = add("first_dem", 1, FlowDirection::Demand);
+        let next_dem = add("next_dem", 2, FlowDirection::Demand);
+        let last_sup = add("last_sup", 3, FlowDirection::Supply);
+        let last_dem = add("last_dem", 3, FlowDirection::Demand);
+        let next_sup = add("next_sup", 2, FlowDirection::Supply);
+        link(&mut arena, first_sup, first_dem);
+        link(&mut arena, first_dem, next_dem);
+        link(&mut arena, next_dem, last_sup);
+        link(&mut arena, last_dem, next_sup);
+
+        // The first bucket is entirely forward. The second adds next_sup -> next_dem,
+        // making last_dem an ancestor of last_sup despite their original slot order.
+        let acc = assert_pass2_parity(arena, &cfg);
+        let pairs: Vec<_> = acc
+            .rewrite_witnesses
+            .iter()
+            .map(|w| (w.supplier_node, w.consumer_node))
+            .collect();
+        assert_eq!(pairs, [(first_sup, first_dem), (next_sup, next_dem)]);
     }
 
     #[test]
