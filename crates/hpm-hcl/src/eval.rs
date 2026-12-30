@@ -2370,7 +2370,7 @@ fn project_row_map(
     let ("local" | "locals", table) = single_field(arena, collection)? else {
         return None;
     };
-    let (_, local) = scope.lookup_scoped(&scope.env.locals, table)?;
+    let local = scope.lookup_local(table)?;
     let ConstValue::List(rows) = local.as_const()? else {
         return None;
     };
@@ -11846,6 +11846,50 @@ use "book" {
 mod row_map_projection_tests {
     use super::*;
     use hpm_domain::{FileId, SourceFile};
+
+    #[test]
+    fn row_projections_borrow_scoped_compiler_locals() {
+        let source = SourceFile::new(
+            FileId(0),
+            "portfolio.hcl",
+            "table = { for r in local.rows : r.id => r.enabled }",
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        let arena = &parsed.arena;
+        let attr = arena
+            .get_attr(*arena.top_attrs.first().expect("table"))
+            .expect("attribute");
+        let expr = arena.get_expr(attr.value).expect("table expression");
+
+        let row = ConstValue::Map(vec![
+            (
+                ConstMapKey::String("id".into()),
+                ConstValue::String("a".into()),
+            ),
+            (
+                ConstMapKey::String("enabled".into()),
+                ConstValue::Bool(true),
+            ),
+        ]);
+        let table = TypedValue::constant(ConstValue::List(vec![row]), IrType::Bytes, expr.span);
+        let locals = BTreeMap::from([("desk_rows".into(), Arc::new(table))]);
+        let env = EvalEnv::default();
+        let budget = core::cell::Cell::new(5);
+        let scope = EvalScope {
+            active_prefix: Some("desk"),
+            budget: Some(&budget),
+            ..EvalScope::from_env(&env).with_compiler_locals(&locals)
+        };
+
+        // Check the helper directly. A fallback to full evaluation would
+        // yield the same result while copying the table on every lookup.
+        let keys = [Key::StringRef("a")];
+        let selected = project_row_map(arena, expr.kind, &keys, expr.span, scope)
+            .expect("projection from compiler locals");
+        assert_eq!(selected.as_const(), Some(&ConstValue::Bool(true)));
+        assert_eq!(budget.get(), 0);
+    }
 
     #[test]
     fn row_projection_matches_materialized_map_and_charges_the_full_loop() {
