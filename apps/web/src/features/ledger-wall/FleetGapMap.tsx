@@ -466,6 +466,30 @@ function resolveCanvasPalette(
   return palette;
 }
 
+type ScatterBands = GapMapGeometry["nonOutlierPointsByBand"];
+
+// A dense nominal band can take seconds to rasterize. Leave its pixels in
+// place only if all other marks, old and new, fit above it. Allow space
+// for the largest 5px mark, stroke joins and antialiasing on both sides.
+function isolatedAlertHeight(before: ScatterBands, after: ScatterBands): number | null {
+  if (before.unassessed.length || after.unassessed.length) return null;
+  const a = before.nominal;
+  const b = after.nominal;
+  if (a.length < 1024 || a.length !== b.length) return null;
+  let top = Infinity;
+  for (let i = 0; i < b.length; i++) {
+    if (a[i]!.cx !== b[i]!.cx || a[i]!.cy !== b[i]!.cy) return null;
+    top = Math.min(top, b[i]!.cy);
+  }
+  let bottom = -Infinity;
+  for (const groups of [before, after]) {
+    for (const band of [groups.caution, groups.elevated, groups.critical]) {
+      for (const point of band) bottom = Math.max(bottom, point.cy);
+    }
+  }
+  return Number.isFinite(bottom) && top - bottom > 20 ? bottom + 10 : null;
+}
+
 /**
  * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
  * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
@@ -489,6 +513,12 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawRef = useRef<() => void>(() => {});
 
+  const lastDraw = useRef<{
+    palette: ResolvedCanvasPalette;
+    dpr: number;
+    marks: ScatterBands;
+  } | null>(null);
+
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -497,19 +527,28 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const pixelW = Math.max(1, Math.round(width * dpr));
     const pixelH = Math.max(1, Math.round(height * dpr));
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+    const previous = lastDraw.current;
+    lastDraw.current = null;
+    if (ctx.isContextLost?.()) return;
+    const resized = canvas.width !== pixelW || canvas.height !== pixelH;
+    if (resized) {
       canvas.width = pixelW;
       canvas.height = pixelH;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
 
     const host = canvas.parentElement ?? document.body;
     const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
 
+    const partial = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
+      ? isolatedAlertHeight(previous.marks, pointsByBand)
+      : null;
+    ctx.clearRect(0, 0, width, partial ?? height);
+
     // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
     for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
       const band = BAND_DRAW_ORDER[b]!;
+      if (partial !== null && band === "nominal") continue;
       const bucket = pointsByBand[band];
       const len = bucket.length;
       if (len === 0) continue;
@@ -555,6 +594,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.fill();
       ctx.stroke();
     }
+    lastDraw.current = { palette, dpr, marks: pointsByBand };
   }, [width, height, pointsByBand, scheme, cvd, contrast]);
 
   drawRef.current = draw;
@@ -565,6 +605,9 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
 
   // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
   useEffect(() => {
+    const canvas = canvasRef.current;
+    const lost = () => { lastDraw.current = null; };
+    canvas?.addEventListener("contextlost", lost);
     const onThemeChange = () => {
       cachedCanvasPalette = null;
       drawRef.current();
@@ -582,6 +625,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       forcedColorsMedia.removeEventListener("change", onThemeChange);
       prefersDarkMedia.removeEventListener("change", onThemeChange);
       attrObserver.disconnect();
+      canvas?.removeEventListener("contextlost", lost);
     };
   }, []);
 
