@@ -33,7 +33,7 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::output::{
     JsonMode, OutputFormat, TerminalStyle, effective_output_format, format_scaled_signed_denom,
-    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_json, write_stdout_line,
+    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_line,
 };
 use crate::render_dag::short_hex;
 use crate::rpc_bridge::connect_chain_rpc;
@@ -334,27 +334,17 @@ pub async fn run(
         cost_basis,
     );
 
-    let positions: Vec<DiscoveredPositionSummary> = bundle
-        .discovery
-        .positions
-        .iter()
-        .map(|p| DiscoveredPositionSummary {
-            protocol: format!("{:?}", p.protocol),
-            contract: p.contract,
-            kind: format!("{:?}", p.kind),
-            status: format!("{:?}", p.status),
-            balance_or_shares: format_known_u256(&p.balance_or_shares),
-            first_seen_block: p.first_seen_block,
-            last_seen_block: p.last_seen_block,
-        })
-        .collect();
-    let active_positions_count = bundle
-        .discovery
-        .positions
-        .iter()
-        .filter(|p| p.status == PositionActivityStatus::Active)
-        .count();
-
+    let json_mode = if args.json {
+        JsonMode::ForceJson
+    } else {
+        JsonMode::UseGlobal
+    };
+    let fmt = effective_output_format(global_format, json_mode);
+    let (active_positions_count, positions) = summarize_positions(
+        &bundle.discovery.positions,
+        fmt,
+        args.reconcile_export.as_deref(),
+    );
     let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
     let reconcile_exports = if let Some(ref target) = args.reconcile_export {
         write_reconciliation_exports(
@@ -393,7 +383,7 @@ pub async fn run(
         native_balance_wei,
         oracle_prices_resolved,
         canonical_boundary_prices,
-        discovered_positions_total: positions.len(),
+        discovered_positions_total: bundle.discovery.positions.len(),
         discovered_positions_active: active_positions_count,
         discovered_interactions: bundle.discovery.interactions.len(),
         external_cashflows_count: bundle.history.all_cashflows.len(),
@@ -408,17 +398,35 @@ pub async fn run(
 
     drop(managed);
 
-    let json_mode = if args.json {
-        JsonMode::ForceJson
-    } else {
-        JsonMode::UseGlobal
-    };
-    let fmt = effective_output_format(global_format, json_mode);
     if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
-        return write_stdout_json(&report, fmt);
+        return write_analyze_json(&report, fmt, bundle.json);
     }
 
     render_human_analytics(&report, base, style)
+}
+
+/// Reuse the analytics buffer after writing any reconciliation artifacts.
+/// Finish serialization before writing to stdout, including for NDJSON.
+fn write_analyze_json(
+    report: &AnalyzeCliReport,
+    format: OutputFormat,
+    analytics_json: String,
+) -> Result<(), CliError> {
+    let mut bytes = analytics_json.into_bytes();
+    bytes.clear();
+    match format {
+        OutputFormat::Ndjson => serde_json::to_writer(&mut bytes, report),
+        OutputFormat::Human | OutputFormat::Json | OutputFormat::Compact => {
+            serde_json::to_writer_pretty(&mut bytes, report)
+        }
+    }
+    .map_err(|e| CliError::Codec {
+        detail: format!("failed serializing JSON output: {e}"),
+    })?;
+    let rendered = String::from_utf8(bytes).map_err(|e| CliError::Codec {
+        detail: format!("failed serializing JSON output: {e}"),
+    })?;
+    write_stdout_line(&rendered)
 }
 
 /// Resolves both `[from_unix_secs, to_unix_secs]` archive boundary headers concurrently via
@@ -497,6 +505,44 @@ fn build_boundary_price_samples(
         });
     }
     samples
+}
+
+const HUMAN_POSITION_LIMIT: usize = 12;
+
+fn summarize_positions(
+    positions: &[hpm_indexer::DiscoveredPosition],
+    format: OutputFormat,
+    reconcile_export: Option<&Path>,
+) -> (usize, Vec<DiscoveredPositionSummary>) {
+    // Machine output and reconciliation summaries include closed and unverified rows too.
+    let preview =
+        reconcile_export.is_none() && matches!(format, OutputFormat::Human | OutputFormat::Compact);
+    let capacity = if preview {
+        positions.len().min(HUMAN_POSITION_LIMIT)
+    } else {
+        positions.len()
+    };
+    let mut rows = Vec::with_capacity(capacity);
+    let mut active_count = 0usize;
+    for p in positions {
+        let active = p.status == PositionActivityStatus::Active;
+        if active {
+            active_count = active_count.saturating_add(1);
+        }
+        if preview && (!active || rows.len() >= HUMAN_POSITION_LIMIT) {
+            continue;
+        }
+        rows.push(DiscoveredPositionSummary {
+            protocol: format!("{:?}", p.protocol),
+            contract: p.contract,
+            kind: format!("{:?}", p.kind),
+            status: format!("{:?}", p.status),
+            balance_or_shares: format_known_u256(&p.balance_or_shares),
+            first_seen_block: p.first_seen_block,
+            last_seen_block: p.last_seen_block,
+        });
+    }
+    (active_count, rows)
 }
 
 fn summarize_lot_ledger(
@@ -728,10 +774,10 @@ fn enrich_reconcile_json_dom_fallback(
 
 /// Embeds `lot_ledger` (including `accounting_complete` and `accounting_warnings`) into the
 /// exported reconciliation JSON document while preserving every `HistoricalAnalyticsExport` field.
-fn enrich_reconcile_json(
-    base_json: &str,
+fn enrich_reconcile_json<'a>(
+    base_json: &'a str,
     lot_summary: &LotLedgerSummary,
-) -> Result<String, CliError> {
+) -> Result<(&'a str, String), CliError> {
     let shape = scan_top_level_json_zero_alloc(base_json).map_err(|e| CliError::Codec {
         detail: format!("failed parsing reconciliation JSON for lot enrichment: {e}"),
     })?;
@@ -741,11 +787,11 @@ fn enrich_reconcile_json(
         has_lot_ledger: false,
     } = shape
     else {
-        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary).map(|json| ("", json));
     };
 
     let Some(prefix) = base_json.trim_end().strip_suffix('}') else {
-        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary).map(|json| ("", json));
     };
 
     if base_json.contains('\n') {
@@ -768,20 +814,19 @@ fn enrich_reconcile_json(
             out.push_str("{\n  \"lot_ledger\": ");
             push_indented_json_lines(&mut out, &lot_pretty, "  ");
             out.push_str("\n}");
-            Ok(out)
+            Ok(("", out))
         } else {
             let body = prefix.trim_end();
             let mut out = String::with_capacity(
-                body.len()
-                    .saturating_add(lot_pretty.len())
+                lot_pretty
+                    .len()
                     .saturating_add(extra_indent)
                     .saturating_add(24),
             );
-            out.push_str(body);
             out.push_str(",\n  \"lot_ledger\": ");
             push_indented_json_lines(&mut out, &lot_pretty, "  ");
             out.push_str("\n}");
-            Ok(out)
+            Ok((body, out))
         }
     } else {
         let lot_compact_bytes = serde_json::to_vec(lot_summary).map_err(|e| CliError::Codec {
@@ -795,21 +840,27 @@ fn enrich_reconcile_json(
             out.push_str("{\"lot_ledger\":");
             out.push_str(lot_compact);
             out.push('}');
-            Ok(out)
+            Ok(("", out))
         } else {
             let body = prefix.trim_end();
-            let mut out = String::with_capacity(
-                body.len()
-                    .saturating_add(lot_compact.len())
-                    .saturating_add(16),
-            );
-            out.push_str(body);
+            let mut out = String::with_capacity(lot_compact.len().saturating_add(16));
             out.push_str(",\"lot_ledger\":");
             out.push_str(lot_compact);
             out.push('}');
-            Ok(out)
+            Ok((body, out))
         }
     }
+}
+
+fn write_reconcile_json_file(path: &Path, (body, suffix): (&str, String)) -> Result<(), CliError> {
+    use std::io::Write as _;
+
+    fs::File::create(path)
+        .and_then(|mut file| {
+            file.write_all(body.as_bytes())?;
+            file.write_all(suffix.as_bytes())
+        })
+        .map_err(|e| CliError::io("write reconcile JSON", e))
 }
 
 #[expect(
@@ -919,7 +970,7 @@ fn render_human_analytics(
         .positions
         .iter()
         .filter(|p| p.status == "Active")
-        .take(12)
+        .take(HUMAN_POSITION_LIMIT)
     {
         write_stdout_line(&format!(
             "│    {} {:<18} {:<14} {} bal={}",
@@ -984,7 +1035,7 @@ fn write_reconciliation_exports(
         {
             fs::create_dir_all(parent).map_err(|e| CliError::io("create reconcile dir", e))?;
         }
-        fs::write(target, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+        write_reconcile_json_file(target, json)?;
         return Ok(ExportedArtifacts {
             csv_path: None,
             json_path: Some(format!("{}", target.display())),
@@ -999,7 +1050,7 @@ fn write_reconciliation_exports(
     let summary_path = target.join(format!("{stem}_summary.json"));
 
     write_reconcile_csv_file(&csv_path, base_csv, lot_summary)?;
-    fs::write(&json_path, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
+    write_reconcile_json_file(&json_path, json)?;
 
     let summary_doc = SummaryArtifact {
         schema_version: hpm_domain::SCHEMA_VERSION,
@@ -1224,6 +1275,61 @@ mod tests {
         enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger, write_reconcile_csv,
     };
     use crate::error::CliError;
+
+    #[test]
+    fn terminal_preview_counts_all_active_positions_and_keeps_full_exports() {
+        use crate::output::OutputFormat;
+        use alloy_primitives::Address;
+
+        let positions: Vec<_> = (1u8..=16)
+            .map(|id| hpm_indexer::DiscoveredPosition {
+                protocol: ProtocolId::Weth,
+                contract: Address::with_last_byte(id),
+                kind: DiscoveredPositionKind::TokenBalance,
+                status: match id {
+                    1 => PositionActivityStatus::Unverified,
+                    3 => PositionActivityStatus::HistoricalClosed,
+                    _ => PositionActivityStatus::Active,
+                },
+                balance_or_shares: Known::Known(U256::from(id)),
+                debt_amount: None,
+                claimable_rewards: None,
+                exchange_rate_e18: None,
+                clmm_detail: None,
+                lending_detail: None,
+                yield_tag: YieldComponentKind::Principal,
+                first_seen_block: None,
+                last_seen_block: None,
+            })
+            .collect();
+        for fmt in [OutputFormat::Human, OutputFormat::Compact] {
+            let (active, preview) = super::summarize_positions(&positions, fmt, None);
+            assert_eq!(active, 14);
+            assert_eq!(preview.len(), 12);
+            assert!(preview.iter().all(|row| row.status == "Active"));
+            assert_eq!(
+                preview.first().map(|row| row.contract),
+                Some(Address::with_last_byte(2))
+            );
+            assert_eq!(
+                preview.last().map(|row| row.contract),
+                Some(Address::with_last_byte(14))
+            );
+        }
+        for (fmt, export) in [
+            (OutputFormat::Human, Some(std::path::Path::new("reports"))),
+            (OutputFormat::Json, None),
+            (OutputFormat::Ndjson, None),
+        ] {
+            let (active, full) = super::summarize_positions(&positions, fmt, export);
+            assert_eq!(active, 14);
+            assert!(
+                full.iter()
+                    .map(|row| row.contract)
+                    .eq(positions.iter().map(|p| p.contract))
+            );
+        }
+    }
 
     /// Pins the lot-ledger summary counts for transfer and distribution entries: a transfer-in lot
     /// is not an opening lot and a distribution is not a disposal.
@@ -1480,6 +1586,59 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_json_borrows_the_original_body_and_writes_exact_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("wallet.json");
+        let summary = sample_lot_ledger_summary();
+        let compact = serde_json::to_string(&summary).expect("compact ledger");
+        let pretty = serde_json::to_string_pretty(&summary)
+            .expect("pretty ledger")
+            .replace('\n', "\n  ");
+        for (prefix, ending, suffix) in [
+            (
+                r#"  {"series":[ "二}" ]"#,
+                "  } ",
+                format!(r#","lot_ledger":{compact}}}"#),
+            ),
+            (
+                "{\r\n  \"series\": [ ]",
+                "\r\n}\r\n",
+                format!(",\n  \"lot_ledger\": {pretty}\n}}"),
+            ),
+        ] {
+            let input = format!("{prefix}{ending}");
+            let (body, _) = enrich_reconcile_json(&input, &summary).expect("enrich JSON");
+            assert_eq!(body, prefix, "borrow the entire original prefix");
+            assert_eq!(body.as_ptr(), input.as_ptr(), "reuse the input allocation");
+
+            std::fs::write(&path, [b'x'; 1024]).expect("seed longer JSON");
+            write_sample_export(&path, &input).expect("JSON export");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read JSON"),
+                format!("{prefix}{suffix}"),
+                "preserve original formatting and truncate stale bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_json_create_error_keeps_write_context() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("wallet.json");
+        std::fs::create_dir(&path).expect("block JSON creation");
+        assert!(
+            matches!(
+                write_sample_export(&path, r#"{"series":[]}"#),
+                Err(CliError::Io {
+                    context: "write reconcile JSON",
+                    ..
+                })
+            ),
+            "retain JSON write context on file creation errors"
+        );
+    }
+
+    #[test]
     fn reconcile_directory_writes_both_formats_and_summary() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let single = tmp.path().join("single.csv");
@@ -1606,8 +1765,9 @@ mod tests {
             ("non_object_null", "null"),
         ];
         for (label, input) in valid_cases {
-            let fast = enrich_reconcile_json(input, &summary)
+            let (body, suffix) = enrich_reconcile_json(input, &summary)
                 .map_err(|e| format!("{label}: fast failed: {e}"))?;
+            let fast = format!("{body}{suffix}");
             let dom = super::enrich_reconcile_json_dom_fallback(input, &summary)
                 .map_err(|e| format!("{label}: dom failed: {e}"))?;
             let fast_val: serde_json::Value = serde_json::from_str(&fast)
@@ -1627,15 +1787,17 @@ mod tests {
                 return Err(format!("{label}: canonical JSON byte mismatch"));
             }
         }
-        let compact_out = enrich_reconcile_json("{}", &summary)
+        let (body, suffix) = enrich_reconcile_json("{}", &summary)
             .map_err(|e| format!("compact empty failed: {e}"))?;
+        let compact_out = format!("{body}{suffix}");
         if compact_out.contains('\n') {
             return Err(format!(
                 "compact {{}} should stay single-line: {compact_out}"
             ));
         }
-        let pretty_out = enrich_reconcile_json(&multi_checkpoint_pretty, &summary)
+        let (body, suffix) = enrich_reconcile_json(&multi_checkpoint_pretty, &summary)
             .map_err(|e| format!("pretty failed: {e}"))?;
+        let pretty_out = format!("{body}{suffix}");
         if !pretty_out.contains("\n  \"lot_ledger\": {\n") {
             return Err(format!("pretty output lost indentation:\n{pretty_out}"));
         }
@@ -1788,8 +1950,9 @@ mod tests {
             ));
         }
 
-        let enriched_json = enrich_reconcile_json("{\"series\":[]}", &summary)
+        let (body, suffix) = enrich_reconcile_json("{\"series\":[]}", &summary)
             .map_err(|e| format!("enrich_reconcile_json: {e}"))?;
+        let enriched_json = format!("{body}{suffix}");
         let parsed: serde_json::Value = serde_json::from_str(&enriched_json)
             .map_err(|e| format!("parse enriched json: {e}"))?;
         if parsed

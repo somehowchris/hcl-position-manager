@@ -831,11 +831,55 @@ const U256_ZERO: U256Limbs = [0, 0, 0, 0];
 /// Unit value `1` in 4-limb 256-bit representation.
 const U256_ONE: U256Limbs = [1, 0, 0, 0];
 
+/// Standard 18-decimal native unit (`10^18` wei per ETH / OP / Base / Arbitrum native token).
+const WEI_PER_ETH_U64: u64 = 1_000_000_000_000_000_000;
+
+/// Maximum `m_tier_bps` for the exact overflow-free `u128` product path (`m_scaled <= 10^9 < 2^30`).
+const FAST_U128_MAX_M_TIER_BPS: u32 = 100_000;
+
+/// High-limb ceiling `< 2^33` ensuring `x < 2^97` so `(x + y) * m_scaled < 2^98 * 2^30 = 2^128`.
+const FAST_U128_HI_LIMIT: u64 = 1u64 << 33;
+
+/// Splits a `u128` into little-endian `(lo, hi)` `u64` words with zero `as` casts.
+#[inline]
+const fn split_u128(val: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = val.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+#[inline]
+const fn join_u128(lo: u64, hi: u64) -> u128 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = lo.to_le_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = hi.to_le_bytes();
+    u128::from_le_bytes([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+    ])
+}
+
 /// Converts a `u128` into little-endian 4-limb [`U256Limbs`].
 #[must_use]
-pub fn u256_limbs_from_u128(val: u128) -> U256Limbs {
-    let lo = u64::try_from(val & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
-    let hi = u64::try_from(val >> 64).unwrap_or(0);
+pub const fn u256_limbs_from_u128(val: u128) -> U256Limbs {
+    let (lo, hi) = split_u128(val);
     [lo, hi, 0, 0]
 }
 
@@ -929,28 +973,36 @@ const fn u256_sat_sub(a: U256Limbs, b: U256Limbs) -> U256Limbs {
     }
 }
 
-/// Exact 4-limb x 1-limb -> 5-limb (320-bit) product with zero overflow.
+/// Subtracts `1` from a non-zero 320-bit integer `[u64; 5]`.
+#[inline]
+const fn u320_sub_one(u: [u64; 5]) -> [u64; 5] {
+    let (d0, b0) = u[0].overflowing_sub(1);
+    let (d1, b1) = u[1].overflowing_sub(if b0 { 1 } else { 0 });
+    let (d2, b2) = u[2].overflowing_sub(if b1 { 1 } else { 0 });
+    let (d3, b3) = u[3].overflowing_sub(if b2 { 1 } else { 0 });
+    [d0, d1, d2, d3, u[4].wrapping_sub(if b3 { 1 } else { 0 })]
+}
+
+/// Exact straight-line 4-limb x 1-limb -> 5-limb (320-bit) product.
 #[inline]
 fn u256_mul_u64_wide(a: U256Limbs, k: u64) -> [u64; 5] {
-    const LO_MASK: u128 = 0xFFFF_FFFF_FFFF_FFFF;
     let k128 = u128::from(k);
-
-    let p0 = u128::from(a[0]).wrapping_mul(k128);
-    let o0 = u64::try_from(p0 & LO_MASK).unwrap_or(0);
-    let c0 = p0 >> 64;
-
-    let p1 = u128::from(a[1]).wrapping_mul(k128).wrapping_add(c0);
-    let o1 = u64::try_from(p1 & LO_MASK).unwrap_or(0);
-    let c1 = p1 >> 64;
-
-    let p2 = u128::from(a[2]).wrapping_mul(k128).wrapping_add(c1);
-    let o2 = u64::try_from(p2 & LO_MASK).unwrap_or(0);
-    let c2 = p2 >> 64;
-
-    let p3 = u128::from(a[3]).wrapping_mul(k128).wrapping_add(c2);
-    let o3 = u64::try_from(p3 & LO_MASK).unwrap_or(0);
-    let o4 = u64::try_from(p3 >> 64).unwrap_or(0);
-
+    let (o0, c0) = split_u128(u128::from(a[0]).wrapping_mul(k128));
+    let (o1, c1) = split_u128(
+        u128::from(a[1])
+            .wrapping_mul(k128)
+            .wrapping_add(u128::from(c0)),
+    );
+    let (o2, c2) = split_u128(
+        u128::from(a[2])
+            .wrapping_mul(k128)
+            .wrapping_add(u128::from(c1)),
+    );
+    let (o3, o4) = split_u128(
+        u128::from(a[3])
+            .wrapping_mul(k128)
+            .wrapping_add(u128::from(c2)),
+    );
     [o0, o1, o2, o3, o4]
 }
 
@@ -967,7 +1019,396 @@ const fn u320_cmp(a: [u64; 5], b: [u64; 5]) -> Ordering {
     u256_cmp([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]])
 }
 
+/// Branchless 320-bit exact Hensel division (`u[4] < ODD << SHIFT`, `ODD < 2^43`).
+#[inline]
+fn div_u320_by_hensel<
+    const SHIFT: u32,
+    const ODD: u64,
+    const INV: u64,
+    const B1: u64,
+    const B2: u64,
+    const B3: u64,
+    const B4: u64,
+>(
+    u: [u64; 5],
+) -> (U256Limbs, u64) {
+    let mask = (1u64 << SHIFT).wrapping_sub(1);
+    let r_low = u[0] & mask;
+    let rsh = 64u32.wrapping_sub(SHIFT);
+    let t0 = (u[0] >> SHIFT) | (u[1] << rsh);
+    let t1 = (u[1] >> SHIFT) | (u[2] << rsh);
+    let t2 = (u[2] >> SHIFT) | (u[3] << rsh);
+    let t3 = (u[3] >> SHIFT) | (u[4] << rsh);
+    let t4 = u[4] >> SHIFT;
+
+    let sum = u128::from(t0)
+        .wrapping_add(u128::from(t1).wrapping_mul(u128::from(B1)))
+        .wrapping_add(u128::from(t2).wrapping_mul(u128::from(B2)))
+        .wrapping_add(u128::from(t3).wrapping_mul(u128::from(B3)))
+        .wrapping_add(u128::from(t4).wrapping_mul(u128::from(B4)));
+    let rem_k = split_u128(sum.checked_rem(u128::from(ODD)).unwrap_or(0)).0;
+
+    let (w0, b0) = t0.overflowing_sub(rem_k);
+    let q0 = w0.wrapping_mul(INV);
+    let (_, hi0) = split_u128(u128::from(q0).wrapping_mul(u128::from(ODD)));
+    let c0 = hi0.wrapping_add(u64::from(b0));
+
+    let (w1, b1) = t1.overflowing_sub(c0);
+    let q1 = w1.wrapping_mul(INV);
+    let (_, hi1) = split_u128(u128::from(q1).wrapping_mul(u128::from(ODD)));
+    let c1 = hi1.wrapping_add(u64::from(b1));
+
+    let (w2, b2) = t2.overflowing_sub(c1);
+    let q2 = w2.wrapping_mul(INV);
+    let (_, hi2) = split_u128(u128::from(q2).wrapping_mul(u128::from(ODD)));
+    let c2 = hi2.wrapping_add(u64::from(b2));
+
+    let q3 = t3.wrapping_sub(c2).wrapping_mul(INV);
+    ([q0, q1, q2, q3], (rem_k << SHIFT) | r_low)
+}
+
+#[inline]
+fn div_u320_by_bps(u: [u64; 5]) -> (U256Limbs, u64) {
+    div_u320_by_hensel::<4, 625, 0xd288_ce70_3afb_7e91, 366, 206, 396, 561>(u)
+}
+
+#[inline]
+fn div_u320_by_bps_sq(u: [u64; 5]) -> (U256Limbs, u64) {
+    div_u320_by_hensel::<8, 390_625, 0xc767_074b_22e9_0e21, 176_616, 242_706, 137_896, 343_061>(u)
+}
+
+#[inline]
+fn div_u320_by_1e18(u: [u64; 5]) -> (U256Limbs, u64) {
+    div_u320_by_hensel::<
+        18,
+        3_814_697_265_625,
+        0xc177_3b91_fac1_0669,
+        1_062_234_942_241,
+        345_586_570_831,
+        2_416_915_372_271,
+        649_946_046_186,
+    >(u)
+}
+
+/// Exact `floor(val / d)` for `val < 2^111` and `10_000 <= d <= 100_000` using a single 64-bit
+/// reciprocal division and three 64-bit multiplies (zero `__udivti3` calls).
+#[inline]
+fn div_u111_by_u32_fast(val: u128, d: u64) -> u128 {
+    let rcp = (1u64 << 63).wrapping_div(d);
+    let step = |x: u64| -> (u64, u64) {
+        let p = u128::from(x).wrapping_mul(u128::from(rcp));
+        let mut q = split_u128(p << 1).1;
+        let mut r = x.wrapping_sub(q.wrapping_mul(d));
+        if r >= d {
+            q = q.wrapping_add(1);
+            r = r.wrapping_sub(d);
+        }
+        (q, r)
+    };
+    let (lo, hi) = split_u128(val);
+    let (q_hi, r1) = step(hi);
+    let (q_mid, r2) = step((r1 << 46) | (lo >> 18));
+    let (q_bot, _) = step((r2 << 18) | (lo & 0x3_FFFF));
+    join_u128((q_mid << 18) | q_bot, q_hi)
+}
+
+/// Computes `floor((lhs_i1 - 1) / (m_tier_bps * 10_000))` for `lhs_i1 < 2^97 * 10^8` and
+/// `10_000 <= m_tier_bps <= 100_000` without `__udivti3` (3 register args, zero stack args).
+#[inline(never)]
+fn compute_c_max_i1_u128(lhs_i1: u128, m_tier_bps: u32) -> u128 {
+    if lhs_i1 == 0 {
+        return 0;
+    }
+    let pm1 = lhs_i1.wrapping_sub(1);
+    match m_tier_bps {
+        11_500 => pm1 / 115_000_000,
+        15_000 => pm1 / 150_000_000,
+        30_000 => pm1 / 300_000_000,
+        10_000 => pm1 / 100_000_000,
+        _ => div_u111_by_u32_fast(pm1 / 10_000, u64::from(m_tier_bps)),
+    }
+}
+
+/// Encodes the `(I2)` cost ceiling state without boolean flags or redundant divisions.
+#[derive(Clone, Copy)]
+enum I2Ceiling<T> {
+    Catastrophic,
+    Standard,
+    Precomputed(T),
+}
+
+/// Pure register `u128` `(I3)` bribe ceiling with zero-division policy & `(I2)` short-circuits.
+/// Precondition: `c_fixed + policy_cap < 2^98`, `delta_loss < 2^97`, `v_pre < 2^97`,
+/// `m_tier_bps <= 100_000`, so every intermediate product fits strictly in `u128`.
+#[expect(
+    clippy::inline_always,
+    clippy::too_many_arguments,
+    reason = "inlines pure-register (I3) short-circuit to avoid passing 8 arguments via stack"
+)]
+#[inline(always)]
+fn compute_bribe_max_u128_fast(
+    lhs_i1: u128,
+    m_tier_bps: u32,
+    m_scaled: u64,
+    allowed_cost: u128,
+    delta_loss: u128,
+    c_fixed: u128,
+    policy_cap: u128,
+    i2_ceiling: I2Ceiling<u128>,
+) -> u128 {
+    if policy_cap == 0 || lhs_i1 == 0 {
+        return 0;
+    }
+    let c_pol = c_fixed.wrapping_add(policy_cap);
+    let i2_ok = match i2_ceiling {
+        I2Ceiling::Precomputed(c_max_i2) => c_pol <= c_max_i2,
+        I2Ceiling::Catastrophic => c_pol < delta_loss,
+        I2Ceiling::Standard => c_pol.wrapping_mul(10_000) <= allowed_cost,
+    };
+    if i2_ok && lhs_i1 > c_pol.wrapping_mul(u128::from(m_scaled)) {
+        return policy_cap;
+    }
+    let c_max_i2 = match i2_ceiling {
+        I2Ceiling::Catastrophic => {
+            let c_max_i1 = compute_c_max_i1_u128(lhs_i1, m_tier_bps);
+            return policy_cap.min(c_max_i1.saturating_sub(c_fixed));
+        }
+        I2Ceiling::Precomputed(v) => v,
+        I2Ceiling::Standard => allowed_cost / 10_000,
+    };
+    if c_max_i2 <= c_fixed {
+        return 0;
+    }
+    let c_max_joint = if lhs_i1 > c_max_i2.wrapping_mul(u128::from(m_scaled)) {
+        c_max_i2
+    } else {
+        compute_c_max_i1_u128(lhs_i1, m_tier_bps)
+    };
+    policy_cap.min(c_max_joint.saturating_sub(c_fixed))
+}
+
+/// Computes `c_max_i1 = floor((lhs_i1 - 1) / m_scaled)` for full 256-bit `U256Limbs`.
+#[inline]
+fn compute_c_max_i1_u320(
+    lhs_i1: [u64; 5],
+    delta_loss: U256Limbs,
+    p_prod: u64,
+    m_scaled: u64,
+) -> Result<U256Limbs, KernelMathError> {
+    if (lhs_i1[0] | lhs_i1[1] | lhs_i1[2] | lhs_i1[3] | lhs_i1[4]) == 0 {
+        return Ok(U256_ZERO);
+    }
+    let p_minus_1 = u320_sub_one(lhs_i1);
+    match m_scaled {
+        115_000_000 => Ok(div_u320_by_hensel::<
+            6,
+            1_796_875,
+            0x57de_becd_8d27_88a3,
+            1_582_866,
+            1_102_081,
+            762_896,
+            1_046_186,
+        >(p_minus_1)
+        .0),
+        150_000_000 => Ok(div_u320_by_hensel::<
+            7,
+            1_171_875,
+            0x97cd_026e_60f8_5a0b,
+            567_241,
+            633_331,
+            137_896,
+            1_124_311,
+        >(p_minus_1)
+        .0),
+        300_000_000 => Ok(div_u320_by_hensel::<
+            8,
+            1_171_875,
+            0x97cd_026e_60f8_5a0b,
+            567_241,
+            633_331,
+            137_896,
+            1_124_311,
+        >(p_minus_1)
+        .0),
+        100_000_000 => Ok(div_u320_by_bps_sq(p_minus_1).0),
+        _ => {
+            let ceil_i1 = checked_mul_div_u256(
+                delta_loss,
+                [p_prod, 0, 0, 0],
+                [m_scaled, 0, 0, 0],
+                Rounding::Up,
+            )?;
+            Ok(u256_sat_sub(ceil_i1, U256_ONE))
+        }
+    }
+}
+
+/// Computes `c_bribe_max` for full 256-bit `U256Limbs` with zero-division short-circuits.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses precomputed wide products across evaluate_protection_trigger, max_bribe_ceiling_i3, and select_optimal_bid_tier"
+)]
+fn compute_bribe_max_u256_fast(
+    lhs_i1: [u64; 5],
+    delta_loss: U256Limbs,
+    p_prod: u64,
+    m_scaled: u64,
+    allowed_cost_320: [u64; 5],
+    c_fixed: U256Limbs,
+    policy_cap: U256Limbs,
+    i2_ceiling: I2Ceiling<U256Limbs>,
+) -> Result<U256Limbs, KernelMathError> {
+    if u256_is_zero(policy_cap) || (lhs_i1[0] | lhs_i1[1] | lhs_i1[2] | lhs_i1[3] | lhs_i1[4]) == 0
+    {
+        return Ok(U256_ZERO);
+    }
+    if let Some(c_pol) = u256_checked_add(c_fixed, policy_cap) {
+        let i2_pol_ok = match i2_ceiling {
+            I2Ceiling::Precomputed(c_max_i2) => {
+                !matches!(u256_cmp(c_pol, c_max_i2), Ordering::Greater)
+            }
+            I2Ceiling::Catastrophic => matches!(u256_cmp(c_pol, delta_loss), Ordering::Less),
+            I2Ceiling::Standard => !matches!(
+                u320_cmp(u256_mul_u64_wide(c_pol, 10_000), allowed_cost_320),
+                Ordering::Greater
+            ),
+        };
+        if i2_pol_ok
+            && matches!(
+                u320_cmp(lhs_i1, u256_mul_u64_wide(c_pol, m_scaled)),
+                Ordering::Greater
+            )
+        {
+            return Ok(policy_cap);
+        }
+    }
+    let c_max_i2 = match i2_ceiling {
+        I2Ceiling::Catastrophic => {
+            let c_max_i1 = compute_c_max_i1_u320(lhs_i1, delta_loss, p_prod, m_scaled)?;
+            return Ok(u256_min(policy_cap, u256_sat_sub(c_max_i1, c_fixed)));
+        }
+        I2Ceiling::Precomputed(v) => v,
+        I2Ceiling::Standard => div_u320_by_bps(allowed_cost_320).0,
+    };
+    if !matches!(u256_cmp(c_max_i2, c_fixed), Ordering::Greater) {
+        return Ok(U256_ZERO);
+    }
+    let c_max_joint = if matches!(
+        u320_cmp(lhs_i1, u256_mul_u64_wide(c_max_i2, m_scaled)),
+        Ordering::Greater
+    ) {
+        c_max_i2
+    } else {
+        compute_c_max_i1_u320(lhs_i1, delta_loss, p_prod, m_scaled)?
+    };
+    Ok(u256_min(policy_cap, u256_sat_sub(c_max_joint, c_fixed)))
+}
+
+/// Returns `Some(c_fixed)` when all `inputs` (and `extra_limbs`) plus `c_fixed` fit strictly
+/// below `2^97` and `m_tier_bps <= 100_000`, so every intermediate product fits in `u128`.
+#[expect(
+    clippy::inline_always,
+    reason = "single-entry fast-path predicate inlined into the 3 hot trigger evaluators"
+)]
+#[inline(always)]
+const fn try_fixed_costs_fast_u128(
+    inputs: &ProtectionCostInputs,
+    extra_limbs: &U256Limbs,
+) -> Option<u128> {
+    let hi23 = inputs.v_pre_base[2]
+        | inputs.v_pre_base[3]
+        | inputs.v_post_unprotected_base[2]
+        | inputs.v_post_unprotected_base[3]
+        | inputs.c_slippage_base[2]
+        | inputs.c_slippage_base[3]
+        | inputs.c_exec_gas_base[2]
+        | inputs.c_exec_gas_base[3]
+        | inputs.c_l1_da_base[2]
+        | inputs.c_l1_da_base[3]
+        | inputs.c_operator_base[2]
+        | inputs.c_operator_base[3]
+        | inputs.c_reentry_buf_base[2]
+        | inputs.c_reentry_buf_base[3]
+        | inputs.policy_fee_ceiling_base[2]
+        | inputs.policy_fee_ceiling_base[3]
+        | extra_limbs[2]
+        | extra_limbs[3];
+    if hi23 != 0 || inputs.m_tier_bps > FAST_U128_MAX_M_TIER_BPS {
+        return None;
+    }
+    let limb1_or = inputs.v_pre_base[1]
+        | inputs.v_post_unprotected_base[1]
+        | inputs.c_slippage_base[1]
+        | inputs.c_exec_gas_base[1]
+        | inputs.c_l1_da_base[1]
+        | inputs.c_operator_base[1]
+        | inputs.c_reentry_buf_base[1]
+        | inputs.policy_fee_ceiling_base[1]
+        | extra_limbs[1];
+    if limb1_or >= FAST_U128_HI_LIMIT {
+        return None;
+    }
+    let c_fixed = join_u128(inputs.c_slippage_base[0], inputs.c_slippage_base[1])
+        .wrapping_add(join_u128(
+            inputs.c_exec_gas_base[0],
+            inputs.c_exec_gas_base[1],
+        ))
+        .wrapping_add(join_u128(inputs.c_l1_da_base[0], inputs.c_l1_da_base[1]))
+        .wrapping_add(join_u128(
+            inputs.c_operator_base[0],
+            inputs.c_operator_base[1],
+        ))
+        .wrapping_add(join_u128(
+            inputs.c_reentry_buf_base[0],
+            inputs.c_reentry_buf_base[1],
+        ));
+    if split_u128(c_fixed).1 < FAST_U128_HI_LIMIT {
+        Some(c_fixed)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn validate_cost_inputs(inputs: &ProtectionCostInputs) -> Result<(), KernelMathError> {
+    if u32::from(inputs.p_material_bps) > BPS_DENOMINATOR
+        || u32::from(inputs.p_incl_bps) > BPS_DENOMINATOR
+        || u32::from(inputs.max_exit_cost_bps) > BPS_DENOMINATOR
+        || u32::from(inputs.catastrophic_loss_bps) > BPS_DENOMINATOR
+    {
+        return Err(KernelMathError::InvalidBps);
+    }
+    if inputs.m_tier_bps < BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidInput);
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_cat_active_u256(inputs: &ProtectionCostInputs, delta_loss: U256Limbs) -> bool {
+    inputs.allow_catastrophic_override
+        && !matches!(
+            u320_cmp(
+                u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.catastrophic_loss_bps)),
+                u256_mul_u64_wide(delta_loss, u64::from(BPS_DENOMINATOR)),
+            ),
+            Ordering::Greater
+        )
+}
+
+#[inline]
+fn validate_tiers_bps(tiers: &[BidTierCandidate]) -> Result<(), KernelMathError> {
+    for &tier in tiers {
+        if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
+            return Err(KernelMathError::InvalidBps);
+        }
+    }
+    Ok(())
+}
+
 /// Checked sum of the 5 non-bribe fixed exit-cost components in 256-bit `U256Limbs`.
+#[inline]
 fn checked_sum_fixed_costs_u256(
     inputs: &ProtectionCostInputs,
 ) -> Result<U256Limbs, KernelMathError> {
@@ -994,6 +1435,39 @@ pub fn wei_to_base_units_ceil(
     native_price_base: U256Limbs,
     wei_per_native: U256Limbs,
 ) -> Result<U256Limbs, KernelMathError> {
+    if wei_per_native[0] == WEI_PER_ETH_U64
+        && (wei_per_native[1] | wei_per_native[2] | wei_per_native[3]) == 0
+    {
+        let prod = if (native_price_base[1] | native_price_base[2] | native_price_base[3]) == 0 {
+            u256_mul_u64_wide(fee_wei, native_price_base[0])
+        } else if (fee_wei[1] | fee_wei[2] | fee_wei[3]) == 0 {
+            u256_mul_u64_wide(native_price_base, fee_wei[0])
+        } else if (fee_wei[2] | fee_wei[3] | native_price_base[2] | native_price_base[3]) == 0 {
+            let (hi, lo) = mul_u128_wide(
+                join_u128(fee_wei[0], fee_wei[1]),
+                join_u128(native_price_base[0], native_price_base[1]),
+            );
+            if hi == 0 {
+                let q = lo / 1_000_000_000_000_000_000;
+                let rem = lo.wrapping_sub(q.wrapping_mul(u128::from(WEI_PER_ETH_U64)));
+                return Ok(u256_limbs_from_u128(q.wrapping_add(u128::from(rem != 0))));
+            }
+            let (p0, p1) = split_u128(lo);
+            let (p2, p3) = split_u128(hi);
+            [p0, p1, p2, p3, 0]
+        } else {
+            return checked_mul_div_u256(fee_wei, native_price_base, wei_per_native, Rounding::Up);
+        };
+        if prod[4] >= WEI_PER_ETH_U64 {
+            return Err(KernelMathError::Overflow);
+        }
+        let (q, rem) = div_u320_by_1e18(prod);
+        return if rem != 0 {
+            u256_checked_add(q, U256_ONE).ok_or(KernelMathError::Overflow)
+        } else {
+            Ok(q)
+        };
+    }
     checked_mul_div_u256(fee_wei, native_price_base, wei_per_native, Rounding::Up)
 }
 
@@ -1018,6 +1492,12 @@ pub fn base_units_to_wei_floor(
     )
 }
 
+#[cold]
+#[inline(never)]
+fn expected_loss_saved_floor_u256_slow(delta_loss_base: U256Limbs, p_prod: u64) -> U256Limbs {
+    div_u320_by_bps_sq(u256_mul_u64_wide(delta_loss_base, p_prod)).0
+}
+
 /// Computes conservative expected loss saved in 256-bit `base_currency` units rounded
 /// [`Rounding::Down`] (`floor(delta_loss * p_material * p_incl / 10^8)`).
 ///
@@ -1033,13 +1513,46 @@ pub fn expected_loss_saved_floor(
         return Err(KernelMathError::InvalidBps);
     }
     let p_prod = u64::from(p_material_bps).wrapping_mul(u64::from(p_incl_bps));
-    let bps_sq = u64::from(BPS_DENOMINATOR).wrapping_mul(u64::from(BPS_DENOMINATOR));
-    checked_mul_div_u256(
-        delta_loss_base,
-        [p_prod, 0, 0, 0],
-        [bps_sq, 0, 0, 0],
-        Rounding::Down,
-    )
+    if (delta_loss_base[2] | delta_loss_base[3]) == 0 && delta_loss_base[1] < (1u64 << 37) {
+        let prod =
+            join_u128(delta_loss_base[0], delta_loss_base[1]).wrapping_mul(u128::from(p_prod));
+        return Ok(u256_limbs_from_u128(prod / 100_000_000));
+    }
+    if p_prod == 0 || u256_is_zero(delta_loss_base) {
+        return Ok(U256_ZERO);
+    }
+    if p_prod == 100_000_000 {
+        return Ok(delta_loss_base);
+    }
+    Ok(expected_loss_saved_floor_u256_slow(delta_loss_base, p_prod))
+}
+
+#[cold]
+#[inline(never)]
+fn reentry_buffer_ceil_u256_slow(
+    exit_value_base: U256Limbs,
+    reentry_slippage_bps: u16,
+    reentry_gas_base: U256Limbs,
+    forgone_yield_base: U256Limbs,
+) -> Result<U256Limbs, KernelMathError> {
+    let reentry_slippage = if reentry_slippage_bps == 0 || u256_is_zero(exit_value_base) {
+        U256_ZERO
+    } else if u32::from(reentry_slippage_bps) == BPS_DENOMINATOR {
+        exit_value_base
+    } else {
+        let (q, rem) = div_u320_by_bps(u256_mul_u64_wide(
+            exit_value_base,
+            u64::from(reentry_slippage_bps),
+        ));
+        if rem != 0 {
+            u256_checked_add(q, U256_ONE).ok_or(KernelMathError::Overflow)?
+        } else {
+            q
+        }
+    };
+    let with_gas =
+        u256_checked_add(reentry_slippage, reentry_gas_base).ok_or(KernelMathError::Overflow)?;
+    u256_checked_add(with_gas, forgone_yield_base).ok_or(KernelMathError::Overflow)
 }
 
 /// Computes the 256-bit conservative re-entry cost buffer (`C_reentry_buf`, `SPEC-14 §3.3`):
@@ -1058,15 +1571,31 @@ pub fn reentry_buffer_ceil(
     if u32::from(reentry_slippage_bps) > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
     }
-    let reentry_slippage = checked_mul_div_u256(
+    if (exit_value_base[2]
+        | exit_value_base[3]
+        | reentry_gas_base[2]
+        | reentry_gas_base[3]
+        | forgone_yield_base[2]
+        | forgone_yield_base[3])
+        == 0
+        && exit_value_base[1] < (1u64 << 50)
+    {
+        let prod = join_u128(exit_value_base[0], exit_value_base[1])
+            .wrapping_mul(u128::from(reentry_slippage_bps));
+        let slip = prod.wrapping_add(9_999) / 10_000;
+        let gas = join_u128(reentry_gas_base[0], reentry_gas_base[1]);
+        let forgone = join_u128(forgone_yield_base[0], forgone_yield_base[1]);
+        let (s1, c1) = slip.overflowing_add(gas);
+        let (s2, c2) = s1.overflowing_add(forgone);
+        let (lo, hi) = split_u128(s2);
+        return Ok([lo, hi, u64::from(c1).wrapping_add(u64::from(c2)), 0]);
+    }
+    reentry_buffer_ceil_u256_slow(
         exit_value_base,
-        [u64::from(reentry_slippage_bps), 0, 0, 0],
-        [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-        Rounding::Up,
-    )?;
-    let with_gas =
-        u256_checked_add(reentry_slippage, reentry_gas_base).ok_or(KernelMathError::Overflow)?;
-    u256_checked_add(with_gas, forgone_yield_base).ok_or(KernelMathError::Overflow)
+        reentry_slippage_bps,
+        reentry_gas_base,
+        forgone_yield_base,
+    )
 }
 
 /// Evaluates strict `(I1)` economic margin inequality over full 256-bit amounts using exact
@@ -1138,6 +1667,41 @@ pub fn meets_cost_ceiling_i2(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn max_bribe_ceiling_i3_u256_slow(
+    inputs: &ProtectionCostInputs,
+) -> Result<U256Limbs, KernelMathError> {
+    let c_fixed = checked_sum_fixed_costs_u256(inputs)?;
+    let delta_loss = u256_sat_sub(inputs.v_pre_base, inputs.v_post_unprotected_base);
+    let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
+    if u256_is_zero(delta_loss) || p_prod == 0 || u256_is_zero(inputs.policy_fee_ceiling_base) {
+        return Ok(U256_ZERO);
+    }
+    let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+    let lhs_i1 = u256_mul_u64_wide(delta_loss, p_prod);
+    let cat_active = is_cat_active_u256(inputs, delta_loss);
+    let allowed_cost_320 = if cat_active {
+        [0; 5]
+    } else {
+        u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.max_exit_cost_bps))
+    };
+    compute_bribe_max_u256_fast(
+        lhs_i1,
+        delta_loss,
+        p_prod,
+        m_scaled,
+        allowed_cost_320,
+        c_fixed,
+        inputs.policy_fee_ceiling_base,
+        if cat_active {
+            I2Ceiling::Catastrophic
+        } else {
+            I2Ceiling::Standard
+        },
+    )
+}
+
 /// Computes the full 256-bit `(I3)` joint optimal bribe ceiling `C_bribe_max` (`SPEC-14 §3.3`),
 /// bounded simultaneously by strict `(I1)`, `(I2)` (or active catastrophic override), and
 /// `policy_fee_ceiling_base`.
@@ -1148,176 +1712,55 @@ pub fn meets_cost_ceiling_i2(
 /// [`KernelMathError::InvalidInput`] if `m_tier_bps < 10_000`, or [`KernelMathError::Overflow`]
 /// if summing the 5 fixed cost components exceeds `2^256 - 1`.
 pub fn max_bribe_ceiling_i3(inputs: &ProtectionCostInputs) -> Result<U256Limbs, KernelMathError> {
-    if u32::from(inputs.p_material_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.p_incl_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.max_exit_cost_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.catastrophic_loss_bps) > BPS_DENOMINATOR
-    {
-        return Err(KernelMathError::InvalidBps);
-    }
-    if inputs.m_tier_bps < BPS_DENOMINATOR {
-        return Err(KernelMathError::InvalidInput);
-    }
-    let c_fixed = checked_sum_fixed_costs_u256(inputs)?;
-    let delta_loss = u256_sat_sub(inputs.v_pre_base, inputs.v_post_unprotected_base);
-    let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
-    let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
-    let ceil_i1 = checked_mul_div_u256(
-        delta_loss,
-        [p_prod, 0, 0, 0],
-        [m_scaled, 0, 0, 0],
-        Rounding::Up,
-    )?;
-    let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
-
-    let scaled_loss = u256_mul_u64_wide(delta_loss, u64::from(BPS_DENOMINATOR));
-    let catastrophic_floor =
-        u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.catastrophic_loss_bps));
-    let cat_active = inputs.allow_catastrophic_override
-        && !matches!(u320_cmp(catastrophic_floor, scaled_loss), Ordering::Greater);
-    let c_max_i2 = if cat_active {
-        u256_sat_sub(delta_loss, U256_ONE)
-    } else {
-        checked_mul_div_u256(
-            inputs.v_pre_base,
-            [u64::from(inputs.max_exit_cost_bps), 0, 0, 0],
-            [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-            Rounding::Down,
-        )?
-    };
-
-    let c_max_joint = u256_min(c_max_i1, c_max_i2);
-    let room = u256_sat_sub(c_max_joint, c_fixed);
-    Ok(u256_min(inputs.policy_fee_ceiling_base, room))
-}
-
-/// Tier-invariant precomputed quantities hoisted across [`select_optimal_bid_tier`].
-///
-/// Deferring the `(I2)` and `(I1)` divisions until a candidate actually fires eliminates every
-/// 256-bit division from suppressed evaluations and from non-winning bid-tier candidates.
-struct PrecomputedTriggerCtx {
-    v_pre_base: U256Limbs,
-    c_fixed: U256Limbs,
-    delta_loss: U256Limbs,
-    p_material_bps: u16,
-    max_exit_cost_bps: u16,
-    m_scaled: u64,
-    allowed_cost_320: [u64; 5],
-    cat_active: bool,
-    policy_fee_ceiling_base: U256Limbs,
-}
-
-impl PrecomputedTriggerCtx {
-    /// Precomputes division-free tier-invariant `(I1)/(I2)` quantities from validated inputs.
-    #[inline]
-    fn from_validated(
-        inputs: &ProtectionCostInputs,
-        c_fixed: U256Limbs,
-        delta_loss: U256Limbs,
-    ) -> Self {
-        let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
-        let allowed_cost_320 =
-            u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.max_exit_cost_bps));
-        let cat_active = inputs.allow_catastrophic_override
-            && !matches!(
-                u320_cmp(
-                    u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.catastrophic_loss_bps)),
-                    u256_mul_u64_wide(delta_loss, u64::from(BPS_DENOMINATOR)),
-                ),
-                Ordering::Greater
-            );
-        Self {
-            v_pre_base: inputs.v_pre_base,
-            c_fixed,
-            delta_loss,
-            p_material_bps: inputs.p_material_bps,
-            max_exit_cost_bps: inputs.max_exit_cost_bps,
-            m_scaled,
-            allowed_cost_320,
-            cat_active,
-            policy_fee_ceiling_base: inputs.policy_fee_ceiling_base,
-        }
-    }
-
-    /// Computes the `(I3)` joint optimal bribe ceiling for a candidate that has already passed
-    /// `(I1)`, `(I2)`, and `c_bribe_base <= policy_fee_ceiling_base`.
-    #[inline]
-    fn compute_bribe_max(
-        &self,
-        c_bribe_base: U256Limbs,
-        p_incl_bps: u16,
-    ) -> Result<U256Limbs, KernelMathError> {
-        // Because (I1) and (I2) already hold, `c_fixed + c_bribe_base <= c_max_joint`, hence
-        // `room >= c_bribe_base`. When `c_bribe_base == policy_fee_ceiling_base`, `min(policy, room)`
-        // equals `policy_fee_ceiling_base` without any division.
-        if c_bribe_base == self.policy_fee_ceiling_base {
-            return Ok(self.policy_fee_ceiling_base);
-        }
-        let p_prod = u64::from(self.p_material_bps).wrapping_mul(u64::from(p_incl_bps));
-        let ceil_i1 = checked_mul_div_u256(
-            self.delta_loss,
-            [p_prod, 0, 0, 0],
-            [self.m_scaled, 0, 0, 0],
-            Rounding::Up,
-        )?;
-        let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
-        let c_max_i2 = if self.cat_active {
-            u256_sat_sub(self.delta_loss, U256_ONE)
-        } else {
-            checked_mul_div_u256(
-                self.v_pre_base,
-                [u64::from(self.max_exit_cost_bps), 0, 0, 0],
-                [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-                Rounding::Down,
-            )?
-        };
-        let c_max_joint = u256_min(c_max_i1, c_max_i2);
-        let room = u256_sat_sub(c_max_joint, self.c_fixed);
-        Ok(u256_min(self.policy_fee_ceiling_base, room))
-    }
-
-    /// Division-free `(I1)` and `(I2)` feasibility check for one candidate, returning
-    /// `Some(used_catastrophic_override)` when both hold.
-    #[inline]
-    fn check_i1_i2(&self, c_total: U256Limbs, p_incl_bps: u16) -> Option<bool> {
-        let p_prod = u64::from(self.p_material_bps).wrapping_mul(u64::from(p_incl_bps));
-        let lhs_i1 = u256_mul_u64_wide(self.delta_loss, p_prod);
-        let rhs_i1 = u256_mul_u64_wide(c_total, self.m_scaled);
-        if !matches!(u320_cmp(lhs_i1, rhs_i1), Ordering::Greater) {
-            return None;
-        }
-        let scaled_cost = u256_mul_u64_wide(c_total, u64::from(BPS_DENOMINATOR));
-        let std_ok = !matches!(
-            u320_cmp(scaled_cost, self.allowed_cost_320),
-            Ordering::Greater
+    validate_cost_inputs(inputs)?;
+    if let Some(c_fixed) = try_fixed_costs_fast_u128(inputs, &U256_ZERO) {
+        let v_pre = join_u128(inputs.v_pre_base[0], inputs.v_pre_base[1]);
+        let v_post = join_u128(
+            inputs.v_post_unprotected_base[0],
+            inputs.v_post_unprotected_base[1],
         );
-        let i2_ok = std_ok
-            || (self.cat_active && matches!(u256_cmp(c_total, self.delta_loss), Ordering::Less));
-        i2_ok.then_some(!std_ok)
+        let delta_loss = v_pre.saturating_sub(v_post);
+        let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
+        let policy_cap = join_u128(
+            inputs.policy_fee_ceiling_base[0],
+            inputs.policy_fee_ceiling_base[1],
+        );
+        if delta_loss == 0 || p_prod == 0 || policy_cap == 0 {
+            return Ok(U256_ZERO);
+        }
+        let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+        let lhs_i1 = delta_loss.wrapping_mul(u128::from(p_prod));
+        let cat_active = inputs.allow_catastrophic_override
+            && v_pre.wrapping_mul(u128::from(inputs.catastrophic_loss_bps))
+                <= delta_loss.wrapping_mul(10_000);
+        let allowed_cost = if cat_active {
+            0u128
+        } else {
+            v_pre.wrapping_mul(u128::from(inputs.max_exit_cost_bps))
+        };
+        return Ok(u256_limbs_from_u128(compute_bribe_max_u128_fast(
+            lhs_i1,
+            inputs.m_tier_bps,
+            m_scaled,
+            allowed_cost,
+            delta_loss,
+            c_fixed,
+            policy_cap,
+            if cat_active {
+                I2Ceiling::Catastrophic
+            } else {
+                I2Ceiling::Standard
+            },
+        )));
     }
+    max_bribe_ceiling_i3_u256_slow(inputs)
 }
 
-/// Evaluates a full 256-bit protection trigger against `(I1)`, `(I2)`, and `(I3)` (`SPEC-14 §3.3`,
-/// `§5.3`, `SENT-002`).
-///
-/// # Errors
-///
-/// Returns [`KernelMathError::InvalidBps`] if any basis-point field exceeds `10_000`,
-/// [`KernelMathError::InvalidInput`] if `m_tier_bps < 10_000`, or [`KernelMathError::Overflow`]
-/// if summing exit costs exceeds `2^256 - 1`.
-pub fn evaluate_protection_trigger(
+#[cold]
+#[inline(never)]
+fn evaluate_protection_trigger_u256_slow(
     inputs: &ProtectionCostInputs,
 ) -> Result<ProtectionDecision, KernelMathError> {
-    if u32::from(inputs.p_material_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.p_incl_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.max_exit_cost_bps) > BPS_DENOMINATOR
-        || u32::from(inputs.catastrophic_loss_bps) > BPS_DENOMINATOR
-    {
-        return Err(KernelMathError::InvalidBps);
-    }
-    if inputs.m_tier_bps < BPS_DENOMINATOR {
-        return Err(KernelMathError::InvalidInput);
-    }
     let c_fixed = checked_sum_fixed_costs_u256(inputs)?;
     let c_total =
         u256_checked_add(c_fixed, inputs.c_bribe_base).ok_or(KernelMathError::Overflow)?;
@@ -1331,7 +1774,6 @@ pub fn evaluate_protection_trigger(
         });
     }
 
-    // Check (I1) before computing any (I2)/(I3) products or divisions.
     let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
     let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
     let lhs_i1 = u256_mul_u64_wide(delta_loss, p_prod);
@@ -1344,19 +1786,11 @@ pub fn evaluate_protection_trigger(
         });
     }
 
-    // Check (I2) without any 256-bit division.
     let allowed_cost_320 =
         u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.max_exit_cost_bps));
     let scaled_cost = u256_mul_u64_wide(c_total, u64::from(BPS_DENOMINATOR));
     let std_ok = !matches!(u320_cmp(scaled_cost, allowed_cost_320), Ordering::Greater);
-    let cat_active = inputs.allow_catastrophic_override
-        && !matches!(
-            u320_cmp(
-                u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.catastrophic_loss_bps)),
-                u256_mul_u64_wide(delta_loss, u64::from(BPS_DENOMINATOR)),
-            ),
-            Ordering::Greater
-        );
+    let cat_active = is_cat_active_u256(inputs, delta_loss);
     let i2_ok = std_ok || (cat_active && matches!(u256_cmp(c_total, delta_loss), Ordering::Less));
     if !i2_ok {
         return Ok(ProtectionDecision::SuppressAlertOnly {
@@ -1365,11 +1799,7 @@ pub fn evaluate_protection_trigger(
             reason: SuppressReason::CostExceedsHardCeiling,
         });
     }
-    let used_catastrophic_override = !std_ok;
 
-    // Because (I1) (with `p_prod <= 10^8 <= m_scaled`) and (I2) both hold, `c_total <= c_max_i1`
-    // and `c_total <= c_max_i2` are mathematically guaranteed, so `c_bribe_base <= room`.
-    // Therefore `c_bribe_base > c_bribe_max` iff `c_bribe_base > policy_fee_ceiling_base`.
     if matches!(
         u256_cmp(inputs.c_bribe_base, inputs.policy_fee_ceiling_base),
         Ordering::Greater
@@ -1384,34 +1814,215 @@ pub fn evaluate_protection_trigger(
     let c_bribe_max = if inputs.c_bribe_base == inputs.policy_fee_ceiling_base {
         inputs.policy_fee_ceiling_base
     } else {
-        let ceil_i1 = checked_mul_div_u256(
+        compute_bribe_max_u256_fast(
+            lhs_i1,
             delta_loss,
-            [p_prod, 0, 0, 0],
-            [m_scaled, 0, 0, 0],
-            Rounding::Up,
-        )?;
-        let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
-        let c_max_i2 = if cat_active {
-            u256_sat_sub(delta_loss, U256_ONE)
-        } else {
-            checked_mul_div_u256(
-                inputs.v_pre_base,
-                [u64::from(inputs.max_exit_cost_bps), 0, 0, 0],
-                [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-                Rounding::Down,
-            )?
-        };
-        let c_max_joint = u256_min(c_max_i1, c_max_i2);
-        let room = u256_sat_sub(c_max_joint, c_fixed);
-        u256_min(inputs.policy_fee_ceiling_base, room)
+            p_prod,
+            m_scaled,
+            allowed_cost_320,
+            c_fixed,
+            inputs.policy_fee_ceiling_base,
+            if cat_active {
+                I2Ceiling::Catastrophic
+            } else {
+                I2Ceiling::Standard
+            },
+        )?
     };
 
     Ok(ProtectionDecision::Fire {
         delta_loss_base: delta_loss,
         c_total_base: c_total,
         c_bribe_max_base: c_bribe_max,
-        used_catastrophic_override,
+        used_catastrophic_override: !std_ok,
     })
+}
+
+/// Evaluates a full 256-bit protection trigger against `(I1)`, `(I2)`, and `(I3)` (`SPEC-14 §3.3`,
+/// `§5.3`, `SENT-002`).
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidBps`] if any basis-point field exceeds `10_000`,
+/// [`KernelMathError::InvalidInput`] if `m_tier_bps < 10_000`, or [`KernelMathError::Overflow`]
+/// if summing exit costs exceeds `2^256 - 1`.
+pub fn evaluate_protection_trigger(
+    inputs: &ProtectionCostInputs,
+) -> Result<ProtectionDecision, KernelMathError> {
+    validate_cost_inputs(inputs)?;
+
+    if let Some(c_fixed) = try_fixed_costs_fast_u128(inputs, &inputs.c_bribe_base) {
+        let c_bribe = join_u128(inputs.c_bribe_base[0], inputs.c_bribe_base[1]);
+        let c_total = c_fixed.wrapping_add(c_bribe);
+        let v_pre = join_u128(inputs.v_pre_base[0], inputs.v_pre_base[1]);
+        let v_post = join_u128(
+            inputs.v_post_unprotected_base[0],
+            inputs.v_post_unprotected_base[1],
+        );
+        let delta_loss = v_pre.saturating_sub(v_post);
+        if delta_loss == 0 {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: U256_ZERO,
+                c_total_base: u256_limbs_from_u128(c_total),
+                reason: SuppressReason::ZeroAvoidableLoss,
+            });
+        }
+        let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+        let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
+        let lhs_i1 = delta_loss.wrapping_mul(u128::from(p_prod));
+        if lhs_i1 <= c_total.wrapping_mul(u128::from(m_scaled)) {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: u256_limbs_from_u128(delta_loss),
+                c_total_base: u256_limbs_from_u128(c_total),
+                reason: SuppressReason::EconomicMarginBelowHurdle,
+            });
+        }
+        let allowed_cost = v_pre.wrapping_mul(u128::from(inputs.max_exit_cost_bps));
+        let std_ok = c_total.wrapping_mul(10_000) <= allowed_cost;
+        let cat_active = inputs.allow_catastrophic_override
+            && v_pre.wrapping_mul(u128::from(inputs.catastrophic_loss_bps))
+                <= delta_loss.wrapping_mul(10_000);
+        if !(std_ok || (cat_active && c_total < delta_loss)) {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: u256_limbs_from_u128(delta_loss),
+                c_total_base: u256_limbs_from_u128(c_total),
+                reason: SuppressReason::CostExceedsHardCeiling,
+            });
+        }
+        let policy_cap = join_u128(
+            inputs.policy_fee_ceiling_base[0],
+            inputs.policy_fee_ceiling_base[1],
+        );
+        if c_bribe > policy_cap {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: u256_limbs_from_u128(delta_loss),
+                c_total_base: u256_limbs_from_u128(c_total),
+                reason: SuppressReason::BribeExceedsOptimalCeiling,
+            });
+        }
+        let c_bribe_max = if c_bribe == policy_cap {
+            policy_cap
+        } else {
+            compute_bribe_max_u128_fast(
+                lhs_i1,
+                inputs.m_tier_bps,
+                m_scaled,
+                allowed_cost,
+                delta_loss,
+                c_fixed,
+                policy_cap,
+                if cat_active {
+                    I2Ceiling::Catastrophic
+                } else {
+                    I2Ceiling::Standard
+                },
+            )
+        };
+        return Ok(ProtectionDecision::Fire {
+            delta_loss_base: u256_limbs_from_u128(delta_loss),
+            c_total_base: u256_limbs_from_u128(c_total),
+            c_bribe_max_base: u256_limbs_from_u128(c_bribe_max),
+            used_catastrophic_override: !std_ok,
+        });
+    }
+
+    evaluate_protection_trigger_u256_slow(inputs)
+}
+
+#[cold]
+#[inline(never)]
+fn select_optimal_bid_tier_u256_slow(
+    base_inputs: &ProtectionCostInputs,
+    tiers: &[BidTierCandidate],
+) -> Result<Option<SelectedBidTier>, KernelMathError> {
+    let c_fixed = checked_sum_fixed_costs_u256(base_inputs)?;
+    let delta_loss = u256_sat_sub(base_inputs.v_pre_base, base_inputs.v_post_unprotected_base);
+
+    if tiers.is_empty() {
+        return Ok(None);
+    }
+    if u256_is_zero(delta_loss) || base_inputs.p_material_bps == 0 {
+        validate_tiers_bps(tiers)?;
+        return Ok(None);
+    }
+
+    let m_scaled = u64::from(base_inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+    let allowed_cost_320 = u256_mul_u64_wide(
+        base_inputs.v_pre_base,
+        u64::from(base_inputs.max_exit_cost_bps),
+    );
+    let std_max_i2 = div_u320_by_bps(allowed_cost_320).0;
+    let cat_active = is_cat_active_u256(base_inputs, delta_loss);
+    let c_max_i2 = if cat_active {
+        u256_sat_sub(delta_loss, U256_ONE)
+    } else {
+        std_max_i2
+    };
+    if matches!(u256_cmp(c_fixed, c_max_i2), Ordering::Greater) {
+        validate_tiers_bps(tiers)?;
+        return Ok(None);
+    }
+    let mut cap = u256_min(
+        base_inputs.policy_fee_ceiling_base,
+        u256_sat_sub(c_max_i2, c_fixed),
+    );
+    let mut best_idx = usize::MAX;
+    let mut best_p_incl = 0u16;
+    for (idx, &tier) in tiers.iter().enumerate() {
+        if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
+            return Err(KernelMathError::InvalidBps);
+        }
+        let eligible = match u256_cmp(tier.c_bribe_base, cap) {
+            Ordering::Less => true,
+            Ordering::Equal => best_idx == usize::MAX || tier.p_incl_bps > best_p_incl,
+            Ordering::Greater => false,
+        };
+        if eligible && tier.p_incl_bps > 0 {
+            let c_total = u256_add_carry(c_fixed, tier.c_bribe_base).0;
+            let p_prod =
+                u64::from(base_inputs.p_material_bps).wrapping_mul(u64::from(tier.p_incl_bps));
+            let lhs_i1 = u256_mul_u64_wide(delta_loss, p_prod);
+            if matches!(
+                u320_cmp(lhs_i1, u256_mul_u64_wide(c_total, m_scaled)),
+                Ordering::Greater
+            ) {
+                best_idx = idx;
+                cap = tier.c_bribe_base;
+                best_p_incl = tier.p_incl_bps;
+            }
+        }
+    }
+    if best_idx == usize::MAX {
+        return Ok(None);
+    }
+    let c_total_base = u256_add_carry(c_fixed, cap).0;
+    let winner_p_prod = u64::from(base_inputs.p_material_bps).wrapping_mul(u64::from(best_p_incl));
+    let winner_lhs_i1 = u256_mul_u64_wide(delta_loss, winner_p_prod);
+    let c_bribe_max_base = if cap == base_inputs.policy_fee_ceiling_base {
+        base_inputs.policy_fee_ceiling_base
+    } else {
+        compute_bribe_max_u256_fast(
+            winner_lhs_i1,
+            delta_loss,
+            winner_p_prod,
+            m_scaled,
+            allowed_cost_320,
+            c_fixed,
+            base_inputs.policy_fee_ceiling_base,
+            if cat_active {
+                I2Ceiling::Catastrophic
+            } else {
+                I2Ceiling::Precomputed(c_max_i2)
+            },
+        )?
+    };
+    Ok(Some(SelectedBidTier {
+        tier_index: best_idx,
+        c_bribe_base: cap,
+        c_total_base,
+        c_bribe_max_base,
+        used_catastrophic_override: matches!(u256_cmp(c_total_base, std_max_i2), Ordering::Greater),
+    }))
 }
 
 /// Selects the minimum-cost 256-bit feasible bid tier satisfying `(I1)`, `(I2)`, and `(I3)`.
@@ -1428,78 +2039,101 @@ pub fn select_optimal_bid_tier(
     base_inputs: &ProtectionCostInputs,
     tiers: &[BidTierCandidate],
 ) -> Result<Option<SelectedBidTier>, KernelMathError> {
-    if u32::from(base_inputs.p_material_bps) > BPS_DENOMINATOR
-        || u32::from(base_inputs.p_incl_bps) > BPS_DENOMINATOR
-        || u32::from(base_inputs.max_exit_cost_bps) > BPS_DENOMINATOR
-        || u32::from(base_inputs.catastrophic_loss_bps) > BPS_DENOMINATOR
-    {
-        return Err(KernelMathError::InvalidBps);
-    }
-    if base_inputs.m_tier_bps < BPS_DENOMINATOR {
-        return Err(KernelMathError::InvalidInput);
-    }
-    let c_fixed = checked_sum_fixed_costs_u256(base_inputs)?;
-    let delta_loss = u256_sat_sub(base_inputs.v_pre_base, base_inputs.v_post_unprotected_base);
+    validate_cost_inputs(base_inputs)?;
 
-    if tiers.is_empty() {
-        return Ok(None);
-    }
-    if u256_is_zero(delta_loss) || base_inputs.p_material_bps == 0 {
-        for &tier in tiers {
+    if let Some(c_fixed) = try_fixed_costs_fast_u128(base_inputs, &U256_ZERO) {
+        if tiers.is_empty() {
+            return Ok(None);
+        }
+        let v_pre = join_u128(base_inputs.v_pre_base[0], base_inputs.v_pre_base[1]);
+        let v_post = join_u128(
+            base_inputs.v_post_unprotected_base[0],
+            base_inputs.v_post_unprotected_base[1],
+        );
+        let delta_loss = v_pre.saturating_sub(v_post);
+        if delta_loss == 0 || base_inputs.p_material_bps == 0 {
+            validate_tiers_bps(tiers)?;
+            return Ok(None);
+        }
+        let m_scaled = u64::from(base_inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+        let allowed_cost = v_pre.wrapping_mul(u128::from(base_inputs.max_exit_cost_bps));
+        let cat_active = base_inputs.allow_catastrophic_override
+            && v_pre.wrapping_mul(u128::from(base_inputs.catastrophic_loss_bps))
+                <= delta_loss.wrapping_mul(10_000);
+        let c_max_i2 = if cat_active {
+            delta_loss.saturating_sub(1)
+        } else {
+            allowed_cost / 10_000
+        };
+        if c_fixed > c_max_i2 {
+            validate_tiers_bps(tiers)?;
+            return Ok(None);
+        }
+        let policy_cap = join_u128(
+            base_inputs.policy_fee_ceiling_base[0],
+            base_inputs.policy_fee_ceiling_base[1],
+        );
+        let mut cap = policy_cap.min(c_max_i2.saturating_sub(c_fixed));
+        let m_scaled_128 = u128::from(m_scaled);
+        let p_mat = u64::from(base_inputs.p_material_bps);
+        let mut best_idx = usize::MAX;
+        let mut best_p_incl = 0u16;
+        for (idx, &tier) in tiers.iter().enumerate() {
             if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
                 return Err(KernelMathError::InvalidBps);
             }
-        }
-        return Ok(None);
-    }
-
-    let ctx = PrecomputedTriggerCtx::from_validated(base_inputs, c_fixed, delta_loss);
-    let mut best: Option<(usize, U256Limbs, U256Limbs, u16, bool)> = None;
-    let mut cur_index: usize = 0;
-
-    for &tier in tiers {
-        if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
-            return Err(KernelMathError::InvalidBps);
-        }
-        let dominated = best.is_some_and(|(_, best_bribe, _, best_p_incl, _)| {
-            match u256_cmp(tier.c_bribe_base, best_bribe) {
-                Ordering::Less => false,
-                Ordering::Equal => tier.p_incl_bps <= best_p_incl,
-                Ordering::Greater => true,
+            if (tier.c_bribe_base[2] | tier.c_bribe_base[3]) == 0 && tier.p_incl_bps > 0 {
+                let bribe = join_u128(tier.c_bribe_base[0], tier.c_bribe_base[1]);
+                if bribe <= cap
+                    && (best_idx == usize::MAX || bribe < cap || tier.p_incl_bps > best_p_incl)
+                {
+                    let c_total = c_fixed.wrapping_add(bribe);
+                    let p_prod = p_mat.wrapping_mul(u64::from(tier.p_incl_bps));
+                    if delta_loss.wrapping_mul(u128::from(p_prod))
+                        > c_total.wrapping_mul(m_scaled_128)
+                    {
+                        best_idx = idx;
+                        cap = bribe;
+                        best_p_incl = tier.p_incl_bps;
+                    }
+                }
             }
-        });
-        if !dominated
-            && !matches!(
-                u256_cmp(tier.c_bribe_base, ctx.policy_fee_ceiling_base),
-                Ordering::Greater
-            )
-            && let Some(c_total) = u256_checked_add(c_fixed, tier.c_bribe_base)
-            && let Some(used_catastrophic_override) = ctx.check_i1_i2(c_total, tier.p_incl_bps)
-        {
-            best = Some((
-                cur_index,
-                tier.c_bribe_base,
-                c_total,
-                tier.p_incl_bps,
-                used_catastrophic_override,
-            ));
         }
-        cur_index = cur_index.wrapping_add(1);
+        if best_idx == usize::MAX {
+            return Ok(None);
+        }
+        let bribe = cap;
+        let c_total = c_fixed.wrapping_add(bribe);
+        let winner_lhs_i1 =
+            delta_loss.wrapping_mul(u128::from(p_mat.wrapping_mul(u64::from(best_p_incl))));
+        let c_bribe_max = if bribe == policy_cap {
+            policy_cap
+        } else {
+            compute_bribe_max_u128_fast(
+                winner_lhs_i1,
+                base_inputs.m_tier_bps,
+                m_scaled,
+                allowed_cost,
+                delta_loss,
+                c_fixed,
+                policy_cap,
+                if cat_active {
+                    I2Ceiling::Catastrophic
+                } else {
+                    I2Ceiling::Precomputed(c_max_i2)
+                },
+            )
+        };
+        return Ok(Some(SelectedBidTier {
+            tier_index: best_idx,
+            c_bribe_base: u256_limbs_from_u128(bribe),
+            c_total_base: u256_limbs_from_u128(c_total),
+            c_bribe_max_base: u256_limbs_from_u128(c_bribe_max),
+            used_catastrophic_override: cat_active && c_total.wrapping_mul(10_000) > allowed_cost,
+        }));
     }
 
-    let Some((tier_index, c_bribe_base, c_total_base, best_p_incl, used_catastrophic_override)) =
-        best
-    else {
-        return Ok(None);
-    };
-    let c_bribe_max_base = ctx.compute_bribe_max(c_bribe_base, best_p_incl)?;
-    Ok(Some(SelectedBidTier {
-        tier_index,
-        c_bribe_base,
-        c_total_base,
-        c_bribe_max_base,
-        used_catastrophic_override,
-    }))
+    select_optimal_bid_tier_u256_slow(base_inputs, tiers)
 }
 
 /// Checks Layer-4 rolling 24-hour anti-griefing budget cap over 256-bit amounts (`SPEC-14 §3.5`).
@@ -3306,5 +3940,201 @@ mod tests {
             "missed suppress reason: {seen_reasons:?}"
         );
         assert!(seen_fire_std && seen_fire_cat && seen_fire_eq_cap);
+    }
+
+    #[test]
+    fn hensel_divisors_and_wei_conversion_boundary_parity() {
+        use super::{
+            WEI_PER_ETH_U64, compute_c_max_i1_u128, div_u111_by_u32_fast, div_u320_by_1e18,
+            div_u320_by_bps, div_u320_by_bps_sq,
+        };
+        use crate::fixed_point::{Rounding, checked_mul_div_u256};
+
+        // 1. div_u111_by_u32_fast & compute_c_max_i1_u128 exactness across canonical + arbitrary tiers
+        let max_u111 = (1u128 << 111) - 1;
+        for d in [
+            10_000u32, 10_001, 11_500, 12_500, 15_000, 17_333, 30_000, 65_535, 100_000,
+        ] {
+            for val in [
+                0u128,
+                1,
+                u128::from(d) - 1,
+                u128::from(d),
+                u128::from(d) + 1,
+                u128::from(u64::MAX),
+                u128::from(u64::MAX) + 1,
+                (1u128 << 96) + 987_654_321,
+                max_u111 - 1,
+                max_u111,
+            ] {
+                assert_eq!(div_u111_by_u32_fast(val, u64::from(d)), val / u128::from(d));
+            }
+            let m_scaled = u128::from(d) * 10_000;
+            for lhs in [
+                0u128,
+                1,
+                m_scaled,
+                m_scaled + 1,
+                ((1u128 << 97) - 1) * 100_000_000,
+            ] {
+                let expected = if lhs == 0 { 0 } else { (lhs - 1) / m_scaled };
+                assert_eq!(compute_c_max_i1_u128(lhs, d), expected);
+            }
+        }
+
+        // 2. Hensel 320-bit divisors (10^4, 10^8, 10^18) at extreme 256-bit boundaries
+        let max_u256: U256Limbs = [u64::MAX; 4];
+        for k in [0u64, 1, 9_999, 10_000] {
+            let (q, rem) = div_u320_by_bps(super::u256_mul_u64_wide(max_u256, k));
+            assert_eq!(
+                Ok(q),
+                checked_mul_div_u256(max_u256, [k, 0, 0, 0], [10_000, 0, 0, 0], Rounding::Down)
+            );
+            assert!(rem < 10_000);
+        }
+        for k in [0u64, 1, 99_999_999, 100_000_000] {
+            let (q, rem) = div_u320_by_bps_sq(super::u256_mul_u64_wide(max_u256, k));
+            assert_eq!(
+                Ok(q),
+                checked_mul_div_u256(
+                    max_u256,
+                    [k, 0, 0, 0],
+                    [100_000_000, 0, 0, 0],
+                    Rounding::Down,
+                )
+            );
+            assert!(rem < 100_000_000);
+        }
+        let (q_max, rem_max) =
+            div_u320_by_1e18([u64::MAX, u64::MAX, u64::MAX, u64::MAX, WEI_PER_ETH_U64 - 1]);
+        assert_eq!(q_max, max_u256);
+        assert_eq!(rem_max, WEI_PER_ETH_U64 - 1);
+    }
+
+    #[test]
+    fn wei_conversion_and_reentry_boundary_parity() {
+        use super::{WEI_PER_ETH_U64, reentry_buffer_ceil_u256_slow};
+        use crate::fixed_point::{Rounding, checked_mul_div_u256};
+
+        // wei_to_base_units_ceil across all 4 internal fast branches + overflow boundaries
+        let wei_eth: U256Limbs = [WEI_PER_ETH_U64, 0, 0, 0];
+        let cases = [
+            ([123_456, 0, 0, 0], [3_000_000_000, 0, 0, 0], wei_eth),
+            (
+                [u64::MAX, u64::MAX, u64::MAX, 1],
+                [WEI_PER_ETH_U64 - 1, 0, 0, 0],
+                wei_eth,
+            ),
+            (
+                [WEI_PER_ETH_U64 - 1, 0, 0, 0],
+                [u64::MAX, u64::MAX, u64::MAX, 1],
+                wei_eth,
+            ),
+            ([u64::MAX, 50_000, 0, 0], [u64::MAX, 90_000, 0, 0], wei_eth),
+            (
+                [u64::MAX, u64::MAX, 0, 0],
+                [u64::MAX, u64::MAX, 0, 0],
+                wei_eth,
+            ),
+            (
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [WEI_PER_ETH_U64, 0, 0, 0],
+                wei_eth,
+            ),
+            (
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [WEI_PER_ETH_U64 + 1, 0, 0, 0],
+                wei_eth,
+            ),
+        ];
+        for (fee, price, denom) in cases {
+            assert_eq!(
+                wei_to_base_units_ceil(fee, price, denom),
+                checked_mul_div_u256(fee, price, denom, Rounding::Up)
+            );
+        }
+
+        // 4. reentry_buffer_ceil double carry (c1 + c2 == 2 into limb 2) & limb1 boundary
+        for hi in [(1u64 << 50) - 1, 1u64 << 50] {
+            let exit_v = [u64::MAX, hi, 0, 0];
+            let gas = [u64::MAX, u64::MAX, 0, 0];
+            let forgone = [u64::MAX, u64::MAX, 0, 0];
+            assert_eq!(
+                reentry_buffer_ceil(exit_v, 9_999, gas, forgone),
+                reentry_buffer_ceil_u256_slow(exit_v, 9_999, gas, forgone)
+            );
+        }
+    }
+
+    #[test]
+    fn fast_u128_vs_u256_slow_boundary_exact_parity() {
+        use super::{
+            FAST_U128_HI_LIMIT, FAST_U128_MAX_M_TIER_BPS, evaluate_protection_trigger_u256_slow,
+            max_bribe_ceiling_i3_u256_slow, select_optimal_bid_tier_u256_slow,
+        };
+
+        for v_hi in [FAST_U128_HI_LIMIT - 1, FAST_U128_HI_LIMIT] {
+            for m_tier in [
+                10_000u32,
+                11_500,
+                12_500,
+                15_000,
+                30_000,
+                FAST_U128_MAX_M_TIER_BPS,
+                FAST_U128_MAX_M_TIER_BPS + 1,
+            ] {
+                for allow_cat in [false, true] {
+                    for pol_hi in [0u64, v_hi >> 6, v_hi >> 2] {
+                        let inputs = ProtectionCostInputs {
+                            v_pre_base: [u64::MAX, v_hi, 0, 0],
+                            v_post_unprotected_base: [0, v_hi / 2, 0, 0],
+                            c_slippage_base: [123, v_hi >> 9, 0, 0],
+                            c_exec_gas_base: [456, 0, 0, 0],
+                            c_l1_da_base: [789, 0, 0, 0],
+                            c_operator_base: [111, 0, 0, 0],
+                            c_reentry_buf_base: [222, v_hi >> 10, 0, 0],
+                            c_bribe_base: [333, v_hi >> 10, 0, 0],
+                            p_material_bps: 9_100,
+                            p_incl_bps: 8_700,
+                            m_tier_bps: m_tier,
+                            max_exit_cost_bps: 200,
+                            allow_catastrophic_override: allow_cat,
+                            catastrophic_loss_bps: 2_500,
+                            policy_fee_ceiling_base: [999, pol_hi, 0, 0],
+                        };
+                        assert_eq!(
+                            max_bribe_ceiling_i3(&inputs),
+                            max_bribe_ceiling_i3_u256_slow(&inputs)
+                        );
+                        assert_eq!(
+                            evaluate_protection_trigger(&inputs),
+                            evaluate_protection_trigger_u256_slow(&inputs)
+                        );
+                        let tiers = [
+                            BidTierCandidate {
+                                c_bribe_base: [333, v_hi >> 10, 0, 0],
+                                p_incl_bps: 7_500,
+                            },
+                            BidTierCandidate {
+                                c_bribe_base: [333, v_hi >> 10, 0, 0],
+                                p_incl_bps: 9_200,
+                            },
+                            BidTierCandidate {
+                                c_bribe_base: [1, 0, 1, 0],
+                                p_incl_bps: 10_000,
+                            },
+                            BidTierCandidate {
+                                c_bribe_base: [10, v_hi >> 11, 0, 0],
+                                p_incl_bps: 8_000,
+                            },
+                        ];
+                        assert_eq!(
+                            select_optimal_bid_tier(&inputs, &tiers),
+                            select_optimal_bid_tier_u256_slow(&inputs, &tiers)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

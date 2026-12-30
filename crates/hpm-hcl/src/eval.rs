@@ -8,6 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher as _;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
 use bytes::Bytes;
@@ -929,13 +930,14 @@ enum MapCacheProbe {
     NotIndexed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MapCacheInner {
+    row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
 }
 
-/// Lazy auxiliary `O(1)` index cache for large borrowed `ConstValue::Map` instances (`len() >= 16`).
+/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -943,10 +945,11 @@ struct MapCacheInner {
 /// [`Self::clear`] on any environment overwrite).
 ///
 /// Construction is `const` and zero-cost (no `RandomState` initialization or heap allocation) until
-/// a large map (`len() >= 16`) is actually looked up.
+/// a large map or list is actually looked up.
 #[derive(Debug, Default)]
 pub(crate) struct ConstMapIndexCache {
     inner: RefCell<Option<MapCacheInner>>,
+    sweep: RefCell<Option<Box<CachedSweep>>>,
 }
 
 impl ConstMapIndexCache {
@@ -955,6 +958,7 @@ impl ConstMapIndexCache {
     pub(crate) const fn new() -> Self {
         Self {
             inner: RefCell::new(None),
+            sweep: RefCell::new(None),
         }
     }
 
@@ -968,9 +972,13 @@ impl ConstMapIndexCache {
 
     /// Invalidates all cached map indices (defensive hook on environment overwrite).
     pub(crate) fn clear(&self) {
+        if let Ok(mut sweep) = self.sweep.try_borrow_mut() {
+            *sweep = None;
+        }
         if let Ok(mut guard) = self.inner.try_borrow_mut()
             && let Some(inner) = guard.as_mut()
         {
+            inner.row_index = None;
             inner.maps.clear();
         }
     }
@@ -1009,10 +1017,7 @@ impl ConstMapIndexCache {
         let Ok(mut guard) = self.inner.try_borrow_mut() else {
             return map_entry(entries, name);
         };
-        let inner = guard.get_or_insert_with(|| MapCacheInner {
-            hasher: RandomState::new(),
-            maps: HashMap::new(),
-        });
+        let inner = guard.get_or_insert_with(MapCacheInner::default);
         let Some(built) = StringMapIndex::build(entries, &inner.hasher) else {
             return map_entry(entries, name);
         };
@@ -1065,6 +1070,7 @@ enum ScopeOverlay<'a> {
     None,
     Map {
         bindings: &'a BTreeMap<String, TypedValue>,
+        indexes: &'a ConstMapIndexCache,
         parent: &'a Self,
     },
     Loop {
@@ -1088,6 +1094,7 @@ pub(crate) struct EvalScope<'a> {
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
     workspace_owner: Option<Address>,
+    compiler_locals: Option<&'a BTreeMap<String, Arc<TypedValue>>>,
     overlay: ScopeOverlay<'a>,
     budget: Option<&'a core::cell::Cell<usize>>,
 }
@@ -1105,6 +1112,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: None,
             active_module_ns: None,
             workspace_owner: None,
+            compiler_locals: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
@@ -1129,6 +1137,7 @@ impl<'a> EvalScope<'a> {
             active_prefix,
             active_module_ns,
             workspace_owner: None,
+            compiler_locals: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
@@ -1148,6 +1157,56 @@ impl<'a> EvalScope<'a> {
         self
     }
 
+    /// V1 keeps shared local values in compiler state. Other evaluators use
+    /// the ordinary public environment, including V2 and standalone calls.
+    #[must_use]
+    pub(crate) const fn with_compiler_locals(
+        mut self,
+        locals: &'a BTreeMap<String, Arc<TypedValue>>,
+    ) -> Self {
+        self.compiler_locals = Some(locals);
+        self
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<&'a TypedValue> {
+        self.compiler_locals.map_or_else(
+            || self.lookup_scoped(&self.env.locals, name).map(|(_, v)| v),
+            |locals| self.lookup_scoped(locals, name).map(|(_, v)| v.as_ref()),
+        )
+    }
+
+    /// An entire local declaration of the form `alias = local.source`
+    /// needs just one step of its fresh evaluation budget and has no SSA
+    /// effects. A read always uses its own source span. Share only a resolved
+    /// constant collection, leaving projections and failed lookups to evaluation.
+    pub(crate) fn collection_alias(&self, arena: &AstArena, id: ExprId) -> Option<Arc<TypedValue>> {
+        let ExprKind::Traversal { root, ops } = arena.get_expr(id)?.kind else {
+            return None;
+        };
+        let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+            return None;
+        };
+        if !matches!(arena.resolve(sym)?, "local" | "locals") {
+            return None;
+        }
+        let [
+            TraversalOpNode {
+                kind: TraversalOpKind::GetAttr(field),
+                ..
+            },
+        ] = arena.traversal_ops(ops)
+        else {
+            return None;
+        };
+        let (_, value) = self.lookup_scoped(self.compiler_locals?, arena.resolve(*field)?)?;
+        if value.stage != Stage::Const
+            || !matches!(value.as_const()?, ConstValue::List(_) | ConstValue::Map(_))
+        {
+            return None;
+        }
+        Some(Arc::clone(value))
+    }
+
     /// Attaches call-scoped budget and map caches for the duration of a top-level evaluation.
     #[must_use]
     const fn with_call_state(
@@ -1165,6 +1224,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: self.overlay,
             budget: Some(budget),
         }
@@ -1191,8 +1251,14 @@ impl<'a> EvalScope<'a> {
     }
 
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
+    /// Each expansion owns a fresh cache that lives only as long as its frozen parameters.
+    /// Descendants can reuse the index of a parent map even when they bind other arguments.
     #[must_use]
-    pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
+    pub(crate) const fn with_map(
+        &'a self,
+        bindings: &'a BTreeMap<String, TypedValue>,
+        indexes: &'a ConstMapIndexCache,
+    ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
@@ -1202,8 +1268,10 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: ScopeOverlay::Map {
                 bindings,
+                indexes,
                 parent: &self.overlay,
             },
             budget: self.budget,
@@ -1229,6 +1297,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
             workspace_owner: self.workspace_owner,
+            compiler_locals: self.compiler_locals,
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
@@ -1314,9 +1383,13 @@ impl<'a> EvalScope<'a> {
         loop {
             match cur {
                 ScopeOverlay::None => break,
-                ScopeOverlay::Map { bindings, parent } => {
+                ScopeOverlay::Map {
+                    bindings,
+                    indexes,
+                    parent,
+                } => {
                     if let Some(v) = bindings.get(name) {
-                        return Some((BoundValue::Typed(v), self.call_origin()));
+                        return Some((BoundValue::Typed(v), BindingOrigin::Cached(indexes)));
                     }
                     cur = parent;
                 }
@@ -1887,6 +1960,121 @@ fn can_borrow_traversal_root(
     !is_non_binding_dotted(root_name, &path)
 }
 
+fn filter_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
+    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
+        return None;
+    };
+    let ExprKind::Var(name) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let [step] = arena.traversal_ops(ops) else {
+        return None;
+    };
+    let TraversalOpKind::GetAttr(attr) = step.kind else {
+        return None;
+    };
+    Some((arena.resolve(name)?, arena.resolve(attr)?))
+}
+
+/// Select a row of `[for t in local.targets : t if t.enabled][i]`.
+/// A literal index and a single-field predicate allow a read-only scan.
+/// Check every row so an invalid later predicate still rejects the expression.
+fn project_filtered_list(
+    arena: &AstArena,
+    kind: ExprKind,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+) -> Option<TypedValue> {
+    let ExprKind::ForExpr {
+        key_var: None,
+        value_var,
+        collection,
+        key_expr: None,
+        value_expr,
+        cond: Some(predicate),
+    } = kind
+    else {
+        return None;
+    };
+    if !matches!(arena.get_expr(value_expr)?.kind, ExprKind::Var(var) if var == value_var) {
+        return None;
+    }
+    let (first, rest) = ops.split_first()?;
+    let TraversalOpKind::Index(idx) = first.kind else {
+        return None;
+    };
+    let ExprKind::Int { value, .. } = arena.get_expr(idx)?.kind else {
+        return None;
+    };
+    let index = usize::try_from(value).ok()?;
+    let field = match rest {
+        [] => None,
+        [step] => match step.kind {
+            TraversalOpKind::GetAttr(sym) => Some(arena.resolve(sym)?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let (var, flag) = filter_field(arena, predicate)?;
+    if var != arena.resolve(value_var)?
+        || matches!(var, "local" | "locals" | "input" | "param" | "var")
+        || is_non_binding_dotted(var, &[flag])
+    {
+        return None;
+    }
+    let ("local" | "locals", name) = filter_field(arena, collection)? else {
+        return None;
+    };
+    let DottedTarget::Binding { base, .. } = resolve_dotted_target(
+        "local",
+        &[name],
+        span,
+        scope,
+        &mut DiagnosticEnvelope::new(),
+    )?
+    else {
+        return None;
+    };
+    let ConstValue::List(rows) = base.as_const()? else {
+        return None;
+    };
+    if rows.len() > MAX_COMPREHENSION_ITEMS || index >= rows.len() {
+        return None;
+    }
+    let mut count = 0_usize;
+    let mut selected = None;
+    for row in rows {
+        let ConstValue::Map(entries) = row else {
+            return None;
+        };
+        let ConstValue::Bool(enabled) = map_entry(entries, flag)? else {
+            return None;
+        };
+        if *enabled {
+            if count == index {
+                selected = Some(row);
+            }
+            count = count.checked_add(1)?;
+        }
+    }
+    let mut found = selected?;
+    if let Some(key) = field {
+        found = lookup_const(found, &Key::Field(key), span, BindingOrigin::Uncached).ok()?;
+    }
+    // Index, comprehension and collection, then a loop step and predicate per
+    // row plus one body per match. Leave failures to the usual evaluator.
+    let budget = scope.budget?;
+    let cost = rows
+        .len()
+        .checked_mul(2)?
+        .checked_add(count)?
+        .checked_add(3)?;
+    budget.set(budget.get().checked_sub(cost)?);
+    Some(constant_at(found, span))
+}
+
 fn eval_traversal<'a>(
     arena: &'a AstArena,
     root: ExprId,
@@ -2135,6 +2323,100 @@ fn try_eval_traversal_borrowed<'a>(
     }
 }
 
+/// A single dotted access, with no index expressions to evaluate.
+fn single_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
+    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
+        return None;
+    };
+    let ExprKind::Var(receiver) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let [step] = arena.traversal_ops(ops) else {
+        return None;
+    };
+    let TraversalOpKind::GetAttr(field) = step.kind else {
+        return None;
+    };
+    Some((arena.resolve(receiver)?, arena.resolve(field)?))
+}
+
+/// Project `{ for r in local.rows : r.id => r }[key]` without copying the table.
+/// Validate every row, including rows after the first match. Any unsupported
+/// shape, failed lookup or insufficient budget replays the ordinary evaluator.
+fn project_row_map(
+    arena: &AstArena,
+    kind: ExprKind,
+    projection: &[Key<'_>],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+) -> Option<TypedValue> {
+    let ExprKind::ForExpr {
+        key_var: None,
+        value_var,
+        collection,
+        key_expr: Some(key),
+        value_expr,
+        cond: None,
+    } = kind
+    else {
+        return None;
+    };
+    let (first, rest) = projection.split_first()?;
+    let name = match first {
+        Key::StringRef(s) => *s,
+        Key::Borrowed(ConstValue::String(s)) | Key::Value(ConstValue::String(s)) => s.as_str(),
+        _ => return None,
+    };
+    let ("local" | "locals", table) = single_field(arena, collection)? else {
+        return None;
+    };
+    let (_, local) = scope.lookup_scoped(&scope.env.locals, table)?;
+    let ConstValue::List(rows) = local.as_const()? else {
+        return None;
+    };
+    if rows.len() > MAX_COMPREHENSION_ITEMS {
+        return None;
+    }
+    let var = arena.resolve(value_var)?;
+    if matches!(var, "local" | "locals" | "input" | "param" | "var") {
+        return None;
+    }
+    let field = |expr| {
+        let (receiver, field) = single_field(arena, expr)?;
+        (receiver == var && !is_non_binding_dotted(var, &[field])).then_some(field)
+    };
+    let key_field = field(key)?;
+    let value_field = match arena.get_expr(value_expr)?.kind {
+        ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
+        _ => Some(field(value_expr)?),
+    };
+
+    // Charge the comprehension and collection, then the loop, body and key
+    // per row. Commit only on success so fallback retains the original spans.
+    let budget = scope.budget?;
+    let cost = rows.len().checked_mul(3)?.checked_add(2)?;
+    let remaining = budget.get().checked_sub(cost)?;
+    let mut selected = None;
+    for row in rows {
+        let ConstValue::Map(entries) = row else {
+            return None;
+        };
+        let value = match value_field {
+            Some(field) => map_entry(entries, field)?,
+            None => row,
+        };
+        let ConstValue::String(id) = map_entry(entries, key_field)? else {
+            return None;
+        };
+        if selected.is_none() && id == name {
+            selected = Some(value);
+        }
+    }
+    let found = walk_const_ref(selected?, rest, span, BindingOrigin::Uncached).ok()?;
+    budget.set(remaining);
+    Some(constant_at(found, span))
+}
+
 fn eval_traversal_owned<'a>(
     arena: &'a AstArena,
     root: ExprId,
@@ -2145,6 +2427,12 @@ fn eval_traversal_owned<'a>(
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
+
+    if let ExprKind::ForExpr { cond: Some(_), .. } = root_node.kind
+        && let Some(value) = project_filtered_list(arena, root_node.kind, ops, span, scope)
+    {
+        return Some(value);
+    }
 
     if let ExprKind::Var(root_sym) = root_node.kind
         && !ops.is_empty()
@@ -2177,7 +2465,39 @@ fn eval_traversal_owned<'a>(
         .iter()
         .map(|&step| projection_key(arena, step, scope, diagnostics))
         .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+    if !path.is_empty()
+        && let ExprKind::FuncCall {
+            ns: None,
+            name,
+            args,
+            ..
+        } = root_node.kind
+        && arena.resolve(name) == Some("plan_compound_sweep")
+    {
+        // Projection keys are evaluated before the root. Charge the call
+        // itself here, just as eval_expr_in_scope would.
+        if !charge_eval_step(scope, root_node.span, diagnostics) {
+            return None;
+        }
+        return eval_builtin_plan_compound_sweep(
+            arena,
+            arena.expr_list(args),
+            root_node.span,
+            scope,
+            diagnostics,
+            Some(SweepProjection {
+                path: &path,
+                keys: &projection,
+                span,
+            }),
+        );
+    }
 
+    if path.is_empty()
+        && let Some(value) = project_row_map(arena, root_node.kind, &projection, span, scope)
+    {
+        return Some(value);
+    }
     if path.is_empty() {
         let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
         let mut value = project_const(base, &projection, span, diagnostics)?;
@@ -2845,7 +3165,7 @@ fn resolve_dotted_target<'a, 'p>(
             })
         }
         ("local" | "locals", [name, rest @ ..]) => {
-            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+            let Some(val) = scope.lookup_local(name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
@@ -2905,7 +3225,7 @@ fn resolve_dotted_reference(
             Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("local" | "locals", [name, rest @ ..]) => {
-            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+            let Some(val) = scope.lookup_local(name) else {
                 diagnostics.push(unresolved_diag("local", name, span));
                 return None;
             };
@@ -3107,7 +3427,7 @@ fn eval_func_call(
             eval_builtin_optimal_compound_cadence(arena, arg_ids, span, scope, diagnostics)
         }
         "plan_compound_sweep" => {
-            eval_builtin_plan_compound_sweep(arena, arg_ids, span, scope, diagnostics)
+            eval_builtin_plan_compound_sweep(arena, arg_ids, span, scope, diagnostics, None)
         }
         other => {
             emit_unknown_builtin_diag(other, name_span, diagnostics);
@@ -8543,6 +8863,44 @@ fn extract_leg_uint_or_bps(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SweepKey {
+    legs: (usize, usize),
+    reward_pool: U256,
+    marginal_gas: U256,
+    max_fee_drag_bps: U256,
+    max_recipients: usize,
+    mode: CompoundSweepMode,
+    denom_asset: Option<AssetId>,
+}
+
+#[derive(Debug)]
+struct CachedSweep {
+    key: SweepKey,
+    value: ConstValue,
+}
+
+#[derive(Clone, Copy)]
+struct SweepProjection<'a> {
+    path: &'a [&'a str],
+    keys: &'a [Key<'a>],
+    span: SourceSpan,
+}
+
+impl SweepProjection<'_> {
+    fn apply(self, value: &ConstValue, diagnostics: &mut DiagnosticEnvelope) -> Option<TypedValue> {
+        let found = walk_fields_and_projection(
+            BoundValue::Const(value),
+            self.path,
+            self.keys,
+            self.span,
+            BindingOrigin::Uncached,
+            diagnostics,
+        )?;
+        Some(constant_at(found, self.span))
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "validates all 6 typed HCL arguments, parses leg objects with unit-safe AssetId checks, invokes plan_compound_sweep, and builds typed ConstValue::Map"
@@ -8553,6 +8911,7 @@ fn eval_builtin_plan_compound_sweep(
     span: SourceSpan,
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
+    projection: Option<SweepProjection<'_>>,
 ) -> Option<TypedValue> {
     if !require_arity("plan_compound_sweep", 6, arg_ids.len(), span, diagnostics) {
         return None;
@@ -8562,7 +8921,21 @@ fn eval_builtin_plan_compound_sweep(
     let a2 = eval_expr_in_scope(arena, *arg_ids.get(2)?, scope, diagnostics)?;
     let a3 = eval_expr_in_scope(arena, *arg_ids.get(3)?, scope, diagnostics)?;
     let a4 = eval_expr_in_scope(arena, *arg_ids.get(4)?, scope, diagnostics)?;
-    let a5 = eval_expr_in_scope(arena, *arg_ids.get(5)?, scope, diagnostics)?;
+    let list_expr = *arg_ids.get(5)?;
+    let owned;
+    let (legs, legs_span, origin) =
+        match try_eval_expr_borrowed(arena, list_expr, scope, diagnostics)? {
+            BorrowedTarget::Binding { base, span, origin } => (base.as_const(), span, origin),
+            BorrowedTarget::Projected {
+                value,
+                span,
+                origin,
+            } => (Some(value), span, origin),
+            BorrowedTarget::NeedsOwned => {
+                owned = eval_expr_in_scope(arena, list_expr, scope, diagnostics)?;
+                (owned.as_const(), owned.span, BindingOrigin::Uncached)
+            }
+        };
 
     let (reward_pool, pool_asset) =
         extract_uint_or_quantity_raw("plan_compound_sweep", "reward_pool", &a0, diagnostics)?;
@@ -8617,16 +8990,46 @@ fn eval_builtin_plan_compound_sweep(
         return None;
     };
 
-    let Some(ConstValue::List(raw_legs)) = a5.as_const() else {
+    let Some(ConstValue::List(raw_legs)) = legs else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
                 "`plan_compound_sweep` argument `legs` must be a list of leg objects",
             )
-            .with_span(a5.span),
+            .with_span(legs_span),
         );
         return None;
     };
+
+    // Only an immutable environment list can outlive a top-level expression.
+    // Its cache is cleared on overwrite. Re-evaluate all six arguments, even
+    // on hits, so budgets, diagnostics and denomination checks do not change.
+    let cache = match (origin, scope.env_map_cache) {
+        (BindingOrigin::Cached(source_cache), Some(env))
+            if projection.is_some()
+                && core::ptr::eq(source_cache, env)
+                && (16..=MAX_COMPREHENSION_ITEMS).contains(&raw_legs.len()) =>
+        {
+            Some(env)
+        }
+        _ => None,
+    };
+    let key = SweepKey {
+        legs: (raw_legs.as_ptr().addr(), raw_legs.len()),
+        reward_pool,
+        marginal_gas,
+        max_fee_drag_bps,
+        max_recipients,
+        mode,
+        denom_asset,
+    };
+    if let (Some(cache), Some(project)) = (cache, projection)
+        && let Ok(slot) = cache.sweep.try_borrow()
+        && let Some(last) = slot.as_deref()
+        && last.key == key
+    {
+        return project.apply(&last.value, diagnostics);
+    }
 
     let mut parsed_legs: Vec<CompoundSweepLeg> = Vec::with_capacity(raw_legs.len());
     let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -8638,7 +9041,7 @@ fn eval_builtin_plan_compound_sweep(
                     DiagCode::E3004,
                     "each element of `plan_compound_sweep` `legs` must be an object `{ id, current_value, target_weight_bps, max_weight_bps, net_apy_bps }`",
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         };
@@ -8666,7 +9069,7 @@ fn eval_builtin_plan_compound_sweep(
                             "unknown field `{rendered}` in `plan_compound_sweep` leg object; expected one of `id`, `current_value`, `target_weight_bps`, `max_weight_bps`, `net_apy_bps`"
                         ),
                     )
-                    .with_span(a5.span),
+                    .with_span(legs_span),
                 );
                 return None;
             }
@@ -8677,7 +9080,7 @@ fn eval_builtin_plan_compound_sweep(
                     DiagCode::E3004,
                     "`plan_compound_sweep` leg missing string field `id`",
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         };
@@ -8689,7 +9092,7 @@ fn eval_builtin_plan_compound_sweep(
                         "`plan_compound_sweep` leg `id` `{leg_id}` must be non-empty and unique"
                     ),
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         }
@@ -8704,7 +9107,7 @@ fn eval_builtin_plan_compound_sweep(
                             "`plan_compound_sweep` leg `{leg_id}` field `current_value` must be `Uint256` or `Quantity<Asset>`"
                         ),
                     )
-                    .with_span(a5.span),
+                    .with_span(legs_span),
                 );
                 return None;
             }
@@ -8716,7 +9119,7 @@ fn eval_builtin_plan_compound_sweep(
                         expected_asset,
                         actual_asset,
                         a0.span,
-                        a5.span,
+                        legs_span,
                     ));
                     return None;
                 }
@@ -8725,19 +9128,19 @@ fn eval_builtin_plan_compound_sweep(
             }
         }
         let target_weight_bps =
-            extract_leg_uint_or_bps(entries, "target_weight_bps", None, a5.span, diagnostics)?;
+            extract_leg_uint_or_bps(entries, "target_weight_bps", None, legs_span, diagnostics)?;
         let max_weight_bps = extract_leg_uint_or_bps(
             entries,
             "max_weight_bps",
             Some(U256::from(COMPOUND_BPS_SCALE)),
-            a5.span,
+            legs_span,
             diagnostics,
         )?;
         let net_apy_bps = extract_leg_uint_or_bps(
             entries,
             "net_apy_bps",
             Some(U256::ZERO),
-            a5.span,
+            legs_span,
             diagnostics,
         )?;
 
@@ -8816,11 +9219,20 @@ fn eval_builtin_plan_compound_sweep(
         ),
     ];
 
-    Some(TypedValue::constant(
-        ConstValue::Map(entries),
-        IrType::Bytes,
-        span,
-    ))
+    let value = ConstValue::Map(entries);
+    let Some(project) = projection else {
+        return Some(TypedValue::constant(value, IrType::Bytes, span));
+    };
+    let result = project.apply(&value, diagnostics);
+    // Bound the retained allocation map to 4096 short names. Avoid keeping
+    // the input list or adding temporary result buffers to the map index.
+    if let Some(cache) = cache
+        && seen_ids.iter().all(|id| id.len() <= 128)
+        && let Ok(mut slot) = cache.sweep.try_borrow_mut()
+    {
+        *slot = Some(Box::new(CachedSweep { key, value }));
+    }
+    result
 }
 
 fn eval_conditional(
@@ -8982,6 +9394,50 @@ fn eval_unary(
     }
 }
 
+/// Compare simple constant collections without cloning their contents. An empty
+/// literal and an unprojected local each cost one evaluation step. All other
+/// expressions retain the ordinary evaluation, type checks and SSA lowering.
+fn collection_operand<'a>(
+    arena: &AstArena,
+    id: ExprId,
+    scope: EvalScope<'a>,
+) -> Option<(&'a ConstValue, SourceSpan)> {
+    static EMPTY_MAP: ConstValue = ConstValue::Map(Vec::new());
+    static EMPTY_LIST: ConstValue = ConstValue::List(Vec::new());
+    let expr = arena.get_expr(id)?;
+    let value = match expr.kind {
+        ExprKind::Object(entries) if entries.is_empty() => &EMPTY_MAP,
+        ExprKind::Array(items) if items.is_empty() => &EMPTY_LIST,
+        ExprKind::Traversal { root, ops } => {
+            let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+                return None;
+            };
+            if !matches!(arena.resolve(sym)?, "local" | "locals") {
+                return None;
+            }
+            let [
+                TraversalOpNode {
+                    kind: TraversalOpKind::GetAttr(field),
+                    ..
+                },
+            ] = arena.traversal_ops(ops)
+            else {
+                return None;
+            };
+            let (_, tv) = scope.lookup_scoped(&scope.env.locals, arena.resolve(*field)?)?;
+            if tv.ty != IrType::Bytes || tv.stage != Stage::Const {
+                return None;
+            }
+            let c @ (ConstValue::Map(_) | ConstValue::List(_)) = tv.as_const()? else {
+                return None;
+            };
+            c
+        }
+        _ => return None,
+    };
+    Some((value, expr.span))
+}
+
 fn eval_binary(
     arena: &AstArena,
     args: &BinExprArgs,
@@ -8990,6 +9446,22 @@ fn eval_binary(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let span = args.span;
+    if matches!(args.op, BinaryOpKind::Eq | BinaryOpKind::NotEq)
+        && let Some((lhs, lhs_span)) = collection_operand(arena, args.lhs_id, scope)
+        && let Some((rhs, rhs_span)) = collection_operand(arena, args.rhs_id, scope)
+    {
+        if !charge_eval_step(scope, lhs_span, diagnostics)
+            || !charge_eval_step(scope, rhs_span, diagnostics)
+        {
+            return None;
+        }
+        let equal = lhs == rhs;
+        return Some(TypedValue::constant(
+            ConstValue::Bool(matches!(args.op, BinaryOpKind::Eq) == equal),
+            IrType::Bool,
+            span,
+        ));
+    }
     let lhs = eval_expr_inner(arena, args.lhs_id, scope, sink.as_deref_mut(), diagnostics)?;
     if !check_host_math_stage("binary_op", &lhs, span, diagnostics) {
         return None;
@@ -9534,6 +10006,138 @@ fn check_comprehension_len(
     false
 }
 
+/// Cache one immutable table and field. Only row numbers are retained, so
+/// the index costs at most `MAX_COMPREHENSION_ITEMS` slots even for long keys.
+/// An empty index records a rejected table to avoid repeated validation.
+#[derive(Debug)]
+struct RowIndex {
+    list: (usize, usize),
+    field: String,
+    order: Vec<usize>,
+}
+
+fn row_field<'a>(row: &'a ConstValue, field: &str) -> Option<&'a ConstValue> {
+    let ConstValue::Map(entries) = row else {
+        return None;
+    };
+    map_entry(entries, field)
+}
+
+impl ConstMapIndexCache {
+    fn unique_row<'a>(
+        &self,
+        items: &'a [ConstValue],
+        field: &str,
+        needle: &str,
+    ) -> Option<&'a ConstValue> {
+        let list = (items.as_ptr().addr(), items.len());
+        let key = |i: usize| match row_field(items.get(i)?, field)? {
+            ConstValue::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let mut guard = self.inner.try_borrow_mut().ok()?;
+        let inner = guard.get_or_insert_with(MapCacheInner::default);
+        let index = inner.row_index.get_or_insert_with(|| {
+            let mut order: Vec<_> = (0..items.len()).collect();
+            order.sort_by_cached_key(|&i| key(i));
+            if order.first().and_then(|&i| key(i)).is_none()
+                || order
+                    .windows(2)
+                    .any(|pair| matches!(pair, [a, b] if key(*a) == key(*b)))
+            {
+                order.clear();
+            }
+            Box::new(RowIndex {
+                list,
+                field: field.to_owned(),
+                order,
+            })
+        });
+        if index.list != list || index.field != field {
+            return None;
+        }
+        let hit = index
+            .order
+            .binary_search_by_key(&Some(needle), |&i| key(i))
+            .ok()?;
+        items.get(*index.order.get(hit)?)
+    }
+}
+
+/// Recognize only a single dotted access whose receiver is the loop
+/// variable. Reserved namespaces take precedence over loop bindings.
+fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a str> {
+    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
+        return None;
+    };
+    let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let [step] = arena.traversal_ops(ops) else {
+        return None;
+    };
+    let TraversalOpKind::GetAttr(field) = step.kind else {
+        return None;
+    };
+    let field = arena.resolve(field)?;
+    if arena.resolve(sym)? != var
+        || matches!(var, "local" | "locals" | "input" | "param" | "var")
+        || is_non_binding_dotted(var, &[field])
+    {
+        return None;
+    }
+    Some(field)
+}
+
+/// A lookup of the form `[for r in local.rows : r.amount if r.id == "desk"]`.
+/// Return to normal evaluation for incomplete or ambiguous tables, misses,
+/// other projections, or insufficient budget so diagnostics retain their spans.
+fn indexed_for_expr(
+    arena: &AstArena,
+    args: &ForExprArgs,
+    scope: EvalScope<'_>,
+    items: &[ConstValue],
+    cache: &ConstMapIndexCache,
+) -> Option<TypedValue> {
+    if args.key_var.is_some() || args.key_expr.is_some() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOpKind::Eq,
+        lhs,
+        rhs,
+    } = arena.get_expr(args.cond?)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::String(literal) = arena.get_expr(rhs)?.kind else {
+        return None;
+    };
+    let var = arena.resolve(args.value_var)?;
+    let key = loop_field(arena, lhs, var)?;
+    let projection = match arena.get_expr(args.value_expr)?.kind {
+        ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
+        _ => Some(loop_field(arena, args.value_expr, var)?),
+    };
+    // Each iteration charges the loop, equality, field, and literal.
+    // The unique match adds one step for the projected field or variable.
+    let budget = scope.budget?;
+    let remaining = budget
+        .get()
+        .checked_sub(items.len().checked_mul(4)?.checked_add(1)?)?;
+    let row = cache.unique_row(items, key, arena.resolve(literal)?)?;
+    let value = match projection {
+        Some(name) => row_field(row, name)?,
+        None => row,
+    };
+    budget.set(remaining);
+    Some(TypedValue::constant(
+        ConstValue::List(vec![copy_const_value(value)]),
+        IrType::Bytes,
+        args.span,
+    ))
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -9577,6 +10181,14 @@ fn eval_for_expr(
 
     if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
         return None;
+    }
+
+    if items.len() >= MAP_INDEX_THRESHOLD
+        && borrowed_target.borrowed_const().is_some()
+        && let BindingOrigin::Cached(cache) = item_origin
+        && let Some(result) = indexed_for_expr(arena, args, scope, items, cache)
+    {
+        return Some(result);
     }
 
     let val_var = arena.resolve(args.value_var)?;
@@ -9828,6 +10440,69 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
                     }
                 }
                 write_len_prefixed_const(v, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_rows_match_materialized_list_even_with_late_errors_and_short_budgets() {
+    use hpm_domain::{FileId, SourceFile};
+
+    let parse = |receiver: &str| {
+        let body = "
+            locals {
+                active = [for r in local.rows : r if r.enabled][1].amount
+                row = [for r in local.rows : r if r.enabled][0]
+                past_end = [for r in local.rows : r if r.enabled][2]
+                missing = [for r in local.rows : r if r.enabled][0].absent
+            }
+        "
+        .replace("local.rows", &format!("{receiver}.rows"));
+        let file = SourceFile::new(FileId(0), "filter.hcl", body).expect("source");
+        let parsed = crate::parse_source(&file);
+        assert!(!parsed.diagnostics.has_errors());
+        parsed.arena
+    };
+    // Equal-length names preserve spans. A parameter forces ordinary evaluation.
+    let direct = parse("local");
+    let materialized = parse("param");
+    let row = |enabled, amount: u64| {
+        ConstValue::Map(vec![
+            (ConstMapKey::String("enabled".into()), enabled),
+            (
+                ConstMapKey::String("amount".into()),
+                ConstValue::Uint256(U256::from(amount)),
+            ),
+        ])
+    };
+    for last in [ConstValue::Bool(true), ConstValue::Null] {
+        let rows = ConstValue::List(vec![
+            row(ConstValue::Bool(true), 10),
+            row(ConstValue::Bool(false), 20),
+            row(last, 30),
+        ]);
+        let table = TypedValue::constant(rows, IrType::Bytes, SourceSpan::new(FileId(0), 0, 0));
+        let mut env = EvalEnv::default();
+        env.locals.insert("rows".into(), table.clone());
+        env.inputs.insert("rows".into(), table);
+        for name in ["active", "row", "past_end", "missing"] {
+            for steps in 0..=14 {
+                let evaluate = |arena: &AstArena| {
+                    let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+                    let expr = arena.find_attr(block, name).expect("expression").value;
+                    let budget = core::cell::Cell::new(steps);
+                    let cache = ConstMapIndexCache::new();
+                    let scope = EvalScope::from_env(&env).with_call_state(&budget, &cache, &cache);
+                    let mut diagnostics = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, expr, scope, &mut diagnostics);
+                    (value, diagnostics, budget.get())
+                };
+                assert_eq!(
+                    evaluate(&direct),
+                    evaluate(&materialized),
+                    "{name}, {steps} steps"
+                );
             }
         }
     }
@@ -10467,8 +11142,219 @@ mod compound_sweep_differential_tests {
 }
 
 #[cfg(test)]
+mod filtered_rows_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_row_index_keeps_only_unique_string_keys_and_follows_clear() {
+        let cache = ConstMapIndexCache::new();
+        let rows = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| {
+                    ConstValue::Map(vec![
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String((*name).to_owned()),
+                        ),
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String("ignored".into()),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>()
+        };
+        let table = rows(&["z", "é", "", "aa"]);
+        for (i, name) in [(2, ""), (0, "z"), (1, "é"), (3, "aa")] {
+            let row = table.get(i).expect("test row");
+            assert_eq!(cache.unique_row(&table, "id", name), Some(row));
+        }
+        assert_eq!(cache.unique_row(&table, "id", "ignored"), None);
+        assert_eq!(cache.unique_row(&table, "other", "z"), None);
+        let replacement = rows(&["first", "z"]);
+        assert_eq!(cache.unique_row(&replacement, "id", "z"), None);
+        cache.clear();
+        assert_eq!(
+            cache.unique_row(&replacement, "id", "z"),
+            replacement.last()
+        );
+        let duplicate = rows(&["z", "é", "z"]);
+        cache.clear();
+        assert_eq!(cache.unique_row(&duplicate, "id", "z"), None);
+        let mut malformed = rows(&["z", "é"]);
+        malformed.push(ConstValue::Map(Vec::new()));
+        cache.clear();
+        assert_eq!(cache.unique_row(&malformed, "id", "z"), None);
+    }
+
+    #[test]
+    fn filtered_comprehension_preserves_values_diagnostics_and_step_budget() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "filter.hcl",
+            r#"
+            locals {
+                amount = [for r in local.rows : r.amount if r.id == "desk7"]
+                row = [for r in local.rows : r if r.id == "desk15"]
+                missing = [for r in local.rows : r.amount if r.id == "desk20"]
+                absent = [for r in local.rows : r.other if r.id == "desk0"]
+            }
+        "#,
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let rows = (0..16u64)
+            .map(|i| {
+                ConstValue::Map(vec![
+                    (
+                        ConstMapKey::String("id".into()),
+                        ConstValue::String(format!("desk{i}")),
+                    ),
+                    (
+                        ConstMapKey::String("amount".into()),
+                        ConstValue::Uint256(U256::from(i)),
+                    ),
+                ])
+            })
+            .collect();
+        let mut env = EvalEnv::default();
+        env.locals.insert(
+            "rows".into(),
+            TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+        );
+        let indexed = ConstMapIndexCache::new();
+        let scan = ConstMapIndexCache::new();
+        // Hold a borrow so the second cache must always use the ordinary scan.
+        let _borrow = scan.inner.borrow();
+        for name in ["amount", "row", "missing", "absent"] {
+            let expr = arena.find_attr(block, name).expect("expression").value;
+            for steps in 0..=70 {
+                let evaluate = |cache: &ConstMapIndexCache| {
+                    let budget = core::cell::Cell::new(steps);
+                    let scope = EvalScope::from_env(&env).with_call_state(&budget, cache, cache);
+                    let mut diags = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                    (value, diags, budget.get())
+                };
+                assert_eq!(evaluate(&indexed), evaluate(&scan), "{name}, {steps} steps");
+            }
+        }
+        assert!(
+            indexed
+                .inner
+                .borrow()
+                .as_ref()
+                .is_some_and(|inner| inner.row_index.is_some())
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_parameter_lookup_indexes_the_parent_and_leaves_siblings_independent() {
+        let file = hpm_domain::FileId(0);
+        let source =
+            hpm_domain::SourceFile::new(file, "arg.hcl", "value = param.table[param.key]\n")
+                .expect("argument");
+        let parsed = crate::parser::parse_source(&source);
+        let arena = &parsed.arena;
+        let expr = arena
+            .get_attr(*arena.top_attrs.first().expect("top attribute"))
+            .expect("attribute")
+            .value;
+        let value = |c| TypedValue::constant(c, IrType::Bytes, SourceSpan::new(file, 0, 1));
+        let mut entries: Vec<_> = (0..32_u64)
+            .map(|i| {
+                (
+                    ConstMapKey::String(format!("k{i}")),
+                    ConstValue::Uint256(U256::from(i)),
+                )
+            })
+            .collect();
+        entries.push((ConstMapKey::String("k7".to_owned()), ConstValue::Null));
+        let env = EvalEnv::default();
+        let root = EvalScope::from_env(&env);
+        let parent = BTreeMap::from([("table".to_owned(), value(ConstValue::Map(entries)))]);
+        let indexes = ConstMapIndexCache::new();
+        let outer = root.with_map(&parent, &indexes);
+        let mut diagnostics = DiagnosticEnvelope::new();
+        for i in [7_u64, 31, 0, 7] {
+            let bindings =
+                BTreeMap::from([("key".to_owned(), value(ConstValue::String(format!("k{i}"))))]);
+            let child_indexes = ConstMapIndexCache::new();
+            let child = outer.with_map(&bindings, &child_indexes);
+            let result = eval_expr_in_scope(arena, expr, child, &mut diagnostics).expect("lookup");
+            assert_eq!(result.as_const(), Some(&ConstValue::Uint256(U256::from(i))));
+            assert_eq!(indexes.indexed_map_count(), 1);
+            assert_eq!(child_indexes.indexed_map_count(), 0);
+        }
+        assert!(!diagnostics.has_errors());
+    }
+
+    #[test]
+    fn nested_use_resolves_shadowed_and_inherited_tables_in_order() {
+        let source = r#"
+template "outer" {
+  use "a" {
+    template = "select"
+    key = "a"
+  }
+  use "b" {
+    template = "select"
+    key = "a"
+    table = {for i, k in ["p","o","n","m","l","k","j","i","h","g","f","e","d","c","b","a"] : k => i}
+  }
+  use "c" {
+    template = "select"
+    key = "b"
+  }
+}
+template "select" {
+  use "result" {
+    template = "row"
+    amount = param.table[param.key]
+  }
+}
+template "row" {
+  output "amount" { value = param.amount }
+}
+use "book" {
+  template = "outer"
+  table = {for i, k in ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p"] : k => i}
+}
+"#;
+        let outcome = crate::compile_str(
+            "nested.hcl",
+            source,
+            None,
+            &crate::CompileOptions::default(),
+        );
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "{:?}",
+            outcome.diagnostics
+        );
+        let program = outcome.program.expect("nested calls");
+        for (branch, expected) in [("a", 0_u64), ("b", 15), ("c", 1)] {
+            let output = program
+                .outputs
+                .get(&format!("book_{branch}_result_amount"))
+                .expect("output");
+            assert_eq!(
+                output.const_value,
+                Some(ConstValue::Uint256(U256::from(expected)))
+            );
+        }
+    }
 
     #[test]
     fn indexed_map_lookup_matches_linear_scan_across_sizes_duplicates_and_asset_keys() {
@@ -10544,6 +11430,90 @@ mod tests {
             None,
             "asset-only map must never match string lookup"
         );
+    }
+
+    #[test]
+    fn sweep_projections_preserve_values_budget_and_diagnostics() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "sweep.hcl",
+            r#"
+            locals {
+                amount = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).allocations["desk2"]
+                status = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).execute
+                missing = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).allocations["unknown"]
+                changed = plan_compound_sweep(20000, 1, 100, 16, "proportional", local.legs).total_allocated
+                mode = plan_compound_sweep(20000, 1, 100, 16, "highest_apy", local.legs).allocations["desk0"]
+                limit = plan_compound_sweep(20000, 1, 100, 0, "highest_apy", local.legs).total_allocated
+                other = plan_compound_sweep(20000, 1, 100, 16, "highest_apy", local.other).allocations["desk0"]
+                invalid = plan_compound_sweep(20000, 1, 0, 16, "highest_apy", local.other).execute
+            }
+            "#,
+        )
+        .expect("test source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let mut env = EvalEnv::default();
+        for (name, prefix) in [("legs", "desk"), ("other", "vault")] {
+            let rows = (0..16u64)
+                .map(|i| {
+                    ConstValue::Map(vec![
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String(format!("{prefix}{i}")),
+                        ),
+                        (
+                            ConstMapKey::String("current_value".into()),
+                            ConstValue::Uint256(U256::from(i)),
+                        ),
+                        (
+                            ConstMapKey::String("target_weight_bps".into()),
+                            ConstValue::Uint256(U256::from(625u64)),
+                        ),
+                    ])
+                })
+                .collect();
+            env.locals.insert(
+                name.into(),
+                TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+            );
+        }
+
+        let cache = ConstMapIndexCache::new();
+        let uncached = ConstMapIndexCache::new();
+        let _hold = uncached.sweep.borrow_mut();
+        for name in [
+            "amount", "status", "missing", "changed", "mode", "limit", "mode", "other", "invalid",
+        ] {
+            let expr = arena.find_attr(block, name).expect("expression").value;
+            for steps in 0..=12 {
+                let evaluate = |env_cache: &ConstMapIndexCache| {
+                    let budget = core::cell::Cell::new(steps);
+                    let local = ConstMapIndexCache::new();
+                    let scope =
+                        EvalScope::from_env(&env).with_call_state(&budget, env_cache, &local);
+                    let mut diagnostics = DiagnosticEnvelope::new();
+                    let result = eval_expr_in_scope(arena, expr, scope, &mut diagnostics);
+                    (result, diagnostics, budget.get())
+                };
+                let actual = evaluate(&cache);
+                assert_eq!(actual, evaluate(&uncached), "{name} with {steps} steps");
+                if steps == 12 {
+                    assert_eq!(
+                        actual.0.is_none(),
+                        matches!(name, "missing" | "other" | "invalid"),
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert!(cache.sweep.borrow().is_some());
+        cache.clear();
+        assert!(cache.sweep.borrow().is_none());
     }
 
     #[test]
@@ -10804,6 +11774,141 @@ mod tests {
                 let got_bps = compound_apy_bps(p, apr, fee, gas, U256::from(n)).unwrap();
                 let (_, want_bps) = ref_eval(p, apr, fee, gas, n).unwrap();
                 assert_eq!(got_bps, want_bps, "compound_apy_bps mismatch n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn collection_guards_preserve_structural_equality_and_operand_steps() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let mut env = EvalEnv::default();
+        let entry = |k: &str| (ConstMapKey::String(k.to_owned()), ConstValue::Bool(true));
+        let origin = SourceSpan::new(FileId(0), 0, 0);
+        for (name, value) in [
+            ("limits", ConstValue::Map(vec![entry("a"), entry("b")])),
+            ("blank", ConstValue::Map(Vec::new())),
+            ("reversed", ConstValue::Map(vec![entry("b"), entry("a")])),
+            ("items", ConstValue::List(vec![ConstValue::Bool(true)])),
+        ] {
+            env.locals.insert(
+                name.to_owned(),
+                TypedValue::constant(value, IrType::Bytes, origin),
+            );
+        }
+
+        for (lhs, op, rhs, expected, steps) in [
+            ("local.limits", "!=", "{}", true, 3),
+            ("local.blank", "!=", "{}", false, 3),
+            ("local.limits", "==", "locals.limits", true, 3),
+            ("local.limits", "==", "local.reversed", false, 3),
+            ("[]", "==", "local.items", false, 3),
+            ("{}", "!=", "[]", true, 3),
+            ("local.items", "==", "[true]", true, 4), // The element costs another step.
+        ] {
+            let text = format!("guard = {lhs} {op} {rhs}");
+            let source = SourceFile::new(FileId(1), "guards.hcl", &text).unwrap();
+            let parsed = crate::parse_source(&source);
+            let arena = &parsed.arena;
+            let id = arena
+                .get_attr(*arena.top_attrs.first().unwrap())
+                .unwrap()
+                .value;
+            let budget = core::cell::Cell::new(steps);
+            let scope = EvalScope {
+                budget: Some(&budget),
+                ..EvalScope::from_env(&env)
+            };
+            let mut diagnostics = parsed.diagnostics;
+            let value = eval_expr_in_scope(arena, id, scope, &mut diagnostics);
+            let span = arena.get_expr(id).unwrap().span;
+            let result = TypedValue::constant(ConstValue::Bool(expected), IrType::Bool, span);
+            assert_eq!(value, Some(result), "{text}");
+            assert_eq!(budget.get(), 0, "{text}");
+            assert!(diagnostics.diagnostics.is_empty(), "{diagnostics:?}");
+
+            for (remaining, operand) in [(1, lhs), (2, rhs)] {
+                budget.set(remaining);
+                let mut errors = DiagnosticEnvelope::new();
+                let value = eval_expr_in_scope(arena, id, scope, &mut errors);
+                assert!(value.is_none(), "{text}");
+                assert_eq!(errors.diagnostics.len(), 1, "{text}");
+                let error = errors.diagnostics.first().unwrap();
+                assert_eq!(error.code, DiagCode::E2013, "{text}");
+                let failed = error.primary_span.and_then(|span| source.slice(span));
+                assert_eq!(failed, Some(operand), "{text}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_map_projection_tests {
+    use super::*;
+    use hpm_domain::{FileId, SourceFile};
+
+    #[test]
+    fn row_projection_matches_materialized_map_and_charges_the_full_loop() {
+        // Equal-length receivers keep all spans identical. The parameter
+        // version always constructs the entire map before the projection.
+        let parse = |receiver: &str| {
+            let text = r#"
+                locals {
+                    whole = { for r in local.rows : r.id => r }["a"].amount
+                    field = { for r in local.rows : r.id => r.amount }["b"]
+                    miss = { for r in local.rows : r.id => r }["x"]
+                    absent = { for r in local.rows : r.id => r.absent }["a"]
+                    missing_id = { for r in local.rows : r.id => r }["a"].missing
+                }
+            "#
+            .replace("local.rows", &format!("{receiver}.rows"));
+            let parsed = crate::parse_source(
+                &SourceFile::new(FileId(0), "projection.hcl", text).expect("source"),
+            );
+            assert!(!parsed.diagnostics.has_errors());
+            parsed.arena
+        };
+        let direct = parse("local");
+        let materialized = parse("param");
+
+        let row = |id: ConstValue, amount: u64| {
+            ConstValue::Map(vec![
+                (ConstMapKey::String("id".into()), id),
+                (
+                    ConstMapKey::String("amount".into()),
+                    ConstValue::Uint256(U256::from(amount)),
+                ),
+            ])
+        };
+        for last_id in [ConstValue::String("a".into()), ConstValue::Bool(false)] {
+            let list = ConstValue::List(vec![
+                row(ConstValue::String("a".into()), 10),
+                row(ConstValue::String("b".into()), 20),
+                row(last_id, 30),
+            ]);
+            let mut env = EvalEnv::default();
+            let table = TypedValue::constant(list, IrType::Bytes, SourceSpan::new(FileId(0), 0, 0));
+            env.locals.insert("rows".into(), table.clone());
+            env.inputs.insert("rows".into(), table);
+            for name in ["whole", "field", "miss", "absent", "missing_id"] {
+                for steps in 0..=15 {
+                    let evaluate = |arena: &AstArena| {
+                        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+                        let expr = arena.find_attr(block, name).expect("expression").value;
+                        let budget = core::cell::Cell::new(steps);
+                        let cache = ConstMapIndexCache::new();
+                        let scope =
+                            EvalScope::from_env(&env).with_call_state(&budget, &cache, &cache);
+                        let mut diagnostics = DiagnosticEnvelope::new();
+                        let value = eval_expr_in_scope(arena, expr, scope, &mut diagnostics);
+                        (value, diagnostics, budget.get())
+                    };
+                    assert_eq!(
+                        evaluate(&direct),
+                        evaluate(&materialized),
+                        "{name}, {steps} steps"
+                    );
+                }
             }
         }
     }

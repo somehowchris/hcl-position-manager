@@ -1243,15 +1243,31 @@ function extractFallbackGraph(
     }
   }
 
-  // Assemble nodes with diagnostics & active cursor match
+  // Top-level blocks are disjoint and in source order. Scan diagnostics in that
+  // order too, without reordering the returned list (syntax errors come first).
+  const byStart = tempNodes.length > 0 && diagnostics.some(
+    (d, i) => i > 0 && d.span.start_utf16 < diagnostics[i - 1]!.span.start_utf16,
+  )
+    ? [...diagnostics].sort((a, b) => a.span.start_utf16 - b.span.start_utf16)
+    : diagnostics;
+  let firstDiag = 0;
   let activeNodeId: string | null = null;
   const nodes: LiveGraphNodeDto[] = tempNodes.map((n) => {
     const span = spanFromUtf16(source, n.block.start, n.block.end);
-    const matchingDiags = diagnostics.filter(
-      (d) => d.span.start_utf16 >= n.block.start && d.span.start_utf16 <= n.block.end,
-    );
-    const hasError = matchingDiags.some((d) => d.severity === "error");
-    const hasWarn = matchingDiags.some((d) => d.severity === "warning");
+    while (firstDiag < byStart.length && byStart[firstDiag]!.span.start_utf16 < n.block.start) {
+      firstDiag += 1;
+    }
+    // Both endpoints are inclusive, even where two adjacent blocks touch.
+    let count = 0;
+    let hasError = false;
+    let hasWarn = false;
+    for (let i = firstDiag; i < byStart.length; i++) {
+      const d = byStart[i]!;
+      if (d.span.start_utf16 > n.block.end) break;
+      count += 1;
+      if (d.severity === "error") hasError = true;
+      if (d.severity === "warning") hasWarn = true;
+    }
 
     if (
       cursorUtf16 !== undefined &&
@@ -1277,7 +1293,7 @@ function extractFallbackGraph(
       outputs: n.outputs,
       span,
       diagnostic_severity: hasError ? "error" : hasWarn ? "warning" : null,
-      diagnostic_count: matchingDiags.length,
+      diagnostic_count: count,
     };
   });
 
@@ -1338,6 +1354,16 @@ export function analyzeFallback(
 ): HclAnalyzeResponse {
   const { source, version, cursor_utf16 } = req;
   const { blocks, syntaxDiagnostics } = scanSyntaxAndBlocks(source);
+  // A top-level block ending before EOF has a closing brace outside
+  // strings and comments. Keep one bounded prefix ending at such a brace.
+  const boundary = source.length >= 16_384 && source.length <= 2 * 1024 * 1024
+    ? blocks.findLast((block) => block.end <= source.length - COMPLETION_TAIL)
+    : undefined;
+  completionPrefix = boundary ? source.slice(0, boundary.end) : "";
+  // A local suggestion normally precedes lint. Seed the same document
+  // index the full completion would have left for later hover and F12.
+  if (source === pendingCompletion) getCachedFallbackDocIndex(source, blocks);
+  pendingCompletion = null;
   const diagnostics: IntelDiagnosticDto[] = [...syntaxDiagnostics];
   let diagIdx = diagnostics.length;
 
@@ -1345,6 +1371,8 @@ export function analyzeFallback(
   const declaredPositions = new Set<string>();
   const declaredModules = new Set<string>();
   const catalogByPath = new Map<string, ProtocolModuleEntry>();
+  let checkedTo = 0;
+  let inLineComment = false;
   for (const mod of catalogModules) {
     catalogByPath.set(mod.path, mod);
   }
@@ -1355,6 +1383,9 @@ export function analyzeFallback(
     if (b.kind === "module" && b.label) declaredModules.add(b.label);
   }
 
+  // Declarations are complete for this analysis. Renaming one shared asset
+  // can leave thousands of references with the same suggestion (or no match).
+  let lastSuggestion: { ns: string; name: string; closest: string | null } | undefined;
   let schemaGen: "v1" | "v2" = "v1";
 
   for (const b of blocks) {
@@ -1496,16 +1527,24 @@ export function analyzeFallback(
       const ns = m[1] ?? "";
       const refName = m[2] ?? "";
       const refStart = b.bodyStart + m.index;
-      // Ignore comments on the same line before refStart
-      const lineStartIdx = source.lastIndexOf("\n", refStart) + 1;
-      const beforeOnLine = source.slice(lineStartIdx, refStart);
-      if (!beforeOnLine.includes("#") && !beforeOnLine.includes("//")) {
+      // References arrive in source order. Check only the new part of the line
+      // since the previous reference, which always starts with "a" or "p" and
+      // therefore cannot split a "//" marker. Keep the raw-text comment rules.
+      const prefix = source.slice(checkedTo, refStart);
+      checkedTo = refStart;
+      const lineStart = prefix.lastIndexOf("\n") + 1;
+      if (lineStart > 0) inLineComment = false;
+      inLineComment ||= prefix.includes("#", lineStart) || prefix.includes("//", lineStart);
+      if (!inLineComment) {
         const table = ns === "asset" ? declaredAssets : declaredPositions;
         if (table.size > 0 && !table.has(refName)) {
           const nameStart = refStart + ns.length + 1;
           const nameEnd = nameStart + refName.length;
           const span = spanFromUtf16(source, nameStart, nameEnd);
-          const closest = findClosest(refName, Array.from(table), 3);
+          if (!lastSuggestion || lastSuggestion.name !== refName || lastSuggestion.ns !== ns) {
+            lastSuggestion = { ns, name: refName, closest: findClosest(refName, Array.from(table), 3) };
+          }
+          const closest = lastSuggestion.closest;
           diagnostics.push({
             id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
             code: "E2001",
@@ -1568,6 +1607,9 @@ function makeCompletion(
 
 const KNOWN_TEMPLATE_BY_NAME = new Map(KNOWN_TEMPLATES.map((t) => [t.name, t]));
 const FALLBACK_DOC_INDEX_CACHE_MAX = 2;
+const COMPLETION_TAIL = 4096;
+let completionPrefix = "";
+let pendingCompletion: string | null = null;
 
 interface FallbackDocIndex {
   readonly blocks: readonly ParsedBlock[];
@@ -1584,12 +1626,15 @@ interface FallbackDocIndex {
  */
 const fallbackDocIndexCache = new Map<string, FallbackDocIndex>();
 
-function getCachedFallbackDocIndex(source: string): FallbackDocIndex {
+function getCachedFallbackDocIndex(
+  source: string,
+  parsed?: readonly ParsedBlock[],
+): FallbackDocIndex {
   const cached = fallbackDocIndexCache.get(source);
   if (cached !== undefined) {
     return cached;
   }
-  const { blocks } = scanSyntaxAndBlocks(source);
+  const blocks = parsed ?? scanSyntaxAndBlocks(source).blocks;
   const blocksByKind = new Map<string, ParsedBlock[]>();
   const firstBlockByKindLabel = new Map<string, Map<string, ParsedBlock>>();
   const importedModules = new Set<string>();
@@ -1803,13 +1848,26 @@ export function completeFallback(
     return { items, replace_from_utf16: replaceFrom };
   }
 
-  // Determine enclosing block via cached document index
-  const enclosing = findEnclosingBlockByBody(getCachedFallbackDocIndex(source), cursor);
+  // Only block-local suggestions reach here. Restart at a known closing
+  // brace if the entire preceding text still matches the previous analysis.
+  // Keep the replacement range in document coordinates.
+  const end = completionPrefix.length;
+  const restart =
+    end > 0 && cursor >= end && source.length - end <= 2 * COMPLETION_TAIL &&
+    source.slice(0, end) === completionPrefix && !fallbackDocIndexCache.has(source)
+      ? end
+      : 0;
+  if (restart > 0) pendingCompletion = source;
+  const localCursor = cursor - restart;
+  const enclosing = findEnclosingBlockByBody(
+    getCachedFallbackDocIndex(source.slice(restart)),
+    localCursor,
+  );
 
   // 3. Inside `params = { ... }` of a `use` block
   if (enclosing && enclosing.kind === "use") {
     const paramsAttr = getAttr(enclosing, "params");
-    if (paramsAttr && cursor >= paramsAttr.valueStart && cursor <= paramsAttr.valueEnd + 2) {
+    if (paramsAttr && localCursor >= paramsAttr.valueStart && localCursor <= paramsAttr.valueEnd + 2) {
       const tplName = getAttr(enclosing, "template")?.stringValue;
       const tpl = tplName ? KNOWN_TEMPLATE_BY_NAME.get(tplName) : undefined;
       if (tpl) {

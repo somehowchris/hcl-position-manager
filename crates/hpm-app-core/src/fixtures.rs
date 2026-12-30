@@ -1262,6 +1262,7 @@ fn format_fleet_row_view(
 pub(crate) fn apply_fleet_filter_in_place(
     fleet: &mut FleetSlice,
     hidden_rows: &mut Vec<FleetRowView>,
+    hidden_prefix: &mut Option<(usize, usize)>,
     filter_only: &mut bool,
     search_query: String,
     chain_filter: Option<String>,
@@ -1282,7 +1283,22 @@ pub(crate) fn apply_fleet_filter_in_place(
             && needle
                 .get(..previous.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
-        let mut scan_end = if extends_query { 0 } else { hidden_rows.len() };
+        let mut scan_start = 0;
+        let mut scan_end = hidden_rows.len();
+        if extends_query {
+            // Only new misses are appended. On a correction that retains this
+            // prefix, earlier misses can still be skipped without changing swap order.
+            *hidden_prefix = Some((previous.len(), scan_end));
+            scan_end = 0;
+        } else if let Some((bytes, count)) = hidden_prefix.take()
+            && !chain_changed
+            && previous
+                .get(..bytes)
+                .zip(needle.get(..bytes))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            scan_start = count;
+        }
 
         let mut i = 0usize;
         while i < fleet.rows.len() {
@@ -1299,7 +1315,7 @@ pub(crate) fn apply_fleet_filter_in_place(
             }
         }
 
-        let mut j = 0usize;
+        let mut j = scan_start;
         while j < scan_end {
             let restore = hidden_rows
                 .get(j)
@@ -1393,6 +1409,70 @@ pub(crate) fn replace_fleet_row(
         std::mem::take(&mut fleet.rows),
         std::mem::take(hidden),
     ))
+}
+
+/// Find the first match in the order used by `sort_fleet_rows`. A second match
+/// makes the old slot ambiguous, even if the update would break the tie.
+fn unique_fleet_slot(
+    rows: &[FleetRowView],
+    before: &RawFleetRow,
+    sort_by: FleetSortBy,
+) -> Option<usize> {
+    let compare = |row: &FleetRowView| {
+        match sort_by {
+            FleetSortBy::RealizableDesc => before.ice_realizable_raw.cmp(&row.realizable_raw),
+            FleetSortBy::ExitGapDesc => before.exit_gap_bps.cmp(&row.exit_gap_bps),
+            FleetSortBy::HealthFactorAsc => row
+                .health_factor_bps
+                .unwrap_or(u32::MAX)
+                .cmp(&before.health_factor_bps.unwrap_or(u32::MAX)),
+            FleetSortBy::LabelAsc => row.label.cmp(&before.label),
+        }
+        .then_with(|| row.id.cmp(&before.id))
+    };
+    let index = rows.partition_point(|row| compare(row).is_lt());
+    let (candidate, rest) = rows.get(index..)?.split_first()?;
+    let unique = compare(candidate).is_eq() && rest.first().is_none_or(|r| !compare(r).is_eq());
+    unique.then_some(index)
+}
+
+/// Consume the old unfiltered projection. On any ambiguity the caller rebuilds
+/// from the incoming raw rows, so no partially updated view can escape.
+pub(crate) fn replace_sparse_fleet_rows<'a>(
+    mut rows: Vec<FleetRowView>,
+    sort_by: FleetSortBy,
+    changes: impl Iterator<Item = (&'a RawFleetRow, &'a RawFleetRow)>,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetProjection> {
+    // Reject dense batches before doing any lookups or formatting. Cap the
+    // scratch space even for large fleets and stop at a quarter for small ones.
+    let mut replacements = [None; 32];
+    let mut slots = replacements.iter_mut().take(rows.len() / 4);
+    for (before, after) in changes {
+        let slot = slots.next()?;
+        if before.id != after.id {
+            return None;
+        }
+        *slot = Some((before, after, 0));
+    }
+    // Resolve all original slots before a replacement can move a sort key.
+    for (before, _, index) in replacements.iter_mut().flatten() {
+        *index = unique_fleet_slot(&rows, before, sort_by)?;
+    }
+
+    let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
+    let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
+    for (_, row, index) in replacements.into_iter().flatten() {
+        *rows.get_mut(index)? = format_fleet_row_view(row, spec, delta_spec, locale, None);
+    }
+    sort_fleet_rows(&mut rows, sort_by);
+    // A fresh unstable sort from source order could permute any tie, including
+    // untouched rows. All sort keys end in ID, so tied IDs must be adjacent.
+    if rows.array_windows().any(|[a, b]| a.id == b.id) {
+        return None;
+    }
+    Some(FleetProjection::Reuse(rows, Vec::new()))
 }
 
 #[expect(
@@ -1598,28 +1678,43 @@ pub(crate) fn project_history_slice(
     snapshot_pin_label: &str,
     selected_point_index: Option<usize>,
     raw_points: &[RawHistoryPoint],
+    mut points: Vec<HistoryPointView>,
     locale: Locale,
     privacy: PrivacyMode,
 ) -> HistorySlice {
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
-    let points = raw_points
-        .iter()
-        .map(|pt| HistoryPointView {
-            timestamp_unix_ms: pt.timestamp_unix_ms,
-            date_label: String::from(pt.date_label.as_str()),
-            mark_raw: pt.mark_raw,
-            realizable_raw: pt.realizable_raw,
-            mark_display: pt.mark_raw.map_or_else(
-                || String::from("Unpriced"),
-                |v| format_amount_display_i128(v, spec),
-            ),
-            realizable_display: pt.realizable_raw.map_or_else(
-                || String::from("Unpriced"),
-                |v| format_amount_display_i128(v, spec),
-            ),
-            exit_gap_bps: pt.exit_gap_bps,
-        })
-        .collect();
+    let project = |pt: &RawHistoryPoint| HistoryPointView {
+        timestamp_unix_ms: pt.timestamp_unix_ms,
+        date_label: String::from(pt.date_label.as_str()),
+        mark_raw: pt.mark_raw,
+        realizable_raw: pt.realizable_raw,
+        mark_display: pt.mark_raw.map_or_else(
+            || String::from("Unpriced"),
+            |v| format_amount_display_i128(v, spec),
+        ),
+        realizable_display: pt.realizable_raw.map_or_else(
+            || String::from("Unpriced"),
+            |v| format_amount_display_i128(v, spec),
+        ),
+        exit_gap_bps: pt.exit_gap_bps,
+    };
+    if points.len() == raw_points.len() {
+        // A moving window can shift timestamps without changing daily valuations.
+        // Only the raw amounts determine their displays under the same preferences.
+        for (view, raw) in points.iter_mut().zip(raw_points) {
+            if view.mark_raw == raw.mark_raw
+                && view.realizable_raw == raw.realizable_raw
+                && view.date_label == raw.date_label
+            {
+                view.timestamp_unix_ms = raw.timestamp_unix_ms;
+                view.exit_gap_bps = raw.exit_gap_bps;
+            } else {
+                *view = project(raw);
+            }
+        }
+    } else {
+        points = raw_points.iter().map(project).collect();
+    }
 
     let total = u32::try_from(raw_points.len()).unwrap_or(0);
     let has_completed = completed_address.is_some() && total > 0;
@@ -2049,6 +2144,7 @@ pub(crate) fn build_demo_bundle(
         "base#54218400",
         None,
         &raw_history,
+        Vec::new(),
         locale,
         privacy,
     );
