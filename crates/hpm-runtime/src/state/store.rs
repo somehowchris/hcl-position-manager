@@ -9,6 +9,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
@@ -76,10 +77,78 @@ const CURRENT_INDEX_SCHEMA_VERSION: u16 = INDEX_SCHEMA_VERSION + 1;
 /// Length of a `(chain_id, hash)` prefix (`chain_id[8] ‖ hash[32]`).
 pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 
+/// Only redb writers use this slot. Keep one strictly decoded plan
+/// and its complete row bytes. Never log either the plan or its encoded form.
+#[derive(Default)]
+struct RunCache(parking_lot::Mutex<Option<DecodedRun>>);
+
+struct DecodedRun {
+    bytes: Vec<u8>,
+    run: Arc<ApplyRun>,
+    contender: Option<RunId>,
+}
+
+impl std::fmt::Debug for RunCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunCache").finish_non_exhaustive()
+    }
+}
+
+impl RunCache {
+    /// The key or approval digest alone cannot authenticate a persisted row. Always
+    /// fetch it inside the current transaction, comparing every byte before reuse.
+    /// Small rows are cheap to parse. Limit retention to one mid-sized plan.
+    fn load(
+        &self,
+        runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+        id: RunId,
+    ) -> Result<Arc<ApplyRun>, StateError> {
+        let row = runs
+            .get(&run_key(&id))?
+            .ok_or(StateError::RunNotFound(id))?;
+        let bytes = row.value();
+        if !(16_384..=1_048_576).contains(&bytes.len()) {
+            return decode_row(bytes).map(Arc::new);
+        }
+        let mut slot = self.0.lock();
+        if let Some(cached) = slot.as_mut() {
+            if cached.bytes == bytes {
+                cached.contender = None;
+                return Ok(Arc::clone(&cached.run));
+            }
+            // A different run must be seen twice in succession to displace this
+            // one. The id only affects admission, never whether a row is valid.
+            if cached.run.run != id && cached.contender.replace(id) != Some(id) {
+                return decode_row(bytes).map(Arc::new);
+            }
+        }
+        let run = Arc::new(decode_row(bytes)?);
+        // Recycle the buffer when callers switch plans in short bursts.
+        let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
+        encoded.clear();
+        encoded.reserve_exact(bytes.len());
+        encoded.extend_from_slice(bytes);
+        *slot = Some(DecodedRun {
+            bytes: encoded,
+            run: Arc::clone(&run),
+            contender: None,
+        });
+        Ok(run)
+    }
+
+    /// Remove the old row before updating the cursor. Keep an unrelated entry.
+    /// Never populate the slot with a write that has not passed strict decoding.
+    fn consume(&self, run: Arc<ApplyRun>) -> ApplyRun {
+        self.0.lock().take_if(|slot| Arc::ptr_eq(&slot.run, &run));
+        Arc::unwrap_or_clone(run)
+    }
+}
+
 /// The durable store of one data directory (`<data-dir>/state.redb`).
 #[derive(Debug)]
 pub struct StateStore {
     db: Database,
+    run_cache: RunCache,
     earmark_types_checked: AtomicBool,
 }
 
@@ -105,6 +174,7 @@ impl StateStore {
         })?;
         let store = Self {
             db,
+            run_cache: RunCache::default(),
             earmark_types_checked: AtomicBool::new(false),
         };
         let fast_open_ready = store.read(|txn| {
@@ -301,8 +371,7 @@ impl StateStore {
     ) -> Result<(), StateError> {
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            let mut stored = get_row::<_, ApplyRun>(&runs, &run_key(&run))?
-                .ok_or(StateError::RunNotFound(run))?;
+            let stored = self.run_cache.load(&runs, run)?;
             if stored.next_step == next_step && stored.state == state {
                 return Ok(());
             }
@@ -310,6 +379,7 @@ impl StateStore {
             check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
             let ended = !is_open(&state);
             let holder = run_holder(&stored);
+            let mut stored = self.run_cache.consume(stored);
             stored.next_step = next_step;
             stored.state = state;
             put(&mut runs, Table::Runs, &run_key(&run), &stored)?;
@@ -348,8 +418,7 @@ impl StateStore {
         }
         check_record_version(Table::Pending, rec.schema_version)?;
         self.write(|txn| {
-            let run = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&rec.run))?
-                .ok_or(StateError::RunNotFound(rec.run))?;
+            let run = self.run_cache.load(&txn.open_table(RUNS)?, rec.run)?;
             check_pending_in_run(rec, &run)?;
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&rec.executable);
@@ -593,7 +662,9 @@ impl StateStore {
             return Err(invalid(RecordRefusal::ReservationShape));
         }
         self.write(|txn| {
-            let holder = open_run_holder(txn, run)?;
+            let stored = self.run_cache.load(&txn.open_table(RUNS)?, run)?;
+            check_open(&stored)?;
+            let holder = run_holder(&stored);
             let mut earmarks = EarmarkTables::open(txn)?;
             for &(key, amount) in take {
                 let mut row = holder_earmark(&earmarks.primary, holder, &key)?;
@@ -672,8 +743,7 @@ impl StateStore {
         policies: &BTreeMap<String, CompiledPolicy>,
     ) -> Result<(), StateError> {
         self.write(|txn| {
-            let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
-                .ok_or(StateError::RunNotFound(run))?;
+            let stored = self.run_cache.load(&txn.open_table(RUNS)?, run)?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
@@ -1518,14 +1588,6 @@ const fn check_open(run: &ApplyRun) -> Result<(), StateError> {
             reason: RunRefusal::Ended,
         })
     }
-}
-
-/// The holder of `run`, which must be stored and open.
-fn open_run_holder(txn: &WriteTransaction, run: RunId) -> Result<Address, StateError> {
-    let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
-        .ok_or(StateError::RunNotFound(run))?;
-    check_open(&stored)?;
-    Ok(run_holder(&stored))
 }
 
 /// A run [`StateStore::begin_run`] accepts: this version, keyed by its approval digest, open,

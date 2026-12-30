@@ -2970,6 +2970,88 @@ fn state_store_drop_reorged_reopens_finished_run_and_avoids_inventory_double_cou
 }
 
 #[test]
+fn state_store_rechecks_a_rewound_run_before_accepting_the_next_pending_record() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0x41), HOLDER, 64);
+    store.begin_run(&run).expect("begin");
+    let first = step_number(0);
+    land(&store, &run, 0, PendingKind::Approval, &outcome(first));
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("advance");
+
+    // Warm the writer path, then change one digit of the cursor through recovery.
+    // The approval digest, row length, active state and plan are all unchanged.
+    store
+        .apply_state_ops(run.run, &[], &BTreeMap::new())
+        .expect("apply");
+    store.reserve_earmarks(run.run, &[]).expect("reserve");
+    store
+        .drop_reorged(Chain::Base, block_hash(first))
+        .expect("rewind");
+    let next = pending(&run, 1, PendingKind::Approval, written(run.run, 1));
+    assert!(matches!(
+        store.write_pending(&next),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::NotNextStep,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&store).pending.len(), 1);
+    store.verify_invariants().expect("recovered run");
+}
+
+#[test]
+fn state_store_does_not_reuse_an_unvalidated_plan_after_begin() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut run = apply_run(run_id(0x42), HOLDER, 64);
+    run.artifact.schema = "hpm.plan/0".into();
+    store
+        .begin_run(&run)
+        .expect("begin checks the record version");
+    let record = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    for _ in 0..2 {
+        assert!(matches!(
+            store.write_pending(&record),
+            Err(StateError::Corrupt {
+                table: Table::Runs,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn state_store_alternating_holders_do_not_share_plans_or_retain_aborted_state() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let first = apply_run(run_id(0x43), HOLDER, 64);
+    let other = apply_run(run_id(0x44), OTHER_HOLDER, 64);
+    store.begin_run(&first).expect("first holder");
+    store.begin_run(&other).expect("other holder");
+    let write = |run: &ApplyRun| {
+        store.write_pending(&pending(run, 0, PendingKind::Approval, written(run.run, 0)))
+    };
+    for run in [&first, &other, &first, &other, &other] {
+        write(run).expect("pending retries");
+    }
+    store.advance_run(other.run, 0, aborted()).expect("abort");
+    write(&first).expect("first run still active");
+    for _ in 0..2 {
+        assert!(matches!(
+            write(&other),
+            Err(StateError::RunTransition {
+                reason: RunRefusal::Ended,
+                ..
+            })
+        ));
+    }
+    store.verify_invariants().expect("independent runs");
+}
+
+#[test]
 fn state_store_drop_reorged_returns_an_included_record_to_broadcast() {
     let fixture = Fixture::new();
     let store = fixture.open();
