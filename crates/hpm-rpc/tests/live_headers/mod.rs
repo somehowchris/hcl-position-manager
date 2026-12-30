@@ -24,6 +24,11 @@ impl LiveWire {
     }
 
     pub(super) fn http_response(&self, request: &Value, mut reply: Value) -> String {
+        if self.timeout_when.is_some_and(|timeout| timeout(request)) {
+            return super::fault_http_response(FaultScript::Http504Once)
+                .unwrap_or_default()
+                .to_owned();
+        }
         if !request.is_array()
             && self
                 .throttle_singles
@@ -459,6 +464,38 @@ fn two_isolated_drops() -> BatchFaultServerState {
         )
     });
     config
+}
+
+#[tokio::test]
+async fn large_array_gateway_timeouts_cap_only_the_current_barrier() {
+    // The first 16 fit. Four larger arrays time out. Recover those 200
+    // checks once, then verify the remaining 96 with six small arrays.
+    let mut config = fixture(|_| {});
+    config.live.timeout_when = Some(|req| req.as_array().is_some_and(|a| a.len() > 16));
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical(&headers(312))
+        .await
+        .unwrap();
+    assert_eq!(counts(&state), (211, 11, 512));
+    assert_eq!(client.telemetry().canonical_checks, 312);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    // A new call must try a larger array again.
+    client.verify_headers_canonical(&headers(33)).await.unwrap();
+    assert_eq!(counts(&state), (230, 13, 562));
+}
+
+#[tokio::test]
+async fn isolated_gateway_timeout_keeps_full_size_arrays() {
+    let mut config = fixture(|_| {});
+    config.live.timeout_when = Some(|req| first_batch_height(req) == Some(395));
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical(&headers(312))
+        .await
+        .unwrap();
+    assert_eq!(counts(&state), (58, 8, 362));
+    assert_eq!(client.telemetry().canonical_checks, 312);
 }
 
 #[tokio::test]
