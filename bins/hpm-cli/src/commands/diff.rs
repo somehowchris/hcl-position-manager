@@ -94,7 +94,9 @@ pub async fn run(
     let input_bindings = parse_var_bindings(&args.vars)?;
 
     let regs = WorkspaceRegistries::load(workspace_root)?;
-    let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
+    let mut opts = regs
+        .protocols
+        .into_compile_options_for_strategy(CompileMode::Plan, &source_text);
     opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
