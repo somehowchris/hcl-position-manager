@@ -3990,20 +3990,51 @@ impl ErpcClient {
         chain: Chain,
         method: &'static str,
         batch: alloy_rpc_client::BatchRequest<'_>,
-    ) -> Result<(), RpcError> {
-        let _permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: format!("rpc concurrency semaphore closed: {e}"),
-            })?;
-        batch.send().await.map_err(|err| RpcError::RpcCallFailed {
-            chain,
-            method,
-            detail: err.to_string(),
+    ) -> Result<(), (RpcError, BatchRecovery)> {
+        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+            (
+                RpcError::RpcCallFailed {
+                    chain,
+                    method,
+                    detail: format!("rpc concurrency semaphore closed: {e}"),
+                },
+                BatchRecovery::None,
+            )
+        })?;
+        batch.send().await.map_err(|err| {
+            // Use the HTTP status for size errors. Never treat a diagnostic
+            // in an HTTP body or a JSON-RPC reply as a socket failure.
+            let kind = match &err {
+                alloy_json_rpc::RpcError::Transport(transport)
+                    if transport
+                        .as_http_error()
+                        .is_some_and(|http| http.status == 413) =>
+                {
+                    BatchRecovery::Reduce
+                }
+                alloy_json_rpc::RpcError::Transport(transport)
+                    if !transport.is_http_error()
+                        && !transport.is_non_retryable()
+                        && matches!(
+                            classify_transient_transport_detail(
+                                RpcFailureLayer::Transport,
+                                &format_error_chain(&err),
+                            ),
+                            Some(TransientRetryKind::ImmediateFirstEof)
+                        ) =>
+                {
+                    BatchRecovery::Retry
+                }
+                _ => BatchRecovery::None,
+            };
+            (
+                RpcError::RpcCallFailed {
+                    chain,
+                    method,
+                    detail: err.to_string(),
+                },
+                kind,
+            )
         })
     }
 
@@ -4041,7 +4072,7 @@ impl ErpcClient {
                 break;
             }
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, _)) = self
                 .send_batch_with_permit(chain, "eth_createAccessList", batch)
                 .await
             {
@@ -4365,7 +4396,7 @@ impl ErpcClient {
             let mut batch = client.new_batch();
             let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, kind)) = self
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
@@ -4379,6 +4410,12 @@ impl ErpcClient {
                 let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
                 if matches!(mapped, RpcError::ReorgDetected { .. }) {
                     return Err(mapped);
+                }
+                // Each batch contains only EIP-1898 pinned account and storage
+                // reads. Rebuild it once after a lost reply, within the existing
+                // attempt budget and after releasing the POST permit.
+                if attempt == 1 && matches!(kind, BatchRecovery::Retry) {
+                    continue;
                 }
                 if attempt <= 3 && mapped.can_retry_pinned_read() {
                     tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
@@ -6428,6 +6465,12 @@ enum PrefetchSingleValue {
     Code(Address, Bytes),
     Nonce(Address, u64),
     Storage(Address, U256, B256),
+}
+
+enum BatchRecovery {
+    None,
+    Retry,
+    Reduce,
 }
 
 enum AccessListChunkOutcome {
