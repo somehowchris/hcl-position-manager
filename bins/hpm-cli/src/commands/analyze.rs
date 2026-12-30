@@ -334,27 +334,17 @@ pub async fn run(
         cost_basis,
     );
 
-    let positions: Vec<DiscoveredPositionSummary> = bundle
-        .discovery
-        .positions
-        .iter()
-        .map(|p| DiscoveredPositionSummary {
-            protocol: format!("{:?}", p.protocol),
-            contract: p.contract,
-            kind: format!("{:?}", p.kind),
-            status: format!("{:?}", p.status),
-            balance_or_shares: format_known_u256(&p.balance_or_shares),
-            first_seen_block: p.first_seen_block,
-            last_seen_block: p.last_seen_block,
-        })
-        .collect();
-    let active_positions_count = bundle
-        .discovery
-        .positions
-        .iter()
-        .filter(|p| p.status == PositionActivityStatus::Active)
-        .count();
-
+    let json_mode = if args.json {
+        JsonMode::ForceJson
+    } else {
+        JsonMode::UseGlobal
+    };
+    let fmt = effective_output_format(global_format, json_mode);
+    let (active_positions_count, positions) = summarize_positions(
+        &bundle.discovery.positions,
+        fmt,
+        args.reconcile_export.as_deref(),
+    );
     let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
     let reconcile_exports = if let Some(ref target) = args.reconcile_export {
         write_reconciliation_exports(
@@ -393,7 +383,7 @@ pub async fn run(
         native_balance_wei,
         oracle_prices_resolved,
         canonical_boundary_prices,
-        discovered_positions_total: positions.len(),
+        discovered_positions_total: bundle.discovery.positions.len(),
         discovered_positions_active: active_positions_count,
         discovered_interactions: bundle.discovery.interactions.len(),
         external_cashflows_count: bundle.history.all_cashflows.len(),
@@ -408,12 +398,6 @@ pub async fn run(
 
     drop(managed);
 
-    let json_mode = if args.json {
-        JsonMode::ForceJson
-    } else {
-        JsonMode::UseGlobal
-    };
-    let fmt = effective_output_format(global_format, json_mode);
     if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
         return write_stdout_json(&report, fmt);
     }
@@ -497,6 +481,44 @@ fn build_boundary_price_samples(
         });
     }
     samples
+}
+
+const HUMAN_POSITION_LIMIT: usize = 12;
+
+fn summarize_positions(
+    positions: &[hpm_indexer::DiscoveredPosition],
+    format: OutputFormat,
+    reconcile_export: Option<&Path>,
+) -> (usize, Vec<DiscoveredPositionSummary>) {
+    // Machine output and reconciliation summaries include closed and unverified rows too.
+    let preview =
+        reconcile_export.is_none() && matches!(format, OutputFormat::Human | OutputFormat::Compact);
+    let capacity = if preview {
+        positions.len().min(HUMAN_POSITION_LIMIT)
+    } else {
+        positions.len()
+    };
+    let mut rows = Vec::with_capacity(capacity);
+    let mut active_count = 0usize;
+    for p in positions {
+        let active = p.status == PositionActivityStatus::Active;
+        if active {
+            active_count = active_count.saturating_add(1);
+        }
+        if preview && (!active || rows.len() >= HUMAN_POSITION_LIMIT) {
+            continue;
+        }
+        rows.push(DiscoveredPositionSummary {
+            protocol: format!("{:?}", p.protocol),
+            contract: p.contract,
+            kind: format!("{:?}", p.kind),
+            status: format!("{:?}", p.status),
+            balance_or_shares: format_known_u256(&p.balance_or_shares),
+            first_seen_block: p.first_seen_block,
+            last_seen_block: p.last_seen_block,
+        });
+    }
+    (active_count, rows)
 }
 
 fn summarize_lot_ledger(
@@ -919,7 +941,7 @@ fn render_human_analytics(
         .positions
         .iter()
         .filter(|p| p.status == "Active")
-        .take(12)
+        .take(HUMAN_POSITION_LIMIT)
     {
         write_stdout_line(&format!(
             "│    {} {:<18} {:<14} {} bal={}",
@@ -1224,6 +1246,61 @@ mod tests {
         enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger, write_reconcile_csv,
     };
     use crate::error::CliError;
+
+    #[test]
+    fn terminal_preview_counts_all_active_positions_and_keeps_full_exports() {
+        use crate::output::OutputFormat;
+        use alloy_primitives::Address;
+
+        let positions: Vec<_> = (1u8..=16)
+            .map(|id| hpm_indexer::DiscoveredPosition {
+                protocol: ProtocolId::Weth,
+                contract: Address::with_last_byte(id),
+                kind: DiscoveredPositionKind::TokenBalance,
+                status: match id {
+                    1 => PositionActivityStatus::Unverified,
+                    3 => PositionActivityStatus::HistoricalClosed,
+                    _ => PositionActivityStatus::Active,
+                },
+                balance_or_shares: Known::Known(U256::from(id)),
+                debt_amount: None,
+                claimable_rewards: None,
+                exchange_rate_e18: None,
+                clmm_detail: None,
+                lending_detail: None,
+                yield_tag: YieldComponentKind::Principal,
+                first_seen_block: None,
+                last_seen_block: None,
+            })
+            .collect();
+        for fmt in [OutputFormat::Human, OutputFormat::Compact] {
+            let (active, preview) = super::summarize_positions(&positions, fmt, None);
+            assert_eq!(active, 14);
+            assert_eq!(preview.len(), 12);
+            assert!(preview.iter().all(|row| row.status == "Active"));
+            assert_eq!(
+                preview.first().map(|row| row.contract),
+                Some(Address::with_last_byte(2))
+            );
+            assert_eq!(
+                preview.last().map(|row| row.contract),
+                Some(Address::with_last_byte(14))
+            );
+        }
+        for (fmt, export) in [
+            (OutputFormat::Human, Some(std::path::Path::new("reports"))),
+            (OutputFormat::Json, None),
+            (OutputFormat::Ndjson, None),
+        ] {
+            let (active, full) = super::summarize_positions(&positions, fmt, export);
+            assert_eq!(active, 14);
+            assert!(
+                full.iter()
+                    .map(|row| row.contract)
+                    .eq(positions.iter().map(|p| p.contract))
+            );
+        }
+    }
 
     /// Pins the lot-ledger summary counts for transfer and distribution entries: a transfer-in lot
     /// is not an opening lot and a distribution is not a disposal.
