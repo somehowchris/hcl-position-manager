@@ -36,8 +36,8 @@ const OVERSIZED: &str = "header member exceeds 8 MiB response limit";
 const METHOD: &str = "eth_getBlockByNumber";
 
 // Mirror Alloy's Block fields, validating each transaction hash without storing
-// the untagged transaction list. Keep the original decoder for full transactions,
-// non-string hashes and all errors, including their exact diagnostics.
+// the untagged transaction list. Keep the original decoder for full transactions
+// and all errors, including their exact diagnostics.
 #[derive(serde::Deserialize)]
 struct HashBlock {
     #[serde(flatten)]
@@ -51,9 +51,41 @@ struct HashBlock {
 }
 
 fn count_hashes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    use serde::de::{DeserializeSeed, Visitor, value::SeqAccessDeserializer};
+
+    struct Hash;
+
+    impl<'de> DeserializeSeed<'de> for Hash {
+        type Value = ();
+
+        fn deserialize<T: serde::Deserializer<'de>>(self, de: T) -> Result<(), T::Error> {
+            de.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Hash {
+        type Value = ();
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("a transaction hash")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, hash: &str) -> Result<(), E> {
+            hash.parse::<B256>().map(drop).map_err(E::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+            // Only fast-path exact arrays. Leave all unusual lengths and
+            // conversion errors to the full untagged decoder.
+            let _bytes: [u8; 32] =
+                serde::Deserialize::deserialize(SeqAccessDeserializer::new(seq))?;
+            Ok(())
+        }
+    }
+
     struct Hashes;
 
-    impl<'de> serde::de::Visitor<'de> for Hashes {
+    impl<'de> Visitor<'de> for Hashes {
         type Value = usize;
 
         fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -62,8 +94,7 @@ fn count_hashes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Err
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
             let mut count = 0;
-            while let Some(hash) = seq.next_element::<&str>()? {
-                hash.parse::<B256>().map_err(serde::de::Error::custom)?;
+            while seq.next_element_seed(Hash)?.is_some() {
                 count += 1;
             }
             Ok(count)
@@ -142,19 +173,35 @@ impl Reader<'_> {
                 .take(if batch { width } else { SINGLE_WINDOW })
                 .collect();
             let count = heights.len();
+            let budget = Semaphore::new(1);
+            let mut sends = FuturesOrdered::new();
             let mut pending = if batch && count > 1 {
-                self.ordered_header_slots(&heights, size, Attempt::Initial)
-                    .await
+                for chunk in heights.chunks(size) {
+                    sends.push_back(self.header_chunk(chunk, &budget, Attempt::Initial));
+                }
+                VecDeque::with_capacity(size.min(count))
             } else {
                 self.single_header_slots(heights).await
             };
 
             let mut hashes = 0_usize;
-            while let Some((height, slot)) = pending.pop_front() {
+            loop {
+                let Some((height, slot)) = pending.pop_front() else {
+                    // Each POST is fully validated. A broken link in this array
+                    // can cancel later POSTs without waiting for their deadlines.
+                    let Some(chunk) = sends.next().await else {
+                        break;
+                    };
+                    pending.extend(chunk);
+                    continue;
+                };
                 let (header, transactions) = match slot {
                     Slot::Header(header, transactions) => (header, transactions),
                     Slot::Failed(error) => return Err(error),
                     Slot::Recover(mode) => {
+                        // Keep the original contiguous retry groups and release
+                        // every in-flight permit before issuing recovery calls.
+                        Self::finish_wave(&mut pending, &mut sends).await;
                         let limit = match mode {
                             // One failed POST at a time, and only one more attempt.
                             Recovery::RetryBatch(_) => size,
@@ -218,8 +265,14 @@ impl Reader<'_> {
         let recovered = if matches!(mode, Recovery::Single | Recovery::Retry(_)) {
             self.single_header_slots(retry).await
         } else {
-            self.ordered_header_slots(&retry, size, Attempt::Recovery)
-                .await
+            let budget = Semaphore::new(1);
+            let mut sends = FuturesOrdered::new();
+            for chunk in retry.chunks(size) {
+                sends.push_back(self.header_chunk(chunk, &budget, Attempt::Recovery));
+            }
+            let mut slots = VecDeque::with_capacity(retry.len());
+            Self::finish_wave(&mut slots, &mut sends).await;
+            slots
         };
         for item in recovered.into_iter().rev() {
             pending.push_front(item);
@@ -243,25 +296,16 @@ impl Reader<'_> {
             .await
     }
 
-    async fn ordered_header_slots(
-        &self,
-        heights: &[u64],
-        size: usize,
-        attempt: Attempt,
-    ) -> VecDeque<(u64, Slot)> {
-        let budget = Semaphore::new(1);
-        let mut sends = FuturesOrdered::new();
-        for chunk in heights.chunks(size) {
-            sends.push_back(self.header_chunk(chunk, &budget, attempt));
-        }
-        let mut slots = VecDeque::with_capacity(heights.len());
-        while let Some(chunk) = sends.next().await {
+    async fn finish_wave(
+        slots: &mut VecDeque<(u64, Slot)>,
+        sends: &mut FuturesOrdered<impl Future<Output = Vec<(u64, Slot)>>>,
+    ) {
+        while !matches!(slots.back(), Some((_, Slot::Failed(_))))
+            && let Some(chunk) = sends.next().await
+        {
             slots.extend(chunk);
-            if matches!(slots.back(), Some((_, Slot::Failed(_)))) {
-                break;
-            }
         }
-        slots
+        sends.clear();
     }
 
     fn failed(&self, detail: impl Into<String>) -> RpcError {
@@ -683,7 +727,7 @@ mod tests {
         }
     }
 
-    async fn reply(listener: &TcpListener, body: &[u8], length: usize) -> TcpStream {
+    async fn receive(listener: &TcpListener) -> (TcpStream, Vec<u8>) {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
         let mut size = 0;
@@ -697,13 +741,22 @@ mod tests {
                 size = n.trim().parse().unwrap();
             }
         }
-        socket.read_exact(&mut vec![0; size]).await.unwrap();
-        let mut socket = socket.into_inner();
+        let mut request = vec![0; size];
+        socket.read_exact(&mut request).await.unwrap();
+        (socket.into_inner(), request)
+    }
+
+    async fn reply(listener: &TcpListener, body: &[u8], length: usize) -> TcpStream {
+        let (mut socket, _) = receive(listener).await;
+        write_reply(&mut socket, body, length).await;
+        socket
+    }
+
+    async fn write_reply(socket: &mut TcpStream, body: &[u8], length: usize) {
         let head =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
         socket.write_all(head.as_bytes()).await.unwrap();
         socket.write_all(body).await.unwrap();
-        socket
     }
 
     #[tokio::test]
@@ -788,6 +841,31 @@ mod tests {
         assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
     }
 
+    #[test]
+    fn counted_hashes_accept_exact_byte_arrays_and_escaped_strings() {
+        let stub = serde_json::to_string(&<Block>::default()).unwrap();
+        let zeros = "0,".repeat(31);
+        let text = "0".repeat(64);
+        let block = |bytes: &str| {
+            stub.replace(
+                r#""transactions":[]"#,
+                &format!(r#""transactions":[[{bytes}],"\u0030x{text}"]"#),
+            )
+        };
+        let valid = block(&format!("{zeros}0"));
+        assert_eq!(
+            serde_json::from_str::<HashBlock>(&valid)
+                .unwrap()
+                .transactions,
+            2
+        );
+        for tail in ["256", "0,1", "0,1e309"] {
+            let invalid = block(&format!("{zeros}{tail}"));
+            assert!(serde_json::from_str::<HashBlock>(&invalid).is_err());
+            assert!(serde_json::from_str::<Block>(&invalid).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn counted_hashes_preserve_alloy_validation_and_diagnostics() {
         let (_, client) = gateway(Duration::from_secs(1)).await;
@@ -824,5 +902,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broken_link_cancels_later_stalled_array() {
+        let (listener, client) = gateway(Duration::from_secs(30)).await;
+        let permits = client.rpc_semaphore.available_permits();
+        let response = |start: u64, len: u64| {
+            let blocks = (0..len)
+                .rev()
+                .map(|id| {
+                    let mut block = <Block>::default();
+                    block.header.number = start + id;
+                    serde_json::json!({"id":id,"result":block})
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_vec(&blocks).unwrap()
+        };
+        let start = |request: &[u8]| {
+            let calls: serde_json::Value = serde_json::from_slice(request).unwrap();
+            let tag = calls.pointer("/0/params/0").unwrap().as_str().unwrap();
+            u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
+        };
+        let serve = async {
+            let probe = response(0, 16);
+            drop(reply(&listener, &probe, probe.len()).await);
+            let first = response(16, 50);
+            // Both requests must be read before sending the earlier response.
+            let (mut a, req_a) = receive(&listener).await;
+            let (mut b, req_b) = receive(&listener).await;
+            let (early, late) = if start(&req_a) < start(&req_b) {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
+            let prefix = vec![b' '; INITIAL_BUFFER_BYTES + 1];
+            write_reply(late, &prefix, MAX_BUFFER_BYTES).await;
+            write_reply(early, &first, first.len()).await;
+            std::future::pending::<()>().await;
+        };
+        let mut seen = Vec::new();
+        let read = client.visit_snapshot_headers(Chain::Base, 0..=115, |header| {
+            seen.push(header.block_number);
+            if header.block_number == 16 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        let result = tokio::select! {
+            () = serve => unreachable!(),
+            result = timeout(Duration::from_secs(3), read) => result.unwrap(),
+        };
+        assert_eq!(result.unwrap(), ControlFlow::Break(()));
+        assert_eq!(seen, (0..=16).collect::<Vec<_>>());
+        assert_eq!(client.rpc_semaphore.available_permits(), permits);
     }
 }
