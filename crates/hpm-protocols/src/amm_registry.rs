@@ -12,10 +12,6 @@
 //! - ZERO unverified addresses (every address is manifest-pinned or live-RPC-verified on-chain)
 //! - ZERO `dyn`, ZERO `unsafe`, ZERO `as` casts.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::OnceLock;
-
 use alloy_primitives::{Address, address};
 use hpm_domain::{Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{AddressBytes, PoolKindTag, PoolVenueMeta};
@@ -3078,27 +3074,24 @@ pub const AMM_VENUES: &[AmmVenueDescriptor] = &[
 
 /// Zero-allocation O(1) iterator over all verified AMM venues deployed on `chain`.
 pub fn venues_for_chain(chain: Chain) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    let index = venue_index();
-    let slice = index
-        .for_chain(chain)
-        .map_or(&[][..], |idx| idx.by_chain.slice(&index.backing));
+    let slice = CSR_RANGES
+        .by_chain
+        .get(chain_slot(chain))
+        .map_or(&[][..], |range| range.slice(&CSR_BACKING));
     slice.iter().copied()
 }
 
-/// Zero-allocation lookup of the primary verified AMM venue anchored at `(chain, factory_or_vault)`.
+/// Zero-allocation O(1) lookup of the primary verified AMM venue anchored at
+/// `(chain, factory_or_vault)`.
 #[must_use]
 pub const fn venue_by_factory(
     chain: Chain,
     factory_or_vault: Address,
 ) -> Option<&'static AmmVenueDescriptor> {
-    let mut slice = AMM_VENUES;
-    while let Some((v, rest)) = slice.split_first() {
-        if chain_eq(v.chain, chain) && addr_eq(v.factory_or_vault, factory_or_vault) {
-            return Some(v);
-        }
-        slice = rest;
-    }
-    None
+    let Some(entry) = lookup_factory_entry_const(chain, factory_or_vault) else {
+        return None;
+    };
+    slice_get(AMM_VENUES, const_u16_to_usize(entry.first_venue_idx))
 }
 
 /// Zero-allocation O(1) iterator over every verified AMM venue anchored at `(chain, factory_or_vault)`.
@@ -3115,11 +3108,10 @@ pub fn venues_by_factory(
 pub fn venues_for_protocol(
     protocol: ProtocolId,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    let index = venue_index();
-    let slice = index
+    let slice = CSR_RANGES
         .by_protocol
         .get(usize::from(protocol.as_u8()))
-        .map_or(&[][..], |range| range.slice(&index.backing));
+        .map_or(&[][..], |range| range.slice(&CSR_BACKING));
     slice.iter().copied()
 }
 
@@ -3128,11 +3120,11 @@ pub fn venues_for_protocol_on_chain(
     protocol: ProtocolId,
     chain: Chain,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    let index = venue_index();
-    let slice = index
-        .for_chain(chain)
-        .and_then(|idx| idx.by_protocol.get(usize::from(protocol.as_u8())))
-        .map_or(&[][..], |range| range.slice(&index.backing));
+    let slice = CSR_RANGES
+        .by_protocol_chain
+        .get(chain_slot(chain))
+        .and_then(|row| row.get(usize::from(protocol.as_u8())))
+        .map_or(&[][..], |range| range.slice(&CSR_BACKING));
     slice.iter().copied()
 }
 
@@ -3141,11 +3133,11 @@ pub fn venues_for_pool_kind(
     chain: Chain,
     pool_kind: PoolKindTag,
 ) -> impl Iterator<Item = &'static AmmVenueDescriptor> {
-    let index = venue_index();
-    let slice = index
-        .for_chain(chain)
-        .and_then(|idx| idx.by_pool_kind.get(pool_kind.index()))
-        .map_or(&[][..], |range| range.slice(&index.backing));
+    let slice = CSR_RANGES
+        .by_pool_kind
+        .get(chain_slot(chain))
+        .and_then(|row| row.get(pool_kind.index()))
+        .map_or(&[][..], |range| range.slice(&CSR_BACKING));
     slice.iter().copied()
 }
 
@@ -3157,7 +3149,23 @@ pub const fn router_for_venue(
     protocol: ProtocolId,
     anchor: Address,
 ) -> Option<Address> {
-    resolve_venue_router(chain, protocol, anchor)
+    let c = chain_slot(chain);
+    if let Some(entry) = lookup_factory_entry_const(chain, anchor) {
+        if entry.range_len == 1 {
+            if entry.single_proto == protocol.as_u8() && entry.has_single_exec_router != 0 {
+                return Some(Address::new(entry.single_exec_router));
+            }
+            return None;
+        }
+        return scan_factory_router_const(entry, protocol);
+    }
+    let Some(row) = slice_get(&FALLBACK_ROUTERS, c) else {
+        return None;
+    };
+    let Some(&router) = slice_get(row, const_u8_to_usize(protocol.as_u8())) else {
+        return None;
+    };
+    router
 }
 
 /// Resolves the executable router for an exact, registered anchor and calldata ABI.
@@ -3168,29 +3176,18 @@ pub const fn router_for_venue_wire(
     anchor: Address,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let mut slice = AMM_VENUES;
-    while let Some((d, rest)) = slice.split_first() {
-        if venue_matches(d, chain, protocol, wire_abi)
-            && addr_eq(d.factory_or_vault, anchor)
-            && is_executable_descriptor(d)
-            && d.router.is_some()
+    let Some(entry) = lookup_factory_entry_const(chain, anchor) else {
+        return None;
+    };
+    if entry.range_len == 1 {
+        if entry.single_proto_wire == pack_proto_wire(protocol, wire_abi)
+            && entry.has_single_exec_router != 0
         {
-            return d.router;
+            return Some(Address::new(entry.single_exec_router));
         }
-        slice = rest;
+        return None;
     }
-    None
-}
-
-const fn venue_matches(
-    d: &AmmVenueDescriptor,
-    chain: Chain,
-    protocol: ProtocolId,
-    wire_abi: SwapWireAbi,
-) -> bool {
-    chain_eq(d.chain, chain)
-        && d.protocol_id.as_u8() == protocol.as_u8()
-        && d.wire_abi.as_u8() == wire_abi.as_u8()
+    scan_factory_router_wire_const(entry, protocol, wire_abi)
 }
 
 /// Returns an unambiguous, executable brand router for the supplied chain and wire ABI.
@@ -3204,23 +3201,15 @@ pub const fn router_for_protocol_wire(
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let mut router = None;
-    let mut slice = AMM_VENUES;
-    while let Some((d, rest)) = slice.split_first() {
-        if venue_matches(d, chain, protocol, wire_abi)
-            && is_executable_descriptor(d)
-            && let Some(address) = d.router
-        {
-            if let Some(previous) = router
-                && !addr_eq(previous, address)
-            {
-                return None;
-            }
-            router = Some(address);
-        }
-        slice = rest;
-    }
-    router
+    let c = chain_slot(chain);
+    let cell = protocol_wire_cell_const(protocol, wire_abi);
+    let Some(table) = slice_get(&PROTO_WIRE_ROUTERS, c) else {
+        return None;
+    };
+    let Some(&code) = slice_get(table, cell) else {
+        return None;
+    };
+    resolve_router_code_const(code)
 }
 
 /// Returns the trusted Solidly registry from which a caller can establish child provenance.
@@ -3230,18 +3219,24 @@ pub const fn factory_registry_for_protocol_wire(
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let mut slice = AMM_VENUES;
-    while let Some((d, rest)) = slice.split_first() {
-        if venue_matches(d, chain, protocol, wire_abi)
-            && matches!(
-                d.discovery_adapter,
-                DiscoveryAdapterKind::SolidlyFactoryRegistry
-            )
-            && is_executable_descriptor(d)
+    let c = chain_slot(chain);
+    let Some(row) = slice_get(&FACTORY_REGISTRIES.entries, c) else {
+        return None;
+    };
+    let Some(&len) = slice_get(&FACTORY_REGISTRIES.lens, c) else {
+        return None;
+    };
+    let proto = protocol.as_u8();
+    let wire = wire_abi.as_u8();
+    let mut i: usize = 0;
+    while i < len {
+        if let Some(&(rp, rw, addr)) = slice_get(row, i)
+            && rp == proto
+            && rw == wire
         {
-            return Some(d.factory_or_vault);
+            return Some(addr);
         }
-        slice = rest;
+        i = i.saturating_add(1);
     }
     None
 }
@@ -3279,38 +3274,12 @@ pub const fn is_executable_descriptor(d: &AmmVenueDescriptor) -> bool {
     }
 }
 
-const fn resolve_venue_router(
-    chain: Chain,
-    protocol: ProtocolId,
-    anchor: Address,
-) -> Option<Address> {
-    let mut fallback = None;
-    let mut known_anchor = false;
-    let mut slice = AMM_VENUES;
-    while let Some((v, rest)) = slice.split_first() {
-        if chain_eq(v.chain, chain) {
-            let exact = addr_eq(v.factory_or_vault, anchor);
-            known_anchor |= exact;
-            if v.protocol_id.as_u8() == protocol.as_u8() && is_executable_descriptor(v) {
-                if exact && v.router.is_some() {
-                    return v.router;
-                }
-                if fallback.is_none() {
-                    fallback = v.router;
-                }
-            }
-        }
-        slice = rest;
-    }
-    if known_anchor { None } else { fallback }
-}
-
 /// Returns the non-zero singleton flash-accounting group ID (`1..=6`) for a verified singleton
 /// vault or `PoolManager` anchor on `chain`, or [`SINGLETON_GROUP_NONE`] (`0`) for standalone pools.
 #[must_use]
 pub const fn singleton_group_for_anchor(chain: Chain, anchor: Address) -> u16 {
-    if let Some(v) = venue_by_factory(chain, anchor) {
-        return v.singleton_group;
+    if let Some(entry) = lookup_factory_entry_const(chain, anchor) {
+        return entry.singleton_group;
     }
     SINGLETON_GROUP_NONE
 }
@@ -3364,40 +3333,167 @@ const POOL_KIND_SLOT_COUNT: usize = PoolKindTag::COUNT;
 const PROTOCOL_SLOT_COUNT: usize = ProtocolId::COUNT;
 const WIRE_ABI_SLOT_COUNT: usize = SwapWireAbi::COUNT;
 const PROTOCOL_WIRE_CELL_COUNT: usize = PROTOCOL_SLOT_COUNT * WIRE_ABI_SLOT_COUNT;
-const AMBIGUOUS_ADDR_CODE: u16 = u16::MAX;
+const VENUE_COUNT: usize = AMM_VENUES.len();
+const CSR_BACKING_LEN: usize = VENUE_COUNT * 5;
+const FACTORY_HASH_SLOTS: usize = 128;
+const FACTORY_HASH_MASK: usize = FACTORY_HASH_SLOTS - 1;
+const FACTORY_MPHF_MAX_TRIES: u64 = 8_192;
+const FACTORY_MPHF_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Verified collision-free 128-slot multiplier hints for `[Eth, Base, Op, Arb]` checked first at
+/// compile time; if `AMM_VENUES` changes, `find_chain_factory_mphf` automatically searches for a
+/// new collision-free multiplier or falls back to linear probing.
+const FACTORY_MPHF_HINTS: [u64; CHAIN_SLOT_COUNT] = [
+    0xd261_0dad_b8db_1c3d,
+    0x85fd_7bfa_e941_0a61,
+    0x81af_1551_73f2_3d65,
+    0xbf19_9c6e_281d_13c9,
+];
+const MAX_ROUTERS: usize = 254;
+const AMBIGUOUS_ADDR_CODE: u8 = u8::MAX;
+const MAX_FACTORY_REGISTRIES_PER_CHAIN: usize = 8;
+
 const _: () = assert!(
-    AMM_VENUES.len() <= 10_000,
-    "AMM_VENUES exceeds dense CSR index capacity"
+    !AMM_VENUES.is_empty() && AMM_VENUES.len() <= 10_000,
+    "AMM_VENUES must be non-empty and within dense CSR index capacity"
 );
 
-/// Half-open `[start, end)` range inside [`AmmVenueIndex::backing`].
+#[inline]
+const fn const_u8_to_usize(v: u8) -> usize {
+    let b0 = if (v & 1) != 0 { 1usize } else { 0 };
+    let b1 = if (v & 2) != 0 { 2usize } else { 0 };
+    let b2 = if (v & 4) != 0 { 4usize } else { 0 };
+    let b3 = if (v & 8) != 0 { 8usize } else { 0 };
+    let b4 = if (v & 16) != 0 { 16usize } else { 0 };
+    let b5 = if (v & 32) != 0 { 32usize } else { 0 };
+    let b6 = if (v & 64) != 0 { 64usize } else { 0 };
+    let b7 = if (v & 128) != 0 { 128usize } else { 0 };
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+#[inline]
+const fn const_u16_to_usize(v: u16) -> usize {
+    let [lo, hi] = v.to_le_bytes();
+    const_u8_to_usize(lo) | (const_u8_to_usize(hi) << 8)
+}
+
+#[inline]
+const fn const_usize_to_u16(v: usize) -> u16 {
+    let [b0, b1, ..] = v.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline]
+const fn const_usize_to_u8(v: usize) -> u8 {
+    let [b0, ..] = v.to_le_bytes();
+    b0
+}
+
+#[inline]
+const fn slice_get<T>(slice: &[T], idx: usize) -> Option<&T> {
+    if let Some((_, rest)) = slice.split_at_checked(idx)
+        && let Some((first, _)) = rest.split_first()
+    {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn slice_get_mut<T>(slice: &mut [T], idx: usize) -> Option<&mut T> {
+    if let Some((_, rest)) = slice.split_at_mut_checked(idx)
+        && let Some((first, _)) = rest.split_first_mut()
+    {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn addr_head_u64(addr: [u8; 20]) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = addr;
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+#[inline]
+const fn mphf_slot_u8(addr: [u8; 20], mul: u64) -> u8 {
+    let [.., top] = addr_head_u64(addr).wrapping_mul(mul).to_le_bytes();
+    top >> 1
+}
+
+/// Half-open `[start, end)` range inside [`STATIC_BACKING`].
 #[derive(Clone, Copy, Debug, Default)]
 struct VenueRange {
-    start: u32,
-    end: u32,
+    start: u16,
+    end: u16,
 }
 
 const EMPTY_RANGE: VenueRange = VenueRange { start: 0, end: 0 };
 
 impl VenueRange {
     #[inline]
-    fn start_usize(self) -> usize {
-        usize::try_from(self.start).unwrap_or(usize::MAX)
-    }
-
-    #[inline]
     fn slice<'a>(
         self,
         backing: &'a [&'static AmmVenueDescriptor],
     ) -> &'a [&'static AmmVenueDescriptor] {
-        let Ok(start) = usize::try_from(self.start) else {
-            return &[];
-        };
-        let Ok(end) = usize::try_from(self.end) else {
-            return &[];
-        };
-        backing.get(start..end).unwrap_or(&[])
+        backing
+            .get(usize::from(self.start)..usize::from(self.end))
+            .unwrap_or(&[])
     }
+}
+
+/// 64-byte single-cache-line compile-time factory/vault metadata record in `.rodata`.
+///
+/// Stores the full 20-byte anchor address and inline executable router address together with CSR
+/// bounds, primary venue index, singleton flash-accounting group, and packed `(protocol, wire)`
+/// tag so hot factory lookups resolve with a 2 KiB L1d-resident index probe + one 64-byte
+/// cache-line load without touching `AMM_VENUES`, `ROUTER_POOL`, or `is_executable_descriptor`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct FastFactoryEntry {
+    factory: [u8; 20],
+    single_exec_router: [u8; 20],
+    range_start: u16,
+    first_venue_idx: u16,
+    singleton_group: u16,
+    single_proto_wire: u16,
+    range_len: u8,
+    single_proto: u8,
+    has_single_exec_router: u8,
+    _pad: [u8; 13],
+}
+
+impl FastFactoryEntry {
+    const EMPTY: Self = Self {
+        factory: [0u8; 20],
+        single_exec_router: [0u8; 20],
+        range_start: 0,
+        first_venue_idx: 0,
+        singleton_group: SINGLETON_GROUP_NONE,
+        single_proto_wire: 0,
+        range_len: 0,
+        single_proto: 0,
+        has_single_exec_router: 0,
+        _pad: [0u8; 13],
+    };
+}
+
+const _: () = assert!(
+    size_of::<FastFactoryEntry>() == 64,
+    "FastFactoryEntry must stay 64 bytes (one cache line) for single-line factory metadata loads"
+);
+
+#[inline]
+const fn pack_proto_wire(protocol: ProtocolId, wire_abi: SwapWireAbi) -> u16 {
+    u16::from_le_bytes([protocol.as_u8(), wire_abi.as_u8()])
+}
+
+#[inline]
+const fn protocol_wire_cell_const(protocol: ProtocolId, wire_abi: SwapWireAbi) -> usize {
+    const_u8_to_usize(protocol.as_u8())
+        .saturating_mul(WIRE_ABI_SLOT_COUNT)
+        .saturating_add(const_u8_to_usize(wire_abi.as_u8()))
 }
 
 #[inline]
@@ -3407,21 +3503,7 @@ fn protocol_wire_cell(protocol: ProtocolId, wire_abi: SwapWireAbi) -> usize {
         .saturating_add(usize::from(wire_abi.as_u8()))
 }
 
-#[inline]
-fn resolve_addr_code(addresses: &[Address], code: u16) -> Option<Address> {
-    let idx = usize::from(code).checked_sub(1)?;
-    addresses.get(idx).copied()
-}
-
-fn intern_address(addresses: &mut Vec<Address>, addr: Address) -> u16 {
-    if let Some(pos) = addresses.iter().position(|existing| *existing == addr) {
-        return u16::try_from(pos.saturating_add(1)).unwrap_or(AMBIGUOUS_ADDR_CODE);
-    }
-    addresses.push(addr);
-    u16::try_from(addresses.len()).unwrap_or(AMBIGUOUS_ADDR_CODE)
-}
-
-/// Maps each supported [`Chain`] variant to its fixed slot in [`AmmVenueIndex::chains`].
+/// Maps each supported [`Chain`] variant to its fixed slot in the compile-time venue tables.
 ///
 /// Exhaustive match ensures adding a new [`Chain`] fails to compile rather than panicking or
 /// silently missing an entry.
@@ -3435,456 +3517,801 @@ const fn chain_slot(chain: Chain) -> usize {
     }
 }
 
-/// Fast zero-dependency multiplicative hasher for static compile-time [`AMM_VENUES`] tables.
-///
-/// All keys originate strictly from the compile-time entries in [`AMM_VENUES`], built once
-/// into a read-only `OnceLock`, so randomized cryptographic `SipHash` protection is unnecessary.
-#[derive(Default)]
-struct VenueBuildHasher;
-
-impl BuildHasher for VenueBuildHasher {
-    type Hasher = VenueHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        VenueHasher {
-            state: VenueHasher::K,
-        }
-    }
+struct RouterPool {
+    addrs: [Address; MAX_ROUTERS],
+    len: usize,
+    overflowed: bool,
 }
 
-struct VenueHasher {
-    state: u64,
-}
-
-impl VenueHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    const fn mix(&mut self, word: u64) {
-        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for VenueHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.state ^ (self.state >> 33)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        if let Ok(raw) = <[u8; 20]>::try_from(bytes) {
-            let w0 = u64::from_ne_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ]);
-            let w1 = u64::from_ne_bytes([
-                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-            ]);
-            let w2 = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
-            self.mix(w0);
-            self.mix(w1);
-            self.mix(u64::from(w2));
-            return;
-        }
-        let (chunks, tail) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_ne_bytes(chunk));
-        }
-        if !tail.is_empty() {
-            let mut padded = [0u8; 8];
-            if let Some(dst) = padded.get_mut(..tail.len()) {
-                dst.copy_from_slice(tail);
+const fn build_router_pool() -> RouterPool {
+    let mut pool = RouterPool {
+        addrs: [Address::ZERO; MAX_ROUTERS],
+        len: 0,
+        overflowed: false,
+    };
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        if is_executable_descriptor(desc)
+            && let Some(router) = desc.router
+        {
+            let mut found = false;
+            let mut j: usize = 0;
+            while j < pool.len {
+                if let Some(&existing) = slice_get(&pool.addrs, j)
+                    && addr_eq(existing, router)
+                {
+                    found = true;
+                    break;
+                }
+                j = j.saturating_add(1);
             }
-            self.mix(u64::from_ne_bytes(padded));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(u64::try_from(i).unwrap_or(u64::MAX));
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, VenueBuildHasher>;
-
-/// Per-chain pre-indexed O(1) CSR & flat lookup tables built lazily once from [`AMM_VENUES`].
-struct ChainVenueIndex {
-    by_chain: VenueRange,
-    by_pool_kind: [VenueRange; POOL_KIND_SLOT_COUNT],
-    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
-    by_factory: FastMap<Address, VenueRange>,
-    router_by_protocol_fallback: [u16; PROTOCOL_SLOT_COUNT],
-    router_by_protocol_wire: Box<[u16]>,
-    factory_registries: Box<[(u8, u8, Address)]>,
-}
-
-impl Default for ChainVenueIndex {
-    fn default() -> Self {
-        Self {
-            by_chain: VenueRange::default(),
-            by_pool_kind: [VenueRange::default(); POOL_KIND_SLOT_COUNT],
-            by_protocol: [VenueRange::default(); PROTOCOL_SLOT_COUNT],
-            by_factory: FastMap::default(),
-            router_by_protocol_fallback: [0u16; PROTOCOL_SLOT_COUNT],
-            router_by_protocol_wire: Box::new([]),
-            factory_registries: Box::new([]),
-        }
-    }
-}
-
-struct AmmVenueIndex {
-    /// Single flat CSR backing slice storing all five venue orderings (`by_chain`,
-    /// `by_pool_kind`, `by_protocol`, `by_protocol_on_chain`, `by_factory`) in canonical
-    /// [`AMM_VENUES`] order.
-    backing: Box<[&'static AmmVenueDescriptor]>,
-    /// Deduplicated router address pool indexed by 1-based `u16` codes (`0` = `None`).
-    addresses: Box<[Address]>,
-    /// Global per-protocol ranges into [`Self::backing`].
-    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
-    /// Per-chain CSR ranges, factory map, and flat router tables.
-    chains: [ChainVenueIndex; CHAIN_SLOT_COUNT],
-}
-
-fn assign_csr_ranges(counts: &[u32], ranges: &mut [VenueRange], cursor: &mut usize) {
-    for (&count, range) in counts.iter().zip(ranges.iter_mut()) {
-        let start = *cursor;
-        let end = start.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
-        *range = VenueRange {
-            start: u32::try_from(start).unwrap_or(u32::MAX),
-            end: u32::try_from(end).unwrap_or(u32::MAX),
-        };
-        *cursor = end;
-    }
-}
-
-struct CsrLayout {
-    total_len: usize,
-    by_chain: [VenueRange; CHAIN_SLOT_COUNT],
-    by_pool_kind: [[VenueRange; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT],
-    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
-    by_protocol_chain: [[VenueRange; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT],
-    by_factory: [FastMap<Address, VenueRange>; CHAIN_SLOT_COUNT],
-}
-
-fn build_csr_layout() -> CsrLayout {
-    let mut chain_counts = [0u32; CHAIN_SLOT_COUNT];
-    let mut pool_kind_counts = [[0u32; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
-    let mut proto_counts = [0u32; PROTOCOL_SLOT_COUNT];
-    let mut proto_chain_counts = [[0u32; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
-    let mut by_factory: [FastMap<Address, VenueRange>; CHAIN_SLOT_COUNT] =
-        std::array::from_fn(|_| FastMap::with_capacity_and_hasher(48, VenueBuildHasher));
-
-    for desc in AMM_VENUES {
-        let c = chain_slot(desc.chain);
-        let k = desc.pool_kind.index();
-        let p = usize::from(desc.protocol_id.as_u8());
-        if let Some(cnt) = chain_counts.get_mut(c) {
-            *cnt = cnt.saturating_add(1);
-        }
-        if let Some(cnt) = pool_kind_counts.get_mut(c).and_then(|row| row.get_mut(k)) {
-            *cnt = cnt.saturating_add(1);
-        }
-        if let Some(cnt) = proto_counts.get_mut(p) {
-            *cnt = cnt.saturating_add(1);
-        }
-        if let Some(cnt) = proto_chain_counts.get_mut(c).and_then(|row| row.get_mut(p)) {
-            *cnt = cnt.saturating_add(1);
-        }
-        if let Some(map) = by_factory.get_mut(c) {
-            let range = map.entry(desc.factory_or_vault).or_default();
-            range.end = range.end.saturating_add(1);
-        }
-    }
-
-    let mut cursor = 0usize;
-    let mut by_chain = [EMPTY_RANGE; CHAIN_SLOT_COUNT];
-    assign_csr_ranges(&chain_counts, &mut by_chain, &mut cursor);
-
-    let mut by_pool_kind = [[EMPTY_RANGE; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
-    for (counts, ranges) in pool_kind_counts.iter().zip(by_pool_kind.iter_mut()) {
-        assign_csr_ranges(counts, ranges, &mut cursor);
-    }
-
-    let mut by_protocol = [EMPTY_RANGE; PROTOCOL_SLOT_COUNT];
-    assign_csr_ranges(&proto_counts, &mut by_protocol, &mut cursor);
-
-    let mut by_protocol_chain = [[EMPTY_RANGE; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
-    for (counts, ranges) in proto_chain_counts.iter().zip(by_protocol_chain.iter_mut()) {
-        assign_csr_ranges(counts, ranges, &mut cursor);
-    }
-
-    // Assign in-place factory ranges: set start = end = cursor and advance cursor by count;
-    // Pass 2 increments `range.end` on each scatter so final `[start, end)` is exact.
-    for map in &mut by_factory {
-        for range in map.values_mut() {
-            let count = usize::try_from(range.end).unwrap_or(usize::MAX);
-            let start_u32 = u32::try_from(cursor).unwrap_or(u32::MAX);
-            range.start = start_u32;
-            range.end = start_u32;
-            cursor = cursor.saturating_add(count);
-        }
-    }
-
-    CsrLayout {
-        total_len: cursor,
-        by_chain,
-        by_pool_kind,
-        by_protocol,
-        by_protocol_chain,
-        by_factory,
-    }
-}
-
-fn record_executable_venue(
-    desc: &AmmVenueDescriptor,
-    c: usize,
-    p: usize,
-    addresses: &mut Vec<Address>,
-    fallback_routers: &mut [[u16; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT],
-    proto_wire_routers: &mut [Box<[u16]>; CHAIN_SLOT_COUNT],
-    factory_registries: &mut [Vec<(u8, u8, Address)>; CHAIN_SLOT_COUNT],
-) {
-    let proto_u8 = desc.protocol_id.as_u8();
-    let wire_u8 = desc.wire_abi.as_u8();
-    if let Some(router) = desc.router {
-        let code = intern_address(addresses, router);
-        if let Some(slot) = fallback_routers.get_mut(c).and_then(|row| row.get_mut(p))
-            && *slot == 0
-        {
-            *slot = code;
-        }
-        let cell = protocol_wire_cell(desc.protocol_id, desc.wire_abi);
-        if let Some(slot) = proto_wire_routers
-            .get_mut(c)
-            .and_then(|table| table.get_mut(cell))
-        {
-            if *slot == 0 {
-                *slot = code;
-            } else if *slot != code {
-                *slot = AMBIGUOUS_ADDR_CODE;
+            if !found {
+                if let Some(dst) = slice_get_mut(&mut pool.addrs, pool.len) {
+                    *dst = router;
+                    pool.len = pool.len.saturating_add(1);
+                } else {
+                    pool.overflowed = true;
+                }
             }
         }
+        slice = rest;
     }
-    if matches!(
-        desc.discovery_adapter,
-        DiscoveryAdapterKind::SolidlyFactoryRegistry
-    ) && let Some(regs) = factory_registries.get_mut(c)
-        && !regs
-            .iter()
-            .any(|&(rp, rw, _)| rp == proto_u8 && rw == wire_u8)
-    {
-        regs.push((proto_u8, wire_u8, desc.factory_or_vault));
+    pool
+}
+
+const ROUTER_POOL: RouterPool = build_router_pool();
+
+const _: () = assert!(
+    !ROUTER_POOL.overflowed,
+    "unique executable routers exceed u8 pool capacity (MAX_ROUTERS = 254)"
+);
+
+const fn find_router_code_const(addr: Address) -> u8 {
+    let mut i: usize = 0;
+    while i < ROUTER_POOL.len {
+        if let Some(&existing) = slice_get(&ROUTER_POOL.addrs, i)
+            && addr_eq(existing, addr)
+        {
+            return const_usize_to_u8(i.saturating_add(1));
+        }
+        i = i.saturating_add(1);
+    }
+    0
+}
+
+#[inline]
+const fn resolve_router_code_const(code: u8) -> Option<Address> {
+    let Some(idx) = code.checked_sub(1) else {
+        return None;
+    };
+    if let Some(&addr) = slice_get(&ROUTER_POOL.addrs, const_u8_to_usize(idx)) {
+        Some(addr)
+    } else {
+        None
     }
 }
 
 #[inline]
-fn write_csr_slot(
+fn resolve_router_code_runtime(code: u8) -> Option<Address> {
+    let idx = usize::from(code.checked_sub(1)?);
+    ROUTER_POOL.addrs.get(idx).copied()
+}
+
+struct CsrRanges {
+    by_chain: [VenueRange; CHAIN_SLOT_COUNT],
+    by_pool_kind: [[VenueRange; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT],
+    by_protocol: [VenueRange; PROTOCOL_SLOT_COUNT],
+    by_protocol_chain: [[VenueRange; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT],
+    factory_region_start: usize,
+}
+
+const fn assign_csr_ranges_const(counts: &[u16], ranges: &mut [VenueRange], cursor: &mut usize) {
+    let mut i: usize = 0;
+    while i < counts.len() {
+        if let Some(&count) = slice_get(counts, i)
+            && let Some(dst) = slice_get_mut(ranges, i)
+        {
+            let start = *cursor;
+            let end = start.saturating_add(const_u16_to_usize(count));
+            *dst = VenueRange {
+                start: const_usize_to_u16(start),
+                end: const_usize_to_u16(end),
+            };
+            *cursor = end;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+const fn build_csr_ranges() -> CsrRanges {
+    let mut chain_counts = [0u16; CHAIN_SLOT_COUNT];
+    let mut pool_kind_counts = [[0u16; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut proto_counts = [0u16; PROTOCOL_SLOT_COUNT];
+    let mut proto_chain_counts = [[0u16; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        let c = chain_slot(desc.chain);
+        let k = desc.pool_kind.index();
+        let p = const_u8_to_usize(desc.protocol_id.as_u8());
+        if let Some(cnt) = slice_get_mut(&mut chain_counts, c) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(row) = slice_get_mut(&mut pool_kind_counts, c)
+            && let Some(cnt) = slice_get_mut(row, k)
+        {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(cnt) = slice_get_mut(&mut proto_counts, p) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(row) = slice_get_mut(&mut proto_chain_counts, c)
+            && let Some(cnt) = slice_get_mut(row, p)
+        {
+            *cnt = cnt.saturating_add(1);
+        }
+        slice = rest;
+    }
+
+    let mut cursor: usize = 0;
+    let mut by_chain = [EMPTY_RANGE; CHAIN_SLOT_COUNT];
+    assign_csr_ranges_const(&chain_counts, &mut by_chain, &mut cursor);
+
+    let mut by_pool_kind = [[EMPTY_RANGE; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut c: usize = 0;
+    while c < CHAIN_SLOT_COUNT {
+        if let Some(counts) = slice_get(&pool_kind_counts, c)
+            && let Some(ranges) = slice_get_mut(&mut by_pool_kind, c)
+        {
+            assign_csr_ranges_const(counts, ranges, &mut cursor);
+        }
+        c = c.saturating_add(1);
+    }
+
+    let mut by_protocol = [EMPTY_RANGE; PROTOCOL_SLOT_COUNT];
+    assign_csr_ranges_const(&proto_counts, &mut by_protocol, &mut cursor);
+
+    let mut by_protocol_chain = [[EMPTY_RANGE; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut c2: usize = 0;
+    while c2 < CHAIN_SLOT_COUNT {
+        if let Some(counts) = slice_get(&proto_chain_counts, c2)
+            && let Some(ranges) = slice_get_mut(&mut by_protocol_chain, c2)
+        {
+            assign_csr_ranges_const(counts, ranges, &mut cursor);
+        }
+        c2 = c2.saturating_add(1);
+    }
+
+    CsrRanges {
+        by_chain,
+        by_pool_kind,
+        by_protocol,
+        by_protocol_chain,
+        factory_region_start: cursor,
+    }
+}
+
+const CSR_RANGES: CsrRanges = build_csr_ranges();
+
+const EMPTY_PLACEHOLDER_VENUE: AmmVenueDescriptor = venue(
+    ProtocolId::UniswapV2,
+    ProtocolVersion::V2,
+    "",
+    "",
+    Chain::EthereumMainnet,
+    PoolKindTag::UniV2,
+    SwapWireAbi::UniV2,
+    DiscoveryAdapterKind::UniV2Factory,
+    Address::ZERO,
+    None,
+    None,
+    None,
+    &[],
+    0,
+    SINGLETON_GROUP_NONE,
+    false,
+);
+
+const fn factory_seen_before(chain_idx: usize, anchor: Address, before_idx: usize) -> bool {
+    let mut prev: usize = 0;
+    while prev < before_idx {
+        if let Some(u) = slice_get(AMM_VENUES, prev)
+            && chain_slot(u.chain) == chain_idx
+            && addr_eq(u.factory_or_vault, anchor)
+        {
+            return true;
+        }
+        prev = prev.saturating_add(1);
+    }
+    false
+}
+
+#[inline]
+const fn write_csr_slot_const(
     backing: &mut [&'static AmmVenueDescriptor],
-    pos: Option<&mut usize>,
+    cursor_opt: Option<&mut usize>,
     desc: &'static AmmVenueDescriptor,
 ) {
-    if let Some(cursor) = pos {
-        if let Some(slot) = backing.get_mut(*cursor) {
+    if let Some(cursor) = cursor_opt {
+        if let Some(slot) = slice_get_mut(backing, *cursor) {
             *slot = desc;
         }
         *cursor = cursor.saturating_add(1);
     }
 }
 
-impl AmmVenueIndex {
-    fn build() -> Self {
-        let Some(placeholder) = AMM_VENUES.first() else {
-            return Self {
-                backing: Box::new([]),
-                addresses: Box::new([]),
-                by_protocol: [EMPTY_RANGE; PROTOCOL_SLOT_COUNT],
-                chains: std::array::from_fn(|_| ChainVenueIndex::default()),
-            };
-        };
+const fn build_static_backing() -> [&'static AmmVenueDescriptor; CSR_BACKING_LEN] {
+    let placeholder = match AMM_VENUES.split_first() {
+        Some((first, _)) => first,
+        None => &EMPTY_PLACEHOLDER_VENUE,
+    };
+    let mut backing = [placeholder; CSR_BACKING_LEN];
+    let mut chain_w = [0usize; CHAIN_SLOT_COUNT];
+    let mut pool_kind_w = [[0usize; POOL_KIND_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut proto_w = [0usize; PROTOCOL_SLOT_COUNT];
+    let mut proto_chain_w = [[0usize; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
 
-        let mut layout = build_csr_layout();
-        let mut chain_w = layout.by_chain.map(VenueRange::start_usize);
-        let mut pool_kind_w = layout
-            .by_pool_kind
-            .map(|row| row.map(VenueRange::start_usize));
-        let mut proto_w = layout.by_protocol.map(VenueRange::start_usize);
-        let mut proto_chain_w = layout
-            .by_protocol_chain
-            .map(|row| row.map(VenueRange::start_usize));
-
-        let mut backing = vec![placeholder; layout.total_len].into_boxed_slice();
-        let mut addresses: Vec<Address> = Vec::with_capacity(64);
-        let mut fallback_routers = [[0u16; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
-        let mut proto_wire_routers: [Box<[u16]>; CHAIN_SLOT_COUNT] =
-            std::array::from_fn(|_| vec![0u16; PROTOCOL_WIRE_CELL_COUNT].into_boxed_slice());
-        let mut factory_registries: [Vec<(u8, u8, Address)>; CHAIN_SLOT_COUNT] =
-            std::array::from_fn(|_| Vec::new());
-
-        for desc in AMM_VENUES {
-            let c = chain_slot(desc.chain);
-            let k = desc.pool_kind.index();
-            let p = usize::from(desc.protocol_id.as_u8());
-
-            write_csr_slot(&mut backing, chain_w.get_mut(c), desc);
-            write_csr_slot(
-                &mut backing,
-                pool_kind_w.get_mut(c).and_then(|row| row.get_mut(k)),
-                desc,
-            );
-            write_csr_slot(&mut backing, proto_w.get_mut(p), desc);
-            write_csr_slot(
-                &mut backing,
-                proto_chain_w.get_mut(c).and_then(|row| row.get_mut(p)),
-                desc,
-            );
-            if let Some(range) = layout
-                .by_factory
-                .get_mut(c)
-                .and_then(|map| map.get_mut(&desc.factory_or_vault))
+    let mut c: usize = 0;
+    while c < CHAIN_SLOT_COUNT {
+        if let Some(r) = slice_get(&CSR_RANGES.by_chain, c)
+            && let Some(dst) = slice_get_mut(&mut chain_w, c)
+        {
+            *dst = const_u16_to_usize(r.start);
+        }
+        let mut k: usize = 0;
+        while k < POOL_KIND_SLOT_COUNT {
+            if let Some(row) = slice_get(&CSR_RANGES.by_pool_kind, c)
+                && let Some(r) = slice_get(row, k)
+                && let Some(dst_row) = slice_get_mut(&mut pool_kind_w, c)
+                && let Some(dst) = slice_get_mut(dst_row, k)
             {
-                let pos = usize::try_from(range.end).unwrap_or(usize::MAX);
-                if let Some(slot) = backing.get_mut(pos) {
-                    *slot = desc;
+                *dst = const_u16_to_usize(r.start);
+            }
+            k = k.saturating_add(1);
+        }
+        let mut p: usize = 0;
+        while p < PROTOCOL_SLOT_COUNT {
+            if let Some(row) = slice_get(&CSR_RANGES.by_protocol_chain, c)
+                && let Some(r) = slice_get(row, p)
+                && let Some(dst_row) = slice_get_mut(&mut proto_chain_w, c)
+                && let Some(dst) = slice_get_mut(dst_row, p)
+            {
+                *dst = const_u16_to_usize(r.start);
+            }
+            p = p.saturating_add(1);
+        }
+        c = c.saturating_add(1);
+    }
+    let mut p: usize = 0;
+    while p < PROTOCOL_SLOT_COUNT {
+        if let Some(r) = slice_get(&CSR_RANGES.by_protocol, p)
+            && let Some(dst) = slice_get_mut(&mut proto_w, p)
+        {
+            *dst = const_u16_to_usize(r.start);
+        }
+        p = p.saturating_add(1);
+    }
+
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        let ci = chain_slot(desc.chain);
+        let ki = desc.pool_kind.index();
+        let pi = const_u8_to_usize(desc.protocol_id.as_u8());
+        write_csr_slot_const(&mut backing, slice_get_mut(&mut chain_w, ci), desc);
+        if let Some(row) = slice_get_mut(&mut pool_kind_w, ci) {
+            write_csr_slot_const(&mut backing, slice_get_mut(row, ki), desc);
+        }
+        write_csr_slot_const(&mut backing, slice_get_mut(&mut proto_w, pi), desc);
+        if let Some(row) = slice_get_mut(&mut proto_chain_w, ci) {
+            write_csr_slot_const(&mut backing, slice_get_mut(row, pi), desc);
+        }
+        slice = rest;
+    }
+
+    // Region 4: contiguous per-(chain, factory) slices in canonical AMM_VENUES order.
+    let mut fac_cursor = CSR_RANGES.factory_region_start;
+    let mut ci: usize = 0;
+    while ci < CHAIN_SLOT_COUNT {
+        let mut i: usize = 0;
+        while i < VENUE_COUNT {
+            if let Some(desc) = slice_get(AMM_VENUES, i)
+                && chain_slot(desc.chain) == ci
+                && !factory_seen_before(ci, desc.factory_or_vault, i)
+            {
+                let mut j = i;
+                while j < VENUE_COUNT {
+                    if let Some(cand) = slice_get(AMM_VENUES, j)
+                        && chain_slot(cand.chain) == ci
+                        && addr_eq(cand.factory_or_vault, desc.factory_or_vault)
+                    {
+                        write_csr_slot_const(&mut backing, Some(&mut fac_cursor), cand);
+                    }
+                    j = j.saturating_add(1);
                 }
-                range.end = range.end.saturating_add(1);
             }
-            if is_executable_descriptor(desc) {
-                record_executable_venue(
-                    desc,
-                    c,
-                    p,
-                    &mut addresses,
-                    &mut fallback_routers,
-                    &mut proto_wire_routers,
-                    &mut factory_registries,
-                );
-            }
+            i = i.saturating_add(1);
         }
-
-        for table in &mut proto_wire_routers {
-            for cell in table.iter_mut().filter(|c| **c == AMBIGUOUS_ADDR_CODE) {
-                *cell = 0;
-            }
-        }
-
-        let mut chain_it_maps = layout.by_factory.into_iter();
-        let mut chain_it_pw = proto_wire_routers.into_iter();
-        let mut chain_it_regs = factory_registries.into_iter();
-        let chains = std::array::from_fn(|c| ChainVenueIndex {
-            by_chain: layout.by_chain.get(c).copied().unwrap_or(EMPTY_RANGE),
-            by_pool_kind: layout
-                .by_pool_kind
-                .get(c)
-                .copied()
-                .unwrap_or([EMPTY_RANGE; POOL_KIND_SLOT_COUNT]),
-            by_protocol: layout
-                .by_protocol_chain
-                .get(c)
-                .copied()
-                .unwrap_or([EMPTY_RANGE; PROTOCOL_SLOT_COUNT]),
-            by_factory: chain_it_maps.next().unwrap_or_default(),
-            router_by_protocol_fallback: fallback_routers
-                .get(c)
-                .copied()
-                .unwrap_or([0u16; PROTOCOL_SLOT_COUNT]),
-            router_by_protocol_wire: chain_it_pw.next().unwrap_or_default(),
-            factory_registries: chain_it_regs.next().unwrap_or_default().into_boxed_slice(),
-        });
-
-        Self {
-            backing,
-            addresses: addresses.into_boxed_slice(),
-            by_protocol: layout.by_protocol,
-            chains,
-        }
+        ci = ci.saturating_add(1);
     }
 
-    #[inline]
-    fn for_chain(&self, chain: Chain) -> Option<&ChainVenueIndex> {
-        self.chains.get(chain_slot(chain))
-    }
+    backing
 }
 
-static AMM_VENUE_INDEX: OnceLock<AmmVenueIndex> = OnceLock::new();
+const CSR_BACKING: [&AmmVenueDescriptor; CSR_BACKING_LEN] = build_static_backing();
+
+const fn mphf_is_collision_free(heads: &[u64; FACTORY_HASH_SLOTS], count: usize, mul: u64) -> bool {
+    let mut occupied = [0u64; 2];
+    let mut k: usize = 0;
+    while k < count {
+        if let Some(&head) = slice_get(heads, k) {
+            let [.., top] = head.wrapping_mul(mul).to_le_bytes();
+            let slot = top >> 1;
+            let word = const_u8_to_usize(slot >> 6);
+            let bit = u32::from_be_bytes([0, 0, 0, slot & 63]);
+            let mask = 1u64 << bit;
+            if let Some(w) = slice_get_mut(&mut occupied, word) {
+                if (*w & mask) != 0 {
+                    return false;
+                }
+                *w |= mask;
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    true
+}
+
+const fn find_chain_factory_mphf(chain_idx: usize) -> (u64, bool, usize, bool) {
+    let mut distinct_heads = [0u64; FACTORY_HASH_SLOTS];
+    let mut distinct_count: usize = 0;
+    let mut all_single = true;
+    let mut i: usize = 0;
+    while i < VENUE_COUNT {
+        if let Some(desc) = slice_get(AMM_VENUES, i)
+            && chain_slot(desc.chain) == chain_idx
+        {
+            if factory_seen_before(chain_idx, desc.factory_or_vault, i) {
+                all_single = false;
+            } else {
+                if let Some(dst) = slice_get_mut(&mut distinct_heads, distinct_count) {
+                    *dst = addr_head_u64(desc.factory_or_vault.0.0);
+                }
+                distinct_count = distinct_count.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    if let Some(&hint) = slice_get(&FACTORY_MPHF_HINTS, chain_idx)
+        && mphf_is_collision_free(&distinct_heads, distinct_count, hint)
+    {
+        return (hint, true, distinct_count, all_single);
+    }
+
+    let mut try_idx: u64 = 0;
+    while try_idx < FACTORY_MPHF_MAX_TRIES {
+        let mul = FACTORY_MPHF_GOLDEN.wrapping_mul(try_idx.wrapping_mul(2).wrapping_add(1));
+        if mphf_is_collision_free(&distinct_heads, distinct_count, mul) {
+            return (mul, true, distinct_count, all_single);
+        }
+        try_idx = try_idx.saturating_add(1);
+    }
+    (FACTORY_MPHF_GOLDEN, false, distinct_count, all_single)
+}
+
+const FACTORY_MPHF_META: [(u64, bool, usize, bool); CHAIN_SLOT_COUNT] = [
+    find_chain_factory_mphf(0),
+    find_chain_factory_mphf(1),
+    find_chain_factory_mphf(2),
+    find_chain_factory_mphf(3),
+];
+
+const FACTORY_HASH_MULS: [u64; CHAIN_SLOT_COUNT] = {
+    let [(m0, _, _, _), (m1, _, _, _), (m2, _, _, _), (m3, _, _, _)] = FACTORY_MPHF_META;
+    [m0, m1, m2, m3]
+};
+
+const ALL_FACTORY_TABLES_PERFECT: bool = {
+    let [(_, p0, _, _), (_, p1, _, _), (_, p2, _, _), (_, p3, _, _)] = FACTORY_MPHF_META;
+    p0 && p1 && p2 && p3
+};
+
+const ALL_FACTORIES_SINGLE_VENUE: bool = {
+    let [(_, _, _, s0), (_, _, _, s1), (_, _, _, s2), (_, _, _, s3)] = FACTORY_MPHF_META;
+    s0 && s1 && s2 && s3
+};
+
+const _: () = {
+    let [(_, _, c0, _), (_, _, c1, _), (_, _, c2, _), (_, _, c3, _)] = FACTORY_MPHF_META;
+    assert!(
+        c0 < FACTORY_HASH_SLOTS
+            && c1 < FACTORY_HASH_SLOTS
+            && c2 < FACTORY_HASH_SLOTS
+            && c3 < FACTORY_HASH_SLOTS,
+        "distinct factories per chain must leave at least one empty probe slot"
+    );
+};
+
+const fn chain_factory_region_start(chain_idx: usize) -> usize {
+    let mut start = CSR_RANGES.factory_region_start;
+    let mut prev: usize = 0;
+    while prev < chain_idx {
+        if let Some(r) = slice_get(&CSR_RANGES.by_chain, prev) {
+            let count = const_u16_to_usize(r.end).saturating_sub(const_u16_to_usize(r.start));
+            start = start.saturating_add(count);
+        }
+        prev = prev.saturating_add(1);
+    }
+    start
+}
+
+const fn build_chain_factory_slots(chain_idx: usize) -> [FastFactoryEntry; FACTORY_HASH_SLOTS] {
+    let mut table = [FastFactoryEntry::EMPTY; FACTORY_HASH_SLOTS];
+    let mul = match slice_get(&FACTORY_HASH_MULS, chain_idx) {
+        Some(&m) => m,
+        None => FACTORY_MPHF_GOLDEN,
+    };
+    let mut fac_cursor = chain_factory_region_start(chain_idx);
+    let mut i: usize = 0;
+    while i < VENUE_COUNT {
+        if let Some(desc) = slice_get(AMM_VENUES, i)
+            && chain_slot(desc.chain) == chain_idx
+            && !factory_seen_before(chain_idx, desc.factory_or_vault, i)
+        {
+            let range_start = fac_cursor;
+            let mut count: usize = 0;
+            let mut j = i;
+            while j < VENUE_COUNT {
+                if let Some(cand) = slice_get(AMM_VENUES, j)
+                    && chain_slot(cand.chain) == chain_idx
+                    && addr_eq(cand.factory_or_vault, desc.factory_or_vault)
+                {
+                    count = count.saturating_add(1);
+                }
+                j = j.saturating_add(1);
+            }
+            fac_cursor = fac_cursor.saturating_add(count);
+
+            let (single_exec_router, has_single_exec_router) = if is_executable_descriptor(desc)
+                && let Some(router) = desc.router
+            {
+                (router.0.0, 1u8)
+            } else {
+                ([0u8; 20], 0u8)
+            };
+            let entry = FastFactoryEntry {
+                factory: desc.factory_or_vault.0.0,
+                single_exec_router,
+                range_start: const_usize_to_u16(range_start),
+                first_venue_idx: const_usize_to_u16(i),
+                singleton_group: desc.singleton_group,
+                single_proto_wire: pack_proto_wire(desc.protocol_id, desc.wire_abi),
+                range_len: const_usize_to_u8(count),
+                single_proto: desc.protocol_id.as_u8(),
+                has_single_exec_router,
+                _pad: [0u8; 13],
+            };
+            let base = const_u8_to_usize(mphf_slot_u8(entry.factory, mul));
+            let mut probe: usize = 0;
+            while probe < FACTORY_HASH_SLOTS {
+                let idx = (base.saturating_add(probe)) & FACTORY_HASH_MASK;
+                if let Some(slot) = slice_get_mut(&mut table, idx)
+                    && slot.range_len == 0
+                {
+                    *slot = entry;
+                    break;
+                }
+                probe = probe.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    table
+}
+
+const FACTORY_SLOTS_ETH: [FastFactoryEntry; FACTORY_HASH_SLOTS] = build_chain_factory_slots(0);
+const FACTORY_SLOTS_BASE: [FastFactoryEntry; FACTORY_HASH_SLOTS] = build_chain_factory_slots(1);
+const FACTORY_SLOTS_OP: [FastFactoryEntry; FACTORY_HASH_SLOTS] = build_chain_factory_slots(2);
+const FACTORY_SLOTS_ARB: [FastFactoryEntry; FACTORY_HASH_SLOTS] = build_chain_factory_slots(3);
+
+const FACTORY_TABLES: [&[FastFactoryEntry; FACTORY_HASH_SLOTS]; CHAIN_SLOT_COUNT] = [
+    &FACTORY_SLOTS_ETH,
+    &FACTORY_SLOTS_BASE,
+    &FACTORY_SLOTS_OP,
+    &FACTORY_SLOTS_ARB,
+];
+
+const fn build_fallback_routers() -> [[Option<Address>; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT] {
+    let mut table = [[None; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT];
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        if is_executable_descriptor(desc)
+            && let Some(router) = desc.router
+        {
+            let c = chain_slot(desc.chain);
+            let p = const_u8_to_usize(desc.protocol_id.as_u8());
+            if let Some(row) = slice_get_mut(&mut table, c)
+                && let Some(slot) = slice_get_mut(row, p)
+                && slot.is_none()
+            {
+                *slot = Some(router);
+            }
+        }
+        slice = rest;
+    }
+    table
+}
+
+const FALLBACK_ROUTERS: [[Option<Address>; PROTOCOL_SLOT_COUNT]; CHAIN_SLOT_COUNT] =
+    build_fallback_routers();
+
+const fn build_chain_proto_wire_routers(chain_idx: usize) -> [u8; PROTOCOL_WIRE_CELL_COUNT] {
+    let mut table = [0u8; PROTOCOL_WIRE_CELL_COUNT];
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        if chain_slot(desc.chain) == chain_idx
+            && is_executable_descriptor(desc)
+            && let Some(router) = desc.router
+        {
+            let code = find_router_code_const(router);
+            let cell = protocol_wire_cell_const(desc.protocol_id, desc.wire_abi);
+            if let Some(slot) = slice_get_mut(&mut table, cell) {
+                if *slot == 0 {
+                    *slot = code;
+                } else if *slot != code {
+                    *slot = AMBIGUOUS_ADDR_CODE;
+                }
+            }
+        }
+        slice = rest;
+    }
+    let mut i: usize = 0;
+    while i < PROTOCOL_WIRE_CELL_COUNT {
+        if let Some(slot) = slice_get_mut(&mut table, i)
+            && *slot == AMBIGUOUS_ADDR_CODE
+        {
+            *slot = 0;
+        }
+        i = i.saturating_add(1);
+    }
+    table
+}
+
+const PROTO_WIRE_ROUTERS: [[u8; PROTOCOL_WIRE_CELL_COUNT]; CHAIN_SLOT_COUNT] = [
+    build_chain_proto_wire_routers(0),
+    build_chain_proto_wire_routers(1),
+    build_chain_proto_wire_routers(2),
+    build_chain_proto_wire_routers(3),
+];
+
+struct FactoryRegistryTable {
+    entries: [[(u8, u8, Address); MAX_FACTORY_REGISTRIES_PER_CHAIN]; CHAIN_SLOT_COUNT],
+    lens: [usize; CHAIN_SLOT_COUNT],
+    overflowed: bool,
+}
+
+const fn build_factory_registries() -> FactoryRegistryTable {
+    let mut table = FactoryRegistryTable {
+        entries: [[(0u8, 0u8, Address::ZERO); MAX_FACTORY_REGISTRIES_PER_CHAIN]; CHAIN_SLOT_COUNT],
+        lens: [0usize; CHAIN_SLOT_COUNT],
+        overflowed: false,
+    };
+    let mut slice = AMM_VENUES;
+    while let Some((desc, rest)) = slice.split_first() {
+        if matches!(
+            desc.discovery_adapter,
+            DiscoveryAdapterKind::SolidlyFactoryRegistry
+        ) && is_executable_descriptor(desc)
+        {
+            let c = chain_slot(desc.chain);
+            let proto = desc.protocol_id.as_u8();
+            let wire = desc.wire_abi.as_u8();
+            if let Some(row) = slice_get_mut(&mut table.entries, c)
+                && let Some(len) = slice_get_mut(&mut table.lens, c)
+            {
+                let mut dup = false;
+                let mut j: usize = 0;
+                while j < *len {
+                    if let Some(&(rp, rw, _)) = slice_get(row, j)
+                        && rp == proto
+                        && rw == wire
+                    {
+                        dup = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if !dup {
+                    if let Some(dst) = slice_get_mut(row, *len) {
+                        *dst = (proto, wire, desc.factory_or_vault);
+                        *len = len.saturating_add(1);
+                    } else {
+                        table.overflowed = true;
+                    }
+                }
+            }
+        }
+        slice = rest;
+    }
+    table
+}
+
+const FACTORY_REGISTRIES: FactoryRegistryTable = build_factory_registries();
+
+const _: () = assert!(
+    !FACTORY_REGISTRIES.overflowed,
+    "Solidly factory registries per chain exceed MAX_FACTORY_REGISTRIES_PER_CHAIN"
+);
 
 #[inline]
-fn venue_index() -> &'static AmmVenueIndex {
-    AMM_VENUE_INDEX.get_or_init(AmmVenueIndex::build)
+const fn lookup_factory_entry_const(
+    chain: Chain,
+    anchor: Address,
+) -> Option<&'static FastFactoryEntry> {
+    let c = chain_slot(chain);
+    let Some(&mul) = slice_get(&FACTORY_HASH_MULS, c) else {
+        return None;
+    };
+    let Some(&table) = slice_get(&FACTORY_TABLES, c) else {
+        return None;
+    };
+    let base = const_u8_to_usize(mphf_slot_u8(anchor.0.0, mul));
+    if ALL_FACTORY_TABLES_PERFECT {
+        if let Some(entry) = slice_get(table, base)
+            && entry.range_len != 0
+            && bytes20_eq(entry.factory, anchor.0.0)
+        {
+            return Some(entry);
+        }
+        return None;
+    }
+    let mut probe: usize = 0;
+    while probe < FACTORY_HASH_SLOTS {
+        let slot = (base.saturating_add(probe)) & FACTORY_HASH_MASK;
+        if let Some(entry) = slice_get(table, slot) {
+            if entry.range_len == 0 {
+                return None;
+            }
+            if bytes20_eq(entry.factory, anchor.0.0) {
+                return Some(entry);
+            }
+        }
+        probe = probe.saturating_add(1);
+    }
+    None
 }
 
-/// O(1) runtime-indexed counterpart to [`venue_by_factory`].
+#[inline]
+fn lookup_factory_entry_runtime(
+    chain: Chain,
+    anchor: Address,
+) -> Option<&'static FastFactoryEntry> {
+    let c = chain_slot(chain);
+    let mul = *FACTORY_HASH_MULS.get(c)?;
+    let table = *FACTORY_TABLES.get(c)?;
+    let base = usize::from(mphf_slot_u8(anchor.0.0, mul));
+    if ALL_FACTORY_TABLES_PERFECT {
+        let entry = table.get(base)?;
+        if entry.range_len != 0 && bytes20_eq(entry.factory, anchor.0.0) {
+            return Some(entry);
+        }
+        return None;
+    }
+    for probe in 0..FACTORY_HASH_SLOTS {
+        let slot = base.wrapping_add(probe) & FACTORY_HASH_MASK;
+        let entry = table.get(slot)?;
+        if entry.range_len == 0 {
+            return None;
+        }
+        if bytes20_eq(entry.factory, anchor.0.0) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+const fn scan_factory_router_const(
+    entry: &FastFactoryEntry,
+    protocol: ProtocolId,
+) -> Option<Address> {
+    let start = const_u16_to_usize(entry.range_start);
+    let len = const_u8_to_usize(entry.range_len);
+    let mut offset: usize = 0;
+    while offset < len {
+        if let Some(&v) = slice_get(&CSR_BACKING, start.saturating_add(offset))
+            && v.protocol_id.as_u8() == protocol.as_u8()
+            && is_executable_descriptor(v)
+            && v.router.is_some()
+        {
+            return v.router;
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+const fn scan_factory_router_wire_const(
+    entry: &FastFactoryEntry,
+    protocol: ProtocolId,
+    wire_abi: SwapWireAbi,
+) -> Option<Address> {
+    let start = const_u16_to_usize(entry.range_start);
+    let len = const_u8_to_usize(entry.range_len);
+    let mut offset: usize = 0;
+    while offset < len {
+        if let Some(&v) = slice_get(&CSR_BACKING, start.saturating_add(offset))
+            && v.protocol_id.as_u8() == protocol.as_u8()
+            && v.wire_abi.as_u8() == wire_abi.as_u8()
+            && is_executable_descriptor(v)
+            && v.router.is_some()
+        {
+            return v.router;
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+/// O(1) static-indexed counterpart to [`venue_by_factory`].
+#[inline]
 #[must_use]
 pub fn venue_by_factory_indexed(
     chain: Chain,
     factory_or_vault: Address,
 ) -> Option<&'static AmmVenueDescriptor> {
-    let index = venue_index();
-    let range = *index.for_chain(chain)?.by_factory.get(&factory_or_vault)?;
-    let start = usize::try_from(range.start).ok()?;
-    index.backing.get(start).copied()
+    let entry = lookup_factory_entry_runtime(chain, factory_or_vault)?;
+    AMM_VENUES.get(usize::from(entry.first_venue_idx))
 }
 
-/// O(1) runtime-indexed counterpart to [`venues_by_factory`], returning every verified AMM venue
+/// O(1) static-indexed counterpart to [`venues_by_factory`], returning every verified AMM venue
 /// anchored at `(chain, factory_or_vault)` in canonical [`AMM_VENUES`] order.
+#[inline]
 #[must_use]
 pub fn venues_by_factory_indexed(
     chain: Chain,
     factory_or_vault: Address,
 ) -> &'static [&'static AmmVenueDescriptor] {
-    let index = venue_index();
-    index
-        .for_chain(chain)
-        .and_then(|idx| idx.by_factory.get(&factory_or_vault))
-        .map_or(&[], |range| range.slice(&index.backing))
+    let Some(entry) = lookup_factory_entry_runtime(chain, factory_or_vault) else {
+        return &[];
+    };
+    let start = usize::from(entry.range_start);
+    let end = start.saturating_add(usize::from(entry.range_len));
+    CSR_BACKING.get(start..end).unwrap_or(&[])
 }
 
-/// O(1) runtime-indexed counterpart to [`router_for_venue`].
+/// O(1) static-indexed counterpart to [`router_for_venue`].
+#[inline]
 #[must_use]
 pub fn router_for_venue_indexed(
     chain: Chain,
     protocol: ProtocolId,
     anchor: Address,
 ) -> Option<Address> {
-    let index = venue_index();
-    let idx = index.for_chain(chain)?;
-    if let Some(&range) = idx.by_factory.get(&anchor) {
-        for &v in range.slice(&index.backing) {
+    if let Some(entry) = lookup_factory_entry_runtime(chain, anchor) {
+        if ALL_FACTORIES_SINGLE_VENUE || entry.range_len == 1 {
+            if entry.single_proto == protocol.as_u8() && entry.has_single_exec_router != 0 {
+                return Some(Address::new(entry.single_exec_router));
+            }
+            return None;
+        }
+        let start = usize::from(entry.range_start);
+        let end = start.saturating_add(usize::from(entry.range_len));
+        for &v in CSR_BACKING.get(start..end).unwrap_or(&[]) {
             if v.protocol_id == protocol && is_executable_descriptor(v) && v.router.is_some() {
                 return v.router;
             }
         }
         return None;
     }
-    let code = idx
-        .router_by_protocol_fallback
-        .get(usize::from(protocol.as_u8()))
+    FALLBACK_ROUTERS
+        .get(chain_slot(chain))
+        .and_then(|row| row.get(usize::from(protocol.as_u8())))
         .copied()
-        .unwrap_or(0);
-    resolve_addr_code(&index.addresses, code)
+        .flatten()
 }
 
-/// O(1) runtime-indexed counterpart to [`router_for_venue_wire`].
+/// O(1) static-indexed counterpart to [`router_for_venue_wire`].
+#[inline]
 #[must_use]
 pub fn router_for_venue_wire_indexed(
     chain: Chain,
@@ -3892,10 +4319,18 @@ pub fn router_for_venue_wire_indexed(
     anchor: Address,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let index = venue_index();
-    let idx = index.for_chain(chain)?;
-    let range = *idx.by_factory.get(&anchor)?;
-    for &v in range.slice(&index.backing) {
+    let entry = lookup_factory_entry_runtime(chain, anchor)?;
+    if ALL_FACTORIES_SINGLE_VENUE || entry.range_len == 1 {
+        if entry.single_proto_wire == pack_proto_wire(protocol, wire_abi)
+            && entry.has_single_exec_router != 0
+        {
+            return Some(Address::new(entry.single_exec_router));
+        }
+        return None;
+    }
+    let start = usize::from(entry.range_start);
+    let end = start.saturating_add(usize::from(entry.range_len));
+    for &v in CSR_BACKING.get(start..end).unwrap_or(&[]) {
         if v.protocol_id == protocol
             && v.wire_abi == wire_abi
             && is_executable_descriptor(v)
@@ -3907,34 +4342,36 @@ pub fn router_for_venue_wire_indexed(
     None
 }
 
-/// O(1) runtime-indexed counterpart to [`router_for_protocol_wire`].
+/// O(1) static-indexed counterpart to [`router_for_protocol_wire`].
+#[inline]
 #[must_use]
 pub fn router_for_protocol_wire_indexed(
     chain: Chain,
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let index = venue_index();
-    let idx = index.for_chain(chain)?;
-    let code = idx
-        .router_by_protocol_wire
-        .get(protocol_wire_cell(protocol, wire_abi))
+    let code = PROTO_WIRE_ROUTERS
+        .get(chain_slot(chain))
+        .and_then(|table| table.get(protocol_wire_cell(protocol, wire_abi)))
         .copied()
         .unwrap_or(0);
-    resolve_addr_code(&index.addresses, code)
+    resolve_router_code_runtime(code)
 }
 
-/// O(1) runtime-indexed counterpart to [`factory_registry_for_protocol_wire`].
+/// O(1) static-indexed counterpart to [`factory_registry_for_protocol_wire`].
+#[inline]
 #[must_use]
 pub fn factory_registry_for_protocol_wire_indexed(
     chain: Chain,
     protocol: ProtocolId,
     wire_abi: SwapWireAbi,
 ) -> Option<Address> {
-    let idx = venue_index().for_chain(chain)?;
+    let c = chain_slot(chain);
+    let row = FACTORY_REGISTRIES.entries.get(c)?;
+    let len = *FACTORY_REGISTRIES.lens.get(c)?;
     let proto = protocol.as_u8();
     let wire = wire_abi.as_u8();
-    for &(rp, rw, addr) in &idx.factory_registries {
+    for &(rp, rw, addr) in row.get(..len).unwrap_or(&[]) {
         if rp == proto && rw == wire {
             return Some(addr);
         }
@@ -3942,17 +4379,16 @@ pub fn factory_registry_for_protocol_wire_indexed(
     None
 }
 
-/// O(1) runtime-indexed counterpart to [`singleton_group_for_anchor`].
+/// O(1) static-indexed counterpart to [`singleton_group_for_anchor`].
+#[inline]
 #[must_use]
 pub fn singleton_group_for_anchor_indexed(chain: Chain, anchor: Address) -> u16 {
-    venue_by_factory_indexed(chain, anchor).map_or(SINGLETON_GROUP_NONE, |v| v.singleton_group)
+    lookup_factory_entry_runtime(chain, anchor)
+        .map_or(SINGLETON_GROUP_NONE, |entry| entry.singleton_group)
 }
 
-const fn chain_eq(a: Chain, b: Chain) -> bool {
-    a.chain_id().0 == b.chain_id().0
-}
-
-const fn addr_eq(a: Address, b: Address) -> bool {
+#[inline]
+const fn bytes20_eq(a: [u8; 20], b: [u8; 20]) -> bool {
     let [
         a0,
         a1,
@@ -3974,7 +4410,7 @@ const fn addr_eq(a: Address, b: Address) -> bool {
         a17,
         a18,
         a19,
-    ] = a.0.0;
+    ] = a;
     let [
         b0,
         b1,
@@ -3996,12 +4432,18 @@ const fn addr_eq(a: Address, b: Address) -> bool {
         b17,
         b18,
         b19,
-    ] = b.0.0;
-    u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7])
-        == u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-        && u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15])
-            == u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15])
-        && u32::from_ne_bytes([a16, a17, a18, a19]) == u32::from_ne_bytes([b16, b17, b18, b19])
+    ] = b;
+    let d0 = u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7])
+        ^ u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let d1 = u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15])
+        ^ u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let d2 = u32::from_ne_bytes([a16, a17, a18, a19]) ^ u32::from_ne_bytes([b16, b17, b18, b19]);
+    (d0 | d1) == 0 && d2 == 0
+}
+
+#[inline]
+const fn addr_eq(a: Address, b: Address) -> bool {
+    bytes20_eq(a.0.0, b.0.0)
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -4383,12 +4825,216 @@ mod tests {
             );
         }
 
-        let idx = venue_index();
-        assert_eq!(idx.backing.len(), AMM_VENUES.len().saturating_mul(5));
+        assert_eq!(CSR_BACKING.len(), AMM_VENUES.len().saturating_mul(5));
         assert!(
-            idx.addresses.len() < usize::from(AMBIGUOUS_ADDR_CODE).saturating_sub(1),
+            ROUTER_POOL.len < usize::from(AMBIGUOUS_ADDR_CODE).saturating_sub(1),
             "interned router address pool must never collide with AMBIGUOUS_ADDR_CODE"
         );
+        const {
+            assert!(
+                ALL_FACTORY_TABLES_PERFECT,
+                "current AMM_VENUES chains should all construct collision-free 128-slot MPHFs"
+            );
+            assert!(
+                ALL_FACTORIES_SINGLE_VENUE,
+                "current AMM_VENUES chains have unique factories per chain"
+            );
+        }
+    }
+
+    fn linear_venue_by_factory(
+        chain: Chain,
+        factory_or_vault: Address,
+    ) -> Option<&'static AmmVenueDescriptor> {
+        AMM_VENUES
+            .iter()
+            .find(|v| v.chain == chain && v.factory_or_vault == factory_or_vault)
+    }
+
+    fn linear_router_for_venue(
+        chain: Chain,
+        protocol: ProtocolId,
+        anchor: Address,
+    ) -> Option<Address> {
+        let mut fallback = None;
+        let mut known_anchor = false;
+        for v in AMM_VENUES {
+            if v.chain == chain {
+                let exact = v.factory_or_vault == anchor;
+                known_anchor |= exact;
+                if v.protocol_id == protocol && is_executable_descriptor(v) {
+                    if exact && v.router.is_some() {
+                        return v.router;
+                    }
+                    if fallback.is_none() {
+                        fallback = v.router;
+                    }
+                }
+            }
+        }
+        if known_anchor { None } else { fallback }
+    }
+
+    fn linear_router_for_venue_wire(
+        chain: Chain,
+        protocol: ProtocolId,
+        anchor: Address,
+        wire_abi: SwapWireAbi,
+    ) -> Option<Address> {
+        AMM_VENUES
+            .iter()
+            .find(|d| {
+                d.chain == chain
+                    && d.protocol_id == protocol
+                    && d.wire_abi == wire_abi
+                    && d.factory_or_vault == anchor
+                    && is_executable_descriptor(d)
+                    && d.router.is_some()
+            })
+            .and_then(|d| d.router)
+    }
+
+    fn linear_router_for_protocol_wire(
+        chain: Chain,
+        protocol: ProtocolId,
+        wire_abi: SwapWireAbi,
+    ) -> Option<Address> {
+        let mut router = None;
+        for d in AMM_VENUES {
+            if d.chain == chain
+                && d.protocol_id == protocol
+                && d.wire_abi == wire_abi
+                && is_executable_descriptor(d)
+                && let Some(addr) = d.router
+            {
+                if let Some(prev) = router
+                    && prev != addr
+                {
+                    return None;
+                }
+                router = Some(addr);
+            }
+        }
+        router
+    }
+
+    fn linear_factory_registry_for_protocol_wire(
+        chain: Chain,
+        protocol: ProtocolId,
+        wire_abi: SwapWireAbi,
+    ) -> Option<Address> {
+        AMM_VENUES
+            .iter()
+            .find(|d| {
+                d.chain == chain
+                    && d.protocol_id == protocol
+                    && d.wire_abi == wire_abi
+                    && matches!(
+                        d.discovery_adapter,
+                        DiscoveryAdapterKind::SolidlyFactoryRegistry
+                    )
+                    && is_executable_descriptor(d)
+            })
+            .map(|d| d.factory_or_vault)
+    }
+
+    #[test]
+    fn static_mphf_and_const_lookups_match_independent_linear_oracle_exhaustively() {
+        let unknown_anchors = [
+            Address::ZERO,
+            Address::repeat_byte(0x42),
+            Address::repeat_byte(0x99),
+            Address::repeat_byte(0xee),
+        ];
+        let mut all_anchors: Vec<Address> = AMM_VENUES
+            .iter()
+            .map(|desc| desc.factory_or_vault)
+            .collect();
+        all_anchors.extend_from_slice(&unknown_anchors);
+        all_anchors.sort();
+        all_anchors.dedup();
+
+        for chain in Chain::ALL {
+            for proto in ProtocolId::ALL {
+                for wire in SwapWireAbi::ALL {
+                    let exp_rw = linear_router_for_protocol_wire(chain, proto, wire);
+                    assert_eq!(router_for_protocol_wire(chain, proto, wire), exp_rw);
+                    assert_eq!(router_for_protocol_wire_indexed(chain, proto, wire), exp_rw);
+
+                    let exp_reg = linear_factory_registry_for_protocol_wire(chain, proto, wire);
+                    assert_eq!(
+                        factory_registry_for_protocol_wire(chain, proto, wire),
+                        exp_reg
+                    );
+                    assert_eq!(
+                        factory_registry_for_protocol_wire_indexed(chain, proto, wire),
+                        exp_reg
+                    );
+                }
+            }
+
+            for &anchor in &all_anchors {
+                let exp_venue = linear_venue_by_factory(chain, anchor);
+                assert_eq!(venue_by_factory(chain, anchor), exp_venue);
+                assert_eq!(venue_by_factory_indexed(chain, anchor), exp_venue);
+
+                let exp_all: Vec<&AmmVenueDescriptor> = AMM_VENUES
+                    .iter()
+                    .filter(|v| v.chain == chain && v.factory_or_vault == anchor)
+                    .collect();
+                assert_eq!(venues_by_factory_indexed(chain, anchor), exp_all.as_slice());
+
+                let exp_sg = exp_venue.map_or(SINGLETON_GROUP_NONE, |v| v.singleton_group);
+                assert_eq!(singleton_group_for_anchor(chain, anchor), exp_sg);
+                assert_eq!(singleton_group_for_anchor_indexed(chain, anchor), exp_sg);
+
+                for proto in [
+                    ProtocolId::UniswapV3,
+                    ProtocolId::AerodromeSlipstream,
+                    ProtocolId::AeroMetaDex,
+                    ProtocolId::CurveStableSwapNg,
+                    ProtocolId::BalancerV3,
+                ] {
+                    let exp_r = linear_router_for_venue(chain, proto, anchor);
+                    assert_eq!(router_for_venue(chain, proto, anchor), exp_r);
+                    assert_eq!(router_for_venue_indexed(chain, proto, anchor), exp_r);
+                }
+            }
+        }
+
+        for desc in AMM_VENUES {
+            for &anchor in &[desc.factory_or_vault, Address::repeat_byte(0x42)] {
+                let exp_r = linear_router_for_venue(desc.chain, desc.protocol_id, anchor);
+                assert_eq!(
+                    router_for_venue(desc.chain, desc.protocol_id, anchor),
+                    exp_r
+                );
+                assert_eq!(
+                    router_for_venue_indexed(desc.chain, desc.protocol_id, anchor),
+                    exp_r
+                );
+
+                let exp_rw = linear_router_for_venue_wire(
+                    desc.chain,
+                    desc.protocol_id,
+                    anchor,
+                    desc.wire_abi,
+                );
+                assert_eq!(
+                    router_for_venue_wire(desc.chain, desc.protocol_id, anchor, desc.wire_abi),
+                    exp_rw
+                );
+                assert_eq!(
+                    router_for_venue_wire_indexed(
+                        desc.chain,
+                        desc.protocol_id,
+                        anchor,
+                        desc.wire_abi,
+                    ),
+                    exp_rw
+                );
+            }
+        }
     }
 
     #[test]

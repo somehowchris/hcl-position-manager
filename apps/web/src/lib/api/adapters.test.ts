@@ -552,3 +552,27 @@ test("formatTokenQtyFromRaw cached Intl.NumberFormat matches uncached formatting
     );
   }
 });
+
+test("desk preview omits only the graph and preserves all review evidence", () => {
+  const plan = {
+    plan_id: "synthetic",
+    async_strategy: "sequential_source_first",
+    base_currency: "USDC",
+    dag: { nodes: [{ idx: 0, chain: "base", label: "Step 1" }] },
+  };
+  const raw = { status: "ready", passed: true, signable: true, server_unix_secs: 10, plan };
+  const simulation = { can_approve: true, report: { success: true } };
+  for (const payload of [
+    raw,
+    { ...raw, simulation },
+    { ...raw, status: "blocked", simulation },
+    { ...raw, review: { planId: plan.plan_id }, railDag: normalizeRailDag(plan) },
+  ]) {
+    const complete = normalizeLatestReviewResponse(payload);
+    assert.equal(complete.railDag?.nodes.length, 1);
+    assert.deepEqual(normalizeLatestReviewResponse(payload, "desk-preview"), {
+      ...complete,
+      railDag: null,
+    });
+  }
+});

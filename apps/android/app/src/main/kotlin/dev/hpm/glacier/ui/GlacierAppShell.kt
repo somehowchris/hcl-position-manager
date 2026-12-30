@@ -1091,9 +1091,8 @@ private fun SearchAndSettingsSheet(
             }
         }
     }
-    val matchingPositions = remember(qTrim, positions) {
-        findTopMatchingPositions(positions, qTrim, limit = 5)
-    }
+    val positionSearch = remember(positions) { PositionSearch(positions) }
+    val matchingPositions = remember(qTrim, positionSearch) { positionSearch.find(qTrim) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,

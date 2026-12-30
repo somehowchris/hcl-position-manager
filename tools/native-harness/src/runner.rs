@@ -1311,9 +1311,7 @@ fn evaluate_captured_step(
         fs::write(&golden_png_path, &encoded_pngs.actual_png)
             .map_err(|err| HarnessError::io(&golden_png_path, err))?;
 
-        let actual_a11y_json = serde_json::to_string_pretty(&obs.a11y)
-            .map_err(|err| HarnessError::json("serializing actual a11y", err))?;
-        let actual_a11y_payload = format!("{actual_a11y_json}\n");
+        let actual_a11y_payload = encode_a11y_tree_pretty_bytes(&obs.a11y);
         let actual_a11y_path = step_dir.join("a11y-actual.json");
         let baseline_a11y_path = step_dir.join("a11y-baseline.json");
         fs::write(&golden_a11y_path, &actual_a11y_payload)
@@ -1323,7 +1321,7 @@ fn evaluate_captured_step(
         fs::write(&baseline_a11y_path, &actual_a11y_payload)
             .map_err(|err| HarnessError::io(&baseline_a11y_path, err))?;
 
-        let a11y_sha256 = bytes_sha256(actual_a11y_payload.as_bytes());
+        let a11y_sha256 = bytes_sha256(&actual_a11y_payload);
         let audit_platform = step.assertions.audit_platform.unwrap_or(ctx.driver_kind);
         let mut audit_cfg = A11yAuditConfig::for_platform(audit_platform);
         audit_cfg.max_layout_shift_px = step.assertions.max_layout_shift_px;
@@ -1353,16 +1351,14 @@ fn evaluate_captured_step(
         let actual_sha256 = bytes_sha256(&encoded_pngs.actual_png);
 
         let actual_a11y_path = step_dir.join("a11y-actual.json");
-        let actual_a11y_json = serde_json::to_string_pretty(&obs.a11y)
-            .map_err(|err| HarnessError::json("serializing actual a11y", err))?;
-        fs::write(&actual_a11y_path, format!("{actual_a11y_json}\n"))
+        let actual_a11y_payload = encode_a11y_tree_pretty_bytes(&obs.a11y);
+        fs::write(&actual_a11y_path, &actual_a11y_payload)
             .map_err(|err| HarnessError::io(&actual_a11y_path, err))?;
 
         let baseline_a11y_rel_artifact = if let Some(ref ba) = baseline_a11y {
             let bp = step_dir.join("a11y-baseline.json");
-            let bjson = serde_json::to_string_pretty(ba)
-                .map_err(|err| HarnessError::json("serializing baseline a11y", err))?;
-            fs::write(&bp, format!("{bjson}\n")).map_err(|err| HarnessError::io(&bp, err))?;
+            let bbytes = encode_a11y_tree_pretty_bytes(ba);
+            fs::write(&bp, &bbytes).map_err(|err| HarnessError::io(&bp, err))?;
             Some(format!("{step_dir_rel}/a11y-baseline.json"))
         } else {
             None
@@ -1609,9 +1605,8 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
     let a11y_rep = diff_and_audit_a11y(base_a11y.as_ref(), &act_a11y, &audit_cfg);
 
     let actual_a11y_path = args.out.join("a11y-actual.json");
-    let a11y_str = serde_json::to_string_pretty(&act_a11y)
-        .map_err(|err| HarnessError::json("serializing actual a11y", err))?;
-    fs::write(&actual_a11y_path, format!("{a11y_str}\n"))
+    let a11y_bytes = encode_a11y_tree_pretty_bytes(&act_a11y);
+    fs::write(&actual_a11y_path, &a11y_bytes)
         .map_err(|err| HarnessError::io(&actual_a11y_path, err))?;
 
     let passed = vdiff.metrics.passed && a11y_rep.passed;
@@ -1803,12 +1798,7 @@ fn load_existing_golden(
     };
 
     let baseline_a11y = match fs::read_to_string(a11y_path) {
-        Ok(raw) => Some(serde_json::from_str(&raw).map_err(|err| {
-            HarnessError::json(
-                format!("parsing golden a11y '{}'", a11y_path.display()),
-                err,
-            )
-        })?),
+        Ok(raw) => Some(parse_a11y_tree_str(&raw, "parsing golden a11y", a11y_path)?),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(HarnessError::io(a11y_path, err)),
     };
@@ -1821,8 +1811,7 @@ fn load_optional_a11y(path: Option<&Path>) -> HarnessResult<Option<A11yTree>> {
         return Ok(None);
     };
     let raw = fs::read_to_string(p).map_err(|err| HarnessError::io(p, err))?;
-    let tree: A11yTree = serde_json::from_str(&raw)
-        .map_err(|err| HarnessError::json(format!("parsing '{}'", p.display()), err))?;
+    let tree = parse_a11y_tree_str(&raw, "parsing", p)?;
     Ok(Some(tree))
 }
 
@@ -1878,6 +1867,630 @@ fn write_stdout(text: &str) -> HarnessResult<()> {
     handle.write_all(text.as_bytes())?;
     handle.flush()?;
     Ok(())
+}
+
+fn encode_a11y_tree_pretty_bytes(tree: &A11yTree) -> Vec<u8> {
+    a11y_fast_json::encode_a11y_tree_pretty(tree)
+}
+
+fn parse_a11y_tree_str(raw: &str, context_prefix: &str, path: &Path) -> HarnessResult<A11yTree> {
+    if let Some(tree) = a11y_fast_json::try_parse_a11y_tree_fast(raw) {
+        return Ok(tree);
+    }
+    serde_json::from_str(raw)
+        .map_err(|err| HarnessError::json(format!("{context_prefix} '{}'", path.display()), err))
+}
+
+/// Zero-DOM SWAR JSON codecs for `A11yTree` pretty serialization and golden loading.
+/// Any escape, non-ASCII text, non-canonical key order, or malformed payload returns `None` on
+/// parse so callers fall back seamlessly to `serde_json` with identical validation errors.
+mod a11y_fast_json {
+    use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
+
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    /// Byte-aligned MSB stop mask for JSON string escaping (`< 0x20`, `'"'`, `'\\'`) or
+    /// non-ASCII (`>= 0x80`). With `u64::from_le_bytes`, `trailing_zeros() >> 3` locates the
+    /// exact first stop lane because no lower lane can borrow.
+    #[inline]
+    const fn swar_ascii_str_mask(w: u64) -> u64 {
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+        let q = w ^ 0x2222_2222_2222_2222;
+        let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & HI;
+        let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & HI;
+        (w & HI) | ctrl | quote | slash
+    }
+
+    #[inline]
+    fn is_plain_ascii_json_str(bytes: &[u8]) -> bool {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        chunks
+            .iter()
+            .all(|&c| swar_ascii_str_mask(u64::from_ne_bytes(c)) == 0)
+            && rem
+                .iter()
+                .all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_json_str_escaped(out: &mut Vec<u8>, s: &str) {
+        let _ = serde_json::to_writer(out, s);
+    }
+
+    #[inline]
+    fn push_json_str(out: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        if is_plain_ascii_json_str(bytes) {
+            out.push(b'"');
+            out.extend_from_slice(bytes);
+            out.push(b'"');
+        } else {
+            push_json_str_escaped(out, s);
+        }
+    }
+
+    #[inline]
+    fn push_opt_str(out: &mut Vec<u8>, opt: Option<&str>) {
+        if let Some(s) = opt {
+            push_json_str(out, s);
+        } else {
+            out.extend_from_slice(b"null");
+        }
+    }
+
+    #[inline]
+    fn push_bool(out: &mut Vec<u8>, val: bool) {
+        out.extend_from_slice(if val { b"true" } else { b"false" });
+    }
+
+    #[inline]
+    fn push_u32(out: &mut Vec<u8>, mut n: u32) {
+        if n < 10 {
+            out.push(b'0'.saturating_add(u8::try_from(n).unwrap_or(0)));
+            return;
+        }
+        let mut buf = [0u8; 10];
+        let mut idx = buf.len();
+        while n > 0 {
+            idx = idx.saturating_sub(1);
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+            }
+            n /= 10;
+        }
+        if let Some(digits) = buf.get(idx..) {
+            out.extend_from_slice(digits);
+        }
+    }
+
+    /// Extracts exact IEEE-754 integer or half-integer values in `0.0..=1_048_575.5` (excluding
+    /// `-0.0`, `NaN`, and `Inf`) using pure bit arithmetic so hot UI coordinates bypass `ryu`.
+    #[inline]
+    fn exact_small_u32_or_half(v: f64) -> Option<(u32, bool)> {
+        let bits = v.to_bits();
+        if bits == 0 {
+            return Some((0, false));
+        }
+        if (bits >> 63) != 0 {
+            return None;
+        }
+        let exp = (bits >> 52) & 0x7ff;
+        if exp == 1022 {
+            return (bits == 0x3fe0_0000_0000_0000).then_some((0, true));
+        }
+        if !(1023..=1042).contains(&exp) {
+            return None;
+        }
+        let shift = 1075u64.saturating_sub(exp);
+        let half_bit = shift.saturating_sub(1);
+        let frac = bits & ((1u64 << 52) - 1);
+        if (frac & ((1u64 << half_bit) - 1)) != 0 {
+            return None;
+        }
+        let half = ((frac >> half_bit) & 1) != 0;
+        let int_part = (1u64 << exp.saturating_sub(1023)) | (frac >> shift);
+        Some((u32::try_from(int_part).ok()?, half))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_f64_slow(out: &mut Vec<u8>, v: f64) {
+        let _ = serde_json::to_writer(out, &v);
+    }
+
+    #[inline]
+    fn push_f64(out: &mut Vec<u8>, v: f64) {
+        if let Some((int_part, half)) = exact_small_u32_or_half(v) {
+            push_u32(out, int_part);
+            out.extend_from_slice(if half { b".5" } else { b".0" });
+        } else {
+            push_f64_slow(out, v);
+        }
+    }
+
+    pub(super) fn encode_a11y_tree_pretty(tree: &A11yTree) -> Vec<u8> {
+        let mut cap = 160usize
+            .saturating_add(tree.snapshot_id.len())
+            .saturating_add(tree.platform.len());
+        for n in &tree.nodes {
+            cap = cap
+                .saturating_add(460)
+                .saturating_add(n.element_token.len())
+                .saturating_add(n.identifier.as_deref().map_or(0, str::len))
+                .saturating_add(n.role.len())
+                .saturating_add(n.label.len())
+                .saturating_add(n.value.as_deref().map_or(0, str::len))
+                .saturating_add(n.parent_token.as_deref().map_or(0, str::len));
+        }
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(b"{\n  \"snapshot_id\": ");
+        push_json_str(&mut out, &tree.snapshot_id);
+        out.extend_from_slice(b",\n  \"platform\": ");
+        push_json_str(&mut out, &tree.platform);
+        out.extend_from_slice(b",\n  \"viewport_width\": ");
+        push_f64(&mut out, tree.viewport_width);
+        out.extend_from_slice(b",\n  \"viewport_height\": ");
+        push_f64(&mut out, tree.viewport_height);
+        if tree.nodes.is_empty() {
+            out.extend_from_slice(b",\n  \"nodes\": []\n}\n");
+            return out;
+        }
+        out.extend_from_slice(b",\n  \"nodes\": [\n");
+        for (idx, n) in tree.nodes.iter().enumerate() {
+            if idx > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    {\n      \"element_token\": ");
+            push_json_str(&mut out, &n.element_token);
+            out.extend_from_slice(b",\n      \"identifier\": ");
+            push_opt_str(&mut out, n.identifier.as_deref());
+            out.extend_from_slice(b",\n      \"role\": ");
+            push_json_str(&mut out, &n.role);
+            out.extend_from_slice(b",\n      \"label\": ");
+            push_json_str(&mut out, &n.label);
+            out.extend_from_slice(b",\n      \"value\": ");
+            push_opt_str(&mut out, n.value.as_deref());
+            out.extend_from_slice(b",\n      \"parent_token\": ");
+            push_opt_str(&mut out, n.parent_token.as_deref());
+            out.extend_from_slice(b",\n      \"depth\": ");
+            push_u32(&mut out, n.depth);
+            out.extend_from_slice(b",\n      \"bounds\": {\n        \"x\": ");
+            push_f64(&mut out, n.bounds.x);
+            out.extend_from_slice(b",\n        \"y\": ");
+            push_f64(&mut out, n.bounds.y);
+            out.extend_from_slice(b",\n        \"width\": ");
+            push_f64(&mut out, n.bounds.width);
+            out.extend_from_slice(b",\n        \"height\": ");
+            push_f64(&mut out, n.bounds.height);
+            out.extend_from_slice(b"\n      },\n      \"state\": {\n        \"enabled\": ");
+            push_bool(&mut out, n.state.enabled);
+            out.extend_from_slice(b",\n        \"focused\": ");
+            push_bool(&mut out, n.state.focused);
+            out.extend_from_slice(b",\n        \"interactive\": ");
+            push_bool(&mut out, n.state.interactive);
+            if let Some(ref c) = n.contrast {
+                out.extend_from_slice(
+                    b"\n      },\n      \"contrast\": {\n        \"foreground_hex\": ",
+                );
+                push_json_str(&mut out, &c.foreground_hex);
+                out.extend_from_slice(b",\n        \"background_hex\": ");
+                push_json_str(&mut out, &c.background_hex);
+                out.extend_from_slice(b",\n        \"is_large_or_non_text\": ");
+                push_bool(&mut out, c.is_large_or_non_text);
+                out.extend_from_slice(b"\n      }\n    }");
+            } else {
+                out.extend_from_slice(b"\n      },\n      \"contrast\": null\n    }");
+            }
+        }
+        out.extend_from_slice(b"\n  ]\n}\n");
+        out
+    }
+
+    struct Cursor<'a> {
+        text: &'a str,
+        bytes: &'a [u8],
+    }
+
+    impl<'a> Cursor<'a> {
+        const fn new(text: &'a str) -> Self {
+            Self {
+                text,
+                bytes: text.as_bytes(),
+            }
+        }
+
+        #[inline]
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            self.bytes.strip_prefix(lit).is_some_and(|rest| {
+                self.bytes = rest;
+                true
+            })
+        }
+
+        #[inline]
+        const fn skip_ws(&mut self) {
+            if let Some((&b'\n', rest)) = self.bytes.split_first() {
+                self.bytes = rest;
+            }
+            while let Some((chunk, rest)) = self.bytes.split_first_chunk::<8>() {
+                if u64::from_ne_bytes(*chunk) != 0x2020_2020_2020_2020 {
+                    break;
+                }
+                self.bytes = rest;
+            }
+            if let Some((chunk, rest)) = self.bytes.split_first_chunk::<4>()
+                && u32::from_ne_bytes(*chunk) == 0x2020_2020
+            {
+                self.bytes = rest;
+            }
+            if let Some((chunk, rest)) = self.bytes.split_first_chunk::<2>()
+                && u16::from_ne_bytes(*chunk) == 0x2020
+            {
+                self.bytes = rest;
+            }
+            while let Some((&b, rest)) = self.bytes.split_first() {
+                if !matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    break;
+                }
+                self.bytes = rest;
+            }
+        }
+
+        #[inline]
+        fn eat_comma(&mut self) -> bool {
+            if !self.eat(b",") {
+                self.skip_ws();
+                if !self.eat(b",") {
+                    return false;
+                }
+            }
+            self.skip_ws();
+            true
+        }
+
+        #[inline]
+        fn field(&mut self, key_colon_space: &[u8]) -> Option<()> {
+            if self.eat(key_colon_space) {
+                return Some(());
+            }
+            let key_only = key_colon_space.strip_suffix(b": ")?;
+            self.eat(key_only).then_some(())?;
+            self.skip_ws();
+            self.eat(b":").then_some(())?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline]
+        fn nf(&mut self, key_colon_space: &[u8]) -> Option<()> {
+            self.eat_comma().then_some(())?;
+            self.field(key_colon_space)
+        }
+
+        #[inline]
+        fn open_obj(&mut self) -> Option<()> {
+            self.eat(b"{").then_some(())?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline]
+        fn close_obj(&mut self) -> Option<()> {
+            self.skip_ws();
+            self.eat(b"}").then_some(())
+        }
+
+        #[inline]
+        fn read_ascii_str(&mut self) -> Option<&'a str> {
+            self.eat(b"\"").then_some(())?;
+            let mut off = 0usize;
+            let end = 'find: {
+                for &c in self.bytes.as_chunks::<8>().0 {
+                    let mask = swar_ascii_str_mask(u64::from_le_bytes(c));
+                    if mask != 0 {
+                        let lane = usize::try_from(mask.trailing_zeros() >> 3).ok()?;
+                        let pos = off.checked_add(lane)?;
+                        (*self.bytes.get(pos)? == b'"').then_some(())?;
+                        break 'find pos;
+                    }
+                    off = off.checked_add(8)?;
+                }
+                for &b in self.bytes.get(off..)? {
+                    if b == b'"' {
+                        break 'find off;
+                    }
+                    if !(0x20..0x80).contains(&b) || b == b'\\' {
+                        return None;
+                    }
+                    off = off.checked_add(1)?;
+                }
+                return None;
+            };
+            let start = self.text.len().saturating_sub(self.bytes.len());
+            let slice = self.text.get(start..start.checked_add(end)?)?;
+            self.bytes = self.bytes.get(end.checked_add(1)?..)?;
+            Some(slice)
+        }
+
+        #[inline]
+        fn read_opt_string(&mut self) -> Result<Option<String>, ()> {
+            if self.eat(b"null") {
+                Ok(None)
+            } else {
+                self.read_ascii_str().map(|s| Some(s.to_owned())).ok_or(())
+            }
+        }
+
+        #[inline]
+        fn read_bool(&mut self) -> Option<bool> {
+            if self.eat(b"true") {
+                Some(true)
+            } else if self.eat(b"false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        fn read_u32(&mut self) -> Option<u32> {
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            let (mut val, mut idx) = (u32::from(first.saturating_sub(b'0')), 1usize);
+            if first == b'0' {
+                let bad = self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                (!bad).then_some(())?;
+            } else {
+                while let Some(&b) = self.bytes.get(idx) {
+                    if !b.is_ascii_digit() {
+                        (!matches!(b, b'.' | b'e' | b'E')).then_some(())?;
+                        break;
+                    }
+                    val = val
+                        .checked_mul(10)?
+                        .checked_add(u32::from(b.saturating_sub(b'0')))?;
+                    idx = idx.checked_add(1)?;
+                }
+            }
+            self.bytes = self.bytes.get(idx..)?;
+            Some(val)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_f64_slow(&mut self) -> Option<f64> {
+            let mut idx = usize::from(self.bytes.first() == Some(&b'-'));
+            let first = *self.bytes.get(idx)?;
+            first.is_ascii_digit().then_some(())?;
+            idx = idx.checked_add(1)?;
+            if first == b'0' {
+                if self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            } else {
+                while self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                    idx = idx.checked_add(1)?;
+                }
+            }
+            if self.bytes.get(idx) == Some(&b'.') {
+                idx = idx.checked_add(1)?;
+                let frac_start = idx;
+                while self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                    idx = idx.checked_add(1)?;
+                }
+                (idx > frac_start).then_some(())?;
+            }
+            if self
+                .bytes
+                .get(idx)
+                .is_some_and(|&b| matches!(b, b'e' | b'E'))
+            {
+                idx = idx.checked_add(1)?;
+                if self
+                    .bytes
+                    .get(idx)
+                    .is_some_and(|&b| matches!(b, b'+' | b'-'))
+                {
+                    idx = idx.checked_add(1)?;
+                }
+                let exp_start = idx;
+                while self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                    idx = idx.checked_add(1)?;
+                }
+                (idx > exp_start).then_some(())?;
+            }
+            let start = self.text.len().saturating_sub(self.bytes.len());
+            let slice = self.text.get(start..start.checked_add(idx)?)?;
+            let val: f64 = slice.parse().ok()?;
+            val.is_finite().then_some(())?;
+            self.bytes = self.bytes.get(idx..)?;
+            Some(val)
+        }
+
+        #[inline]
+        fn read_f64(&mut self) -> Option<f64> {
+            let first = *self.bytes.first()?;
+            if !first.is_ascii_digit() {
+                return self.read_f64_slow();
+            }
+            let (mut val, mut idx) = (u32::from(first.saturating_sub(b'0')), 1usize);
+            if first == b'0' {
+                if self.bytes.get(1).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            } else {
+                while let Some(&b) = self.bytes.get(idx) {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    if idx >= 9 {
+                        return self.read_f64_slow();
+                    }
+                    val = val
+                        .wrapping_mul(10)
+                        .wrapping_add(u32::from(b.saturating_sub(b'0')));
+                    idx = idx.wrapping_add(1);
+                }
+            }
+            match self.bytes.get(idx) {
+                Some(&b'.') => {
+                    let frac = *self.bytes.get(idx.checked_add(1)?)?;
+                    let after = self.bytes.get(idx.checked_add(2)?);
+                    let plain_end =
+                        !after.is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'e' | b'E'));
+                    if plain_end && (frac == b'0' || frac == b'5') {
+                        self.bytes = self.bytes.get(idx.checked_add(2)?..)?;
+                        let base = f64::from(val);
+                        return Some(if frac == b'5' { base + 0.5 } else { base });
+                    }
+                    self.read_f64_slow()
+                }
+                Some(&b'e' | &b'E') => self.read_f64_slow(),
+                _ => {
+                    self.bytes = self.bytes.get(idx..)?;
+                    Some(f64::from(val))
+                }
+            }
+        }
+
+        fn read_node(&mut self) -> Option<A11yNode> {
+            macro_rules! nf_p {
+                ($indent:literal, $key:literal) => {
+                    if !self.eat(concat!(",\n", $indent, "\"", $key, "\": ").as_bytes()) {
+                        self.nf(concat!("\"", $key, "\": ").as_bytes())?;
+                    }
+                };
+            }
+            if !self.eat(b"{\n      \"element_token\": ") {
+                self.open_obj()?;
+                self.field(b"\"element_token\": ")?;
+            }
+            let element_token = self.read_ascii_str()?.to_owned();
+            nf_p!("      ", "identifier");
+            let identifier = self.read_opt_string().ok()?;
+            nf_p!("      ", "role");
+            let role = self.read_ascii_str()?.to_owned();
+            nf_p!("      ", "label");
+            let label = self.read_ascii_str()?.to_owned();
+            nf_p!("      ", "value");
+            let value = self.read_opt_string().ok()?;
+            nf_p!("      ", "parent_token");
+            let parent_token = self.read_opt_string().ok()?;
+            nf_p!("      ", "depth");
+            let depth = self.read_u32()?;
+            if !self.eat(b",\n      \"bounds\": {\n        \"x\": ") {
+                self.nf(b"\"bounds\": ")?;
+                self.open_obj()?;
+                self.field(b"\"x\": ")?;
+            }
+            let x = self.read_f64()?;
+            nf_p!("        ", "y");
+            let y = self.read_f64()?;
+            nf_p!("        ", "width");
+            let width = self.read_f64()?;
+            nf_p!("        ", "height");
+            let height = self.read_f64()?;
+            if !self.eat(b"\n      },\n      \"state\": {\n        \"enabled\": ") {
+                self.close_obj()?;
+                self.nf(b"\"state\": ")?;
+                self.open_obj()?;
+                self.field(b"\"enabled\": ")?;
+            }
+            let enabled = self.read_bool()?;
+            nf_p!("        ", "focused");
+            let focused = self.read_bool()?;
+            nf_p!("        ", "interactive");
+            let interactive = self.read_bool()?;
+            if !self.eat(b"\n      },\n      \"contrast\": ") {
+                self.close_obj()?;
+                self.nf(b"\"contrast\": ")?;
+            }
+            let contrast = if self.eat(b"null") {
+                None
+            } else {
+                if !self.eat(b"{\n        \"foreground_hex\": ") {
+                    self.open_obj()?;
+                    self.field(b"\"foreground_hex\": ")?;
+                }
+                let foreground_hex = self.read_ascii_str()?.to_owned();
+                nf_p!("        ", "background_hex");
+                let background_hex = self.read_ascii_str()?.to_owned();
+                nf_p!("        ", "is_large_or_non_text");
+                let is_large_or_non_text = self.read_bool()?;
+                if !self.eat(b"\n      }") {
+                    self.close_obj()?;
+                }
+                Some(ContrastSample {
+                    foreground_hex,
+                    background_hex,
+                    is_large_or_non_text,
+                })
+            };
+            if !self.eat(b"\n    }") {
+                self.close_obj()?;
+            }
+            Some(A11yNode {
+                element_token,
+                identifier,
+                role,
+                label,
+                value,
+                parent_token,
+                depth,
+                bounds: A11yRect::new(x, y, width, height),
+                state: A11yState {
+                    enabled,
+                    focused,
+                    interactive,
+                },
+                contrast,
+            })
+        }
+    }
+
+    pub(super) fn try_parse_a11y_tree_fast(raw: &str) -> Option<A11yTree> {
+        let mut c = Cursor::new(raw);
+        c.skip_ws();
+        c.open_obj()?;
+        c.field(b"\"snapshot_id\": ")?;
+        let snapshot_id = c.read_ascii_str()?.to_owned();
+        c.nf(b"\"platform\": ")?;
+        let platform = c.read_ascii_str()?.to_owned();
+        c.nf(b"\"viewport_width\": ")?;
+        let viewport_width = c.read_f64()?;
+        c.nf(b"\"viewport_height\": ")?;
+        let viewport_height = c.read_f64()?;
+        c.nf(b"\"nodes\": ")?;
+        c.eat(b"[").then_some(())?;
+        c.skip_ws();
+        let nodes = if c.eat(b"]") {
+            Vec::new()
+        } else {
+            let mut v = Vec::with_capacity(raw.len() / 500);
+            loop {
+                v.push(c.read_node()?);
+                if !c.eat_comma() {
+                    c.eat(b"]").then_some(())?;
+                    break;
+                }
+            }
+            v
+        };
+        c.close_obj()?;
+        c.skip_ws();
+        c.bytes.is_empty().then_some(A11yTree {
+            snapshot_id,
+            platform,
+            viewport_width,
+            viewport_height,
+            nodes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2474,5 +3087,164 @@ mod tests {
             ),
         }
         assert!(err_peak.load(Ordering::Relaxed) <= workers);
+    }
+
+    #[test]
+    fn a11y_tree_fast_codecs_match_serde_across_floats_escapes_and_fallbacks() {
+        use std::path::Path;
+
+        use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
+
+        let path = Path::new("a11y.json");
+
+        // 1. Empty tree byte-for-byte encode + fast parse parity
+        let empty = A11yTree {
+            snapshot_id: "s00000001".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            viewport_width: 0.0,
+            viewport_height: 0.5,
+            nodes: Vec::new(),
+        };
+        let expected_empty = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&empty).expect("serde empty")
+        );
+        assert_eq!(
+            super::encode_a11y_tree_pretty_bytes(&empty),
+            expected_empty.as_bytes()
+        );
+        let parsed_empty = super::a11y_fast_json::try_parse_a11y_tree_fast(&expected_empty)
+            .expect("fast parse empty");
+        assert_eq!(parsed_empty, empty);
+
+        // 2. Diverse floats across exact integer/half-integer fast path and ryu/parse fallback
+        let tricky_floats = [
+            0.0_f64,
+            0.5,
+            1.0,
+            1.5,
+            1440.0,
+            1440.5,
+            -0.0,
+            -12.75,
+            0.125,
+            1_048_575.0,
+            1_048_575.5,
+            1_048_576.0,
+            1.0e12,
+        ];
+        let mut nodes = Vec::with_capacity(tricky_floats.len());
+        for (i, &val) in tricky_floats.iter().enumerate() {
+            let idx = u32::try_from(i).unwrap_or(0);
+            nodes.push(A11yNode {
+                element_token: format!("s00000001:{}", idx + 1),
+                identifier: (i % 2 == 0).then(|| format!("id-{i}")),
+                role: "button".to_owned(),
+                label: format!("Node {i}"),
+                value: (i % 3 == 0).then(|| format!("v={i}")),
+                parent_token: (i > 0).then(|| "s00000001:1".to_owned()),
+                depth: idx,
+                bounds: A11yRect::new(val, val + 0.25, 320.0, 44.5),
+                state: A11yState {
+                    enabled: i % 2 == 0,
+                    focused: i % 3 == 1,
+                    interactive: i % 2 == 1,
+                },
+                contrast: (i % 2 == 0).then(|| ContrastSample {
+                    foreground_hex: "#ffffff".to_owned(),
+                    background_hex: "#000000".to_owned(),
+                    is_large_or_non_text: i % 4 == 0,
+                }),
+            });
+        }
+        let rich = A11yTree {
+            snapshot_id: "s00000002".to_owned(),
+            platform: "macos-desktop".to_owned(),
+            viewport_width: 1440.0,
+            viewport_height: 900.5,
+            nodes,
+        };
+        let expected_rich = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&rich).expect("serde rich")
+        );
+        assert_eq!(
+            super::encode_a11y_tree_pretty_bytes(&rich),
+            expected_rich.as_bytes()
+        );
+        let fast_rich = super::a11y_fast_json::try_parse_a11y_tree_fast(&expected_rich)
+            .expect("fast parse rich");
+        assert_eq!(fast_rich, rich);
+        // Verify -0.0 sign bit matches serde_json bit-for-bit.
+        let serde_rich: A11yTree = serde_json::from_str(&expected_rich).expect("serde parse rich");
+        for (a, b) in fast_rich.nodes.iter().zip(&serde_rich.nodes) {
+            assert_eq!(a.bounds.x.to_bits(), b.bounds.x.to_bits());
+            assert_eq!(a.bounds.y.to_bits(), b.bounds.y.to_bits());
+        }
+        // Compact JSON stays on fast path too.
+        let compact_rich = serde_json::to_string(&rich).expect("serde compact rich");
+        assert_eq!(
+            super::a11y_fast_json::try_parse_a11y_tree_fast(&compact_rich),
+            Some(rich)
+        );
+
+        // 3. Control chars + quotes + backslashes + multibyte UTF-8 encode & fallback parse parity
+        let mut tricky = String::new();
+        for code in 0u8..=127u8 {
+            tricky.push(char::from(code));
+        }
+        if let Some(ch) = char::from_u32(0x00E9) {
+            tricky.push(ch);
+        }
+        if let Some(ch) = char::from_u32(0x1F980) {
+            tricky.push(ch);
+        }
+        let escaped_tree = A11yTree {
+            snapshot_id: tricky.clone(),
+            platform: "quote\"slash\\nl\n".to_owned(),
+            viewport_width: 100.0,
+            viewport_height: 200.0,
+            nodes: vec![A11yNode {
+                element_token: "s1:1".to_owned(),
+                identifier: Some(tricky.clone()),
+                role: "heading".to_owned(),
+                label: tricky,
+                value: None,
+                parent_token: None,
+                depth: 0,
+                bounds: A11yRect::new(0.0, 0.0, 10.0, 10.0),
+                state: A11yState::default(),
+                contrast: None,
+            }],
+        };
+        let expected_escaped = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&escaped_tree).expect("serde escaped")
+        );
+        assert_eq!(
+            super::encode_a11y_tree_pretty_bytes(&escaped_tree),
+            expected_escaped.as_bytes()
+        );
+        assert!(super::a11y_fast_json::try_parse_a11y_tree_fast(&expected_escaped).is_none());
+        let parsed_escaped =
+            super::parse_a11y_tree_str(&expected_escaped, "parsing", path).expect("fallback parse");
+        assert_eq!(parsed_escaped, escaped_tree);
+
+        // 4. Reordered keys fall back cleanly; malformed payloads fail closed
+        let reordered = r#"{"nodes":[],"viewport_height":10.0,"viewport_width":20.0,"platform":"p","snapshot_id":"s"}"#;
+        assert!(super::a11y_fast_json::try_parse_a11y_tree_fast(reordered).is_none());
+        let parsed_reordered =
+            super::parse_a11y_tree_str(reordered, "parsing", path).expect("reordered fallback");
+        assert_eq!(parsed_reordered.snapshot_id, "s");
+
+        for broken in [
+            format!("{expected_empty} trailing"),
+            expected_empty.replace("0.5", "00.5"),
+            expected_empty.replace("0.5", "1."),
+            expected_empty.replace("0.5", "1e400"),
+            "{invalid".to_owned(),
+        ] {
+            assert!(super::parse_a11y_tree_str(&broken, "parsing", path).is_err());
+        }
     }
 }

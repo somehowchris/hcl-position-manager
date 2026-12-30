@@ -313,6 +313,9 @@ impl<'de> Deserialize<'de> for OptionalStr<'de> {
 
 /// Parses a single JSON-RPC request body without materializing the outer JSON object map.
 fn parse_request(body: &[u8]) -> Result<(Value, NodeMethod, Value), Refused> {
+    if let Some(res) = gateway_fast_json::try_parse_request_fast(body) {
+        return res;
+    }
     let envelope: RpcEnvelope<'_> = match serde_json::from_slice(body) {
         Ok(envelope) => envelope,
         Err(error) if error.is_data() => {
@@ -393,12 +396,549 @@ fn raw_transaction(params: &Value) -> Option<Bytes> {
 
 /// A JSON-RPC error answer.
 fn error_reply(id: &Value, code: i64, message: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message },
-    }))
-    .unwrap_or_default()
+    gateway_fast_json::encode_error_reply(id, code, message)
+}
+
+/// Zero-DOM SWAR JSON codecs for loopback JSON-RPC request parsing and error reply encoding.
+/// Any escape, non-ASCII text, float/scientific number, deeply nested value, non-object root, or
+/// syntax error returns `None` on parse so `parse_request` falls back seamlessly to `serde_json`
+/// with identical `-32700` / `-32600` / `-32601` semantics.
+mod gateway_fast_json {
+    use serde_json::{Map, Number, Value};
+
+    use super::{INVALID_REQUEST, METHOD_NOT_FOUND, NodeMethod, Refused};
+
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    #[inline]
+    const fn swar_ascii_str_mask(w: u64) -> u64 {
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+        let q = w ^ 0x2222_2222_2222_2222;
+        let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & HI;
+        let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & HI;
+        (w & HI) | ctrl | quote | slash
+    }
+
+    #[inline]
+    fn is_plain_ascii_json_str(bytes: &[u8]) -> bool {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        chunks
+            .iter()
+            .all(|&c| swar_ascii_str_mask(u64::from_ne_bytes(c)) == 0)
+            && rem
+                .iter()
+                .all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_json_str_escaped(out: &mut Vec<u8>, s: &str) {
+        let _ = serde_json::to_writer(out, s);
+    }
+
+    #[inline]
+    fn push_json_str(out: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        if is_plain_ascii_json_str(bytes) {
+            out.push(b'"');
+            out.extend_from_slice(bytes);
+            out.push(b'"');
+        } else {
+            push_json_str_escaped(out, s);
+        }
+    }
+
+    #[inline]
+    fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+        if n < 10 {
+            out.push(b'0'.saturating_add(u8::try_from(n).unwrap_or(0)));
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut idx = buf.len();
+        while n > 0 {
+            idx = idx.saturating_sub(1);
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+            }
+            n /= 10;
+        }
+        if let Some(digits) = buf.get(idx..) {
+            out.extend_from_slice(digits);
+        }
+    }
+
+    #[inline]
+    fn push_i64(out: &mut Vec<u8>, n: i64) {
+        if n < 0 {
+            out.push(b'-');
+        }
+        push_u64(out, n.unsigned_abs());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_value_slow(out: &mut Vec<u8>, val: &Value) {
+        let _ = serde_json::to_writer(out, val);
+    }
+
+    /// Directly encodes `{"error":{"code":...,"message":...},"id":...,"jsonrpc":"2.0"}`
+    /// matching `serde_json::to_vec(&serde_json::json!(...))` byte-for-byte with one allocation.
+    pub(super) fn encode_error_reply(id: &Value, code: i64, message: &str) -> Vec<u8> {
+        let id_hint = match id {
+            Value::String(s) => s.len().saturating_add(2),
+            Value::Number(_) => 20,
+            Value::Null | Value::Bool(_) => 5,
+            Value::Array(_) | Value::Object(_) => 32,
+        };
+        let mut out = Vec::with_capacity(
+            64usize
+                .saturating_add(message.len())
+                .saturating_add(id_hint),
+        );
+        out.extend_from_slice(b"{\"error\":{\"code\":");
+        push_i64(&mut out, code);
+        out.extend_from_slice(b",\"message\":");
+        push_json_str(&mut out, message);
+        out.extend_from_slice(b"},\"id\":");
+        match id {
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    push_u64(&mut out, u);
+                } else if let Some(i) = n.as_i64() {
+                    push_i64(&mut out, i);
+                } else {
+                    push_value_slow(&mut out, id);
+                }
+            }
+            Value::String(s) => push_json_str(&mut out, s),
+            Value::Array(_) | Value::Object(_) => push_value_slow(&mut out, id),
+        }
+        out.extend_from_slice(b",\"jsonrpc\":\"2.0\"}");
+        out
+    }
+
+    struct Cursor<'a> {
+        text: &'a str,
+        bytes: &'a [u8],
+    }
+
+    impl<'a> Cursor<'a> {
+        const fn new(text: &'a str) -> Self {
+            Self {
+                text,
+                bytes: text.as_bytes(),
+            }
+        }
+
+        #[inline]
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            self.bytes.strip_prefix(lit).is_some_and(|rest| {
+                self.bytes = rest;
+                true
+            })
+        }
+
+        #[inline]
+        const fn skip_ws(&mut self) {
+            while let Some((&b, rest)) = self.bytes.split_first() {
+                if !matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    break;
+                }
+                self.bytes = rest;
+            }
+        }
+
+        #[inline]
+        fn eat_colon(&mut self) -> Option<()> {
+            if self.eat(b":") {
+                if self
+                    .bytes
+                    .first()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+                {
+                    self.skip_ws();
+                }
+                return Some(());
+            }
+            self.skip_ws();
+            self.eat(b":").then_some(())?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline]
+        fn eat_comma(&mut self) -> bool {
+            if !self.eat(b",") {
+                self.skip_ws();
+                if !self.eat(b",") {
+                    return false;
+                }
+            }
+            if self
+                .bytes
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            {
+                self.skip_ws();
+            }
+            true
+        }
+
+        #[inline]
+        fn read_ascii_str(&mut self) -> Option<&'a str> {
+            self.eat(b"\"").then_some(())?;
+            let mut off = 0usize;
+            let end = 'find: {
+                for &c in self.bytes.as_chunks::<8>().0 {
+                    let mask = swar_ascii_str_mask(u64::from_le_bytes(c));
+                    if mask != 0 {
+                        let lane = usize::try_from(mask.trailing_zeros() >> 3).ok()?;
+                        let pos = off.wrapping_add(lane);
+                        (*self.bytes.get(pos)? == b'"').then_some(())?;
+                        break 'find pos;
+                    }
+                    off = off.wrapping_add(8);
+                }
+                for &b in self.bytes.get(off..)? {
+                    if b == b'"' {
+                        break 'find off;
+                    }
+                    if !(0x20..0x80).contains(&b) || b == b'\\' {
+                        return None;
+                    }
+                    off = off.wrapping_add(1);
+                }
+                return None;
+            };
+            let start = self.text.len().saturating_sub(self.bytes.len());
+            let slice = self.text.get(start..start.wrapping_add(end))?;
+            self.bytes = self.bytes.get(end.wrapping_add(1)..)?;
+            Some(slice)
+        }
+
+        #[inline]
+        fn read_int_number(&mut self) -> Option<Number> {
+            let neg = self.eat(b"-");
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            if neg && first == b'0' {
+                return None;
+            }
+            let (mut val, mut idx) = (u64::from(first.saturating_sub(b'0')), 1usize);
+            if first == b'0' {
+                let bad = self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                (!bad).then_some(())?;
+            } else {
+                while let Some(&b) = self.bytes.get(idx) {
+                    if !b.is_ascii_digit() {
+                        (!matches!(b, b'.' | b'e' | b'E')).then_some(())?;
+                        break;
+                    }
+                    val = val
+                        .checked_mul(10)?
+                        .checked_add(u64::from(b.saturating_sub(b'0')))?;
+                    idx = idx.wrapping_add(1);
+                }
+            }
+            let num = if neg {
+                let signed = if val == i64::MIN.unsigned_abs() {
+                    i64::MIN
+                } else {
+                    i64::try_from(val).ok()?.checked_neg()?
+                };
+                Number::from(signed)
+            } else {
+                Number::from(val)
+            };
+            self.bytes = self.bytes.get(idx..)?;
+            Some(num)
+        }
+
+        #[inline]
+        fn read_scalar_value(&mut self) -> Option<Value> {
+            match *self.bytes.first()? {
+                b'"' => Some(Value::String(self.read_ascii_str()?.to_owned())),
+                b'n' => self.eat(b"null").then_some(Value::Null),
+                b't' => self.eat(b"true").then_some(Value::Bool(true)),
+                b'f' => self.eat(b"false").then_some(Value::Bool(false)),
+                b'-' | b'0'..=b'9' => Some(Value::Number(self.read_int_number()?)),
+                _ => None,
+            }
+        }
+
+        #[inline]
+        fn skip_scalar_value(&mut self) -> Option<()> {
+            match *self.bytes.first()? {
+                b'"' => self.read_ascii_str().map(|_| ()),
+                b'n' => self.eat(b"null").then_some(()),
+                b't' => self.eat(b"true").then_some(()),
+                b'f' => self.eat(b"false").then_some(()),
+                b'-' | b'0'..=b'9' => self.read_int_number().map(|_| ()),
+                _ => None,
+            }
+        }
+
+        #[inline]
+        fn read_flat_object(&mut self) -> Option<Value> {
+            self.eat(b"{").then_some(())?;
+            if self
+                .bytes
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            {
+                self.skip_ws();
+            }
+            let mut map = Map::new();
+            if self.eat(b"}") {
+                return Some(Value::Object(map));
+            }
+            loop {
+                let key = self.read_ascii_str()?.to_owned();
+                self.eat_colon()?;
+                let val = if self.bytes.first() == Some(&b'[') {
+                    self.read_flat_scalar_array()?
+                } else {
+                    self.read_scalar_value()?
+                };
+                map.insert(key, val);
+                if !self.eat_comma() {
+                    self.eat(b"}").then_some(())?;
+                    return Some(Value::Object(map));
+                }
+            }
+        }
+
+        #[inline]
+        fn read_flat_scalar_array(&mut self) -> Option<Value> {
+            if self.eat(b"[]") {
+                return Some(Value::Array(Vec::new()));
+            }
+            self.eat(b"[").then_some(())?;
+            self.skip_ws();
+            if self.eat(b"]") {
+                return Some(Value::Array(Vec::new()));
+            }
+            let mut items = Vec::with_capacity(4);
+            loop {
+                items.push(self.read_scalar_value()?);
+                if !self.eat_comma() {
+                    self.eat(b"]").then_some(())?;
+                    return Some(Value::Array(items));
+                }
+            }
+        }
+
+        #[inline]
+        fn read_param_elem(&mut self) -> Option<Value> {
+            match *self.bytes.first()? {
+                b'"' => Some(Value::String(self.read_ascii_str()?.to_owned())),
+                b'{' => self.read_flat_object(),
+                b'[' => self.read_flat_scalar_array(),
+                _ => self.read_scalar_value(),
+            }
+        }
+
+        #[inline]
+        fn read_params_value(&mut self) -> Option<Value> {
+            match *self.bytes.first()? {
+                b'[' => {
+                    if self.eat(b"[]") {
+                        return Some(Value::Array(Vec::new()));
+                    }
+                    self.eat(b"[").then_some(())?;
+                    if self
+                        .bytes
+                        .first()
+                        .is_some_and(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+                    {
+                        self.skip_ws();
+                    }
+                    if self.eat(b"]") {
+                        return Some(Value::Array(Vec::new()));
+                    }
+                    let e0 = self.read_param_elem()?;
+                    if !self.eat_comma() {
+                        self.eat(b"]").then_some(())?;
+                        return Some(Value::Array(vec![e0]));
+                    }
+                    let e1 = self.read_param_elem()?;
+                    if !self.eat_comma() {
+                        self.eat(b"]").then_some(())?;
+                        return Some(Value::Array(vec![e0, e1]));
+                    }
+                    let e2 = self.read_param_elem()?;
+                    if !self.eat_comma() {
+                        self.eat(b"]").then_some(())?;
+                        return Some(Value::Array(vec![e0, e1, e2]));
+                    }
+                    let mut items = Vec::with_capacity(6);
+                    items.push(e0);
+                    items.push(e1);
+                    items.push(e2);
+                    loop {
+                        items.push(self.read_param_elem()?);
+                        if !self.eat_comma() {
+                            self.eat(b"]").then_some(())?;
+                            return Some(Value::Array(items));
+                        }
+                    }
+                }
+                b'{' => self.read_flat_object(),
+                _ => self.read_scalar_value(),
+            }
+        }
+    }
+
+    /// Length-dispatched O(1) lookup for the closed ADR-003 C8 handed-out method set,
+    /// avoiding `NodeMethod::ALL`'s 18-entry linear scan on every request.
+    #[inline]
+    pub(super) fn match_handed_out_method(name: &str) -> Option<NodeMethod> {
+        match name.len() {
+            8 if name == "eth_call" => Some(NodeMethod::Call),
+            11 => match name {
+                "eth_chainId" => Some(NodeMethod::ChainId),
+                "eth_getCode" => Some(NodeMethod::GetCode),
+                "eth_getLogs" => Some(NodeMethod::GetLogs),
+                _ => None,
+            },
+            14 if name == "eth_getBalance" => Some(NodeMethod::GetBalance),
+            15 if name == "eth_blockNumber" => Some(NodeMethod::BlockNumber),
+            16 if name == "eth_getStorageAt" => Some(NodeMethod::GetStorageAt),
+            18 => match name {
+                "web3_clientVersion" => Some(NodeMethod::ClientVersion),
+                "eth_getBlockByHash" => Some(NodeMethod::GetBlockByHash),
+                _ => None,
+            },
+            20 if name == "eth_getBlockByNumber" => Some(NodeMethod::GetBlockByNumber),
+            22 if name == "eth_sendRawTransaction" => Some(NodeMethod::SendRawTransaction),
+            23 if name == "eth_getTransactionCount" => Some(NodeMethod::GetTransactionCount),
+            24 => match name {
+                "eth_getTransactionByHash" => Some(NodeMethod::GetTransactionByHash),
+                "eth_maxPriorityFeePerGas" => Some(NodeMethod::MaxPriorityFeePerGas),
+                _ => None,
+            },
+            25 if name == "eth_getTransactionReceipt" => Some(NodeMethod::GetTransactionReceipt),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn finish_request(
+        id: Value,
+        method: Option<&str>,
+        params: Option<Value>,
+    ) -> Result<(Value, NodeMethod, Value), Refused> {
+        let Some(name) = method else {
+            return Err((
+                id,
+                INVALID_REQUEST,
+                String::from("the request names no method"),
+            ));
+        };
+        let Some(parsed_method) = match_handed_out_method(name) else {
+            return Err((
+                id,
+                METHOD_NOT_FOUND,
+                format!(
+                    "`{name}` is not served to clients of a fork-proof harness (ADR-003 C8: reads and signed sends only)"
+                ),
+            ));
+        };
+        Ok((
+            id,
+            parsed_method,
+            params.unwrap_or_else(|| Value::Array(Vec::new())),
+        ))
+    }
+
+    pub(super) fn try_parse_request_fast(
+        body: &[u8],
+    ) -> Option<Result<(Value, NodeMethod, Value), Refused>> {
+        let text = std::str::from_utf8(body).ok()?;
+        let mut c = Cursor::new(text);
+
+        // Fast path 1: compact canonical `{"jsonrpc":"2.0","id":...,"method":"...","params":...}`
+        if c.eat(b"{\"jsonrpc\":\"2.0\",\"id\":") {
+            let id = c.read_scalar_value()?;
+            if c.eat(b",\"method\":") {
+                let name = c.read_ascii_str()?;
+                let params = if c.eat(b",\"params\":") {
+                    let p = c.read_params_value()?;
+                    c.eat(b"}").then_some(())?;
+                    Some(p)
+                } else if c.eat(b"}") {
+                    None
+                } else {
+                    return None;
+                };
+                return c
+                    .bytes
+                    .is_empty()
+                    .then(|| finish_request(id, Some(name), params));
+            }
+            return None;
+        }
+
+        // Fast path 2: alloy-json-rpc wire order `{"jsonrpc":"2.0","method":"...","params":...,"id":...}`
+        if c.eat(b"{\"jsonrpc\":\"2.0\",\"method\":") {
+            let name = c.read_ascii_str()?;
+            let params = if c.eat(b",\"params\":") {
+                Some(c.read_params_value()?)
+            } else {
+                None
+            };
+            if c.eat(b",\"id\":") {
+                let id = c.read_scalar_value()?;
+                c.eat(b"}").then_some(())?;
+                return c
+                    .bytes
+                    .is_empty()
+                    .then(|| finish_request(id, Some(name), params));
+            }
+            return None;
+        }
+
+        c.skip_ws();
+        c.eat(b"{").then_some(())?;
+        c.skip_ws();
+
+        let mut id = Value::Null;
+        let mut method: Option<&str> = None;
+        let mut params: Option<Value> = None;
+
+        if !c.eat(b"}") {
+            loop {
+                let key = c.read_ascii_str()?;
+                c.eat_colon()?;
+                match key {
+                    "jsonrpc" => {
+                        if !c.eat(b"\"2.0\"") {
+                            c.skip_scalar_value()?;
+                        }
+                    }
+                    "id" => id = c.read_scalar_value()?,
+                    "method" => method = Some(c.read_ascii_str()?),
+                    "params" => params = Some(c.read_params_value()?),
+                    _ => c.skip_scalar_value()?,
+                }
+                if !c.eat_comma() {
+                    c.eat(b"}").then_some(())?;
+                    break;
+                }
+            }
+        }
+        c.skip_ws();
+        c.bytes
+            .is_empty()
+            .then(|| finish_request(id, method, params))
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +1111,151 @@ mod tests {
             let err = parse_request(body.as_bytes()).expect_err("disallowed method refused");
             assert_eq!(err.0, Value::from(99), "id preserved for {method}");
             assert_eq!(err.1, METHOD_NOT_FOUND, "{method} yields -32601");
+        }
+    }
+
+    #[test]
+    fn fast_method_dispatch_matches_node_method_handed_out_exhaustively() {
+        for method in NodeMethod::ALL {
+            assert_eq!(
+                gateway_fast_json::match_handed_out_method(method.name()),
+                NodeMethod::handed_out(method.name()),
+                "fast dispatch must match NodeMethod::handed_out for {}",
+                method.name()
+            );
+        }
+        for unknown in ["", "eth_sign", "eth_accounts", "eth_sendTransaction"] {
+            assert_eq!(
+                gateway_fast_json::match_handed_out_method(unknown),
+                None,
+                "unknown method `{unknown}` must return None"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_error_reply_matches_serde_json_byte_for_byte_across_edge_cases() {
+        let mut tricky = String::new();
+        for code in 0u8..=127u8 {
+            tricky.push(char::from(code));
+        }
+        if let Some(ch) = char::from_u32(0x00E9) {
+            tricky.push(ch);
+        }
+        if let Some(ch) = char::from_u32(0x1F980) {
+            tricky.push(ch);
+        }
+
+        let ids = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::from(0u64),
+            Value::from(42u64),
+            Value::from(u64::MAX),
+            Value::from(-1i64),
+            Value::from(i64::MIN),
+            Value::from(1.5f64),
+            Value::from("req-1"),
+            Value::from(tricky.clone()),
+            serde_json::json!([1, "a"]),
+            serde_json::json!({"k": "v"}),
+        ];
+        let codes = [0i64, -32_700, -32_600, -32_601, i64::MIN, i64::MAX];
+        let messages = ["", "plain ascii message", tricky.as_str()];
+
+        for id in &ids {
+            for &code in &codes {
+                for &msg in &messages {
+                    let expected = serde_json::to_vec(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": msg },
+                    }))
+                    .expect("reference error_reply");
+                    let actual = error_reply(id, code, msg);
+                    assert_eq!(
+                        actual, expected,
+                        "error_reply mismatch for id={id:?}, code={code}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_request_parser_matches_serde_across_wire_orders_params_and_boundary_ints() {
+        let cases: &[(&[u8], Value, NodeMethod, Value)] = &[
+            (
+                br#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#,
+                Value::from(1u64),
+                NodeMethod::ChainId,
+                serde_json::json!([]),
+            ),
+            (
+                br#"{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x01","data":"0x02"},"latest"],"id":"c1"}"#,
+                Value::from("c1"),
+                NodeMethod::Call,
+                serde_json::json!([{"to": "0x01", "data": "0x02"}, "latest"]),
+            ),
+            (
+                br#"{"jsonrpc":"2.0","method":"eth_blockNumber","id":0}"#,
+                Value::from(0u64),
+                NodeMethod::BlockNumber,
+                serde_json::json!([]),
+            ),
+            (
+                br#"{"jsonrpc":"2.0","id":-9223372036854775808,"method":"eth_getStorageAt","params":["0x1","0x2","latest"]}"#,
+                Value::from(i64::MIN),
+                NodeMethod::GetStorageAt,
+                serde_json::json!(["0x1", "0x2", "latest"]),
+            ),
+            (
+                br#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"eth_getLogs","params":[{"topics":["0xaa","0xbb"],"fromBlock":"0x1"}]}"#,
+                Value::from(u64::MAX),
+                NodeMethod::GetLogs,
+                serde_json::json!([{"topics": ["0xaa", "0xbb"], "fromBlock": "0x1"}]),
+            ),
+            (
+                br#" { "params" : [ "0x1" , "latest" ] , "method" : "eth_getBalance" , "id" : null , "jsonrpc" : "2.0" } "#,
+                Value::Null,
+                NodeMethod::GetBalance,
+                serde_json::json!(["0x1", "latest"]),
+            ),
+        ];
+
+        for (raw, exp_id, exp_method, exp_params) in cases {
+            let fast = gateway_fast_json::try_parse_request_fast(raw)
+                .expect("case must take fast path")
+                .expect("case must parse Ok");
+            assert_eq!(&fast.0, exp_id, "id mismatch on fast path");
+            assert_eq!(fast.1, *exp_method, "method mismatch on fast path");
+            assert_eq!(&fast.2, exp_params, "params mismatch on fast path");
+        }
+
+        // Negative zero, float ids, and overflowing integers fall back seamlessly to serde_json.
+        for fallback in [
+            br#"{"jsonrpc":"2.0","id":-0,"method":"eth_chainId","params":[]}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1.5,"method":"eth_chainId","params":[]}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[{"nested":{"a":1}}]}"#,
+        ] {
+            assert!(
+                gateway_fast_json::try_parse_request_fast(fallback).is_none(),
+                "edge case must fall back to serde_json"
+            );
+            assert!(
+                parse_request(fallback).is_ok(),
+                "serde fallback must parse valid request"
+            );
+        }
+
+        // Leading-zero integers and trailing commas fail closed as -32700 parse errors.
+        for bad in [
+            br#"{"jsonrpc":"2.0","id":01,"method":"eth_chainId","params":[]}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":["0x1",]}"#,
+        ] {
+            let err = parse_request(bad).expect_err("malformed JSON must be refused");
+            assert_eq!(err.1, PARSE_ERROR, "malformed JSON must return -32700");
         }
     }
 }

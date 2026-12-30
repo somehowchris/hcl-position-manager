@@ -6,6 +6,8 @@
 //! new earmarks and the spends of one receipt together. Every write repeats safely: writing the
 //! same record or state again changes nothing, which makes recovery idempotent (§8.1).
 
+mod transactions;
+
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,12 +20,10 @@ use hpm_execution_ir::model::{
     EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
     PendingState, ReleaseReason, RunState, SpendDestination, StateOp, StateSnapshot,
 };
-use redb::{
-    Database, DatabaseError, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable,
-    TableHandle as _, WriteTransaction,
-};
+use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
+use self::transactions::Database;
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -34,6 +34,7 @@ use super::codec::{
     holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key, pending_key,
     reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
+use super::recover::FinalityChecks;
 use super::tables::{
     ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARK_BLOCK_KEY_LEN, EARMARKS,
     IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
@@ -81,6 +82,7 @@ pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 pub struct StateStore {
     db: Database,
     earmark_types_checked: AtomicBool,
+    pub(super) finality_checks: FinalityChecks,
 }
 
 impl StateStore {
@@ -97,15 +99,20 @@ impl StateStore {
     /// holds tables but no version (reported as version 0: another program's redb file), and
     /// [`StateError::Storage`] or [`StateError::Corrupt`] when it cannot be read.
     pub fn open(path: &Path) -> Result<Self, StateError> {
-        let db = Database::create(path).map_err(|error| match error {
+        let db = redb::Database::create(path).map_err(|error| match error {
             DatabaseError::DatabaseAlreadyOpen => StateError::Locked {
                 path: path.to_path_buf(),
             },
             other => other.into(),
         })?;
+        Self::open_database(db)
+    }
+
+    fn initialize(db: Database) -> Result<Self, StateError> {
         let store = Self {
             db,
             earmark_types_checked: AtomicBool::new(false),
+            finality_checks: FinalityChecks::default(),
         };
         let fast_open_ready = store.read(|txn| {
             let existing_tables: BTreeSet<String> = txn
@@ -566,7 +573,7 @@ impl StateStore {
         holder: Address,
         addr: &ResourceAddress,
     ) -> Result<(), StateError> {
-        self.write(|txn| drop_binding(txn, chain, holder, addr))
+        self.write(|txn| drop_binding(txn, chain, holder, addr, |_, _| {}))
     }
 
     /// Reserves the exact earmark amounts a run consumes, when it starts (§8.4).
@@ -680,6 +687,12 @@ impl StateStore {
             for group in
                 ops.chunk_by(|a, b| core::mem::discriminant(a) == core::mem::discriminant(b))
             {
+                if let [StateOp::Forget { resource }, rest @ ..] = group
+                    && !rest.is_empty()
+                {
+                    forget_batch(txn, &scope, resource, rest)?;
+                    continue;
+                }
                 // Short runs avoid building a lookup and rereading the selected rows.
                 if group.len() >= 4 {
                     let applied = match group.first() {
@@ -703,28 +716,6 @@ impl StateStore {
             }
             Ok(())
         })
-    }
-
-    /// Runs `f` in one write transaction committed with `Durability::Immediate`; on error the
-    /// transaction is dropped, so nothing it wrote is kept.
-    pub(super) fn write<T>(
-        &self,
-        f: impl FnOnce(&WriteTransaction) -> Result<T, StateError>,
-    ) -> Result<T, StateError> {
-        let mut txn = self.db.begin_write()?;
-        txn.set_durability(Durability::Immediate)?;
-        let value = f(&txn)?;
-        txn.commit()?;
-        Ok(value)
-    }
-
-    /// Runs `f` in one read transaction.
-    pub(super) fn read<T>(
-        &self,
-        f: impl FnOnce(&ReadTransaction) -> Result<T, StateError>,
-    ) -> Result<T, StateError> {
-        let txn = self.db.begin_read()?;
-        f(&txn)
     }
 }
 
@@ -1791,6 +1782,7 @@ fn drop_binding(
     chain: Chain,
     holder: Address,
     addr: &ResourceAddress,
+    mut visit: impl FnMut(&PendingKind, ExecutableId),
 ) -> Result<(), StateError> {
     {
         let pending = txn.open_table(PENDING)?;
@@ -1804,7 +1796,10 @@ fn drop_binding(
             let Some(row) = get_row::<_, PendingRow>(&pending, &pk)? else {
                 continue;
             };
-            if in_flight(&row.record.state) && may_touch(&row.record.kind, addr) {
+            if !in_flight(&row.record.state) {
+                continue;
+            }
+            if may_touch(&row.record.kind, addr) {
                 return Err(StateError::BindingInFlight {
                     chain,
                     holder,
@@ -1812,8 +1807,62 @@ fn drop_binding(
                     executable: row.record.executable,
                 });
             }
+            visit(&row.record.kind, row.record.executable);
         }
     }
+    remove_binding(txn, chain, holder, addr)
+}
+
+/// Forget only changes bindings and their secondary index. During the first
+/// scan remember the earliest later conflict, breaking ties by chain and
+/// pending index order. Defer reporting it until that exact removal so
+/// corrupt rows and earlier operations still fail in their original order.
+fn forget_batch(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    first: &ResourceAddress,
+    rest: &[StateOp],
+) -> Result<(), StateError> {
+    let mut blocked_at = rest.len();
+    let mut blocker = None;
+    for chain in scope.chains() {
+        drop_binding(txn, chain, scope.holder, first, |kind, executable| {
+            if let Some(index) = rest.iter().take(blocked_at).position(
+                |op| matches!(op, StateOp::Forget {resource} if may_touch(kind, resource)),
+            ) {
+                blocked_at = index;
+                blocker = Some((chain, executable));
+            }
+        })?;
+    }
+    for (index, op) in rest.iter().enumerate() {
+        let StateOp::Forget { resource } = op else {
+            continue;
+        };
+        for chain in scope.chains() {
+            if index == blocked_at
+                && let Some((blocked_chain, executable)) = blocker
+                && chain == blocked_chain
+            {
+                return Err(StateError::BindingInFlight {
+                    chain,
+                    holder: scope.holder,
+                    address: resource.to_string(),
+                    executable,
+                });
+            }
+            remove_binding(txn, chain, scope.holder, resource)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_binding(
+    txn: &WriteTransaction,
+    chain: Chain,
+    holder: Address,
+    addr: &ResourceAddress,
+) -> Result<(), StateError> {
     let key = binding_key(chain, holder, addr);
     if let Some(removed) = txn.open_table(BINDINGS)?.remove(key.as_slice())? {
         let binding: BindingRecord = decode_row(removed.value())?;
@@ -1891,13 +1940,36 @@ fn settle_earmarks(
         }
         earmarks.put_row(&EarmarkRow::new(holder, None, created), None)?;
     }
-    for (key, spend) in &receipt.outcome.spends {
-        if !receipt.owns(spend) {
+    let mut spends = receipt.outcome.spends.iter().peekable();
+    while let Some((key, first)) = spends.next() {
+        if !receipt.owns(first) {
             return Err(invalid(RecordRefusal::SpendNotOwned));
         }
         let mut row = holder_earmark(&earmarks.primary, holder, key)?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
-        row.record = spent(row.record, spend.clone())?;
+        let mut spend = first;
+        let mut staged = false;
+        loop {
+            if let Err(error) = debit(&mut row.record, spend) {
+                // A failed debit leaves the valid prefix intact. Its write can
+                // fail first, even though the transaction will roll back.
+                if staged {
+                    earmarks.put_row(&row, prev_reserved)?;
+                }
+                return Err(error);
+            }
+            row.record = normalized(row.record)?;
+            // Flush before a foreign spend or a different lookup. A misfiled
+            // row writes to its embedded key, so it must also be reloaded.
+            let Some((_, next)) = spends.next_if(|(other, next)| {
+                other == key && row.record.key == *key && receipt.owns(next)
+            }) else {
+                break;
+            };
+            check_earmark(&row.record)?;
+            staged = true;
+            spend = next;
+        }
         earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
@@ -2051,10 +2123,9 @@ fn reserve(
     normalized(record)
 }
 
-/// `record` after `spend`, taken first from the spending run's reservation, then from what
-/// remains. An unsettled earmark is not spent: its receipt is not yet `settle_confirmations`
-/// deep (§8.4).
-fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord, StateError> {
+/// Debit the run's reservation first, then the remainder (§8.4). Validate before
+/// mutating so a refused debit leaves any earlier spends available to write.
+fn debit(record: &mut EarmarkRecord, spend: &EarmarkSpend) -> Result<(), StateError> {
     if record.state == EarmarkState::Unsettled {
         return Err(StateError::EarmarkUnsettled(record.key));
     }
@@ -2064,7 +2135,7 @@ fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord
         _ => 0,
     };
     let from_reservation = own.min(wanted);
-    let available = own.saturating_add(remaining(&record)?);
+    let available = own.saturating_add(remaining(record)?);
     if wanted > available {
         return Err(StateError::EarmarkOvercommitted {
             key: record.key,
@@ -2077,8 +2148,8 @@ fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord
     {
         *held = held.saturating_sub(from_reservation);
     }
-    record.spent.push(spend);
-    normalized(record)
+    record.spent.push(spend.clone());
+    Ok(())
 }
 
 /// `record` after a state-only `spend` of what remains, leaving every reservation as it is: a
@@ -2160,7 +2231,7 @@ fn apply_op(
         StateOp::Unmanage { resource, .. } => unmanage(txn, scope, resource),
         StateOp::Forget { resource } => scope
             .chains()
-            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource)),
+            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource, |_, _| {})),
         StateOp::ResplitEarmarks { policy, from, to } => {
             let target = resplit_target(policies, policy, *from, *to)?;
             let mut earmarks = EarmarkTables::open(txn)?;
@@ -2284,8 +2355,9 @@ fn released_sources<'a>(
 /// a source removal cannot overlap: the latter requires the policy to still be desired.
 /// The first release drains the unreserved remainder, so duplicates have no work left.
 ///
-/// `false` means nothing was written. Replay in operation order on invalid input or
-/// inconsistent rows so a later failure cannot mask an earlier one.
+/// On a policy refusal, batch only the preceding valid releases. Any earlier
+/// storage or conservation error takes precedence. Returning `false` still means
+/// nothing was written and the caller should replay in operation order.
 fn try_release_batch(
     txn: &WriteTransaction,
     scope: &OpScope<'_>,
@@ -2293,12 +2365,18 @@ fn try_release_batch(
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
     let mut targets = BTreeMap::new();
+    let mut result = Ok(true);
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
         };
-        let Ok(released) = released_sources(policy, reason, policies) else {
-            return Ok(false);
+        let released = match released_sources(policy, reason, policies) {
+            Ok(released) => released,
+            Err(_) if targets.len() < 4 => return Ok(false),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
         };
         let index = targets.len();
         targets.entry((policy.as_str(), released)).or_insert(index);
@@ -2323,7 +2401,7 @@ fn try_release_batch(
         let left = remaining(&row.record)?;
         release_row(&mut earmarks, scope, row, left)?;
     }
-    Ok(true)
+    result
 }
 
 /// Collect primary keys for disjoint targets, in scan order within each target.

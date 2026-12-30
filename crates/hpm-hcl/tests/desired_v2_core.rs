@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_primitives::U256;
 use hpm_domain::{DiagCode, DiagnosticEnvelope, FileId, SourceFile};
@@ -17,8 +19,19 @@ use hpm_hcl::{
     ParseOutput, check_block_tree, compile_any, compile_any_str, compile_str, parse_source,
 };
 use hpm_registry::ContractRegistry;
-use proptest::prelude::{ProptestConfig, TestCaseError, prop_assert, prop_assert_eq, proptest};
+use proptest::prelude::{ProptestConfig, Strategy};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use sha2::{Digest, Sha256};
+
+const MAX_TEST_WORKERS: usize = 14;
+
+fn test_worker_count(items: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, MAX_TEST_WORKERS)
+        .min(items.max(1))
+}
 
 // ============================================================================
 // Helpers
@@ -862,56 +875,160 @@ fn block_count(nodes: &[Node]) -> usize {
         .sum()
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
-    /// A tree built from the grammar tables parses back to the same kinds at every level and
-    /// passes the block-tree check; an unknown block added anywhere is exactly one `E1001`, and a
-    /// missing label on a labelled top-level block exactly one `E1209`.
-    #[test]
-    fn generated_trees_resolve_and_check_cleanly(
-        choices in proptest::collection::vec(proptest::num::u8::ANY, 1..96),
-        provider in proptest::bool::ANY,
-    ) {
-        let file = if provider { FileKind::Provider } else { FileKind::Strategy };
-        let mut nodes = generate(file, &choices);
-        let text = render_all(&nodes);
-        let parsed = parse(&text).map_err(TestCaseError::fail)?;
-        prop_assert!(parsed.diagnostics.diagnostics.is_empty(), "parse: {text}");
-        let tops: Vec<&BlockNode> = parsed
-            .arena
-            .top_blocks
-            .iter()
-            .filter_map(|&id| parsed.arena.get_block(id))
-            .collect();
-        prop_assert_eq!(tops.len(), nodes.len());
-        for (block, node) in tops.iter().zip(&nodes) {
-            prop_assert!(same_kinds(&parsed.arena, block, node), "kinds differ: {text}");
-        }
-        let diagnostics = tree_diagnostics(&text, file).map_err(TestCaseError::fail)?;
-        prop_assert!(diagnostics.diagnostics.is_empty(), "{:?}\n{text}", diagnostics.diagnostics);
-
-        let mut injected_nodes = nodes.clone();
-        let mut at = usize::from(choices.last().copied().unwrap_or(0)) % block_count(&nodes);
-        if let Some(parent) = nth_block(&mut injected_nodes, &mut at) {
-            parent.children.push(Node {
-                kind: BlockKind::Unknown(hpm_domain::Sym(0)),
-                labels: Vec::new(),
-                children: Vec::new(),
-            });
-        }
-        let injected = render_all(&injected_nodes);
-        let diagnostics = tree_diagnostics(&injected, file).map_err(TestCaseError::fail)?;
-        prop_assert_eq!(codes(&diagnostics), vec![DiagCode::E1001], "{}", injected);
-
-        if let Some(first) = nodes.first_mut()
-            && first.labels.pop().is_some()
-        {
-            let unlabelled = render_all(&nodes);
-            let diagnostics = tree_diagnostics(&unlabelled, file).map_err(TestCaseError::fail)?;
-            prop_assert_eq!(codes(&diagnostics), vec![DiagCode::E1209], "{}", unlabelled);
+fn check_generated_tree_case(choices: &[u8], file: FileKind) -> Result<(), String> {
+    let mut nodes = generate(file, choices);
+    let text = render_all(&nodes);
+    let parsed = parse(&text)?;
+    if !parsed.diagnostics.diagnostics.is_empty() {
+        return Err(format!("parse: {text}"));
+    }
+    let tops: Vec<&BlockNode> = parsed
+        .arena
+        .top_blocks
+        .iter()
+        .filter_map(|&id| parsed.arena.get_block(id))
+        .collect();
+    if tops.len() != nodes.len() {
+        return Err(format!("tops len {} != {}", tops.len(), nodes.len()));
+    }
+    for (block, node) in tops.iter().zip(&nodes) {
+        if !same_kinds(&parsed.arena, block, node) {
+            return Err(format!("kinds differ: {text}"));
         }
     }
+    let diagnostics = tree_diagnostics(&text, file)?;
+    if !diagnostics.diagnostics.is_empty() {
+        return Err(format!("{:?}\n{text}", diagnostics.diagnostics));
+    }
+
+    let mut injected_nodes = nodes.clone();
+    let mut at = usize::from(choices.last().copied().unwrap_or(0)) % block_count(&nodes);
+    if let Some(parent) = nth_block(&mut injected_nodes, &mut at) {
+        parent.children.push(Node {
+            kind: BlockKind::Unknown(hpm_domain::Sym(0)),
+            labels: Vec::new(),
+            children: Vec::new(),
+        });
+    }
+    let injected = render_all(&injected_nodes);
+    let diagnostics = tree_diagnostics(&injected, file)?;
+    let got_codes = codes(&diagnostics);
+    if got_codes != [DiagCode::E1001] {
+        return Err(format!("expected [E1001], got {got_codes:?}\n{injected}"));
+    }
+
+    if let Some(first) = nodes.first_mut()
+        && first.labels.pop().is_some()
+    {
+        let unlabelled = render_all(&nodes);
+        let diagnostics = tree_diagnostics(&unlabelled, file)?;
+        let got_codes = codes(&diagnostics);
+        if got_codes != [DiagCode::E1209] {
+            return Err(format!("expected [E1209], got {got_codes:?}\n{unlabelled}"));
+        }
+    }
+    Ok(())
+}
+
+/// A tree built from the grammar tables parses back to the same kinds at every level and
+/// passes the block-tree check; an unknown block added anywhere is exactly one `E1001`, and a
+/// missing label on a labelled top-level block exactly one `E1209`.
+#[test]
+fn generated_trees_resolve_and_check_cleanly() {
+    let cases = 256u32;
+    let strategy = (
+        proptest::collection::vec(proptest::num::u8::ANY, 1..96),
+        proptest::bool::ANY,
+    );
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let mut trees = Vec::with_capacity(usize::try_from(cases).unwrap_or(0));
+    let mut values = Vec::with_capacity(usize::try_from(cases).unwrap_or(0));
+    for _ in 0..cases {
+        let tree = strategy
+            .new_tree(&mut runner)
+            .expect("proptest strategy must generate input");
+        values.push(tree.current());
+        trees.push(tree);
+    }
+
+    let workers = test_worker_count(values.len()).min(4);
+    let next_idx = AtomicUsize::new(0);
+    let failures: Vec<(usize, String)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((choices, provider)) = values.get(idx) else {
+                        break;
+                    };
+                    let file = if *provider {
+                        FileKind::Provider
+                    } else {
+                        FileKind::Strategy
+                    };
+                    if let Err(err) = check_generated_tree_case(choices, file) {
+                        local.push((idx, err));
+                    }
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::new();
+        for handle in handles {
+            merged.extend(handle.join().expect("proptest worker panicked"));
+        }
+        merged
+    });
+
+    let mut shrunk_failure: Option<String> = None;
+    if let Some((case_idx, mut err)) = failures.into_iter().min_by_key(|(idx, _)| *idx) {
+        if let Some(tree) = trees.get_mut(case_idx) {
+            let mut best = tree.current();
+            let max_shrink = runner.config().max_shrink_iters();
+            let mut iters = 0u32;
+            if tree.simplify() {
+                while iters < max_shrink {
+                    iters = iters.saturating_add(1);
+                    let cand = tree.current();
+                    let file = if cand.1 {
+                        FileKind::Provider
+                    } else {
+                        FileKind::Strategy
+                    };
+                    match check_generated_tree_case(&cand.0, file) {
+                        Err(shrunk) => {
+                            best = cand;
+                            err = shrunk;
+                            if !tree.simplify() {
+                                break;
+                            }
+                        }
+                        Ok(()) => {
+                            if !tree.complicate() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            shrunk_failure = Some(format!(
+                "proptest case #{case_idx} failed on {best:?}: {err}"
+            ));
+        } else {
+            shrunk_failure = Some(format!("proptest case #{case_idx} failed: {err}"));
+        }
+    }
+    assert!(
+        shrunk_failure.is_none(),
+        "{}",
+        shrunk_failure.unwrap_or_default()
+    );
 }
 
 // ============================================================================
@@ -1581,6 +1698,24 @@ fn repo_options(root: &Path) -> Result<CompileOptions, String> {
     })
 }
 
+fn shared_repo_context() -> &'static Result<(ContractRegistry, CompileOptions), String> {
+    static CTX: OnceLock<Result<(ContractRegistry, CompileOptions), String>> = OnceLock::new();
+    CTX.get_or_init(|| {
+        let root = repo_root();
+        std::thread::scope(|s| {
+            let reg_handle = s.spawn(|| {
+                ContractRegistry::load_from_dir(&root.join("contracts"))
+                    .map_err(|err| format!("registry: {err}"))
+            });
+            let opts = repo_options(&root)?;
+            let reg = reg_handle
+                .join()
+                .map_err(|_| "registry load thread panicked".to_owned())??;
+            Ok((reg, opts))
+        })
+    })
+}
+
 /// The program ids of examples 01 to 03, compiled at the base of this PR (`bd2691a`, before
 /// schema dispatch) with [`repo_options`] and a repo-relative path. A schema 1.x example compiles
 /// through [`compile_any`] to the very program it compiled to before.
@@ -1602,30 +1737,85 @@ const EXAMPLE_PROGRAM_IDS: [(&str, &str); 3] = [
 #[test]
 fn every_schema_1_example_compiles_through_compile_any_as_before() {
     let root = repo_root();
-    let registry = ContractRegistry::load_from_dir(&root.join("contracts")).expect("registry");
-    let options = repo_options(&root).expect("repo_options");
-    let mut examples: Vec<String> = std::fs::read_dir(root.join("examples"))
-        .expect("examples")
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "hcl"))
-        .filter_map(|path| Some(format!("examples/{}", path.file_name()?.to_str()?)))
-        .collect();
-    examples.sort();
-    let mut pinned = 0_usize;
-    for rel in examples {
-        let text = std::fs::read_to_string(root.join(&rel)).expect("read example");
-        let file = SourceFile::new(FileId(0), rel.as_str(), text).expect("index");
-        let outcome = compile_any(&file, Some(&registry), &options);
-        assert!(
-            !outcome.diagnostics.has_errors(),
-            "{rel}: {:?}",
-            outcome.diagnostics.diagnostics
-        );
-        let program_id = match outcome.file {
-            Some(CompiledFile::V1(program)) => Some(program.program_id.to_string()),
-            Some(CompiledFile::V2(_)) | None => None,
+    // Overlap reading & line-indexing all 14 example files with loading ContractRegistry + repo_options.
+    let ((registry, options), sources) = std::thread::scope(|s| {
+        let ctx_handle = s.spawn(shared_repo_context);
+        let mut paths: Vec<(String, PathBuf, u64)> = std::fs::read_dir(root.join("examples"))
+            .expect("examples")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "hcl"))
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+                Some((format!("examples/{name}"), path, size))
+            })
+            .collect();
+        // Schedule largest examples first (LPT) so the heaviest file starts immediately at index 0.
+        paths.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let loaded: Vec<(String, SourceFile)> = paths
+            .into_iter()
+            .map(|(rel, path, _)| {
+                let text = std::fs::read_to_string(&path).expect("read example");
+                let file = SourceFile::new(FileId(0), rel.as_str(), text).expect("index");
+                (rel, file)
+            })
+            .collect();
+        let ctx = ctx_handle
+            .join()
+            .expect("shared_repo_context panicked")
+            .as_ref()
+            .expect("shared_repo_context load failed");
+        (ctx, loaded)
+    });
+
+    let compile_one =
+        |(rel, file): &(String, SourceFile)| -> Result<(String, Option<String>), String> {
+            let outcome = compile_any(file, Some(registry), options);
+            if outcome.diagnostics.has_errors() {
+                return Err(format!("{rel}: {:?}", outcome.diagnostics.diagnostics));
+            }
+            let program_id = match outcome.file {
+                Some(CompiledFile::V1(program)) => Some(program.program_id.to_string()),
+                Some(CompiledFile::V2(_)) | None => None,
+            };
+            Ok((rel.clone(), program_id))
         };
+
+    // Run the heaviest example (index 0) directly on the calling thread while workers drain 1..N.
+    let next_idx = AtomicUsize::new(1);
+    let results: Vec<Result<(String, Option<String>), String>> = std::thread::scope(|s| {
+        let extra_workers = test_worker_count(sources.len().saturating_sub(1)).min(8);
+        let mut handles = Vec::with_capacity(extra_workers);
+        for _ in 0..extra_workers {
+            let next = &next_idx;
+            let srcs = &sources;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = srcs.get(idx) else {
+                        break;
+                    };
+                    local.push(compile_one(item));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(sources.len());
+        if let Some(heaviest) = sources.first() {
+            merged.push(compile_one(heaviest));
+        }
+        for handle in handles {
+            merged.extend(handle.join().expect("example compile worker panicked"));
+        }
+        merged
+    });
+
+    assert_eq!(results.len(), sources.len());
+    let mut pinned = 0_usize;
+    for res in results {
+        let (rel, program_id) = res.expect("example compilation failed");
         assert!(program_id.is_some(), "{rel} is schema 1.x");
         if let Some((_, expected)) = EXAMPLE_PROGRAM_IDS.iter().find(|(name, _)| *name == rel) {
             assert_eq!(
@@ -1721,38 +1911,65 @@ fn the_design_fences_have_clean_block_trees() {
         "design.md holds a strategy and four provider fences, found {}",
         fences.len()
     );
-    let mut strategies = 0_usize;
-    for (line, body) in &fences {
-        let body = events_as_strings(body);
-        let is_full_strategy = body.contains("schema_version");
-        let is_strategy_fragment =
-            body.trim_start().starts_with("position ") || body.trim_start().starts_with("policy ");
-        let file = if is_full_strategy || is_strategy_fragment {
-            FileKind::Strategy
-        } else {
-            FileKind::Provider
-        };
-        let diagnostics = tree_diagnostics(&body, file).expect("tree_diagnostics");
-        assert!(
-            diagnostics.diagnostics.is_empty(),
-            "design.md:{line} as {file:?}: {:?}",
-            diagnostics.diagnostics
-        );
-        if is_full_strategy {
-            strategies = strategies.saturating_add(1);
-            // The markdown fence uses a placeholder `sha256:…` ellipsis and has no mounted
-            // provider registry, so full compilation reports only module-resolution diagnostics
-            // rather than any syntax, block-tree, account, or mandate error.
-            let found = codes(&compile(&body).diagnostics);
-            assert!(
-                !found.is_empty()
-                    && found
-                        .iter()
-                        .all(|c| matches!(c, DiagCode::E8001 | DiagCode::E3004 | DiagCode::E2100)),
-                "design.md:{line}: unexpected diagnostics: {found:?}"
+    let workers = test_worker_count(fences.len()).min(3);
+    let next_idx = AtomicUsize::new(0);
+    let strategies: usize = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| -> Result<usize, String> {
+                let mut local_strategies = 0_usize;
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((line, body)) = fences.get(idx) else {
+                        break;
+                    };
+                    let body = events_as_strings(body);
+                    let is_full_strategy = body.contains("schema_version");
+                    let is_strategy_fragment = body.trim_start().starts_with("position ")
+                        || body.trim_start().starts_with("policy ");
+                    let file = if is_full_strategy || is_strategy_fragment {
+                        FileKind::Strategy
+                    } else {
+                        FileKind::Provider
+                    };
+                    let diagnostics = tree_diagnostics(&body, file)?;
+                    if !diagnostics.diagnostics.is_empty() {
+                        return Err(format!(
+                            "design.md:{line} as {file:?}: {:?}",
+                            diagnostics.diagnostics
+                        ));
+                    }
+                    if is_full_strategy {
+                        local_strategies = local_strategies.saturating_add(1);
+                        // The markdown fence uses a placeholder `sha256:…` ellipsis and has no mounted
+                        // provider registry, so full compilation reports only module-resolution diagnostics
+                        // rather than any syntax, block-tree, account, or mandate error.
+                        let found = codes(&compile(&body).diagnostics);
+                        if found.is_empty()
+                            || !found.iter().all(|c| {
+                                matches!(c, DiagCode::E8001 | DiagCode::E3004 | DiagCode::E2100)
+                            })
+                        {
+                            return Err(format!(
+                                "design.md:{line}: unexpected diagnostics: {found:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok(local_strategies)
+            }));
+        }
+        let mut total = 0_usize;
+        for handle in handles {
+            total = total.saturating_add(
+                handle
+                    .join()
+                    .expect("design fence worker panicked")
+                    .expect("design fence check failed"),
             );
         }
-    }
+        total
+    });
     assert!(strategies >= 1, "design.md holds a strategy fence");
 }
 
@@ -1815,12 +2032,23 @@ fn example_01_aave_supply_compiles_with_real_provider_and_checks_manifest_versio
     use hpm_execution_ir::model::{AttrName, AttrValue};
 
     let root = repo_root();
-    let registry = ContractRegistry::load_from_dir(&root.join("contracts")).expect("registry");
-    let options = repo_options(&root).expect("repo_options");
+    let (registry, options) = shared_repo_context()
+        .as_ref()
+        .expect("shared_repo_context load failed");
     let fixture_path = root.join("crates/hpm-hcl/tests/fixtures/v2/01-aave-supply.hcl");
     let text = std::fs::read_to_string(&fixture_path).expect("read 01-aave-supply.hcl");
-    let file = SourceFile::new(FileId(0), "01-aave-supply.hcl", text.as_str()).expect("source");
-    let outcome = compile_any(&file, Some(&registry), &options);
+    let bad_version = text.replace("  version = \"2.0.0\"", "  version = \"1.0.0\"");
+    let (outcome, bad_outcome) = std::thread::scope(|s| {
+        let bad_handle = s.spawn(|| {
+            let bad_file =
+                SourceFile::new(FileId(0), "01-aave-supply.hcl", bad_version).expect("source");
+            compile_any(&bad_file, Some(registry), options)
+        });
+        let file = SourceFile::new(FileId(0), "01-aave-supply.hcl", text.as_str()).expect("source");
+        let ok_outcome = compile_any(&file, Some(registry), options);
+        let bad_outcome = bad_handle.join().expect("bad version compile panicked");
+        (ok_outcome, bad_outcome)
+    });
     assert!(
         !outcome.diagnostics.has_errors(),
         "01-aave-supply.hcl must compile cleanly: {:?}",
@@ -1865,9 +2093,6 @@ fn example_01_aave_supply_compiles_with_real_provider_and_checks_manifest_versio
     );
 
     // Mismatched module version triggers E2106.
-    let bad_version = text.replace("  version = \"2.0.0\"", "  version = \"1.0.0\"");
-    let bad_file = SourceFile::new(FileId(0), "01-aave-supply.hcl", bad_version).expect("source");
-    let bad_outcome = compile_any(&bad_file, Some(&registry), &options);
     assert_eq!(
         count(&bad_outcome.diagnostics, DiagCode::E2106),
         1,
