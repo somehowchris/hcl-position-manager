@@ -270,3 +270,69 @@ test("replanning invalidates prior simulation handoff, simulates the active plan
   await expect(page.getByTestId("module-v2-badge-provider_erc4626")).toBeVisible();
   await expect(page.getByTestId("insert-module-provider_erc4626")).toBeDisabled();
 });
+
+test("Score worker requests a fresh legacy graph after a versioned analysis and reuses it on deltas", async ({ page }) => {
+  // Isolate one worker from the editor and observe the real WASM calls at its module boundary.
+  await page.route("**/score", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+  await page.goto("/score");
+  await page.route("**/wasm/hpm_wasm.js", (route) => route.fulfill({
+    contentType: "application/javascript",
+    body: `
+      export { default, init_catalog_bytes } from "./hpm_wasm.js?original";
+      import { analyze_incremental as analyze } from "./hpm_wasm.js?original";
+      export function analyze_incremental(source, cursor, clientVersion, ...rest) {
+        self.postMessage({ clientVersion });
+        return analyze(source, cursor, clientVersion, ...rest);
+      }
+    `,
+  }));
+
+  const runWorker = () => page.evaluate(async (source) => {
+    const worker = new Worker("/wasm/hcl-worker.js", { type: "module" });
+    type Analysis = { doc_version?: number; graph?: unknown; version: number };
+    const versions: number[] = [];
+    function analyze(version: number, client_doc_version?: number) {
+      return new Promise<Analysis>((resolve, reject) => {
+        worker.onerror = (event) => reject(new Error(event.message));
+        worker.onmessage = ({ data }) => {
+          if ("clientVersion" in data) versions.push(data.clientVersion);
+          else if (data.ok) resolve(data.data);
+          else reject(new Error(data.error));
+        };
+        const payload = client_doc_version === undefined
+          ? { source, version }
+          : { source, version, client_doc_version };
+        worker.postMessage({ id: version, type: "analyze", payload });
+      });
+    }
+    try {
+      const full = await analyze(1, 0);
+      const second = await analyze(2, full.doc_version ?? 0);
+      const legacy = await analyze(3);
+      const repeated = await analyze(4);
+      return { versions, full, second, legacy, repeated };
+    } finally {
+      worker.terminate();
+    }
+  }, DRAFT);
+
+  const { versions, full, second, legacy, repeated } = await runWorker();
+  expect(full.doc_version).toBeGreaterThan(0);
+  expect(full.graph).toBeDefined();
+  expect(versions).toEqual([0, full.doc_version, 0, full.doc_version]);
+  expect(second).toMatchObject({ version: 2, unchanged: true });
+  expect(second).not.toHaveProperty("graph");
+  expect(legacy).toMatchObject({ graph: full.graph, version: 3 });
+  expect(repeated).toMatchObject({ graph: full.graph, version: 4 });
+
+  // Older binaries expose only analyze(req_json), which always supplies the full body.
+  await page.route("**/wasm/hpm_wasm.js", (route) => route.fulfill({
+    contentType: "application/javascript",
+    body: `export { default, init_catalog_bytes, analyze } from "./hpm_wasm.js?original";`,
+  }));
+  const older = await runWorker();
+  expect(older.full.graph).toEqual(full.graph);
+  expect(older.full).not.toHaveProperty("doc_version");
+  expect(older.second).toMatchObject({ graph: full.graph, version: 2 });
+  expect(older.repeated).toMatchObject({ graph: full.graph, version: 4 });
+});
