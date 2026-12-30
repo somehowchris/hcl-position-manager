@@ -1286,7 +1286,11 @@ fn serialize_conflicting_resource_writes(
 
     let mut mutated = TopologyChange::Unchanged;
 
-    for (_key, mut list) in writers {
+    // Each completed lane totally orders its writers by the same verified rank.
+    // Later lanes only add edges, so any two writers still tagged with the
+    // same lane already have a path. Replacing a tag can only lose a shortcut.
+    let mut ordered_lane = Vec::new();
+    for (lane, mut list) in writers.into_values().enumerate() {
         if list.len() < 2 {
             continue;
         }
@@ -1308,6 +1312,12 @@ fn serialize_conflicting_resource_writes(
                 // writers carry strictly distinct ranks (`prev_rank < next_rank`). Every existing
                 // and newly added edge strictly increases `topo_rank`, keeping `topo_rank` a valid
                 // strict topological order across the whole loop (with `usize::MAX` fallback).
+                if let Some(&old) = ordered_lane.get(prev_i)
+                    && old != usize::MAX
+                    && ordered_lane.get(next_i) == Some(&old)
+                {
+                    continue;
+                }
                 let has_reverse = prev_rank >= next_rank
                     && scratch.has_path_bidir(out_adj, in_adj, next_i, prev_i);
                 if !has_reverse
@@ -1328,6 +1338,22 @@ fn serialize_conflicting_resource_writes(
                         preds.push(prev_i);
                     }
                     mutated = TopologyChange::Mutated;
+                }
+            }
+        }
+        // Two writers cannot certify a transitive path. Ignore malformed
+        // lanes too: unranked entries sort last and always use the fallback.
+        if list.len() > 2
+            && let Some(last) = list.last()
+            && let Ok(i) = usize::try_from(last.0)
+            && topo_rank.get(i).is_some_and(|&rank| rank != usize::MAX)
+        {
+            ordered_lane.resize(topo_rank.len(), usize::MAX);
+            for idx in list {
+                if let Ok(i) = usize::try_from(idx.0)
+                    && let Some(slot) = ordered_lane.get_mut(i)
+                {
+                    *slot = lane;
                 }
             }
         }
