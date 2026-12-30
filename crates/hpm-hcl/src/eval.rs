@@ -947,6 +947,7 @@ struct MapCacheInner {
 #[derive(Debug, Default)]
 pub(crate) struct ConstMapIndexCache {
     inner: RefCell<Option<MapCacheInner>>,
+    sweep: RefCell<Option<Box<CachedSweep>>>,
 }
 
 impl ConstMapIndexCache {
@@ -955,6 +956,7 @@ impl ConstMapIndexCache {
     pub(crate) const fn new() -> Self {
         Self {
             inner: RefCell::new(None),
+            sweep: RefCell::new(None),
         }
     }
 
@@ -968,6 +970,9 @@ impl ConstMapIndexCache {
 
     /// Invalidates all cached map indices (defensive hook on environment overwrite).
     pub(crate) fn clear(&self) {
+        if let Ok(mut sweep) = self.sweep.try_borrow_mut() {
+            *sweep = None;
+        }
         if let Ok(mut guard) = self.inner.try_borrow_mut()
             && let Some(inner) = guard.as_mut()
         {
@@ -2392,6 +2397,33 @@ fn eval_traversal_owned<'a>(
         .iter()
         .map(|&step| projection_key(arena, step, scope, diagnostics))
         .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+    if !path.is_empty()
+        && let ExprKind::FuncCall {
+            ns: None,
+            name,
+            args,
+            ..
+        } = root_node.kind
+        && arena.resolve(name) == Some("plan_compound_sweep")
+    {
+        // Projection keys are evaluated before the root. Charge the call
+        // itself here, just as eval_expr_in_scope would.
+        if !charge_eval_step(scope, root_node.span, diagnostics) {
+            return None;
+        }
+        return eval_builtin_plan_compound_sweep(
+            arena,
+            arena.expr_list(args),
+            root_node.span,
+            scope,
+            diagnostics,
+            Some(SweepProjection {
+                path: &path,
+                keys: &projection,
+                span,
+            }),
+        );
+    }
 
     if path.is_empty()
         && let Some(value) = project_row_map(arena, root_node.kind, &projection, span, scope)
@@ -3327,7 +3359,7 @@ fn eval_func_call(
             eval_builtin_optimal_compound_cadence(arena, arg_ids, span, scope, diagnostics)
         }
         "plan_compound_sweep" => {
-            eval_builtin_plan_compound_sweep(arena, arg_ids, span, scope, diagnostics)
+            eval_builtin_plan_compound_sweep(arena, arg_ids, span, scope, diagnostics, None)
         }
         other => {
             emit_unknown_builtin_diag(other, name_span, diagnostics);
@@ -8763,6 +8795,44 @@ fn extract_leg_uint_or_bps(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SweepKey {
+    legs: (usize, usize),
+    reward_pool: U256,
+    marginal_gas: U256,
+    max_fee_drag_bps: U256,
+    max_recipients: usize,
+    mode: CompoundSweepMode,
+    denom_asset: Option<AssetId>,
+}
+
+#[derive(Debug)]
+struct CachedSweep {
+    key: SweepKey,
+    value: ConstValue,
+}
+
+#[derive(Clone, Copy)]
+struct SweepProjection<'a> {
+    path: &'a [&'a str],
+    keys: &'a [Key<'a>],
+    span: SourceSpan,
+}
+
+impl SweepProjection<'_> {
+    fn apply(self, value: &ConstValue, diagnostics: &mut DiagnosticEnvelope) -> Option<TypedValue> {
+        let found = walk_fields_and_projection(
+            BoundValue::Const(value),
+            self.path,
+            self.keys,
+            self.span,
+            BindingOrigin::Uncached,
+            diagnostics,
+        )?;
+        Some(constant_at(found, self.span))
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "validates all 6 typed HCL arguments, parses leg objects with unit-safe AssetId checks, invokes plan_compound_sweep, and builds typed ConstValue::Map"
@@ -8773,6 +8843,7 @@ fn eval_builtin_plan_compound_sweep(
     span: SourceSpan,
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
+    projection: Option<SweepProjection<'_>>,
 ) -> Option<TypedValue> {
     if !require_arity("plan_compound_sweep", 6, arg_ids.len(), span, diagnostics) {
         return None;
@@ -8782,7 +8853,21 @@ fn eval_builtin_plan_compound_sweep(
     let a2 = eval_expr_in_scope(arena, *arg_ids.get(2)?, scope, diagnostics)?;
     let a3 = eval_expr_in_scope(arena, *arg_ids.get(3)?, scope, diagnostics)?;
     let a4 = eval_expr_in_scope(arena, *arg_ids.get(4)?, scope, diagnostics)?;
-    let a5 = eval_expr_in_scope(arena, *arg_ids.get(5)?, scope, diagnostics)?;
+    let list_expr = *arg_ids.get(5)?;
+    let owned;
+    let (legs, legs_span, origin) =
+        match try_eval_expr_borrowed(arena, list_expr, scope, diagnostics)? {
+            BorrowedTarget::Binding { base, span, origin } => (base.as_const(), span, origin),
+            BorrowedTarget::Projected {
+                value,
+                span,
+                origin,
+            } => (Some(value), span, origin),
+            BorrowedTarget::NeedsOwned => {
+                owned = eval_expr_in_scope(arena, list_expr, scope, diagnostics)?;
+                (owned.as_const(), owned.span, BindingOrigin::Uncached)
+            }
+        };
 
     let (reward_pool, pool_asset) =
         extract_uint_or_quantity_raw("plan_compound_sweep", "reward_pool", &a0, diagnostics)?;
@@ -8837,16 +8922,46 @@ fn eval_builtin_plan_compound_sweep(
         return None;
     };
 
-    let Some(ConstValue::List(raw_legs)) = a5.as_const() else {
+    let Some(ConstValue::List(raw_legs)) = legs else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
                 "`plan_compound_sweep` argument `legs` must be a list of leg objects",
             )
-            .with_span(a5.span),
+            .with_span(legs_span),
         );
         return None;
     };
+
+    // Only an immutable environment list can outlive a top-level expression.
+    // Its cache is cleared on overwrite. Re-evaluate all six arguments, even
+    // on hits, so budgets, diagnostics and denomination checks do not change.
+    let cache = match (origin, scope.env_map_cache) {
+        (BindingOrigin::Cached(source_cache), Some(env))
+            if projection.is_some()
+                && core::ptr::eq(source_cache, env)
+                && (16..=MAX_COMPREHENSION_ITEMS).contains(&raw_legs.len()) =>
+        {
+            Some(env)
+        }
+        _ => None,
+    };
+    let key = SweepKey {
+        legs: (raw_legs.as_ptr().addr(), raw_legs.len()),
+        reward_pool,
+        marginal_gas,
+        max_fee_drag_bps,
+        max_recipients,
+        mode,
+        denom_asset,
+    };
+    if let (Some(cache), Some(project)) = (cache, projection)
+        && let Ok(slot) = cache.sweep.try_borrow()
+        && let Some(last) = slot.as_deref()
+        && last.key == key
+    {
+        return project.apply(&last.value, diagnostics);
+    }
 
     let mut parsed_legs: Vec<CompoundSweepLeg> = Vec::with_capacity(raw_legs.len());
     let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -8858,7 +8973,7 @@ fn eval_builtin_plan_compound_sweep(
                     DiagCode::E3004,
                     "each element of `plan_compound_sweep` `legs` must be an object `{ id, current_value, target_weight_bps, max_weight_bps, net_apy_bps }`",
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         };
@@ -8886,7 +9001,7 @@ fn eval_builtin_plan_compound_sweep(
                             "unknown field `{rendered}` in `plan_compound_sweep` leg object; expected one of `id`, `current_value`, `target_weight_bps`, `max_weight_bps`, `net_apy_bps`"
                         ),
                     )
-                    .with_span(a5.span),
+                    .with_span(legs_span),
                 );
                 return None;
             }
@@ -8897,7 +9012,7 @@ fn eval_builtin_plan_compound_sweep(
                     DiagCode::E3004,
                     "`plan_compound_sweep` leg missing string field `id`",
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         };
@@ -8909,7 +9024,7 @@ fn eval_builtin_plan_compound_sweep(
                         "`plan_compound_sweep` leg `id` `{leg_id}` must be non-empty and unique"
                     ),
                 )
-                .with_span(a5.span),
+                .with_span(legs_span),
             );
             return None;
         }
@@ -8924,7 +9039,7 @@ fn eval_builtin_plan_compound_sweep(
                             "`plan_compound_sweep` leg `{leg_id}` field `current_value` must be `Uint256` or `Quantity<Asset>`"
                         ),
                     )
-                    .with_span(a5.span),
+                    .with_span(legs_span),
                 );
                 return None;
             }
@@ -8936,7 +9051,7 @@ fn eval_builtin_plan_compound_sweep(
                         expected_asset,
                         actual_asset,
                         a0.span,
-                        a5.span,
+                        legs_span,
                     ));
                     return None;
                 }
@@ -8945,19 +9060,19 @@ fn eval_builtin_plan_compound_sweep(
             }
         }
         let target_weight_bps =
-            extract_leg_uint_or_bps(entries, "target_weight_bps", None, a5.span, diagnostics)?;
+            extract_leg_uint_or_bps(entries, "target_weight_bps", None, legs_span, diagnostics)?;
         let max_weight_bps = extract_leg_uint_or_bps(
             entries,
             "max_weight_bps",
             Some(U256::from(COMPOUND_BPS_SCALE)),
-            a5.span,
+            legs_span,
             diagnostics,
         )?;
         let net_apy_bps = extract_leg_uint_or_bps(
             entries,
             "net_apy_bps",
             Some(U256::ZERO),
-            a5.span,
+            legs_span,
             diagnostics,
         )?;
 
@@ -9036,11 +9151,20 @@ fn eval_builtin_plan_compound_sweep(
         ),
     ];
 
-    Some(TypedValue::constant(
-        ConstValue::Map(entries),
-        IrType::Bytes,
-        span,
-    ))
+    let value = ConstValue::Map(entries);
+    let Some(project) = projection else {
+        return Some(TypedValue::constant(value, IrType::Bytes, span));
+    };
+    let result = project.apply(&value, diagnostics);
+    // Bound the retained allocation map to 4096 short names. Avoid keeping
+    // the input list or adding temporary result buffers to the map index.
+    if let Some(cache) = cache
+        && seen_ids.iter().all(|id| id.len() <= 128)
+        && let Ok(mut slot) = cache.sweep.try_borrow_mut()
+    {
+        *slot = Some(Box::new(CachedSweep { key, value }));
+    }
+    result
 }
 
 fn eval_conditional(
@@ -10827,6 +10951,90 @@ mod tests {
             None,
             "asset-only map must never match string lookup"
         );
+    }
+
+    #[test]
+    fn sweep_projections_preserve_values_budget_and_diagnostics() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "sweep.hcl",
+            r#"
+            locals {
+                amount = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).allocations["desk2"]
+                status = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).execute
+                missing = plan_compound_sweep(10000, 1, 100, 16, "proportional", local.legs).allocations["unknown"]
+                changed = plan_compound_sweep(20000, 1, 100, 16, "proportional", local.legs).total_allocated
+                mode = plan_compound_sweep(20000, 1, 100, 16, "highest_apy", local.legs).allocations["desk0"]
+                limit = plan_compound_sweep(20000, 1, 100, 0, "highest_apy", local.legs).total_allocated
+                other = plan_compound_sweep(20000, 1, 100, 16, "highest_apy", local.other).allocations["desk0"]
+                invalid = plan_compound_sweep(20000, 1, 0, 16, "highest_apy", local.other).execute
+            }
+            "#,
+        )
+        .expect("test source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let mut env = EvalEnv::default();
+        for (name, prefix) in [("legs", "desk"), ("other", "vault")] {
+            let rows = (0..16u64)
+                .map(|i| {
+                    ConstValue::Map(vec![
+                        (
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String(format!("{prefix}{i}")),
+                        ),
+                        (
+                            ConstMapKey::String("current_value".into()),
+                            ConstValue::Uint256(U256::from(i)),
+                        ),
+                        (
+                            ConstMapKey::String("target_weight_bps".into()),
+                            ConstValue::Uint256(U256::from(625u64)),
+                        ),
+                    ])
+                })
+                .collect();
+            env.locals.insert(
+                name.into(),
+                TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+            );
+        }
+
+        let cache = ConstMapIndexCache::new();
+        let uncached = ConstMapIndexCache::new();
+        let _hold = uncached.sweep.borrow_mut();
+        for name in [
+            "amount", "status", "missing", "changed", "mode", "limit", "mode", "other", "invalid",
+        ] {
+            let expr = arena.find_attr(block, name).expect("expression").value;
+            for steps in 0..=12 {
+                let evaluate = |env_cache: &ConstMapIndexCache| {
+                    let budget = core::cell::Cell::new(steps);
+                    let local = ConstMapIndexCache::new();
+                    let scope =
+                        EvalScope::from_env(&env).with_call_state(&budget, env_cache, &local);
+                    let mut diagnostics = DiagnosticEnvelope::new();
+                    let result = eval_expr_in_scope(arena, expr, scope, &mut diagnostics);
+                    (result, diagnostics, budget.get())
+                };
+                let actual = evaluate(&cache);
+                assert_eq!(actual, evaluate(&uncached), "{name} with {steps} steps");
+                if steps == 12 {
+                    assert_eq!(
+                        actual.0.is_none(),
+                        matches!(name, "missing" | "other" | "invalid"),
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert!(cache.sweep.borrow().is_some());
+        cache.clear();
+        assert!(cache.sweep.borrow().is_none());
     }
 
     #[test]
