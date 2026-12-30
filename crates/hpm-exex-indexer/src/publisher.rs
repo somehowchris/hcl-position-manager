@@ -374,11 +374,18 @@ impl SnapshotPublisher {
             .retain(|slot| slot.id != subscriber_id);
     }
 
+    // Bulk events use a shared queue with no closed-send signal. Check the paired priority
+    // channel before building IPC payloads and before enqueuing a direct bulk broadcast.
+    fn live_subscribers(&self) -> parking_lot::MutexGuard<'_, Vec<SubscriberSlot>> {
+        let mut subscribers = self.subscribers.lock();
+        subscribers.retain(|slot| !slot.sender.is_closed());
+        subscribers
+    }
+
     /// Returns the number of currently attached event subscribers (in-process + UDS).
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers
-            .lock()
+        self.live_subscribers()
             .len()
             .saturating_add(self.uds_subscribers.lock().len())
     }
@@ -386,7 +393,7 @@ impl SnapshotPublisher {
     /// Returns `true` iff at least one in-process or UDS subscriber is currently attached.
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
-        !self.subscribers.lock().is_empty() || !self.uds_subscribers.lock().is_empty()
+        !self.live_subscribers().is_empty() || !self.uds_subscribers.lock().is_empty()
     }
 
     /// Returns the most recently assigned monotonic publication generation.
@@ -627,7 +634,7 @@ impl SnapshotPublisher {
 
         // 1. In-process subscribers (zero serialization).
         {
-            let mut subs = self.subscribers.lock();
+            let mut subs = self.live_subscribers();
             if !subs.is_empty() {
                 let mut dead_ids = Vec::new();
                 for slot in subs.iter() {
@@ -1549,6 +1556,59 @@ mod tests {
         });
         let csr = PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr");
         PoolSnapshot::new(header, Vec::new(), csr, PoolBitmaps::default())
+    }
+
+    #[test]
+    fn bulk_broadcast_prunes_dropped_readers_but_keeps_lagging_readers() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path());
+        cfg.bulk_lane_capacity = 1;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+        let (_, mut live) = publisher.subscribe_events();
+        let (_, disconnected) = publisher.subscribe_events();
+        let (_, mut lagging) = publisher.subscribe_events();
+        let discovery = |block_number| {
+            Arc::new(IndexerIpcEvent::EntityDiscovered(
+                hpm_exex_core::DiscoveredEntityEvent {
+                    chain_id: Chain::Base.chain_id().0,
+                    block_number,
+                    block_hash: B256Bytes([1; 32]),
+                    entity_key: B256Bytes([2; 32]),
+                    address: AddressBytes([3; 20]),
+                    kind_tag: 1,
+                    trust_tier: hpm_exex_core::DiscoveryTrustTier::ManifestPinned,
+                },
+            ))
+        };
+
+        let first = discovery(1);
+        assert_eq!(
+            publisher.broadcast_event(&first),
+            Vec::<ExExIndexerWarning>::new()
+        );
+        assert_eq!(live.try_recv(), Some(DualLaneItem::Bulk(first)));
+        drop(disconnected);
+
+        // Broadcast directly before any subscriber query can clean up the dropped reader.
+        let next = discovery(2);
+        let retained = Arc::downgrade(&next);
+        assert_eq!(
+            publisher.broadcast_event(&next),
+            [ExExIndexerWarning::SlowIpcSubscriberCoalesced { total_coalesced: 1 }]
+        );
+        assert_eq!(live.coalesced_bulk_count(), 0);
+        assert_eq!(lagging.coalesced_bulk_count(), 1);
+        assert_eq!(live.try_recv(), Some(DualLaneItem::Bulk(Arc::clone(&next))));
+        assert_eq!(lagging.try_recv(), Some(DualLaneItem::Bulk(next)));
+        assert!(
+            retained.upgrade().is_none(),
+            "dropped reader retained a bulk event"
+        );
+
+        drop(lagging);
+        assert_eq!(publisher.subscriber_count(), 1);
+        drop(live);
+        assert!(!publisher.has_subscribers());
     }
 
     #[test]
