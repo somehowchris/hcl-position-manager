@@ -349,6 +349,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
     }
   }, [isCompact, isCoarse, shouldVirtualize, rowVirtualizer]);
 
+  // Read even the empty range. Otherwise the virtualizer can keep its last
+  // key and range callbacks (and the previous large tree) after switching
+  // to a small, empty, or offline view.
+  const virtualItems = rowVirtualizer.getVirtualItems();
+
   // Keep refs to mutable lookup tables so row callbacks stay referentially stable for React.memo.
   const stateRef = useRef({
     tree,
@@ -803,7 +808,6 @@ export function StrataView({ initialResult }: StrataViewProps) {
   };
 
   const renderVirtualizedBody = () => {
-    const virtualItems = rowVirtualizer.getVirtualItems();
     const totalSize = rowVirtualizer.getTotalSize();
     const nodes: React.ReactNode[] = [];
     let prevEnd = 0;
