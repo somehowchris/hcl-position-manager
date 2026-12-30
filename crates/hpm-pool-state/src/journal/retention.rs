@@ -178,6 +178,8 @@ pub(super) struct CleanupDirectory {
     path: PathBuf,
     #[cfg(unix)]
     handle: File,
+    #[cfg(unix)]
+    publication: std::sync::Arc<parking_lot::RwLock<()>>,
     #[cfg(not(unix))]
     created: std::time::SystemTime,
 }
@@ -194,6 +196,8 @@ impl CleanupDirectory {
             path: path.to_owned(),
             #[cfg(unix)]
             handle,
+            #[cfg(unix)]
+            publication: crate::snapshot::generation_gate(&metadata),
             #[cfg(not(unix))]
             created: metadata.created().ok()?,
         };
@@ -250,6 +254,10 @@ impl CleanupDirectory {
         path: &Path,
         file: FileIdentity,
     ) -> Option<()> {
+        // A PoolSnapshot publisher must rename before the final opens or after
+        // unlinkat. Never wait for a publisher while holding the journal writer.
+        // Other processes and direct writes still require exclusive ownership.
+        let _cleanup = self.publication.try_write()?;
         let _pin = self.open_recorded(pin, pinned_file)?;
         let _candidate = self.open_recorded(path, file)?;
         unlinkat(&self.handle, path.file_name()?, AtFlags::empty()).ok()
@@ -579,6 +587,36 @@ mod tests {
         assert_eq!(fs::read(&expired).unwrap(), b"another store");
         assert!(!original.join(expired.file_name().unwrap()).exists());
         assert!(original.join(pin.file_name().unwrap()).is_file());
+    }
+
+    #[test]
+    fn publication_through_an_alias_defers_only_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CleanupDirectory::capture(dir.path()).unwrap();
+        let pin = dir.path().join("snapshot-chain-8453-gen-6.rkyv");
+        let expired = dir.path().join("snapshot-chain-8453-gen-1.rkyv");
+        fs::write(&pin, b"pin").unwrap();
+        fs::write(&expired, b"expired").unwrap();
+        let saved = identity(&expired.metadata().unwrap()).unwrap();
+        let current = identity(&pin.metadata().unwrap()).unwrap();
+
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let gate = crate::snapshot::generation_gate(&alias.metadata().unwrap());
+        let publisher = gate.read();
+        assert!(
+            root.unlink_generation(&pin, current, &expired, saved)
+                .is_none()
+        );
+        assert_eq!(fs::read(&expired).unwrap(), b"expired");
+        drop(publisher);
+        let other = tempfile::tempdir().unwrap();
+        let unrelated = crate::snapshot::generation_gate(&other.path().metadata().unwrap());
+        let _other_publisher = unrelated.read();
+        root.unlink_generation(&pin, current, &expired, saved)
+            .unwrap();
+        assert!(!expired.exists());
+        assert_eq!(fs::read(pin).unwrap(), b"pin");
     }
 
     #[test]

@@ -30,6 +30,28 @@ use crate::soa::{
     ProactivePmmSoA, ShiftedCpSoA, TickWordCoverage, UniV2SoA, UniV4SoA, WAD_FEE_DENOMINATOR,
 };
 
+// Coordinate final generation renames with cleanup in this process, including
+// callers using a different path to the same directory. Never hold the registry
+// mutex over I/O or retain a directory's lock after its last user drops it.
+#[cfg(unix)]
+pub(crate) fn generation_gate(directory: &fs::Metadata) -> std::sync::Arc<parking_lot::RwLock<()>> {
+    use parking_lot::{Mutex, RwLock};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, LazyLock, Weak};
+
+    type Gates = HashMap<(u64, u64), Weak<RwLock<()>>>;
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock();
+    let key = (directory.dev(), directory.ino());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
 /// Only a rollback tracked by the journal needs its writer handle after publication.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SnapshotHandle {
@@ -1694,7 +1716,16 @@ impl PoolSnapshot {
             .open(&tmp_path)?;
         let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
         let published = matches!(handle, SnapshotHandle::KeepUntilSynced).then_some(file);
-        if let Err(err) = write_result.and_then(|()| fs::rename(&tmp_path, path)) {
+        let rename = write_result.and_then(|()| {
+            #[cfg(unix)]
+            if base_name.starts_with("snapshot-chain-") {
+                let gate = generation_gate(&fs::metadata(parent)?);
+                let _publish = gate.read();
+                return fs::rename(&tmp_path, path);
+            }
+            fs::rename(&tmp_path, path)
+        });
+        if let Err(err) = rename {
             drop(published);
             let _ = fs::remove_file(&tmp_path);
             return Err(PoolStateError::Io(err));
