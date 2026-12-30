@@ -789,44 +789,59 @@ impl LogFilter {
     }
 }
 
-// A shared emitter and topic can cover many positions in one receipt. Only
-// narrow a large group if an indexed unsigned filter proves at most one match.
+// A shared emitter and topic can cover many positions in one receipt. Use
+// an indexed field to narrow large groups while retaining every matching
+// rule in order, including ties such as two reward tokens for one position.
 const MIN_FILTER_GROUP: usize = 32;
 
-struct IndexedUintFilter {
+struct IndexedYieldFilter {
     topic_idx: usize,
-    by_value: HashMap<B256, usize>,
+    by_value: HashMap<B256, SmallVec<[usize; 2]>>,
 }
 
-impl IndexedUintFilter {
+impl IndexedYieldFilter {
     fn build(
         rules: &ReceiptRules,
         active: &[CompiledYieldRule<'_>],
         group: &[usize],
     ) -> Option<Self> {
         let rule_at = |idx: usize| rules.yields.get(active.get(idx)?.rule_idx);
-        let first = rule_at(*group.first()?)?;
+        let first_idx = *group.first()?;
+        // Transfer matching also depends on swap exclusions. Leave those
+        // groups to the dedicated sender lookup.
+        if active.get(first_idx)?.is_erc20_transfer {
+            return None;
+        }
+        let first = rule_at(first_idx)?;
         // Stay on the ordinary path for nested ABI definitions. For flat
         // events compare the full ABI, including names and indexed flags.
         if first.event.inputs.iter().any(|p| !p.components.is_empty()) {
             return None;
         }
         let spec = compile_event_spec(&first.event).ok()?;
-        let (filter_idx, topic_idx) =
-            first
-                .filter
-                .iter()
-                .enumerate()
-                .find_map(|(i, (name, value))| {
-                    let FieldLoc::Indexed(idx) = spec.field_loc(name)? else {
-                        return None;
-                    };
-                    (matches!(value, AbiValue::Uint(..))
-                        && matches!(spec.indexed_types.get(idx)?.kind, SolTypeKind::Uint(_)))
-                    .then_some((i, idx.saturating_add(1)))
-                })?;
+        // Estimate selectivity by counting ties with the first rule. This
+        // skips constants (e.g. recipient) and favors whichever of position
+        // ID or token address separates more payouts, without building both.
+        let (filter_idx, topic_idx, ty, _) = first
+            .filter
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, value))| {
+                let FieldLoc::Indexed(idx) = spec.field_loc(name)? else {
+                    return None;
+                };
+                let ty = &spec.indexed_types.get(idx)?.kind;
+                filter_topic(ty, value)?;
+                let ties = group
+                    .iter()
+                    .filter_map(|&active_idx| rule_at(active_idx)?.filter.get(i))
+                    .filter(|(_, other)| abi_values_equal(value, other))
+                    .count();
+                (ties < group.len()).then_some((i, idx, ty, ties))
+            })
+            .min_by_key(|&(_, _, _, ties)| ties)?;
 
-        let mut by_value = HashMap::with_capacity(group.len());
+        let mut by_value: HashMap<_, SmallVec<[usize; 2]>> = HashMap::with_capacity(group.len());
         for &active_idx in group {
             let rule = rule_at(active_idx)?;
             // The decoder must still validate all the same indexed and
@@ -842,26 +857,28 @@ impl IndexedUintFilter {
             {
                 return None;
             }
-            let (_, AbiValue::Uint(value, _)) = rule.filter.get(filter_idx)? else {
-                return None;
-            };
-            // Numeric comparison ignores the ABI width. Never break ties
-            // here: duplicates require the usual ambiguity check.
-            if by_value
-                .insert(B256::from(value.to_be_bytes::<32>()), active_idx)
-                .is_some()
-            {
-                return None;
-            }
+            let key = filter_topic(ty, &rule.filter.get(filter_idx)?.1)?;
+            by_value.entry(key).or_default().push(active_idx);
         }
         Some(Self {
-            topic_idx,
+            topic_idx: topic_idx.saturating_add(1),
             by_value,
         })
     }
 
-    fn candidate(&self, log: &DecodableLog) -> Option<&usize> {
-        self.by_value.get(log.topics.get(self.topic_idx)?)
+    fn candidates(&self, log: &DecodableLog) -> Option<&[usize]> {
+        self.by_value
+            .get(log.topics.get(self.topic_idx)?)
+            .map(SmallVec::as_slice)
+    }
+}
+
+fn filter_topic(ty: &SolTypeKind, value: &AbiValue) -> Option<B256> {
+    match (ty, value) {
+        // Numeric comparison ignores the ABI width.
+        (SolTypeKind::Uint(_), AbiValue::Uint(n, _)) => Some(B256::from(n.to_be_bytes::<32>())),
+        (SolTypeKind::Address, AbiValue::Address(a)) => Some(a.into_word()),
+        _ => None,
     }
 }
 
@@ -1294,11 +1311,11 @@ fn decode_yields(
                     filters
                         .entry((log.address, topic0))
                         .or_insert_with(|| {
-                            IndexedUintFilter::build(rules, &yield_set.active, found)
+                            IndexedYieldFilter::build(rules, &yield_set.active, found)
                         })
                         .as_ref()
-                        .and_then(|filter| filter.candidate(log))
-                        .map_or(found.as_slice(), std::slice::from_ref)
+                        .and_then(|filter| filter.candidates(log))
+                        .unwrap_or(found.as_slice())
                 } else {
                     found.as_slice()
                 }
@@ -3281,6 +3298,144 @@ mod tests {
             decode(&rules, claim(63, 8)),
             Err(DecodeError::AmbiguousYieldLog { log_index: 8 })
         );
+    }
+
+    fn yield_index(rules: &ReceiptRules, logs: &[DecodableLog]) -> IndexedYieldFilter {
+        let compiled = compile_active_yield_rules(rules, logs).expect("active rules");
+        let group = (0..compiled.active.len()).collect::<Vec<_>>();
+        IndexedYieldFilter::build(rules, &compiled.active, &group).expect("indexed yield group")
+    }
+
+    #[test]
+    fn receipt_decode_shared_ids_preserve_all_rewards_and_ambiguity() {
+        let event = Event::parse(
+            "event ClaimFees(address indexed recipient, uint256 indexed tokenId, address indexed token, uint256 amount)",
+        )
+        .expect("ClaimFees event");
+        let mut rules = ReceiptRules::default();
+        for id in 1_u64..=16 {
+            for (name, token, bits) in [("quote", QUOTE_TOKEN, 256), ("reward", REWARD_TOKEN, 64)] {
+                rules.yields.push(claim_fees_rule(
+                    &format!("{name}_{id}"),
+                    event.clone(),
+                    vec![
+                        ("recipient".into(), AbiValue::Address(HOLDER)),
+                        ("tokenId".into(), AbiValue::Uint(U256::from(id), bits)),
+                        ("token".into(), AbiValue::Address(token)),
+                    ],
+                ));
+            }
+        }
+        let claim = |id: u64, token, log_index| DecodableLog {
+            address: MANAGER,
+            topics: vec![
+                event.selector(),
+                addr_topic(HOLDER),
+                u256_topic(U256::from(id)),
+                addr_topic(token),
+            ],
+            data: u256_data(U256::from(id)),
+            log_index,
+            removed: false,
+        };
+        // Split the rules for ID 1 across the ends of the group. Their
+        // ID filters use different ABI widths but both must remain candidates.
+        rules.yields.rotate_left(1);
+        let logs = [
+            claim(7, QUOTE_TOKEN, 1),
+            claim(1, REWARD_TOKEN, 2),
+            claim(1, QUOTE_TOKEN, 3),
+        ];
+        assert_eq!(
+            yield_index(&rules, &logs).candidates(&claim(1, REWARD_TOKEN, 2)),
+            Some([0, 31].as_slice())
+        );
+        let decode =
+            |rules: &ReceiptRules| decode_logs(Chain::Base, rules, &logs, HOLDER, &BTreeSet::new());
+        let decoded = decode(&rules).expect("distinct rewards");
+        assert_eq!(
+            decoded
+                .proceeds
+                .iter()
+                .map(|p| &p.source)
+                .collect::<Vec<_>>(),
+            [&src("quote_7"), &src("reward_1"), &src("quote_1")]
+        );
+        let duplicate = rules.yields.first().expect("reward 1").clone();
+        rules.yields.push(duplicate);
+        assert_eq!(
+            decode(&rules),
+            Err(DecodeError::AmbiguousYieldLog { log_index: 2 })
+        );
+    }
+
+    #[test]
+    fn receipt_decode_indexed_asset_filters_validate_bad_addresses() {
+        let event = Event::parse(
+            "event RewardPaid(uint256 indexed epoch, address indexed recipient, address indexed token, uint256 amount)",
+        )
+        .expect("RewardPaid event");
+        // The token isolates each payout. The epoch alone leaves 16 candidates.
+        let epoch = |id: u8| U256::from(id % 2);
+        let rules = ReceiptRules {
+            yields: (1_u8..=32)
+                .map(|id| {
+                    claim_fees_rule(
+                        &format!("reward_{id}"),
+                        event.clone(),
+                        vec![
+                            ("epoch".into(), AbiValue::Uint(epoch(id), 256)),
+                            ("recipient".into(), AbiValue::Address(HOLDER)),
+                            ("token".into(), AbiValue::Address(Address::repeat_byte(id))),
+                        ],
+                    )
+                })
+                .collect(),
+            ..ReceiptRules::default()
+        };
+        let claim = |id, log_index| DecodableLog {
+            address: MANAGER,
+            topics: vec![
+                event.selector(),
+                u256_topic(epoch(id)),
+                addr_topic(HOLDER),
+                addr_topic(Address::repeat_byte(id)),
+            ],
+            data: u256_data(U256::from(id)),
+            log_index,
+            removed: false,
+        };
+        let decode = |second| {
+            decode_logs(
+                Chain::Base,
+                &rules,
+                &[claim(1, 1), second],
+                HOLDER,
+                &BTreeSet::new(),
+            )
+        };
+        assert_eq!(
+            yield_index(&rules, &[claim(1, 1)]).candidates(&claim(32, 2)),
+            Some([31].as_slice())
+        );
+        let decoded = decode(claim(32, 2)).expect("distinct tokens");
+        assert_eq!(
+            decoded.proceeds.get(1).expect("second payout").source,
+            src("reward_32")
+        );
+        assert!(matches!(
+            decode(claim(33, 2)),
+            Err(DecodeError::FilterMismatch { log_index: 2, .. })
+        ));
+        // A dirty recipient still hits the token index. A dirty token misses it.
+        for topic in [2, 3] {
+            let mut dirty = claim(32, 2);
+            *dirty.topics.get_mut(topic).expect("address topic") = B256::repeat_byte(32);
+            assert!(matches!(
+                decode(dirty),
+                Err(DecodeError::EventDecodeFailed { log_index: 2, .. })
+            ));
+        }
     }
 
     #[test]
