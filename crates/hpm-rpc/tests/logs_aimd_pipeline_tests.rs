@@ -138,9 +138,13 @@ where
                         // Simulate a dropped connection before the response headers.
                         return;
                     }
-                    let resp_str = response.to_string();
+                    let (status, resp_str) = if response == "batch too large" {
+                        ("413 Payload Too Large", String::from("batch too large"))
+                    } else {
+                        ("200 OK", response.to_string())
+                    };
                     let wire = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
                         resp_str.len()
                     );
                     let sock = reader.get_mut();
@@ -618,6 +622,56 @@ async fn hard_cap_2000_converges_without_thrashing_on_explicit_and_generic_32005
             posts <= 40,
             "{label}: expected batched HTTP POSTs <= 40 over 300k blocks @ cap=2000, got {posts}"
         );
+    }
+}
+
+#[tokio::test]
+async fn oversized_log_batches_learn_a_scan_local_ceiling() {
+    let chain = Chain::Base;
+    let refused = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, {
+        let refused = Arc::clone(&refused);
+        let accepted = Arc::clone(&accepted);
+        move |request| {
+            let refused = Arc::clone(&refused);
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let reply = |item: &Value| {
+                    let (from, to) = extract_filter_range(item);
+                    let rows = (from..=to)
+                        .filter(|height| height.is_multiple_of(10))
+                        .map(|height| synthetic_log(height, 0))
+                        .collect();
+                    rpc_ok(item.get("id").unwrap(), &Value::Array(rows))
+                };
+                if let Some(items) = request.as_array() {
+                    if items.len() >= 16 {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        return Value::from("batch too large");
+                    }
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    Value::Array(items.iter().rev().map(reply).collect())
+                } else {
+                    reply(&request)
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let scan = LogScanRequest::new(chain, 1, 10_000).with_max_chunk_size(10);
+    let expected: Vec<_> = (1..=1_000).map(|n| (n * 10, 0)).collect();
+    for _ in 0..2 {
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        assert_exact_log_pairs(&logs, &expected);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        // Each scan learns independently. Only the initial concurrent
+        // wave of up to 16 requests may exceed the gateway's limit.
+        assert!((1..=16).contains(&refused.swap(0, Ordering::SeqCst)));
+        assert!(accepted.swap(0, Ordering::SeqCst) > 16);
     }
 }
 

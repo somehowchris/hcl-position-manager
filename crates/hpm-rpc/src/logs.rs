@@ -1317,6 +1317,16 @@ impl LogScanScheduler {
         }
     }
 
+    // A gateway refusing an array by size may still accept smaller arrays.
+    // Limit future growth for this scan only. Concurrent refusals can arrive
+    // out of order, so a larger rejected array must never raise the cap.
+    pub(crate) fn on_batch_too_large(&mut self, windows: Vec<BlockWindow>) {
+        self.max_batch_size = self
+            .max_batch_size
+            .min(windows.len().saturating_sub(1).max(1));
+        self.on_batch_payload_limit(windows);
+    }
+
     pub(crate) fn on_batch_payload_limit(&mut self, windows: Vec<BlockWindow>) {
         self.active_batch_size = (windows.len() / 2).max(1);
         self.batch_clean_streak = 0;
