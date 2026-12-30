@@ -842,19 +842,26 @@ mod tests {
     }
 
     #[test]
-    fn counted_hashes_accept_exact_byte_arrays_and_escaped_strings() {
+    fn counted_hashes_accept_exact_byte_arrays_and_transient_strings() {
         let stub = serde_json::to_string(&<Block>::default()).unwrap();
         let zeros = "0,".repeat(31);
         let text = "0".repeat(64);
         let block = |bytes: &str| {
             stub.replace(
                 r#""transactions":[]"#,
-                &format!(r#""transactions":[[{bytes}],"\u0030x{text}"]"#),
+                &format!(r#""transactions":[[{bytes}],"0x{text}"]"#),
             )
         };
         let valid = block(&format!("{zeros}0"));
         assert_eq!(
             serde_json::from_str::<HashBlock>(&valid)
+                .unwrap()
+                .transactions,
+            2
+        );
+        // A reader cannot lend its strings, so they take the same path as strings with escapes.
+        assert_eq!(
+            serde_json::from_reader::<_, HashBlock>(valid.as_bytes())
                 .unwrap()
                 .transactions,
             2
