@@ -216,6 +216,38 @@ test("result tabs support arrow navigation with one tab stop", async ({ page }) 
   await expect(page.getByRole("tabpanel", { name: "Diagnostics" })).toBeVisible();
 });
 
+test("Compile merges server diagnostics into Score before the typing debounce", async ({ page }) => {
+  await page.clock.install();
+  await installCatalogFixture(page);
+  const message = "Diagnostic from Compile";
+  await page.route("**/api/hpm/v1/compile", (route) => route.fulfill({
+    json: {
+      success: false,
+      diagnostics: [{ code: "HPM-E0103", severity: "error", line: 1, col: 1, message }],
+    },
+  }));
+  await openScore(page);
+  const graph = page.getByTestId("score-live-graph-section");
+  await expect(graph).toHaveAttribute("data-engine-mode", "wasm");
+  await expect(graph).toHaveAttribute("data-graph-mode", "solved");
+  await sourceEditor(page).focus();
+  await expect(page.locator(".cm-lintRange-error")).toHaveCount(0);
+
+  // Keep worker messages and the compile request live while the lint timer stays frozen.
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await expect(page.getByTestId("score-diagnostics-panel")).toContainText(message);
+  await expect(page.locator(".cm-lintRange-error").first()).toBeVisible();
+  await expect(page.locator(".cm-lint-marker-error").first()).toBeVisible();
+  await page.clock.resume();
+
+  await page.keyboard.press("ControlOrMeta+Home");
+  await page.keyboard.press("End");
+  await page.keyboard.insertText(" # revision");
+  await expect(page.getByTestId("score-status-banner")).toContainText(/modified/i);
+  await expect(page.locator(".cm-lintRange-error")).toHaveCount(0);
+});
+
 test("the workspace keeps its results in view and advances the primary check", async ({ page }, testInfo) => {
   await installCatalogFixture(page);
   let finishCompile!: () => void;
