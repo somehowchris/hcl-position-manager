@@ -2906,6 +2906,9 @@ mod tests {
                     .lot_id,
                 "fresh"
             );
+            // Reading the newest lot leaves the index cold, so look up a retired one to warm it.
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            assert!(queue(&ledger).seq_index_lazy.get().is_some());
             let other = PositionId::new("other").expect("position");
             let outward = TransferRequest {
                 transfer_id: "out".to_owned(),
