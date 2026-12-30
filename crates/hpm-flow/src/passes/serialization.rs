@@ -632,6 +632,31 @@ fn connect_source_to_wired_rhs_checked(
     Ok(mutated)
 }
 
+/// After wiring the free sources, the last one reaches every target. A source
+/// reaching it already has all required paths. Exclude targets from its ancestors
+/// as well, so even on cyclic input no inversion diagnostic can be skipped.
+fn ordered_through_free_source(g: &mut GraphMut<'_>, parts: &BipartiteScratch) -> bool {
+    // The all-free target case unconditionally emits edges. Preserve those,
+    // and bound the additional walk by the size of the remaining source list.
+    if parts.wired_rhs.is_empty()
+        || parts.wired_lhs.len().saturating_mul(4)
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+    {
+        return false;
+    }
+    let Some(hub) = parts
+        .free_lhs
+        .last()
+        .and_then(|v| usize::try_from(v.0).ok())
+    else {
+        return false;
+    };
+    g.scratch.mark_reachable(g.in_adj, hub);
+    let reaches = |v: &GraphIdx| usize::try_from(v.0).is_ok_and(|i| g.scratch.is_marked(i));
+    parts.wired_lhs.iter().all(reaches)
+        && !parts.wired_rhs.iter().chain(&parts.free_rhs).any(reaches)
+}
+
 fn wire_free_lhs_edges(
     g: &mut GraphMut<'_>,
     parts: &BipartiteScratch,
@@ -818,6 +843,9 @@ fn wire_compressed_bipartite_bucket(
         TopologyChange::Unchanged
     };
     mutated = merge_change(mutated, wire_free_lhs_edges(g, parts, lhs_mode, rhs_mode)?);
+    if ordered_through_free_source(g, parts) {
+        return Ok(mutated);
+    }
     mutated = merge_change(
         mutated,
         wire_wired_lhs_edges(g, parts, rhs_mode, policy, acc)?,
@@ -1869,6 +1897,67 @@ mod tests {
                 o1.arena.has_path(GraphIdx(49), GraphIdx(50)),
                 "last improver must transitively reach first reducer"
             );
+        }
+    }
+
+    #[test]
+    fn pass4_terminal_deposit_orders_independent_withdrawals() {
+        let cfg = FlowPlannerConfig::new(test_usdc());
+        for inverted in [false, true] {
+            let mut arena = FlowDagArena::new();
+            for i in 0..12 {
+                let kind = match i {
+                    0..=7 => FlowNodeKind::Deposit,
+                    8..=9 => FlowNodeKind::Update,
+                    _ => FlowNodeKind::Withdraw,
+                };
+                let v = make_test_vertex(
+                    format!("step_{i}"),
+                    kind,
+                    FlowNodePayload::LendingAction {
+                        protocol: ProtocolId::AaveV3,
+                        market: B256::ZERO,
+                        asset: test_usdc(),
+                        amount: 1,
+                    },
+                );
+                assert!(arena.push_vertex(v).is_ok());
+            }
+            for i in 0..7 {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(i),
+                    GraphIdx(i + 1),
+                    DependencyKind::RuntimeBinding,
+                );
+            }
+            for i in 8..10 {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(i),
+                    GraphIdx(i + 2),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            if inverted {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(10),
+                    GraphIdx(0),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            let mut acc = OptimizationAccumulator::default();
+            assert!(run_pass4_serialization(&mut arena, &cfg, &mut acc).is_ok());
+            assert_eq!(acc.diagnostics.len(), if inverted { 8 } else { 0 });
+            if inverted {
+                assert!(acc.diagnostics.iter().all(|d| d.code == DiagCode::E5001));
+                assert!(arena.has_path(GraphIdx(10), GraphIdx(7)));
+            } else {
+                assert_eq!(arena.edge_count(), 11);
+                assert!(arena.has_path(GraphIdx(7), GraphIdx(10)));
+            }
+            assert!(arena.has_path(GraphIdx(7), GraphIdx(11)));
         }
     }
 
