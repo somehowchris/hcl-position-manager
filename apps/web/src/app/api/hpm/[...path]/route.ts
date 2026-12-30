@@ -564,10 +564,20 @@ async function handleProxy(
     // Caller header verbatim, or this browser's own scoped session — never the shared root token.
     if (session.kind !== "anonymous") headers["X-HPM-Session"] = session.value;
 
+    // Stop buffering abandoned reports, even after upstream headers arrive.
+    // History uses POST for a read. Keep writes and SSE on their existing deadlines.
+    const cancelOnDisconnect =
+      (method === "GET" &&
+        (joinedPath === "/v1/review/latest" ||
+          joinedPath === "/v1/positions" ||
+          joinedPath === "/v1/protocols")) ||
+      (method === "POST" && joinedPath === "/v1/analyze");
     const fetchInit: RequestInit = {
       method,
       headers,
-      signal: controller.signal,
+      signal: cancelOnDisconnect
+        ? AbortSignal.any([controller.signal, req.signal])
+        : controller.signal,
       cache: "no-store",
     };
     if (bodyBytes !== undefined) fetchInit.body = bodyBytes;
