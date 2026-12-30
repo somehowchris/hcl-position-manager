@@ -197,6 +197,8 @@ pub(crate) struct ContractionState {
     out_adj: IndexedAdjacency,
     in_adj: IndexedAdjacency,
     scratch: ReachabilityScratch,
+    // Cached only for Pass 1. A contraction can permanently invalidate the slot order.
+    forward: Option<bool>,
 }
 
 impl ContractionState {
@@ -205,6 +207,7 @@ impl ContractionState {
             out_adj: IndexedAdjacency::from_lists(arena.build_out_adjacency()),
             in_adj: IndexedAdjacency::from_lists(arena.build_in_adjacency()),
             scratch: ReachabilityScratch::with_nodes(arena.node_count()),
+            forward: None,
         }
     }
 
@@ -221,6 +224,24 @@ impl ContractionState {
         };
         if rep_i == cand_i {
             return false;
+        }
+        // If every edge increases its slot, cand cannot reach an earlier rep.
+        // A longer rep -> cand path would end with a predecessor strictly after rep.
+        if self.forward != Some(false)
+            && rep_i < cand_i
+            && self
+                .in_adj
+                .get(cand_i)
+                .is_some_and(|ins| ins.iter().all(|&p| p <= rep_i))
+            && *self.forward.get_or_insert_with(|| {
+                self.out_adj
+                    .as_slice()
+                    .iter()
+                    .enumerate()
+                    .all(|(u, outs)| outs.iter().all(|&v| u < v))
+            })
+        {
+            return true;
         }
         !self.scratch.has_path_len_ge_2(
             self.out_adj.as_slice(),
@@ -421,6 +442,12 @@ impl ContractionState {
 
         let cand_outs = self.out_adj.take_node(cand_i);
         let cand_ins = self.in_adj.take_node(cand_i);
+
+        // Moving a later cand to rep preserves all outgoing edges. Incoming edges
+        // must still point forward or become a self-loop, which we drop below.
+        if self.forward == Some(true) && (rep_i > cand_i || cand_ins.iter().any(|&p| p > rep_i)) {
+            self.forward = Some(false);
+        }
 
         // Redirect cand's outgoing edges (cand -> dst) to (rep -> dst).
         let mut had_cand_to_rep = false;
@@ -1107,6 +1134,53 @@ mod indexed_adjacency_parity_tests {
                 sorted_unique(&ref_hub)
             );
         }
+    }
+
+    #[test]
+    fn pooling_rechecks_paths_after_a_merge_breaks_forward_order() {
+        let mut arena = FlowDagArena::new();
+        let owner = Address::repeat_byte(0x11);
+        let spender = Address::repeat_byte(0x22);
+        for (i, token) in [1u8, 1, 2, 3, 3, 2].into_iter().enumerate() {
+            arena
+                .push_vertex(make_test_vertex(
+                    format!("approve_{i}"),
+                    FlowNodeKind::Update,
+                    FlowNodePayload::Approval {
+                        token: Address::repeat_byte(token),
+                        spender,
+                        amount: 10,
+                        requires_zero_reset: false,
+                    },
+                    owner,
+                    spender,
+                ))
+                .expect("approval");
+        }
+        // First contract 1 into 0. Merging 5 into 2 then creates 3 -> 2 -> 4.
+        // Looking only at 4's immediate predecessor would wrongly merge 3 and 4.
+        for (from, to) in [(0, 1), (1, 2), (1, 3), (2, 4), (3, 5)] {
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: GraphIdx(from),
+                    to: GraphIdx(to),
+                    kind: DependencyKind::ResourceOrder,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .expect("edge");
+        }
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut arena, &cfg, &mut acc).expect("pooling");
+        assert_eq!(acc.coalesced_approvals_count, 2);
+        assert!(arena.has_path(GraphIdx(3), GraphIdx(4)));
+        assert_eq!(
+            arena.get(GraphIdx(4)).expect("fourth").state,
+            NodeStateDto::Ready
+        );
+        assert!(arena.topo_order_verified().is_ok());
     }
 
     #[test]
