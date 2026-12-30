@@ -4298,6 +4298,145 @@ async fn prefetch_reduced_arrays_keep_first_terminal_error_unless_a_reorg_wins()
 }
 
 #[tokio::test]
+async fn prefetch_retries_only_throttled_items_with_the_original_pin() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let slots: Vec<_> = (1_u64..=64)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+    for (cap, posts, reads, backoff_ms) in [(256, 2, 66, 50), (32, 5, 132, 100)] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(cap),
+            // Reverse the response IDs and check every block hash, including retries.
+            storage_errors: Some(BTreeMap::new()),
+            live: LiveWire {
+                edit: Some(|reply| {
+                    if let Some(items) = reply.as_array_mut()
+                        && let [_, second, _, .., last] = items.as_mut_slice()
+                    {
+                        *second = rpc_error(
+                            second.get("id").unwrap_or(&Value::Null),
+                            -32000,
+                            "rate limit exceeded",
+                        );
+                        *last = rpc_error(last.get("id").unwrap_or(&Value::Null), 429, "busy");
+                    }
+                }),
+                ..LiveWire::default()
+            },
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let start = tokio::time::Instant::now();
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &slots)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= std::time::Duration::from_millis(backoff_ms));
+        assert_eq!(batch.storage.len(), slots.len());
+        for &(address, slot) in &slots {
+            assert_eq!(
+                batch.storage.get(&(address, slot)),
+                Some(&(address.into_word() ^ B256::from(slot)))
+            );
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(state.live.items.load(Ordering::SeqCst), reads);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_rate_limit_retry_is_bounded_and_respects_terminal_errors() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    for (width, first, second, posts) in [
+        (1, "rate limit", None, 1),
+        (2, "rate limit", None, 2),
+        (2, "rate limit", Some("rate limit"), 1),
+        (2, "execution reverted: rate limit", None, 1),
+        (2, "permission denied: rate limit", None, 1),
+        // Leave a successful sibling so partial success alone cannot trigger a retry.
+        (3, "rate limit", Some("batch unsupported"), 1),
+        (3, "rate limit", Some("execution reverted"), 1),
+        (3, "execution reverted", Some("rate limit"), 1),
+        (3, "rate limit", Some("block is not canonical"), 1),
+    ] {
+        let slots: Vec<_> = (0_u64..width)
+            .map(|slot| (numbered_address(1), U256::from(slot)))
+            .collect();
+        let mut errors = BTreeMap::from([(U256::ZERO, first)]);
+        if let Some(message) = second {
+            errors.insert(U256::from(1), message);
+        }
+        let state = Arc::new(BatchFaultServerState {
+            storage_errors: Some(errors),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let err = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &slots)
+            .await
+            .unwrap_err();
+        if second == Some("block is not canonical") {
+            assert!(
+                matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+            );
+        } else {
+            assert!(
+                matches!(err, RpcError::RpcCallFailed { method: "eth_getStorageAt", detail, .. } if detail.contains(first))
+            );
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_reorg_on_throttled_code_retry_discards_partial_account() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let address = numbered_address(1);
+    let state = Arc::new(BatchFaultServerState {
+        code_errors: BTreeMap::from([(address, "rate limit")]),
+        live: LiveWire {
+            edit: Some(|reply| {
+                if let Some(items) = reply.as_array_mut()
+                    && let [retry] = items.as_mut_slice()
+                {
+                    *retry = rpc_error(
+                        retry.get("id").unwrap_or(&Value::Null),
+                        -32000,
+                        "block is not canonical",
+                    );
+                }
+            }),
+            ..LiveWire::default()
+        },
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let result = client
+        .prefetch_accounts_and_storage_pinned(&header, &[address], &[])
+        .await;
+    assert!(
+        matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash)
+    );
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
+    assert_eq!(state.nonce_items.load(Ordering::SeqCst), 1);
+    assert_eq!(state.live.items.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
 async fn prefetch_reduced_arrays_share_the_original_lag_budget() {
     let chain = Chain::EthereumMainnet;
     let header = gas_quote_header(chain);

@@ -4220,7 +4220,8 @@ impl ErpcClient {
     /// EIP-1898 `block_hash` (`requireCanonical: true`).
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
-    /// in-flight batches and per-item partial retry for transient lagging-replica errors.
+    /// in-flight batches. Retries lagging reads and allows one delayed retry for individual
+    /// rate limits in a partially successful first response, within the same budget.
     /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
     /// within the same attempt budget. Remaining size or compatibility failures fall back to
     /// bounded single reads. Only an array rejection disables batching for `header.chain`.
@@ -4433,66 +4434,59 @@ impl ErpcClient {
         chain: Chain,
         waiter: PrefetchWaiter,
         collected: &mut PrefetchChunkResults,
-    ) -> Option<(PrefetchRpcItem, RpcError)> {
-        match waiter {
+    ) -> Option<(RpcError, bool)> {
+        let (method, err) = match waiter {
             PrefetchWaiter::Balance(addr, w) => match w.await {
                 Ok(bal) => {
                     collected.balances.insert(addr, bal);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Balance(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBalance",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getBalance", err),
             },
             PrefetchWaiter::Code(addr, w) => match w.await {
                 Ok(code) => {
                     self.telemetry.inc_code_cache_misses();
                     collected.codes.insert(addr, code.0);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Code(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getCode",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getCode", err),
             },
             PrefetchWaiter::Nonce(addr, w) => match w.await {
                 Ok(nonce) => {
                     collected.nonces.insert(addr, nonce.to::<u64>());
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Nonce(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getTransactionCount", err),
             },
             PrefetchWaiter::Storage(addr, slot, w) => match w.await {
                 Ok(word) => {
                     collected.storage.insert((addr, slot), word);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Storage(addr, slot),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getStorageAt",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getStorageAt", err),
             },
-        }
+        };
+        // A decode failure can quote arbitrary response text. Only a JSON-RPC
+        // error object can signal a rate limit on an individual batch item.
+        let detail = err.to_string();
+        let rate_limited = err.as_error_resp().is_some_and(|response| {
+            !is_terminal_code_failure(Some(response), &detail)
+                && classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail).is_some()
+                && (response.code == 429
+                    || classify_transient_transport_detail(
+                        RpcFailureLayer::Protocol,
+                        &response.message,
+                    )
+                    .is_some())
+        });
+        Some((
+            RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail,
+            },
+            rate_limited,
+        ))
     }
 
     async fn execute_prefetch_batch_chunk(
@@ -4548,8 +4542,9 @@ impl ErpcClient {
             let mut retry_next = Vec::new();
             let mut fallback = None;
             let mut terminal = None;
+            let mut only_rate_limits = attempt == first_attempt;
             for (waiter, &item) in waiters.into_iter().zip(&pending) {
-                let Some((_, err)) = self
+                let Some((err, rate_limited)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
@@ -4564,6 +4559,7 @@ impl ErpcClient {
                 match prefetch_fallback(mapped, attempt) {
                     Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
                     Err(err) => {
+                        only_rate_limits &= rate_limited;
                         terminal.get_or_insert(err);
                     }
                     Ok(Some(reason)) => {
@@ -4573,7 +4569,12 @@ impl ErpcClient {
                 }
                 retry_next.push(item);
             }
-            if let Some(err) = terminal {
+            // Retry throttled reads once, alongside any lagging reads, only if
+            // this array made progress. A fallback or another terminal error
+            // keeps the first error instead of sending throttled items as singles.
+            if let Some(err) = terminal
+                && (!only_rate_limits || fallback.is_some() || retry_next.len() == pending.len())
+            {
                 return Err(err);
             }
             if let Some(reason) = fallback {
@@ -6685,8 +6686,8 @@ enum PrefetchFallback {
     BatchUnsupported,
 }
 
-// Only replica lag can retry within the current batch (Ok(None)). Check for terminal
-// failures before interpreting the broad batch and size markers in an error message.
+// Only replica lag returns Ok(None). The caller must inspect the entire response
+// before deciding whether to retry an individual JSON-RPC rate limit.
 fn prefetch_fallback(err: RpcError, attempt: u64) -> Result<Option<PrefetchFallback>, RpcError> {
     let RpcError::RpcCallFailed { ref detail, .. } = err else {
         return Err(err);
