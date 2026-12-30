@@ -1434,6 +1434,13 @@ pub fn contains_evm_address(text: &str) -> bool {
     false
 }
 
+/// Matches `char::from(b).is_whitespace()` across all ASCII bytes (`0x00..=0x7F`), including
+/// vertical tab (`0x0B`), which `u8::is_ascii_whitespace` omits.
+#[inline]
+const fn is_ascii_unicode_whitespace(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b
+}
+
 /// Returns `true` if `text` contains a cleartext fiat symbol + digit (e.g., `$50,000`, `€100`,
 /// `£42`) or a numeric amount adjacent to a known currency/token symbol (e.g., `50,000 USDC`,
 /// `12.5 ETH`, `CHF 1’200`).
@@ -1458,7 +1465,7 @@ pub fn contains_currency_amount(text: &str) -> bool {
                     if b.is_ascii_digit() {
                         return true;
                     }
-                    if !b.is_ascii_whitespace() {
+                    if !is_ascii_unicode_whitespace(b) {
                         saw_fiat = false;
                     }
                 }
@@ -4586,5 +4593,61 @@ mod tests {
                 "prefix_upper failed for {sym}"
             );
         }
+    }
+
+    #[test]
+    fn zero_pii_rejects_vertical_tab_fiat_amount_and_matches_char_whitespace() {
+        // Exhaustive ASCII parity: `is_ascii_unicode_whitespace` must agree with
+        // `char::is_whitespace` on every byte `0x00..=0x7F` (including vertical tab `0x0B`).
+        for b in 0u8..=0x7f {
+            let ch = char::from(b);
+            assert_eq!(
+                is_ascii_unicode_whitespace(b),
+                ch.is_whitespace(),
+                "whitespace parity mismatch for ASCII byte {b:#04x}"
+            );
+            if !b.is_ascii_digit() && b != b'$' {
+                let sample = format!("${ch}100");
+                assert_eq!(
+                    contains_currency_amount(&sample),
+                    ch.is_whitespace(),
+                    "fiat separator mismatch for ASCII byte {b:#04x}"
+                );
+            }
+        }
+
+        // Regression for escaped vertical tab in JSON title (`"$\u000b100"`).
+        let json_with_escaped_vt = r#"{"notification_id":"id-vt","topic_kind":"sentinel","tier":"active","collapse_id":"c-vt","ciphertext_b64":"YWJj","title_generic":"$\u000b100"}"#;
+        let expected_err = NotifyError::CleartextAmountDetected {
+            field: String::from("title_generic"),
+        };
+        assert_eq!(
+            validate_zero_pii_json(json_with_escaped_vt),
+            Err(expected_err),
+            "validate_zero_pii_json must reject escaped vertical-tab fiat amount"
+        );
+        assert_eq!(
+            validate_zero_pii_json_fallback(json_with_escaped_vt),
+            Err(NotifyError::CleartextAmountDetected {
+                field: String::from("title_generic"),
+            }),
+            "validate_zero_pii_json_fallback must reject escaped vertical-tab fiat amount"
+        );
+
+        let envelope_with_vt = ZeroPiiPushEnvelope {
+            notification_id: String::from("id-vt"),
+            topic_kind: PushTopicKind::Sentinel,
+            tier: NotificationTier::Active,
+            collapse_id: String::from("c-vt"),
+            ciphertext_b64: String::from("YWJj"),
+            title_generic: Some(format!("${}100", char::from(0x0b))),
+        };
+        assert_eq!(
+            validate_zero_pii_envelope(&envelope_with_vt),
+            Err(NotifyError::CleartextAmountDetected {
+                field: String::from("title_generic"),
+            }),
+            "validate_zero_pii_envelope must reject vertical-tab fiat amount"
+        );
     }
 }
