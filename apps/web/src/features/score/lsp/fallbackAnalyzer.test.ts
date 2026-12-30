@@ -118,6 +118,34 @@ test("analyzeFallback emits Levenshtein quick-fix for attribute typos, sha256 pi
   assert.ok(unclosed.diagnostics.some((d) => d.code === "E0001"));
 });
 
+test("repeated unresolved references keep their spans, namespace and current declarations", () => {
+  for (const asset of ["reserve1", "reserve2", "unrelated"]) {
+    const source = [
+      `asset "${asset}" {}`,
+      'position "reserve3" {}',
+      "locals {",
+      "  a = [asset.reserve, asset.reserve]",
+      "  b = [position.reserve, position.reserve]",
+      "  c = asset.reserve",
+      "}",
+    ].join("\n");
+    const { diagnostics } = analyzeFallback({ version: 1, source });
+    const expectedAsset = asset === "unrelated" ? undefined : asset;
+    assert.deepEqual(
+      diagnostics.map((d) => d.quick_fixes[0]?.edits[0]?.replacement),
+      [expectedAsset, expectedAsset, "reserve3", "reserve3", expectedAsset],
+    );
+    assert.deepEqual(
+      diagnostics.map((d) => d.span.start_utf16),
+      Array.from(source.matchAll(/\.reserve/g), (match) => match.index + 1),
+    );
+    for (const d of diagnostics) {
+      assert.equal(d.code, "E2001");
+      if (d.quick_fixes.length) assert.deepEqual(d.quick_fixes[0]?.edits[0]?.span, d.span);
+    }
+  }
+});
+
 test("asset hints match full UTF-16 edit distance and keep declaration order on ties", () => {
   // Independent reference with no trimming, band or row reuse.
   function distance(a: string, b: string): number {
