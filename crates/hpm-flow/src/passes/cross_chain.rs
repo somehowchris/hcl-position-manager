@@ -2677,6 +2677,69 @@ impl PredBundleArena {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleRole {
+    Write,
+    PassThrough,
+}
+
+/// A non-writing node with one consumer needs no stored bundle set. Expand
+/// its inputs once at that consumer, keeping the same first-seen order.
+/// Shared nodes still intern a single set for all downstream users.
+#[derive(Default)]
+struct DeferredJoins {
+    uses: Vec<u8>,
+    stack: Vec<usize>,
+    expanded: Vec<usize>,
+}
+
+impl DeferredJoins {
+    fn predecessors<'a>(
+        &'a mut self,
+        in_adj: &'a [SmallVec<[usize; 4]>],
+        node: usize,
+        role: BundleRole,
+    ) -> Option<&'a [usize]> {
+        let preds = in_adj.get(node).map_or(&[][..], SmallVec::as_slice);
+        if self.uses.is_empty() {
+            if role == BundleRole::Write || preds.len() < 2 {
+                return Some(preds);
+            }
+            self.uses.resize(in_adj.len(), 0);
+            for &p in in_adj.iter().flatten() {
+                if let Some(count) = self.uses.get_mut(p) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+
+        // Zero-use nodes never appear in another node's input list, so
+        // zero also identifies a deferred, previously single-use input.
+        if role == BundleRole::PassThrough
+            && let Some(count) = self.uses.get_mut(node)
+            && *count <= 1
+        {
+            *count = 0;
+            return None;
+        }
+        if !preds.iter().any(|&p| self.uses.get(p) == Some(&0)) {
+            return Some(preds);
+        }
+        self.expanded.clear();
+        self.stack.extend(preds.iter().rev().copied());
+        while let Some(p) = self.stack.pop() {
+            if self.uses.get(p) == Some(&0)
+                && let Some(inputs) = in_adj.get(p)
+            {
+                self.stack.extend(inputs.iter().rev().copied());
+            } else {
+                self.expanded.push(p);
+            }
+        }
+        Some(&self.expanded)
+    }
+}
+
 /// Materializes convex, acyclic [`AtomicBundle`]s respecting explicit `batch_id`s and splitting any
 /// group where an external bundle sits on a directed path `A1 -> B1 -> A2`, then verifies the
 /// contracted bundle graph via `hpm_kernel::verify_topo_order` and populates explicit
@@ -2692,6 +2755,7 @@ fn materialize_bundles_and_boundaries(
     let mut node_to_bundle: Vec<Option<u32>> = vec![None; n];
     let mut node_pred_set: Vec<PredBundleSet> = vec![PredBundleSet::Empty; n];
     let mut pred_arena = PredBundleArena::new();
+    let mut joins = DeferredJoins::default();
     let mut open_bundle_for_key: BTreeMap<BundleKey, u32> = BTreeMap::new();
     let mut bundle_members: Vec<(BundleKey, Vec<GraphIdx>)> = Vec::new();
     let mut bundle_dag = BundleDagBuilder::new();
@@ -2707,7 +2771,14 @@ fn materialize_bundles_and_boundaries(
 
         // Propagate predecessor bundles forward in topological order: O(1) sharing along
         // non-writing chains and O(sum(|pred_set|)) generation-stamped dedup on joins.
-        let preds = in_adj.get(u_i).map_or(&[][..], SmallVec::as_slice);
+        let role = if vertex.is_active() && vertex.is_onchain_write() {
+            BundleRole::Write
+        } else {
+            BundleRole::PassThrough
+        };
+        let Some(preds) = joins.predecessors(&in_adj, u_i, role) else {
+            continue;
+        };
         let resolved = pred_arena.resolve_predecessors(
             preds,
             &node_to_bundle,
@@ -2716,7 +2787,7 @@ fn materialize_bundles_and_boundaries(
             &mut pred_buf,
         );
 
-        if !vertex.is_active() || !vertex.is_onchain_write() {
+        if role == BundleRole::PassThrough {
             let stored = match resolved {
                 Some(shared) => shared,
                 None => pred_arena.intern_slice(&pred_buf)?,
@@ -4126,6 +4197,51 @@ mod tests {
                 .last()
                 .is_some_and(|b| b.node_indices == vec![sink_idx]),
             "final split bundle must contain sink_idx cleanly"
+        );
+    }
+
+    #[test]
+    fn defer_single_use_joins_preserves_order_and_shared_inputs() {
+        // A chain of single-use non-writers joins each new write with the
+        // previous total. The last join feeds two writes, so it stays shared.
+        let mut inputs = vec![SmallVec::<[usize; 4]>::new(); 2];
+        let mut joins = DeferredJoins::default();
+        for _ in 1..=1024 {
+            let previous = inputs.len() - 1;
+            inputs.push(SmallVec::new());
+            inputs.push(SmallVec::from_slice(&[previous + 1, previous]));
+        }
+        let shared = inputs.len() - 1;
+        inputs.push(SmallVec::from_slice(&[shared, 0]));
+        inputs.push(SmallVec::from_slice(&[shared]));
+        for i in 0..shared {
+            if i <= 1 || i.is_multiple_of(2) {
+                assert_eq!(
+                    joins.predecessors(&inputs, i, BundleRole::Write),
+                    Some(&[][..])
+                );
+            } else {
+                assert!(
+                    joins
+                        .predecessors(&inputs, i, BundleRole::PassThrough)
+                        .is_none()
+                );
+            }
+        }
+
+        let mut expected: Vec<_> = (2..shared).step_by(2).rev().collect();
+        expected.push(1);
+        assert_eq!(
+            joins.predecessors(&inputs, shared, BundleRole::PassThrough),
+            Some(expected.as_slice())
+        );
+        assert_eq!(
+            joins.predecessors(&inputs, shared + 1, BundleRole::Write),
+            Some(&[shared, 0][..])
+        );
+        assert_eq!(
+            joins.predecessors(&inputs, shared + 2, BundleRole::Write),
+            Some(&[shared][..])
         );
     }
 
