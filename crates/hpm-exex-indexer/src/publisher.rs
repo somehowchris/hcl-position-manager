@@ -1301,6 +1301,9 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
     let mut bulk_backlog: VecDeque<Arc<PreencodedHpmxFrame>> = VecDeque::new();
 
     'peer: loop {
+        // Unsent frames are back in bulk_backlog. Release completed frames before waiting.
+        batch.clear();
+
         // D1-08: If priority overflow saturated while this remote peer was wedged, close the UDS
         // stream immediately so the peer detects EOF and performs a full snapshot resync instead
         // of silently missing a risk signal or reorg.
@@ -1335,7 +1338,6 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
             }
         };
 
-        batch.clear();
         let mut is_priority = match first_item {
             DualLaneItem::Priority(f) => {
                 batch.push(f);
@@ -2842,6 +2844,51 @@ mod tests {
             },
         });
         encode_shared_hpmx_frame(&ev, DEFAULT_MAX_HPMX_FRAME_BYTES).expect("encode priority")
+    }
+
+    #[test]
+    fn idle_outbound_peer_releases_completed_frames() {
+        let (tx, rx) = DualLaneChannel::with_capacities(2, 2);
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let writer = PreemptionInjectWriter {
+            first_call_cap: usize::MAX,
+            out: Arc::clone(&wire),
+            vectored_calls: 0,
+            on_first_write: None,
+        };
+        let mut peer = std::pin::pin!(run_outbound_peer_loop_with_writer(1, rx, writer));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let bulk = [make_bulk_entity_frame(1), make_bulk_entity_frame(2)];
+        let refs = bulk.each_ref().map(Arc::downgrade);
+        let mut expected = Vec::new();
+        for frame in bulk {
+            expected.extend_from_slice(&frame.header_bytes);
+            expected.extend_from_slice(&frame.payload);
+            assert_eq!(tx.send_bulk(frame), BulkSendOutcome::Enqueued);
+        }
+
+        // The writer is always ready, so the peer can only park waiting for more frames.
+        assert!(peer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*wire.lock(), expected);
+        for frame in refs {
+            assert!(frame.upgrade().is_none(), "idle peer retained a bulk frame");
+        }
+
+        let priority = make_priority_risk_frame(3);
+        let sent = Arc::downgrade(&priority);
+        expected.extend_from_slice(&priority.header_bytes);
+        expected.extend_from_slice(&priority.payload);
+        assert_eq!(
+            tx.send_priority_or_buffer(priority),
+            PrioritySendOutcome::Enqueued
+        );
+        assert!(peer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*wire.lock(), expected);
+        assert!(
+            sent.upgrade().is_none(),
+            "idle peer retained a priority frame"
+        );
     }
 
     #[tokio::test]
