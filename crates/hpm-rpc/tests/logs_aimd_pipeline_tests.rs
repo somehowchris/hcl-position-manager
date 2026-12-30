@@ -735,34 +735,41 @@ async fn batch_partial_32005_splits_only_failing_item_without_dropping_siblings(
     );
 }
 
+fn one_log_per_window(item: &Value) -> Value {
+    let (from, _) = extract_filter_range(item);
+    rpc_ok(
+        item.get("id").unwrap_or(&Value::Null),
+        &json!([synthetic_log(from, 0)]),
+    )
+}
+
 #[tokio::test]
-async fn batch_missing_response_id_retries_dropped_subrange_with_zero_loss() {
+async fn batch_missing_response_id_replays_the_whole_array_once_per_scan() {
     let chain = Chain::EthereumMainnet;
-    let dropped_once = Arc::new(AtomicBool::new(false));
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let singles = Arc::new(AtomicUsize::new(0));
     let url = spawn_batch_capable_mock(chain, {
-        let dropped_once = Arc::clone(&dropped_once);
+        let remaining = Arc::clone(&remaining);
+        let singles = Arc::clone(&singles);
         move |req| {
-            let dropped_once = Arc::clone(&dropped_once);
+            let remaining = Arc::clone(&remaining);
+            let singles = Arc::clone(&singles);
             async move {
-                let eval_one = |item: &Value| -> Value {
-                    let id = item.get("id").cloned().unwrap_or(Value::Null);
-                    let (from, to) = extract_filter_range(item);
-                    let out: Vec<Value> = (from..=to)
-                        .filter(|b| b.is_multiple_of(10))
-                        .map(|b| synthetic_log(b, 0))
-                        .collect();
-                    rpc_ok(&id, &Value::Array(out))
+                let Some(arr) = req.as_array() else {
+                    singles.fetch_add(1, Ordering::SeqCst);
+                    return one_log_per_window(&req);
                 };
-                req.as_array().map_or_else(
-                    || eval_one(&req),
-                    |arr| {
-                        let mut replies: Vec<Value> = arr.iter().map(eval_one).collect();
-                        if !dropped_once.swap(true, Ordering::SeqCst) && replies.len() > 1 {
-                            let _ = replies.pop();
-                        }
-                        Value::Array(replies)
-                    },
-                )
+                let mut replies: Vec<_> = arr.iter().rev().map(one_log_per_window).collect();
+                if remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    let _ = replies.pop();
+                    // Even a matched sibling from the incomplete array must be discarded.
+                    let sibling = replies.first_mut().unwrap();
+                    *sibling.get_mut("result").unwrap() = json!([synthetic_log(9_999, 0)]);
+                }
+                Value::Array(replies)
             }
         }
     })
@@ -770,18 +777,77 @@ async fn batch_missing_response_id_retries_dropped_subrange_with_zero_loss() {
     .unwrap();
 
     let client = test_client(chain, url).unwrap();
-    let mut scan = LogScanRequest::new(chain, 2_000, 2_499).with_max_chunk_size(10);
-    scan.initial_chunk_size = 10;
-    let logs = client
-        .get_logs_adaptive(&scan)
+    // One initial probe followed by two waves of 16 full, 16-item batches.
+    let scan = LogScanRequest::new(chain, 1, 513).with_max_chunk_size(1);
+    let expected: Vec<_> = (1..=513).map(|block| (block, 0)).collect();
+    for omissions in [1, 1, 2] {
+        remaining.store(omissions, Ordering::SeqCst);
+        singles.store(0, Ordering::SeqCst);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), omissions == 1);
+        if omissions == 1 {
+            assert_eq!(singles.load(Ordering::SeqCst), 1 + 16);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_rejected_log_batches_still_disable_batching() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        OneOfTwo,
+        TwoMissing,
+        MixedRejection,
+        NodeError,
+        Dropped,
+    }
+
+    let chain = Chain::Base;
+    for (fault, windows) in [
+        (Fault::OneOfTwo, 33),
+        (Fault::TwoMissing, 65),
+        (Fault::MixedRejection, 65),
+        (Fault::NodeError, 65),
+        (Fault::Dropped, 65),
+    ] {
+        let url = spawn_batch_capable_mock(chain, move |req| async move {
+            let Some(arr) = req.as_array() else {
+                return one_log_per_window(&req);
+            };
+            let mut replies: Vec<_> = arr.iter().map(one_log_per_window).collect();
+            let first = arr.first().unwrap();
+            // Only damage the array immediately after the initial single probe.
+            if extract_filter_range(first).0 == 2 {
+                let id = first.get("id").unwrap();
+                match fault {
+                    Fault::OneOfTwo => {
+                        let _ = replies.pop();
+                    }
+                    Fault::TwoMissing => replies.truncate(arr.len() - 2),
+                    Fault::MixedRejection => {
+                        let _ = replies.pop();
+                        *replies.first_mut().unwrap() = rpc_err(id, -32601, "method not found");
+                    }
+                    Fault::NodeError => {
+                        *replies.first_mut().unwrap() =
+                            rpc_err(id, -32001, "missing response for request with ID 0");
+                    }
+                    Fault::Dropped => return Value::Null,
+                }
+            }
+            Value::Array(replies)
+        })
         .await
-        .expect("missing batch response ID must recover with zero dropped blocks");
-    let expected: Vec<(u64, u64)> = (2_000_u64..=2_499)
-        .filter(|b| b.is_multiple_of(10))
-        .map(|b| (b, 0))
-        .collect();
-    assert_exact_log_pairs(&logs, &expected);
-    assert!(dropped_once.load(Ordering::SeqCst));
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let scan = LogScanRequest::new(chain, 1, windows).with_max_chunk_size(1);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (1..=windows).map(|block| (block, 0)).collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert!(!client.is_json_rpc_batch_supported(chain), "{fault:?}");
+    }
 }
 
 #[tokio::test]
