@@ -491,8 +491,9 @@ pub async fn post_plan(
                     .base_compile_options(CompileMode::Check)
                     .contracts_dir
                     .as_deref();
+                let clean = outcome.diagnostics.diagnostics.is_empty();
                 let reusable = cache_key.is_some()
-                    && outcome.diagnostics.diagnostics.is_empty()
+                    && clean
                     && !outcome_has_live_file_dependencies(
                         &outcome,
                         req.source.as_str(),
@@ -521,7 +522,7 @@ pub async fn post_plan(
                     let _ = state.insert_cached_compile(key, Arc::new(artifact));
                     (prog, input_bindings, Vec::new())
                 } else {
-                    let Some(prog) = outcome.program.map(Arc::new) else {
+                    let Some(prog) = outcome.program else {
                         return Err(ApiError::Unprocessable {
                             diag_code: DiagCode::E0001,
                             title: "HCL Compilation Produced No Program",
@@ -530,6 +531,12 @@ pub async fn post_plan(
                             trace_id,
                             diagnostics: outcome.diagnostics.diagnostics,
                         });
+                    };
+                    // Plans with compiler diagnostics do not retain the program.
+                    let prog = if clean {
+                        CachedCompileArtifact::share_program(prog)
+                    } else {
+                        Arc::new(prog)
                     };
                     if reusable && let Some(cached) = &cached {
                         cached.remember_plan_program(&prog);
