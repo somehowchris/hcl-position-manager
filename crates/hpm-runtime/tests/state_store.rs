@@ -2249,6 +2249,45 @@ fn state_store_resplit_late_refusal_rolls_back_earlier_windows() {
     }
 }
 
+#[test]
+fn state_store_resplit_retry_checks_edits_after_the_first_window() {
+    let (fixture, run) = single_log_fixture(2);
+    let store = fixture.open();
+    let mut desired = compound_v2();
+    // The first window is empty even though the last edit has work.
+    let mut ops = vec![edit_policy("compound", 3, 2); 256];
+    ops.push(resplit_op());
+    store.apply_state_ops(run, &ops, &desired).expect("initial");
+    let before = snapshot(&store);
+    ops.pop();
+
+    // Every active row already has the desired version. The last edit
+    // must still be checked, including when it selects by compiled name.
+    ops.push(edit_policy("compound", 2, 2));
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SameVersion,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&store), before);
+    ops.pop();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    ops.push(edit_policy("alias", 2, 3));
+    store.apply_state_ops(run, &ops, &desired).expect("alias");
+    assert_eq!(
+        snapshot(&store)
+            .earmarks
+            .iter()
+            .filter(|row| row.policy_id == policy_id(3))
+            .map(|row| row.received)
+            .sum::<u128>(),
+        2_001
+    );
+    store.verify_invariants().expect("conservation");
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();

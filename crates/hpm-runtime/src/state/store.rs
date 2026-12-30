@@ -688,13 +688,7 @@ impl StateStore {
                         }
                         Some(StateOp::ResplitEarmarks { .. }) => {
                             // Bound the target lookup as well as the sparse key lists.
-                            for chunk in group.chunks(256) {
-                                if !try_resplit_batch(txn, &scope, chunk, policies)? {
-                                    for op in chunk {
-                                        apply_op(txn, &scope, op, policies)?;
-                                    }
-                                }
-                            }
+                            resplit_batches(txn, &scope, group, policies, 256)?;
                             true
                         }
                         _ => false,
@@ -2340,7 +2334,7 @@ fn batch_earmark_keys<K>(
     scope: &OpScope<'_>,
     count: usize,
     mut push: impl FnMut(&mut Vec<K>, EarmarkKey),
-    target: impl Fn(&EarmarkRecord) -> Option<usize>,
+    mut target: impl FnMut(&EarmarkRecord) -> Option<usize>,
 ) -> Result<Option<Vec<Vec<K>>>, StateError> {
     let mut ordered = Vec::with_capacity(count);
     ordered.resize_with(count, Vec::new);
@@ -2427,6 +2421,48 @@ fn resplit_target<'a>(
     Ok(target)
 }
 
+/// Only edits with matching policy names are independent. An alias could
+/// select children written under a different target version.
+fn independent_resplit<'a, 'b>(
+    op: &'a StateOp,
+    policies: &'b BTreeMap<String, CompiledPolicy>,
+) -> Option<(&'b CompiledPolicy, &'a PolicyId)> {
+    let StateOp::ResplitEarmarks { policy, from, to } = op else {
+        return None;
+    };
+    let target = resplit_target(policies, policy, *from, *to).ok()?;
+    (target.name == *policy).then_some((target, from))
+}
+
+/// When the first scan finds no possible parent for any desired policy,
+/// a retry needs no more scans. Validate the remaining edits first, since
+/// even an empty selection must report errors and aliases can still match.
+fn resplit_batches(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+    width: usize,
+) -> Result<(), StateError> {
+    let mut no_parents = group.len() > width;
+    for chunk in group.chunks(width) {
+        if !try_resplit_batch(txn, scope, chunk, policies, &mut no_parents)? {
+            for op in chunk {
+                apply_op(txn, scope, op, policies)?;
+            }
+        } else if no_parents
+            && group
+                .iter()
+                .skip(width)
+                .all(|op| independent_resplit(op, policies).is_some())
+        {
+            break;
+        }
+        no_parents = false;
+    }
+    Ok(())
+}
+
 /// Each policy has one desired version. With matching names and distinct source
 /// and target versions, no child can match a later edit. A duplicate edit has
 /// no unreserved remainder left. Replay individually on aliases or invalid ops.
@@ -2435,26 +2471,23 @@ fn try_resplit_batch(
     scope: &OpScope<'_>,
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
+    no_parents: &mut bool,
 ) -> Result<bool, StateError> {
     const SHORT: usize = 16;
     const RANGE_BYTES: usize = 96 * 1024;
     let mut targets = BTreeMap::new();
     let mut splits = Vec::new();
     for op in group {
-        let StateOp::ResplitEarmarks { policy, from, to } = op else {
+        let Some((target, from)) = independent_resplit(op, policies) else {
             return Ok(false);
         };
-        let Ok(target) = resplit_target(policies, policy, *from, *to) else {
-            return Ok(false);
-        };
-        if target.name != *policy {
-            return Ok(false);
-        }
-        targets.entry((policy.as_str(), from)).or_insert_with(|| {
-            let index = splits.len();
-            splits.push((target, from));
-            index
-        });
+        targets
+            .entry((target.name.as_str(), from))
+            .or_insert_with(|| {
+                let index = splits.len();
+                splits.push((target, from));
+                index
+            });
     }
 
     let mut earmarks = EarmarkTables::open(txn)?;
@@ -2469,6 +2502,13 @@ fn try_resplit_batch(
         }
     };
     let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
+        if *no_parents
+            && let Some(target) = policies.get(&record.policy)
+            && target.id != record.policy_id
+            && !matches!(remaining(record), Ok(0))
+        {
+            *no_parents = false;
+        }
         targets
             .get(&(record.policy.as_str(), &record.policy_id))
             .copied()
@@ -2482,13 +2522,7 @@ fn try_resplit_batch(
     // each time. At most four splits take 256 edits down to 16.
     if group.len() > SHORT && bytes > RANGE_BYTES {
         drop((ordered, splits, earmarks));
-        for chunk in group.chunks(group.len().div_ceil(2)) {
-            if !try_resplit_batch(txn, scope, chunk, policies)? {
-                for op in chunk {
-                    apply_op(txn, scope, op, policies)?;
-                }
-            }
-        }
+        resplit_batches(txn, scope, group, policies, group.len().div_ceil(2))?;
         return Ok(true);
     }
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
