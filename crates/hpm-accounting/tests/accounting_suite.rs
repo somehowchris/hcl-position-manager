@@ -6066,6 +6066,42 @@ fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> Historic
 }
 
 #[test]
+fn cumulative_mwr_uses_opening_nav_until_a_late_deposit() {
+    let mut series = vec![
+        make_mwr_cp(0, 1, Some(U256::from(100u64)), SignedU256::from_i128(100)),
+        make_mwr_cp(1, 2, Some(U256::from(110u64)), SignedU256::ZERO),
+        HistoricalCheckpointInput {
+            swap_realizable_base: Some(U256::from(90u64)),
+            ..make_mwr_cp(2, 3, None, SignedU256::ZERO)
+        },
+    ];
+    let horizon = MwrHorizon::CumulativeWindow;
+    assert_eq!(
+        compute_prefix_mwr_series(&series, horizon),
+        [
+            MwrOutcome::InsufficientData,
+            MwrOutcome::Solved(1_000),
+            MwrOutcome::Solved(-1_000),
+        ]
+    );
+    series.push(make_mwr_cp(
+        3,
+        4,
+        Some(U256::from(120u64)),
+        SignedU256::from_i128(30),
+    ));
+    assert_eq!(
+        compute_prefix_mwr_series(&series, horizon),
+        [
+            MwrOutcome::InsufficientData,
+            MwrOutcome::Solved(1_000),
+            MwrOutcome::Solved(-1_000),
+            MwrOutcome::Solved(-1_000),
+        ]
+    );
+}
+
+#[test]
 fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
     // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
     let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];

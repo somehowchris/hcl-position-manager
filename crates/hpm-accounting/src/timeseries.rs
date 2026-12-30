@@ -42,6 +42,9 @@ const SECS_PER_YEAR_U64: u64 = 31_536_000;
 /// `FP_SCALE_I128 * -65` saturation threshold below which `fp_exp` returns `0`.
 const MIN_EXP_ARG: i128 = -65_000_000_000_000_000_000_000_000_000;
 
+/// Maximum coefficient width the MWR solver accepts without shifting.
+const MWR_UNSHIFTED_BITS: usize = 120;
+
 /// Maximum Rolle derivative recursion depth for Dirichlet multi-root isolation.
 const MAX_ROLLE_DEPTH: usize = 16;
 
@@ -624,11 +627,64 @@ pub fn build_historical_analytics_export(
     })
 }
 
+/// With just an opening investment and a final payout the cumulative objective
+/// is `-opening + closing / (1 + r)`. Its only root has gross return
+/// `closing / opening`. Return the nearest basis point using integer division.
+///
+/// Limit this shortcut to unshifted inputs (see `normalize_dirichlet_terms_into`)
+/// and interior buckets. Around half points leave the existing solver in charge.
+/// Requiring `|2*rem - opening| > opening / 2^18` gives over 0.0000019 bps
+/// clearance, well above the solver's 0.00000000101 bps bracket tolerance at
+/// the highest rate, including any 27-digit exponential rounding.
+fn two_flow_cumulative_bps(opening: U256, closing: U256) -> Option<i64> {
+    if opening.bit_len().max(closing.bit_len()) > MWR_UNSHIFTED_BITS {
+        return None;
+    }
+    let opening = u128::try_from(opening).ok()?;
+    let scaled = u128::try_from(closing)
+        .ok()?
+        .checked_mul(u128::from(BPS_DENOMINATOR))?;
+    let whole = i64::try_from(scaled.checked_div(opening)?).ok()?;
+    let twice_rem = scaled.checked_rem(opening)?.checked_mul(2)?;
+    if twice_rem.abs_diff(opening) <= opening.wrapping_shr(18) {
+        return None;
+    }
+    let bps = whole
+        .checked_add(i64::from(twice_rem > opening))?
+        .checked_sub(i64::from(BPS_DENOMINATOR))?;
+    (bps > MWR_MIN_BPS && bps < MWR_MAX_BPS).then_some(bps)
+}
+
+/// Each prefix with no intervening flows uses the same opening investment.
+/// Fall back for the whole curve on the first exception so the general solver
+/// sees its original sequence of warm-start hints.
+fn cumulative_prefix_without_flows(
+    checkpoints: &[HistoricalCheckpointInput],
+    outcomes: &mut Vec<MwrOutcome>,
+) -> Option<()> {
+    let (first, rest) = checkpoints.split_first()?;
+    let opening = first.onchain_mark_base.or(first.swap_realizable_base)?;
+    outcomes.push(MwrOutcome::InsufficientData);
+    for cp in rest {
+        if !cp.external_cashflow_base.is_zero()
+            || cp.block_ref.timestamp <= first.block_ref.timestamp
+        {
+            return None;
+        }
+        let closing = cp.onchain_mark_base.or(cp.swap_realizable_base)?;
+        outcomes.push(MwrOutcome::Solved(two_flow_cumulative_bps(
+            opening, closing,
+        )?));
+    }
+    Some(())
+}
+
 /// Computes the on-demand prefix MWR curve across a chronological slice of
 /// [`HistoricalCheckpointInput`]s (one [`MwrOutcome`] per checkpoint).
 ///
-/// Maintains the sorted net cash-flow map incrementally across checkpoints, reuses normalized and
-/// derivative scratch buffers, and warm-starts root brackets from the preceding checkpoint's
+/// For a cumulative curve without intervening cash flows, try the opening-to-current
+/// ratio directly. Otherwise maintain the sorted net cash-flow map incrementally, reuse normalized and
+/// derivative scratch buffers, and warm-start root brackets from the preceding checkpoint's
 /// solution with 100% fail-closed fallback to full Rolle isolation.
 #[must_use]
 pub fn compute_prefix_mwr_series(
@@ -636,6 +692,12 @@ pub fn compute_prefix_mwr_series(
     horizon: MwrHorizon,
 ) -> Vec<MwrOutcome> {
     let mut outcomes = Vec::with_capacity(checkpoints.len());
+    if horizon == MwrHorizon::CumulativeWindow {
+        if cumulative_prefix_without_flows(checkpoints, &mut outcomes).is_some() {
+            return outcomes;
+        }
+        outcomes.clear();
+    }
     let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
     let mut has_start_nav = false;
     let mut permanent_overflow = false;
@@ -859,6 +921,18 @@ pub fn compute_mwr_outcome(flows: &[TimedCashFlow], horizon: MwrHorizon) -> MwrO
 /// [`MwrOutcome::NumericOverflow`] if shared normalization would round any non-zero flow to zero.
 #[must_use]
 pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon) -> MwrOutcome {
+    if horizon == MwrHorizon::CumulativeWindow
+        && let [opening, closing] = flows
+        && opening.timestamp_unix_secs < closing.timestamp_unix_secs
+        && opening.amount_base.is_negative()
+        && !closing.amount_base.is_negative()
+        && let Some(bps) = two_flow_cumulative_bps(
+            opening.amount_base.magnitude(),
+            closing.amount_base.magnitude(),
+        )
+    {
+        return MwrOutcome::Solved(bps);
+    }
     if flows.len() < 2 {
         return MwrOutcome::InsufficientData;
     }
@@ -991,7 +1065,7 @@ fn normalize_dirichlet_terms_into(
     // (~90 bits) stays `<= 210` bits inside `SignedU256`, leaving > 45 bits of accumulation
     // headroom. If shared right-shifting would round ANY non-zero flow to zero, fail closed with
     // `NumericOverflow` rather than silently dropping the cash flow!
-    let shift = max_bit_len.saturating_sub(120);
+    let shift = max_bit_len.saturating_sub(MWR_UNSHIFTED_BITS);
 
     out.reserve(terms.len());
     for t in terms {
@@ -3212,6 +3286,50 @@ mod tests {
                 assert_eq!(count_sign_changes(&deriv) + 1, changes, "mask {mask:08b}");
             }
         }
+    }
+
+    #[test]
+    fn two_flow_cumulative_returns_match_full_isolation() {
+        let opening = U256::from(10_000_000_000u64);
+        for (end, expected) in [
+            (1_000_000u64, None), // lower search endpoint
+            (2_000_000, Some(-9_998)),
+            (9_999_499_998, Some(-1)),
+            (9_999_499_999, None), // within the half-bps guard
+            (9_999_500_000, None),
+            (9_999_500_002, Some(0)),
+            (10_000_000_000, Some(0)),
+            (10_000_499_998, Some(0)),
+            (10_000_500_000, None),
+            (10_000_500_001, None),
+            (10_000_500_002, Some(1)),
+            (1_009_999_000_000, Some(999_999)),
+            (1_010_000_000_000, None), // upper search endpoint
+        ] {
+            let closing = U256::from(end);
+            assert_eq!(two_flow_cumulative_bps(opening, closing), expected);
+            let first = WideTimedCashFlow {
+                timestamp_unix_secs: 0,
+                amount_base: SignedU256::negative(opening),
+            };
+            let last = WideTimedCashFlow {
+                timestamp_unix_secs: u64::MAX,
+                amount_base: SignedU256::positive(closing),
+            };
+            // A third zero entry forces the general solver with identical net terms.
+            let zero = WideTimedCashFlow {
+                timestamp_unix_secs: 1,
+                amount_base: SignedU256::ZERO,
+            };
+            let horizon = MwrHorizon::CumulativeWindow;
+            assert_eq!(
+                compute_mwr_outcome_wide(&[first, last], horizon),
+                compute_mwr_outcome_wide(&[first, zero, last], horizon)
+            );
+        }
+        assert_eq!(two_flow_cumulative_bps(U256::MAX, U256::MAX), None);
+        assert_eq!(two_flow_cumulative_bps(U256::ZERO, opening), None);
+        assert_eq!(two_flow_cumulative_bps(opening, U256::ZERO), None);
     }
 
     #[test]
