@@ -2796,10 +2796,45 @@ struct MatchedCounterpartyLog {
 fn collect_counterparty_swap_lookups(
     footprint: &WalletLogFootprint,
 ) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
+    // Opposing transfers require at least two interactions in the same block.
+    // The scanner visits blocks in order. Unsorted inputs still take the full path.
+    let logs = &footprint.interactions;
+    if logs
+        .windows(2)
+        .take(16)
+        .filter(|pair| matches!(pair, [a, b] if a.block_number == b.block_number))
+        .count()
+        <= 4
+        && logs.is_sorted_by_key(|inter| inter.block_number)
+    {
+        let blocks = logs.chunk_by(|a, b| a.block_number == b.block_number);
+        return collect_from_transfers(
+            footprint,
+            blocks
+                .filter(|block| {
+                    block.len() > 1
+                        && [InteractionDirection::Inflow, InteractionDirection::Outflow]
+                            .iter()
+                            .all(|dir| {
+                                block.iter().any(|i| {
+                                    i.event_name == "ERC20.Transfer" && i.direction == *dir
+                                })
+                            })
+                })
+                .flatten(),
+        );
+    }
+    collect_from_transfers(footprint, logs)
+}
+
+fn collect_from_transfers<'a>(
+    footprint: &WalletLogFootprint,
+    logs: impl IntoIterator<Item = &'a DiscoveredInteraction>,
+) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
     // Group non-zero wallet ERC-20 transfers by tx to find opposing-token same-counterparty pairs
     // that do not yet have a wallet-indexed Swap log (e.g. Balancer V2/V3 Vault.Swap).
     let mut tx_pairs: BTreeMap<TxLogKey, TxTransferEndpoints> = BTreeMap::new();
-    for inter in &footprint.interactions {
+    for inter in logs {
         if inter.event_name != "ERC20.Transfer"
             || inter.amount.is_zero()
             || inter.direction == InteractionDirection::Neutral
@@ -4166,6 +4201,54 @@ mod tests {
             });
             assert_eq!(actual, expected, "transfer count {n}");
         }
+    }
+
+    #[test]
+    fn sparse_counterparty_lookups_preserve_hashless_pairs_in_unordered_logs() {
+        use InteractionDirection::{Inflow, Outflow};
+
+        let cp = Address::repeat_byte(1);
+        let a = Address::repeat_byte(2);
+        let b = Address::repeat_byte(3);
+        let mut footprint = WalletLogFootprint::default();
+        let singletons = (1..=18).map(|block| (block, 7, 0, Outflow, a));
+        for (block_number, tx_index, log_index, direction, asset) in singletons.chain([
+            (19, 7, 0, Outflow, a),
+            (19, 7, 1, Inflow, b),
+            (20, 7, 0, Outflow, a),
+            (20, 8, 1, Inflow, b), // Different transactions.
+            (21, 7, 0, Outflow, a),
+            (21, 7, 1, Inflow, a), // Same asset.
+            (22, 7, 0, Inflow, a),
+            (22, 7, 1, Inflow, b), // Same direction.
+        ]) {
+            footprint.interactions.push(DiscoveredInteraction {
+                block_number,
+                tx_hash: B256::ZERO,
+                tx_index,
+                log_index,
+                emitter: asset,
+                protocol: ProtocolId::Weth,
+                event_name: "ERC20.Transfer",
+                direction,
+                asset,
+                amount: U256::from(1),
+                token_id: None,
+            });
+            footprint.erc20_transfer_meta.insert(
+                (block_number, tx_index, log_index),
+                TransferCounterpartyMeta {
+                    from: (direction == Inflow).then_some(cp),
+                    to: (direction == Outflow).then_some(cp),
+                },
+            );
+        }
+        let expected = BTreeMap::from([((19, cp), BTreeSet::from([(19, B256::ZERO, 7)]))]);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
+
+        // Separate the two legs of block 19 while keeping the sparse prefix ordered.
+        footprint.interactions.sort_by_key(|row| row.log_index);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
     }
 
     #[test]
