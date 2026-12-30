@@ -491,10 +491,12 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
         }
 
-        let mut working = PoolSnapshot::clone(active.as_ref());
+        // Header and log reads can stall or fail. Keep the reconciled snapshot
+        // shared until a rollback or forward application needs a private copy.
+        let mut working = Arc::clone(&active);
         let mut reorg_recovery = if diverged {
             Some(
-                self.rollback_to_common_ancestor(chain, &mut working)
+                self.rollback_to_common_ancestor(chain, Arc::make_mut(&mut working))
                     .await?,
             )
         } else {
@@ -502,7 +504,9 @@ impl<'a> DeltaSyncEngine<'a> {
         };
         if target_block <= working.header.block_number {
             // Publish the rollback or restore the reconciled baseline if a writer replaced it.
-            let published = self.store.set_active_snapshot_in_memory(chain, working)?;
+            let published = self
+                .store
+                .set_active_snapshot_in_memory(chain, Arc::unwrap_or_clone(working))?;
             return Ok(DeltaSyncReport::without_forward_blocks(
                 chain,
                 published,
@@ -537,6 +541,7 @@ impl<'a> DeltaSyncEngine<'a> {
             )?;
         }
 
+        let mut working = Arc::unwrap_or_clone(working);
         if self.non_log_refresh_mode == NonLogRefreshMode::PublishedBlockOnly {
             return Box::pin(self.sync_published_windows(
                 chain,
@@ -786,7 +791,7 @@ impl<'a> DeltaSyncEngine<'a> {
     async fn fetch_verified_headers_and_logs(
         &self,
         chain: Chain,
-        working: &mut PoolSnapshot,
+        working: &mut Arc<PoolSnapshot>,
         lookup: &PoolAddressLookup,
         target_block: u64,
         reorg_recovery: &mut Option<ReorgRecoveryReport>,
@@ -814,7 +819,9 @@ impl<'a> DeltaSyncEngine<'a> {
 
             if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
                 if attempt == 0 {
-                    let recovery = self.rollback_to_common_ancestor(chain, working).await?;
+                    let recovery = self
+                        .rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                        .await?;
                     *reorg_recovery = Some(recovery);
                     continue;
                 }
@@ -902,8 +909,10 @@ impl<'a> DeltaSyncEngine<'a> {
             if let Some((expected, observed)) = post_scan_reorg {
                 if attempt == 0 {
                     if self.tip_diverged(chain, working).await? {
-                        *reorg_recovery =
-                            Some(self.rollback_to_common_ancestor(chain, working).await?);
+                        *reorg_recovery = Some(
+                            self.rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                                .await?,
+                        );
                     }
                     continue;
                 }
@@ -11369,6 +11378,48 @@ mod pipeline_batch_tests {
             topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
             data: (r0, r1).abi_encode(),
         });
+    }
+
+    #[tokio::test]
+    async fn fetching_forward_headers_and_logs_keeps_the_snapshot_shared() {
+        let tip = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"tip"),
+            parent_hash: keccak256(b"parent"),
+            timestamp: 1_750_000_000,
+        };
+        let (snapshot, _) = build_five_family_snapshot(&tip);
+        let lookup = PoolAddressLookup::from_snapshot(&snapshot, &HashMap::new(), &[]).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(TestBlock {
+            number: 1_001,
+            hash: keccak256(b"next"),
+            parent_hash: tip.hash,
+            timestamp: tip.timestamp + 2,
+        });
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let snapshot = Arc::new(snapshot);
+        let mut working = Arc::clone(&snapshot);
+        let mut recovery = None;
+
+        // The first range is valid. The second requests an unavailable header.
+        for target in [1_001, 1_002] {
+            let fetched = engine
+                .fetch_verified_headers_and_logs(
+                    Chain::Base,
+                    &mut working,
+                    &lookup,
+                    target,
+                    &mut recovery,
+                )
+                .await;
+            assert_eq!(fetched.is_ok(), target == 1_001);
+            assert!(recovery.is_none());
+            assert!(Arc::ptr_eq(&working, &snapshot));
+        }
     }
 
     #[tokio::test]
