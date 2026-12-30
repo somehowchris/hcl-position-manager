@@ -595,6 +595,7 @@ impl HpmCoreHandle {
                 // Only keep an accepted hydration. Demo mode ignores this command.
                 let mut rows = command_json;
                 rows.replace_range(..offset, "");
+                rows.shrink_to_fit();
                 state.cache.live_rows = Some(rows);
             }
             (prev, out)
