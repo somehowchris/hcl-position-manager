@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fetchPortfolioPositions } from "./client";
 import {
   SSE_INITIAL_RECONNECT_MS,
   resetWorkbenchSseForTest,
@@ -136,6 +137,39 @@ test("workbenchCache never caches on SSR (typeof window === undefined)", () => {
   hydratePortfolioCache(sample);
   assert.equal(getCachedPortfolio(), null);
   assert.deepEqual(reconcileInitialPortfolio(sample), { result: sample, shouldFetch: false });
+});
+
+test("evicted positions require fresh proof of an identical live response", async (t) => {
+  await withBrowserWindow(async () => {
+    const tag = `W/"hpm-positions-${"a".repeat(43)}"`;
+    const headers = { "x-hpm-source": "live", etag: tag };
+    const requests: Headers[] = [];
+    let response = Response.json({ owner: "original" }, { headers });
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      requests.push(new Headers(init.headers));
+      return response;
+    });
+    const first = await fetchPortfolioCached(fetchPortfolioPositions);
+    assert.equal(first.ok, true);
+    assert.equal(requests[0]?.get("if-none-match"), null);
+    invalidatePortfolioCache();
+    assert.equal(getCachedPortfolio(), null);
+    response = new Response(null, { status: 304, headers });
+    assert.equal(await fetchPortfolioCached(fetchPortfolioPositions), first);
+    assert.equal(requests[1]?.get("if-none-match"), tag);
+    for (const invalid of [{ ...headers, etag: '"other"' }, { ...headers, "x-hpm-source": "demo" }, {}]) {
+      response = new Response(null, { status: 304, headers: invalid });
+      assert.equal((await fetchPortfolioPositions()).ok, false);
+    }
+    response = Response.json({ owner: "new" }, { headers });
+    const changed = await fetchPortfolioPositions();
+    assert.equal(changed.ok && changed.data.owner, "new");
+    response = Response.json({ owner: "preview", source: "demo" }, { headers });
+    const demo = await fetchPortfolioPositions();
+    assert.equal(demo.ok && demo.source, "demo");
+    response = new Response(null, { status: 503, headers });
+    assert.equal((await fetchPortfolioPositions()).ok, false);
+  });
 });
 
 test("a sleeping tab replaces the shared portfolio promise before a late success can refill it", async (t) => {
