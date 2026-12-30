@@ -2207,6 +2207,48 @@ fn state_store_resplit_displaces_pending_parents_on_several_legs() {
     assert_eq!(snapshot(&limited.open()), before);
 }
 
+#[test]
+fn state_store_resplit_late_refusal_rolls_back_earlier_windows() {
+    let fixture = Fixture::new();
+    let name = |i| format!("policy{i}");
+    // Sixty-five distinct transactions grow each list to 128 slots. At
+    // eighteen targets the selection crosses the sparse planning threshold.
+    let run = policy_harvests(&fixture.open(), 18, 65, name);
+    let mut desired = BTreeMap::new();
+    let mut ops = Vec::new();
+    for i in 0..18 {
+        let mut target = policy(policy_id(2), &[7_500, 2_500]);
+        target.name = name(i);
+        target.sources = vec![vault(i)];
+        ops.push(edit_policy(&target.name, 1, 2));
+        desired.insert(target.name.clone(), target);
+    }
+    let before = snapshot(&fixture.open());
+    let mut refused = desired.clone();
+    refused
+        .get_mut(&name(17))
+        .expect("last policy")
+        .legs
+        .clear();
+    assert!(matches!(
+        fixture.open().apply_state_ops(run, &ops, &refused),
+        Err(StateError::PolicyOp { policy, reason: PolicyRefusal::SharesCannotSplit }) if policy == name(17)
+    ));
+    assert_eq!(snapshot(&fixture.open()), before);
+
+    let individual = Fixture::new();
+    std::fs::copy(&fixture.path, &individual.path).expect("identical stores");
+    apply_individually(&individual.open(), run, &ops, &desired);
+    let expected = snapshot(&individual.open());
+    for _ in 0..2 {
+        fixture
+            .open()
+            .apply_state_ops(run, &ops, &desired)
+            .expect("batch");
+        assert_eq!(snapshot(&fixture.open()), expected);
+    }
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();

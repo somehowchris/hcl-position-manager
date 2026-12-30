@@ -687,7 +687,15 @@ impl StateStore {
                             try_release_batch(txn, &scope, group, policies)?
                         }
                         Some(StateOp::ResplitEarmarks { .. }) => {
-                            try_resplit_batch(txn, &scope, group, policies)?
+                            // Bound the target lookup as well as the sparse key lists.
+                            for chunk in group.chunks(256) {
+                                if !try_resplit_batch(txn, &scope, chunk, policies)? {
+                                    for op in chunk {
+                                        apply_op(txn, &scope, op, policies)?;
+                                    }
+                                }
+                            }
+                            true
                         }
                         _ => false,
                     };
@@ -2331,7 +2339,7 @@ fn batch_earmark_keys<K>(
     earmarks: &EarmarkTables<'_>,
     scope: &OpScope<'_>,
     count: usize,
-    push: impl Fn(&mut Vec<K>, EarmarkKey),
+    mut push: impl FnMut(&mut Vec<K>, EarmarkKey),
     target: impl Fn(&EarmarkRecord) -> Option<usize>,
 ) -> Result<Option<Vec<Vec<K>>>, StateError> {
     let mut ordered = Vec::with_capacity(count);
@@ -2428,6 +2436,8 @@ fn try_resplit_batch(
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
+    const SHORT: usize = 16;
+    const RANGE_BYTES: usize = 96 * 1024;
     let mut targets = BTreeMap::new();
     let mut splits = Vec::new();
     for op in group {
@@ -2440,7 +2450,7 @@ fn try_resplit_batch(
         if target.name != *policy {
             return Ok(false);
         }
-        targets.entry((policy.as_str(), *from)).or_insert_with(|| {
+        targets.entry((policy.as_str(), from)).or_insert_with(|| {
             let index = splits.len();
             splits.push((target, from));
             index
@@ -2448,16 +2458,39 @@ fn try_resplit_batch(
     }
 
     let mut earmarks = EarmarkTables::open(txn)?;
-    let Some(ordered) =
-        batch_earmark_keys(&earmarks, scope, targets.len(), ParentRun::push, |record| {
-            targets
-                .get(&(record.policy.as_str(), record.policy_id))
-                .copied()
-        })?
+    let mut bytes = 0_usize;
+    let push = |runs: &mut Vec<ParentRun>, key| {
+        if group.len() <= SHORT || bytes <= RANGE_BYTES {
+            // The scan reserves one slot immediately before the first push.
+            let old = if runs.is_empty() { 0 } else { runs.capacity() };
+            ParentRun::push(runs, key);
+            let added = runs.capacity().saturating_sub(old);
+            bytes = bytes.saturating_add(added.saturating_mul(size_of::<ParentRun>()));
+        }
+    };
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
+        targets
+            .get(&(record.policy.as_str(), &record.policy_id))
+            .copied()
+    })?
     else {
         return Ok(false);
     };
     drop(targets);
+    // Keep the common case and empty retries to one scan. Replan an
+    // oversized selection before the first write, halving the width
+    // each time. At most four splits take 256 edits down to 16.
+    if group.len() > SHORT && bytes > RANGE_BYTES {
+        drop((ordered, splits, earmarks));
+        for chunk in group.chunks(group.len().div_ceil(2)) {
+            if !try_resplit_batch(txn, scope, chunk, policies)? {
+                for op in chunk {
+                    apply_op(txn, scope, op, policies)?;
+                }
+            }
+        }
+        return Ok(true);
+    }
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
         // Children can only reuse keys within their receipt log. Within a log
         // the active index and EarmarkKey both order parents by leg, then part.
