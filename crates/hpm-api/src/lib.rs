@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod openapi;
 pub mod state;
 pub mod telemetry;
+mod ws_transport;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -233,15 +234,18 @@ async fn serve_listener(
     // cancelling the listener itself also wakes the sockets.
     let stop_sockets = Arc::new(stop_sockets);
     let signal_sockets = Arc::downgrade(&stop_sockets);
-    let result = axum::serve(listener, router_with_streams(state, events, websocket))
-        .with_graceful_shutdown(async move {
+    let result = ws_transport::serve(
+        listener,
+        router_with_streams(state, events, websocket),
+        async move {
             shutdown.await;
             drop(stop_streams);
             if let Some(signal) = signal_sockets.upgrade() {
                 signal.send_replace(true);
             }
-        })
-        .await;
+        },
+    )
+    .await;
     // The router is gone, so only outstanding upgrades can hold receivers.
     if tokio::time::timeout(Duration::from_secs(1), stop_sockets.closed())
         .await
