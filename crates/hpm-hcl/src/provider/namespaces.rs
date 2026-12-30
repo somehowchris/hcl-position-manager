@@ -1,7 +1,7 @@
 //! Provider call namespaces backed by the verified contract registry.
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::B256;
@@ -21,13 +21,98 @@ use crate::schema::{
     BlockLabel, check_allowed_attributes, parse_b256_literal, require_single_label,
 };
 
+const CHAIN_SLOTS: usize = 4;
+
+#[inline]
+const fn chain_slot(chain: Chain) -> usize {
+    match chain {
+        Chain::EthereumMainnet => 0,
+        Chain::Base => 1,
+        Chain::Optimism => 2,
+        Chain::ArbitrumOne => 3,
+    }
+}
+
+/// Deterministic zero-syscall 64-bit string hasher for immutable provider namespace tables.
+#[derive(Default)]
+struct FastStrHasher {
+    state: u64,
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.state;
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        let mut rem = 0u64;
+        if let Some((&[b0, b1, b2, b3], rest)) = tail.split_first_chunk::<4>() {
+            rem = u64::from(u32::from_le_bytes([b0, b1, b2, b3]));
+            for (idx, &byte) in rest.iter().enumerate() {
+                let shift = u32::try_from(idx.saturating_mul(8).saturating_add(32)).unwrap_or(32);
+                rem |= u64::from(byte) << shift;
+            }
+            h = (h.rotate_left(5) ^ rem).wrapping_mul(K);
+        } else if !tail.is_empty() {
+            for (idx, &byte) in tail.iter().enumerate() {
+                let shift = u32::try_from(idx.saturating_mul(8)).unwrap_or(0);
+                rem |= u64::from(byte) << shift;
+            }
+            h = (h.rotate_left(5) ^ rem).wrapping_mul(K);
+        }
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.state = (h.rotate_left(5) ^ len_u64).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.state = (self.state.rotate_left(5) ^ u64::from(i)).wrapping_mul(K);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastStrHasher>>;
+type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastStrHasher>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamespaceEntry {
+    Interface(u32),
+    Contract(u32),
+    Deployment(u32),
+}
+
+#[derive(Clone, Debug)]
+struct CompiledDeployment {
+    name: String,
+    /// Dense `Chain -> contract index` lookup table (`None` if unbound on that chain).
+    by_chain: [Option<u32>; CHAIN_SLOTS],
+}
+
 /// All manifest-backed names declared by one provider. A name has only one meaning.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderNamespaces {
-    interfaces: BTreeMap<String, Interface>,
-    contracts: BTreeMap<String, CompiledContract>,
-    contracts_by_id: BTreeMap<Chain, BTreeMap<String, String>>,
-    deployments: BTreeMap<String, BTreeMap<Chain, String>>,
+    interfaces: Vec<Interface>,
+    /// Contracts sorted lexicographically by `alias` (matches canonical `BTreeMap` order).
+    contracts: Vec<CompiledContract>,
+    /// Deployments sorted lexicographically by `name` (matches canonical `BTreeMap` order).
+    deployments: Vec<CompiledDeployment>,
+    /// Unified single-probe O(1) index across interfaces, contracts, and deployments.
+    by_name: FastHashMap<String, NamespaceEntry>,
+    /// Per-chain O(1) manifest `ContractId -> contract slot` index (first lexicographical alias).
+    contracts_by_id: [FastHashMap<String, u32>; CHAIN_SLOTS],
+    /// Per-chain sorted contract slot indices (in `alias` lexicographical order).
+    contracts_on_chain: [Vec<u32>; CHAIN_SLOTS],
+    /// Per-chain sorted `(deployment_idx, contract_idx)` pairs (in `name` lexicographical order).
+    deployments_on_chain: [Vec<(u32, u32)>; CHAIN_SLOTS],
 }
 
 #[derive(Clone, Debug)]
@@ -68,21 +153,37 @@ impl<'a> CallNamespace<'a> {
 impl ProviderNamespaces {
     /// Number of verified manifest `contract` bindings declared in this provider module.
     #[must_use]
-    pub fn contract_count(&self) -> usize {
+    pub const fn contract_count(&self) -> usize {
         self.contracts.len()
+    }
+
+    #[inline]
+    fn contract_at(&self, idx: u32) -> Option<&CompiledContract> {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|slot| self.contracts.get(slot))
     }
 
     /// Returns a compiled contract by its provider-local alias.
     #[must_use]
     pub fn contract(&self, alias: &str) -> Option<&CompiledContract> {
-        self.contracts.get(alias)
+        match self.by_name.get(alias)? {
+            &NamespaceEntry::Contract(idx) => self.contract_at(idx),
+            NamespaceEntry::Interface(_) | NamespaceEntry::Deployment(_) => None,
+        }
     }
 
     /// Resolves a deployment name on `chain` to its compiled contract.
     #[must_use]
     pub fn deployment(&self, name: &str, chain: Chain) -> Option<&CompiledContract> {
-        let alias = self.deployments.get(name)?.get(&chain)?;
-        self.contracts.get(alias.as_str())
+        let &NamespaceEntry::Deployment(dep_idx) = self.by_name.get(name)? else {
+            return None;
+        };
+        let dep = usize::try_from(dep_idx)
+            .ok()
+            .and_then(|slot| self.deployments.get(slot))?;
+        let contract_idx = (*dep.by_chain.get(chain_slot(chain))?)?;
+        self.contract_at(contract_idx)
     }
 
     /// Looks up a compiled contract on `chain` by its manifest [`ContractId`].
@@ -94,8 +195,8 @@ impl ProviderNamespaces {
     /// Looks up a compiled contract on `chain` by its manifest contract id string.
     #[must_use]
     pub(crate) fn contract_by_id_str(&self, id: &str, chain: Chain) -> Option<&CompiledContract> {
-        let alias = self.contracts_by_id.get(&chain)?.get(id)?;
-        self.contracts.get(alias.as_str())
+        let &contract_idx = self.contracts_by_id.get(chain_slot(chain))?.get(id)?;
+        self.contract_at(contract_idx)
     }
 
     /// Iterates `(alias, address)` for every `contract` declared on `chain`.
@@ -103,10 +204,14 @@ impl ProviderNamespaces {
         &self,
         chain: Chain,
     ) -> impl Iterator<Item = (&str, alloy_primitives::Address)> {
-        self.contracts
-            .iter()
-            .filter(move |(_, c)| c.chain == chain)
-            .map(|(alias, c)| (alias.as_str(), c.address))
+        let indices = self
+            .contracts_on_chain
+            .get(chain_slot(chain))
+            .map_or(&[][..], Vec::as_slice);
+        indices.iter().filter_map(move |&idx| {
+            let contract = self.contract_at(idx)?;
+            Some((contract.alias.as_str(), contract.address))
+        })
     }
 
     /// Iterates `(name, address)` for every `deployment` bound on `chain`.
@@ -114,10 +219,16 @@ impl ProviderNamespaces {
         &self,
         chain: Chain,
     ) -> impl Iterator<Item = (&str, alloy_primitives::Address)> {
-        self.deployments.iter().filter_map(move |(name, map)| {
-            let alias = map.get(&chain)?;
-            let contract = self.contracts.get(alias.as_str())?;
-            Some((name.as_str(), contract.address))
+        let pairs = self
+            .deployments_on_chain
+            .get(chain_slot(chain))
+            .map_or(&[][..], Vec::as_slice);
+        pairs.iter().filter_map(move |&(dep_idx, contract_idx)| {
+            let dep = usize::try_from(dep_idx)
+                .ok()
+                .and_then(|slot| self.deployments.get(slot))?;
+            let contract = self.contract_at(contract_idx)?;
+            Some((dep.name.as_str(), contract.address))
         })
     }
 
@@ -125,18 +236,22 @@ impl ProviderNamespaces {
     #[must_use]
     pub fn recipe_env(&self, chain: Chain, site: Site) -> Env {
         let mut env = Env::new(site);
-        env.contracts.extend(
-            self.contracts
-                .iter()
-                .filter(|(_, contract)| contract.chain == chain)
-                .map(|(name, _)| String::from(name.as_str())),
-        );
-        env.deployments.extend(
-            self.deployments
-                .iter()
-                .filter(|(_, bindings)| bindings.contains_key(&chain))
-                .map(|(name, _)| String::from(name.as_str())),
-        );
+        let slot = chain_slot(chain);
+        if let Some(indices) = self.contracts_on_chain.get(slot) {
+            env.contracts.extend(indices.iter().filter_map(|&idx| {
+                self.contract_at(idx)
+                    .map(|contract| String::from(contract.alias.as_str()))
+            }));
+        }
+        if let Some(pairs) = self.deployments_on_chain.get(slot) {
+            env.deployments
+                .extend(pairs.iter().filter_map(|&(dep_idx, _)| {
+                    usize::try_from(dep_idx)
+                        .ok()
+                        .and_then(|i| self.deployments.get(i))
+                        .map(|dep| String::from(dep.name.as_str()))
+                }));
+        }
         env
     }
 
@@ -146,7 +261,7 @@ impl ProviderNamespaces {
         chain: Chain,
         span: SourceSpan,
     ) -> Result<ContractId, Diagnostic> {
-        let contract = self.contracts.get(alias).ok_or_else(|| {
+        let contract = self.contract(alias).ok_or_else(|| {
             error(
                 DiagCode::E3106,
                 span,
@@ -185,37 +300,93 @@ impl ProviderNamespaces {
         chain: Chain,
         span: SourceSpan,
     ) -> Result<CallNamespace<'_>, Diagnostic> {
-        if let Some(interface) = self.interfaces.get(name) {
-            return Ok(CallNamespace::Interface {
-                sha256: interface.sha256,
-                abi: &interface.abi,
-            });
-        }
-        let alias = match self.deployments.get(name) {
-            Some(deployment) => deployment.get(&chain).map(String::as_str).ok_or_else(|| {
-                error(
-                    DiagCode::E2108,
-                    span,
-                    format!("deployment `{name}` has no contract on {chain}"),
-                )
-            })?,
-            None => name,
-        };
-        let contract = self.contracts.get(alias).ok_or_else(|| {
-            error(
+        let Some(&entry) = self.by_name.get(name) else {
+            return Err(error(
                 DiagCode::E3102,
                 span,
                 format!("unknown call namespace `{name}`"),
-            )
-        })?;
-        if contract.chain != chain {
-            return Err(error(
-                DiagCode::E2108,
-                span,
-                format!("contract `{alias}` is on {}, not {chain}", contract.chain),
             ));
+        };
+        match entry {
+            NamespaceEntry::Interface(iface_idx) => {
+                let interface = usize::try_from(iface_idx)
+                    .ok()
+                    .and_then(|slot| self.interfaces.get(slot))
+                    .ok_or_else(|| {
+                        error(
+                            DiagCode::E3102,
+                            span,
+                            format!("unknown call namespace `{name}`"),
+                        )
+                    })?;
+                Ok(CallNamespace::Interface {
+                    sha256: interface.sha256,
+                    abi: &interface.abi,
+                })
+            }
+            NamespaceEntry::Deployment(dep_idx) => {
+                let dep = usize::try_from(dep_idx)
+                    .ok()
+                    .and_then(|slot| self.deployments.get(slot))
+                    .ok_or_else(|| {
+                        error(
+                            DiagCode::E3102,
+                            span,
+                            format!("unknown call namespace `{name}`"),
+                        )
+                    })?;
+                let contract_idx = dep
+                    .by_chain
+                    .get(chain_slot(chain))
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        error(
+                            DiagCode::E2108,
+                            span,
+                            format!("deployment `{name}` has no contract on {chain}"),
+                        )
+                    })?;
+                let contract = self.contract_at(contract_idx).ok_or_else(|| {
+                    error(
+                        DiagCode::E3102,
+                        span,
+                        format!("unknown call namespace `{name}`"),
+                    )
+                })?;
+                if contract.chain != chain {
+                    return Err(error(
+                        DiagCode::E2108,
+                        span,
+                        format!(
+                            "contract `{}` is on {}, not {chain}",
+                            contract.alias, contract.chain
+                        ),
+                    ));
+                }
+                Ok(CallNamespace::Contract(contract))
+            }
+            NamespaceEntry::Contract(contract_idx) => {
+                let contract = self.contract_at(contract_idx).ok_or_else(|| {
+                    error(
+                        DiagCode::E3102,
+                        span,
+                        format!("unknown call namespace `{name}`"),
+                    )
+                })?;
+                if contract.chain != chain {
+                    return Err(error(
+                        DiagCode::E2108,
+                        span,
+                        format!(
+                            "contract `{}` is on {}, not {chain}",
+                            contract.alias, contract.chain
+                        ),
+                    ));
+                }
+                Ok(CallNamespace::Contract(contract))
+            }
         }
-        Ok(CallNamespace::Contract(contract))
     }
 }
 
@@ -224,9 +395,10 @@ pub(super) fn compile(
     registry: &ContractRegistry,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ProviderNamespaces {
-    let mut names = BTreeSet::new();
+    let mut names = FastHashSet::default();
     let mut results = ProviderNamespaces::default();
     let mut pending_deployments = Vec::new();
+    let mut raw_interfaces: Vec<(String, Interface)> = Vec::new();
     let scope = EvalEnv::default();
     let contract_options = ContractResolveCtx {
         registry: Some(registry),
@@ -258,7 +430,7 @@ pub(super) fn compile(
                     compile_contract_block(arena, block, scope, &contract_options, diagnostics)
                 {
                     if matches!(contract.source, ContractSource::VerifiedHash { .. }) {
-                        results.contracts.insert(String::from(name), contract);
+                        results.contracts.push(contract);
                     } else {
                         diagnostics.push(error(
                             DiagCode::E3106,
@@ -279,7 +451,7 @@ pub(super) fn compile(
                 );
                 match compile_interface(arena, block, registry, diagnostics) {
                     Ok(Some(interface)) => {
-                        results.interfaces.insert(String::from(name), interface);
+                        raw_interfaces.push((String::from(name), interface));
                     }
                     Ok(None) => {}
                     Err(diag) => diagnostics.push(diag),
@@ -288,21 +460,102 @@ pub(super) fn compile(
             _ => {}
         }
     }
-    for (alias, contract) in &results.contracts {
-        if let ContractSource::VerifiedHash { contract_id, .. } = &contract.source {
+
+    // Sort contracts lexicographically by `alias` once so `contracts_by_id` first-alias
+    // precedence and per-chain iteration match `BTreeMap` order identically.
+    results
+        .contracts
+        .sort_unstable_by(|a, b| a.alias.cmp(&b.alias));
+
+    index_compiled_namespaces(
+        arena,
+        &mut results,
+        raw_interfaces,
+        pending_deployments,
+        diagnostics,
+    );
+    results
+}
+
+fn index_compiled_namespaces(
+    arena: &AstArena,
+    results: &mut ProviderNamespaces,
+    raw_interfaces: Vec<(String, Interface)>,
+    pending_deployments: Vec<(&str, &BlockNode)>,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let total_entries = raw_interfaces
+        .len()
+        .saturating_add(results.contracts.len())
+        .saturating_add(pending_deployments.len());
+    results.by_name.reserve(total_entries);
+    results.interfaces.reserve(raw_interfaces.len());
+    for (name, interface) in raw_interfaces {
+        if let Ok(iface_idx) = u32::try_from(results.interfaces.len()) {
+            results.interfaces.push(interface);
             results
-                .contracts_by_id
-                .entry(contract.chain)
-                .or_default()
-                .entry(String::from(contract_id.as_str()))
-                .or_insert_with(|| String::from(alias.as_str()));
+                .by_name
+                .insert(name, NamespaceEntry::Interface(iface_idx));
         }
     }
+
+    for (idx, contract) in results.contracts.iter().enumerate() {
+        let Ok(c_idx) = u32::try_from(idx) else {
+            continue;
+        };
+        let slot = chain_slot(contract.chain);
+        results.by_name.insert(
+            String::from(contract.alias.as_str()),
+            NamespaceEntry::Contract(c_idx),
+        );
+        if let Some(list) = results.contracts_on_chain.get_mut(slot) {
+            list.push(c_idx);
+        }
+        if let ContractSource::VerifiedHash { contract_id, .. } = &contract.source
+            && let Some(id_map) = results.contracts_by_id.get_mut(slot)
+        {
+            id_map
+                .entry(String::from(contract_id.as_str()))
+                .or_insert(c_idx);
+        }
+    }
+
+    // Compile deployments in source order to preserve exact diagnostic ordering, then sort
+    // lexicographically by deployment name for deterministic iteration order.
+    results.deployments.reserve(pending_deployments.len());
     for (name, block) in pending_deployments {
-        let contracts = compile_deployment(arena, block, &results.contracts, diagnostics);
-        results.deployments.insert(String::from(name), contracts);
+        let by_chain = compile_deployment(
+            arena,
+            block,
+            &results.by_name,
+            &results.contracts,
+            diagnostics,
+        );
+        results.deployments.push(CompiledDeployment {
+            name: String::from(name),
+            by_chain,
+        });
     }
     results
+        .deployments
+        .sort_unstable_by(|a, b| a.name.cmp(&b.name));
+
+    for (idx, dep) in results.deployments.iter().enumerate() {
+        let Ok(d_idx) = u32::try_from(idx) else {
+            continue;
+        };
+        results.by_name.insert(
+            String::from(dep.name.as_str()),
+            NamespaceEntry::Deployment(d_idx),
+        );
+        for (slot, maybe_contract) in dep.by_chain.iter().enumerate() {
+            if let Some(c_idx) = *maybe_contract
+                && let Some(list) = results.deployments_on_chain.get_mut(slot)
+            {
+                list.push((d_idx, c_idx));
+            }
+        }
+    }
 }
 
 fn compile_interface(
@@ -340,10 +593,11 @@ fn compile_interface(
 fn compile_deployment(
     arena: &AstArena,
     block: &BlockNode,
-    contracts: &BTreeMap<String, CompiledContract>,
+    by_name: &FastHashMap<String, NamespaceEntry>,
+    contracts: &[CompiledContract],
     diagnostics: &mut DiagnosticEnvelope,
-) -> BTreeMap<Chain, String> {
-    let mut entries = BTreeMap::new();
+) -> [Option<u32>; CHAIN_SLOTS] {
+    let mut entries = [None; CHAIN_SLOTS];
     for attr in arena
         .child_attrs(block.attrs)
         .iter()
@@ -360,8 +614,14 @@ fn compile_deployment(
             ));
             continue;
         };
-        let Some((alias, contract)) = contract_ref(arena, attr.value)
-            .and_then(|alias| contracts.get(alias).map(|contract| (alias, contract)))
+        let Some((alias, contract_idx, contract)) =
+            contract_ref(arena, attr.value).and_then(|alias| match by_name.get(alias) {
+                Some(&NamespaceEntry::Contract(c_idx)) => usize::try_from(c_idx)
+                    .ok()
+                    .and_then(|i| contracts.get(i))
+                    .map(|contract| (alias, c_idx, contract)),
+                _ => None,
+            })
         else {
             diagnostics.push(error(
                 DiagCode::E3106,
@@ -378,18 +638,20 @@ fn compile_deployment(
             ));
             continue;
         }
-        match entries.entry(chain) {
-            Entry::Vacant(entry) => {
-                entry.insert(String::from(alias));
+        let slot = chain_slot(chain);
+        if let Some(cell) = entries.get_mut(slot) {
+            if cell.is_some() {
+                diagnostics.push(error(
+                    DiagCode::E2105,
+                    attr.span,
+                    format!("deployment declares {chain} more than once"),
+                ));
+            } else {
+                *cell = Some(contract_idx);
             }
-            Entry::Occupied(_) => diagnostics.push(error(
-                DiagCode::E2105,
-                attr.span,
-                format!("deployment declares {chain} more than once"),
-            )),
         }
     }
-    if entries.is_empty() && block.attrs.is_empty() {
+    if entries.iter().all(Option::is_none) && block.attrs.is_empty() {
         diagnostics.push(error(
             DiagCode::E2108,
             block.ident_span,
@@ -475,6 +737,108 @@ contract "eth_only" {{
         assert!(
             ns.contract_by_id_str("nonexistent", Chain::Base).is_none(),
             "unknown contract id must return None"
+        );
+    }
+
+    fn sample_multi_chain_namespaces() -> (
+        super::ProviderNamespaces,
+        alloy_primitives::Address,
+        alloy_primitives::Address,
+    ) {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry =
+            ContractRegistry::load_from_dir(&root.join("contracts")).expect("load registry");
+        let weth_base = registry
+            .get_by_id(&ContractId::new("weth_base").expect("weth_base"))
+            .expect("weth_base entry");
+        let weth_eth = registry
+            .get_by_id(&ContractId::new("weth_eth").expect("weth_eth"))
+            .expect("weth_eth entry");
+        let src = format!(
+            concat!(
+                "contract \"z_base_weth\" {{\nchain = \"base\"\naddress = \"{0}\"\nregistry_ref = \"weth_base\"\nverified_hash = \"{1:#x}\"\n}}\n",
+                "contract \"a_base_weth\" {{\nchain = \"base\"\naddress = \"{0}\"\nregistry_ref = \"weth_base\"\nverified_hash = \"{1:#x}\"\n}}\n",
+                "contract \"m_eth_weth\" {{\nchain = \"mainnet\"\naddress = \"{2}\"\nregistry_ref = \"weth_eth\"\nverified_hash = \"{3:#x}\"\n}}\n",
+                "deployment \"z_dep\" {{\nbase = contract.z_base_weth\nmainnet = contract.m_eth_weth\n}}\n",
+                "deployment \"a_dep\" {{\nbase = contract.a_base_weth\n}}\n",
+            ),
+            weth_base.address.to_checksum(None),
+            weth_base.codehash,
+            weth_eth.address.to_checksum(None),
+            weth_eth.codehash,
+        );
+        let sf = SourceFile::new(FileId(2), "ns_full.hcl", src).expect("source");
+        let ns = compile_provider_namespaces(&sf, &registry).expect("namespaces compile");
+        (ns, weth_base.address, weth_eth.address)
+    }
+
+    #[test]
+    fn flat_hash_and_chain_slot_indices_preserve_deployment_and_iteration_parity() {
+        use crate::recipe::Site;
+
+        let (ns, base_addr, eth_addr) = sample_multi_chain_namespaces();
+        assert_eq!(ns.contract_count(), 3);
+        assert_eq!(
+            ns.contract("a_base_weth").map(|c| c.address),
+            Some(base_addr)
+        );
+        assert!(ns.contract("a_dep").is_none());
+        assert_eq!(
+            ns.deployment("z_dep", Chain::EthereumMainnet)
+                .map(|c| c.alias.as_str()),
+            Some("m_eth_weth")
+        );
+        assert!(ns.deployment("a_dep", Chain::EthereumMainnet).is_none());
+
+        let base_contracts: Vec<(&str, _)> = ns.contract_addresses_on(Chain::Base).collect();
+        assert_eq!(
+            base_contracts,
+            vec![("a_base_weth", base_addr), ("z_base_weth", base_addr)]
+        );
+        let base_deps: Vec<(&str, _)> = ns.deployment_addresses_on(Chain::Base).collect();
+        assert_eq!(base_deps, vec![("a_dep", base_addr), ("z_dep", base_addr)]);
+        let eth_deps: Vec<(&str, _)> = ns.deployment_addresses_on(Chain::EthereumMainnet).collect();
+        assert_eq!(eth_deps, vec![("z_dep", eth_addr)]);
+
+        let env_base = ns.recipe_env(Chain::Base, Site::Observe);
+        assert_eq!(
+            env_base.contracts.iter().cloned().collect::<Vec<_>>(),
+            vec![String::from("a_base_weth"), String::from("z_base_weth")]
+        );
+        assert_eq!(
+            env_base.deployments.iter().cloned().collect::<Vec<_>>(),
+            vec![String::from("a_dep"), String::from("z_dep")]
+        );
+    }
+
+    #[test]
+    fn resolve_preserves_chain_and_unknown_namespace_error_parity() {
+        use crate::provider::namespaces::CallNamespace;
+        use hpm_domain::{DiagCode, SourceSpan};
+
+        let (ns, _, _) = sample_multi_chain_namespaces();
+        let span = SourceSpan::new(FileId(2), 0, 1);
+        assert!(matches!(
+            ns.resolve("z_dep", Chain::Base, span),
+            Ok(CallNamespace::Contract(c)) if c.alias == "z_base_weth"
+        ));
+        assert_eq!(
+            ns.resolve("a_dep", Chain::EthereumMainnet, span)
+                .unwrap_err()
+                .code,
+            DiagCode::E2108
+        );
+        assert_eq!(
+            ns.resolve("a_base_weth", Chain::EthereumMainnet, span)
+                .unwrap_err()
+                .code,
+            DiagCode::E2108
+        );
+        assert_eq!(
+            ns.resolve("missing_ns", Chain::Base, span)
+                .unwrap_err()
+                .code,
+            DiagCode::E3102
         );
     }
 }
