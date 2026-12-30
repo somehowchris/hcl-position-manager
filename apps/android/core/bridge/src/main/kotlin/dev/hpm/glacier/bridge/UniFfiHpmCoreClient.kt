@@ -2,6 +2,9 @@ package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Strongly typed Kotlin facade aligned 1:1 with the UniFFI 0.31.2 bindings generated at
@@ -179,8 +182,9 @@ class UniFfiHpmCoreClient(
             null
         }
         val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
+        val beforeDispatch = cachedSnapshot
         val out = bridge.dispatchJson(cmdJson)
-        val snap = applyDispatchDeltaLocked(out)
+        val snap = applyDispatchDeltaLocked(command, out, beforeDispatch)
         val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
         // Two-phase durability (`P0-05`): `PersistSigningIntent` is returned in `effects` for
         // `HpmEffectCoordinator` to commit atomically via `journalStore` and acknowledge with
@@ -245,20 +249,145 @@ class UniFfiHpmCoreClient(
         return updated
     }
 
-    private fun applyDispatchDeltaLocked(out: NativeDispatchOutput): ViewModelSnapshot {
+    private fun applyDispatchDeltaLocked(
+        command: AppCommand,
+        out: NativeDispatchOutput,
+        beforeDispatch: ViewModelSnapshot?,
+    ): ViewModelSnapshot {
         val prev = cachedSnapshot ?: return loadFullSnapshotLocked()
-        // Reuse `prev` immediately whenever the cache is already at `out.revision` — covering
-        // both no-op dispatches (`dirtyMask == 0`) AND state-changing dispatches (`dirtyMask != 0`)
-        // where a synchronous `observeRevisions()` callback already applied the incremental delta
-        // before `bridge.dispatchJson()` returned.
+        val selection = command is AppCommand.ToggleFleetPin || command is AppCommand.SelectHistoryPoint
+        // A synchronous observer may have already merged the dispatch. Without that callback,
+        // dirty selection data at an unchanged revision is ambiguous and needs a full read.
         if (out.revision == prev.revision) {
+            if (selection && prev === beforeDispatch &&
+                (out.dirtyMask != 0 || out.dirtySlicesJson != "[]" || out.effectsJson != "[]")
+            ) return loadFullSnapshotLocked()
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
+            if (selection) {
+                val next = runCatching { mergeSelectionLocked(command, out, prev) }.getOrNull()
+                    ?: return loadFullSnapshotLocked()
+                cachedSnapshot = next
+                return applyWalletOverrideLocked(next)
+            }
             return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson)
         }
         // Revision gap or reset: fall back cleanly to full snapshot resync.
         return loadFullSnapshotLocked()
+    }
+
+    /**
+     * These two reducer arms only change pin membership or the selected point. Never infer
+     * either from a click. Require Rust's value and exactly one matching counter advance.
+     */
+    private fun mergeSelectionLocked(
+        command: AppCommand,
+        out: NativeDispatchOutput,
+        prev: ViewModelSnapshot,
+    ): ViewModelSnapshot? {
+        if (out.revision <= 0 || out.effectsJson != "[]") return null
+        val revs = prev.sliceRevs
+        val expected = when (command) {
+            is AppCommand.SelectHistoryPoint -> {
+                if (out.dirtyMask != (1 shl 4) || out.dirtySlicesJson != """["history"]""") return null
+                if (revs.historyRev !in 0 until Long.MAX_VALUE) return null
+                revs.copy(historyRev = revs.historyRev + 1)
+            }
+            is AppCommand.ToggleFleetPin -> {
+                if (out.dirtyMask != (1 shl 3) || out.dirtySlicesJson != """["fleet"]""") return null
+                if (revs.fleetRev !in 0 until Long.MAX_VALUE) return null
+                revs.copy(fleetRev = revs.fleetRev + 1)
+            }
+            else -> return null
+        }
+        val rows = prev.fleet.rows
+        val first = if (command is AppCommand.ToggleFleetPin) {
+            rows.indexOfFirst { it.positionId == command.positionId }
+        } else -1
+        val query = when {
+            command is AppCommand.ToggleFleetPin && first >= 0 ->
+                JsonObject(mapOf("fleet_pin" to JsonPrimitive(command.positionId)))
+            command is AppCommand.SelectHistoryPoint && command.index in prev.history.points.indices ->
+                JsonPrimitive("history_point")
+            else -> null
+        }
+        // Hidden pins and out-of-range points need the ordinary complete slice. Reloading
+        // unrelated slices can rederive time-dependent fields such as the Sentinel heartbeat.
+        val raw = if (query == null) {
+            bridge.dirtySlicesPayloadJson(out.dirtyMask)
+        } else {
+            val cursor = RustWireAdapter.sliceRevisionsObject(revs, query)
+            bridge.dirtySlicesIfChangedJson(prev.revision, cursor.toString())
+        } ?: return null
+        val root = json.parseToJsonElement(raw) as? JsonObject ?: return null
+        if (root.size != 3 || root["revision"] != JsonPrimitive(out.revision) ||
+            root["slice_revs"] != RustWireAdapter.sliceRevisionsObject(expected)
+        ) return null
+
+        val value = root["selection_v1"] as? JsonObject
+        val next = when {
+            value == null -> decodeFullSelectionLocked(root, prev, command, first) ?: return null
+            query == null -> return null
+            command is AppCommand.SelectHistoryPoint -> {
+                if (value.size != 1 || value["selected_point_index"] != JsonPrimitive(command.index)) return null
+                prev.copy(
+                    revision = out.revision,
+                    sliceRevs = expected,
+                    history = prev.history.copy(selectedPointIndex = command.index),
+                )
+            }
+            command is AppCommand.ToggleFleetPin -> {
+                val id = command.positionId
+                if (value.size != 2 || value["position_id"] != JsonPrimitive(id)) return null
+                val pinned = when (value["pinned"]) {
+                    JsonPrimitive(true) -> true
+                    JsonPrimitive(false) -> false
+                    else -> return null
+                }
+                // Duplicate IDs share a pin. Keep the old snapshot and all unrelated rows intact.
+                val updated = rows.toMutableList()
+                for (i in first until rows.size) {
+                    if (rows[i].positionId == id) updated[i] = rows[i].copy(pinned = pinned)
+                }
+                prev.copy(revision = out.revision, sliceRevs = expected, fleet = prev.fleet.copy(rows = updated))
+            }
+            else -> return null
+        }
+        return next.takeIf { bridge.currentRevision() == out.revision }
+    }
+
+    // Older libraries also return complete dirty slices for opt-in polls. Require explicit
+    // selection data for visible targets before using the ordinary decoder (which has UI defaults).
+    private fun decodeFullSelectionLocked(
+        root: JsonObject,
+        prev: ViewModelSnapshot,
+        command: AppCommand,
+        first: Int,
+    ): ViewModelSnapshot? {
+        val slices = root["slices"] as? JsonObject ?: return null
+        if (slices.size != 1) return null
+        when (command) {
+            is AppCommand.SelectHistoryPoint -> {
+                val history = slices["history"] as? JsonObject ?: return null
+                // Rust omits selected_point_index when it clears an out-of-range selection.
+                if (command.index in prev.history.points.indices &&
+                    history["selected_point_index"] != JsonPrimitive(command.index)
+                ) return null
+                if ((history["points"] as? JsonArray)?.size != prev.history.points.size) return null
+            }
+            is AppCommand.ToggleFleetPin -> {
+                val fleet = slices["fleet"] as? JsonObject ?: return null
+                val pins = fleet["pinned_ids"] as? JsonArray ?: return null
+                if (pins.any { it !is JsonPrimitive || !it.isString }) return null
+                val rows = fleet["rows"] as? JsonArray ?: return null
+                if (rows.size != prev.fleet.rows.size ||
+                    (first >= 0 && (rows[first] as? JsonObject)?.get("id") != JsonPrimitive(command.positionId))
+                ) return null
+            }
+            else -> return null
+        }
+        return RustWireAdapter.decodeDirtySlicesPayload(root, prev, json, selectedWalletOverride)
     }
 
     private fun syncDirtySlicesLocked(

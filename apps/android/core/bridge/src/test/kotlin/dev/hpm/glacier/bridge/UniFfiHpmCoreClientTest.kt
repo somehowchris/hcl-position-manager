@@ -460,6 +460,98 @@ class UniFfiHpmCoreClientTest {
         assertEquals(2, observed.size)
     }
 
+    @Test
+    fun failedSelectionDispatchLeavesTheCachedSnapshotUntouched() {
+        val full = SliceAwareFakeBridge(baseNowMs)
+        val failure = IllegalStateException("native dispatch failed")
+        var calls = 0
+        val bridge = object : HpmCoreBridge by full {
+            override fun dispatchJson(commandJson: String): NativeDispatchOutput {
+                calls++
+                throw failure
+            }
+        }
+        val repo = HpmCoreRepository(UniFfiHpmCoreClient(bridge, FixtureHpmCoreClient(TestHarnessConfig())))
+        val before = repo.snapshot.value
+        val result = runCatching { repo.dispatchImmediate(AppCommand.ToggleFleetPin("pos_1")) }
+        assertEquals(failure, result.exceptionOrNull())
+        assertEquals(1, calls)
+        assertEquals(1, full.fullSnapshotCalls)
+        assertEquals(before, repo.snapshot.value)
+        assertEquals(before, repo.client.snapshot())
+    }
+
+    @Test
+    fun selectionRequiresAnExactDispatchAndAtomicSnapshotOtherwiseReloads() {
+        val pin = NativeDispatchOutput(2, 8, """["fleet"]""", "[]")
+        fun exercise(
+            result: NativeDispatchOutput = pin,
+            compact: Boolean = false,
+            metadata: (String) -> String? = { it },
+        ) {
+            val full = SliceAwareFakeBridge(baseNowMs)
+            var calls = 0
+            val bridge = object : HpmCoreBridge by full {
+                override fun dispatchJson(commandJson: String): NativeDispatchOutput {
+                    assertEquals("""{"cmd":"toggle_fleet_pin","position_id":"pos_1"}""", commandJson)
+                    calls++
+                    full.revision = result.revision
+                    full.fleetRev++
+                    return result
+                }
+
+                override fun snapshotJson(): String {
+                    val raw = full.snapshotJson()
+                    return if (calls == 0) raw else raw.replace(
+                        "\"search_query\":",
+                        "\"pinned_ids\": [\"pos_1\"], \"search_query\":",
+                    )
+                }
+
+                override fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? {
+                    assertEquals(1L, sinceRevision)
+                    assertTrue(sinceSliceRevsJson.contains(""""selection_v1":{"fleet_pin":"pos_1"}"""))
+                    val revs = full.sliceRevisionsJson()
+                    val selection = """{"position_id":"pos_1","pinned":true}"""
+                    return metadata("""{"revision":2,"slice_revs":$revs,"selection_v1":$selection}""")
+                }
+            }
+            val client = UniFfiHpmCoreClient(bridge, FixtureHpmCoreClient(TestHarnessConfig()))
+            val repo = HpmCoreRepository(client)
+            val dispatched = repo.dispatchImmediate(AppCommand.ToggleFleetPin("pos_1"))
+            assertEquals(1, calls)
+            assertEquals(if (compact) 1 else 2, full.fullSnapshotCalls)
+            assertEquals(result.revision, dispatched.revision)
+            assertEquals(2L, dispatched.sliceRevs.fleetRev)
+            assertEquals(RustWireAdapter.decodeSnapshot(bridge.snapshotJson()), repo.snapshot.value)
+            assertTrue(repo.fleet.value.rows.single().pinned)
+            if (result.effectsJson != "[]") assertEquals(listOf(AppEffect.CancelRequest(9)), dispatched.effects)
+        }
+        exercise(compact = true)
+        exercise(pin.copy(dirtyMask = 24))
+        exercise(pin.copy(dirtyMask = 16, dirtySlicesJson = """["history"]"""))
+        exercise(pin.copy(dirtySlicesJson = """["fleet","shell"]"""))
+        exercise(pin.copy(revision = 0))
+        exercise(pin.copy(revision = 1))
+        exercise(pin.copy(revision = 3))
+        exercise(pin.copy(effectsJson = """[{"effect":"cancel_request","request_seq":9}]"""))
+        exercise { null }
+        exercise { error("selection transport unavailable") }
+        exercise { "{" }
+        exercise { it.replace("pos_1", "pos_2") }
+        exercise { it.replace("selection_v1", "selection_v2") }
+        exercise { it.replace("selection_v1", "slices") }
+        exercise { it.replace("\"selection_v1\"", "\"slices\":{},\"selection_v1\"") }
+        exercise { it.substringBefore("\"selection_v1\"") + "\"slices\":{}}" }
+        exercise { it.substringBefore("\"selection_v1\"") + "\"slices\":{\"fleet\":{\"pinned_ids\":[1]}}}" }
+        exercise { it.replace("true", "\"false\"") }
+        exercise { it.replace("\"pinned\":true", "\"pinned\":true,\"extra\":1") }
+        exercise { it.replace("\"revision\":2", "\"revision\":3") }
+        exercise { it.replace("\"fleet_rev\": 2", "\"fleet_rev\": 1") }
+        exercise { it.replace("\"shell_rev\": 1", "\"shell_rev\": 2") }
+        exercise { it.replace("\"review_rev\": 2", "\"review_rev\": 1") }
+    }
+
     private fun sampleRustSnapshotJson(
         revision: Long,
         route: String,

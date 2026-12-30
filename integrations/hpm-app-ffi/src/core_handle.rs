@@ -346,6 +346,67 @@ fn serialize_dirty_slices_payload_cached(
     Ok(out)
 }
 
+// An optional, versioned projection on the existing poll cursor. Old libraries
+// ignore this field and return their usual complete dirty slices. A projection
+// is never placed in `slices`, where a consumer could mistake it for a full slice.
+#[derive(Deserialize)]
+struct SelectionOptions {
+    selection_v1: Option<SelectionQuery>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SelectionQuery {
+    FleetPin(String),
+    HistoryPoint,
+}
+
+fn selection_payload(
+    snap: &ViewModelSnapshot,
+    dirty: DirtySlices,
+    cursor: &str,
+) -> Result<Option<String>, HpmFfiError> {
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Selection<'a> {
+        Fleet { position_id: &'a str, pinned: bool },
+        History { selected_point_index: Option<usize> },
+    }
+
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        revision: u64,
+        slice_revs: &'a SliceRevisions,
+        selection_v1: Selection<'a>,
+    }
+
+    // Keep the normal SliceRevisions decoder unchanged. Only look for a hint on a
+    // matching poll. An absent or unknown option requests the usual complete slice.
+    let Ok(SelectionOptions {
+        selection_v1: Some(query),
+    }) = serde_json::from_str(cursor)
+    else {
+        return Ok(None);
+    };
+    let selection_v1 = match &query {
+        SelectionQuery::FleetPin(id) if dirty.mask == DirtySlices::FLEET => Selection::Fleet {
+            position_id: id,
+            pinned: snap.fleet.pinned_ids.contains(id),
+        },
+        SelectionQuery::HistoryPoint if dirty.mask == DirtySlices::HISTORY => Selection::History {
+            selected_point_index: snap.history.selected_point_index,
+        },
+        _ => return Ok(None),
+    };
+    serde_json::to_string(&Payload {
+        revision: snap.revision,
+        slice_revs: &snap.slice_revs,
+        selection_v1,
+    })
+    .map(Some)
+    .map_err(|err| HpmFfiError::from_serde(&err))
+}
+
 fn diff_slice_revisions_mask(prev: &SliceRevisions, curr: &SliceRevisions) -> DirtySlices {
     let pairs: [(u64, u64, u16); SLICE_COUNT] = [
         (prev.review_rev, curr.review_rev, DirtySlices::REVIEW),
@@ -684,6 +745,12 @@ impl HpmCoreHandle {
                 }
             })?;
         let dirty = diff_slice_revisions_mask(&known, &snap.slice_revs);
+        if since_revision.checked_add(1) == Some(snap.revision)
+            && matches!(dirty.mask, DirtySlices::FLEET | DirtySlices::HISTORY)
+            && let Some(payload) = selection_payload(snap, dirty, &since_slice_revs_json)?
+        {
+            return Ok(Some(payload));
+        }
         serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
     }
 
@@ -992,6 +1059,111 @@ mod tests {
             return Err(format!("{label}: export_authorization_json mismatch"));
         }
         verify_slice_views(h, label)
+    }
+
+    #[test]
+    fn selection_reads_match_core_and_only_selection_fields_change() -> Result<(), String> {
+        let handle =
+            HpmCoreHandle::new_fixture_demo(String::from("{}")).map_err(|e| e.to_string())?;
+        let id = String::from("synthetic-🧊\"");
+        let pin = serde_json::json!({"cmd": "toggle_fleet_pin", "position_id": id});
+        for (cmd, key) in [
+            (pin.to_string(), Some(id.clone())),
+            (pin.to_string(), Some(id)),
+            (
+                String::from(r#"{"cmd":"select_history_point","index":0}"#),
+                None,
+            ),
+            (
+                String::from(r#"{"cmd":"select_history_point","index":null}"#),
+                None,
+            ),
+        ] {
+            let mut before = handle.state.lock().core.snapshot().clone();
+            let out = handle.dispatch_json(cmd).map_err(|e| e.to_string())?;
+            let mut cursor = serde_json::to_value(before.slice_revs).map_err(|e| e.to_string())?;
+            let query = key.as_ref().map_or_else(
+                || serde_json::json!("history_point"),
+                |id| serde_json::json!({"fleet_pin": id}),
+            );
+            cursor
+                .as_object_mut()
+                .ok_or("cursor")?
+                .insert("selection_v1".into(), query);
+            // A pre-extension handle decodes exactly the same cursor, ignoring the opt-in.
+            let legacy: SliceRevisions =
+                serde_json::from_value(cursor.clone()).map_err(|e| e.to_string())?;
+            if legacy != before.slice_revs {
+                return Err(String::from("legacy poll cursor changed"));
+            }
+            let raw = handle
+                .dirty_slices_if_changed_json(before.revision, cursor.to_string())
+                .map_err(|e| e.to_string())?
+                .ok_or("expected selection")?;
+            let actual: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let guard = handle.state.lock();
+            let snap = guard.core.snapshot();
+            before.revision = out.revision;
+            before.slice_revs = snap.slice_revs;
+            let expected = if let Some(position_id) = key {
+                before.fleet.pinned_ids.clone_from(&snap.fleet.pinned_ids);
+                serde_json::json!({
+                    "revision": snap.revision, "slice_revs": snap.slice_revs,
+                    "selection_v1": {"position_id": position_id, "pinned": snap.fleet.pinned_ids.contains(&position_id)},
+                })
+            } else {
+                before.history.selected_point_index = snap.history.selected_point_index;
+                serde_json::json!({
+                    "revision": snap.revision, "slice_revs": snap.slice_revs,
+                    "selection_v1": {"selected_point_index": snap.history.selected_point_index},
+                })
+            };
+            if actual != expected || &before != snap {
+                return Err(format!(
+                    "selection projection diverged from the core: {raw}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn poll_projection_requires_an_opt_in_and_the_matching_contiguous_slice() -> Result<(), String>
+    {
+        let handle =
+            HpmCoreHandle::new_fixture_demo(String::from("{}")).map_err(|e| e.to_string())?;
+        let previous = handle.current_revision();
+        let cursor = handle.slice_revisions_json().map_err(|e| e.to_string())?;
+        let history = format!(
+            r#"{{"selection_v1":"history_point",{}"#,
+            cursor.trim_start_matches('{')
+        );
+        let pin = String::from(r#"{"cmd":"toggle_fleet_pin","position_id":"test"}"#);
+        let poll = |since, cursor| {
+            handle
+                .dirty_slices_if_changed_json(since, cursor)
+                .map_err(|e| e.to_string())
+        };
+        let _ = handle.dispatch_json(pin).map_err(|e| e.to_string())?;
+        let full = handle
+            .dirty_slices_payload_json(DirtySlices::FLEET)
+            .map_err(|e| e.to_string())?;
+        if poll(previous, cursor.clone())?.as_ref() != Some(&full)
+            || poll(previous, history.clone())?.as_ref() != Some(&full)
+            || poll(handle.current_revision(), history.clone())?.is_some()
+        {
+            return Err(String::from(
+                "poll returned a projection without a matching request",
+            ));
+        }
+        let _ = handle
+            .dispatch_json(String::from(r#"{"cmd":"select_history_point","index":1}"#))
+            .map_err(|e| e.to_string())?;
+        if poll(previous, history)? != poll(previous, cursor)? {
+            return Err(String::from("poll projected across a revision gap"));
+        }
+        Ok(())
     }
 
     #[test]
