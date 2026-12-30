@@ -49,6 +49,32 @@ test("tablet navigation keeps connection status clear of preferences", async ({ 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(768);
 });
 
+test("opening the locale picker prepares Swiss German without changing the current language", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const ready = page.waitForRequest("**/api/hpm/v1/events*");
+  await page.goto("/analytics/history");
+  await ready;
+  const picker = page.getByTestId("locale-select");
+  await picker.focus();
+  await picker.hover();
+
+  // Check the lazy chunk by content, independent of the production build hash.
+  const catalog = page.waitForResponse(async (response) =>
+    response.request().resourceType() === "script" &&
+    response.ok() && (await response.text()).includes("Anzeigesprache"),
+  );
+  await picker.click();
+  await catalog;
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveValue("en-US");
+  await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
+  await expect(page.locator("main h1")).toHaveText("Wallet history");
+
+  await picker.selectOption("de-CH");
+  await expect(page.locator("main h1")).toHaveText("Wallet-Verlauf");
+  await expect(page.locator("html")).toHaveAttribute("lang", "de-CH");
+});
+
 test("changing locale leaves Fleet appearance attributes alone", async ({ page }) => {
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await page.goto("/fleet");
