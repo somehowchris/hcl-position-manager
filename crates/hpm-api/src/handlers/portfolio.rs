@@ -144,9 +144,11 @@ pub async fn get_positions(
         .positions
         .iter()
         .filter(|pos| {
-            let chain_ok = chain_slug.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c));
-            let proto_ok = protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p));
-            chain_ok && proto_ok
+            // With both filters, reject length mismatches before chasing either string.
+            // ASCII case folding preserves byte length.
+            chain_slug.is_none_or(|c| pos.chain.len() == c.len())
+                && protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p))
+                && chain_slug.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c))
         })
         .collect();
 
