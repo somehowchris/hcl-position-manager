@@ -10,6 +10,7 @@
  *   (zero `console.*` errors, zero unsolicited backend HTTP calls).
  */
 
+import { findActiveNodeForCursor } from "../graph/graphLayout";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import type {
   HclAnalyzeIncrementalFullResponse,
@@ -131,6 +132,9 @@ export class HclLspWorkerClient {
   private lastAnalyzeSource: string | null = null;
   private lastAnalyzePath: string | undefined = undefined;
   private lastAnalyzeBindingsKey = "";
+  // Score already retains the last good graph for display while a draft is invalid.
+  // Pair it with one exact, unbound source. Keep the worker's version separate.
+  private solved: { source: string; response: HclAnalyzeResponse } | null = null;
   private lastDocVersion = 0;
   private lastFullResponse: HclAnalyzeResponse | null = null;
   private readonly pending = new Map<number, PendingRequest>();
@@ -146,6 +150,7 @@ export class HclLspWorkerClient {
 
   public setCatalogModules(modules: readonly ProtocolModuleEntry[]): void {
     this.catalogModules = modules;
+    this.solved = null;
   }
 
   public subscribeMode(listener: (mode: LspEngineMode) => void): () => void {
@@ -156,6 +161,7 @@ export class HclLspWorkerClient {
   }
 
   private clearAnalyzeCache(): void {
+    this.solved = null;
     this.lastAnalyzeSource = null;
     this.lastAnalyzePath = undefined;
     this.lastAnalyzeBindingsKey = "";
@@ -299,7 +305,15 @@ export class HclLspWorkerClient {
     return merged;
   }
 
-  public async analyze(req: HclAnalyzeRequest): Promise<HclAnalyzeResponse | null> {
+  /** Only an exact return to a clean, unbound editor document can skip lint debounce. */
+  public canRestoreAnalysis(source: string): boolean {
+    return this.lastFullResponse?.ok !== true && this.solved?.source === source;
+  }
+
+  public async analyze(
+    req: HclAnalyzeRequest,
+    options?: { readonly reuseSolved?: boolean },
+  ): Promise<HclAnalyzeResponse | null> {
     if (req.version < this.latestAnalyzeVersion) {
       return null;
     }
@@ -312,6 +326,25 @@ export class HclLspWorkerClient {
 
     if (activeMode === "wasm") {
       try {
+        const solved = options?.reuseSolved && this.solved;
+        if (
+          solved &&
+          req.path === undefined &&
+          req.input_bindings === undefined &&
+          req.version === (req.version >>> 0) &&
+          (req.cursor_utf16 === undefined || req.cursor_utf16 === (req.cursor_utf16 >>> 0)) &&
+          this.canRestoreAnalysis(req.source)
+        ) {
+          // The worker still has the invalid draft. Drop that response and never
+          // send its doc_version for the restored source.
+          this.clearAnalyzeCache();
+          this.solved = solved;
+          return {
+            ...solved.response,
+            version: req.version,
+            active_node_id: findActiveNodeForCursor(solved.response.graph, req.cursor_utf16 ?? null),
+          };
+        }
         const bindingsKey = canonicalBindingsKey(req.input_bindings);
         const matchesCachedDoc =
           this.lastFullResponse !== null &&
@@ -343,9 +376,10 @@ export class HclLspWorkerClient {
           this.lastDocVersion = 0;
         }
 
+        const payload = { ...req, client_doc_version: this.lastDocVersion };
         const wireRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
           "analyze",
-          { ...req, client_doc_version: this.lastDocVersion },
+          payload,
           RPC_TIMEOUT_MS,
         );
         if (this.disposed || req.version < this.latestAnalyzeVersion) {
@@ -380,8 +414,23 @@ export class HclLspWorkerClient {
         }
 
         const normalized = normalizeFullAnalyzeResponse(wireRes, this.lastFullResponse?.graph);
-        this.lastAnalyzeSource = req.source;
-        this.lastAnalyzePath = req.path;
+        if (normalized.ok) {
+          this.solved =
+            options?.reuseSolved &&
+            this.mode === "wasm" &&
+            wireRes.version === payload.version &&
+            wireRes.unchanged === false &&
+            wireRes.doc_version &&
+            normalized.program_id &&
+            normalized.graph.mode === "solved" &&
+            normalized.diagnostics.length === 0 &&
+            payload.path === undefined &&
+            payload.input_bindings === undefined
+              ? { source: payload.source, response: normalized }
+              : null;
+        }
+        this.lastAnalyzeSource = payload.source;
+        this.lastAnalyzePath = payload.path;
         this.lastAnalyzeBindingsKey = bindingsKey;
         this.lastDocVersion = typeof wireRes.doc_version === "number" ? wireRes.doc_version : 0;
         this.lastFullResponse = normalized;

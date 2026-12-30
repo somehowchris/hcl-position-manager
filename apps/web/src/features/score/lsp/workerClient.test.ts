@@ -322,3 +322,78 @@ test("a late full response cannot replace the last accepted graph", async () => 
     },
   );
 });
+
+test("correcting a typo can restore the exact solved document without reusing the worker's draft version", async () => {
+  const source = 'position "pos_a" {}';
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const p = payload as { source: string; version: number };
+      const data = {
+        ...makeFullResponse(p.version, null),
+        ok: p.source === source,
+        unchanged: false,
+        doc_version: 10 + p.version,
+      };
+      return { id, ok: true, data };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      const original = await client.analyze({ version: 1, source }, { reuseSolved: true });
+      assert.ok(original);
+      assert.equal(client.canRestoreAnalysis(source), false);
+      const typo = await client.analyze({ version: 2, source: source + "!" }, { reuseSolved: true });
+      assert.equal(typo?.ok, false);
+      assert.equal(client.canRestoreAnalysis(source), true);
+      assert.equal(client.canRestoreAnalysis(source.replace("a", "b")), false);
+
+      const restored = await client.analyze({ version: 3, source, cursor_utf16: 15 }, { reuseSolved: true });
+      assert.deepEqual(restored, { ...original, version: 3, active_node_id: "pos:pos_a" });
+      assert.equal(restored.graph, original.graph);
+      assert.equal(await client.analyze({ version: 2, source }, { reuseSolved: true }), null);
+      const outside = await client.analyze({ version: 4, source, cursor_utf16: 16 }, { reuseSolved: true });
+      assert.deepEqual(outside, { ...original, version: 4 });
+      assert.deepEqual(sent.map((req) => req.type), ["init", "analyze", "analyze"]);
+
+      await client.analyze({ version: 5, source: source + "?" }, { reuseSolved: true });
+      assert.equal(sent[3]?.type, "analyze");
+      assert.equal((sent[3]!.payload as { client_doc_version: number }).client_doc_version, 0);
+      client.dispose();
+      assert.equal(client.canRestoreAnalysis(source), false);
+    },
+  );
+});
+
+test("a different source, path, bindings or catalog still requires analysis", async () => {
+  const source = 'position "pos_a" {}';
+  for (const change of [
+    { source: source.replace("pos_a", "pos_b") },
+    { source, path: "other.hcl" },
+    { source, input_bindings: { budget: "10" } },
+    { source, cursor_utf16: -1 },
+    { source },
+  ]) {
+    await withMockBrowserWorker(
+      ({ id, type, payload }) => {
+        if (type === "init") return { id, ok: true, data: { ok: true } };
+        const { version } = payload as { version: number };
+        const data = {
+          ...makeFullResponse(version, null),
+          ok: version !== 2,
+          unchanged: false,
+          doc_version: version,
+        };
+        return { id, ok: true, data };
+      },
+      async (sent) => {
+        const client = new HclLspWorkerClient();
+        await client.analyze({ version: 1, source }, { reuseSolved: true });
+        await client.analyze({ version: 2, source: source + "!" }, { reuseSolved: true });
+        if (Object.keys(change).length === 1 && change.source === source) client.setCatalogModules([]);
+        await client.analyze({ version: 3, ...change }, { reuseSolved: true });
+        assert.equal(sent[3]?.type, "analyze");
+        client.dispose();
+      },
+    );
+  }
+});

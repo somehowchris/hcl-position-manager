@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -606,6 +607,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     onDefinitionResolved,
   } = options;
 
+  let solvedDoc: CmDocLike | null = null;
   let docVersion = 0;
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -647,11 +649,11 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       const version = docVersion;
       // Keep the line index paired with the analyzed source across asynchronous edits.
       const { doc, selection } = view.state;
-      const res = await client.analyze({
-        version,
-        source: getCachedDocText(doc),
-        cursor_utf16: selection.main.head,
-      });
+      const res = await client.analyze(
+        { version, source: getCachedDocText(doc), cursor_utf16: selection.main.head },
+        { reuseSolved: true },
+      );
+      if (res?.ok) solvedDoc = client.getMode() === "wasm" ? doc : null;
       if (res) onAnalysisResult?.(res);
       return toCmDiagnostics(doc, res?.diagnostics ?? [], getServerDiagnostics());
     },
@@ -664,6 +666,16 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
         ),
     },
   );
+
+  const restoreLint = EditorView.updateListener.of(({ docChanged, state, view }) => {
+    // Rope equality skips shared subtrees and immediately rejects length changes.
+    // Only force a lint when the client can reuse this exact analysis.
+    if (!docChanged || !solvedDoc) return;
+    const source = getCachedDocText(solvedDoc);
+    if (!client.canRestoreAnalysis(source) || !solvedDoc.eq(state.doc)) return;
+    docTextCache.set(state.doc, source);
+    forceLinting(view);
+  });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
@@ -882,6 +894,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     tooltips({ position: "fixed" }),
     defFlashField,
     liveLinter,
+    restoreLint,
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
