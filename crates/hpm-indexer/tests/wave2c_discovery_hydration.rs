@@ -772,6 +772,24 @@ async fn mode1_pair_directed_discovery_batches_multicall3_and_attaches_venue_met
         mc_count <= 20,
         "pair-directed discovery must batch into a few Multicall3 calls, got {mc_count}"
     );
+
+    // Moving the same non-hub token from source to destination and changing the
+    // hub must leave the entire ordered discovery payload unchanged.
+    let from = PairDiscoveryRequest::new(hdr.chain, custom_src, ARB_WETH);
+    let to = PairDiscoveryRequest::new(hdr.chain, ARB_USDC, custom_src);
+    let first = discover_pools_for_pair(&client, &hdr, &registry, None, &from)
+        .await
+        .unwrap();
+    let second = discover_pools_for_pair(&client, &hdr, &registry, None, &to)
+        .await
+        .unwrap();
+    assert!(first.venue_meta.contains_key(&p_hub_hub));
+    assert!(first.venue_meta.contains_key(&p_v3_hub));
+    assert!(!first.venue_meta.contains_key(&p_v2_direct));
+    assert_eq!(first.pools, second.pools);
+    assert_eq!(first.tokens, second.tokens);
+    assert_eq!(first.fee_caps, second.fee_caps);
+    assert_eq!(first.venue_meta, second.venue_meta);
 }
 
 // ============================================================================

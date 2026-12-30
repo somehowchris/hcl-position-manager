@@ -674,7 +674,7 @@ mod guardian_fast_json {
 
     use super::{
         ActiveBundleRecord, ActiveBundleRecordBorrowed, ActiveL2ExitRecord,
-        GuardianBroadcastOutcome, GuardianError, MAX_L2_CANCEL_BATCH_SIZE,
+        GuardianBroadcastOutcome, GuardianError, MAX_L2_CANCEL_BATCH_SIZE, RpcPostError,
         parse_l2_send_raw_response,
     };
 
@@ -1041,6 +1041,148 @@ mod guardian_fast_json {
             self.expect(b"]")?;
             Some(uuid)
         }
+
+        #[inline]
+        fn skip_plain_json_int(&mut self) -> Option<()> {
+            let _ = self.eat(b"-");
+            let first = *self.0.first()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            if first == b'0' {
+                let bad = self
+                    .0
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                if bad {
+                    return None;
+                }
+                self.0 = self.0.get(1..)?;
+                return Some(());
+            }
+            let mut idx = 1usize;
+            while let Some(&b) = self.0.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                idx = idx.checked_add(1)?;
+                if idx > 18 {
+                    return None;
+                }
+            }
+            self.0 = self.0.get(idx..)?;
+            Some(())
+        }
+
+        #[inline]
+        fn skip_plain_str(&mut self) -> Option<()> {
+            self.expect(b"\"")?;
+            let mut offset = 0usize;
+            let (chunks, _) = self.0.as_chunks::<8>();
+            for &chunk in chunks {
+                if swar_needs_json_escape(u64::from_ne_bytes(chunk)) {
+                    break;
+                }
+                offset = offset.checked_add(8)?;
+            }
+            for &b in self.0.get(offset..)? {
+                if b == b'"' {
+                    self.0 = self.0.get(offset.checked_add(1)?..)?;
+                    return Some(());
+                }
+                if b < 0x20 || b == b'\\' {
+                    return None;
+                }
+                offset = offset.checked_add(1)?;
+            }
+            None
+        }
+
+        #[inline]
+        fn read_plain_json_id(&mut self) -> Option<()> {
+            match self.0.first().copied()? {
+                b'"' => self.skip_plain_str(),
+                b'n' => self.expect(b"null"),
+                b'-' | b'0'..=b'9' => self.skip_plain_json_int(),
+                _ => None,
+            }
+        }
+
+        fn skip_plain_json_value(&mut self) -> Option<()> {
+            const MAX_DEPTH: usize = 8;
+            let mut stack = [0u8; MAX_DEPTH];
+            let mut depth: usize = 0;
+
+            loop {
+                self.skip_ws();
+                match self.0.first().copied()? {
+                    b'{' => {
+                        let slot = stack.get_mut(depth)?;
+                        *slot = 1;
+                        depth = depth.checked_add(1)?;
+                        self.0 = self.0.get(1..)?;
+                        self.skip_ws();
+                        if self.eat(b"}") {
+                            depth = depth.saturating_sub(1);
+                        } else {
+                            self.skip_plain_str()?;
+                            self.skip_ws();
+                            self.expect(b":")?;
+                            continue;
+                        }
+                    }
+                    b'[' => {
+                        let slot = stack.get_mut(depth)?;
+                        *slot = 2;
+                        depth = depth.checked_add(1)?;
+                        self.0 = self.0.get(1..)?;
+                        self.skip_ws();
+                        if self.eat(b"]") {
+                            depth = depth.saturating_sub(1);
+                        } else {
+                            continue;
+                        }
+                    }
+                    b'"' => self.skip_plain_str()?,
+                    b't' => self.expect(b"true")?,
+                    b'f' => self.expect(b"false")?,
+                    b'n' => self.expect(b"null")?,
+                    b'-' | b'0'..=b'9' => self.skip_plain_json_int()?,
+                    _ => return None,
+                }
+
+                while depth > 0 {
+                    self.skip_ws();
+                    match stack.get(depth.saturating_sub(1)).copied() {
+                        Some(1) => {
+                            if self.eat(b",") {
+                                self.skip_ws();
+                                self.skip_plain_str()?;
+                                self.skip_ws();
+                                self.expect(b":")?;
+                                break;
+                            }
+                            self.expect(b"}")?;
+                            depth = depth.saturating_sub(1);
+                        }
+                        Some(2) => {
+                            if self.eat(b",") {
+                                break;
+                            }
+                            self.expect(b"]")?;
+                            depth = depth.saturating_sub(1);
+                        }
+                        _ => return None,
+                    }
+                }
+                if depth == 0 {
+                    return Some(());
+                }
+            }
+        }
     }
 
     fn try_decode_active_l2_exit(bytes: &[u8]) -> Option<ActiveL2ExitRecord> {
@@ -1351,12 +1493,194 @@ mod guardian_fast_json {
         }
         outcomes
     }
+
+    #[inline]
+    fn read_rpc_top_key(c: &mut SliceCursor<'_>) -> Option<u8> {
+        match c.0.get(1).copied()? {
+            b'j' => c.eat(br#""jsonrpc""#).then_some(1),
+            b'i' => c.eat(br#""id""#).then_some(2),
+            b'r' => c.eat(br#""result""#).then_some(3),
+            b'e' => c.eat(br#""error""#).then_some(4),
+            _ => None,
+        }
+    }
+
+    fn try_parse_single_rpc_ack_fast(bytes: &[u8]) -> Option<()> {
+        let mut c = SliceCursor(bytes);
+        c.skip_ws();
+        c.expect(b"{")?;
+        c.skip_ws();
+        let (mut seen_rpc, mut seen_id, mut seen_res, mut seen_err) = (false, false, false, false);
+        if !c.eat(b"}") {
+            loop {
+                c.skip_ws();
+                let key = read_rpc_top_key(&mut c)?;
+                c.skip_ws();
+                c.expect(b":")?;
+                c.skip_ws();
+                match key {
+                    1 if !seen_rpc => {
+                        c.skip_plain_str()?;
+                        seen_rpc = true;
+                    }
+                    2 if !seen_id => {
+                        c.read_plain_json_id()?;
+                        seen_id = true;
+                    }
+                    3 if !seen_res => {
+                        c.skip_plain_json_value()?;
+                        seen_res = true;
+                    }
+                    4 if !seen_err => {
+                        c.expect(b"null")?;
+                        seen_err = true;
+                    }
+                    _ => return None,
+                }
+                c.skip_ws();
+                if !c.eat(b",") {
+                    c.expect(b"}")?;
+                    break;
+                }
+            }
+        }
+        c.skip_ws();
+        (seen_res && c.0.is_empty()).then_some(())
+    }
+
+    fn try_parse_single_rpc_tx_hash_fast(bytes: &[u8]) -> Option<B256> {
+        let mut c = SliceCursor(bytes);
+        c.skip_ws();
+        c.expect(b"{")?;
+        c.skip_ws();
+        let (mut seen_rpc, mut seen_id, mut seen_res, mut seen_err) = (false, false, false, false);
+        let mut tx_hash = B256::ZERO;
+        if !c.eat(b"}") {
+            loop {
+                c.skip_ws();
+                let key = read_rpc_top_key(&mut c)?;
+                c.skip_ws();
+                c.expect(b":")?;
+                c.skip_ws();
+                match key {
+                    1 if !seen_rpc => {
+                        c.skip_plain_str()?;
+                        seen_rpc = true;
+                    }
+                    2 if !seen_id => {
+                        c.read_plain_json_id()?;
+                        seen_id = true;
+                    }
+                    3 if !seen_res => {
+                        tx_hash = B256::from(c.read_hex_fixed::<32>()?);
+                        seen_res = true;
+                    }
+                    4 if !seen_err => {
+                        c.expect(b"null")?;
+                        seen_err = true;
+                    }
+                    _ => return None,
+                }
+                c.skip_ws();
+                if !c.eat(b",") {
+                    c.expect(b"}")?;
+                    break;
+                }
+            }
+        }
+        c.skip_ws();
+        (seen_res && c.0.is_empty()).then_some(tx_hash)
+    }
+
+    fn parse_single_rpc_value_fallback(text: &str) -> Result<serde_json::Value, RpcPostError> {
+        let mut parsed: serde_json::Value = serde_json::from_str(text)
+            .map_err(|err| RpcPostError::Ambiguous(format!("invalid JSON-RPC response: {err}")))?;
+        if let Some(rpc_err) = parsed.get("error")
+            && !rpc_err.is_null()
+        {
+            return Err(RpcPostError::ExplicitRejection(format!(
+                "JSON-RPC error: {rpc_err}"
+            )));
+        }
+        parsed
+            .as_object_mut()
+            .and_then(|obj| obj.remove("result"))
+            .ok_or_else(|| {
+                RpcPostError::Ambiguous("JSON-RPC response missing result field".to_owned())
+            })
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_single_rpc_ack_response(text: &str) -> Result<(), RpcPostError> {
+        if try_parse_single_rpc_ack_fast(text.as_bytes()).is_some() {
+            return Ok(());
+        }
+        let _ = parse_single_rpc_value_fallback(text)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_single_rpc_tx_hash_response(
+        chain: Chain,
+        expected_tx_hash: B256,
+        text: &str,
+    ) -> Result<GuardianBroadcastOutcome, GuardianError> {
+        if let Some(returned_hash) = try_parse_single_rpc_tx_hash_fast(text.as_bytes()) {
+            if returned_hash != expected_tx_hash {
+                return Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!(
+                        "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
+                    ),
+                });
+            }
+            return Ok(GuardianBroadcastOutcome {
+                tx_hash: expected_tx_hash,
+                accepted_endpoints: 1,
+                replacement_uuid: None,
+            });
+        }
+        let result = parse_single_rpc_value_fallback(text).map_err(|err| {
+            GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: err.into_detail(),
+            }
+        })?;
+        let returned_str =
+            result
+                .as_str()
+                .ok_or_else(|| GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("eth_sendRawTransaction returned non-string result: {result}"),
+                })?;
+        let returned_hash: B256 =
+            returned_str
+                .parse()
+                .map_err(|err| GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("eth_sendRawTransaction returned invalid tx hash: {err}"),
+                })?;
+        if returned_hash != expected_tx_hash {
+            return Err(GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!(
+                    "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
+                ),
+            });
+        }
+        Ok(GuardianBroadcastOutcome {
+            tx_hash: expected_tx_hash,
+            accepted_endpoints: 1,
+            replacement_uuid: None,
+        })
+    }
 }
 
 use guardian_fast_json::{
     decode_active_bundle_builders_borrowed, decode_active_bundle_record,
     decode_active_l2_exit_record, encode_active_bundle_record, encode_active_l2_exit_record,
-    parse_l2_cancel_batch_response, push_u64_dec,
+    parse_l2_cancel_batch_response, parse_single_rpc_ack_response,
+    parse_single_rpc_tx_hash_response, push_u64_dec,
 };
 
 const fn encode_bundle_block_key(chain: Chain, block_hash: B256, uuid: [u8; 16]) -> [u8; 56] {
@@ -6817,7 +7141,7 @@ impl GuardianBroadcaster {
         // `Bytes` payload and single Flashbots signature (`#29`).
         let mut tasks = Vec::with_capacity(self.config.ethereum_builders.len());
         for builder_url in &self.config.ethereum_builders {
-            tasks.push(self.post_json_rpc_bytes(
+            tasks.push(self.post_json_rpc_ack(
                 builder_url,
                 Bytes::clone(&body_bytes),
                 flashbots_sig.as_deref(),
@@ -6830,7 +7154,7 @@ impl GuardianBroadcaster {
         let mut last_error: Option<(String, String)> = None;
         for (builder_url, outcome) in self.config.ethereum_builders.iter().zip(outcomes) {
             match outcome {
-                Ok(_result) => {
+                Ok(()) => {
                     accepted_builders.push(builder_url.as_str().to_owned());
                 }
                 Err(RpcPostError::ExplicitRejection(detail)) => {
@@ -6931,7 +7255,7 @@ impl GuardianBroadcaster {
         for req in &prepared {
             for pos in 0..req.builders.len() {
                 if let Some(builder_url) = req.builders.url_at(pos) {
-                    tasks.push(self.post_json_rpc_bytes(
+                    tasks.push(self.post_json_rpc_ack(
                         builder_url,
                         Bytes::clone(&req.body_bytes),
                         req.flashbots_sig.as_deref(),
@@ -6956,7 +7280,7 @@ impl GuardianBroadcaster {
                     ))
                 });
                 match outcome {
-                    Ok(_) => {
+                    Ok(()) => {
                         acknowledged_builders.push(builder_url.as_str().to_owned());
                     }
                     Err(err) => {
@@ -7052,40 +7376,14 @@ impl GuardianBroadcaster {
             });
         };
         let body_bytes = Self::build_l2_single_raw_tx_body(raw_eip2718);
-        let result = self
-            .post_json_rpc_bytes(rpc_url, body_bytes, None)
+        let text = self
+            .post_json_rpc_raw_text(rpc_url, body_bytes, None)
             .await
             .map_err(|err| GuardianError::SequencerBroadcastFailed {
                 chain,
                 detail: err.into_detail(),
             })?;
-        let returned_str =
-            result
-                .as_str()
-                .ok_or_else(|| GuardianError::SequencerBroadcastFailed {
-                    chain,
-                    detail: format!("eth_sendRawTransaction returned non-string result: {result}"),
-                })?;
-        let returned_hash: B256 =
-            returned_str
-                .parse()
-                .map_err(|err| GuardianError::SequencerBroadcastFailed {
-                    chain,
-                    detail: format!("eth_sendRawTransaction returned invalid tx hash: {err}"),
-                })?;
-        if returned_hash != expected_tx_hash {
-            return Err(GuardianError::SequencerBroadcastFailed {
-                chain,
-                detail: format!(
-                    "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
-                ),
-            });
-        }
-        Ok(GuardianBroadcastOutcome {
-            tx_hash: expected_tx_hash,
-            accepted_endpoints: 1,
-            replacement_uuid: None,
-        })
+        parse_single_rpc_tx_hash_response(chain, expected_tx_hash, &text)
     }
 
     /// Submits raw EIP-2718 signed transactions via an ordered JSON-RPC 2.0 batch (`C2-14`).
@@ -7390,12 +7688,12 @@ impl GuardianBroadcaster {
         Ok(Some(format!("{}:0x{sig_hex_str}", signer.address())))
     }
 
-    async fn post_json_rpc_bytes(
+    async fn post_json_rpc_raw_text(
         &self,
         url: &Url,
         body_bytes: Bytes,
         flashbots_signature: Option<&str>,
-    ) -> Result<serde_json::Value, RpcPostError> {
+    ) -> Result<String, RpcPostError> {
         let mut req = self
             .client
             .post(url.as_str())
@@ -7421,21 +7719,19 @@ impl GuardianBroadcaster {
                 Err(RpcPostError::Ambiguous(msg))
             };
         }
-        let mut parsed: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|err| RpcPostError::Ambiguous(format!("invalid JSON-RPC response: {err}")))?;
-        if let Some(rpc_err) = parsed.get("error")
-            && !rpc_err.is_null()
-        {
-            return Err(RpcPostError::ExplicitRejection(format!(
-                "JSON-RPC error: {rpc_err}"
-            )));
-        }
-        parsed
-            .as_object_mut()
-            .and_then(|obj| obj.remove("result"))
-            .ok_or_else(|| {
-                RpcPostError::Ambiguous("JSON-RPC response missing result field".to_owned())
-            })
+        Ok(text)
+    }
+
+    async fn post_json_rpc_ack(
+        &self,
+        url: &Url,
+        body_bytes: Bytes,
+        flashbots_signature: Option<&str>,
+    ) -> Result<(), RpcPostError> {
+        let text = self
+            .post_json_rpc_raw_text(url, body_bytes, flashbots_signature)
+            .await?;
+        parse_single_rpc_ack_response(&text)
     }
 }
 
@@ -12215,5 +12511,100 @@ mod tests {
 
         let malformed = parse_l2_cancel_batch_response(Chain::Base, &chunk, "not-json");
         assert!(malformed.iter().all(Result::is_err));
+    }
+
+    #[test]
+    fn fast_single_rpc_parsers_match_serde_reference_across_valid_and_edge_cases() {
+        fn ref_ack(text: &str) -> Result<(), String> {
+            let mut parsed: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("amb:invalid JSON-RPC response: {e}"))?;
+            if let Some(rpc_err) = parsed.get("error")
+                && !rpc_err.is_null()
+            {
+                return Err(format!("rej:JSON-RPC error: {rpc_err}"));
+            }
+            let _ = parsed
+                .as_object_mut()
+                .and_then(|obj| obj.remove("result"))
+                .ok_or_else(|| "amb:JSON-RPC response missing result field".to_owned())?;
+            Ok(())
+        }
+
+        fn normalize_ack(res: Result<(), RpcPostError>) -> Result<(), String> {
+            match res {
+                Ok(()) => Ok(()),
+                Err(RpcPostError::ExplicitRejection(s)) => Err(format!("rej:{s}")),
+                Err(RpcPostError::Ambiguous(s)) => Err(format!("amb:{s}")),
+            }
+        }
+
+        let ack_cases = [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x4b93c8a1f2d0e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2"}}"#,
+            r#"{"jsonrpc":"2.0","id":"req-1","result":{"smart":true,"nums":[0,-42,99],"nested":{"empty":{},"arr":[]}}}"#,
+            r#"{"id":null,"jsonrpc":"2.0","error":null,"result":null}"#,
+            r#"{"result":true,"id":7,"jsonrpc":"2.0"}"#,
+            r#"  { "jsonrpc" : "2.0" , "id" : -1 , "result" : false }  "#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"escaped\nline"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":1.25}"#,
+            r#"{"jsonrpc":"2.0","id":1,"extra":1,"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"error":{"code":-32000},"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000},"error":null,"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true,}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":[1,]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":01}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":1e99999}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true} trailing"#,
+            "[]",
+            "not-json",
+        ];
+        for case in ack_cases {
+            assert_eq!(
+                normalize_ack(parse_single_rpc_ack_response(case)),
+                ref_ack(case),
+                "ack parity mismatch for {case}"
+            );
+        }
+
+        let h1 = B256::repeat_byte(0x4a);
+        let h2 = B256::repeat_byte(0x9c);
+        let h1_upper = format!("0x{h1:X}");
+        let h1_raw_no_prefix = format!("{h1:x}");
+        let tx_ok_cases = [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{h1:#x}"}}"#),
+            format!(r#"{{"id":1,"jsonrpc":"2.0","result":"{h1_upper}","error":null}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":"abc","result":"{h1_raw_no_prefix}"}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"extra":true,"result":"{h1:#x}"}}"#),
+        ];
+        for case in &tx_ok_cases {
+            let outcome = parse_single_rpc_tx_hash_response(Chain::Base, h1, case)
+                .expect("valid tx hash response must succeed");
+            assert_eq!(outcome.tx_hash, h1);
+            assert_eq!(outcome.accepted_endpoints, 1);
+        }
+
+        let mismatch_case = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{h2:#x}"}}"#);
+        let mismatch_err = parse_single_rpc_tx_hash_response(Chain::Base, h1, &mismatch_case)
+            .expect_err("hash mismatch must fail");
+        assert!(
+            format!("{mismatch_err}").contains(&format!("returned hash {h2}, expected {h1}")),
+            "unexpected mismatch error: {mismatch_err}"
+        );
+
+        for bad in [
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":123}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"0xnothex"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"known tx"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"error":{"code":-32000},"result":"0x4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            "not-json",
+        ] {
+            assert!(
+                parse_single_rpc_tx_hash_response(Chain::Base, h1, bad).is_err(),
+                "must reject invalid tx hash response: {bad}"
+            );
+        }
     }
 }

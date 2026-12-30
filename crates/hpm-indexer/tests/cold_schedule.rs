@@ -478,6 +478,23 @@ fn check_schedule(
     }
 }
 
+fn check_live_posts(log: &Mutex<Trace>, anchors: usize, singles: usize) {
+    let mut trace = std::mem::take(&mut *log.lock());
+    // The 16-header probe completes first. The four remaining batches race.
+    assert_eq!(trace.sizes.len(), 5 + singles, "unexpected number of POSTs");
+    trace.sizes[1..5].sort_unstable();
+    assert_eq!(
+        trace.sizes[..5],
+        [16, anchors - 16 - 3 * 50, 50, 50, 50],
+        "live verification must cover all {anchors} cached headers"
+    );
+    assert!(
+        trace.sizes[5..].iter().all(|&n| n == 1),
+        "uncached probes must remain single reads"
+    );
+    assert_eq!(trace.requests.len(), anchors + singles, "duplicate height");
+}
+
 #[tokio::test]
 async fn cold_uneven_then_warm_and_mixed() {
     let archive = Archive::default();
@@ -487,7 +504,7 @@ async fn cold_uneven_then_warm_and_mixed() {
     let cold = resolve(&client, &store, &times).await.unwrap();
     check_schedule(archive, &store, &times, &cold);
     assert!(cold.iter().all(|r| r.origin == CacheOrigin::RpcArchive));
-    let posts = std::mem::take(&mut log.lock().sizes);
+    let posts = std::mem::take(&mut *log.lock()).sizes;
     assert_eq!(&posts[..5], &[1, 1, 4, 8, 16]);
     assert!(posts.len() <= 20 && posts.iter().all(|&n| n <= 16));
     assert_eq!(posts.iter().sum::<usize>(), 249);
@@ -500,8 +517,7 @@ async fn cold_uneven_then_warm_and_mixed() {
             warm.iter()
                 .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
         );
-        assert_eq!(log.lock().sizes, vec![1; 192]);
-        log.lock().sizes.clear();
+        check_live_posts(&log, 192, 0);
     }
     times.insert(1, times[0] + STEP / 2);
     times.push(uneven(HIGH));
@@ -509,9 +525,12 @@ async fn cold_uneven_then_warm_and_mixed() {
     check_schedule(archive, &store, &times, &mixed);
     assert_eq!(mixed[0].origin, CacheOrigin::RedbCache);
     assert_eq!(mixed[1].origin, CacheOrigin::RpcArchive);
+    // HIGH joins the cached anchors. LOW and the new midpoint still need single reads.
+    check_live_posts(&log, 193, 1 + mixed[1].rpc_calls_used);
     let repeat = resolve(&client, &store, &times).await.unwrap();
     check_schedule(archive, &store, &times, &repeat);
-    assert!(log.lock().sizes.iter().all(|&n| n == 1));
+    // The midpoint and its successor are now cached too.
+    check_live_posts(&log, 195, 0);
 }
 
 #[tokio::test]

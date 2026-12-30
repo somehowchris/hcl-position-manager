@@ -504,6 +504,47 @@ fn build_layer_row(
     })
 }
 
+fn sort_historical_rows(rows: &mut [HistoricalCheckpointRow]) {
+    const fn key(row: &HistoricalCheckpointRow) -> (Chain, &Option<PositionId>, Option<u8>) {
+        (row.chain, &row.position_id, row.layer_depth)
+    }
+
+    // Checkpoints were validated in timestamp order. Keep equal-time checkpoints
+    // together to preserve the ordering of chains and terminal portfolio rows.
+    let mut order = Vec::new();
+    let half = rows.len() / 2;
+    for group in rows.chunk_by_mut(|a, b| a.timestamp_unix_secs == b.timestamp_unix_secs) {
+        // Retain the direct stable sort for a single dominant timestamp.
+        if group.len() > half {
+            group.sort_by(|a, b| key(a).cmp(&key(b)));
+            continue;
+        }
+        if group.is_sorted_by(|a, b| key(a) <= key(b)) {
+            continue;
+        }
+
+        // Reuse a small index buffer across timestamps. The original index
+        // breaks ties exactly as a stable sort would.
+        order.clear();
+        order.extend(0..group.len());
+        order.sort_unstable_by_key(|&i| (group.get(i).map(key), i));
+
+        // Walk each permutation cycle, marking visited destinations as fixed.
+        // Every source and destination comes from 0..group.len().
+        for start in 0..order.len() {
+            let mut dest = start;
+            while let Some(slot) = order.get_mut(dest) {
+                let source = core::mem::replace(slot, dest);
+                if source == start {
+                    break;
+                }
+                group.swap(dest, source);
+                dest = source;
+            }
+        }
+    }
+}
+
 /// Builds a complete, canonically sorted [`HistoricalAnalyticsExport`] for ANY arbitrary EVM
 /// address from a chronological slice of [`HistoricalCheckpointInput`] observations.
 ///
@@ -547,14 +588,8 @@ pub fn build_historical_analytics_export(
         acc.process_checkpoint(idx, cp)?;
     }
 
-    // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
-    acc.rows.sort_by(|a, b| {
-        a.timestamp_unix_secs
-            .cmp(&b.timestamp_unix_secs)
-            .then_with(|| a.chain.cmp(&b.chain))
-            .then_with(|| a.position_id.cmp(&b.position_id))
-            .then_with(|| a.layer_depth.cmp(&b.layer_depth))
-    });
+    // Deterministic canonical sort (SPEC-04 §4.4).
+    sort_historical_rows(&mut acc.rows);
 
     let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
     let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
@@ -1018,6 +1053,61 @@ fn push_net_flow(
 }
 
 fn merge_and_sort_dirichlet_terms(
+    flows: &[WideTimedCashFlow],
+) -> Result<(u64, u64, Vec<DirichletTerm>), MwrOutcome> {
+    // Historical exports arrive in timestamp order. Finish each group
+    // before counting its sign, keeping the original checked addition order.
+    let mut terms = Vec::new();
+    let mut changes = 0;
+    let mut first = None;
+    let mut last = 0;
+    let mut rest = flows;
+    while let Some((head, tail)) = rest.split_first() {
+        rest = tail;
+        let mut net = head.amount_base;
+        if net.is_zero() {
+            continue;
+        }
+        let ts = head.timestamp_unix_secs;
+        if first.is_some() && ts <= last {
+            drop(terms);
+            return merge_unordered_dirichlet_terms(flows);
+        }
+        while let Some((next, tail)) = rest.split_first()
+            && next.timestamp_unix_secs == ts
+        {
+            net = if net.sign() != next.amount_base.sign()
+                && net.magnitude() == next.amount_base.magnitude()
+            {
+                SignedU256::ZERO
+            } else {
+                net.checked_add(next.amount_base)
+                    .map_err(|_| MwrOutcome::NumericOverflow)?
+            };
+            rest = tail;
+        }
+        if net.is_zero() {
+            continue;
+        }
+        last = ts;
+        let start = *first.get_or_insert(ts);
+        if let Err(err) = push_net_flow(&mut terms, &mut changes, ts.saturating_sub(start), net) {
+            // Only a later entry at or before this timestamp can undo a
+            // sign change in the prefix. A later sum overflow is the same error.
+            if rest.iter().any(|f| f.timestamp_unix_secs <= ts) {
+                drop(terms);
+                return merge_unordered_dirichlet_terms(flows);
+            }
+            return Err(err);
+        }
+    }
+    if changes == 0 {
+        return Err(MwrOutcome::InsufficientData);
+    }
+    Ok((first.ok_or(MwrOutcome::InsufficientData)?, last, terms))
+}
+
+fn merge_unordered_dirichlet_terms(
     flows: &[WideTimedCashFlow],
 ) -> Result<(u64, u64, Vec<DirichletTerm>), MwrOutcome> {
     let mut by_ts: BTreeMap<u64, SignedU256> = BTreeMap::new();
@@ -3289,6 +3379,53 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_net_flows_match_map_across_cancellations_and_late_revisions() {
+        let flow = |timestamp_unix_secs, amount_base| WideTimedCashFlow {
+            timestamp_unix_secs,
+            amount_base: SignedU256::from_i128(amount_base),
+        };
+        let check = |flows: &[WideTimedCashFlow]| {
+            let unpack = |(start, end, terms): (u64, u64, Vec<DirichletTerm>)| {
+                let raw: Vec<_> = terms.into_iter().map(|t| (t.dt, t.coeff)).collect();
+                (start, end, raw)
+            };
+            assert_eq!(
+                merge_and_sort_dirichlet_terms(flows).map(unpack),
+                merge_unordered_dirichlet_terms(flows).map(unpack),
+                "net flows for {flows:?}"
+            );
+        };
+        check(&[]);
+        check(&[flow(0, 0)]);
+        check(&[flow(0, 2), flow(1, -2), flow(1, 2), flow(2, -4)]);
+        check(&[
+            flow(0, 2),
+            flow(0, -2),
+            flow(1, -17),
+            flow(2, 9),
+            flow(0, 8),
+        ]);
+        check(&[flow(2, 1), flow(1, 0), flow(2, -1), flow(3, 4)]);
+        check(&[flow(0, -1), flow(u64::MAX, 2), flow(u64::MAX, -2)]);
+        let max = WideTimedCashFlow {
+            timestamp_unix_secs: 1,
+            amount_base: SignedU256::positive(U256::MAX),
+        };
+        check(&[max, flow(1, 1), flow(1, -1), flow(2, -100)]);
+        check(&[max, flow(1, -1), flow(1, 1), flow(2, -100)]);
+        for n in 16..=22 {
+            let mut flows: Vec<_> = (0..n)
+                .map(|ts| flow(ts, if ts % 2 == 0 { -1 } else { 1 }))
+                .collect();
+            check(&flows);
+            for ts in (0..n).rev() {
+                flows.push(flow(ts, if ts % 2 == 0 { 1 } else { -1 }));
+                check(&flows);
+            }
+        }
+    }
 
     #[test]
     fn rolle_derivative_removes_exactly_one_sign_change() {

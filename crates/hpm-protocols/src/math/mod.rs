@@ -60,7 +60,7 @@ use crate::math::discrete_bin::{
     PreparedDiscreteBin, quote_discrete_bin_with_fees_mode,
 };
 use crate::math::erc4626::{
-    ERC4626_EDGE_GAS, Erc4626EdgeState, VaultDirection, quote_erc4626_with_mode,
+    ERC4626_EDGE_GAS, Erc4626EdgeState, PreparedErc4626, VaultDirection, quote_erc4626_with_mode,
 };
 use crate::math::fixed::{WAD, mul_div_down};
 use crate::math::gyro::{
@@ -75,8 +75,9 @@ use crate::math::pmm::{
     quote_woofi_base_to_base,
 };
 use crate::math::shifted_cp::{
-    FluidSplitPolicy, ShiftedCpPoolView, ShiftedCpQuote, quote_carbon_exact_in,
-    quote_fluid_t1_with_policy, quote_shifted_cp_exact_in, quote_smardex_exact_in,
+    FluidSplitPolicy, PreparedFluidT1, PreparedShiftedPool, ShiftedCpPoolView, ShiftedCpQuote,
+    gas_for_shifted_flavor, quote_carbon_exact_in, quote_fluid_t1_with_policy,
+    quote_shifted_cp_exact_in, quote_smardex_exact_in,
 };
 use crate::math::solidly::{
     SOLIDLY_STABLE_SWAP_GAS, SOLIDLY_VOLATILE_SWAP_GAS, quote_solidly_exact_in,
@@ -923,11 +924,13 @@ pub fn apply_pool_swap(
 /// Returns `true` iff `pool_id` benefits from caching a [`PreparedPoolQuote`].
 ///
 /// Matches Curve Stable/Crypto, Balancer Stable/Surge, Pendle logit AMM, Gyroscope 2/3/E-CLP,
-/// hydrated-bin `DiscreteBin` pools, and hydrated-tick CLMM / `UniV4` / Ekubo pools that amortize
-/// non-trivial invariant, logit, elliptic, bin-prefix, or tick-ratio setup across repeated
-/// read-only quotes. Pools with O(1) direct math (`UniV2`, `AeroV2`, `BalancerWeighted`,
-/// `CowBPool`, `Erc4626`, `ProactivePmm`, `ShiftedCp`, and empty-tick/empty-bin pools) return
-/// `false` so callers invoke [`quote_pool_swap_for_execution`] directly.
+/// ERC-4626 vaults/wrappers, non-Carbon `ShiftedCp` pools (Fluid DEX T1, `KyberDmm`, `BancorV3`,
+/// `SmarDex`), hydrated-bin `DiscreteBin` pools, and hydrated-tick CLMM / `UniV4` / Ekubo pools
+/// that amortize non-trivial invariant, reciprocal, dual-root, logit, elliptic, bin-prefix, or
+/// tick-ratio setup across repeated read-only quotes. Pools with O(1) direct math (`UniV2`,
+/// `AeroV2`, `BalancerWeighted`, `CowBPool`, `ProactivePmm`, `CarbonAsym`, and
+/// empty-tick/empty-bin pools) return `false` so callers invoke [`quote_pool_swap_for_execution`]
+/// directly.
 #[inline]
 #[must_use]
 pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) -> bool {
@@ -941,7 +944,13 @@ pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) ->
         PoolKindTag::CurveNg
         | PoolKindTag::CurveCrypto
         | PoolKindTag::Pendle
-        | PoolKindTag::GyroElliptic => true,
+        | PoolKindTag::GyroElliptic
+        | PoolKindTag::Erc4626 => true,
+        PoolKindTag::ShiftedCp => snapshot
+            .shifted_cp
+            .flavor
+            .get(row)
+            .is_some_and(|&flavor| flavor != ShiftedFlavor::CarbonAsym),
         PoolKindTag::Balancer => snapshot
             .balancer
             .amplification
@@ -968,11 +977,7 @@ pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) ->
             .bin_page_range
             .get(row)
             .is_some_and(|range| range.len > 0),
-        PoolKindTag::UniV2
-        | PoolKindTag::AeroV2
-        | PoolKindTag::Erc4626
-        | PoolKindTag::ProactivePmm
-        | PoolKindTag::ShiftedCp => false,
+        PoolKindTag::UniV2 | PoolKindTag::AeroV2 | PoolKindTag::ProactivePmm => false,
     }
 }
 
@@ -1005,11 +1010,29 @@ struct PreparedUniV2State {
 }
 
 #[derive(Debug)]
+enum PreparedDirectKernel {
+    Erc4626(Box<PreparedErc4626>),
+    FluidT1(Box<PreparedFluidT1>),
+    ShiftedPool(Box<PreparedShiftedPool>),
+}
+
+#[derive(Debug)]
 enum PreparedPoolQuoteInner<'a> {
     UniV2(Box<PreparedUniV2State>),
     CurveNg {
         pool_id: PoolId,
         prepared: Box<PreparedCurveSwap>,
+        estimated_gas: u64,
+    },
+    DirectFast {
+        snapshot: &'a PoolSnapshot,
+        overlay: Option<&'a PoolOverlay<'a>>,
+        pool_id: PoolId,
+        pool_kind: PoolKindTag,
+        token_in: TokenId,
+        token_out: TokenId,
+        fluid_policy: FluidSplitPolicy,
+        kernel: PreparedDirectKernel,
         estimated_gas: u64,
     },
     BalancerStable {
@@ -1608,10 +1631,77 @@ impl<'a> PreparedPoolQuote<'a> {
                     prepared: Box::new(prepared),
                 }
             }
-            PoolKindTag::AeroV2
-            | PoolKindTag::Erc4626
-            | PoolKindTag::ProactivePmm
-            | PoolKindTag::ShiftedCp => PreparedPoolQuoteInner::Fallback {
+            PoolKindTag::Erc4626 => {
+                let (state, mode, direction) =
+                    extract_erc4626_row(snapshot, row, token_in, token_out, override_state)?;
+                PreparedErc4626::try_prepare(state, mode, direction).map_or_else(
+                    || PreparedPoolQuoteInner::Fallback {
+                        snapshot,
+                        overlay,
+                        pool_id,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                    },
+                    |prepared| PreparedPoolQuoteInner::DirectFast {
+                        snapshot,
+                        overlay,
+                        pool_id,
+                        pool_kind: PoolKindTag::Erc4626,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                        kernel: PreparedDirectKernel::Erc4626(Box::new(prepared)),
+                        estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, ERC4626_EDGE_GAS),
+                    },
+                )
+            }
+            PoolKindTag::ShiftedCp => {
+                let direction = pair_direction(idx_in, idx_out)?;
+                let (extracted, fallback_gas) =
+                    extract_shifted_cp_row(snapshot, row, tokens, direction, override_state)?;
+                let kernel = match extracted {
+                    ShiftedCpRow::Fluid {
+                        curves,
+                        token_decimals,
+                        fee_ppm,
+                    } => PreparedFluidT1::try_prepare(
+                        &curves,
+                        token_decimals,
+                        fee_ppm,
+                        direction,
+                        fluid_policy,
+                    )
+                    .map(|p| PreparedDirectKernel::FluidT1(Box::new(p))),
+                    ShiftedCpRow::Pool { view, fictitious } => {
+                        PreparedShiftedPool::try_prepare(&view, fictitious, direction)
+                            .map(|p| PreparedDirectKernel::ShiftedPool(Box::new(p)))
+                    }
+                    ShiftedCpRow::Carbon { .. } => None,
+                };
+                kernel.map_or_else(
+                    || PreparedPoolQuoteInner::Fallback {
+                        snapshot,
+                        overlay,
+                        pool_id,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                    },
+                    |kernel| PreparedPoolQuoteInner::DirectFast {
+                        snapshot,
+                        overlay,
+                        pool_id,
+                        pool_kind: PoolKindTag::ShiftedCp,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                        kernel,
+                        estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
+                    },
+                )
+            }
+            PoolKindTag::AeroV2 | PoolKindTag::ProactivePmm => PreparedPoolQuoteInner::Fallback {
                 snapshot,
                 overlay,
                 pool_id,
@@ -1680,6 +1770,44 @@ impl<'a> PreparedPoolQuote<'a> {
                     crossed_ticks: 0,
                     estimated_gas: *estimated_gas,
                 })
+            }
+            PreparedPoolQuoteInner::DirectFast {
+                snapshot,
+                overlay,
+                pool_id,
+                pool_kind,
+                token_in,
+                token_out,
+                fluid_policy,
+                kernel,
+                estimated_gas,
+            } => {
+                let fast_res = match kernel {
+                    PreparedDirectKernel::Erc4626(p) => p.try_quote(amount_in),
+                    PreparedDirectKernel::FluidT1(p) => p.try_quote(amount_in),
+                    PreparedDirectKernel::ShiftedPool(p) => p.try_quote(amount_in),
+                };
+                if let Some(res) = fast_res {
+                    let (amount_out, fee_paid) = res?;
+                    return Ok(SwapQuote {
+                        pool_id: *pool_id,
+                        pool_kind: *pool_kind,
+                        amount_in,
+                        amount_out,
+                        fee_paid,
+                        crossed_ticks: 0,
+                        estimated_gas: *estimated_gas,
+                    });
+                }
+                quote_fallback(
+                    snapshot,
+                    *overlay,
+                    *pool_id,
+                    *token_in,
+                    *token_out,
+                    amount_in,
+                    *fluid_policy,
+                )
             }
             PreparedPoolQuoteInner::BalancerStable {
                 pool_id,
@@ -1841,27 +1969,39 @@ impl<'a> PreparedPoolQuote<'a> {
                 token_in,
                 token_out,
                 fluid_policy,
-            } => overlay.map_or_else(
-                || match fluid_policy {
-                    FluidSplitPolicy::Constrained => {
-                        quote_pool_swap(snapshot, *pool_id, *token_in, *token_out, amount_in)
-                    }
-                    FluidSplitPolicy::OnChain => quote_pool_swap_for_execution(
-                        snapshot, *pool_id, *token_in, *token_out, amount_in,
-                    ),
-                },
-                |ov| {
-                    ov.quote_swap_with_policy(
-                        *pool_id,
-                        *token_in,
-                        *token_out,
-                        amount_in,
-                        *fluid_policy,
-                    )
-                },
+            } => quote_fallback(
+                snapshot,
+                *overlay,
+                *pool_id,
+                *token_in,
+                *token_out,
+                amount_in,
+                *fluid_policy,
             ),
         }
     }
+}
+
+fn quote_fallback(
+    snapshot: &PoolSnapshot,
+    overlay: Option<&PoolOverlay<'_>>,
+    pool_id: PoolId,
+    token_in: TokenId,
+    token_out: TokenId,
+    amount_in: U256,
+    fluid_policy: FluidSplitPolicy,
+) -> Result<SwapQuote, ProtocolError> {
+    overlay.map_or_else(
+        || match fluid_policy {
+            FluidSplitPolicy::Constrained => {
+                quote_pool_swap(snapshot, pool_id, token_in, token_out, amount_in)
+            }
+            FluidSplitPolicy::OnChain => {
+                quote_pool_swap_for_execution(snapshot, pool_id, token_in, token_out, amount_in)
+            }
+        },
+        |ov| ov.quote_swap_with_policy(pool_id, token_in, token_out, amount_in, fluid_policy),
+    )
 }
 
 fn merge_discrete_bin_sums_asc(
@@ -2109,6 +2249,207 @@ fn extract_discrete_bin_inputs<'a>(
                 .unwrap_or_default(),
         },
     })
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "eliminates 144-byte Erc4626EdgeState sret copy on direct quote_pool_swap hot path"
+)]
+#[inline(always)]
+fn extract_erc4626_row(
+    snapshot: &PoolSnapshot,
+    row: usize,
+    token_in: TokenId,
+    token_out: TokenId,
+    override_state: Option<&OverlayPoolState>,
+) -> Result<(Erc4626EdgeState, WrapperMode, VaultDirection), ProtocolError> {
+    let table = &snapshot.erc4626;
+    let asset_tok = *table
+        .asset_token
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters(
+            "ERC4626 row out of bounds",
+        ))?;
+    let share_tok = *table
+        .share_token
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters(
+            "ERC4626 share_token missing",
+        ))?;
+    let direction = if token_in == asset_tok && token_out == share_tok {
+        VaultDirection::Deposit
+    } else if token_in == share_tok && token_out == asset_tok {
+        VaultDirection::Redeem
+    } else {
+        return Err(ProtocolError::InvalidParameters(
+            "ERC4626 token pair does not match (asset_token, share_token)",
+        ));
+    };
+    let mode = table.mode_at(row).unwrap_or(WrapperMode::Standard4626);
+    let state =
+        match override_state {
+            Some(OverlayPoolState::Erc4626(s)) => **s,
+            _ => Erc4626EdgeState {
+                total_assets: table
+                    .total_assets
+                    .get(row)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "ERC4626 total_assets missing",
+                    ))?
+                    .to_u256(),
+                total_supply: table
+                    .total_supply
+                    .get(row)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "ERC4626 total_supply missing",
+                    ))?
+                    .to_u256(),
+                max_deposit: table
+                    .max_deposit
+                    .get(row)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "ERC4626 max_deposit missing",
+                    ))?
+                    .to_u256(),
+                max_redeem: table
+                    .max_redeem
+                    .get(row)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "ERC4626 max_redeem missing",
+                    ))?
+                    .to_u256(),
+                entry_fee_bps: *table.entry_fee_bps.get(row).ok_or(
+                    ProtocolError::InvalidParameters("ERC4626 entry_fee_bps missing"),
+                )?,
+                exit_fee_bps: *table.exit_fee_bps.get(row).ok_or(
+                    ProtocolError::InvalidParameters("ERC4626 exit_fee_bps missing"),
+                )?,
+                pause_state: *table
+                    .pause_state
+                    .get(row)
+                    .unwrap_or(&VaultPauseState::Active),
+            },
+        };
+    Ok((state, mode, direction))
+}
+
+enum ShiftedCpRow {
+    Carbon {
+        orders: [CarbonOrder; 2],
+        strategy_id: U256,
+        fee_ppm: u32,
+    },
+    Fluid {
+        curves: FluidDualCurve,
+        token_decimals: [u8; 2],
+        fee_ppm: u32,
+    },
+    Pool {
+        view: ShiftedCpPoolView,
+        fictitious: Option<[U256; 2]>,
+    },
+}
+
+#[inline(always)]
+fn extract_shifted_cp_row(
+    snapshot: &PoolSnapshot,
+    row: usize,
+    pair: &[TokenId],
+    direction: SwapDirection,
+    override_state: Option<&OverlayPoolState>,
+) -> Result<(ShiftedCpRow, u64), ProtocolError> {
+    use ProtocolError::InvalidParameters as Inv;
+    let table = &snapshot.shifted_cp;
+    let flavor = table
+        .flavor
+        .get(row)
+        .copied()
+        .ok_or(Inv("ShiftedCp flavor missing"))?;
+    let fee_ppm = match direction {
+        SwapDirection::ZeroForOne => table.fee_ppm_01.get(row),
+        SwapDirection::OneForZero => table.fee_ppm_10.get(row),
+    }
+    .copied()
+    .ok_or(Inv("ShiftedCp directional fee missing"))?;
+    let extracted = match flavor {
+        ShiftedFlavor::CarbonAsym => {
+            let orders = match override_state {
+                Some(OverlayPoolState::Carbon(orders)) => Some(**orders),
+                _ => table.carbon_orders_at(row),
+            }
+            .ok_or(Inv("Carbon strategy orders missing"))?;
+            ShiftedCpRow::Carbon {
+                orders,
+                strategy_id: table.strategy_id_at(row),
+                fee_ppm,
+            }
+        }
+        ShiftedFlavor::FluidDex => {
+            let curves = match override_state {
+                Some(OverlayPoolState::Fluid(st)) => Some(st.curves),
+                _ => table.fluid_curves_at(row),
+            }
+            .ok_or(Inv("Fluid native curves missing"))?;
+            let [token0, token1] = pair else {
+                return Err(Inv("Fluid requires two tokens"));
+            };
+            let dec = |t| {
+                snapshot
+                    .token_meta(t)
+                    .map(|m| m.decimals)
+                    .ok_or(Inv("Fluid token decimals missing"))
+            };
+            ShiftedCpRow::Fluid {
+                curves,
+                token_decimals: [dec(*token0)?, dec(*token1)?],
+                fee_ppm,
+            }
+        }
+        _ => {
+            let res = |col: &[U256Bytes]| {
+                col.get(row)
+                    .map(|w| w.to_u256())
+                    .ok_or(Inv("ShiftedCp reserve missing"))
+            };
+            let (real_r0, real_r1) = match override_state {
+                Some(OverlayPoolState::ShiftedCp { real_r0, real_r1 }) => (*real_r0, *real_r1),
+                Some(OverlayPoolState::SmarDex(st)) => st.real.into(),
+                _ => (res(&table.real_r0)?, res(&table.real_r1)?),
+            };
+            let [max_out_0, max_out_1] = table
+                .output_limits_at(row)
+                .ok_or(Inv("ShiftedCp output limits incomplete"))?;
+            let view = ShiftedCpPoolView {
+                flavor,
+                real_r0,
+                real_r1,
+                virtual_r0: res(&table.virtual_r0)?,
+                virtual_r1: res(&table.virtual_r1)?,
+                fee_ppm_01: fee_ppm,
+                fee_ppm_10: fee_ppm,
+                strategy_id: table.strategy_id_at(row),
+                max_out_0,
+                max_out_1,
+            };
+            let fictitious = if flavor == ShiftedFlavor::SmardexFictitious {
+                let f = match override_state {
+                    Some(OverlayPoolState::SmarDex(st)) => Some(st.fictitious),
+                    _ => table
+                        .smardex_fictitious
+                        .get(row)
+                        .copied()
+                        .flatten()
+                        .map(|r| r.map(U256Bytes::to_u256)),
+                }
+                .ok_or(Inv("SmarDex native fictitious reserves missing"))?;
+                Some(f)
+            } else {
+                None
+            };
+            ShiftedCpRow::Pool { view, fictitious }
+        }
+    };
+    Ok((extracted, gas_for_shifted_flavor(flavor)))
 }
 
 fn prepare_discrete_bin_quote<'a>(
@@ -2967,83 +3308,8 @@ fn eval_pool_swap(
             ))
         }
         PoolKindTag::Erc4626 => {
-            let asset_tok =
-                *snapshot
-                    .erc4626
-                    .asset_token
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters(
-                        "ERC4626 row out of bounds",
-                    ))?;
-            let share_tok =
-                *snapshot
-                    .erc4626
-                    .share_token
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters(
-                        "ERC4626 share_token missing",
-                    ))?;
-            let direction = if token_in == asset_tok && token_out == share_tok {
-                VaultDirection::Deposit
-            } else if token_in == share_tok && token_out == asset_tok {
-                VaultDirection::Redeem
-            } else {
-                return Err(ProtocolError::InvalidParameters(
-                    "ERC4626 token pair does not match (asset_token, share_token)",
-                ));
-            };
-            let mode = snapshot
-                .erc4626
-                .mode_at(row)
-                .unwrap_or(WrapperMode::Standard4626);
-            let state = match override_state {
-                Some(OverlayPoolState::Erc4626(s)) => **s,
-                _ => Erc4626EdgeState {
-                    total_assets: snapshot
-                        .erc4626
-                        .total_assets
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters(
-                            "ERC4626 total_assets missing",
-                        ))?
-                        .to_u256(),
-                    total_supply: snapshot
-                        .erc4626
-                        .total_supply
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters(
-                            "ERC4626 total_supply missing",
-                        ))?
-                        .to_u256(),
-                    max_deposit: snapshot
-                        .erc4626
-                        .max_deposit
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters(
-                            "ERC4626 max_deposit missing",
-                        ))?
-                        .to_u256(),
-                    max_redeem: snapshot
-                        .erc4626
-                        .max_redeem
-                        .get(row)
-                        .ok_or(ProtocolError::InvalidParameters(
-                            "ERC4626 max_redeem missing",
-                        ))?
-                        .to_u256(),
-                    entry_fee_bps: *snapshot.erc4626.entry_fee_bps.get(row).ok_or(
-                        ProtocolError::InvalidParameters("ERC4626 entry_fee_bps missing"),
-                    )?,
-                    exit_fee_bps: *snapshot.erc4626.exit_fee_bps.get(row).ok_or(
-                        ProtocolError::InvalidParameters("ERC4626 exit_fee_bps missing"),
-                    )?,
-                    pause_state: *snapshot
-                        .erc4626
-                        .pause_state
-                        .get(row)
-                        .unwrap_or(&VaultPauseState::Active),
-                },
-            };
+            let (state, mode, direction) =
+                extract_erc4626_row(snapshot, row, token_in, token_out, override_state)?;
             let q = quote_erc4626_with_mode(&state, mode, direction, amount_in)?;
             Ok((
                 SwapQuote {
@@ -3778,10 +4044,6 @@ fn eval_curve_underlying(
     }))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "dispatches three distinct shifted pool state layouts"
-)]
 fn eval_shifted_cp(
     snapshot: &PoolSnapshot,
     row: usize,
@@ -3792,64 +4054,29 @@ fn eval_shifted_cp(
     options: SwapEvalOptions,
 ) -> Result<(ShiftedCpQuote, Option<OverlayPoolState>), ProtocolError> {
     let capture_state = matches!(options.post_state, PostStateMode::Capture);
-    let table = &snapshot.shifted_cp;
-    let flavor = table
-        .flavor
-        .get(row)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("ShiftedCp flavor missing"))?;
-    let fee = match direction {
-        SwapDirection::ZeroForOne => table.fee_ppm_01.get(row),
-        SwapDirection::OneForZero => table.fee_ppm_10.get(row),
-    }
-    .copied()
-    .ok_or(ProtocolError::InvalidParameters(
-        "ShiftedCp directional fee missing",
-    ))?;
-
-    match flavor {
-        ShiftedFlavor::CarbonAsym => {
-            let orders = match override_state {
-                Some(OverlayPoolState::Carbon(orders)) => Some(**orders),
-                _ => table.carbon_orders_at(row),
-            }
-            .ok_or(ProtocolError::InvalidParameters(
-                "Carbon strategy orders missing",
-            ))?;
-            let (quote, orders) = quote_carbon_exact_in(
-                orders,
-                table.strategy_id_at(row),
-                fee,
-                direction,
-                amount_in,
-            )?;
+    let (extracted, _) = extract_shifted_cp_row(snapshot, row, pair, direction, override_state)?;
+    match extracted {
+        ShiftedCpRow::Carbon {
+            orders,
+            strategy_id,
+            fee_ppm,
+        } => {
+            let (quote, orders) =
+                quote_carbon_exact_in(orders, strategy_id, fee_ppm, direction, amount_in)?;
             Ok((
                 quote,
                 capture_state.then(|| OverlayPoolState::Carbon(Box::new(orders))),
             ))
         }
-        ShiftedFlavor::FluidDex => {
-            let curves = match override_state {
-                Some(OverlayPoolState::Fluid(st)) => Some(st.curves),
-                _ => table.fluid_curves_at(row),
-            }
-            .ok_or(ProtocolError::InvalidParameters(
-                "Fluid native curves missing",
-            ))?;
-            let [token0, token1] = pair else {
-                return Err(ProtocolError::InvalidParameters(
-                    "Fluid requires two tokens",
-                ));
-            };
-            let decimals = |token| {
-                snapshot.token_meta(token).map(|meta| meta.decimals).ok_or(
-                    ProtocolError::InvalidParameters("Fluid token decimals missing"),
-                )
-            };
+        ShiftedCpRow::Fluid {
+            curves,
+            token_decimals,
+            fee_ppm,
+        } => {
             let (quote, curves) = quote_fluid_t1_with_policy(
                 curves,
-                [decimals(*token0)?, decimals(*token1)?],
-                fee,
+                token_decimals,
+                fee_ppm,
                 direction,
                 amount_in,
                 options.fluid_policy,
@@ -3864,51 +4091,10 @@ fn eval_shifted_cp(
                 }),
             ))
         }
-        _ => {
-            let reserve_at =
-                |column: &[U256Bytes]| {
-                    column.get(row).map(|word| word.to_u256()).ok_or(
-                        ProtocolError::InvalidParameters("ShiftedCp reserve missing"),
-                    )
-                };
-            let (real_r0, real_r1) = match override_state {
-                Some(OverlayPoolState::ShiftedCp { real_r0, real_r1 }) => (*real_r0, *real_r1),
-                Some(OverlayPoolState::SmarDex(st)) => st.real.into(),
-                _ => (reserve_at(&table.real_r0)?, reserve_at(&table.real_r1)?),
-            };
-            let [max_out_0, max_out_1] =
-                table
-                    .output_limits_at(row)
-                    .ok_or(ProtocolError::InvalidParameters(
-                        "ShiftedCp output limits incomplete",
-                    ))?;
-            let view = ShiftedCpPoolView {
-                flavor,
-                real_r0,
-                real_r1,
-                virtual_r0: reserve_at(&table.virtual_r0)?,
-                virtual_r1: reserve_at(&table.virtual_r1)?,
-                fee_ppm_01: fee,
-                fee_ppm_10: fee,
-                strategy_id: table.strategy_id_at(row),
-                max_out_0,
-                max_out_1,
-            };
-            if flavor == ShiftedFlavor::SmardexFictitious {
-                let fictitious = match override_state {
-                    Some(OverlayPoolState::SmarDex(st)) => Some(st.fictitious),
-                    _ => table
-                        .smardex_fictitious
-                        .get(row)
-                        .copied()
-                        .flatten()
-                        .map(|reserves| reserves.map(U256Bytes::to_u256)),
-                }
-                .ok_or(ProtocolError::InvalidParameters(
-                    "SmarDex native fictitious reserves missing",
-                ))?;
+        ShiftedCpRow::Pool { view, fictitious } => {
+            if let Some(fict) = fictitious {
                 let (quote, fictitious) =
-                    quote_smardex_exact_in(&view, fictitious, direction, amount_in)?;
+                    quote_smardex_exact_in(&view, fict, direction, amount_in)?;
                 let real = [quote.new_real_r0, quote.new_real_r1];
                 return Ok((
                     quote,
@@ -6009,5 +6195,518 @@ mod prepared_quote_parity_tests {
             merge_discrete_bin_sums_desc(&bids, &bx, &by, &mods_desc),
             ref_naive(&mods_desc),
         );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity test across all ShiftedCp flavors, caps, decimals, and overlays"
+    )]
+    #[test]
+    fn shifted_cp_and_fluid_prepared_exact_parity_all_modes_and_edges() {
+        use super::{FluidSplitPolicy, PoolOverlay, benefits_from_prepared_quote};
+        use hpm_pool_state::{CarbonOrder, FluidDualCurve, ShiftedFlavor};
+
+        let t0 = TokenId(0); // 18 dec
+        let t1 = TokenId(1); // 6 dec
+        let t2 = TokenId(2); // 12 dec
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let tokens = [18u8, 6, 12]
+            .into_iter()
+            .enumerate()
+            .map(|(i, decimals)| TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x40 + u8::try_from(i).unwrap())),
+                decimals,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        // 0: Fluid dual-curve (18/6), 1: Fluid col-only (12/12), 2: Fluid debt-only + cap=0 / cap>=res,
+        // 3: Fluid wide >u128, 4: Fluid invalid fee_ppm, 5: KyberDmm (max_out), 6: BancorV3,
+        // 7: SmarDex, 8: CarbonAsym (Fallback).
+        let pairs: &[&[TokenId]] = &[
+            &[t0, t1],
+            &[t2, t1],
+            &[t0, t1],
+            &[t0, t1],
+            &[t0, t1],
+            &[t0, t1],
+            &[t0, t1],
+            &[t0, t1],
+            &[t0, t1],
+        ];
+        let locators = (0u32..9)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags: active,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(3, pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 1,
+                block_number: 22_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0x21)),
+                parent_hash: B256Bytes::from(B256::repeat_byte(0x22)),
+                state_root: B256Bytes::from(B256::repeat_byte(0x23)),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let e12 = 1_000_000_000_000u128;
+        let push_shifted = |snap: &mut PoolSnapshot,
+                            pid: u32,
+                            flavor: ShiftedFlavor,
+                            real: [U256; 2],
+                            virt: [U256; 2],
+                            fee01: u32,
+                            fee10: u32,
+                            max_out: [U256; 2],
+                            fluid: Option<FluidDualCurve>,
+                            carbon: Option<[CarbonOrder; 2]>,
+                            fict: Option<[U256; 2]>| {
+            snap.shifted_cp.pool_ids.push(PoolId(pid));
+            snap.shifted_cp
+                .addresses
+                .push(AddressBytes::from(Address::repeat_byte(
+                    0x50 + u8::try_from(pid).unwrap(),
+                )));
+            snap.shifted_cp.flavor.push(flavor);
+            snap.shifted_cp.real_r0.push(U256Bytes::from(real[0]));
+            snap.shifted_cp.real_r1.push(U256Bytes::from(real[1]));
+            snap.shifted_cp.virtual_r0.push(U256Bytes::from(virt[0]));
+            snap.shifted_cp.virtual_r1.push(U256Bytes::from(virt[1]));
+            snap.shifted_cp.fee_ppm_01.push(fee01);
+            snap.shifted_cp.fee_ppm_10.push(fee10);
+            snap.shifted_cp
+                .strategy_id
+                .push(u64::from(carbon.is_some()));
+            snap.shifted_cp.max_out_0.push(U256Bytes::from(max_out[0]));
+            snap.shifted_cp.max_out_1.push(U256Bytes::from(max_out[1]));
+            snap.shifted_cp.fluid_curves.push(fluid);
+            snap.shifted_cp.carbon_orders.push(carbon);
+            snap.shifted_cp
+                .smardex_fictitious
+                .push(fict.map(|[a, b]| [U256Bytes::from(a), U256Bytes::from(b)]));
+        };
+
+        let fluid_dual = FluidDualCurve {
+            col_r0: U256Bytes::from(U256::from(5_000u128 * e12)),
+            col_r1: U256Bytes::from(U256::from(15_000_000u128 * e12)),
+            debt_r0: U256Bytes::from(U256::from(4_000u128 * e12)),
+            debt_r1: U256Bytes::from(U256::from(12_000_000u128 * e12)),
+            col_max_out_0: U256Bytes::from(U256::from(2_000u128 * e12)),
+            col_max_out_1: U256Bytes::from(U256::from(300_000u128 * e12)),
+            debt_max_out_0: U256Bytes::from(U256::from(1_500u128 * e12)),
+            debt_max_out_1: U256Bytes::from(U256::from(6_000_000u128 * e12)),
+            revenue_cut_percent: 10,
+            flags: FluidDualCurve::COLLATERAL_ENABLED | FluidDualCurve::DEBT_ENABLED,
+        };
+        push_shifted(
+            &mut snap,
+            0,
+            ShiftedFlavor::FluidDex,
+            [U256::from(3_500u64) * WAD, U256::from(6_300_000_000_000u64)],
+            [U256::ZERO; 2],
+            500,
+            1_000,
+            [U256::ZERO; 2],
+            Some(fluid_dual),
+            None,
+            None,
+        );
+        let mut fluid_col_only = fluid_dual;
+        fluid_col_only.flags = FluidDualCurve::COLLATERAL_ENABLED;
+        fluid_col_only.col_max_out_1 = U256Bytes::from(U256::from(15_000_000u128 * e12 - 1));
+        push_shifted(
+            &mut snap,
+            1,
+            ShiftedFlavor::FluidDex,
+            [
+                U256::from(5_000u128 * e12),
+                U256::from(15_000_000_000_000u64),
+            ],
+            [U256::ZERO; 2],
+            0,
+            500,
+            [U256::ZERO; 2],
+            Some(fluid_col_only),
+            None,
+            None,
+        );
+        let mut fluid_edge_caps = fluid_dual;
+        fluid_edge_caps.col_max_out_1 = U256Bytes::from(U256::ZERO);
+        fluid_edge_caps.debt_max_out_1 = U256Bytes::from(U256::from(99_000_000u128 * e12));
+        push_shifted(
+            &mut snap,
+            2,
+            ShiftedFlavor::FluidDex,
+            [U256::from(3_500u64) * WAD, U256::from(6_300_000_000_000u64)],
+            [U256::ZERO; 2],
+            500,
+            500,
+            [U256::ZERO; 2],
+            Some(fluid_edge_caps),
+            None,
+            None,
+        );
+        let mut fluid_wide = fluid_dual;
+        fluid_wide.col_r0 = U256Bytes::from(U256::from(u128::MAX) + U256::from(1_000u64));
+        push_shifted(
+            &mut snap,
+            3,
+            ShiftedFlavor::FluidDex,
+            [U256::from(3_500u64) * WAD, U256::from(6_300_000_000_000u64)],
+            [U256::ZERO; 2],
+            500,
+            500,
+            [U256::ZERO; 2],
+            Some(fluid_wide),
+            None,
+            None,
+        );
+        push_shifted(
+            &mut snap,
+            4,
+            ShiftedFlavor::FluidDex,
+            [U256::from(3_500u64) * WAD, U256::from(6_300_000_000_000u64)],
+            [U256::ZERO; 2],
+            1_000_000,
+            500,
+            [U256::ZERO; 2],
+            Some(fluid_dual),
+            None,
+            None,
+        );
+        push_shifted(
+            &mut snap,
+            5,
+            ShiftedFlavor::KyberDmm,
+            [U256::from(1_000u64) * WAD, U256::from(3_000_000_000_000u64)],
+            [
+                U256::from(4_000u64) * WAD,
+                U256::from(12_000_000_000_000u64),
+            ],
+            3_000,
+            2_500,
+            [U256::from(500u64) * WAD, U256::from(500_000_000_000u64)],
+            None,
+            None,
+            None,
+        );
+        push_shifted(
+            &mut snap,
+            6,
+            ShiftedFlavor::BancorV3,
+            [U256::from(2_000u64) * WAD, U256::from(6_000_000_000_000u64)],
+            [U256::from(500u64) * WAD, U256::from(1_500_000_000_000u64)],
+            1_000,
+            1_000,
+            [U256::ZERO; 2],
+            None,
+            None,
+            None,
+        );
+        push_shifted(
+            &mut snap,
+            7,
+            ShiftedFlavor::SmardexFictitious,
+            [U256::from(1_000u64) * WAD, U256::from(3_000_000_000_000u64)],
+            [U256::ZERO; 2],
+            700,
+            700,
+            [U256::ZERO; 2],
+            None,
+            None,
+            Some([U256::from(1_200u64) * WAD, U256::from(3_600_000_000_000u64)]),
+        );
+        let ord = CarbonOrder {
+            y: 2_000u128 * 1_000_000_000_000_000_000u128,
+            z: 3_000u128 * 1_000_000_000_000_000_000u128,
+            a: 1u128 << 30,
+            b: 1u128 << 34,
+        };
+        push_shifted(
+            &mut snap,
+            8,
+            ShiftedFlavor::CarbonAsym,
+            [U256::from(ord.y), U256::from(ord.y)],
+            [U256::ZERO; 2],
+            2_000,
+            2_000,
+            [U256::ZERO; 2],
+            None,
+            Some([ord, ord]),
+            None,
+        );
+
+        for pid in 0..8u32 {
+            assert!(benefits_from_prepared_quote(&snap, PoolId(pid)));
+        }
+        assert!(!benefits_from_prepared_quote(&snap, PoolId(8)));
+
+        let probes_18 = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(99u64),
+            U256::from(10_000_000u64),
+            WAD / U256::from(2u64),
+            U256::from(50u64) * WAD,
+            U256::from(250u64) * WAD,
+            U256::from(4_000u64) * WAD,
+            U256::from(u128::MAX) + U256::from(7u64),
+        ];
+        let probes_6 = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(1_000_000u64),
+            U256::from(500_000_000_000u64),
+            U256::from(10_000_000_000_000u64),
+            U256::from(u128::MAX) + U256::from(1u64),
+        ];
+        for pid in [0u32, 2, 3, 4, 5, 6, 7, 8] {
+            assert_parity_across_amounts(&snap, PoolId(pid), t0, t1, &probes_18);
+            assert_parity_across_amounts(&snap, PoolId(pid), t1, t0, &probes_6);
+        }
+        assert_parity_across_amounts(&snap, PoolId(1), t2, t1, &probes_6);
+        assert_parity_across_amounts(&snap, PoolId(1), t1, t2, &probes_6);
+
+        // Verify PoolOverlay parity for FluidDex + SmarDex + KyberDmm after live state mutation.
+        let mut ov = PoolOverlay::for_execution(&snap);
+        for pid in [PoolId(0), PoolId(5), PoolId(7)] {
+            ov.apply_swap(pid, t0, t1, U256::from(10u64) * WAD).unwrap();
+            let mut prep = PreparedPoolQuote::prepare_with_overlay(
+                &snap,
+                Some(&ov),
+                pid,
+                t0,
+                t1,
+                FluidSplitPolicy::OnChain,
+            )
+            .unwrap();
+            for &amt in &probes_18 {
+                assert_eq!(
+                    prep.quote(amt).map_err(|e| format!("{e:?}")),
+                    ov.quote_swap(pid, t0, t1, amt)
+                        .map_err(|e| format!("{e:?}")),
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity test across all ERC-4626 modes, fees, pauses, and overlays"
+    )]
+    #[test]
+    fn erc4626_prepared_exact_parity_all_modes_fees_pauses_and_overlay() {
+        use super::{PoolOverlay, benefits_from_prepared_quote};
+        use hpm_pool_state::{VaultPauseState, WrapperMode};
+
+        let asset = TokenId(0);
+        let share = TokenId(1);
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let tokens = [18u8, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, decimals)| TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x70 + u8::try_from(i).unwrap())),
+                decimals,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let pairs: &[&[TokenId]] = &[
+            &[asset, share],
+            &[asset, share],
+            &[asset, share],
+            &[asset, share],
+            &[asset, share],
+            &[asset, share],
+            &[asset, share],
+        ];
+        let locators = (0u32..7)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags: active,
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(2, pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 1,
+                block_number: 22_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0x31)),
+                parent_hash: B256Bytes::from(B256::repeat_byte(0x32)),
+                state_root: B256Bytes::from(B256::repeat_byte(0x33)),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let configs = [
+            // 0: u128 Standard4626 with fees + caps
+            (
+                U256::from(123_456_789u64) * WAD,
+                U256::from(115_123_456u64) * WAD,
+                U256::from(500u64) * WAD,
+                U256::from(400u64) * WAD,
+                5u16,
+                10u16,
+                VaultPauseState::Active,
+                WrapperMode::Standard4626,
+            ),
+            // 1: u64 reserves, 0 fee
+            (
+                U256::from(450_123_456_789_012u64),
+                U256::from(412_987_654_321_098u64),
+                U256::MAX,
+                U256::MAX,
+                0,
+                0,
+                VaultPauseState::Active,
+                WrapperMode::Standard4626,
+            ),
+            // 2: 1:1 Identity ratio + LinearRate
+            (
+                U256::from(50_000u64) * WAD,
+                U256::from(50_000u64) * WAD,
+                U256::MAX,
+                U256::MAX,
+                15,
+                25,
+                VaultPauseState::Active,
+                WrapperMode::LinearRate,
+            ),
+            // 3: OneWayMintOnly (Redeem must fail identically)
+            (
+                U256::from(9_000_000u64) * WAD,
+                U256::from(8_500_000u64) * WAD,
+                U256::MAX,
+                U256::MAX,
+                0,
+                0,
+                VaultPauseState::Active,
+                WrapperMode::OneWayMintOnly,
+            ),
+            // 4: DepositsPaused (Deposit fails, Redeem succeeds)
+            (
+                U256::from(1_000u64) * WAD,
+                U256::from(900u64) * WAD,
+                U256::MAX,
+                U256::MAX,
+                10,
+                10,
+                VaultPauseState::DepositsPaused,
+                WrapperMode::ConvexCurveBooster,
+            ),
+            // 5: >u128 wide reserves
+            (
+                U256::from(u128::MAX) + U256::from(5_000u64),
+                U256::from(u128::MAX) + U256::from(1_000u64),
+                U256::MAX,
+                U256::MAX,
+                5,
+                5,
+                VaultPauseState::Active,
+                WrapperMode::Standard4626,
+            ),
+            // 6: invalid 10_000 bps fee
+            (
+                U256::from(1_000u64) * WAD,
+                U256::from(1_000u64) * WAD,
+                U256::MAX,
+                U256::MAX,
+                10_000,
+                10_000,
+                VaultPauseState::Active,
+                WrapperMode::Standard4626,
+            ),
+        ];
+
+        for (i, &(ta, ts, md, mr, ef, xf, pause, mode)) in configs.iter().enumerate() {
+            let pid = u32::try_from(i).unwrap();
+            snap.erc4626.pool_ids.push(PoolId(pid));
+            snap.erc4626
+                .vault_addresses
+                .push(AddressBytes::from(Address::repeat_byte(
+                    0x80 + u8::try_from(i).unwrap(),
+                )));
+            snap.erc4626.asset_token.push(asset);
+            snap.erc4626.share_token.push(share);
+            snap.erc4626.total_assets.push(U256Bytes::from(ta));
+            snap.erc4626.total_supply.push(U256Bytes::from(ts));
+            snap.erc4626.max_deposit.push(U256Bytes::from(md));
+            snap.erc4626.max_redeem.push(U256Bytes::from(mr));
+            snap.erc4626.entry_fee_bps.push(ef);
+            snap.erc4626.exit_fee_bps.push(xf);
+            snap.erc4626.pause_state.push(pause);
+            snap.erc4626.mode.push(mode);
+            assert!(benefits_from_prepared_quote(&snap, PoolId(pid)));
+        }
+
+        let probes = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(9_999u64),
+            U256::from(10_000u64),
+            WAD,
+            U256::from(250u64) * WAD,
+            U256::from(600u64) * WAD,
+            U256::from(1_000_000u64) * WAD,
+            U256::from(u128::MAX) + U256::from(3u64),
+        ];
+        for i in 0..configs.len() {
+            let pid = PoolId(u32::try_from(i).unwrap());
+            assert_parity_across_amounts(&snap, pid, asset, share, &probes);
+            assert_parity_across_amounts(&snap, pid, share, asset, &probes);
+        }
+
+        // Verify PoolOverlay parity after a live deposit updates vault reserves & caps.
+        let mut ov = PoolOverlay::for_execution(&snap);
+        ov.apply_swap(PoolId(0), asset, share, U256::from(100u64) * WAD)
+            .unwrap();
+        let mut prep_dep = PreparedPoolQuote::prepare_with_overlay(
+            &snap,
+            Some(&ov),
+            PoolId(0),
+            asset,
+            share,
+            super::FluidSplitPolicy::OnChain,
+        )
+        .unwrap();
+        let mut prep_red = PreparedPoolQuote::prepare_with_overlay(
+            &snap,
+            Some(&ov),
+            PoolId(0),
+            share,
+            asset,
+            super::FluidSplitPolicy::OnChain,
+        )
+        .unwrap();
+        for &amt in &probes {
+            assert_eq!(
+                prep_dep.quote(amt).map_err(|e| format!("{e:?}")),
+                ov.quote_swap(PoolId(0), asset, share, amt)
+                    .map_err(|e| format!("{e:?}")),
+            );
+            assert_eq!(
+                prep_red.quote(amt).map_err(|e| format!("{e:?}")),
+                ov.quote_swap(PoolId(0), share, asset, amt)
+                    .map_err(|e| format!("{e:?}")),
+            );
+        }
     }
 }

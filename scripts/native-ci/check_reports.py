@@ -21,12 +21,16 @@ def verify(env, artifacts: Path) -> None:
     if env["SCOPE_RESULT"] != "success":
         raise ValueError("Platform selection failed")
     groups = COVERAGE[env["NATIVE_SCOPE"]]
+    only_one = sum(map(len, groups)) == 1
     for key, platforms in zip(("DESKTOP_RESULT", "APPLE_RESULT", "ANDROID_RESULT"), groups, strict=True):
         expected = "success" if platforms else "skipped"
         if env[key] != expected:
             raise ValueError(f"{key} was {env[key]}, expected {expected}")
         for platform in platforms:
             path = artifacts / f"native-report-{platform}" / "report.json"
+            if only_one and not path.exists():
+                # download-artifact unpacks a single match without its named folder.
+                path = artifacts / "report.json"
             report = json.loads(path.read_text())
             if report["platform"] != platform or report["git_sha"] != env["HEAD_SHA"]:
                 raise ValueError(f"Wrong platform or commit in {path}")

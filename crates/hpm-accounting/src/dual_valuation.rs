@@ -12,15 +12,12 @@ use hpm_domain::{
     AssetId, BlockRef, Bps, DualValuation, FrictionBreakdown, InefficiencyStatus, Known,
     ValuationCompleteness, ValuationOutcome,
 };
-use hpm_kernel::{
-    BPS_DENOMINATOR, CustodyNodeMode, KernelMathError, Rounding, inefficiency_gap_bps_u128,
-};
+use hpm_kernel::{BPS_DENOMINATOR, CustodyNodeMode, KernelMathError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AccountingError;
 use crate::signed_math::{
-    SignedU256, checked_mul_div_u256_val, format_u256_raw, write_signed_u256_raw_into,
-    write_u256_into,
+    SignedU256, format_u256_raw, write_signed_u256_raw_into, write_u256_into,
 };
 
 /// Verifiable onchain oracle / exchange-rate provenance for a mark-to-model price input.
@@ -667,24 +664,187 @@ fn finalize_held_aggregation_with_raw(
     })
 }
 
-/// Computes `ceil(max(0, mark - realizable) * 10_000 / mark)` over full 256-bit integers,
-/// delegating directly to `hpm_kernel::inefficiency_gap_bps_u128` for `u128` values.
+/// Branchlessly extracts the aligned top 16 bits of `(m_top, m_next)` (`m_top != 0`) and
+/// `(g_top, g_next)` using scalar `u64` shifts (`lz in 0..=63`, `63 - lz in 0..=63`, zero branches).
+#[inline]
+fn top16_pair(m_top: u64, m_next: u64, g_top: u64, g_next: u64) -> (u32, u32) {
+    let lz = m_top.leading_zeros();
+    let inv = 63u32.wrapping_sub(lz);
+    let m_norm = (m_top << lz) | ((m_next >> 1) >> inv);
+    let g_norm = (g_top << lz) | ((g_next >> 1) >> inv);
+    (
+        u32::try_from(m_norm >> 48).unwrap_or(32_768),
+        u32::try_from(g_norm >> 48).unwrap_or(0),
+    )
+}
+
+/// Returns `true` iff exact 192-bit `(m0, m1) * q < (g0, g1) * 10_000`.
+#[inline]
+fn mul_u128_lt(m0: u64, m1: u64, q: u32, g0: u64, g1: u64) -> bool {
+    let q128 = u128::from(q);
+    let bps = u128::from(BPS_DENOMINATOR);
+    let mask = u128::from(u64::MAX);
+    let p0 = u128::from(m0).wrapping_mul(q128);
+    let p1 = u128::from(m1).wrapping_mul(q128).wrapping_add(p0 >> 64);
+    let l0 = u128::from(g0).wrapping_mul(bps);
+    let l1 = u128::from(g1).wrapping_mul(bps).wrapping_add(l0 >> 64);
+    if p1 == l1 {
+        (p0 & mask) < (l0 & mask)
+    } else {
+        p1 < l1
+    }
+}
+
+/// Returns `true` iff exact 256-bit `(m0, m1, m2) * q < (g0, g1, g2) * 10_000`.
+#[inline]
+fn mul_u192_lt(m0: u64, m1: u64, m2: u64, q: u32, g0: u64, g1: u64, g2: u64) -> bool {
+    let q128 = u128::from(q);
+    let bps = u128::from(BPS_DENOMINATOR);
+    let mask = u128::from(u64::MAX);
+    let p0 = u128::from(m0).wrapping_mul(q128);
+    let p1 = u128::from(m1).wrapping_mul(q128).wrapping_add(p0 >> 64);
+    let p2 = u128::from(m2).wrapping_mul(q128).wrapping_add(p1 >> 64);
+    let l0 = u128::from(g0).wrapping_mul(bps);
+    let l1 = u128::from(g1).wrapping_mul(bps).wrapping_add(l0 >> 64);
+    let l2 = u128::from(g2).wrapping_mul(bps).wrapping_add(l1 >> 64);
+    if p2 != l2 {
+        return p2 < l2;
+    }
+    let p1_lo = p1 & mask;
+    let l1_lo = l1 & mask;
+    if p1_lo != l1_lo {
+        return p1_lo < l1_lo;
+    }
+    (p0 & mask) < (l0 & mask)
+}
+
+/// Returns `true` iff exact 320-bit `(m0, m1, m2, m3) * q < (g0, g1, g2, g3) * 10_000`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "register-passed limb scalars avoid slice indexing on hot U256 path"
+)]
+fn mul_u256_lt(
+    m0: u64,
+    m1: u64,
+    m2: u64,
+    m3: u64,
+    q: u32,
+    g0: u64,
+    g1: u64,
+    g2: u64,
+    g3: u64,
+) -> bool {
+    let q128 = u128::from(q);
+    let bps = u128::from(BPS_DENOMINATOR);
+    let mask = u128::from(u64::MAX);
+    let p0 = u128::from(m0).wrapping_mul(q128);
+    let p1 = u128::from(m1).wrapping_mul(q128).wrapping_add(p0 >> 64);
+    let p2 = u128::from(m2).wrapping_mul(q128).wrapping_add(p1 >> 64);
+    let p3 = u128::from(m3).wrapping_mul(q128).wrapping_add(p2 >> 64);
+    let l0 = u128::from(g0).wrapping_mul(bps);
+    let l1 = u128::from(g1).wrapping_mul(bps).wrapping_add(l0 >> 64);
+    let l2 = u128::from(g2).wrapping_mul(bps).wrapping_add(l1 >> 64);
+    let l3 = u128::from(g3).wrapping_mul(bps).wrapping_add(l2 >> 64);
+    if p3 != l3 {
+        return p3 < l3;
+    }
+    let p2_lo = p2 & mask;
+    let l2_lo = l2 & mask;
+    if p2_lo != l2_lo {
+        return p2_lo < l2_lo;
+    }
+    let p1_lo = p1 & mask;
+    let l1_lo = l1 & mask;
+    if p1_lo != l1_lo {
+        return p1_lo < l1_lo;
+    }
+    (p0 & mask) < (l0 & mask)
+}
+
+/// Computes exact `ceil(max(0, mark - realizable) * 10_000 / mark)` over full 256-bit integers.
+///
+/// Uses a single 32-bit top-limb hardware division plus one exact wide-multiply verification step
+/// (zero 128-bit or 256-bit division across the full `0..=U256::MAX` range).
+///
+/// # Mathematical Exactness Proof
+///
+/// For `0 < gap <= mark` with `mark >= 2^16`, shifting both right by `shift = bit_len(mark) - 16`
+/// yields `m_hi in [32_768, 65_535]` and `g_hi <= m_hi`. Setting `m_ceil = m_hi + 1` and
+/// `q_est = floor(g_hi * 10_000 / m_ceil)`:
+///
+/// - Strictly `q_est <= g_hi * 10_000 / m_ceil < gap * 10_000 / mark`, hence `ceil >= q_est + 1`.
+/// - The approximation gap is `< 20_000 / 32_769 < 0.6104`, so `gap * 10_000 / mark < q_est + 2`,
+///   hence `ceil <= q_est + 2`.
+///
+/// Thus `ceil` is strictly either `q = q_est + 1` or `q + 1`, decided exactly by
+/// `q * mark < gap * 10_000`.
 ///
 /// # Errors
 ///
-/// Returns [`AccountingError::Math`] if the resulting bps overflows `u32`.
+/// Infallible for all valid `U256` inputs (`ceil <= 10_000 <= u32::MAX`); returns `Result` for
+/// API compatibility.
+#[inline]
 pub fn compute_gap_bps_u256(mark: U256, realizable: U256) -> Result<u32, AccountingError> {
     if mark.is_zero() || realizable >= mark {
         return Ok(0);
     }
-    if let (Ok(m128), Ok(r128)) = (u128::try_from(mark), u128::try_from(realizable)) {
-        return Ok(inefficiency_gap_bps_u128(m128, r128)?);
+    let gap = mark.wrapping_sub(realizable);
+    let [m0, m1, m2, m3] = *mark.as_limbs();
+    let [g0, g1, g2, g3] = *gap.as_limbs();
+
+    if (m1 | m2 | m3) == 0 {
+        if m0 <= 65_535 {
+            let num = u32::try_from(g0).unwrap_or(0).wrapping_mul(BPS_DENOMINATOR);
+            let den = u32::try_from(m0).unwrap_or(1);
+            return Ok(num
+                .wrapping_sub(1)
+                .checked_div(den)
+                .unwrap_or(0)
+                .wrapping_add(1));
+        }
+        let lz = m0.leading_zeros();
+        let m_ceil = u32::try_from((m0 << lz) >> 48)
+            .unwrap_or(32_768)
+            .wrapping_add(1);
+        let g_hi = u32::try_from((g0 << lz) >> 48).unwrap_or(0);
+        let q = g_hi
+            .wrapping_mul(BPS_DENOMINATOR)
+            .checked_div(m_ceil)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let prod = u128::from(m0).wrapping_mul(u128::from(q));
+        let lhs = u128::from(g0).wrapping_mul(u128::from(BPS_DENOMINATOR));
+        return Ok(q.wrapping_add(u32::from(prod < lhs)));
     }
-    let gap = mark
-        .checked_sub(realizable)
-        .ok_or(KernelMathError::Underflow)?;
-    let bps_u256 = checked_mul_div_u256_val(gap, U256::from(BPS_DENOMINATOR), mark, Rounding::Up)?;
-    u32::try_from(bps_u256).map_err(|_| AccountingError::Math(KernelMathError::Overflow))
+
+    if (m2 | m3) == 0 {
+        let (m_hi, g_hi) = top16_pair(m1, m0, g1, g0);
+        let q = g_hi
+            .wrapping_mul(BPS_DENOMINATOR)
+            .checked_div(m_hi.wrapping_add(1))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        return Ok(q.wrapping_add(u32::from(mul_u128_lt(m0, m1, q, g0, g1))));
+    }
+
+    if m3 == 0 {
+        let (m_hi, g_hi) = top16_pair(m2, m1, g2, g1);
+        let q = g_hi
+            .wrapping_mul(BPS_DENOMINATOR)
+            .checked_div(m_hi.wrapping_add(1))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        return Ok(q.wrapping_add(u32::from(mul_u192_lt(m0, m1, m2, q, g0, g1, g2))));
+    }
+
+    let (m_hi, g_hi) = top16_pair(m3, m2, g3, g2);
+    let q = g_hi
+        .wrapping_mul(BPS_DENOMINATOR)
+        .checked_div(m_hi.wrapping_add(1))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    Ok(q.wrapping_add(u32::from(mul_u256_lt(m0, m1, m2, m3, q, g0, g1, g2, g3))))
 }
 
 /// Classifies exit-friction spread bps into [`InefficiencyStatus`] (`SPEC-04 §3.3`).
@@ -878,4 +1038,145 @@ pub(crate) fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
     }
     U256::from_str_radix(raw, 10)
         .map_err(|e| AccountingError::InvalidInput(format!("invalid U256 decimal '{raw}': {e}")))
+}
+
+#[cfg(test)]
+mod gap_bps_parity_tests {
+    use alloy_primitives::U256;
+    use hpm_kernel::{BPS_DENOMINATOR, Rounding, inefficiency_gap_bps_u128};
+
+    use super::compute_gap_bps_u256;
+    use crate::signed_math::checked_mul_div_u256_val;
+
+    fn reference_gap_bps_u256(mark: U256, realizable: U256) -> u32 {
+        if mark.is_zero() || realizable >= mark {
+            return 0;
+        }
+        if let (Ok(m128), Ok(r128)) = (u128::try_from(mark), u128::try_from(realizable)) {
+            return inefficiency_gap_bps_u128(m128, r128).expect("u128 reference");
+        }
+        let gap = mark.checked_sub(realizable).expect("realizable < mark");
+        let bps = checked_mul_div_u256_val(gap, U256::from(BPS_DENOMINATOR), mark, Rounding::Up)
+            .expect("u256 reference");
+        u32::try_from(bps).expect("bps <= 10_000")
+    }
+
+    #[test]
+    fn fast_compute_gap_bps_u256_edge_and_exact_boundaries() {
+        let edge_marks: &[U256] = &[
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(10_000u64),
+            U256::from(65_534u64),
+            U256::from(65_535u64),
+            U256::from(65_536u64),
+            U256::from(65_537u64),
+            U256::from(u32::MAX),
+            U256::from(u64::MAX),
+            U256::from_limbs([0, 1, 0, 0]),
+            U256::from_limbs([u64::MAX, 1, 0, 0]),
+            U256::from_limbs([0, 0x8000, 0, 0]),
+            U256::from_limbs([0, 0xFFFF, 0, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, 0, 0]),
+            U256::from_limbs([0, 0, 1, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, 0x7FFF, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, 0x8000, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, 0]),
+            U256::from_limbs([0, 0, 0, 1]),
+            U256::from_limbs([0, 0, 0, 0x7FFF]),
+            U256::from_limbs([0, 0, 0, 0x8000]),
+            U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, 0xFFFF]),
+            U256::MAX,
+        ];
+        for &m in edge_marks {
+            let mut reals = vec![
+                U256::ZERO,
+                U256::from(1u64),
+                m,
+                m.saturating_add(U256::from(1u64)),
+            ];
+            if m > U256::ZERO {
+                reals.push(m - U256::from(1u64));
+                reals.push(m >> 1);
+                reals.push(m - (m / U256::from(10_000u64)));
+                reals.push(m - (m / U256::from(10_000u64)).saturating_add(U256::from(1u64)));
+                reals.push(m - (m / U256::from(10_000u64)).saturating_sub(U256::from(1u64)));
+            }
+            for r in reals {
+                let actual = compute_gap_bps_u256(m, r).expect("fast gap bps");
+                let expected = reference_gap_bps_u256(m, r);
+                assert_eq!(actual, expected, "edge mismatch mark={m} real={r}");
+            }
+        }
+
+        // Exact integer-boundary probe: mark = k * 10_000, gap = k * q {-1, 0, +1} across limb sizes.
+        for &k in &[
+            U256::from(1u64),
+            U256::from(7u64),
+            U256::from(1u64 << 48),
+            U256::from_limbs([12345, 67890, 0, 0]),
+            U256::from_limbs([1, 2, 3, 0]),
+            U256::from_limbs([0xdead, 0xbeef, 0xcafe, 0x0001_0000_0000]),
+        ] {
+            let m = k.saturating_mul(U256::from(BPS_DENOMINATOR));
+            for q in [1u32, 2, 41, 500, 3_333, 5_000, 9_999] {
+                let exact_gap = k.saturating_mul(U256::from(q));
+                for delta in [-1i8, 0, 1] {
+                    let g = match delta {
+                        -1 => exact_gap.saturating_sub(U256::from(1u64)),
+                        1 => exact_gap.saturating_add(U256::from(1u64)),
+                        _ => exact_gap,
+                    };
+                    if g <= m {
+                        let r = m - g;
+                        let actual = compute_gap_bps_u256(m, r).expect("boundary fast");
+                        let expected = reference_gap_bps_u256(m, r);
+                        assert_eq!(
+                            actual, expected,
+                            "boundary mismatch k={k} q={q} delta={delta}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_compute_gap_bps_u256_matches_reference_across_all_256_bit_widths() {
+        // Deterministic sweep across every single bit width 1..=256 (32 random pairs per width = 8,192 cases).
+        let mut s = 0x243f_6a88_85a3_08d3_u64;
+        let mut next = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for bits in 1usize..=256 {
+            let top_bit = U256::from(1u64) << (bits - 1);
+            let mask = if bits == 256 {
+                U256::MAX
+            } else {
+                (U256::from(1u64) << bits) - U256::from(1u64)
+            };
+            for case_idx in 0usize..32 {
+                let raw_m = U256::from_limbs([next(), next(), next(), next()]);
+                let m = (raw_m & mask) | top_bit;
+                let raw_r = U256::from_limbs([next(), next(), next(), next()]);
+                let r = match case_idx % 8 {
+                    0 => U256::ZERO,
+                    1 => m - U256::from(1u64),
+                    2 => m,
+                    _ => raw_r % m,
+                };
+                let actual = compute_gap_bps_u256(m, r).expect("sweep fast");
+                let expected = reference_gap_bps_u256(m, r);
+                assert_eq!(
+                    actual, expected,
+                    "sweep mismatch bits={bits} case={case_idx} m={m} r={r}"
+                );
+            }
+        }
+    }
 }

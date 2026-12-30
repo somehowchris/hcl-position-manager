@@ -266,6 +266,68 @@ test("Fleet and Strata keep an unavailable exit unknown and exclude explanatory 
   await expect(page.getByRole("treegrid").getByText("Explanation only")).toBeVisible();
 });
 
+test("Strata releases the virtualized tree after switching to direct rows", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("positions-replaced", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let version = 0;
+    let probe: WeakRef<object> | undefined;
+    Object.defineProperty(window, "hasOldPosition", { value: () => !!probe?.deref() });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return original(...args);
+      const response = new Response();
+      response.json = async () => {
+        version += 1;
+        const count = version === 1 || version === 4 ? 200 : 2;
+        // The adapter passes pre-normalized nodes through by identity.
+        const positions = Array.from({ length: count }, (_, index) => ({
+          positionId: `claim-${index}`, label: `Snapshot ${version} claim ${index}`,
+          chain: "Base", protocol: "aave_v3", layerDepth: 0, layerKind: "lending",
+          isLookThroughOnly: false, receiptAsset: "USDC", receiptQty: "100", baseCurrency: "USDC",
+          markBase: "100", exitBase: "100", markOutcome: "valued", unwindOutcome: "valued",
+          principalBase: "100", yieldBase: "0", incentivesBase: "0", feesBase: "0", debtBase: "0",
+          gapBps: 0, healthFactorBps: null, riskFlags: [], provenance: { block: "1" }, children: [],
+        }));
+        if (version === 1) probe = new WeakRef(positions[100]!);
+        return { base_currency: "USDC", positions };
+      };
+      return response;
+    };
+  });
+
+  await openPortfolio(page, "/positions");
+  const grid = page.getByTestId("strata-treegrid");
+  const oldPosition = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { hasOldPosition: () => boolean }).hasOldPosition());
+  };
+  await expect(grid).toHaveAttribute("aria-rowcount", "201");
+  expect(await oldPosition()).toBe(true);
+  // Allow React to retire its previous render, too.
+  for (const version of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("positions-replaced")));
+    await expect(grid).toContainText(`Snapshot ${version} claim 1`);
+    await expect(grid).toHaveAttribute("aria-rowcount", "3");
+  }
+  await expect.poll(oldPosition).toBe(false);
+
+  await page.evaluate(() => window.dispatchEvent(new Event("positions-replaced")));
+  await expect(grid).toHaveAttribute("aria-rowcount", "201");
+  await page.getByTestId("strata-select-claim-0").press("End");
+  await expect(page.getByTestId("strata-select-claim-199")).toBeFocused();
+});
+
 test("Strata reveals the selected layer detail on a phone and falls back to the nearest visible ancestor", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installFixtureRoutes(page);

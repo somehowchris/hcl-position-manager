@@ -223,11 +223,39 @@ impl BindError {
     }
 }
 
+/// Normal planner output is dense. Check the full slice before using direct
+/// indexing because callers may supply arbitrary (even repeated) indices.
+#[derive(Debug)]
+struct IntentLookup<'a> {
+    intents: &'a [Intent],
+    fallback: Option<HashMap<IntentIndex, &'a Intent>>,
+}
+
+impl<'a> IntentLookup<'a> {
+    fn new(intents: &'a [Intent]) -> Self {
+        let dense = intents
+            .iter()
+            .enumerate()
+            .all(|(i, intent)| usize::try_from(intent.index.0) == Ok(i));
+        Self {
+            intents,
+            fallback: (!dense).then(|| intents.iter().map(|i| (i.index, i)).collect()),
+        }
+    }
+
+    fn get(&self, index: IntentIndex) -> Option<&'a Intent> {
+        match &self.fallback {
+            Some(map) => map.get(&index).copied(),
+            None => self.intents.get(usize::try_from(index.0).ok()?),
+        }
+    }
+}
+
 /// Sans-IO session binding one planned round into exact [`BoundCall`]s and [`SwapBatchSpec`]s.
 #[derive(Debug)]
 pub struct CallBinder<'a> {
     obs: &'a ObservedState,
-    set: &'a IntentSet,
+    intent_map: IntentLookup<'a>,
     round: &'a RoundPlan,
     deadline: u64,
     max_slippage_bps: Bps,
@@ -439,11 +467,16 @@ impl<'a> CallBinder<'a> {
             }
         }
 
+        let intent_map = IntentLookup::new(if init_error.is_none() {
+            &set.intents
+        } else {
+            &[]
+        });
         if init_error.is_none()
             && let Err(err) = init_binder_entries(
                 strategy,
                 obs,
-                set,
+                &intent_map,
                 round,
                 deadline,
                 max_slippage_bps,
@@ -463,7 +496,7 @@ impl<'a> CallBinder<'a> {
 
         Self {
             obs,
-            set,
+            intent_map,
             round,
             deadline,
             max_slippage_bps,
@@ -603,8 +636,7 @@ impl<'a> CallBinder<'a> {
             .take()
             .unwrap_or_else(|| self.evaluate_late_preconditions());
 
-        let intent_map: HashMap<IntentIndex, &Intent> =
-            self.set.intents.iter().map(|i| (i.index, i)).collect();
+        let intent_map = &self.intent_map;
         let finish_index = self.build_finish_index();
         let mut parsed_per_leg_inputs: HashMap<&'a str, DynSolType> = HashMap::new();
 
@@ -623,7 +655,7 @@ impl<'a> CallBinder<'a> {
                 if emitted_groups.insert(group_idx) {
                     self.bind_swap_group(
                         group_idx,
-                        &intent_map,
+                        intent_map,
                         &approval_call_indices,
                         &mut parsed_per_leg_inputs,
                         &mut calls,
@@ -635,7 +667,7 @@ impl<'a> CallBinder<'a> {
                 }
                 continue;
             }
-            let Some(&intent) = intent_map.get(&intent_idx) else {
+            let Some(intent) = intent_map.get(intent_idx) else {
                 return Err(BindError::UnknownIntent { index: intent_idx });
             };
             self.bind_single_intent(
@@ -655,7 +687,7 @@ impl<'a> CallBinder<'a> {
             if emitted_groups.insert(group_idx) {
                 self.bind_swap_group(
                     group_idx,
-                    &intent_map,
+                    intent_map,
                     &approval_call_indices,
                     &mut parsed_per_leg_inputs,
                     &mut calls,
@@ -1782,8 +1814,7 @@ impl<'a> CallBinder<'a> {
         if !has_packed_path {
             return None;
         }
-        let intent_index: Option<HashMap<IntentIndex, &Intent>> = (self.set.intents.len() > 16)
-            .then(|| self.set.intents.iter().map(|i| (i.index, i)).collect());
+
         let mut seen_pools: HashSet<PoolQueryKey> = HashSet::new();
 
         for group in &self.swap_groups {
@@ -1795,9 +1826,11 @@ impl<'a> CallBinder<'a> {
             };
             chain_block = Some(group.block);
             for &leg_idx in &group.legs {
-                let intent = match &intent_index {
-                    Some(map) => map.get(&leg_idx).copied(),
-                    None => self.set.intents.iter().find(|i| i.index == leg_idx),
+                // Preserve the original first-match semantics for small non-dense sets.
+                let intent = if self.intent_map.intents.len() <= 16 {
+                    self.intent_map.intents.iter().find(|i| i.index == leg_idx)
+                } else {
+                    self.intent_map.get(leg_idx)
                 };
                 let Some(intent) = intent else {
                     continue;
@@ -1853,7 +1886,7 @@ impl<'a> CallBinder<'a> {
     fn bind_swap_group(
         &self,
         group_idx: usize,
-        intent_map: &HashMap<IntentIndex, &Intent>,
+        intent_map: &IntentLookup<'_>,
         approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
         parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
         calls: &mut Vec<BoundCall>,
@@ -3400,7 +3433,7 @@ fn next_staged_call_index(committed_len: usize, staged_len: usize) -> Result<u16
 fn init_binder_entries<'a>(
     strategy: &'a CompiledStrategy,
     obs: &'a ObservedState,
-    set: &'a IntentSet,
+    intent_map: &IntentLookup<'a>,
     round: &'a RoundPlan,
     deadline: u64,
     max_slippage_bps: Bps,
@@ -3411,8 +3444,6 @@ fn init_binder_entries<'a>(
     swap_group_of_intent: &mut BTreeMap<IntentIndex, usize>,
     chain_set: &mut BTreeSet<Chain>,
 ) -> Result<(), BindError> {
-    let intent_map: HashMap<IntentIndex, &Intent> =
-        set.intents.iter().map(|i| (i.index, i)).collect();
     let mut contract_maps_cache: HashMap<(&'a str, Chain), Arc<ContractMaps>> = HashMap::new();
     let empty_contract_maps = Arc::new(ContractMaps {
         contracts: BTreeMap::new(),
@@ -3422,7 +3453,7 @@ fn init_binder_entries<'a>(
     let mut read_id_cache: HashMap<BindReadIdCacheKey, ReadCallId> = HashMap::new();
 
     for group in &round.swap_groups {
-        let state = build_bound_swap_group(strategy, obs, &intent_map, group)?;
+        let state = build_bound_swap_group(strategy, obs, intent_map, group)?;
         let g_idx = swap_groups.len();
         chain_set.insert(state.chain);
         for &leg_idx in &state.legs {
@@ -3432,7 +3463,7 @@ fn init_binder_entries<'a>(
     }
 
     for &intent_idx in &round.order {
-        let Some(&intent) = intent_map.get(&intent_idx) else {
+        let Some(intent) = intent_map.get(intent_idx) else {
             return Err(BindError::UnknownIntent { index: intent_idx });
         };
         match &intent.kind {
@@ -3445,7 +3476,7 @@ fn init_binder_entries<'a>(
                         legs: vec![intent_idx],
                         checks: Vec::new(),
                     };
-                    let state = build_bound_swap_group(strategy, obs, &intent_map, &synth)?;
+                    let state = build_bound_swap_group(strategy, obs, intent_map, &synth)?;
                     let g_idx = swap_groups.len();
                     chain_set.insert(state.chain);
                     slot.insert(g_idx);
@@ -3499,7 +3530,7 @@ fn init_binder_entries<'a>(
 fn bind_command_batch_group(
     group: &BoundSwapGroupState<'_>,
     deadline: u64,
-    intent_map: &HashMap<IntentIndex, &Intent>,
+    intent_map: &IntentLookup<'_>,
     swap_batches: &mut Vec<SwapBatchSpec>,
     order: &mut Vec<BoundUnit>,
     coverage: &mut Vec<BoundLegCoverage>,
@@ -3511,7 +3542,7 @@ fn bind_command_batch_group(
 
     let mut legs = Vec::with_capacity(sorted_leg_ids.len());
     for &leg_idx in &sorted_leg_ids {
-        let Some(&intent) = intent_map.get(&leg_idx) else {
+        let Some(intent) = intent_map.get(leg_idx) else {
             return Err(BindError::UnknownIntent { index: leg_idx });
         };
         let IntentKind::Swap(swap) = &intent.kind else {
@@ -3586,7 +3617,7 @@ fn bind_per_leg_group<'a>(
     per_leg: &'a PerLegSpec,
     verified_pin: &CodeIdentity,
     deadline: u64,
-    intent_map: &HashMap<IntentIndex, &Intent>,
+    intent_map: &IntentLookup<'_>,
     approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
     answered: &BTreeMap<ReadCallId, ReadOutcome>,
     parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
@@ -3598,7 +3629,7 @@ fn bind_per_leg_group<'a>(
     let bound_paths = PerLegBoundPaths::from_slice(&group.venue.per_leg_bounds);
     let mut pool_hop_cache: HashMap<Address, CachedPoolHop> = HashMap::new();
     for &leg_idx in &group.legs {
-        let Some(&intent) = intent_map.get(&leg_idx) else {
+        let Some(intent) = intent_map.get(leg_idx) else {
             return Err(BindError::UnknownIntent { index: leg_idx });
         };
         let IntentKind::Swap(swap) = &intent.kind else {
@@ -3656,12 +3687,12 @@ fn bind_per_leg_group<'a>(
 fn build_bound_swap_group<'a>(
     strategy: &'a CompiledStrategy,
     obs: &'a ObservedState,
-    intent_map: &HashMap<IntentIndex, &Intent>,
+    intent_map: &IntentLookup<'_>,
     group: &SwapGroup,
 ) -> Result<BoundSwapGroupState<'a>, BindError> {
     let mut swaps: Vec<&SwapIntent> = Vec::with_capacity(group.legs.len());
     for &leg_idx in &group.legs {
-        let Some(&intent) = intent_map.get(&leg_idx) else {
+        let Some(intent) = intent_map.get(leg_idx) else {
             return Err(BindError::UnknownIntent { index: leg_idx });
         };
         let IntentKind::Swap(swap) = &intent.kind else {
@@ -4588,6 +4619,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn binding_index_matches_last_duplicate_and_preserves_unknown_indices() {
+        use hpm_execution_ir::model::{IntentStatus, TransferIntent};
+
+        let make_intent = |index, amount: u64| Intent {
+            index: IntentIndex(index),
+            kind: IntentKind::Transfer(TransferIntent {
+                recipient: String::from("recipient"),
+                to: Address::repeat_byte(0x21),
+                asset: AssetId::erc20(Chain::Base, Address::repeat_byte(0x22)),
+                amount: U256::from(amount),
+            }),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        };
+        for ids in [
+            vec![],
+            vec![0, 1, 2],
+            vec![1, 0],
+            vec![0, 1, 0],
+            vec![0, u32::MAX],
+        ] {
+            let intents: Vec<_> = ids
+                .into_iter()
+                .enumerate()
+                .map(|(pos, id)| make_intent(id, u64::try_from(pos).expect("small fixture")))
+                .collect();
+            let lookup = IntentLookup::new(&intents);
+            let reference: HashMap<_, _> = intents
+                .iter()
+                .map(|intent| (intent.index, intent))
+                .collect();
+            for idx in [0, 1, 2, 3, u32::MAX] {
+                let index = IntentIndex(idx);
+                assert_eq!(lookup.get(index), reference.get(&index).copied());
+            }
+        }
+    }
+
+    #[test]
     fn deadline_wrapper_direct_encoding_matches_dyn_sol_value() {
         let sel = [0x5a, 0xe4, 0x01, 0xdc];
         for inner_len in [0_usize, 1, 4, 31, 32, 33, 64, 196] {
@@ -4730,7 +4800,7 @@ mod tests {
         };
         let binder = CallBinder {
             obs: &obs,
-            set: &set,
+            intent_map: IntentLookup::new(&set.intents),
             round: &round,
             deadline: 0,
             max_slippage_bps: Bps::ZERO,

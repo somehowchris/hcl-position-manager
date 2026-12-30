@@ -326,6 +326,8 @@ pub struct BackendHealthInfo {
 pub struct FetchedLiveSnapshot {
     /// Top-level portfolio owner, independent of address casing and position IDs.
     pub owner: Option<[u8; 20]>,
+    /// Bounds on when the server chose a complete configured list, including an empty one.
+    pub saga_read: Option<std::ops::Range<Instant>>,
     /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
     pub payload: LiveSnapshotPayload,
 }
@@ -374,6 +376,8 @@ pub struct SsePollResult {
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
+    /// Successful attempt only, from sending the request to receiving the status line.
+    request_to_status: std::ops::Range<Instant>,
 }
 
 fn current_unix_ms() -> u64 {
@@ -468,6 +472,7 @@ fn send_http_once(
     let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
     let _ = reader.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
 
+    let sent = Instant::now();
     if let Err(err) = reader.get_mut().write_all(req_headers) {
         let be = BackendError::Transport {
             endpoint,
@@ -515,6 +520,7 @@ fn send_http_once(
             detail: "connection closed before HTTP status line".to_owned(),
         }));
     }
+    let request_to_status = sent..Instant::now();
     let status = parse_status_code(&status_line).ok_or_else(|| {
         HttpAttemptError::Fatal(BackendError::Protocol {
             path: full_path.to_owned(),
@@ -581,7 +587,14 @@ fn send_http_once(
         (buf, false)
     };
 
-    Ok((HttpResponse { status, body }, framed && !server_close))
+    Ok((
+        HttpResponse {
+            status,
+            body,
+            request_to_status,
+        },
+        framed && !server_close,
+    ))
 }
 
 fn http_request(
@@ -936,17 +949,25 @@ struct PortfolioSnapshotWire {
 
 impl PortfolioSnapshotWire {
     fn owner_address(&self) -> Option<[u8; 20]> {
-        let owner = self.owner.as_deref()?.trim();
-        let digits = owner
-            .strip_prefix("0x")
-            .or_else(|| owner.strip_prefix("0X"))?;
-        hex::FromHex::from_hex(digits).ok()
+        parse_address(self.owner.as_deref()?)
     }
 }
 
+fn parse_address(value: &str) -> Option<[u8; 20]> {
+    let value = value.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))?;
+    hex::FromHex::from_hex(digits).ok()
+}
+
 #[derive(Deserialize)]
-struct SagaRecordWire {
+struct SagaRecordWire<'a> {
     saga_id: String,
+    #[serde(borrow)]
+    sender: Option<&'a str>,
+    #[serde(borrow)]
+    recipient: Option<&'a str>,
     #[serde(default)]
     protocol: String,
     #[serde(default)]
@@ -968,9 +989,43 @@ struct SagaRecordWire {
 }
 
 #[derive(Deserialize)]
-struct SagaListWire {
-    #[serde(default)]
-    sagas: Vec<SagaRecordWire>,
+struct SagaListWire<'a> {
+    store_configured: bool,
+    #[serde(borrow)]
+    sagas: Vec<SagaRecordWire<'a>>,
+}
+
+/// Only a complete response from a configured store can assert that no sagas remain.
+/// Serde also accepts positional arrays for structs, so require the API's named fields.
+fn parse_saga_list(
+    status: u16,
+    body: &[u8],
+    owner: Option<[u8; 20]>,
+) -> Option<Vec<BridgeSagaRecord>> {
+    if status != 200 || !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let mut list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
+    if !list.store_configured {
+        return None;
+    }
+    if list.sagas.is_empty() {
+        return Some(Vec::new());
+    }
+    // The service lists the entire store. Its default zero-address portfolio
+    // is unscoped. For a named wallet require evidence of participation.
+    let owner = owner?;
+    if owner != [0; 20] {
+        list.sagas.retain(|saga| {
+            saga.sender.and_then(parse_address) == Some(owner)
+                || saga.recipient.and_then(parse_address) == Some(owner)
+        });
+        // Filtering a different wallet's list does not prove settlement.
+        if list.sagas.is_empty() {
+            return None;
+        }
+    }
+    Some(list.sagas.into_iter().map(convert_saga_wire).collect())
 }
 
 #[derive(Serialize)]
@@ -1210,21 +1265,22 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
-        let sagas_handle = scope
-            .spawn(|| http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT));
+        let sagas_handle = scope.spawn(|| {
+            http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT).ok()
+        });
         let pos_res =
             http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
-        let sagas_res = sagas_handle.join().unwrap_or_else(|_| {
-            Err(BackendError::Transport {
-                endpoint: url.endpoint_display(),
-                detail: "sagas fetch worker exited unexpectedly".to_owned(),
-            })
-        });
-        (pos_res, sagas_res)
+        (pos_res, sagas_handle.join().ok().flatten())
     });
 
-    let pos_resp = pos_res?;
-    ensure_success(&pos_resp, "/v1/positions")?;
+    assemble_live_snapshot(&pos_res?, sagas_res)
+}
+
+fn assemble_live_snapshot(
+    pos_resp: &HttpResponse,
+    sagas_res: Option<HttpResponse>,
+) -> Result<FetchedLiveSnapshot, BackendError> {
+    ensure_success(pos_resp, "/v1/positions")?;
     let snap: PortfolioSnapshotWire =
         serde_json::from_slice(&pos_resp.body).map_err(|err| BackendError::Protocol {
             path: "/v1/positions".to_owned(),
@@ -1235,13 +1291,14 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let mut fleet_rows = Vec::new();
     flatten_positions(snap.positions, &mut fleet_rows);
 
-    let sagas = match sagas_res {
-        Ok(sr) if (200..300).contains(&sr.status) => {
-            serde_json::from_slice::<SagaListWire>(&sr.body)
-                .map_or_default(|l| l.sagas.into_iter().map(convert_saga_wire).collect())
-        }
-        _ => Vec::new(),
-    };
+    // hpm-api's list_sagas buffers the complete JSON before returning the status.
+    // A slow download cannot make that observation newer. Only a fully received,
+    // validated list can advance the store's ordering check.
+    let (sagas, saga_read) = sagas_res
+        .and_then(|sr| {
+            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, sr.request_to_status))
+        })
+        .unzip();
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
         if let Some(bref) = snap.block_refs.first() {
@@ -1278,9 +1335,13 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
         block_number,
         block_hash,
         fleet_rows,
-        sagas,
+        sagas: sagas.unwrap_or_default(),
     };
-    Ok(FetchedLiveSnapshot { owner, payload })
+    Ok(FetchedLiveSnapshot {
+        owner,
+        saga_read,
+        payload,
+    })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -2603,7 +2664,7 @@ fn flatten_positions(nodes: Vec<PositionNodeWire>, out: &mut Vec<LiveFleetRowInp
     }
 }
 
-fn convert_saga_wire(w: SagaRecordWire) -> BridgeSagaRecord {
+fn convert_saga_wire(w: SagaRecordWire<'_>) -> BridgeSagaRecord {
     let state = match w.state.as_str() {
         "created" | "wave0_pending" => BridgeSagaState::Wave0Pending,
         "dest_observed_unfinalized" => BridgeSagaState::DestObservedUnfinalized,
@@ -2715,9 +2776,11 @@ mod saga_wire_parity_tests {
         humanize_chain_short,
     };
 
-    fn make_wire(saga_id: &str, src_chain: &str, dst_chain: &str) -> SagaRecordWire {
+    fn make_wire(saga_id: &str, src_chain: &str, dst_chain: &str) -> SagaRecordWire<'static> {
         SagaRecordWire {
             saga_id: saga_id.to_owned(),
+            sender: None,
+            recipient: None,
             protocol: "across".to_owned(),
             state: "settled".to_owned(),
             src_chain: src_chain.to_owned(),
@@ -2855,6 +2918,101 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn transfer_observation_ends_at_its_own_status_even_when_the_body_arrives_late() {
+        let start = Instant::now();
+        let status = start + Duration::from_millis(1);
+        let later = status + Duration::from_secs(1);
+        let positions = HttpResponse {
+            status: 200,
+            body: br#"{"positions":[]}"#.to_vec(),
+            request_to_status: start..later,
+        };
+        let transfers = |status_code| HttpResponse {
+            status: status_code,
+            body: br#"{"store_configured":true,"sagas":[]}"#.to_vec(),
+            request_to_status: start..status,
+        };
+        let snapshot = assemble_live_snapshot(&positions, Some(transfers(200))).expect("snapshot");
+        assert_eq!(snapshot.saga_read, Some(start..status));
+        assert_eq!(snapshot.payload.sagas, []);
+        let failed = assemble_live_snapshot(&positions, Some(transfers(503))).expect("positions");
+        assert!(failed.saga_read.is_none());
+    }
+
+    #[test]
+    fn paired_fetch_does_not_use_another_wallet_sagas_as_active_or_confirmed_empty() {
+        let old = "11".repeat(20);
+        let current = "22".repeat(20);
+        let positions = format!(r#"{{"owner":"0x{current}","positions":[]}}"#);
+        let sagas = format!(
+            r#"{{"store_configured":true,"sagas":[{{"saga_id":"retired","sender":"0x{old}","recipient":"0x{old}","amount_in_raw":"123000000"}}]}}"#
+        );
+        let response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (base_url, server) = spawn_one_shot_http_server(vec![
+            ("GET /v1/positions", response(&positions)),
+            ("GET /v1/sagas", response(&sagas)),
+        ]);
+        let snapshot = fetch_live_snapshot(&base_url).expect("positions");
+        server.join().expect("two requests");
+        assert_eq!(snapshot.owner, Some([0x22; 20]));
+        assert_eq!(snapshot.payload.sagas, []);
+        assert!(snapshot.saga_read.is_none());
+    }
+
+    #[test]
+    fn scoped_sagas_require_a_full_sender_or_recipient_match() {
+        let owner = "aB".repeat(20);
+        let other = "cd".repeat(20);
+        let mixed = format!(
+            r#"{{"store_configured":true,"sagas":[
+                {{"saga_id":"other","sender":"0x{other}","recipient":"0x{other}"}},
+                {{"saga_id":"out","sender":"0X{owner}","recipient":"0x{other}"}},
+                {{"saga_id":"in","sender":"0x{other}","recipient":"0x{owner}"}},
+                {{"saga_id":"short","sender":"0xab"}}
+            ]}}"#
+        );
+        let records = parse_saga_list(200, mixed.as_bytes(), Some([0xab; 20])).expect("owned");
+        assert_eq!(
+            records
+                .iter()
+                .map(|s| s.saga_id.as_str())
+                .collect::<Vec<_>>(),
+            ["out", "in"]
+        );
+        assert_eq!(parse_saga_list(200, mixed.as_bytes(), None), None);
+        assert_eq!(parse_saga_list(200, mixed.as_bytes(), Some([1; 20])), None);
+    }
+
+    #[test]
+    fn only_complete_configured_saga_lists_can_confirm_an_empty_store() {
+        let empty = br#" {"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#;
+        assert_eq!(parse_saga_list(200, empty, None), Some(Vec::new()));
+        for status in [204, 206, 500] {
+            assert_eq!(parse_saga_list(status, empty, None), None);
+        }
+        for body in [
+            r#"{"store_configured":false,"sagas":[]}"#,
+            r#"{"store_configured":false,"sagas":[{"saga_id":"stale"}]}"#,
+            r#"{"sagas":[]}"#,
+            r#"{"store_configured":true}"#,
+            r#"{"store_configured":true,"sagas":null}"#,
+            r#"{"store_configured":true,"sagas":[{}]}"#,
+            r#"{"store_configured":true,"sagas":[]"#,
+            "[true,[]]",
+        ] {
+            assert_eq!(parse_saga_list(200, body.as_bytes(), None), None, "{body}");
+        }
+        let active = br#"{"store_configured":true,"sagas":[{"saga_id":"live"}]}"#;
+        let records = parse_saga_list(200, active, Some([0; 20])).expect("configured store");
+        assert_eq!(records.first().expect("one saga").saga_id, "live");
+    }
 
     #[test]
     fn portfolio_identity_uses_only_the_full_top_level_address() {
@@ -3207,6 +3365,8 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert!(snap.saga_read.is_some());
+        assert_eq!(snap.payload.sagas, []);
         assert_eq!(
             snap.owner.map(hex::encode),
             Some("1111000000000000000000000000000000001111".to_owned())

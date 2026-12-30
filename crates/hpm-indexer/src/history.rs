@@ -37,11 +37,11 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::discovery::{
-    DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind, InteractionDirection,
-    LendingAccountObservation, PositionActivityStatus, TxLogKey, WalletDiscoveryReport,
-    WalletDiscoveryRequest, WalletLogFootprint, WalletLogScanBounds, discover_wallet_positions,
-    execute_pinned_discovery_probes, interaction_tx_key, run_bounded_indexed,
-    scan_wallet_log_footprint,
+    CheckpointFootprints, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
+    InteractionDirection, LendingAccountObservation, PositionActivityStatus, TxLogKey,
+    WalletDiscoveryReport, WalletDiscoveryRequest, WalletLogFootprint, WalletLogScanBounds,
+    discover_wallet_positions, execute_pinned_discovery_probes, interaction_tx_key,
+    run_bounded_indexed, scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -2251,10 +2251,18 @@ impl WalletHistoryRequest {
     }
 }
 
+/// Resume the ledger at the first miss. Pending probes retain only their header
+/// and, for rejected cache candidates, the freshly computed fingerprint.
+struct ColdCheckpointPlan<'a> {
+    sweep: CheckpointFootprints<'a>,
+    headers: Vec<(SnapshotHeader, Option<[u8; 32]>)>,
+    probe_fingerprint: [u8; 32],
+    scan_from: u64,
+}
+
 struct ColdCheckpointTask {
-    cp_idx: usize,
     header: SnapshotHeader,
-    footprint: WalletLogFootprint,
+    footprint: std::sync::Arc<WalletLogFootprint>,
     cp_fingerprint: [u8; 32],
 }
 
@@ -2419,50 +2427,51 @@ async fn reconstruct_wallet_history_core(
             None
         };
 
-        let scan_res =
-            if let Some((dreq, disc_header, union_from, union_to, union_pin)) = shared_disc_ctx {
-                match scan_wallet_log_footprint(
-                    client,
-                    registry,
-                    Some(store),
-                    &spec,
-                    WalletLogScanBounds {
-                        pin_header: union_pin,
-                        from_block: union_from,
-                        to_block: union_to,
-                        initial_chunk_size: effective_log_chunk_size,
-                    },
-                )
-                .await
-                {
-                    Ok(mut union_fp) => {
-                        if dreq.snapshot_header.is_some() && disc_header != union_pin {
-                            client.verify_header_canonical(&disc_header).await?;
-                        }
-                        let disc_fp = union_fp.for_discovery_range(dreq.from_block, dreq.to_block);
-                        if union_from != scan_from || union_to != scan_to {
-                            union_fp.retain_block_range(scan_from, scan_to);
-                        }
-                        Ok((union_fp, Some((dreq, disc_header, disc_fp))))
+        let mut shared_ledger = false;
+        let scan_res = if let Some((dreq, disc_header, union_from, union_to, union_pin)) =
+            shared_disc_ctx
+        {
+            match scan_wallet_log_footprint(
+                client,
+                registry,
+                Some(store),
+                &spec,
+                WalletLogScanBounds {
+                    pin_header: union_pin,
+                    from_block: union_from,
+                    to_block: union_to,
+                    initial_chunk_size: effective_log_chunk_size,
+                },
+            )
+            .await
+            {
+                Ok(mut union_fp) => {
+                    if dreq.snapshot_header.is_some() && disc_header != union_pin {
+                        client.verify_header_canonical(&disc_header).await?;
                     }
-                    Err(err) => Err(err),
+                    let (disc_fp, shared) = union_fp
+                        .split_for_history(dreq.from_block..=dreq.to_block, scan_from..=scan_to);
+                    shared_ledger = shared;
+                    Ok((union_fp, Some((dreq, disc_header, disc_fp))))
                 }
-            } else {
-                scan_wallet_log_footprint(
-                    client,
-                    registry,
-                    Some(store),
-                    &spec,
-                    WalletLogScanBounds {
-                        pin_header: last_res.header,
-                        from_block: scan_from,
-                        to_block: scan_to,
-                        initial_chunk_size: effective_log_chunk_size,
-                    },
-                )
-                .await
-                .map(|fp| (fp, None))
-            };
+                Err(err) => Err(err),
+            }
+        } else {
+            scan_wallet_log_footprint(
+                client,
+                registry,
+                Some(store),
+                &spec,
+                WalletLogScanBounds {
+                    pin_header: last_res.header,
+                    from_block: scan_from,
+                    to_block: scan_to,
+                    initial_chunk_size: effective_log_chunk_size,
+                },
+            )
+            .await
+            .map(|fp| (fp, None))
+        };
         let (footprint, mut disc_state) = match scan_res {
             Ok(pair) => pair,
             Err(IndexerError::Rpc(
@@ -2484,12 +2493,23 @@ async fn reconstruct_wallet_history_core(
         for s in &schedule {
             let _ = block_hdr_map.insert(s.header.block_number, s.header);
         }
-        let external_indices = select_external_cashflow_indices(&footprint);
+        let shared = disc_state
+            .as_ref()
+            .filter(|_| shared_ledger)
+            .map(|(_, _, report)| report.checkpoint_ledger().window(scan_from, scan_to));
+        let external_indices = select_external_cashflow_indices_in(
+            &footprint,
+            shared
+                .unwrap_or_else(|| footprint.checkpoint_ledger())
+                .interactions,
+        );
+        let footprint = footprint.into_checkpoint_ledger();
+        let ledger = shared.unwrap_or_else(|| footprint.checkpoint_ledger());
 
         // Collect all distinct missing cashflow blocks and fetch/verify them CONCURRENTLY!
         let mut missing_cf_blocks: BTreeSet<u64> = BTreeSet::new();
         for &idx in &external_indices {
-            if let Some(inter) = footprint.interactions.get(idx)
+            if let Some(inter) = ledger.interactions.get(idx)
                 && !block_hdr_map.contains_key(&inter.block_number)
             {
                 let _ = missing_cf_blocks.insert(inter.block_number);
@@ -2527,24 +2547,32 @@ async fn reconstruct_wallet_history_core(
         //    BEFORE pricing so canonical oracle pricing (`AaveV3Oracle`), cold checkpoint probes,
         //    and optional shared discovery probes execute concurrently via `tokio::try_join!`!
         let mut prepared: Vec<PreparedCheckpoint> = Vec::with_capacity(schedule.len());
-        let mut cold_tasks: Vec<ColdCheckpointTask> = Vec::new();
+        let mut cold_plan = None;
+        let mut cache_sweep = ledger.checkpoint_footprints();
 
-        for (cp_idx, res) in schedule.iter().enumerate() {
+        for res in &schedule {
             let hdr = res.header;
             let block_num = hdr.block_number;
 
-            let cp_footprint = footprint.at_block(block_num);
-            let cp_fingerprint =
-                compute_checkpoint_probe_fingerprint(probe_fingerprint, scan_from, &cp_footprint);
-
-            let mut cached_hit: Option<(Known<U256>, Vec<DiscoveredPosition>)> = None;
-            if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
+            let mut checked_fingerprint = None;
+            let cached_hit = if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
                 && let Some(raw_bytes) =
                     store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
                 && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
                 && cached.block_hash == hdr.block_hash.0
-                && cached.probe_fingerprint == cp_fingerprint
             {
+                let expected = compute_checkpoint_probe_fingerprint(
+                    probe_fingerprint,
+                    scan_from,
+                    &cache_sweep.for_fingerprint(block_num),
+                );
+                checked_fingerprint = Some(expected);
+                (cached.probe_fingerprint == expected).then_some(cached)
+            } else {
+                None
+            };
+
+            if let Some(cached) = cached_hit {
                 // Header was already verified canonical in Step 1 (`run_cache`); double-check if
                 // somehow absent so we NEVER serve an unverified cache entry!
                 let canonical_ok = if run_cache.is_verified(&hdr) {
@@ -2560,9 +2588,7 @@ async fn reconstruct_wallet_history_core(
                     .await?;
                     ok
                 };
-                if canonical_ok {
-                    cached_hit = Some(cached.into_runtime());
-                } else {
+                if !canonical_ok {
                     run_cache.clear();
                     store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
                     if attempt == 0 && !explicit_disc_pin {
@@ -2574,28 +2600,31 @@ async fn reconstruct_wallet_history_core(
                         observed: B256::ZERO,
                     }));
                 }
-            }
-
-            if let Some((native_balance, raw_positions)) = cached_hit {
+                let (native_balance, raw_positions) = cached.into_runtime();
                 prepared.push(PreparedCheckpoint::Warm {
                     header: hdr,
                     native_balance,
                     raw_positions,
                 });
             } else {
-                let cold_pos = cold_tasks.len();
-                cold_tasks.push(ColdCheckpointTask {
-                    cp_idx,
-                    header: hdr,
-                    footprint: cp_footprint,
-                    cp_fingerprint,
+                // Share the snapshot and copy only the remaining slices. Later
+                // warm checks can advance independently of pending cold probes.
+                let plan = cold_plan.get_or_insert_with(|| ColdCheckpointPlan {
+                    sweep: cache_sweep.fork(),
+                    headers: Vec::new(),
+                    probe_fingerprint,
+                    scan_from,
                 });
+                let cold_pos = plan.headers.len();
+                plan.headers.push((hdr, checked_fingerprint));
                 prepared.push(PreparedCheckpoint::Cold {
                     header: hdr,
                     cold_pos,
                 });
             }
         }
+
+        drop(cache_sweep);
 
         // Overlap canonical-block oracle pricing, cold checkpoint discovery probes, and optional
         // shared discovery probes concurrently!
@@ -2614,7 +2643,7 @@ async fn reconstruct_wallet_history_core(
                 &oracle_headers,
                 req.base_currency,
             ),
-            run_cold_checkpoint_probes(client, &spec, req.extra_tokens.as_slice(), &cold_tasks),
+            run_cold_checkpoint_probes(client, &spec, req.extra_tokens.as_slice(), cold_plan),
             run_optional_shared_discovery_probes(client, &spec, disc_state.as_ref()),
         ) {
             Ok(all_three) => all_three,
@@ -2629,9 +2658,14 @@ async fn reconstruct_wallet_history_core(
             Err(err) => return Err(err),
         };
 
+        drop(oracle_headers);
+        let interactions = shared.map_or(footprint.interactions.as_slice(), |ledger| {
+            ledger.interactions
+        });
+        drop(footprint.nft_transfers);
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
-            let Some(inter) = footprint.interactions.get(idx) else {
+            let Some(inter) = interactions.get(idx) else {
                 continue;
             };
             let direction = match inter.direction {
@@ -2662,12 +2696,15 @@ async fn reconstruct_wallet_history_core(
                 amount_base,
             });
         }
+        // Later assembly and final reorg verification only need the owned cashflows.
+        drop(footprint.interactions);
+        drop(block_hdr_map);
         all_cashflows.sort_unstable_by_key(|c| (c.block_number, c.log_index));
 
         let mut cold_slots: Vec<Option<(Known<U256>, Vec<DiscoveredPosition>)>> =
             Vec::with_capacity(cold_results.len());
         let mut pending_cache_writes: Vec<(u64, AlignedVec)> = Vec::new();
-        for (_cp_idx, hdr, cp_fingerprint, nat, pos) in cold_results {
+        for (hdr, cp_fingerprint, nat, pos) in cold_results {
             if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
                 && should_cache_checkpoint(&nat, &pos)
             {
@@ -2882,7 +2919,12 @@ fn transfer_counterparty(
     }
 }
 
-/// Returns the sorted indices into `footprint.interactions` of genuine external ERC-20 cashflows,
+#[cfg(test)]
+fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
+    select_external_cashflow_indices_in(footprint, &footprint.interactions)
+}
+
+/// Returns the sorted indices into the supplied history slice of genuine external ERC-20 cashflows,
 /// applying exact 1:1 matching against:
 /// 1. Decoded protocol lifecycle legs (`(direction, token, counterparty, amount)`), including
 ///    explicit `WETH9.Deposit`/`WETH9.Withdrawal` wrap/unwrap logs and concrete on-chain resolved
@@ -2893,31 +2935,51 @@ fn transfer_counterparty(
 ///
 /// Genuine external transfers sharing a multi-action, batch, or NFT transaction are preserved
 /// (`R2-M6` / `R3-M6` / `M13`)!
-fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
+fn select_external_cashflow_indices_in(
+    footprint: &WalletLogFootprint,
+    interactions: &[DiscoveredInteraction],
+) -> Vec<usize> {
     let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
+    let mut kept = Vec::new();
+    let evidence = footprint
+        .protocol_legs
+        .len()
+        .saturating_add(footprint.dex_swaps.len());
+    let sparse = evidence <= footprint.interactions.len() / 4;
 
-    for (idx, inter) in footprint.interactions.iter().enumerate() {
+    for (idx, inter) in interactions.iter().enumerate() {
         if inter.event_name != "ERC20.Transfer"
             || inter.amount.is_zero()
             || inter.direction == InteractionDirection::Neutral
         {
             continue;
         }
+        // No matching step can suppress a transfer with neither lifecycle nor swap
+        // evidence in its transaction. Avoid extra probes if the first logs are dense.
+        let tx = interaction_tx_key(inter);
+        if evidence == 0
+            || (sparse
+                && (idx < 16 || !kept.is_empty())
+                && !footprint.protocol_legs.contains_key(&tx)
+                && !footprint.dex_swaps.contains_key(&tx))
+        {
+            kept.push(idx);
+            continue;
+        }
         let counterparty = transfer_counterparty(footprint, inter);
-        by_tx
-            .entry(interaction_tx_key(inter))
-            .or_default()
-            .push(Erc20LegCandidate {
-                interaction_idx: idx,
-                direction: inter.direction,
-                token: inter.asset,
-                counterparty,
-                amount: inter.amount,
-                suppressed: false,
-            });
+        by_tx.entry(tx).or_default().push(Erc20LegCandidate {
+            interaction_idx: idx,
+            direction: inter.direction,
+            token: inter.asset,
+            counterparty,
+            amount: inter.amount,
+            suppressed: false,
+        });
     }
 
-    let mut kept = Vec::new();
+    if by_tx.is_empty() {
+        return kept;
+    }
     for (tx_key, mut candidates) in by_tx {
         // 1. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
         if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
@@ -3430,7 +3492,6 @@ fn match_corroborated_dex_swaps(
 }
 
 type ColdCheckpointOutcome = (
-    usize,
     SnapshotHeader,
     [u8; 32],
     Known<U256>,
@@ -3545,29 +3606,67 @@ async fn fetch_optional_oracle_pricing(
     }
 }
 
+impl<'a> ColdCheckpointPlan<'a> {
+    fn into_tasks(self) -> impl Iterator<Item = ColdCheckpointTask> + 'a {
+        let mut pending = Some((self.headers.into_iter(), self.sweep));
+        std::iter::from_fn(move || {
+            let (headers, sweep) = pending.as_mut()?;
+            let (header, checked) = headers.next()?;
+            let footprint = sweep.at_block(header.block_number);
+            // The dispatcher can hold an exhausted iterator while an earlier
+            // probe stalls. Release the header buffer and cursor's map now.
+            if headers.as_slice().is_empty() {
+                pending = None;
+            }
+            let cp_fingerprint = checked.unwrap_or_else(|| {
+                compute_checkpoint_probe_fingerprint(
+                    self.probe_fingerprint,
+                    self.scan_from,
+                    &footprint,
+                )
+            });
+            Some(ColdCheckpointTask {
+                header,
+                footprint,
+                cp_fingerprint,
+            })
+        })
+    }
+}
+
+/// Keep the task iterator lazy. The dispatcher takes inputs in ledger order
+/// as slots open, even when the probes themselves finish out of order.
+async fn run_cold_checkpoint_tasks<T, F>(
+    tasks: impl Iterator<Item = ColdCheckpointTask> + Send,
+    probe: impl FnMut(ColdCheckpointTask) -> F + Send,
+) -> Result<Vec<T>, IndexerError>
+where
+    T: Send,
+    F: Future<Output = Result<T, IndexerError>> + Send,
+{
+    run_bounded_indexed(HISTORY_RPC_CONCURRENCY, tasks.map(probe)).await
+}
+
 async fn run_cold_checkpoint_probes(
     client: &ErpcClient,
     spec: &hpm_protocols::discovery::DiscoveryProbeSpec,
     extra_tokens: &[Address],
-    cold_tasks: &[ColdCheckpointTask],
+    plan: Option<ColdCheckpointPlan<'_>>,
 ) -> Result<Vec<ColdCheckpointOutcome>, IndexerError> {
-    if cold_tasks.is_empty() {
+    let Some(plan) = plan else {
         return Ok(Vec::new());
-    }
-    run_bounded_indexed(
-        HISTORY_RPC_CONCURRENCY,
-        cold_tasks.iter().map(|task| async move {
-            let (nat, pos, _failed) = execute_pinned_discovery_probes(
-                client,
-                &task.header,
-                spec,
-                &task.footprint,
-                extra_tokens,
-            )
-            .await?;
-            Ok((task.cp_idx, task.header, task.cp_fingerprint, nat, pos))
-        }),
-    )
+    };
+    run_cold_checkpoint_tasks(plan.into_tasks(), |task| async move {
+        let (nat, pos, _failed) = execute_pinned_discovery_probes(
+            client,
+            &task.header,
+            spec,
+            &task.footprint,
+            extra_tokens,
+        )
+        .await?;
+        Ok((task.header, task.cp_fingerprint, nat, pos))
+    })
     .await
 }
 
@@ -4578,6 +4677,866 @@ mod tests {
         Address::from(bytes)
     }
 
+    fn checkpoint_interaction(
+        block_number: u64,
+        emitter: Address,
+        protocol: ProtocolId,
+        event_name: &'static str,
+        token_id: Option<U256>,
+    ) -> DiscoveredInteraction {
+        DiscoveredInteraction {
+            block_number,
+            tx_hash: B256::ZERO,
+            tx_index: 0,
+            log_index: 0,
+            emitter,
+            protocol,
+            event_name,
+            direction: InteractionDirection::Inflow,
+            asset: emitter,
+            amount: U256::from(1),
+            token_id,
+        }
+    }
+
+    #[test]
+    fn checkpoint_footprints_match_full_scans_and_cache_fingerprints() {
+        use std::sync::Arc;
+
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let nfpm = test_addr(2);
+        let nft = U256::from(7);
+        let transfer = |block_number, protocol, held_after| NftTransferRecord {
+            block_number,
+            nfpm,
+            protocol,
+            token_id: nft,
+            held_after,
+        };
+        let weth = ProtocolId::Weth;
+        let uni = ProtocolId::UniswapV3;
+        let mut fp = WalletLogFootprint {
+            interactions: vec![
+                checkpoint_interaction(0, token, weth, "ERC20.Transfer", None),
+                checkpoint_interaction(2, test_addr(3), uni, "UniswapV3.Swap", None),
+                checkpoint_interaction(2, nfpm, uni, "ERC721.Transfer", Some(nft)),
+                checkpoint_interaction(4, token, uni, "ERC20.Transfer", None),
+                checkpoint_interaction(8, test_addr(4), weth, "ERC20.Transfer", None),
+            ],
+            nft_transfers: vec![
+                transfer(2, uni, true),
+                transfer(2, weth, false),
+                transfer(5, weth, true),
+                transfer(8, uni, false),
+            ],
+            ..WalletLogFootprint::default()
+        };
+
+        let mut sweep = fp.checkpoint_footprints();
+        let cold = sweep.at_block(2);
+        let warm = sweep.at_block(5);
+        assert!(
+            !Arc::ptr_eq(&cold, &warm),
+            "changed evidence needs a new snapshot"
+        );
+        assert_eq!(
+            warm.touched_contracts,
+            BTreeMap::from([(token, (weth, 0, 4))])
+        );
+        assert_eq!(
+            warm.nft_holdings.get(&(nfpm, nft)),
+            Some(&(uni, true, 2, 5))
+        );
+        assert_eq!(
+            cold.touched_contracts,
+            BTreeMap::from([(token, (weth, 0, 0))])
+        );
+        assert_eq!(
+            cold.nft_holdings.get(&(nfpm, nft)),
+            Some(&(uni, false, 2, 2))
+        );
+
+        let check = |source: &WalletLogFootprint| {
+            let mut sweep = source.checkpoint_footprints();
+            for block in [0, 1, 2, 2, 5, 3, 1, 5, 7, 8, u64::MAX, 0, 6] {
+                let actual = sweep.at_block(block);
+                // This full scan rebuilds both maps independently of the sweep and its fallback.
+                let expected = source.for_discovery_range(0, block);
+                assert_eq!(
+                    actual.touched_contracts, expected.touched_contracts,
+                    "block {block}"
+                );
+                assert_eq!(actual.nft_holdings, expected.nft_holdings, "block {block}");
+                assert_eq!(
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &actual),
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected),
+                    "block {block}"
+                );
+            }
+        };
+        check(&WalletLogFootprint::default());
+        check(&fp);
+        fp.interactions.reverse();
+        check(&fp);
+        fp.nft_transfers.reverse();
+        check(&fp);
+        fp.interactions.reverse();
+        check(&fp);
+    }
+
+    fn many_contracts(change_interval: usize) -> WalletLogFootprint {
+        let mut fp = WalletLogFootprint::default();
+        for id in 1..=2_048 {
+            fp.interactions.push(checkpoint_interaction(
+                0,
+                test_addr(id),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        fp.interactions.push(checkpoint_interaction(
+            100,
+            test_addr(9_000),
+            ProtocolId::UniswapV3,
+            "UniswapV3.Swap",
+            None,
+        ));
+        for block in (0..512).step_by(change_interval).skip(1) {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(1),
+                ProtocolId::UniswapV3,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        fp.interactions.sort_by_key(|i| i.block_number);
+        fp
+    }
+
+    #[test]
+    fn shared_discovery_lends_only_the_history_window_to_checkpoints_and_cashflows() {
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let manager = test_addr(2);
+        let mut fp = WalletLogFootprint::default();
+        for block in [0, 1, 2, 2, 4, 6, 7, u64::MAX] {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                token,
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+            for held_after in [true, false] {
+                fp.nft_transfers.push(NftTransferRecord {
+                    block_number: block,
+                    nfpm: manager,
+                    protocol: ProtocolId::UniswapV3,
+                    token_id: U256::from(block % 3),
+                    held_after,
+                });
+            }
+        }
+        fp.protocol_legs.insert(
+            (4, B256::ZERO, 0),
+            vec![ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: Some(token),
+                counterparty: None,
+                alt_counterparty: None,
+                amount: U256::from(1),
+            }],
+        );
+        let pointers = (fp.interactions.as_ptr(), fp.nft_transfers.as_ptr());
+        let expected = fp.for_discovery_range(2, 6);
+        let original = fp.for_discovery_range(0, u64::MAX);
+        let (report, shared) = fp.split_for_history(0..=u64::MAX, 2..=6);
+        assert!(shared, "ordered discovery owns the union");
+        assert_eq!(
+            pointers,
+            (report.interactions.as_ptr(), report.nft_transfers.as_ptr())
+        );
+        assert_eq!(report.interactions, original.interactions);
+        assert_eq!(report.nft_transfers, original.nft_transfers);
+        assert_eq!(report.touched_contracts, original.touched_contracts);
+        assert_eq!(report.nft_holdings, original.nft_holdings);
+        assert_eq!(
+            report.at_block(1).nft_holdings,
+            original.at_block(1).nft_holdings
+        );
+        let ledger = report.checkpoint_ledger().window(2, 6);
+        assert_eq!(ledger.interactions, expected.interactions);
+        assert_eq!(
+            select_external_cashflow_indices_in(&fp, ledger.interactions),
+            vec![0, 1, 3],
+            "only the transfer at block four has a matching protocol leg"
+        );
+        let mut sweep = ledger.checkpoint_footprints();
+        let mut cold = sweep.fork();
+        for block in [0, 2, 4, 6, 1, 2, u64::MAX] {
+            let reference = expected.at_block(block);
+            let probe = cold.at_block(block);
+            assert_eq!(probe.touched_contracts, reference.touched_contracts);
+            assert_eq!(probe.nft_holdings, reference.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([7; 32], 2, &sweep.for_fingerprint(block)),
+                compute_checkpoint_probe_fingerprint([7; 32], 2, &reference)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_discovery_falls_back_for_partial_unordered_or_out_of_range_rows() {
+        for (blocks, end) in [([0, 1, 2, 3], 1), ([0, 2, 1, 3], 3), ([0, 1, 2, 4], 3)] {
+            let mut fp = WalletLogFootprint::default();
+            for block in blocks {
+                fp.interactions.push(checkpoint_interaction(
+                    block,
+                    test_addr(1),
+                    ProtocolId::Weth,
+                    "ERC20.Transfer",
+                    None,
+                ));
+            }
+            let expected = fp.for_discovery_range(1, 2);
+            let discovery = fp.for_discovery_range(0, end);
+            let (report, shared) = fp.split_for_history(0..=end, 1..=2);
+            assert!(!shared, "these rows need independent ranges");
+            assert_eq!(report.interactions, discovery.interactions);
+            assert_eq!(fp.interactions, expected.interactions);
+        }
+    }
+
+    #[test]
+    fn checkpoint_footprints_compact_both_ledgers_without_reordering_evidence() {
+        use crate::discovery::NftTransferRecord;
+
+        let mut fp = WalletLogFootprint::default();
+        for block in (0..64).rev() {
+            let protocol = if block == 32 {
+                ProtocolId::Weth
+            } else {
+                ProtocolId::UniswapV3
+            };
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(1),
+                protocol,
+                "ERC20.Transfer",
+                None,
+            ));
+            for held_after in [true, false] {
+                fp.nft_transfers.push(NftTransferRecord {
+                    block_number: block,
+                    nfpm: test_addr(2),
+                    protocol,
+                    token_id: U256::from(1),
+                    held_after,
+                });
+            }
+        }
+        let expected = fp.for_discovery_range(31, 32);
+        let sizes = (fp.interactions.capacity(), fp.nft_transfers.capacity());
+        fp.retain_block_range(31, 32);
+        assert!(fp.interactions.capacity() < sizes.0);
+        assert!(fp.nft_transfers.capacity() < sizes.1);
+        let ledger = fp.into_checkpoint_ledger();
+        let mut cache = ledger.checkpoint_footprints();
+        let _ = cache.for_fingerprint(32);
+        let mut cold = cache.fork();
+        for block in [30, 31, 32, 31, 63] {
+            let baseline = expected.at_block(block);
+            let actual = cold.at_block(block);
+            assert_eq!(actual.touched_contracts, baseline.touched_contracts);
+            assert_eq!(actual.nft_holdings, baseline.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([7; 32], 31, &cache.for_fingerprint(block)),
+                compute_checkpoint_probe_fingerprint([7; 32], 31, &baseline)
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_footprints_share_only_unchanged_probe_evidence() {
+        use std::sync::Arc;
+
+        let token = test_addr(1);
+        let fp = many_contracts(256);
+        let queued: Vec<_> = {
+            let mut sweep = fp.checkpoint_footprints();
+            (0..512).map(|block| sweep.at_block(block)).collect()
+        };
+        let first = queued.first().unwrap();
+        let last = queued.last().unwrap();
+        assert_eq!(Arc::strong_count(first), 256);
+        assert_eq!(Arc::strong_count(last), 256);
+        assert_eq!(
+            first.touched_contracts.get(&token),
+            Some(&(ProtocolId::Weth, 0, 0))
+        );
+        assert_eq!(
+            last.touched_contracts.get(&token),
+            Some(&(ProtocolId::Weth, 0, 256))
+        );
+        assert_eq!(
+            compute_checkpoint_probe_fingerprint([1; 32], 0, first),
+            compute_checkpoint_probe_fingerprint([1; 32], 0, last),
+            "equal fingerprints alone cannot justify sharing a probe map"
+        );
+        let released = Arc::downgrade(last);
+        drop(queued);
+        assert!(
+            released.upgrade().is_none(),
+            "no snapshot survives its last probe"
+        );
+    }
+
+    #[test]
+    fn checkpoint_footprints_skip_only_repeat_keys_and_catch_up_before_probing() {
+        use std::sync::Arc;
+
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let later = test_addr(2);
+        let transfer = |block_number, held_after| NftTransferRecord {
+            block_number,
+            nfpm: test_addr(3),
+            token_id: U256::from(1),
+            protocol: ProtocolId::UniswapV3,
+            held_after,
+        };
+        let mut fp = WalletLogFootprint {
+            interactions: [token, token, later, token, later, token]
+                .into_iter()
+                .zip(1..)
+                .map(|(addr, block)| {
+                    checkpoint_interaction(block, addr, ProtocolId::Weth, "ERC20.Transfer", None)
+                })
+                .collect(),
+            nft_transfers: vec![transfer(1, true), transfer(5, false)],
+            ..WalletLogFootprint::default()
+        };
+        // Without a trusted count, even a repeated address must advance the full cursor.
+        let mut unindexed = fp.checkpoint_footprints();
+        unindexed.for_fingerprint(1);
+        assert_eq!(
+            unindexed.for_fingerprint(2).touched_contracts,
+            fp.at_block(2).touched_contracts
+        );
+        fp.retain_block_range(1, 6);
+        let ledger = fp.into_checkpoint_ledger();
+        let mut cache = ledger.checkpoint_footprints();
+        let early = cache.for_fingerprint(1);
+        assert!(
+            !early.touched_contracts.contains_key(&later),
+            "no future key"
+        );
+        let complete = cache.for_fingerprint(3);
+        let repeated = cache.for_fingerprint(4);
+        assert!(
+            Arc::ptr_eq(&complete, &repeated),
+            "no new key or NFT transfer"
+        );
+        let mut cold = cache.fork();
+        for block in [5, 6, 2, 6] {
+            let actual = cache.for_fingerprint(block);
+            let expected = ledger.at_block(block);
+            assert_eq!(actual.nft_holdings, expected.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([9; 32], 1, &actual),
+                compute_checkpoint_probe_fingerprint([9; 32], 1, &expected)
+            );
+        }
+        for block in [4, 5, 6] {
+            let actual = cold.at_block(block);
+            let expected = ledger.at_block(block);
+            assert_eq!(actual.touched_contracts, expected.touched_contracts);
+            assert_eq!(actual.nft_holdings, expected.nft_holdings);
+        }
+    }
+
+    fn checkpoint_header(block_number: u64) -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::Base,
+            block_number,
+            block_hash: B256::repeat_byte(1),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: block_number,
+            base_fee_per_gas: 1,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual dense and sparse comparison with simulated cold probes"]
+    async fn bench_checkpoint_window() {
+        use std::time::Instant;
+
+        for interval in [1, 256] {
+            let fp = many_contracts(interval);
+            let tasks = || {
+                ColdCheckpointPlan {
+                    sweep: fp.checkpoint_footprints(),
+                    headers: (0..512).map(|b| (checkpoint_header(b), None)).collect(),
+                    probe_fingerprint: [7; 32],
+                    scan_from: 0,
+                }
+                .into_tasks()
+            };
+            let probe = |task: ColdCheckpointTask| async move {
+                tokio::task::yield_now().await;
+                Ok(std::hint::black_box(task).cp_fingerprint)
+            };
+            let start = Instant::now();
+            let eager_jobs: Vec<_> = tasks().map(probe).collect();
+            let eager = run_bounded_indexed(HISTORY_RPC_CONCURRENCY, eager_jobs)
+                .await
+                .unwrap();
+            let eager_time = start.elapsed();
+            let start = Instant::now();
+            let bounded = run_cold_checkpoint_tasks(tasks(), probe).await.unwrap();
+            let bounded_time = start.elapsed();
+            assert_eq!(eager, bounded);
+            println!(
+                "2048 contracts, change every {interval} blocks, eager {eager_time:?}, bounded {bounded_time:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_footprints_admit_one_window_and_stop_on_reorg() {
+        use std::sync::{Arc, Weak};
+
+        // A different map at every checkpoint. A synchronous first success
+        // makes the dispatcher poll the last active slot before its siblings.
+        let mut fp = WalletLogFootprint::default();
+        for block in 0..64 {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(block + 1),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        // Reject either after the whole window starts, or immediately in
+        // the moved slot while its unpolled siblings' inputs are still held.
+        let last_slot = u64::try_from(HISTORY_RPC_CONCURRENCY - 1).unwrap();
+        for reorg_at in [Some(0), Some(last_slot), None] {
+            let plan = ColdCheckpointPlan {
+                sweep: fp.checkpoint_footprints(),
+                headers: (0..64)
+                    .map(|block| (checkpoint_header(block), None))
+                    .collect(),
+                probe_fingerprint: [7; 32],
+                scan_from: 0,
+            };
+            let mut live: Vec<Weak<WalletLogFootprint>> = Vec::new();
+            let mut admitted = 0;
+            let mut peak = 0;
+            let tasks = plan.into_tasks().inspect(|task| {
+                assert_eq!(
+                    task.header.block_number, admitted,
+                    "sweep in schedule order"
+                );
+                admitted += 1;
+                live.retain(|snapshot| snapshot.strong_count() != 0);
+                live.push(Arc::downgrade(&task.footprint));
+                peak = peak.max(live.len());
+            });
+            let source = &fp;
+            let polled = &parking_lot::Mutex::new(Vec::new());
+            let result = run_cold_checkpoint_tasks(tasks, |task| async move {
+                let block = task.header.block_number;
+                polled.lock().push(block);
+                if reorg_at == Some(0) || (block != 0 && reorg_at != Some(block)) {
+                    tokio::task::yield_now().await;
+                }
+                if reorg_at == Some(block) {
+                    return Err(IndexerError::Rpc(RpcError::ReorgDetected {
+                        chain: Chain::Base,
+                        expected: task.header.block_hash,
+                        observed: B256::repeat_byte(2),
+                    }));
+                }
+                let expected = source.for_discovery_range(0, block);
+                assert_eq!(
+                    task.cp_fingerprint,
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
+                );
+                assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
+                Ok(block)
+            })
+            .await;
+            assert_eq!(peak, HISTORY_RPC_CONCURRENCY);
+            assert!(
+                live.iter().all(|snapshot| snapshot.strong_count() == 0),
+                "release on completion or error"
+            );
+            if reorg_at.is_some() {
+                assert!(
+                    matches!(
+                        result,
+                        Err(IndexerError::Rpc(RpcError::ReorgDetected { .. }))
+                    ),
+                    "propagate reorg"
+                );
+                // Only the first success can admit a replacement. The moved
+                // slot fails before the replacement or any sibling is polled.
+                if reorg_at == Some(last_slot) {
+                    assert_eq!(admitted, last_slot + 2);
+                    assert_eq!(*polled.lock(), [0, last_slot]);
+                } else {
+                    assert_eq!(admitted, last_slot + 1);
+                    assert_eq!(*polled.lock(), (0..=last_slot).collect::<Vec<_>>());
+                }
+            } else {
+                assert_eq!(result.unwrap(), (0..64).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    fn mixed_checkpoint_plan(fp: &WalletLogFootprint, end: u64) -> ColdCheckpointPlan<'_> {
+        // Even heights hit the cache. Odd heights alternate between absent
+        // rows and stale rows with a freshly checked fingerprint.
+        let mut cache = fp.checkpoint_footprints();
+        cache.for_fingerprint(0);
+        let mut plan = ColdCheckpointPlan {
+            sweep: cache.fork(),
+            headers: Vec::new(),
+            probe_fingerprint: [7; 32],
+            scan_from: 0,
+        };
+        for block in 1..end {
+            if block % 2 == 0 {
+                cache.for_fingerprint(block);
+            } else {
+                let checked = (block % 4 == 3).then(|| {
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &cache.for_fingerprint(block))
+                });
+                plan.headers.push((checkpoint_header(block), checked));
+            }
+        }
+        plan
+    }
+
+    #[derive(Clone, Copy)]
+    enum StalledAttempt {
+        Cancel,
+        Reorg,
+        Retry,
+    }
+
+    fn check_stalled_attempt(count: usize, branch: u64, attempt: StalledAttempt) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        let end = u64::try_from(count * 2).unwrap();
+        let mut fp = WalletLogFootprint::default();
+        for block in 0..end {
+            let fork = if block == 0 { 0 } else { branch * end };
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(fork + block + 1),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        // Stall the first miss and the last slots. All intervening probes
+        // finish synchronously, allowing refills around the stalled miss.
+        let limit = count.min(HISTORY_RPC_CONCURRENCY);
+        let cutoff = count - limit + 1;
+        let started = &AtomicUsize::new(0);
+        let released = &AtomicBool::new(false);
+        let active = &Arc::new(());
+        let mut snapshots = Vec::new();
+        let tasks = mixed_checkpoint_plan(&fp, end)
+            .into_tasks()
+            .inspect(|task| {
+                snapshots.push(Arc::downgrade(&task.footprint));
+                assert!(
+                    snapshots.iter().filter(|s| s.strong_count() != 0).count() <= limit,
+                    "too many live input maps"
+                );
+            });
+        let source = &fp;
+        let mut job = Box::pin(run_cold_checkpoint_tasks(tasks, |task| async move {
+            let guard = Arc::clone(active);
+            assert!(
+                Arc::strong_count(active) <= limit + 1,
+                "too many live probes"
+            );
+            started.fetch_add(1, Ordering::Relaxed);
+            let block = task.header.block_number;
+            if block == 1 || usize::try_from(block / 2).unwrap() >= cutoff {
+                std::future::poll_fn(|_| {
+                    if released.load(Ordering::Relaxed) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            if block == 1 && matches!(attempt, StalledAttempt::Reorg) {
+                return Err(IndexerError::Rpc(RpcError::ReorgDetected {
+                    chain: Chain::Base,
+                    expected: task.header.block_hash,
+                    observed: B256::repeat_byte(2),
+                }));
+            }
+            let expected = source.at_block(block);
+            assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
+            assert_eq!(
+                task.cp_fingerprint,
+                compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
+            );
+            drop(guard);
+            Ok(block)
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(started.load(Ordering::Relaxed), count);
+        assert_eq!(Arc::strong_count(active), limit + 1);
+        released.store(true, Ordering::Relaxed);
+        match attempt {
+            StalledAttempt::Cancel => {}
+            StalledAttempt::Reorg => assert!(matches!(
+                job.as_mut().poll(&mut cx),
+                Poll::Ready(Err(IndexerError::Rpc(RpcError::ReorgDetected { .. })))
+            )),
+            StalledAttempt::Retry => assert!(
+                matches!(job.as_mut().poll(&mut cx), Poll::Ready(Ok(rows)) if rows == (1..end).step_by(2).collect::<Vec<_>>()),
+                "restore cold order on the new branch"
+            ),
+        }
+        drop(job);
+        assert_eq!(Arc::strong_count(active), 1);
+        assert!(
+            snapshots.iter().all(|s| s.strong_count() == 0),
+            "all snapshots released"
+        );
+    }
+
+    #[test]
+    fn checkpoint_window_owns_only_pending_inputs_on_cancel() {
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        let fp = many_contracts(1);
+        // Drop before polling, with the first window full, or after all but
+        // the first probe finish. Every input has a distinct last-seen height.
+        for stalled in [0, HISTORY_RPC_CONCURRENCY, 1] {
+            let live = parking_lot::Mutex::new(Vec::new());
+            let plan = ColdCheckpointPlan {
+                sweep: fp.checkpoint_footprints(),
+                headers: (0..64).map(|b| (checkpoint_header(b), None)).collect(),
+                probe_fingerprint: [7; 32],
+                scan_from: 0,
+            };
+            let tasks = plan.into_tasks().inspect(|task| {
+                live.lock().push(Arc::downgrade(&task.footprint));
+            });
+            let mut job = Box::pin(run_cold_checkpoint_tasks(tasks, |task| async move {
+                if usize::try_from(task.header.block_number).unwrap() < stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(task.footprint.touched_contracts.len())
+            }));
+            assert!(live.lock().is_empty(), "no inputs before the first poll");
+            if stalled != 0 {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(job.as_mut().poll(&mut cx).is_pending());
+                let maps = live.lock();
+                assert_eq!(maps.len(), if stalled == 1 { 64 } else { stalled });
+                assert_eq!(
+                    maps.iter().filter(|m| m.strong_count() > 0).count(),
+                    stalled
+                );
+            }
+            drop(job);
+            assert!(live.lock().iter().all(|m| m.strong_count() == 0));
+        }
+    }
+
+    #[test]
+    fn checkpoint_window_stalled_first_miss_releases_on_cancel_and_reorg_before_retry() {
+        let limit = HISTORY_RPC_CONCURRENCY;
+        for misses in [1, limit, limit + 1, 4 * limit] {
+            check_stalled_attempt(misses, 0, StalledAttempt::Cancel);
+            check_stalled_attempt(misses, 1, StalledAttempt::Reorg);
+            check_stalled_attempt(misses, 2, StalledAttempt::Retry);
+        }
+    }
+
+    #[test]
+    fn checkpoint_footprints_randomized_mixed_cache_and_reorg_attempts() {
+        use crate::discovery::NftTransferRecord;
+
+        for seed in 1..=48u64 {
+            for attempt in 0..=1 {
+                // Replay the same prefix, then give each branch different contracts and NFTs.
+                let mut state = seed;
+                let mut next = || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                };
+                let mut source = WalletLogFootprint::default();
+                for block in 100..132 {
+                    let branch = if block < 116 { 0 } else { attempt * 32 };
+                    for _ in 0..next() % 9 {
+                        let protocol = if next() % 2 == 0 {
+                            ProtocolId::Weth
+                        } else {
+                            ProtocolId::UniswapV3
+                        };
+                        let emitter = test_addr(branch + 1 + next() % 5);
+                        let (name, token_id) = match next() % 4 {
+                            0 => ("UniswapV3.Swap", None),
+                            1 | 2 => {
+                                let token_id = U256::from(next() % 3);
+                                source.nft_transfers.push(NftTransferRecord {
+                                    block_number: block,
+                                    nfpm: emitter,
+                                    token_id,
+                                    protocol,
+                                    held_after: next() % 2 == 0,
+                                });
+                                ("ERC721.Transfer", Some(token_id))
+                            }
+                            _ => ("ERC20.Transfer", None),
+                        };
+                        source.interactions.push(checkpoint_interaction(
+                            block, emitter, protocol, name, token_id,
+                        ));
+                    }
+                }
+                // Exercise the forward path on most seeds and each unordered fallback.
+                if matches!(seed % 8, 1 | 3) {
+                    source.interactions.reverse();
+                }
+                if matches!(seed % 8, 2 | 3) {
+                    source.nft_transfers.reverse();
+                }
+                source.retain_block_range(100, 131);
+                let mut sweep = source.checkpoint_footprints();
+                let mut cold = None;
+                let check = |block, actual: &WalletLogFootprint| {
+                    let expected = source.for_discovery_range(0, block);
+                    let context = format!("seed {seed}, attempt {attempt}, block {block}");
+                    assert_eq!(
+                        actual.touched_contracts, expected.touched_contracts,
+                        "{context}"
+                    );
+                    assert_eq!(actual.nft_holdings, expected.nft_holdings, "{context}");
+                    assert_eq!(
+                        compute_checkpoint_probe_fingerprint([9; 32], 100, actual),
+                        compute_checkpoint_probe_fingerprint([9; 32], 100, &expected),
+                        "{context}"
+                    );
+                };
+                for high in 100..=132 {
+                    for block in [high, high - next() % 12, high] {
+                        if next() % 2 == 0 {
+                            let cached = sweep.for_fingerprint(block);
+                            let expected = source.for_discovery_range(0, block);
+                            assert_eq!(
+                                compute_checkpoint_probe_fingerprint([9; 32], 100, &cached),
+                                compute_checkpoint_probe_fingerprint([9; 32], 100, &expected),
+                                "seed {seed}, attempt {attempt}, block {block}"
+                            );
+                        } else {
+                            let plan = cold.get_or_insert_with(|| ColdCheckpointPlan {
+                                sweep: sweep.fork(),
+                                headers: Vec::new(),
+                                probe_fingerprint: [9; 32],
+                                scan_from: 100,
+                            });
+                            plan.headers.push((checkpoint_header(block), None));
+                        }
+                    }
+                }
+                drop(sweep);
+                // Retain the deferred snapshots and verify them in reverse completion order.
+                let mut queued: Vec<_> = cold.unwrap().into_tasks().collect();
+                while let Some(task) = queued.pop() {
+                    check(task.header.block_number, &task.footprint);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual comparison of full scans and cold checkpoint snapshots"]
+    fn bench_checkpoint_footprints() {
+        use std::time::Instant;
+
+        use crate::discovery::NftTransferRecord;
+
+        for (events, assets) in [(50_000u64, 50), (100_000, 10)] {
+            let mut fp = WalletLogFootprint::default();
+            let nfpm = test_addr(99);
+            let protocol = ProtocolId::Weth;
+            for i in 0..events {
+                let block_number = 1_000 + i / 2;
+                let asset = test_addr(1 + i % assets);
+                let token_id = (i % 47 == 0).then(|| U256::from(i / 47 % 8));
+                let event_name = if let Some(token_id) = token_id {
+                    fp.nft_transfers.push(NftTransferRecord {
+                        block_number,
+                        nfpm,
+                        protocol,
+                        token_id,
+                        held_after: i / 47 / 8 % 2 == 0,
+                    });
+                    "ERC721.Transfer"
+                } else if i % 23 == 0 {
+                    "UniswapV3.Swap"
+                } else {
+                    "ERC20.Transfer"
+                };
+                fp.interactions.push(DiscoveredInteraction {
+                    block_number,
+                    tx_hash: B256::ZERO,
+                    tx_index: i % 2,
+                    log_index: i % 2,
+                    emitter: if token_id.is_some() { nfpm } else { asset },
+                    protocol,
+                    event_name,
+                    direction: InteractionDirection::Inflow,
+                    asset,
+                    amount: U256::from(i + 1),
+                    token_id,
+                });
+            }
+            let blocks = (0..512).map(|j| 1_000 + (events - 1) / 2 * j / 511);
+            let start = Instant::now();
+            let full: Vec<_> = blocks.clone().map(|b| fp.at_block(b)).collect();
+            let full_time = start.elapsed();
+            let start = Instant::now();
+            let mut sweep = fp.checkpoint_footprints();
+            let snapshots: Vec<_> = blocks.map(|b| sweep.at_block(b)).collect();
+            let sweep_time = start.elapsed();
+            for (expected, actual) in full.iter().zip(snapshots) {
+                assert_eq!(actual.touched_contracts, expected.touched_contracts);
+                assert_eq!(actual.nft_holdings, expected.nft_holdings);
+            }
+            println!("{events} events, 512 checkpoints, full {full_time:?}, sweep {sweep_time:?}");
+        }
+    }
+
     fn push_test_erc20_transfer(
         fp: &mut WalletLogFootprint,
         loc: (u64, u64, u64),
@@ -4985,6 +5944,52 @@ mod tests {
                 amount_out: amt,
             },
         ]
+    }
+
+    #[test]
+    fn cashflow_matching_sparse_evidence_preserves_external_transfer_order() {
+        use InteractionDirection::{Inflow, Neutral, Outflow};
+
+        let (a, b, c) = (test_addr(1), test_addr(2), test_addr(3));
+        let (pool, router, vault) = (test_addr(10), test_addr(11), test_addr(12));
+        let amt = U256::from(500u64);
+        let mut fp = WalletLogFootprint::default();
+        let transfers = [
+            (0, Outflow, a, pool, amt),
+            (0, Outflow, a, pool, amt),
+            (0, Inflow, b, pool, amt),
+            (1, Outflow, a, pool, amt),
+            (1, Inflow, b, pool, amt),
+            (2, Outflow, c, vault, amt),
+            (2, Inflow, b, vault, amt),
+            (3, Outflow, c, vault, amt),
+            (3, Outflow, c, vault, U256::ZERO),
+            (3, Neutral, c, vault, amt),
+        ];
+        for (idx, (tx, dir, token, cp, amount)) in transfers.into_iter().enumerate() {
+            let loc = (30_000, tx, u64::try_from(idx).unwrap());
+            push_test_erc20_transfer(&mut fp, loc, dir, token, Some(cp), amount);
+        }
+        assert_eq!(
+            select_external_cashflow_indices(&fp),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+
+        // Only the first matching pair in tx 0 and the vault outflow in tx 2
+        // are internal. Identical legs in tx 1 and tx 3 have no evidence.
+        let swap_key = interaction_tx_key(fp.interactions.first().unwrap());
+        let vault_key = interaction_tx_key(fp.interactions.get(5).unwrap());
+        fp.dex_swaps
+            .insert(swap_key, build_edge_case_swaps(a, b, pool, router, amt));
+        fp.protocol_legs
+            .insert(vault_key, build_edge_case_protocol_legs(c, vault, amt));
+
+        let actual = select_external_cashflow_indices(&fp);
+        assert_eq!(
+            actual,
+            reference_naive_select_external_cashflow_indices(&fp)
+        );
+        assert_eq!(actual, [1, 3, 4, 6, 7]);
     }
 
     #[test]

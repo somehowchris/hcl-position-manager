@@ -1108,6 +1108,75 @@ fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput
 }
 
 #[test]
+fn canonical_history_keeps_equal_time_chains_layers_and_ties_in_stable_order() {
+    let mut checkpoints = build_acct003_checkpoints(1_767_225_600, 86_400);
+    let layer = checkpoints
+        .first()
+        .and_then(|cp| cp.position_layers.first())
+        .expect("sample layer")
+        .clone();
+    for (i, cp) in checkpoints.iter_mut().enumerate() {
+        cp.position_layers = (0..64u8)
+            .map(|j| HistoricalPositionCheckpoint {
+                position_id: PositionId::new(format!("p_{}", j % 9)).expect("id"),
+                protocol: format!("source_{i}_{j}"),
+                layer_depth: j % 5,
+                ..layer.clone()
+            })
+            .collect();
+    }
+
+    for timestamps in [[1, 2, 3, 4], [1, 1, 2, 2], [1, 1, 1, 1]] {
+        for (cp, ts) in checkpoints.iter_mut().zip(timestamps) {
+            cp.block_ref.timestamp = ts;
+        }
+        if let Some(first) = checkpoints.first_mut() {
+            first.block_ref.chain = Chain::Optimism;
+        }
+
+        let mut expected = Vec::new();
+        for cp in &checkpoints {
+            let t = cp.block_ref.timestamp;
+            let c = cp.block_ref.chain;
+            expected.push(((t, c, None, None), cp.block_ref.number, None));
+            for l in &cp.position_layers {
+                expected.push((
+                    (t, c, Some(&l.position_id), Some(l.layer_depth)),
+                    cp.block_ref.number,
+                    Some(l.protocol.as_str()),
+                ));
+            }
+        }
+        expected.sort_by_key(|entry| entry.0);
+
+        let export = build_historical_analytics_export(
+            OWNER,
+            AssetId::native(Chain::Base),
+            CostBasisMethod::Fifo,
+            &checkpoints,
+        )
+        .expect("historical export");
+        let observed: Vec<_> = export
+            .series
+            .iter()
+            .map(|r| {
+                (
+                    (
+                        r.timestamp_unix_secs,
+                        r.chain,
+                        r.position_id.as_ref(),
+                        r.layer_depth,
+                    ),
+                    r.block_number,
+                    r.protocol.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(observed, expected);
+    }
+}
+
+#[test]
 fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
     let t0 = 1_767_225_600u64; // 2026-01-01T00:00:00Z
@@ -3262,6 +3331,41 @@ fn lot_ledger_partial_round_trip_relieves_the_reunited_lot_against_its_whole_bas
     }
 }
 
+#[test]
+fn weighted_average_lookup_excludes_rejoined_and_new_units_from_the_previous_spread() {
+    let home = PositionId::new("home").expect("id");
+    let transit = PositionId::new("transit").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    acquire_reward_at(&mut ledger, &home, "x", 10, 10, 10);
+    acquire_reward_at(&mut ledger, &home, "y", 30, 10, 36);
+    let y = ledger.open_lots().last().expect("y").acquisition_seq;
+    acquire_reward_at(&mut ledger, &transit, "other", 40, 6, 41);
+
+    // Moving four units takes 9 basis, leaving 37 over 16 units at home (13 for x, 24 for y).
+    let moved = move_reward(&mut ledger, "out", (&home, &transit), 4, None);
+    let x = moved.consumed_lots.first().expect("slice").acquisition_seq;
+    let before = ledger.open_lot_of(&home, REWARD, x).expect("split x");
+    assert_eq!(before.remaining_cost_base, U256::from(13));
+
+    // The same units return at the transit pool's average, carrying 20 basis.
+    move_reward(&mut ledger, "back", (&transit, &home), 4, None);
+    let rejoined = ledger.open_lot_of(&home, REWARD, x).expect("rejoined x");
+    assert_eq!(rejoined.remaining_quantity, U256::from(10));
+    assert_eq!(rejoined.remaining_cost_base, U256::from(33));
+
+    acquire_reward_at(&mut ledger, &home, "new", 20, 1, 99);
+    let later = ledger.open_lot_of(&home, REWARD, y).expect("y");
+    assert_eq!(later.remaining_cost_base, U256::from(24));
+    assert_eq!(
+        lots_of(&ledger, &home),
+        [
+            ("x".to_owned(), 10, U256::from(10), U256::from(33)),
+            ("new".to_owned(), 20, U256::from(1), U256::from(99)),
+            ("y".to_owned(), 30, U256::from(10), U256::from(24)),
+        ]
+    );
+}
+
 /// Weighted-average relief keeps every lot under its own id, so no synthetic id can collide with
 /// an acquisition (review P2-2).
 #[test]
@@ -5109,8 +5213,20 @@ fn assert_portfolio_basis<'a>(
 }
 
 fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
-    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     let expected_lots = expected.open_lots_sorted();
+    if actual.method() == CostBasisMethod::WeightedAverage {
+        // Give every lot a turn as the first lookup after a change. Listing first or
+        // sharing one clone across lookups would populate the full spread too soon.
+        for lot in &expected_lots {
+            let probe = actual.clone();
+            assert_eq!(
+                probe.open_lot_of(&lot.position_id, lot.asset, lot.acquisition_seq),
+                Some(lot),
+                "{context}: first lookup diverged from eager reference"
+            );
+        }
+    }
+    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     assert_eq!(
         actual_lots, expected_lots,
         "{context}: open_lots() diverged from eager reference"

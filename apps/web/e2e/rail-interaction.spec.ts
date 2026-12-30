@@ -6,16 +6,58 @@ async function keepPlanStationary(page: Page) {
   await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
 }
 
-async function keepPlanStationary(page: Page) {
-  // Keep the plan stationary. Reconnecting the finite fixture stream can refit it mid-gesture.
-  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
-}
-
 async function openRails(page: Page) {
   await installFixtureRoutes(page, { reviewKind: "clean" });
   await page.goto("/rails", { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("heading", { level: 1 })).toContainText(/execution rail map/i);
 }
+
+async function openRefreshingRails(page: Page) {
+  await page.addInitScript(() => {
+    class ReviewStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("refresh-review", () => {
+          this.dispatchEvent(new MessageEvent("review.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: ReviewStream });
+  });
+  await openRails(page);
+  return () => page.evaluate(() => window.dispatchEvent(new Event("refresh-review")));
+}
+
+test("a clock-only refresh keeps the map in place and expires the warm Review Desk", async ({ page }) => {
+  const refresh = await openRefreshingRails(page);
+  await page.getByTestId("rail-reset-view").click();
+  const canvas = page.getByTestId("rail-map-canvas");
+  const selected = canvas.locator('button[aria-pressed="true"]');
+  await selected.press("End");
+  const last = canvas.getByRole("button").last();
+  await expect(last).toBeFocused();
+  await expect(last).toHaveAttribute("aria-pressed", "true");
+
+  const expired = buildReviewLatestFixture("clean");
+  expired.server_unix_secs = Number(expired.server_unix_secs) + 120;
+  let reads = 0;
+  await page.route("**/api/hpm/v1/review/latest", (route) => {
+    reads++;
+    return route.fulfill({ json: expired });
+  });
+  const loaded = page.waitForEvent("requestfinished", (req) => req.url().endsWith("/v1/review/latest"));
+  await refresh();
+  await loaded;
+  await expect(last).toBeFocused();
+  await expect(selected).toBeFocused();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/"]').first().click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  expect(reads).toBe(1);
+});
 
 test("keyboard navigation reveals a clipped step without turning wheel scroll into zoom", async ({ page }) => {
   await keepPlanStationary(page);
@@ -55,9 +97,8 @@ test("keyboard navigation reveals a clipped step without turning wheel scroll in
   await expect(zoom).toHaveText("200%");
 });
 
-test("a wide map keeps crossing edges, keyboard targets and detail during a drag", async ({ page }) => {
+async function openWideRails(page: Page, count: number) {
   const review = buildReviewLatestFixture("clean");
-  const count = 180;
   const nodes = Array.from({ length: count }, (_, idx) => ({
     idx, chain: "base", kind: "deposit", label: `Deposit ${idx + 1}`,
   }));
@@ -69,7 +110,49 @@ test("a wide map keeps crossing edges, keyboard targets and detail during a drag
   await installFixtureRoutes(page);
   await page.route("**/api/hpm/v1/review/latest", (route) => route.fulfill({ json: review }));
   await page.goto("/rails", { waitUntil: "domcontentloaded" });
+}
 
+test("a keyboard reveal before measurement survives the first fit", async ({ page }) => {
+  await page.addInitScript(() => {
+    const pending: (() => void)[] = [];
+    let hold = true;
+    window.addEventListener("measure-rails", () => {
+      hold = false;
+      for (const deliver of pending) deliver();
+    }, { once: true });
+    window.ResizeObserver = class extends ResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        super((entries, observer) => {
+          if (hold && entries.some((entry) => entry.target.matches(".rail-stage"))) {
+            pending.push(() => callback(entries, observer));
+          } else {
+            callback(entries, observer);
+          }
+        });
+      }
+    };
+  });
+  await openWideRails(page, 180);
+  const canvas = page.getByTestId("rail-map-canvas");
+  const buttons = canvas.getByRole("button");
+  await expect(buttons.first()).toHaveAttribute("data-tier", "full");
+  await expect(buttons.last()).toHaveAccessibleName(/Step 180 of 180, Deposit 180/);
+  await expect(canvas.locator('g[data-kind="data"]').first()).toBeInViewport();
+  await buttons.first().press("End");
+  await expect(buttons.last()).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("measure-rails")));
+  await expect(buttons.nth(178)).toHaveAttribute("data-tier", "full");
+  await expect(buttons.last()).toBeInViewport();
+  await expect(buttons.last()).toBeFocused();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+  await page.getByTestId("rail-fit-bounds").click();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("45%");
+  await expect(buttons.nth(90)).toBeInViewport();
+});
+
+test("a wide map keeps crossing edges, keyboard targets and detail during a drag", async ({ page }) => {
+  const count = 180;
+  await openWideRails(page, count);
   const canvas = page.getByTestId("rail-map-canvas");
   const buttons = canvas.getByRole("button");
   const zoom = page.getByTestId("rail-zoom-readout");
@@ -240,6 +323,37 @@ test("bundle labels restore position and visibility when panning back after a mi
 
 test.describe("touch Rails", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("Steps follows same-plan changes, demo transitions and revoked access", async ({ page }) => {
+    const refresh = await openRefreshingRails(page);
+    const grid = page.getByRole("grid", { name: /execution steps/i });
+    const selected = grid.locator('button[tabindex="0"]');
+    await selected.press("ArrowDown");
+    await expect(selected).toContainText("Claim AERO");
+    const review = buildReviewLatestFixture("clean");
+    const plan = review.plan as { dag: { nodes: { label: string }[] } };
+    plan.dag.nodes[3]!.label = "Updated claim";
+    await page.route("**/api/hpm/v1/review/latest", (route) => route.fulfill({ json: review }));
+    await refresh();
+    await expect(page.locator("#rail-selected-step")).toContainText("Updated claim");
+    await expect(selected).toBeFocused();
+    await expect(selected).toHaveAttribute("aria-pressed", "true");
+
+    review.source = "demo";
+    await refresh();
+    await expect(page.getByTestId("demo-mode-banner")).toBeVisible();
+    review.source = "live";
+    await refresh();
+    await expect(page.getByTestId("demo-mode-banner")).toHaveCount(0);
+    await expect(selected).toBeFocused();
+    await page.route("**/api/hpm/v1/review/latest", (route) =>
+      route.fulfill({ status: 403, json: { title: "Review access denied" } }), { times: 1 });
+    await refresh();
+    await expect(page.getByTestId("backend-offline-state")).toContainText("Review access denied");
+    await expect(grid).toHaveCount(0);
+    await page.getByTestId("retry-backend-btn").click();
+    await expect(grid).toContainText("Updated claim");
+  });
 
   test("Steps keeps one keyboard target and updates unselected rows when the schedule changes", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });

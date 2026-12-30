@@ -3445,6 +3445,8 @@ async fn wide_range_adaptive_logs_fanned_out_concurrently_preserves_block_order(
 #[tokio::test(start_paused = true)]
 async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
     let chain = Chain::Optimism;
+    let emitter = Address::repeat_byte(1);
+    let topic = B256::repeat_byte(2);
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed_spans = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
 
@@ -3457,6 +3459,11 @@ async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
             async move {
                 assert_eq!(method, "eth_getLogs");
                 let filter = params.first().unwrap();
+                assert_eq!(filter.get("address"), Some(&json!(emitter)));
+                assert_eq!(
+                    filter.get("topics"),
+                    Some(&json!([topic, null, null, topic]))
+                );
                 let from = parse_hex_u64(filter.get("fromBlock").and_then(Value::as_str).unwrap())
                     .unwrap();
                 let to =
@@ -3483,6 +3490,13 @@ async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
 
     let client = test_client(chain, url).unwrap();
     let mut req = LogScanRequest::new(chain, 1000, 1099);
+    req.addresses = vec![emitter, emitter];
+    req.topics = [
+        Some(vec![topic, topic]),
+        None,
+        Some(vec![]),
+        Some(vec![topic]),
+    ];
     req.initial_chunk_size = 100;
     let logs = client.get_logs_adaptive(&req).await.unwrap();
     assert_eq!(logs.len(), 0);
@@ -3548,6 +3562,12 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
                     return;
                 };
                 posts.fetch_add(1, Ordering::SeqCst);
+
+                if req.as_array().is_some_and(|items| items.len() > 50) {
+                    let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 15\r\nConnection: close\r\n\r\nbatch too large";
+                    let _ = stream.write_all(response).await;
+                    return;
+                }
 
                 let mk_receipt = |h: B256, blk_h: B256, blk_n: u64, status: &str| {
                     json!({
@@ -3716,6 +3736,37 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
     assert!(!rev_rec.receipt.status());
     assert_eq!(rev_rec.header.block_number, second_blk_num);
     assert!(batch.get(&tx_pending).unwrap().is_none());
+
+    // An oversized array retries in two smaller POSTs and still checks both blocks.
+    let mut large = vec![tx_ok, tx_rev, tx_pending, tx_ok];
+    large.extend((0x80..0xc6).map(B256::repeat_byte));
+    http_posts.store(0, Ordering::SeqCst);
+    let split = client
+        .get_receipts_canonical_batch(chain, &large)
+        .await
+        .unwrap();
+    assert_eq!(http_posts.load(Ordering::SeqCst), 4);
+    assert_eq!(split.len(), 73);
+    for hash in [tx_ok, tx_rev] {
+        let found = split.get(&hash).unwrap().as_ref().unwrap();
+        let expected = batch.get(&hash).unwrap().as_ref().unwrap();
+        assert_eq!(found.header, expected.header);
+        assert_eq!(found.receipt, expected.receipt);
+    }
+    assert!(split.get(&tx_pending).unwrap().is_none());
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    reorg_blk_b.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    reorg_blk_b.store(false, Ordering::SeqCst);
+    large.push(tx_bad_hash);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
 
     // 4. Mismatched transaction_hash and mismatched block_number fail closed with InvalidReceipt.
     assert!(matches!(
@@ -4024,6 +4075,42 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
 
     Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1"))
         .map_err(|e| format!("url parse failed: {e}"))
+}
+
+#[tokio::test]
+async fn nonce_http_413_splits_once_without_disabling_smaller_batches() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // Both halves fit, one half fits, neither fits, then a normal smaller batch.
+    for (len, limit, posts) in [(100, 50, 3), (99, 49, 53), (4, 1, 7), (48, 50, 1)] {
+        state.reset_counters();
+        state.max_batch_items.store(limit, Ordering::SeqCst);
+        let addresses: Vec<_> = (1..=len).map(numbered_address).collect();
+        let got = client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), addresses.len());
+        assert!(addresses.iter().all(|addr| got.get(addr) == Some(&42)));
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), addresses.len());
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let addresses: Vec<_> = (1..=100).map(numbered_address).collect();
+    assert!(matches!(
+        client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
 }
 
 #[tokio::test]
@@ -4683,7 +4770,7 @@ enum FaultScript {
 // tested without depending on how quickly the loopback server responds.
 struct CodeReplyGate {
     hold_first: Option<Address>,
-    reorg_status: Option<u16>,
+    batch_reply: Option<(u16, &'static str)>,
     drop_once: AtomicBool,
     arrived: Semaphore,
     resume: Semaphore,
@@ -4714,8 +4801,18 @@ impl CodeReplyGate {
         self.arrived.add_permits(1);
         let _permit = self.resume.acquire().await;
         self.active.fetch_sub(1, Ordering::SeqCst);
-        if let Some(status) = self.reorg_status {
-            let body = "batch rejected: block is not canonical";
+        if let Some((status, body)) = self.batch_reply
+            && req.is_array()
+        {
+            let body = body
+                .replace(
+                    "FIRST",
+                    &first.get("id").unwrap_or(&Value::Null).to_string(),
+                )
+                .replace(
+                    "SECOND",
+                    &req.pointer("/1/id").unwrap_or(&Value::Null).to_string(),
+                );
             let reply = format!(
                 "HTTP/1.1 {status} Rejected\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -4739,6 +4836,7 @@ struct BatchFaultServerState {
     code_gate: Option<CodeReplyGate>,
     header_items: AtomicUsize,
     code_errors: BTreeMap<Address, &'static str>,
+    code_errors_in_batches_only: bool,
     reorg_code_addr: Address,
     missing_block: u64,
     mismatch_block: u64,
@@ -4762,6 +4860,7 @@ impl BatchFaultServerState {
             code_gate: None,
             header_items: AtomicUsize::new(0),
             code_errors: BTreeMap::new(),
+            code_errors_in_batches_only: false,
             reorg_code_addr: Address::repeat_byte(0xfb),
             missing_block: u64::MAX,
             mismatch_block: u64::MAX,
@@ -4777,7 +4876,7 @@ impl BatchFaultServerState {
             max_batch_items: AtomicUsize::new(cap),
             code_gate: Some(CodeReplyGate {
                 hold_first: None,
-                reorg_status: None,
+                batch_reply: None,
                 drop_once: AtomicBool::new(false),
                 arrived: Semaphore::new(0),
                 resume: Semaphore::new(0),
@@ -4882,7 +4981,17 @@ impl BatchFaultServerState {
     }
 }
 
-fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value {
+#[derive(Clone, Copy)]
+enum RequestShape {
+    Single,
+    Batch,
+}
+
+fn reply_batch_fault_item(
+    state: &BatchFaultServerState,
+    item: &Value,
+    shape: RequestShape,
+) -> Value {
     let id = item.get("id").cloned().unwrap_or(Value::Null);
     let method = item.get("method").and_then(Value::as_str).unwrap_or("");
     let params = item
@@ -4933,7 +5042,9 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             else {
                 return rpc_error(&id, -32602, "missing address param");
             };
-            if let Some(message) = state.code_errors.get(&addr) {
+            if (matches!(shape, RequestShape::Batch) || !state.code_errors_in_batches_only)
+                && let Some(message) = state.code_errors.get(&addr)
+            {
                 return rpc_error(&id, -32000, message);
             }
             if addr == state.reorg_code_addr {
@@ -5063,7 +5174,7 @@ async fn handle_batch_fault_connection(
         }
         let req = state.reply_order(req);
         let resp_json = req.as_array().map_or_else(
-            || reply_batch_fault_item(&state, &req),
+            || reply_batch_fault_item(&state, &req, RequestShape::Single),
             |arr| {
                 if state.batch_supported.load(Ordering::SeqCst) {
                     Value::Array(
@@ -5074,7 +5185,7 @@ async fn handle_batch_fault_connection(
                                 match (state.prefetch_item_limit, index) {
                                     (Some(_), 1) => rpc_error(id, -32000, "header not found"),
                                     (Some((code, message)), 2) => rpc_error(id, code, message),
-                                    _ => reply_batch_fault_item(&state, item),
+                                    _ => reply_batch_fault_item(&state, item, RequestShape::Batch),
                                 }
                             })
                             .collect(),
@@ -5109,6 +5220,42 @@ async fn spawn_batch_fault_server(
         chain.chain_id().0
     ))
     .map_err(|err| err.to_string())
+}
+
+#[tokio::test]
+async fn speculative_header_http_413_retries_only_oversized_chunks_once() {
+    let chain = Chain::EthereumMainnet;
+    // The final short chunk fits already. A 63-item limit rejects all four
+    // smaller arrays too, leaving only the first 256 heights to fetch singly.
+    for (cap, posts) in [(256, 2), (64, 6), (63, 262)] {
+        let state = Arc::new(BatchFaultServerState {
+            missing_block: 100,
+            ..BatchFaultServerState::new()
+        });
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let headers = client
+            .fetch_headers_by_range_batch(chain, 1..=270)
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 269);
+        assert!(!headers.contains_key(&100));
+        for (number, header) in headers {
+            assert_eq!(header.block_number, number);
+            assert_eq!(header.block_hash, hash_for_block(number));
+        }
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 270);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        client
+            .fetch_headers_by_range_batch(chain, 1..=8)
+            .await
+            .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+    }
 }
 
 #[tokio::test]
@@ -5311,22 +5458,377 @@ async fn get_codes_pinned_batch_split_propagates_errors_and_purges_successes_on_
 }
 
 #[tokio::test]
+async fn get_codes_pinned_batch_nested_limit_does_not_retry_a_terminal_item() {
+    let chain = Chain::EthereumMainnet;
+    let addresses: Vec<_> = (1..=8).map(numbered_address).collect();
+    for (hint, terminal) in [
+        ("payload too large", "execution reverted"),
+        ("batch requests are not supported", "execution reverted"),
+        ("payload too large", "execution reverted: batch denied"),
+        ("batch unsupported", "execution reverted: payload too large"),
+        ("payload too large", "forbidden: batch rejected"),
+        ("payload too large", "missing trie node in batch"),
+        ("payload too large", "unsupported block parameter in batch"),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(2),
+            // A retry as singles would succeed and mask the original error.
+            code_errors_in_batches_only: true,
+            code_errors: BTreeMap::from([
+                (numbered_address(7), hint),
+                (numbered_address(8), terminal),
+            ]),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        state.reset_counters();
+
+        let err = client
+            .get_codes_pinned_batch(&header, &addresses, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RpcError::RpcCallFailed { detail, .. } if detail.contains(terminal)),
+            "{hint} hid {err:?}"
+        );
+        // One canonical check, three HTTP 413s and four two-address replies.
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 8);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), 8);
+        assert!(client.is_json_rpc_batch_supported(chain));
+
+        // The first three children stay cached. Both failed flights can be claimed again.
+        for idx in 1..=8 {
+            let [hi, lo] = u16::to_be_bytes(idx);
+            let bytes = client
+                .get_code_pinned_assumed_canonical(&header, numbered_address(idx))
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), &[0x60, 0x80, hi, lo]);
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 10);
+    }
+}
+
+// Script the final pair after three successful leaves. The mock still answers
+// singles normally, so an incorrect replay would turn a hard error into success.
+async fn scripted_code_pair(
+    status: u16,
+    body: &'static str,
+) -> Result<(Arc<BatchFaultServerState>, ErpcClient, SnapshotHeader), String> {
+    let chain = Chain::EthereumMainnet;
+    let mut state = BatchFaultServerState::gated_code(2);
+    let gate = state.code_gate.as_mut().ok_or("missing code gate")?;
+    gate.hold_first = Some(numbered_address(7));
+    gate.batch_reply = Some((status, body));
+    gate.resume.add_permits(1);
+    let state = Arc::new(state);
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state)).await?;
+    let client = test_client(chain, url).map_err(|err| err.to_string())?;
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .map_err(|err| err.to_string())?;
+    state.reset_counters();
+    Ok((state, client, header))
+}
+
+// HTTP status, gateway body and expected diagnostic for the final pair.
+const CODE_BATCH_FAILURES: &[(u16, &str, &str)] = &[
+    (
+        400,
+        "unsupported batch parameter",
+        "unsupported batch parameter",
+    ),
+    (
+        400,
+        "unsupported batch method eth_getCode",
+        "unsupported batch method",
+    ),
+    (
+        400,
+        "batch is not supported for this block parameter",
+        "block parameter",
+    ),
+    (
+        200,
+        r#"{"id":null,"error":{"code":-32602,"message":"unsupported batch parameter: invalid block parameter"}}"#,
+        "invalid block parameter",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32600,"message":"Batch requests are disabled"}},{"id":SECOND,"error":{"code":3,"message":"execution reverted"}}]"#,
+        "execution reverted",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32600,"message":"Batch requests are disabled"}},{"id":SECOND,"error":{"code":-32000,"message":"block is not canonical"}}]"#,
+        "reorg",
+    ),
+    (400, "execution reverted", "execution reverted"),
+    (413, "execution reverted", "execution reverted"),
+    (
+        503,
+        "execution Reverted: batch too large",
+        "execution Reverted",
+    ),
+    (401, "batch rejected", "401"),
+    (403, "batch rejected", "403"),
+    (413, "execution reverted: block is not canonical", "reorg"),
+    (
+        200,
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":3,"message":"execution reverted"}}"#,
+        "execution reverted",
+    ),
+    (
+        200,
+        r#"[{"jsonrpc":"2.0","id":999,"error":{"code":3,"message":"execution reverted"}},{"jsonrpc":"2.0","id":FIRST,"error":{"code":-32005,"message":"batch too large"}}]"#,
+        "execution reverted",
+    ),
+    (
+        413,
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"block is not canonical"}}"#,
+        "reorg",
+    ),
+    (
+        200,
+        r#"[{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"block is not canonical"}},{"jsonrpc":"2.0","id":FIRST,"error":{"code":3,"message":"execution reverted"}}]"#,
+        "reorg",
+    ),
+    (
+        200,
+        r#"[{"jsonrpc":"2.0","id":null,"error":{"code":3,"message":"execution reverted"}},{"jsonrpc":"2.0","id":FIRST,"error":{"code":-32000,"message":"block is not canonical"}}]"#,
+        "reorg",
+    ),
+    (400, "batch failed: state unavailable", "state unavailable"),
+    (
+        403,
+        r#"{"id":null,"error":{"code":-32600,"message":"access denied"}}"#,
+        "access denied",
+    ),
+    (
+        200,
+        r#"[{"id":SECOND,"error":{"code":-32602,"message":"invalid block parameter"}},{"id":FIRST,"error":{"code":-32005,"message":"batch too large"}}]"#,
+        "invalid block parameter",
+    ),
+    (
+        200,
+        r#"[{"id":SECOND,"error":{"code":-32000,"message":"later failure"}},{"id":null,"error":{"code":3,"message":"request failure"}},{"id":FIRST,"error":{"code":-32000,"message":"first failure"}}]"#,
+        "first failure",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"error":{"code":-32005,"message":"batch too large"}},{"error":{"code":3,"message":"batch denied"}}]"#,
+        "batch denied",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"result":"0xab"},{"id":SECOND,"result":"0xcd"},{"id":FIRST,"error":{"code":-32000,"message":"block is not canonical"}}]"#,
+        "reorg",
+    ),
+    (
+        200,
+        r#"[{"id":FIRST,"result":"0xab"},{"id":FIRST,"result":"0xcd"}]"#,
+        "duplicate",
+    ),
+    (
+        200,
+        r#"[{"id":"FIRST","result":"0xab"},{"id":SECOND,"result":"0xcd"}]"#,
+        "unexpected",
+    ),
+    (
+        200,
+        r#"{"id":null,"error":{"code":-32005,"message":"state unavailable"}}"#,
+        "state unavailable",
+    ),
+];
+
+#[tokio::test]
+async fn get_codes_pinned_batch_rejects_terminal_gateway_errors_before_fallback() {
+    let chain = Chain::EthereumMainnet;
+    let addresses: Vec<_> = (1..=8).map(numbered_address).collect();
+    for &(status, body, expected) in CODE_BATCH_FAILURES {
+        let (state, client, header) = scripted_code_pair(status, body).await.unwrap();
+        let err = client
+            .get_codes_pinned_batch(&header, &addresses, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 8);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        let reorg = expected == "reorg";
+        if reorg {
+            assert!(
+                matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+            );
+        } else {
+            assert!(
+                matches!(&err, RpcError::RpcCallFailed { detail, .. } if detail.contains(expected)),
+                "{err:?}"
+            );
+        }
+        for address in &addresses {
+            client
+                .get_code_pinned_assumed_canonical(&header, *address)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            state.http_posts.load(Ordering::SeqCst),
+            if reorg { 16 } else { 10 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_recovers_explicit_array_rejections_after_split() {
+    let addresses: Vec<_> = (1..=8).map(numbered_address).collect();
+    for (status, body) in [
+        (400, "batch requests are disabled"),
+        (400, "JSON-RPC batching is disabled"),
+        (400, "batching not supported"),
+        (400, "batch is not supported"),
+        (400, "batch requests not allowed"),
+        (400, "batches are not supported"),
+        (400, "unsupported batch"),
+        (400, "unsupported batch requests"),
+        (
+            200,
+            r#"{"id":null,"error":{"code":-32600,"message":"Batch requests are disabled."}}"#,
+        ),
+    ] {
+        let (state, client, header) = scripted_code_pair(status, body).await.unwrap();
+        let codes = client
+            .get_codes_pinned_batch(&header, &addresses, 1)
+            .await
+            .unwrap();
+        assert_eq!(codes.len(), 8);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 10, "{body}");
+        assert!(!client.is_json_rpc_batch_supported(header.chain));
+        for index in 1_u16..=8 {
+            let [hi, lo] = index.to_be_bytes();
+            let code = codes.get(&numbered_address(index)).unwrap();
+            assert_eq!(code.as_ref(), &[0x60, 0x80, hi, lo]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_matches_exact_ids_and_retries_only_missing_bytes() {
+    let addresses: Vec<_> = (1..=8).rev().map(numbered_address).collect();
+    for (body, retries, supported) in [
+        (
+            r#"[{"id":SECOND,"result":"0xcc"},{"id":FIRST,"result":"0xbb"}]"#,
+            0,
+            true,
+        ),
+        (r#"[{"id":SECOND,"result":"0xcc"}]"#, 1, true),
+        (
+            r#"[{"id":SECOND,"result":"0xcc"},{"id":FIRST,"error":{"code":429,"message":"rate limit"}}]"#,
+            1,
+            true,
+        ),
+        (
+            r#"{"id":null,"error":{"code":-32005,"message":"batch too large"}}"#,
+            2,
+            true,
+        ),
+        (
+            r#"{"id":null,"error":{"code":-32600,"message":"batch unsupported"}}"#,
+            2,
+            false,
+        ),
+        (
+            r#"{"id":null,"error":{"code":-32601,"message":"method not found"}}"#,
+            2,
+            false,
+        ),
+    ] {
+        let (state, client, header) = scripted_code_pair(200, body).await.unwrap();
+        let codes = client
+            .get_codes_pinned_batch(&header, &addresses, 1)
+            .await
+            .unwrap();
+        assert_eq!(codes.len(), 8);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 8 + retries);
+        assert_eq!(client.is_json_rpc_batch_supported(header.chain), supported);
+        let first: &[u8] = if retries == 0 {
+            &[0xbb]
+        } else {
+            &[0x60, 0x80, 0, 7]
+        };
+        let second: &[u8] = if retries < 2 {
+            &[0xcc]
+        } else {
+            &[0x60, 0x80, 0, 8]
+        };
+        assert_eq!(codes.get(&numbered_address(7)).unwrap().as_ref(), first);
+        assert_eq!(codes.get(&numbered_address(8)).unwrap().as_ref(), second);
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_recovers_only_unresolved_items_after_a_hint() {
+    let chain = Chain::EthereumMainnet;
+    let [first, second, third] = [1, 2, 3].map(numbered_address);
+    for (hint, supported) in [("payload too large", true), ("batch unsupported", false)] {
+        let state = Arc::new(BatchFaultServerState {
+            code_errors_in_batches_only: true,
+            code_errors: BTreeMap::from([(first, hint)]),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        state.reset_counters();
+        let codes = client
+            .get_codes_pinned_batch(&header, &[third, second, first], 1)
+            .await
+            .unwrap();
+        assert_eq!(codes.len(), 3);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 3);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), 4);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), supported);
+    }
+}
+
+#[tokio::test]
 async fn get_codes_pinned_batch_split_prefers_reorg_then_address_order_over_arrival() {
     let chain = Chain::EthereumMainnet;
     let [first, left, right, last] = [1, 2, 3, 4].map(numbered_address);
-    for (late_error, reorg_status) in [
-        (Some("block is not canonical"), None),
-        (Some("left failed"), None),
-        (None, None),
-        (None, Some(400)),
-        (None, Some(413)),
-        (None, Some(503)),
+    for (first_error, late_error, reorg_status) in [
+        (None, Some("block is not canonical"), None),
+        (None, Some("left failed"), None),
+        (Some("payload too large"), Some("left failed"), None),
+        (
+            Some("batch unsupported"),
+            Some("block is not canonical"),
+            None,
+        ),
+        (None, None, None),
+        (None, None, Some(400)),
+        (None, None, Some(413)),
+        (None, None, Some(503)),
     ] {
         let mut state = BatchFaultServerState::gated_code(2);
         let gate = state.code_gate.as_mut().unwrap();
         gate.hold_first = Some(first);
-        gate.reorg_status = reorg_status;
+        gate.batch_reply =
+            reorg_status.map(|status| (status, "batch rejected: block is not canonical"));
         state.code_errors.insert(last, "right failed");
+        if let Some(message) = first_error {
+            state.code_errors.insert(first, message);
+        }
         if let Some(message) = late_error {
             state.code_errors.insert(left, message);
         }

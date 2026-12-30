@@ -319,7 +319,14 @@ impl PrefetchCollector {
 
         for tx in &bundle.transactions {
             self.plan.accounts.insert(tx.to);
-            if !tx.data.is_empty() {
+            // Empty calldata can still execute a contract's receive or fallback function.
+            // Limit the extra advisory probes to targets with a nonempty runtime pin.
+            if !tx.data.is_empty()
+                || bundle
+                    .verified_codehashes
+                    .get(&tx.to)
+                    .is_some_and(|&hash| !hpm_registry::is_empty_or_zero_codehash(hash))
+            {
                 self.push_probe(
                     Some(bundle.sender),
                     tx.to,

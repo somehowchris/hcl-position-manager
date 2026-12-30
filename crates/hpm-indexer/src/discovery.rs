@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
@@ -96,6 +97,12 @@ pub struct DiscoveredInteraction {
     pub amount: U256,
     /// Optional ERC-721 token ID (for CLMM NFPM `Transfer` events).
     pub token_id: Option<U256>,
+}
+
+impl DiscoveredInteraction {
+    fn is_contract_touch(&self) -> bool {
+        self.token_id.is_none() && !is_dex_swap_event_name(self.event_name)
+    }
 }
 
 /// Classification of a reconstructed wallet position.
@@ -444,6 +451,8 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) interactions: Vec<DiscoveredInteraction>,
     /// Contracts touched by wallet logs mapped to `(protocol, first_block, last_block)`.
     pub(crate) touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)>,
+    /// Exact number of eligible emitters, when established by the log scan.
+    pub(crate) checkpoint_contract_count: Option<usize>,
     /// ERC-721 NFT positions `(nfpm_address, token_id) -> currently_held_by_owner`.
     pub(crate) nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)>,
     /// Chronological ERC-721 transfer ledger enabling causal point-in-time slicing at any block.
@@ -457,60 +466,252 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) dex_swaps: BTreeMap<TxLogKey, Vec<DexSwapEvidence>>,
 }
 
+/// The cursor and its backwards-query fallback must see the same history window.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointLedger<'a> {
+    pub(crate) interactions: &'a [DiscoveredInteraction],
+    transfers: &'a [NftTransferRecord],
+    checkpoint_contract_count: Option<usize>,
+}
+
+impl<'a> CheckpointLedger<'a> {
+    fn ordered(self) -> bool {
+        self.interactions.is_sorted_by_key(|i| i.block_number)
+            && self.transfers.is_sorted_by_key(|ev| ev.block_number)
+    }
+
+    /// Only for the ordered report returned by `split_for_history`.
+    pub(crate) fn window(self, from: u64, to: u64) -> Self {
+        fn cut<T>(rows: &[T], from: u64, to: u64, block: impl Fn(&T) -> u64) -> &[T] {
+            let start = rows.partition_point(|row| block(row) < from);
+            let end = rows.partition_point(|row| block(row) <= to);
+            rows.get(start..end).unwrap_or_default()
+        }
+        let interactions = cut(self.interactions, from, to, |i| i.block_number);
+        let transfers = cut(self.transfers, from, to, |ev| ev.block_number);
+        let mut ledger = Self {
+            interactions,
+            transfers,
+            ..self
+        };
+        if interactions.len() != self.interactions.len() {
+            ledger.checkpoint_contract_count = Some(ledger.at_block(to).touched_contracts.len());
+        }
+        ledger
+    }
+
+    pub(crate) fn checkpoint_footprints(self) -> CheckpointFootprints<'a> {
+        CheckpointFootprints {
+            source: self,
+            ordered: self.ordered(),
+            interactions: self.interactions,
+            transfers: self.transfers,
+            through: 0,
+            current: Arc::default(),
+        }
+    }
+
+    fn at_block(self, max_block: u64) -> WalletLogFootprint {
+        let mut result = WalletLogFootprint::default();
+        for inter in self.interactions {
+            if inter.block_number <= max_block && inter.is_contract_touch() {
+                result.observe_contract(inter);
+            }
+        }
+        for ev in self.transfers {
+            if ev.block_number <= max_block {
+                result.observe_transfer(ev);
+            }
+        }
+        result
+    }
+}
+
+/// One history attempt's causal probe maps. Both ledgers keep their original order
+/// within a block, so the last NFT transfer determines ownership at that height.
+pub(crate) struct CheckpointFootprints<'a> {
+    source: CheckpointLedger<'a>,
+    ordered: bool,
+    interactions: &'a [DiscoveredInteraction],
+    transfers: &'a [NftTransferRecord],
+    through: u64,
+    current: Arc<WalletLogFootprint>,
+}
+
+/// Consume a prefix without storing a peeked element in the checkpoint cursor.
+fn take_if<'a, T>(remaining: &mut &'a [T], accepts: impl FnOnce(&T) -> bool) -> Option<&'a T> {
+    let (first, rest) = remaining.split_first()?;
+    if !accepts(first) {
+        return None;
+    }
+    *remaining = rest;
+    Some(first)
+}
+
+impl CheckpointFootprints<'_> {
+    /// Copy the two unconsumed slices and share the current maps until a write.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            current: Arc::clone(&self.current),
+            ..*self
+        }
+    }
+
+    /// The footprint fingerprint depends only on contract membership and NFT
+    /// ownership. After all emitters appear, keep repeat touches pending for
+    /// future probes and continue advancing the NFT transfer ledger.
+    pub(crate) fn for_fingerprint(&mut self, block: u64) -> Arc<WalletLogFootprint> {
+        let complete =
+            self.source.checkpoint_contract_count == Some(self.current.touched_contracts.len());
+        self.advance(block, (!complete).then_some(block))
+    }
+
+    pub(crate) fn at_block(&mut self, block: u64) -> Arc<WalletLogFootprint> {
+        self.advance(block, Some(block))
+    }
+
+    fn advance(&mut self, block: u64, contract_limit: Option<u64>) -> Arc<WalletLogFootprint> {
+        // Keep the forward cursor intact for subsequent checkpoints. A prefix is
+        // only causal for ordered ledgers and cannot answer an earlier query.
+        if !self.ordered || block < self.through {
+            return Arc::new(self.source.at_block(block));
+        }
+
+        // Only fork a queued snapshot if probe evidence changes. A new last-seen
+        // height matters even when the cache fingerprint stays the same.
+        let mut touches = std::iter::from_fn(|| {
+            let limit = contract_limit?;
+            take_if(&mut self.interactions, |i| i.block_number <= limit)
+        })
+        .filter(|i| i.is_contract_touch())
+        .peekable();
+        let mut transfers =
+            std::iter::from_fn(|| take_if(&mut self.transfers, |ev| ev.block_number <= block))
+                .peekable();
+        if touches.peek().is_some() || transfers.peek().is_some() {
+            let current = Arc::make_mut(&mut self.current);
+            for inter in touches {
+                current.observe_contract(inter);
+            }
+            for ev in transfers {
+                current.observe_transfer(ev);
+            }
+        }
+        self.through = block;
+        Arc::clone(&self.current)
+    }
+}
+
+/// A narrow history slice can otherwise retain the entire shared scan's
+/// allocation across RPC awaits. Bound any reallocation copy by the rows removed.
+fn retain_ledger_rows<T>(rows: &mut Vec<T>, keep: impl FnMut(&T) -> bool) {
+    let original = rows.len();
+    rows.retain(keep);
+    if rows.len() <= original / 2 {
+        rows.shrink_to_fit();
+    }
+}
+
 impl WalletLogFootprint {
+    /// After cashflow classification history needs only the two ordered ledgers.
+    /// Release the full-range maps before building the first checkpoint.
+    pub(crate) fn into_checkpoint_ledger(self) -> Self {
+        Self {
+            interactions: self.interactions,
+            nft_transfers: self.nft_transfers,
+            checkpoint_contract_count: self.checkpoint_contract_count,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn checkpoint_ledger(&self) -> CheckpointLedger<'_> {
+        CheckpointLedger {
+            interactions: &self.interactions,
+            transfers: &self.nft_transfers,
+            checkpoint_contract_count: self.checkpoint_contract_count,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_footprints(&self) -> CheckpointFootprints<'_> {
+        self.checkpoint_ledger().checkpoint_footprints()
+    }
+
+    /// A discovery report covering the union can own both ledgers while history
+    /// reads a subrange. Keep cashflow evidence on the history side. Its keys
+    /// include the block, so rows outside that subrange cannot match.
+    pub(crate) fn split_for_history(
+        &mut self,
+        discovery: std::ops::RangeInclusive<u64>,
+        history: std::ops::RangeInclusive<u64>,
+    ) -> (Self, bool) {
+        let covers = discovery.contains(history.start()) && discovery.contains(history.end());
+        if covers
+            && self.checkpoint_ledger().ordered()
+            && self
+                .interactions
+                .first()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .interactions
+                .last()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .nft_transfers
+                .first()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .nft_transfers
+                .last()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+        {
+            let mut report = self.at_block(*discovery.end());
+            report.interactions = std::mem::take(&mut self.interactions);
+            report.nft_transfers = std::mem::take(&mut self.nft_transfers);
+            report.checkpoint_contract_count = Some(report.touched_contracts.len());
+            return (report, true);
+        }
+        let report = self.for_discovery_range(*discovery.start(), *discovery.end());
+        if discovery.start() < history.start() || discovery.end() > history.end() {
+            self.retain_block_range(*history.start(), *history.end());
+        }
+        (report, false)
+    }
+
+    fn observe_contract(&mut self, inter: &DiscoveredInteraction) {
+        self.touched_contracts
+            .entry(inter.emitter)
+            .and_modify(|entry| {
+                entry.1 = entry.1.min(inter.block_number);
+                entry.2 = entry.2.max(inter.block_number);
+            })
+            .or_insert((inter.protocol, inter.block_number, inter.block_number));
+    }
+
+    fn observe_transfer(&mut self, ev: &NftTransferRecord) {
+        self.nft_holdings
+            .entry((ev.nfpm, ev.token_id))
+            .and_modify(|entry| {
+                entry.1 = ev.held_after;
+                entry.2 = entry.2.min(ev.block_number);
+                entry.3 = entry.3.max(ev.block_number);
+            })
+            .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+    }
+
     /// Returns a causal point-in-time slice of `touched_contracts` and `nft_holdings` containing
     /// strictly log evidence observed at or before `max_block`.
     pub(crate) fn at_block(&self, max_block: u64) -> Self {
-        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
-        for inter in &self.interactions {
-            if inter.block_number > max_block
-                || inter.token_id.is_some()
-                || is_dex_swap_event_name(inter.event_name)
-            {
-                continue;
-            }
-            touched_contracts
-                .entry(inter.emitter)
-                .and_modify(|entry| {
-                    entry.1 = entry.1.min(inter.block_number);
-                    entry.2 = entry.2.max(inter.block_number);
-                })
-                .or_insert((inter.protocol, inter.block_number, inter.block_number));
-        }
-
-        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
-            BTreeMap::new();
-        for ev in &self.nft_transfers {
-            if ev.block_number > max_block {
-                continue;
-            }
-            nft_holdings
-                .entry((ev.nfpm, ev.token_id))
-                .and_modify(|entry| {
-                    entry.1 = ev.held_after;
-                    entry.2 = entry.2.min(ev.block_number);
-                    entry.3 = entry.3.max(ev.block_number);
-                })
-                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
-        }
-
-        Self {
-            interactions: Vec::new(),
-            touched_contracts,
-            nft_holdings,
-            nft_transfers: Vec::new(),
-            erc20_transfer_meta: BTreeMap::new(),
-            protocol_legs: BTreeMap::new(),
-            dex_swaps: BTreeMap::new(),
-        }
+        self.checkpoint_ledger().at_block(max_block)
     }
 
     /// Filters this footprint in place to retain only events observed within the inclusive block
     /// interval `[from_block, to_block]`, rebuilding `touched_contracts` and `nft_holdings`
     /// causally without allocating duplicate map entries.
     pub(crate) fn retain_block_range(&mut self, from_block: u64, to_block: u64) {
-        self.interactions
-            .retain(|inter| inter.block_number >= from_block && inter.block_number <= to_block);
+        retain_ledger_rows(&mut self.interactions, |inter| {
+            inter.block_number >= from_block && inter.block_number <= to_block
+        });
         self.touched_contracts.clear();
         for inter in &self.interactions {
             if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
@@ -525,8 +726,11 @@ impl WalletLogFootprint {
                 .or_insert((inter.protocol, inter.block_number, inter.block_number));
         }
 
-        self.nft_transfers
-            .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
+        self.checkpoint_contract_count = Some(self.touched_contracts.len());
+
+        retain_ledger_rows(&mut self.nft_transfers, |ev| {
+            ev.block_number >= from_block && ev.block_number <= to_block
+        });
         self.nft_holdings.clear();
         for &ev in &self.nft_transfers {
             self.nft_holdings
@@ -600,6 +804,7 @@ impl WalletLogFootprint {
 
         Self {
             interactions,
+            checkpoint_contract_count: Some(touched_contracts.len()),
             touched_contracts,
             nft_holdings,
             nft_transfers,
@@ -767,6 +972,7 @@ pub(crate) async fn scan_wallet_log_footprint(
     }
 
     let mut footprint = WalletLogFootprint::default();
+    let mut contract_index_matches = true;
     let chain_id = spec.chain.chain_id();
 
     for ((blk, tx_idx, log_idx), log) in deduped {
@@ -831,7 +1037,7 @@ pub(crate) async fn scan_wallet_log_footprint(
         // `registry` (preventing arbitrary non-CLMM ERC-721s like ENS/veNFT/spam NFTs from being
         // probed with `UniV3.positions(tokenId)` and poisoning portfolio valuation!). Never insert
         // pure DEX Swap emitters or ERC-721 NFT contracts as fake ERC-20 `touched_contracts`.
-        if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
+        let indexed = if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
             && log.topics().len() == 4
             && let Some(token_id) = interaction.token_id
         {
@@ -856,6 +1062,7 @@ pub(crate) async fn scan_wallet_log_footprint(
                     })
                     .or_insert((protocol, held_now, blk, blk));
             }
+            false
         } else if !is_dex_swap {
             footprint
                 .touched_contracts
@@ -865,9 +1072,18 @@ pub(crate) async fn scan_wallet_log_footprint(
                     entry.2 = entry.2.max(blk);
                 })
                 .or_insert((protocol, blk, blk));
-        }
+            true
+        } else {
+            false
+        };
 
+        // Discovery uses topics, whereas checkpoint slicing uses decoded event
+        // names. A disagreement disables the membership shortcut for this scan.
+        contract_index_matches &= indexed == interaction.is_contract_touch();
         footprint.interactions.push(interaction);
+    }
+    if contract_index_matches {
+        footprint.checkpoint_contract_count = Some(footprint.touched_contracts.len());
     }
 
     // Coalesced compact-span lookup for non-wallet-indexed DEX `Swap` events (e.g. Balancer V2/V3
@@ -2750,15 +2966,20 @@ async fn execute_counterparty_swap_batch(
     chain: Chain,
     span_cap: u64,
     initial: CounterpartySwapBatch,
-) -> Result<Vec<(Option<u64>, Vec<Log>)>, IndexerError> {
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
-    let mut out: Vec<(Option<u64>, Vec<Log>)> = Vec::new();
+    let mut out = Vec::new();
 
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
         match client.get_logs_adaptive(&batch.request).await {
-            Ok(logs) => out.push((single_block, logs)),
+            Ok(logs) => {
+                // Keep only possible matches while other batches are in flight. Deduplicate
+                // later in input order, so completion order never chooses the winning log.
+                append_counterparty_matches(&mut out, logs, single_block, lookups);
+            }
             Err(RpcError::ChunkLimitExhausted { block, detail }) => {
                 let req_addr_count = batch.request.addresses.len();
                 if batch.members.len() <= 1 {
@@ -2839,13 +3060,84 @@ struct MatchedCounterpartyLog {
     log: Log,
 }
 
+fn append_counterparty_matches(
+    out: &mut Vec<MatchedCounterpartyLog>,
+    logs: Vec<Log>,
+    single_block: Option<u64>,
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) {
+    for log in logs {
+        if log.removed {
+            continue;
+        }
+        let Some(log_blk) = log.block_number.or(single_block) else {
+            continue;
+        };
+        let emitter = log.address();
+        let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
+            continue;
+        };
+        let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
+        let tx_idx = log.transaction_index.unwrap_or(0);
+        let tx_key: TxLogKey = if tx_hash == B256::ZERO {
+            (log_blk, B256::ZERO, tx_idx)
+        } else {
+            (log_blk, tx_hash, 0)
+        };
+        if !wanted_txs.contains(&tx_key) {
+            continue;
+        }
+        let log_idx = log.log_index.unwrap_or(0);
+        out.push(MatchedCounterpartyLog {
+            sort_key: (log_blk, emitter, tx_idx, log_idx),
+            tx_key,
+            log,
+        });
+    }
+}
+
 fn collect_counterparty_swap_lookups(
     footprint: &WalletLogFootprint,
+) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
+    // Opposing transfers require at least two interactions in the same block.
+    // The scanner visits blocks in order. Unsorted inputs still take the full path.
+    let logs = &footprint.interactions;
+    if logs
+        .windows(2)
+        .take(16)
+        .filter(|pair| matches!(pair, [a, b] if a.block_number == b.block_number))
+        .count()
+        <= 4
+        && logs.is_sorted_by_key(|inter| inter.block_number)
+    {
+        let blocks = logs.chunk_by(|a, b| a.block_number == b.block_number);
+        return collect_from_transfers(
+            footprint,
+            blocks
+                .filter(|block| {
+                    block.len() > 1
+                        && [InteractionDirection::Inflow, InteractionDirection::Outflow]
+                            .iter()
+                            .all(|dir| {
+                                block.iter().any(|i| {
+                                    i.event_name == "ERC20.Transfer" && i.direction == *dir
+                                })
+                            })
+                })
+                .flatten(),
+        );
+    }
+    collect_from_transfers(footprint, logs)
+}
+
+fn collect_from_transfers<'a>(
+    footprint: &WalletLogFootprint,
+    logs: impl IntoIterator<Item = &'a DiscoveredInteraction>,
 ) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
     // Group non-zero wallet ERC-20 transfers by tx to find opposing-token same-counterparty pairs
     // that do not yet have a wallet-indexed Swap log (e.g. Balancer V2/V3 Vault.Swap).
     let mut tx_pairs: BTreeMap<TxLogKey, TxTransferEndpoints> = BTreeMap::new();
-    for inter in &footprint.interactions {
+    for inter in logs {
         if inter.event_name != "ERC20.Transfer"
             || inter.amount.is_zero()
             || inter.direction == InteractionDirection::Neutral
@@ -2907,46 +3199,19 @@ async fn fetch_corroborating_counterparty_swaps(
         8,
         scan_batches
             .into_iter()
-            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch)),
+            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
     )
     .await?;
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
-    for (single_block, logs) in batch_results.into_iter().flatten() {
-        for log in logs {
-            if log.removed {
-                continue;
-            }
-            let Some(log_blk) = log.block_number.or(single_block) else {
-                continue;
-            };
-            let emitter = log.address();
-            let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
-                continue;
-            };
-            let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
-            let tx_idx = log.transaction_index.unwrap_or(0);
-            let tx_key: TxLogKey = if tx_hash == B256::ZERO {
-                (log_blk, B256::ZERO, tx_idx)
-            } else {
-                (log_blk, tx_hash, 0)
-            };
-            if !wanted_txs.contains(&tx_key) {
-                continue;
-            }
-            if let (Some(ti), Some(li)) = (log.transaction_index, log.log_index)
-                && !seen_log_ids.insert((log_blk, ti, li))
-            {
-                continue;
-            }
-            let log_idx = log.log_index.unwrap_or(0);
-            matched_logs.push(MatchedCounterpartyLog {
-                sort_key: (log_blk, emitter, tx_idx, log_idx),
-                tx_key,
-                log,
-            });
+    for matched in batch_results.into_iter().flatten() {
+        if let (Some(ti), Some(li)) = (matched.log.transaction_index, matched.log.log_index)
+            && !seen_log_ids.insert((matched.tx_key.0, ti, li))
+        {
+            continue;
         }
+        matched_logs.push(matched);
     }
     if matched_logs.is_empty() {
         return Ok(());
@@ -4290,6 +4555,54 @@ mod tests {
             });
             assert_eq!(actual, expected, "transfer count {n}");
         }
+    }
+
+    #[test]
+    fn sparse_counterparty_lookups_preserve_hashless_pairs_in_unordered_logs() {
+        use InteractionDirection::{Inflow, Outflow};
+
+        let cp = Address::repeat_byte(1);
+        let a = Address::repeat_byte(2);
+        let b = Address::repeat_byte(3);
+        let mut footprint = WalletLogFootprint::default();
+        let singletons = (1..=18).map(|block| (block, 7, 0, Outflow, a));
+        for (block_number, tx_index, log_index, direction, asset) in singletons.chain([
+            (19, 7, 0, Outflow, a),
+            (19, 7, 1, Inflow, b),
+            (20, 7, 0, Outflow, a),
+            (20, 8, 1, Inflow, b), // Different transactions.
+            (21, 7, 0, Outflow, a),
+            (21, 7, 1, Inflow, a), // Same asset.
+            (22, 7, 0, Inflow, a),
+            (22, 7, 1, Inflow, b), // Same direction.
+        ]) {
+            footprint.interactions.push(DiscoveredInteraction {
+                block_number,
+                tx_hash: B256::ZERO,
+                tx_index,
+                log_index,
+                emitter: asset,
+                protocol: ProtocolId::Weth,
+                event_name: "ERC20.Transfer",
+                direction,
+                asset,
+                amount: U256::from(1),
+                token_id: None,
+            });
+            footprint.erc20_transfer_meta.insert(
+                (block_number, tx_index, log_index),
+                TransferCounterpartyMeta {
+                    from: (direction == Inflow).then_some(cp),
+                    to: (direction == Outflow).then_some(cp),
+                },
+            );
+        }
+        let expected = BTreeMap::from([((19, cp), BTreeSet::from([(19, B256::ZERO, 7)]))]);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
+
+        // Separate the two legs of block 19 while keeping the sparse prefix ordered.
+        footprint.interactions.sort_by_key(|row| row.log_index);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
     }
 
     #[test]

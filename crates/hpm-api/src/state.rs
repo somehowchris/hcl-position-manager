@@ -218,6 +218,26 @@ impl PortfolioClaimGraph {
     }
 }
 
+/// Each portfolio setter installs a fresh snapshot Arc together with its graph, even
+/// for an unchanged observation time or an invalid graph. A weak reference identifies
+/// that publication without keeping the old positions alive while readers drain.
+#[derive(Debug)]
+struct FilteredPortfolio {
+    snapshot: Weak<PortfolioSnapshotDto>,
+    chain: Option<Chain>,
+    protocol: Option<String>,
+    json: Vec<u8>,
+}
+
+/// Give each response a view of the same allocation through `Bytes::from_owner`.
+struct FilteredBody(Arc<FilteredPortfolio>);
+
+impl AsRef<[u8]> for FilteredBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.json
+    }
+}
+
 /// Maximum number of cached Stage-1 HCL compile artifacts retained in memory per [`ApiState`].
 pub(crate) const MAX_COMPILE_CACHE_ENTRIES: usize = 64;
 
@@ -993,7 +1013,7 @@ pub(crate) struct CachedCompileArtifact {
     /// Typed diff inputs for successful compiles.
     pub(crate) diff_response: Option<Arc<CompileDiff>>,
     /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
-    pub(crate) check_result: Option<axum::extract::ws::Utf8Bytes>,
+    check_result: Option<axum::extract::ws::Utf8Bytes>,
     /// HTTP body sharing the frame allocation, or the existing `{}` fallback on error.
     pub(crate) response_no_miette_json: Bytes,
     /// Preserve the original DTO and program charge for admission and lazy miette, even
@@ -1005,6 +1025,11 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
+    /// Share the pre-validated UTF-8 buffer with the outgoing WebSocket message.
+    pub(crate) fn check_frame(&self) -> Option<axum::extract::ws::Utf8Bytes> {
+        self.check_result.clone()
+    }
+
     /// Write the unrendered response once. The HTTP body is a slice of the WebSocket
     /// frame, so both transports can send shared bytes without re-encoding on hits.
     fn wire_bytes(response: &CompileResponse) -> (Bytes, Option<axum::extract::ws::Utf8Bytes>) {
@@ -1404,7 +1429,8 @@ pub(crate) struct ObservedPositionIndex {
     non_zero_spans: Vec<(usize, usize)>,
     /// Single contiguous JSON byte arena holding comma-prefixed pre-serialized
     /// `PositionDiffEntryDto` destroy objects for every non-zero entry in `sorted_entries`.
-    destroy_json_arena: Vec<u8>,
+    destroy_json_arena: Bytes,
+    pub(crate) destroy_json_capacity: usize,
 }
 
 impl ObservedPositionIndex {
@@ -1471,7 +1497,8 @@ impl ObservedPositionIndex {
             sorted_entries,
             by_id,
             non_zero_spans,
-            destroy_json_arena,
+            destroy_json_capacity: destroy_json_arena.capacity(),
+            destroy_json_arena: Bytes::from(destroy_json_arena),
         }
     }
 
@@ -1483,13 +1510,14 @@ impl ObservedPositionIndex {
     /// Returns the contiguous comma-prefixed JSON byte slice for non-zero entries `lo..hi`
     /// (`lo < hi <= non_zero_len()`). Byte 0 of the returned slice is `b','`.
     #[must_use]
-    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<Bytes> {
         if lo >= hi {
             return None;
         }
         let &(start, _) = self.non_zero_spans.get(lo)?;
         let &(_, end) = self.non_zero_spans.get(hi.saturating_sub(1))?;
-        self.destroy_json_arena.get(start..end)
+        self.destroy_json_arena.get(start..end)?;
+        Some(self.destroy_json_arena.slice(start..end))
     }
 }
 
@@ -1635,11 +1663,25 @@ struct ApiStateInner {
     unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
+    /// One weak slot. The last response to drop releases the JSON and filter string.
+    filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
     portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
         Arc<ObservedPositionIndex>,
         PortfolioClaimGraph,
+        ActivePortfolioJson,
     )>,
+}
+
+type ActivePortfolioJson = Weak<Bytes>;
+
+/// Keep serialized JSON alive for the lifetime of the response and its slices only.
+struct PortfolioBody(Arc<Bytes>);
+
+impl AsRef<[u8]> for PortfolioBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -1734,10 +1776,12 @@ impl ApiState {
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
+                filtered_portfolio: Mutex::new(Weak::new()),
                 portfolio: RwLock::new((
                     default_portfolio,
                     default_observed_index,
                     PortfolioClaimGraph::Absent,
+                    Weak::new(),
                 )),
             }),
         }
@@ -1769,6 +1813,7 @@ impl ApiState {
             Arc::new(snapshot),
             observed_index,
             PortfolioClaimGraph::Absent,
+            Weak::new(),
         );
         let prev = {
             let mut guard = self.inner.portfolio.write();
@@ -1790,7 +1835,7 @@ impl ApiState {
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
             });
-        let next = (Arc::new(snapshot), observed_index, graph);
+        let next = (Arc::new(snapshot), observed_index, graph, Weak::new());
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1852,6 +1897,41 @@ impl ApiState {
         Arc::clone(&guard.0)
     }
 
+    /// A weak handle in the same publication as the snapshot prevents stale body reuse.
+    pub(crate) fn portfolio_for_response(&self) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>) {
+        let (snapshot, body) = {
+            let guard = self.inner.portfolio.read();
+            (Arc::clone(&guard.0), guard.3.upgrade())
+        };
+        (
+            snapshot,
+            body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
+        )
+    }
+
+    /// Encoding runs outside the lock. A concurrent update or another reader may
+    /// have won the race, so check the publication again before sharing its JSON.
+    pub(crate) fn share_portfolio_json(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let body = Arc::new(Bytes::from(json));
+        let existing = {
+            let mut guard = self.inner.portfolio.write();
+            if Arc::ptr_eq(snapshot, &guard.0) {
+                let existing = guard.3.upgrade();
+                if existing.is_none() {
+                    guard.3 = Arc::downgrade(&body);
+                }
+                existing
+            } else {
+                None
+            }
+        };
+        Bytes::from_owner(PortfolioBody(existing.unwrap_or(body)))
+    }
+
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
     /// pre-validated backing accounting [`hpm_accounting::ValidatedClaimGraph`].
     #[must_use]
@@ -1877,6 +1957,39 @@ impl ApiState {
     ) -> (Arc<PortfolioSnapshotDto>, PortfolioClaimGraph) {
         let guard = self.inner.portfolio.read();
         (Arc::clone(&guard.0), guard.2.share())
+    }
+
+    /// Only upgrade the handle under the lock. Matching and serialization can run concurrently.
+    pub(crate) fn active_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<&str>,
+    ) -> Option<Bytes> {
+        let active = self.inner.filtered_portfolio.lock().upgrade()?;
+        (active.chain == chain
+            && active.protocol.as_deref() == protocol
+            && active.snapshot.ptr_eq(&Arc::downgrade(snapshot)))
+        .then(|| Bytes::from_owner(FilteredBody(active)))
+    }
+
+    /// Concurrent misses may publish independently. A late writer can only match its own snapshot.
+    pub(crate) fn share_filtered_portfolio(
+        &self,
+        snapshot: &Arc<PortfolioSnapshotDto>,
+        chain: Option<Chain>,
+        protocol: Option<String>,
+        json: Vec<u8>,
+    ) -> Bytes {
+        let active = Arc::new(FilteredPortfolio {
+            snapshot: Arc::downgrade(snapshot),
+            chain,
+            protocol,
+            json,
+        });
+        let mut slot = Arc::downgrade(&active);
+        core::mem::swap(&mut *self.inner.filtered_portfolio.lock(), &mut slot);
+        Bytes::from_owner(FilteredBody(active))
     }
 
     /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
@@ -2887,6 +3000,45 @@ mod tests {
         ApiState::from_workspace(&root, ApiConfig::default(), rt_cfg).expect("build test ApiState")
     }
 
+    #[test]
+    fn filtered_body_expires_with_last_slice_and_does_not_pin_a_replaced_snapshot() {
+        let state = test_api_state();
+        let snapshot = state.portfolio();
+        let chain = Some(Chain::Base);
+        let body = state.share_filtered_portfolio(&snapshot, chain, None, vec![1, 2, 3]);
+        let tail = body.slice(1..);
+        drop(body);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_some()
+        );
+        assert!(
+            test_api_state()
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+        drop(tail);
+        assert!(
+            state
+                .active_filtered_portfolio(&snapshot, chain, None)
+                .is_none()
+        );
+
+        // Simulate an old request finishing serialization after a replacement.
+        let old = Arc::downgrade(&snapshot);
+        state.set_portfolio((*snapshot).clone());
+        let late = state.share_filtered_portfolio(&snapshot, chain, None, vec![4]);
+        drop(snapshot);
+        assert!(old.upgrade().is_none());
+        assert!(
+            state
+                .active_filtered_portfolio(&state.portfolio(), chain, None)
+                .is_none()
+        );
+        assert_eq!(late.as_ref(), &[4]);
+    }
+
     fn loopback_cfg(chain: Chain, port: u16) -> ErpcConfig {
         let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("parse loopback url");
         ErpcConfig::from_endpoints(
@@ -2895,6 +3047,41 @@ mod tests {
             PathValidationMode::AllowLocalForkPath,
         )
         .expect("loopback erpc config")
+    }
+
+    #[test]
+    fn unfiltered_json_lives_only_while_a_reader_holds_that_publication() {
+        let state = test_api_state();
+        let (snapshot, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let first = state.share_portfolio_json(&snapshot, vec![1, 2, 3]);
+        let slice = first.slice(..2);
+        drop(first);
+        let (_, active) = state.portfolio_for_response();
+        let active = active.expect("a slice retains the complete body");
+        assert_eq!(active.as_ptr(), slice.as_ptr());
+        assert_eq!(active.as_ref(), &[1, 2, 3]);
+        drop(active);
+        drop(slice);
+        assert!(state.portfolio_for_response().1.is_none());
+
+        let old = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        state.set_portfolio((*snapshot).clone());
+        let (current, cold) = state.portfolio_for_response();
+        assert!(cold.is_none());
+        let fresh = state.share_portfolio_json(&current, vec![6]);
+        let late = state.share_portfolio_json(&snapshot, vec![4, 5]);
+        assert_eq!(late, old);
+        let other = state.share_portfolio_json(&current, vec![6]);
+        assert_eq!(fresh.as_ptr(), other.as_ptr());
+        assert_eq!(
+            state
+                .portfolio_for_response()
+                .1
+                .expect("fresh body")
+                .as_ptr(),
+            fresh.as_ptr()
+        );
     }
 
     fn mk_header(
@@ -3673,7 +3860,7 @@ read "price" {
             MietteRenderMode::Disabled,
         ));
         assert!(artifact.program.is_none() && artifact.diff_response.is_none());
-        let frame = artifact.check_result.as_ref().expect("check result");
+        let frame = artifact.check_frame().expect("check result");
         let body = &artifact.response_no_miette_json;
         assert!(frame.as_bytes().as_ptr_range().contains(&body.as_ptr()));
         assert_eq!(body.as_ref(), serde_json::to_vec(&response).expect("body"));

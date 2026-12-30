@@ -133,6 +133,7 @@ struct SseStreamState {
     activity: HeartbeatActivity,
     last_sent_seq: u64,
     sent_count: usize,
+    opening_comment: bool,
     done: bool,
 }
 
@@ -170,6 +171,9 @@ impl SseStreamState {
             // Drain the finite replay above, but don't let a busy live feed delay shutdown.
             if self.shutdown.as_ref().is_some_and(watch::Sender::is_closed) {
                 return None;
+            }
+            if std::mem::take(&mut self.opening_comment) {
+                return Some(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT)));
             }
             match self.live_rx.try_recv() {
                 Ok(ev) => {
@@ -352,6 +356,13 @@ pub(crate) fn events_response(
 
     state.metrics().adjust_sse_clients(1);
     let stream_state = Box::new(SseStreamState {
+        // Next.js waits for a body chunk to flush headers. On a continuous
+        // reconnect with no replay, open EventSource now without advancing
+        // the cursor. A cursor beyond the head may indicate a server restart,
+        // so leave that case to the next heartbeat.
+        opening_comment: pending.is_empty()
+            && query.max_events.is_none()
+            && last_sent_seq <= state.events().latest_seq(),
         state,
         session_key,
         query,
@@ -666,7 +677,7 @@ async fn handle_ws_check_hcl(
     if let Some(ref key) = cache_key
         && let Some(cached) = state.get_cached_compile(key)
     {
-        let frame = cached.check_result.clone().ok_or(())?;
+        let frame = cached.check_frame().ok_or(())?;
         return sender.send(Message::Text(frame)).await.map_err(|_| ());
     }
     let Some(permit) = state.acquire_cpu_permit().await else {
@@ -710,7 +721,7 @@ async fn handle_ws_check_hcl(
             0,
             MietteRenderMode::Disabled,
         ));
-        let frame = artifact.check_result.clone();
+        let frame = artifact.check_frame();
         let _ = worker_state.insert_cached_compile(key, artifact);
         frame
     })
@@ -928,6 +939,53 @@ async fn late_sse_subscription_drains_only_the_buffered_replay() {
         assert!(frame.starts_with(format!("id: {id}\n").as_bytes()));
     }
     assert!(frames.next().await.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_up_sse_opens_without_advancing_the_cursor() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let subscribe = |cursor, max_events| {
+        events_response(
+            State(state.share()),
+            None,
+            &HeaderMap::new(),
+            Query(EventsQuery {
+                last_event_id: Some(cursor),
+                max_events,
+                ..EventsQuery::default()
+            }),
+            None,
+        )
+        .into_body()
+        .into_data_stream()
+    };
+
+    let mut caught_up = subscribe(0, None);
+    let mut finite = subscribe(0, Some(1));
+    let mut future = subscribe(99, None);
+    let first = caught_up.next().now_or_never().expect("opens immediately");
+    assert_eq!(first.expect("comment").expect("SSE"), SSE_KEEPALIVE_COMMENT);
+    assert!(caught_up.next().now_or_never().is_none());
+    assert!(finite.next().now_or_never().is_none());
+    assert!(future.next().now_or_never().is_none());
+
+    let _ = state.publish_event("progress", None, None, serde_json::Value::Null);
+    let mut replay = subscribe(0, None);
+    for stream in [&mut caught_up, &mut finite, &mut replay] {
+        let frame = stream
+            .next()
+            .now_or_never()
+            .expect("ready")
+            .expect("event")
+            .expect("SSE");
+        assert!(frame.starts_with(b"id: 1\nevent: progress\n"));
+    }
+    assert!(finite.next().await.is_none());
 }
 
 #[cfg(test)]

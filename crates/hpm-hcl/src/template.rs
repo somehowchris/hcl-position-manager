@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 use crate::ast::{AstArena, BlockId, BlockKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind};
 use crate::compiler::ModuleResolutionPolicy;
 use crate::eval::{
-    ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
-    TypedValue, eval_expr_in_scope,
+    ConstMapIndexCache, ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES,
+    MAX_TEMPLATE_DEPTH, TypedValue, eval_expr_in_scope,
 };
 use crate::parser::parse_source;
 use crate::schema::{parse_b256_literal, require_single_label};
@@ -241,10 +241,11 @@ pub(crate) fn expand_uses_pass(
     let mut call_stack: Vec<ResolvedTemplateFrame> = Vec::new();
 
     for pending in loaded.pending_module_uses {
+        let indexes = ConstMapIndexCache::new();
         let mod_scope = pending
             .param_bindings
             .as_deref()
-            .map_or(root_scope, |b| root_scope.with_map(b));
+            .map_or(root_scope, |b| root_scope.with_map(b, &indexes));
         state.expand_use_block(
             pending.arena_idx,
             pending.block_id,
@@ -499,9 +500,10 @@ impl LoaderState<'_> {
         } else {
             Some(Arc::new(hdr.param_bindings))
         };
+        let indexes = ConstMapIndexCache::new();
         let child_scope = shared_bindings
             .as_deref()
-            .map_or(scope, |bindings| scope.with_map(bindings));
+            .map_or(scope, |bindings| scope.with_map(bindings, &indexes));
 
         // Commit digest under canonical module source identity (NEVER unqualified local alias)
         // so diamond imports under arbitrary aliases remain 100% order- and alias-independent.
@@ -909,9 +911,10 @@ impl UseExpanderState {
             .unwrap_or(0);
         let shared_bindings =
             (!inv.param_bindings.is_empty()).then(|| Arc::new(inv.param_bindings));
+        let indexes = ConstMapIndexCache::new();
         let child_scope = shared_bindings
             .as_deref()
-            .map_or(scope, |bindings| scope.with_map(bindings));
+            .map_or(scope, |bindings| scope.with_map(bindings, &indexes));
 
         call_stack.push(ResolvedTemplateFrame {
             arena_idx: tpl_arena_idx,
