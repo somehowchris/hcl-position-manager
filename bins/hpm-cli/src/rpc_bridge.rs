@@ -462,8 +462,8 @@ async fn handle_relay_connection_with_config(
     idle_timeout: Duration,
     retry_backoff_base: Duration,
 ) -> Result<(), std::io::Error> {
-    // Enable TCP_NODELAY together with single combined header+body writes and persistent HTTP/1.1
-    // keep-alive so Linux TCP Nagle + Delayed-ACK 40ms stalls never occur on loopback connections.
+    // Keep TCP_NODELAY and combine small responses into one write to avoid delayed ACK stalls
+    // on persistent loopback connections.
     let _ = stream.set_nodelay(true);
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
@@ -568,7 +568,7 @@ async fn handle_relay_connection_with_config(
 }
 
 async fn write_combined_http_response(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     write_buf: &mut Vec<u8>,
     status_code: u16,
     reason: &str,
@@ -583,8 +583,15 @@ async fn write_combined_http_response(
         "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_header}\r\n\r\n",
         body.len()
     );
-    write_buf.extend_from_slice(body);
-    stream.write_all(write_buf).await?;
+    // Forward large bodies directly. A combined buffer above the retention limit would
+    // duplicate the entire upstream response just to be discarded after this write.
+    if write_buf.len().saturating_add(body.len()) > MAX_PERSISTENT_BUF_CAPACITY {
+        stream.write_all(write_buf).await?;
+        stream.write_all(body).await?;
+    } else {
+        write_buf.extend_from_slice(body);
+        stream.write_all(write_buf).await?;
+    }
     stream.flush().await
 }
 
@@ -932,7 +939,9 @@ fn build_relay_error_json(upstream: &Url, detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_relay_error_json, validate_rpc_url_not_banned};
+    use super::{
+        build_relay_error_json, validate_rpc_url_not_banned, write_combined_http_response,
+    };
 
     #[test]
     fn relay_error_json_redacts_api_key_and_escapes_control_chars() -> Result<(), String> {
@@ -1362,6 +1371,80 @@ mod tests {
         }
         while let Some(joined) = cases.join_next().await {
             joined.map_err(|e| format!("join: {e}"))??;
+        }
+        Ok(())
+    }
+
+    fn large_reply_fixture() -> (Vec<u8>, Vec<u8>) {
+        // The body alone fits the retention limit, but the combined response does not.
+        let body: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(super::MAX_PERSISTENT_BUF_CAPACITY)
+            .collect();
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(&body);
+        (body, wire)
+    }
+
+    #[tokio::test]
+    async fn short_writes_preserve_large_and_small_replies() -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+
+        // Even the headers need multiple writes.
+        let (mut writer, mut reader) = tokio::io::duplex(31);
+        let (body, mut expected) = large_reply_fixture();
+        expected.extend_from_slice(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        let send = async move {
+            let mut buf = Vec::with_capacity(4096);
+            let initial_capacity = buf.capacity();
+            write_combined_http_response(&mut writer, &mut buf, 200, "OK", "keep-alive", &body)
+                .await?;
+            if buf.capacity() != initial_capacity {
+                return Err(std::io::Error::other("large reply grew the write buffer"));
+            }
+            write_combined_http_response(&mut writer, &mut buf, 400, "Bad Request", "close", b"{}")
+                .await
+        };
+        let mut observed = Vec::new();
+        tokio::try_join!(send, reader.read_to_end(&mut observed))?;
+        if observed != expected {
+            return Err(std::io::Error::other("response bytes or framing changed"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_reader_propagates_header_and_body_write_errors() -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+
+        let (body, expected) = large_reply_fixture();
+        // Disconnect partway through the header, then partway through the body.
+        for len in [31, 128] {
+            let (mut writer, mut reader) = tokio::io::duplex(len);
+            let mut buf = Vec::new();
+            let bytes = &body;
+            let send = async move {
+                write_combined_http_response(&mut writer, &mut buf, 200, "OK", "keep-alive", bytes)
+                    .await
+            };
+            let receive = async move {
+                let mut prefix = vec![0; len];
+                reader.read_exact(&mut prefix).await?;
+                Ok::<_, std::io::Error>(prefix)
+            };
+            let (written, read) = tokio::join!(send, receive);
+            if !expected.starts_with(&read?) {
+                return Err(std::io::Error::other("incorrect bytes before disconnect"));
+            }
+            if written.err().map(|err| err.kind()) != Some(std::io::ErrorKind::BrokenPipe) {
+                return Err(std::io::Error::other("expected a broken pipe"));
+            }
         }
         Ok(())
     }
