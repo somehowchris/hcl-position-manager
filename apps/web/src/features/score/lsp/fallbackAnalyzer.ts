@@ -1355,6 +1355,9 @@ export function analyzeFallback(
     if (b.kind === "module" && b.label) declaredModules.add(b.label);
   }
 
+  // Declarations are complete for this analysis. Renaming one shared asset
+  // can leave thousands of references with the same suggestion (or no match).
+  let lastSuggestion: { ns: string; name: string; closest: string | null } | undefined;
   let schemaGen: "v1" | "v2" = "v1";
 
   for (const b of blocks) {
@@ -1505,7 +1508,10 @@ export function analyzeFallback(
           const nameStart = refStart + ns.length + 1;
           const nameEnd = nameStart + refName.length;
           const span = spanFromUtf16(source, nameStart, nameEnd);
-          const closest = findClosest(refName, Array.from(table), 3);
+          if (!lastSuggestion || lastSuggestion.name !== refName || lastSuggestion.ns !== ns) {
+            lastSuggestion = { ns, name: refName, closest: findClosest(refName, Array.from(table), 3) };
+          }
+          const closest = lastSuggestion.closest;
           diagnostics.push({
             id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
             code: "E2001",
