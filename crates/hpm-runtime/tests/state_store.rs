@@ -1722,8 +1722,22 @@ fn state_store_reservations_are_exact_and_fail_closed() {
         .expect_err("another amount");
     assert!(matches!(other, StateError::EarmarkReserved { by, .. } if by == run.run));
 
-    let stranger = apply_run(run_id(0xa9), OTHER_HOLDER, 1);
+    // After rejecting a write, reservations must use the stored run's holder.
+    let stranger = apply_run(run_id(0xa9), OTHER_HOLDER, 64);
     store.begin_run(&stranger).expect("another holder");
+    let mut wrong = pending(
+        &stranger,
+        0,
+        PendingKind::Approval,
+        written(stranger.run, 0),
+    );
+    wrong.holder = HOLDER;
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
     assert!(matches!(
         store.reserve_earmarks(stranger.run, &[(key, 1)]),
         Err(StateError::EarmarkNotFound(_))

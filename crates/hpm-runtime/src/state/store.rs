@@ -88,27 +88,67 @@ struct DecodedRun {
     contender: Option<RunId>,
 }
 
-/// A rejected pending request should not pin a decoded plan indefinitely.
-/// Keep only the inputs of the check, which are also its exact retry key.
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// A rejected pending write need not pin a decoded plan. Retain only what
+/// the open run requires of this executable. A missing id stays missing for
+/// every retry against the exact same row, regardless of the other fields.
+#[derive(Clone, Copy)]
 struct PendingCheck {
     executable: ExecutableId,
+    holder: Address,
+    expected: Option<PendingFields>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingFields {
     intent: IntentId,
     step: u16,
     chain: Chain,
-    holder: Address,
 }
 
 impl PendingCheck {
-    const fn of(rec: &PendingRecord) -> Self {
-        Self {
-            executable: rec.executable,
-            intent: rec.intent,
-            step: rec.step,
-            chain: rec.chain,
-            holder: rec.holder,
+    fn of(executable: ExecutableId, run: &ApplyRun) -> Result<Self, StateError> {
+        check_open(run)?;
+        let sealed = run
+            .artifact
+            .executables
+            .iter()
+            .find(|sealed| sealed.id == executable);
+        if sealed.is_some_and(|sealed| sealed.step != run.next_step) {
+            return Err(StateError::RunTransition {
+                run: run.run,
+                reason: RunRefusal::NotNextStep,
+            });
+        }
+        Ok(Self {
+            executable,
+            holder: run_holder(run),
+            expected: sealed.map(|sealed| PendingFields {
+                intent: run.intent,
+                step: sealed.step,
+                chain: sealed.chain,
+            }),
+        })
+    }
+
+    fn validate(&self, rec: &PendingRecord) -> Result<(), RecordRefusal> {
+        match self.expected {
+            None => Err(RecordRefusal::NotInRun),
+            Some(fields) if rec.intent != fields.intent => Err(RecordRefusal::IntentDiffers),
+            Some(fields) if rec.step != fields.step || rec.chain != fields.chain => {
+                Err(RecordRefusal::StepOrChainDiffers)
+            }
+            Some(_) if rec.holder != self.holder => Err(RecordRefusal::HolderDiffers),
+            Some(_) => Ok(()),
         }
     }
+}
+
+/// Which part of an open run this writer needs.
+#[derive(Clone, Copy)]
+enum RunAccess<'a> {
+    Pending(&'a PendingRecord),
+    Holder,
+    Full,
 }
 
 enum CachedRun {
@@ -118,6 +158,8 @@ enum CachedRun {
         next_step: u16,
         state: Arc<RunState>,
     },
+    /// Only the holder and this executable's requirements are known.
+    /// The original refusal keeps a partial entry from being used as a full plan.
     Refused {
         id: RunId,
         check: PendingCheck,
@@ -146,7 +188,7 @@ impl CachedRun {
         }
     }
 
-    fn of(run: ApplyRun, pending: Option<&PendingCheck>) -> Self {
+    fn of(run: ApplyRun, pending: Option<&PendingRecord>) -> Self {
         if !is_open(&run.state) {
             return Self::Ended {
                 id: run.run,
@@ -154,12 +196,13 @@ impl CachedRun {
                 state: Arc::new(run.state),
             };
         }
-        if let Some(check) = pending
-            && let Err(StateError::InvalidRecord { reason }) = check_pending_in_run(check, &run)
+        if let Some(rec) = pending
+            && let Ok(check) = PendingCheck::of(rec.executable, &run)
+            && let Err(reason) = check.validate(rec)
         {
             return Self::Refused {
                 id: run.run,
-                check: *check,
+                check,
                 reason,
             };
         }
@@ -173,11 +216,31 @@ impl CachedRun {
         }
     }
 
-    fn matches(&self, pending: Option<&PendingCheck>) -> bool {
-        match self {
-            Self::Refused { check, .. } => pending == Some(check),
-            Self::Open(_) | Self::Ended { .. } => true,
+    fn matches(&self, access: RunAccess<'_>) -> bool {
+        let Self::Refused { check, .. } = self else {
+            return true;
+        };
+        match access {
+            RunAccess::Pending(rec) => rec.executable == check.executable,
+            RunAccess::Holder => true,
+            RunAccess::Full => false,
         }
+    }
+
+    fn holder(self) -> Result<Address, StateError> {
+        match self {
+            Self::Refused { check, .. } => Ok(check.holder),
+            entry => Ok(run_holder(&*entry.open()?)),
+        }
+    }
+
+    /// Always recheck a retry or correction against the current requirements.
+    fn validate_pending(self, rec: &PendingRecord) -> Result<(), StateError> {
+        let check = match self {
+            Self::Refused { check, .. } if check.executable == rec.executable => check,
+            entry => PendingCheck::of(rec.executable, &*entry.open()?)?,
+        };
+        check.validate(rec).map_err(invalid)
     }
 
     fn open(self) -> Result<Arc<ApplyRun>, StateError> {
@@ -218,7 +281,7 @@ impl RunCache {
         &self,
         runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
         id: RunId,
-        pending: Option<&PendingCheck>,
+        access: RunAccess<'_>,
     ) -> Result<CachedRun, StateError> {
         let row = runs
             .get(&run_key(&id))?
@@ -228,9 +291,9 @@ impl RunCache {
         if let Some(cached) = slot.as_mut() {
             if cached.bytes == bytes {
                 cached.contender = None;
-                // A different request cannot reuse a refusal. Promote this
-                // exact row once so alternating inputs cannot thrash the cache.
-                if !cached.run.matches(pending) {
+                // A different executable, advance or state op needs the full plan.
+                // Promote once so alternating inputs cannot thrash the cache.
+                if !cached.run.matches(access) {
                     cached.run = CachedRun::of(decode_row(bytes)?, None);
                 }
                 return Ok(cached.run.share());
@@ -247,6 +310,10 @@ impl RunCache {
             *slot = None;
             return decode_row(bytes).map(|run| CachedRun::of(run, None));
         }
+        let pending = match access {
+            RunAccess::Pending(rec) => Some(rec),
+            RunAccess::Holder | RunAccess::Full => None,
+        };
         let run = CachedRun::of(decode_row(bytes)?, pending);
         // Recycle the buffer when callers switch plans in short bursts.
         let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
@@ -509,7 +576,7 @@ impl StateStore {
     ) -> Result<(), StateError> {
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            let stored = self.run_cache.load(&runs, run, None)?;
+            let stored = self.run_cache.load(&runs, run, RunAccess::Full)?;
             if stored.at(next_step, &state) {
                 return Ok(());
             }
@@ -557,12 +624,9 @@ impl StateStore {
         }
         check_record_version(Table::Pending, rec.schema_version)?;
         self.write(|txn| {
-            let check = PendingCheck::of(rec);
-            let run = self
-                .run_cache
-                .load(&txn.open_table(RUNS)?, rec.run, Some(&check))?
-                .open()?;
-            check_pending_in_run(&check, &run)?;
+            self.run_cache
+                .load(&txn.open_table(RUNS)?, rec.run, RunAccess::Pending(rec))?
+                .validate_pending(rec)?;
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&rec.executable);
             match get_row::<_, PendingRow>(&pending, &key)? {
@@ -805,11 +869,10 @@ impl StateStore {
             return Err(invalid(RecordRefusal::ReservationShape));
         }
         self.write(|txn| {
-            let stored = self
+            let holder = self
                 .run_cache
-                .load(&txn.open_table(RUNS)?, run, None)?
-                .open()?;
-            let holder = run_holder(&stored);
+                .load(&txn.open_table(RUNS)?, run, RunAccess::Holder)?
+                .holder()?;
             let mut earmarks = EarmarkTables::open(txn)?;
             for &(key, amount) in take {
                 let mut row = holder_earmark(&earmarks.primary, holder, &key)?;
@@ -890,7 +953,7 @@ impl StateStore {
         self.write(|txn| {
             let stored = self
                 .run_cache
-                .load(&txn.open_table(RUNS)?, run, None)?
+                .load(&txn.open_table(RUNS)?, run, RunAccess::Full)?
                 .open()?;
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
@@ -1799,33 +1862,6 @@ fn check_steps_landed(
         });
     }
     Ok(())
-}
-
-/// Refuses a pending record that is not the next executable of its open run, at its step, on
-/// its chain and for its holder.
-fn check_pending_in_run(rec: &PendingCheck, run: &ApplyRun) -> Result<(), StateError> {
-    check_open(run)?;
-    let sealed = run
-        .artifact
-        .executables
-        .iter()
-        .find(|sealed| sealed.id == rec.executable);
-    let reason = match sealed {
-        None => RecordRefusal::NotInRun,
-        Some(sealed) if sealed.step != run.next_step => {
-            return Err(StateError::RunTransition {
-                run: run.run,
-                reason: RunRefusal::NotNextStep,
-            });
-        }
-        Some(_) if rec.intent != run.intent => RecordRefusal::IntentDiffers,
-        Some(sealed) if sealed.step != rec.step || sealed.chain != rec.chain => {
-            RecordRefusal::StepOrChainDiffers
-        }
-        Some(_) if rec.holder != run_holder(run) => RecordRefusal::HolderDiffers,
-        Some(_) => return Ok(()),
-    };
-    Err(invalid(reason))
 }
 
 // --- Bindings -----------------------------------------------------------------------------
@@ -2780,14 +2816,71 @@ fn refused_pending_retains_only_the_checked_fields_and_rechecks_a_changed_record
             reason: RecordRefusal::IntentDiffers
         })
     ));
+    wrong.intent = rec.intent;
+    for (step, chain) in [(1, rec.chain), (rec.step, Chain::Optimism)] {
+        wrong.step = step;
+        wrong.chain = chain;
+        assert!(matches!(
+            store.write_pending(&wrong),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::StepOrChainDiffers
+            })
+        ));
+    }
     assert!(matches!(
-        store.run_cache.0.lock().as_ref().expect("promoted").run,
-        CachedRun::Open(_)
+        store.run_cache.0.lock().as_ref().expect("cached").run,
+        CachedRun::Refused { .. }
     ));
     store
         .write_pending(&rec)
         .expect("write corrected pending record");
     store.write_pending(&rec).expect("retry");
+    wrong.chain = rec.chain;
+    wrong.step = rec.step;
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("retry entry").run,
+        CachedRun::Refused { .. }
+    ));
+    store.reserve_earmarks(run.run, &[]).expect("open run");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("reservation").run,
+        CachedRun::Refused { .. }
+    ));
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("current cursor");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("promoted").run,
+        CachedRun::Open(_)
+    ));
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn a_missing_pending_executable_does_not_block_another_id() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(18)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    let mut missing = rec.clone();
+    missing.executable = ExecutableId(B256::ZERO);
+    for intent in [rec.intent, IntentId(B256::ZERO)] {
+        missing.intent = intent;
+        assert!(matches!(
+            store.write_pending(&missing),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::NotInRun
+            })
+        ));
+    }
+    store.write_pending(&rec).expect("present executable");
     store.verify_invariants().expect("valid store");
 }
 
