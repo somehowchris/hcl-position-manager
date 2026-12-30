@@ -3782,3 +3782,41 @@ fn redb_journal_bounded_load_forward_pool_deltas_and_mixed_aux_range() {
         .expect("160..=209 all have aux rows so RequirePresent must succeed");
     assert_eq!(all_aux_present.len(), 50);
 }
+
+#[test]
+fn rollback_count_checks_required_rows_and_preserves_the_journal() {
+    let journal = RedbJournal::open_in_memory().unwrap();
+    seed_mixed_aux_journal(&journal).unwrap();
+    let tip = journal.latest_block(Chain::Base).unwrap();
+    for (chain, height, salt) in [
+        (Chain::Base, 159, 0xB1),
+        (Chain::Base, 209, 0xB1),
+        (Chain::Base, 155, 0xB1),
+        (Chain::Base, 159, 0xA1),
+        (Chain::Base, 210, 0xB1),
+        (Chain::ArbitrumOne, 48, 0xA1),
+    ] {
+        let hash = synthetic_block_hash(height, salt);
+        let expected = journal
+            .plan_rollback_to_block_with_aux(
+                chain,
+                height,
+                hash,
+                AuxDeltaPresencePolicy::RequirePresent,
+            )
+            .map(|plan| plan.len())
+            .map_err(|error| format!("{error:?}"));
+        let actual = journal
+            .validate_rollback_to_block_with_aux(chain, height, hash)
+            .map_err(|error| format!("{error:?}"));
+        assert_eq!(actual, expected, "{chain} at {height}");
+    }
+    assert_eq!(journal.latest_block(Chain::Base).unwrap(), tip);
+    assert_eq!(
+        journal
+            .aux_delta_bytes(Chain::Base, 209)
+            .unwrap()
+            .as_deref(),
+        Some(b"aux-209".as_slice())
+    );
+}

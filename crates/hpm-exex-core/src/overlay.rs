@@ -16,7 +16,7 @@ use core::array;
 use core::cell::RefCell;
 use core::hash::{BuildHasherDefault, Hash, Hasher};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
@@ -538,6 +538,20 @@ type WaiterMap<K, T> = Mutex<FxHashMap<K, Vec<mpsc::SyncSender<Result<T, SimErro
 type AccountShard = CachePadded<RwLock<FxHashMap<Address, Option<SimAccountInfo>>>>;
 type StorageShard = CachePadded<RwLock<FxHashMap<(Address, U256), U256>>>;
 
+const _: () = assert!(
+    ACCOUNT_CACHE_SHARDS == 16 && STORAGE_CACHE_SHARDS == 32,
+    "dirty shard bitmask widths must match ACCOUNT_CACHE_SHARDS and STORAGE_CACHE_SHARDS"
+);
+
+/// Lock-free dirty-shard bitmasks paired with [`PinnedReadCache`] so `clear()` skips untouched
+/// shards on empty or sparse block handles instead of taking 49 write locks per block transition.
+#[derive(Debug, Default)]
+struct DirtyShardMask {
+    accounts: AtomicU16,
+    storage: AtomicU32,
+    block_hashes: AtomicBool,
+}
+
 /// Block-scoped snapshot-pinned read-through cache for mutable state (`accounts`, `storage`,
 /// `block_hashes`) with cache-line-padded sharded `RwLock`s honoring `TMPO19-13`/`19`,
 /// `TMPO19-24`, and `TMPO19-29`.
@@ -549,6 +563,7 @@ struct PinnedReadCache {
     accounts: [AccountShard; ACCOUNT_CACHE_SHARDS],
     storage: [StorageShard; STORAGE_CACHE_SHARDS],
     block_hashes: CachePadded<RwLock<FxHashMap<u64, B256>>>,
+    dirty: CachePadded<DirtyShardMask>,
 }
 
 impl Default for PinnedReadCache {
@@ -557,46 +572,83 @@ impl Default for PinnedReadCache {
             accounts: array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))),
             storage: array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))),
             block_hashes: CachePadded(RwLock::new(FxHashMap::default())),
+            dirty: CachePadded(DirtyShardMask::default()),
         }
     }
 }
 
 impl PinnedReadCache {
     #[inline]
-    fn account_shard(
+    fn account_shard_by_index(
         &self,
-        address: Address,
+        shard_idx: usize,
     ) -> &RwLock<FxHashMap<Address, Option<SimAccountInfo>>> {
         let [first, ..] = &self.accounts;
-        &self
-            .accounts
-            .get(account_shard_index(address))
-            .unwrap_or(first)
-            .0
+        &self.accounts.get(shard_idx).unwrap_or(first).0
     }
 
     #[inline]
-    fn storage_shard(
+    fn storage_shard_by_index(
         &self,
-        address: Address,
-        slot: U256,
+        shard_idx: usize,
     ) -> &RwLock<FxHashMap<(Address, U256), U256>> {
         let [first, ..] = &self.storage;
-        &self
-            .storage
-            .get(storage_shard_index(address, slot))
-            .unwrap_or(first)
-            .0
+        &self.storage.get(shard_idx).unwrap_or(first).0
+    }
+
+    #[inline]
+    fn insert_account(&self, shard_idx: usize, address: Address, val: Option<SimAccountInfo>) {
+        let mut guard = self.account_shard_by_index(shard_idx).write();
+        let bit = 1_u16.wrapping_shl(u32::try_from(shard_idx & 0x0F).unwrap_or(0));
+        self.dirty.0.accounts.fetch_or(bit, Ordering::Release);
+        guard.insert(address, val);
+    }
+
+    #[inline]
+    fn insert_storage(&self, shard_idx: usize, key: (Address, U256), val: U256) {
+        let mut guard = self.storage_shard_by_index(shard_idx).write();
+        let bit = 1_u32.wrapping_shl(u32::try_from(shard_idx & 0x1F).unwrap_or(0));
+        self.dirty.0.storage.fetch_or(bit, Ordering::Release);
+        guard.insert(key, val);
+    }
+
+    #[inline]
+    fn insert_block_hash(&self, number: u64, hash: B256) {
+        let mut guard = self.block_hashes.0.write();
+        self.dirty.0.block_hashes.store(true, Ordering::Release);
+        guard.insert(number, hash);
     }
 
     fn clear(&self) {
-        for shard in &self.accounts {
-            shard.0.write().clear();
+        if self.dirty.0.accounts.load(Ordering::Acquire) != 0 {
+            let mut mask = self.dirty.0.accounts.swap(0, Ordering::AcqRel);
+            while mask != 0 {
+                let bit_idx = mask.trailing_zeros();
+                mask &= mask.wrapping_sub(1);
+                if let Ok(idx) = usize::try_from(bit_idx)
+                    && let Some(shard) = self.accounts.get(idx)
+                {
+                    shard.0.write().clear();
+                }
+            }
         }
-        for shard in &self.storage {
-            shard.0.write().clear();
+        if self.dirty.0.storage.load(Ordering::Acquire) != 0 {
+            let mut mask = self.dirty.0.storage.swap(0, Ordering::AcqRel);
+            while mask != 0 {
+                let bit_idx = mask.trailing_zeros();
+                mask &= mask.wrapping_sub(1);
+                if let Ok(idx) = usize::try_from(bit_idx)
+                    && let Some(shard) = self.storage.get(idx)
+                {
+                    shard.0.write().clear();
+                }
+            }
         }
-        self.block_hashes.0.write().clear();
+        if self.dirty.0.block_hashes.load(Ordering::Acquire)
+            && self.dirty.0.block_hashes.swap(false, Ordering::AcqRel)
+        {
+            self.block_hashes.0.write().clear();
+        }
     }
 }
 
@@ -820,7 +872,8 @@ impl ChannelStateInner {
 
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         self.ensure_head_current()?;
-        let acct_shard = self.cache.account_shard(address);
+        let shard_idx = account_shard_index(address);
+        let acct_shard = self.cache.account_shard_by_index(shard_idx);
         if let Some(cached) = acct_shard.read().get(&address) {
             return Ok(cached.as_ref().map(SimAccountInfo::without_code));
         }
@@ -879,7 +932,7 @@ impl ChannelStateInner {
                 if let Some((hash, code)) = extracted_code {
                     self.code_cache.insert_preverified(hash, code);
                 }
-                acct_shard.write().insert(address, normalized);
+                self.cache.insert_account(shard_idx, address, normalized);
             }
             Ok(result)
         })();
@@ -944,7 +997,8 @@ impl ChannelStateInner {
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
         self.ensure_head_current()?;
         let key = (address, slot);
-        let slot_shard = self.cache.storage_shard(address, slot);
+        let shard_idx = storage_shard_index(address, slot);
+        let slot_shard = self.cache.storage_shard_by_index(shard_idx);
         if let Some(&val) = slot_shard.read().get(&key) {
             return Ok(val);
         }
@@ -978,7 +1032,7 @@ impl ChannelStateInner {
             if self.cache_epoch.load(Ordering::Acquire) == epoch
                 && self.ensure_head_current().is_ok()
             {
-                slot_shard.write().insert(key, val);
+                self.cache.insert_storage(shard_idx, key, val);
             }
             Ok(val)
         })();
@@ -1021,7 +1075,7 @@ impl ChannelStateInner {
             if self.cache_epoch.load(Ordering::Acquire) == epoch
                 && self.ensure_head_current().is_ok()
             {
-                self.cache.block_hashes.0.write().insert(number, hash);
+                self.cache.insert_block_hash(number, hash);
             }
             Ok(hash)
         })();
@@ -1435,46 +1489,68 @@ fn next_overlay_rev() -> u64 {
     NEXT_OVERLAY_REV.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Non-owning [`SimStateRead`] adapter backed by `Weak<CanonicalStateReader>` so thread-local warm
-/// [`Evm2ReplaySession`] instances never keep canonical channel senders (`MdbxSnapshotHandle` /
-/// `NitroStateHandle`) alive after the owning [`StateOverlayStack`] is dropped on any thread.
-struct WeakCanonicalStateReader {
-    inner: Weak<CanonicalStateReader>,
+/// Mutable canonical reader slot owned by [`StateOverlayStack`] behind
+/// `Arc<RwLock<CanonicalReaderSlot>>`.
+///
+/// Updating this slot in place on [`StateOverlayStack::commit_canonical_block`] and
+/// [`StateOverlayStack::handle_reorg`] immediately drops the superseded canonical reader handle
+/// (closing prior MDBX/Nitro worker channels without hang) while preserving the anchor pointer
+/// identity so thread-local warm [`Evm2ReplaySession`] instances keep `InterpreterPool`,
+/// `StoragePool`, `TxRegistry`, `Precompiles`, and content-addressed `cache.contracts` warm
+/// across block and reorg boundaries (`TMPO19-24`).
+#[derive(Debug)]
+struct CanonicalReaderSlot {
     chain: Chain,
     block_hash: B256,
+    reader: CanonicalStateReader,
+}
+
+/// Non-owning [`SimStateRead`] adapter backed by `Weak<RwLock<CanonicalReaderSlot>>` so
+/// thread-local warm [`Evm2ReplaySession`] instances never keep canonical channel senders
+/// (`MdbxSnapshotHandle` / `NitroStateHandle`) alive after the owning [`StateOverlayStack`] is
+/// dropped or advances its canonical block on any thread.
+struct WeakCanonicalStateReader {
+    inner: Weak<RwLock<CanonicalReaderSlot>>,
+    chain: Chain,
 }
 
 impl WeakCanonicalStateReader {
-    fn upgraded(&self) -> Result<Arc<CanonicalStateReader>, SimError> {
-        self.inner
-            .upgrade()
-            .ok_or_else(|| SimError::RpcUnavailable {
+    #[inline]
+    fn with_reader<T>(
+        &self,
+        op: impl FnOnce(&CanonicalStateReader) -> Result<T, SimError>,
+    ) -> Result<T, SimError> {
+        let Some(arc) = self.inner.upgrade() else {
+            return Err(SimError::RpcUnavailable {
                 chain: self.chain,
-                block_hash: self.block_hash,
+                block_hash: B256::ZERO,
                 reason: "canonical state reader anchor dropped".to_owned(),
-            })
+            });
+        };
+        let guard = arc.read();
+        op(&guard.reader)
     }
 }
 
 impl SimStateRead for WeakCanonicalStateReader {
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        self.upgraded()?.basic_account(address)
+        self.with_reader(|reader| reader.basic_account(address))
     }
 
     #[inline]
     fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
-        self.upgraded()?.code_by_hash(code_hash)
+        self.with_reader(|reader| reader.code_by_hash(code_hash))
     }
 
     #[inline]
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        self.upgraded()?.storage_at(address, slot)
+        self.with_reader(|reader| reader.storage_at(address, slot))
     }
 
     #[inline]
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
-        self.upgraded()?.block_hash(number)
+        self.with_reader(|reader| reader.block_hash(number))
     }
 }
 
@@ -1502,11 +1578,12 @@ impl DeltaFingerprint {
 
 struct WarmPreconfSession {
     stack_id: u64,
-    anchor: Weak<CanonicalStateReader>,
+    anchor: Weak<RwLock<CanonicalReaderSlot>>,
     chain: Chain,
     canonical_block_number: u64,
     canonical_block_hash: B256,
     reorg_epoch: u64,
+    needs_canonical_reset: bool,
     preconf_gen: u64,
     payload_id: Option<B256>,
     preconf_fp: Option<DeltaFingerprint>,
@@ -1515,11 +1592,12 @@ struct WarmPreconfSession {
 
 struct WarmPendingSession {
     stack_id: u64,
-    anchor: Weak<CanonicalStateReader>,
+    anchor: Weak<RwLock<CanonicalReaderSlot>>,
     chain: Chain,
     canonical_block_number: u64,
     canonical_block_hash: B256,
     reorg_epoch: u64,
+    needs_canonical_reset: bool,
     preconf_gen: u64,
     pending_gen: u64,
     preconf_fp: Option<DeltaFingerprint>,
@@ -1551,7 +1629,7 @@ pub struct StateOverlayStack {
     stack_id: u64,
     preconf_gen: u64,
     pending_gen: u64,
-    warm_canonical_anchor: Option<Arc<CanonicalStateReader>>,
+    warm_canonical_anchor: Option<Arc<RwLock<CanonicalReaderSlot>>>,
 }
 
 impl Drop for StateOverlayStack {
@@ -1596,20 +1674,40 @@ impl StateOverlayStack {
         }
     }
 
-    fn ensure_stack_id_and_anchor(
-        &mut self,
-    ) -> (u64, Weak<CanonicalStateReader>, Weak<CanonicalStateReader>) {
+    fn sync_warm_canonical_anchor(&self) {
+        if let Some(anchor) = &self.warm_canonical_anchor {
+            let mut slot = anchor.write();
+            slot.chain = self.pin.chain;
+            slot.block_hash = self.pin.canonical_block_hash;
+            slot.reader = self.canonical.share();
+        }
+    }
+
+    fn ensure_stack_id_and_anchor(&mut self) -> u64 {
         if self.stack_id == 0 {
             self.stack_id = NEXT_OVERLAY_STACK_ID.fetch_add(1, Ordering::Relaxed);
         }
-        let anchor = self
-            .warm_canonical_anchor
-            .get_or_insert_with(|| Arc::new(self.canonical.share()));
-        (
-            self.stack_id,
-            Arc::downgrade(anchor),
-            Arc::downgrade(anchor),
-        )
+        let pin_chain = self.pin.chain;
+        let pin_hash = self.pin.canonical_block_hash;
+        if let Some(existing) = &self.warm_canonical_anchor {
+            let needs_sync = {
+                let slot = existing.read();
+                slot.chain != pin_chain || slot.block_hash != pin_hash
+            };
+            if needs_sync {
+                let mut slot = existing.write();
+                slot.chain = pin_chain;
+                slot.block_hash = pin_hash;
+                slot.reader = self.canonical.share();
+            }
+        } else {
+            self.warm_canonical_anchor = Some(Arc::new(RwLock::new(CanonicalReaderSlot {
+                chain: pin_chain,
+                block_hash: pin_hash,
+                reader: self.canonical.share(),
+            })));
+        }
+        self.stack_id
     }
 
     /// Returns the active `FC-08` [`OverlayPin`].
@@ -1713,10 +1811,10 @@ impl StateOverlayStack {
         self.active_preconf_payload_id = None;
         self.mempool = None;
         self.pending_tx_hashes.clear();
-        self.warm_canonical_anchor = None;
         self.preconf_gen = next_overlay_rev();
         self.pending_gen = next_overlay_rev();
         self.pin = OverlayPin::from_block_frame(frame, reorg_epoch);
+        self.sync_warm_canonical_anchor();
         Ok(self.pin)
     }
 
@@ -1798,7 +1896,7 @@ impl StateOverlayStack {
         let sim = chain_sim.share().with_memory_limit_bytes(effective_limit);
 
         if subblock.preconf_index == 0 {
-            let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+            let stack_id = self.ensure_stack_id_and_anchor();
             let pin_number = self.pin.canonical_block_number;
             let pin_hash = self.pin.canonical_block_hash;
             let pin_chain = self.pin.chain;
@@ -1806,7 +1904,9 @@ impl StateOverlayStack {
             let next_preconf_gen = next_overlay_rev();
 
             let derived = WARM_PRECONF_SESSION.with(|cell| -> Result<CoWStateDelta, SimError> {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
+                let (Ok(mut guard), Some(anchor)) =
+                    (cell.try_borrow_mut(), self.warm_canonical_anchor.as_ref())
+                else {
                     let mut fallback = Evm2ReplaySession::new(sim.share(), &self.canonical);
                     return fallback.replay_subblock_delta(
                         None,
@@ -1816,17 +1916,20 @@ impl StateOverlayStack {
                         Some(BlockStartSystemContext::default()),
                     );
                 };
+                let anchor_ptr = Arc::as_ptr(anchor);
                 let can_reuse = guard.as_ref().is_some_and(|w| {
                     w.stack_id == stack_id
                         && w.chain == pin_chain
-                        && w.canonical_block_number == pin_number
-                        && w.canonical_block_hash == pin_hash
-                        && w.reorg_epoch == reorg_epoch
-                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                        && core::ptr::eq(w.anchor.as_ptr(), anchor_ptr)
                 });
                 if can_reuse && let Some(warm) = guard.as_mut() {
-                    warm.session.reset_for_chain_sim(sim);
-                    warm.session.invalidate_cached_reads();
+                    if warm.session.chain_sim().same_execution_env(&sim) {
+                        warm.session.reset_candidate_overlay();
+                        warm.session.invalidate_cached_reads();
+                    } else {
+                        warm.session.reset_for_chain_sim(sim);
+                    }
+                    warm.needs_canonical_reset = true;
                     warm.payload_id = None;
                     warm.preconf_fp = None;
                     warm.preconf_gen = 0;
@@ -1837,15 +1940,18 @@ impl StateOverlayStack {
                         effective_limit,
                         Some(BlockStartSystemContext::default()),
                     )?;
+                    warm.canonical_block_number = pin_number;
+                    warm.canonical_block_hash = pin_hash;
+                    warm.reorg_epoch = reorg_epoch;
+                    warm.needs_canonical_reset = false;
                     warm.preconf_gen = next_preconf_gen;
                     warm.payload_id = Some(subblock.payload_id);
                     warm.preconf_fp = Some(DeltaFingerprint::of(&delta));
                     Ok(delta)
                 } else {
                     let weak_reader = WeakCanonicalStateReader {
-                        inner: reader_weak,
+                        inner: Arc::downgrade(anchor),
                         chain: pin_chain,
-                        block_hash: pin_hash,
                     };
                     let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
                     let delta = session.replay_subblock_delta(
@@ -1858,11 +1964,12 @@ impl StateOverlayStack {
                     let fp = DeltaFingerprint::of(&delta);
                     *guard = Some(WarmPreconfSession {
                         stack_id,
-                        anchor: anchor_weak,
+                        anchor: Arc::downgrade(anchor),
                         chain: pin_chain,
                         canonical_block_number: pin_number,
                         canonical_block_hash: pin_hash,
                         reorg_epoch,
+                        needs_canonical_reset: false,
                         preconf_gen: next_preconf_gen,
                         payload_id: Some(subblock.payload_id),
                         preconf_fp: Some(fp),
@@ -1911,7 +2018,7 @@ impl StateOverlayStack {
         }
 
         if !subblock.txs_raw_rlp.is_empty() {
-            let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+            let stack_id = self.ensure_stack_id_and_anchor();
             let pin_number = self.pin.canonical_block_number;
             let pin_hash = self.pin.canonical_block_hash;
             let pin_chain = self.pin.chain;
@@ -1922,7 +2029,9 @@ impl StateOverlayStack {
 
             let (derived, used_warm) =
                 WARM_PRECONF_SESSION.with(|cell| -> Result<(CoWStateDelta, bool), SimError> {
-                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                    let (Ok(mut guard), Some(anchor)) =
+                        (cell.try_borrow_mut(), self.warm_canonical_anchor.as_ref())
+                    else {
                         let base = LayeredOverlayDb::with_layers(
                             &self.canonical,
                             self.preconf.as_ref(),
@@ -1940,16 +2049,27 @@ impl StateOverlayStack {
                             )
                             .map(|delta| (delta, false));
                     };
+                    let anchor_ptr = Arc::as_ptr(anchor);
                     let can_reuse = guard.as_ref().is_some_and(|w| {
                         w.stack_id == stack_id
                             && w.chain == pin_chain
-                            && w.canonical_block_number == pin_number
-                            && w.canonical_block_hash == pin_hash
-                            && w.reorg_epoch == reorg_epoch
-                            && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                            && core::ptr::eq(w.anchor.as_ptr(), anchor_ptr)
                     });
                     let warm = if can_reuse && let Some(warm) = guard.as_mut() {
-                        let need_resync = if warm.session.chain_sim().same_execution_env(&sim) {
+                        let canonical_changed = warm.needs_canonical_reset
+                            || warm.canonical_block_number != pin_number
+                            || warm.canonical_block_hash != pin_hash
+                            || warm.reorg_epoch != reorg_epoch;
+                        let same_env = warm.session.chain_sim().same_execution_env(&sim);
+                        let need_resync = if canonical_changed {
+                            if same_env {
+                                warm.session.reset_candidate_overlay();
+                                warm.session.invalidate_cached_reads();
+                            } else {
+                                warm.session.reset_for_chain_sim(sim);
+                            }
+                            true
+                        } else if same_env {
                             warm.preconf_gen != preconf_gen
                                 || warm.payload_id != Some(subblock.payload_id)
                                 || warm.preconf_fp != cur_fp
@@ -1958,10 +2078,16 @@ impl StateOverlayStack {
                             true
                         };
                         if need_resync {
-                            warm.session.invalidate_cached_reads();
+                            if !canonical_changed && same_env {
+                                warm.session.invalidate_cached_reads();
+                            }
                             if let Some(ref existing) = self.preconf {
                                 warm.session.sync_warm_cache_with_overlay(existing);
                             }
+                            warm.canonical_block_number = pin_number;
+                            warm.canonical_block_hash = pin_hash;
+                            warm.reorg_epoch = reorg_epoch;
+                            warm.needs_canonical_reset = false;
                             warm.preconf_gen = preconf_gen;
                             warm.payload_id = Some(subblock.payload_id);
                             warm.preconf_fp = cur_fp;
@@ -1969,9 +2095,8 @@ impl StateOverlayStack {
                         warm
                     } else {
                         let weak_reader = WeakCanonicalStateReader {
-                            inner: reader_weak,
+                            inner: Arc::downgrade(anchor),
                             chain: pin_chain,
-                            block_hash: pin_hash,
                         };
                         let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
                         if let Some(ref existing) = self.preconf {
@@ -1979,11 +2104,12 @@ impl StateOverlayStack {
                         }
                         guard.insert(WarmPreconfSession {
                             stack_id,
-                            anchor: anchor_weak,
+                            anchor: Arc::downgrade(anchor),
                             chain: pin_chain,
                             canonical_block_number: pin_number,
                             canonical_block_hash: pin_hash,
                             reorg_epoch,
+                            needs_canonical_reset: false,
                             preconf_gen,
                             payload_id: Some(subblock.payload_id),
                             preconf_fp: cur_fp,
@@ -1992,6 +2118,7 @@ impl StateOverlayStack {
                     };
                     // Poison revision across replay so any early error or panic forces a full
                     // resync on the next call rather than reusing partially mutated session state.
+                    warm.needs_canonical_reset = true;
                     warm.preconf_gen = 0;
                     warm.preconf_fp = None;
                     let delta = warm.session.replay_subblock_delta(
@@ -2001,6 +2128,7 @@ impl StateOverlayStack {
                         effective_limit,
                         None,
                     )?;
+                    warm.needs_canonical_reset = false;
                     warm.preconf_gen = next_preconf_gen;
                     Ok((delta, true))
                 })?;
@@ -2064,7 +2192,7 @@ impl StateOverlayStack {
         sender_override: Option<Address>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, ExExCoreError> {
-        let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+        let stack_id = self.ensure_stack_id_and_anchor();
         let pin_number = self.pin.canonical_block_number;
         let pin_hash = self.pin.canonical_block_hash;
         let pin_chain = self.pin.chain;
@@ -2083,22 +2211,35 @@ impl StateOverlayStack {
 
         let (mut outcome, used_warm) =
             WARM_PENDING_SESSION.with(|cell| -> Result<(ReplayTxOutcome, bool), SimError> {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
+                let (Ok(mut guard), Some(anchor)) =
+                    (cell.try_borrow_mut(), self.warm_canonical_anchor.as_ref())
+                else {
                     let mut fallback = self.replay_session(chain_sim);
                     return fallback
                         .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)
                         .map(|out| (out, false));
                 };
+                let anchor_ptr = Arc::as_ptr(anchor);
                 let can_reuse = guard.as_ref().is_some_and(|w| {
                     w.stack_id == stack_id
                         && w.chain == pin_chain
-                        && w.canonical_block_number == pin_number
-                        && w.canonical_block_hash == pin_hash
-                        && w.reorg_epoch == reorg_epoch
-                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                        && core::ptr::eq(w.anchor.as_ptr(), anchor_ptr)
                 });
                 let warm = if can_reuse && let Some(warm) = guard.as_mut() {
-                    let need_resync = if warm.session.chain_sim().same_execution_env(&chain_sim) {
+                    let canonical_changed = warm.needs_canonical_reset
+                        || warm.canonical_block_number != pin_number
+                        || warm.canonical_block_hash != pin_hash
+                        || warm.reorg_epoch != reorg_epoch;
+                    let same_env = warm.session.chain_sim().same_execution_env(&chain_sim);
+                    let need_resync = if canonical_changed {
+                        if same_env {
+                            warm.session.reset_candidate_overlay();
+                            warm.session.invalidate_cached_reads();
+                        } else {
+                            warm.session.reset_for_chain_sim(chain_sim);
+                        }
+                        true
+                    } else if same_env {
                         warm.preconf_gen != preconf_gen
                             || warm.pending_gen != pending_gen
                             || warm.preconf_fp != preconf_fp
@@ -2108,13 +2249,19 @@ impl StateOverlayStack {
                         true
                     };
                     if need_resync {
-                        warm.session.reset_candidate_overlay();
+                        if !canonical_changed && same_env {
+                            warm.session.reset_candidate_overlay();
+                        }
                         if let Some(ref l1) = self.preconf {
                             warm.session.apply_overlay_delta(l1);
                         }
                         if let Some(ref l2) = self.mempool {
                             warm.session.apply_overlay_delta(l2);
                         }
+                        warm.canonical_block_number = pin_number;
+                        warm.canonical_block_hash = pin_hash;
+                        warm.reorg_epoch = reorg_epoch;
+                        warm.needs_canonical_reset = false;
                         warm.preconf_gen = preconf_gen;
                         warm.pending_gen = pending_gen;
                         warm.preconf_fp = preconf_fp;
@@ -2123,9 +2270,8 @@ impl StateOverlayStack {
                     warm
                 } else {
                     let weak_reader = WeakCanonicalStateReader {
-                        inner: reader_weak,
+                        inner: Arc::downgrade(anchor),
                         chain: pin_chain,
-                        block_hash: pin_hash,
                     };
                     let mut session =
                         Evm2ReplaySession::new_owned(chain_sim, Arc::new(weak_reader));
@@ -2137,11 +2283,12 @@ impl StateOverlayStack {
                     }
                     guard.insert(WarmPendingSession {
                         stack_id,
-                        anchor: anchor_weak,
+                        anchor: Arc::downgrade(anchor),
                         chain: pin_chain,
                         canonical_block_number: pin_number,
                         canonical_block_hash: pin_hash,
                         reorg_epoch,
+                        needs_canonical_reset: false,
                         preconf_gen,
                         pending_gen,
                         preconf_fp,
@@ -2150,11 +2297,13 @@ impl StateOverlayStack {
                     })
                 };
                 // Poison pending revision across execution so an early error forces a full resync.
+                warm.needs_canonical_reset = true;
                 warm.pending_gen = 0;
                 warm.mempool_fp = None;
                 let out =
                     warm.session
                         .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)?;
+                warm.needs_canonical_reset = false;
                 warm.pending_gen = next_pending_gen;
                 if !is_commit {
                     warm.mempool_fp = mempool_fp;
@@ -2250,11 +2399,11 @@ impl StateOverlayStack {
         self.active_preconf_payload_id = None;
         self.mempool = None;
         self.pending_tx_hashes.clear();
-        self.warm_canonical_anchor = None;
         self.preconf_gen = next_overlay_rev();
         self.pending_gen = next_overlay_rev();
         self.pin =
             OverlayPin::from_block_ref(reverted_to, effective_base_fee_wei, prevrandao, next_epoch);
+        self.sync_warm_canonical_anchor();
         Ok(self.pin)
     }
 }
@@ -4209,5 +4358,505 @@ mod tests {
         );
         drop(handle);
         worker.join().expect("worker join");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies cross-block commit and reorg reuse TLS warm sessions with zero extra code_by_hash reads and immediate prior-handle release"
+    )]
+    fn cross_block_and_reorg_reuse_warm_sessions_and_drop_prior_handle() {
+        let sender = Address::repeat_byte(0x91);
+        let contract = Address::repeat_byte(0x92);
+        let slot_0 = U256::ZERO;
+        let bytecode = Bytes::from_static(storage_rw_contract_bytecode());
+        let code_hash = keccak256(&bytecode);
+
+        let spawn_block_worker = |block_num: u64, hash_byte: u8, slot_val: U256| {
+            let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+                Chain::EthereumMainnet,
+                block_num,
+                B256::repeat_byte(hash_byte),
+                DEFAULT_STATE_CHANNEL_CAPACITY,
+            );
+            let code_clone = Bytes::clone(&bytecode);
+            let worker = thread::spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        StateReadRequest::BasicAccount { address, reply } => {
+                            let resp = if address == sender {
+                                Some(SimAccountInfo::new(
+                                    U256::from(10_000_000_000_000_000_000u128),
+                                    0,
+                                    KECCAK256_EMPTY,
+                                    None,
+                                ))
+                            } else if address == contract {
+                                Some(SimAccountInfo::new(U256::ZERO, 1, code_hash, None))
+                            } else {
+                                None
+                            };
+                            let _ = reply.send(Ok(resp));
+                        }
+                        StateReadRequest::CodeByHash {
+                            code_hash: req_hash,
+                            reply,
+                        } => {
+                            if req_hash == code_hash {
+                                let _ = reply
+                                    .send(Ok(SimBytecode::from_stored(Bytes::clone(&code_clone))));
+                            } else {
+                                let _ = reply.send(Ok(SimBytecode::empty()));
+                            }
+                        }
+                        StateReadRequest::StorageAt {
+                            address,
+                            slot,
+                            reply,
+                        } => {
+                            let val = if address == contract && slot == slot_0 {
+                                slot_val
+                            } else {
+                                U256::ZERO
+                            };
+                            let _ = reply.send(Ok(val));
+                        }
+                        StateReadRequest::BlockHash { number, reply } => {
+                            let mut bytes = [0u8; 32];
+                            bytes[..8].copy_from_slice(&number.to_le_bytes());
+                            let _ = reply.send(Ok(B256::from(bytes)));
+                        }
+                    }
+                }
+            });
+            (handle, worker)
+        };
+
+        let (handle_1, worker_1) = spawn_block_worker(500, 0x50, U256::from(101u64));
+        let frame_1 = sample_frame(Chain::EthereumMainnet, 500, 0x50, 0x4F);
+        let pin_1 = OverlayPin::from_block_frame(&frame_1, 0);
+        let mut stack = StateOverlayStack::new(pin_1, CanonicalStateReader::MdbxLocal(handle_1));
+        let mk_sim = |f: &CanonicalBlockFrame| {
+            ChainSimulator::for_header(
+                f.to_snapshot_header(),
+                SimulationBlockMode::HypotheticalChildBlock {
+                    next_block_number: f.header.number.saturating_add(1),
+                    next_timestamp: f.header.timestamp.saturating_add(12),
+                    next_base_fee: Some(1_000_000_000),
+                },
+                Address::repeat_byte(0xCC),
+                BaseL1FeeConfig::zero(f.header.timestamp),
+            )
+            .expect("construct sim")
+        };
+
+        let sim_1 = mk_sim(&frame_1);
+        let tx_sload_0 =
+            dummy_signed_call_tx(1, 0, contract, U256::ZERO, encode_sload_call(slot_0));
+        let tx_sload_1 =
+            dummy_signed_call_tx(1, 1, contract, U256::ZERO, encode_sload_call(slot_0));
+        let discard_opts = ReplayOptions::counterfactual(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        // Warm both TLS preconf and pending sessions on block 500.
+        assert!(matches!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_1,
+                    PreconfSubblock {
+                        parent_block_hash: pin_1.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xA1),
+                        preconf_index: 0,
+                        timestamp_ms: 1_793_902_200_200,
+                        txs_raw_rlp: core::slice::from_ref(&tx_sload_0),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("preconf block 500"),
+            PreconfApplyOutcome::Applied { .. }
+        ));
+        let pending_1 = stack
+            .apply_pending_tx(
+                sim_1.share(),
+                keccak256(&tx_sload_1),
+                tx_sload_1.as_ref(),
+                Some(sender),
+                discard_opts,
+            )
+            .expect("pending block 500");
+        assert_eq!(
+            U256::from_be_slice(pending_1.output.as_ref()),
+            U256::from(101u64)
+        );
+
+        let preconf_code_reads_1 = WARM_PRECONF_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm preconf")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        let pending_code_reads_1 = WARM_PENDING_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm pending")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        assert_eq!(preconf_code_reads_1, 1);
+        assert_eq!(pending_code_reads_1, 1);
+
+        // Advance to block 501: worker_1 MUST terminate immediately (anchor updated in place!).
+        let (handle_2, worker_2) = spawn_block_worker(501, 0x51, U256::from(202u64));
+        let frame_2 = sample_frame(Chain::EthereumMainnet, 501, 0x51, 0x50);
+        let pin_2 = stack
+            .commit_canonical_block(&frame_2, CanonicalStateReader::MdbxLocal(handle_2))
+            .expect("commit block 501");
+        worker_1
+            .join()
+            .expect("prior MDBX worker must exit immediately upon commit_canonical_block");
+
+        let sim_2 = mk_sim(&frame_2);
+        assert!(matches!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_2,
+                    PreconfSubblock {
+                        parent_block_hash: pin_2.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xA2),
+                        preconf_index: 0,
+                        timestamp_ms: 1_793_902_212_200,
+                        txs_raw_rlp: core::slice::from_ref(&tx_sload_0),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("preconf block 501"),
+            PreconfApplyOutcome::Applied { .. }
+        ));
+        let pending_2 = stack
+            .apply_pending_tx(
+                sim_2.share(),
+                keccak256(&tx_sload_1),
+                tx_sload_1.as_ref(),
+                Some(sender),
+                discard_opts,
+            )
+            .expect("pending block 501");
+        assert_eq!(
+            U256::from_be_slice(pending_2.output.as_ref()),
+            U256::from(202u64)
+        );
+
+        // Both warm sessions MUST have been reused with ZERO additional code_by_hash reads.
+        let preconf_code_reads_2 = WARM_PRECONF_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm preconf")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        let pending_code_reads_2 = WARM_PENDING_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm pending")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        assert_eq!(preconf_code_reads_2, preconf_code_reads_1);
+        assert_eq!(pending_code_reads_2, pending_code_reads_1);
+
+        // Reorg to Fork B at block 501 with identical header fields (`TMPO19-24`).
+        let (handle_3, worker_3) = spawn_block_worker(501, 0x99, U256::from(303u64));
+        let mut fork_b_header = frame_2.header;
+        fork_b_header.hash = B256::repeat_byte(0x99);
+        let pin_3 = stack
+            .handle_reorg(
+                fork_b_header,
+                frame_2.base_fee_per_gas,
+                frame_2.prevrandao,
+                CanonicalStateReader::MdbxLocal(handle_3),
+            )
+            .expect("reorg to fork B");
+        worker_2
+            .join()
+            .expect("prior MDBX worker must exit immediately upon handle_reorg");
+
+        // Intentionally reuse identical `sim_2` (same block number, timestamp, base fee,
+        // prevrandao, gas limit -> `same_execution_env == true`) to test `TMPO19-24` flush!
+        assert!(matches!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_2,
+                    PreconfSubblock {
+                        parent_block_hash: pin_3.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xA3),
+                        preconf_index: 0,
+                        timestamp_ms: 1_793_902_212_200,
+                        txs_raw_rlp: core::slice::from_ref(&tx_sload_0),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("preconf fork B"),
+            PreconfApplyOutcome::Applied { .. }
+        ));
+        let pending_3 = stack
+            .apply_pending_tx(
+                sim_2.share(),
+                keccak256(&tx_sload_1),
+                tx_sload_1.as_ref(),
+                Some(sender),
+                discard_opts,
+            )
+            .expect("pending fork B");
+        assert_eq!(
+            U256::from_be_slice(pending_3.output.as_ref()),
+            U256::from(303u64),
+            "identical-header same-height reorg MUST flush stale L0 storage reads (TMPO19-24)"
+        );
+
+        let preconf_code_reads_3 = WARM_PRECONF_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm preconf")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        let pending_code_reads_3 = WARM_PENDING_SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .expect("warm pending")
+                .session
+                .db_stats()
+                .code_reads
+        });
+        assert_eq!(preconf_code_reads_3, preconf_code_reads_1);
+        assert_eq!(pending_code_reads_3, pending_code_reads_1);
+
+        drop(stack);
+        worker_3
+            .join()
+            .expect("final MDBX worker must exit cleanly on stack drop");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "proves mid-flight replay error poisoning and cross-thread block advance hitting preconf index > 0"
+    )]
+    fn mid_flight_error_poison_and_cross_thread_index_gt_zero_resync() {
+        let sender = Address::repeat_byte(0x95);
+        let contract = Address::repeat_byte(0x96);
+        let slot_0 = U256::ZERO;
+
+        let mk_reader = move |slot_val: U256| {
+            let mut snap = OfflineWitnessSnapshot::new();
+            snap.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+            snap.insert_contract(contract, storage_rw_contract_bytecode(), U256::ZERO, 1);
+            snap.insert_storage(contract, slot_0, slot_val);
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            ))
+        };
+        let mk_sim = |f: &CanonicalBlockFrame| {
+            ChainSimulator::for_header(
+                f.to_snapshot_header(),
+                SimulationBlockMode::HypotheticalChildBlock {
+                    next_block_number: f.header.number.saturating_add(1),
+                    next_timestamp: f.header.timestamp.saturating_add(12),
+                    next_base_fee: Some(1_000_000_000),
+                },
+                Address::repeat_byte(0xCC),
+                BaseL1FeeConfig::zero(f.header.timestamp),
+            )
+            .expect("construct sim")
+        };
+
+        let frame_1 = sample_frame(Chain::EthereumMainnet, 600, 0x60, 0x5F);
+        let pin_1 = OverlayPin::from_block_frame(&frame_1, 0);
+        let mut stack = StateOverlayStack::new(pin_1, mk_reader(U256::from(111u64)));
+        let sim_1 = mk_sim(&frame_1);
+        let tx_sload_0 =
+            dummy_signed_call_tx(1, 0, contract, U256::ZERO, encode_sload_call(slot_0));
+        let tx_bad = Bytes::from_static(&[0x02, 0xFF, 0x00]);
+        let discard_opts = ReplayOptions::counterfactual(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        // Warm both sessions on block 600, then trigger mid-flight decode errors on both.
+        assert!(matches!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_1,
+                    PreconfSubblock {
+                        parent_block_hash: pin_1.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xB1),
+                        preconf_index: 0,
+                        timestamp_ms: 1_793_902_300_200,
+                        txs_raw_rlp: core::slice::from_ref(&tx_sload_0),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("preconf 0 block 600"),
+            PreconfApplyOutcome::Applied { .. }
+        ));
+        assert!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_1,
+                    PreconfSubblock {
+                        parent_block_hash: pin_1.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xB1),
+                        preconf_index: 1,
+                        timestamp_ms: 1_793_902_300_400,
+                        txs_raw_rlp: core::slice::from_ref(&tx_bad),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .is_err(),
+            "malformed tx at index 1 must error and poison warm preconf session"
+        );
+        assert!(
+            stack
+                .apply_pending_tx(
+                    sim_1.share(),
+                    keccak256(&tx_bad),
+                    tx_bad.as_ref(),
+                    Some(sender),
+                    discard_opts,
+                )
+                .is_err(),
+            "malformed pending tx must error and poison warm pending session"
+        );
+
+        // Move stack to another thread to advance to block 601 and apply preconf index 0.
+        let frame_2 = sample_frame(Chain::EthereumMainnet, 601, 0x61, 0x60);
+        let sim_2 = mk_sim(&frame_2);
+        let tx_write_777 = dummy_signed_call_tx(
+            1,
+            0,
+            contract,
+            U256::ZERO,
+            encode_sstore_call(slot_0, U256::from(777u64)),
+        );
+        let sim_2_bg = sim_2.share();
+        let tx_write_bg = Bytes::clone(&tx_write_777);
+        let mut stack = thread::spawn(move || {
+            let pin_2 = stack
+                .commit_canonical_block(&frame_2, mk_reader(U256::from(222u64)))
+                .expect("commit block 601 on worker thread");
+            assert!(matches!(
+                stack
+                    .apply_preconf_subblock_with_senders(
+                        &sim_2_bg,
+                        PreconfSubblock {
+                            parent_block_hash: pin_2.canonical_block_hash,
+                            payload_id: B256::repeat_byte(0xB2),
+                            preconf_index: 0,
+                            timestamp_ms: 1_793_902_312_200,
+                            txs_raw_rlp: &[tx_write_bg],
+                        },
+                        Some(&[sender]),
+                        DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                    )
+                    .expect("preconf 0 block 601 on worker thread"),
+                PreconfApplyOutcome::Applied { .. }
+            ));
+            stack
+        })
+        .join()
+        .expect("worker thread join");
+
+        // Back on the original thread (whose TLS warm preconf session was poisoned at block 600),
+        // hit preconf index 1 directly and verify exact block 601 + index 0 state parity!
+        let tx_sload_1 =
+            dummy_signed_call_tx(1, 1, contract, U256::ZERO, encode_sload_call(slot_0));
+        assert!(matches!(
+            stack
+                .apply_preconf_subblock_with_senders(
+                    &sim_2,
+                    PreconfSubblock {
+                        parent_block_hash: stack.pin.canonical_block_hash,
+                        payload_id: B256::repeat_byte(0xB2),
+                        preconf_index: 1,
+                        timestamp_ms: 1_793_902_312_400,
+                        txs_raw_rlp: core::slice::from_ref(&tx_sload_1),
+                    },
+                    Some(&[sender]),
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("preconf 1 block 601 on original thread"),
+            PreconfApplyOutcome::Applied { .. }
+        ));
+        let tx_sload_2 =
+            dummy_signed_call_tx(1, 2, contract, U256::ZERO, encode_sload_call(slot_0));
+        let pending_read = stack
+            .apply_pending_tx(
+                sim_2.share(),
+                keccak256(&tx_sload_2),
+                tx_sload_2.as_ref(),
+                Some(sender),
+                discard_opts,
+            )
+            .expect("pending read after recovery");
+        assert_eq!(
+            U256::from_be_slice(pending_read.output.as_ref()),
+            U256::from(777u64)
+        );
+    }
+
+    #[test]
+    fn pinned_read_cache_dirty_shard_bitmask_clears_sparse_and_block_hash_entries() {
+        let cache = PinnedReadCache::default();
+        // Empty clear must succeed without touching any shard.
+        cache.clear();
+        assert_eq!(cache.dirty.0.accounts.load(Ordering::Acquire), 0);
+        assert_eq!(cache.dirty.0.storage.load(Ordering::Acquire), 0);
+        assert!(!cache.dirty.0.block_hashes.load(Ordering::Acquire));
+
+        let addr = Address::repeat_byte(0x7A);
+        let slot = U256::from(42u64);
+        let acct_idx = account_shard_index(addr);
+        let slot_idx = storage_shard_index(addr, slot);
+
+        for round in 0u64..3u64 {
+            cache.insert_account(
+                acct_idx,
+                addr,
+                Some(SimAccountInfo::from_balance(U256::from(round))),
+            );
+            cache.insert_storage(slot_idx, (addr, slot), U256::from(round.saturating_add(1)));
+            cache.insert_block_hash(round, B256::repeat_byte(0x5A));
+            assert_ne!(cache.dirty.0.accounts.load(Ordering::Acquire), 0);
+            assert_ne!(cache.dirty.0.storage.load(Ordering::Acquire), 0);
+            assert!(cache.dirty.0.block_hashes.load(Ordering::Acquire));
+
+            cache.clear();
+            assert!(
+                cache
+                    .account_shard_by_index(acct_idx)
+                    .read()
+                    .get(&addr)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .storage_shard_by_index(slot_idx)
+                    .read()
+                    .get(&(addr, slot))
+                    .is_none()
+            );
+            assert!(cache.block_hashes.0.read().get(&round).is_none());
+            assert_eq!(cache.dirty.0.accounts.load(Ordering::Acquire), 0);
+            assert_eq!(cache.dirty.0.storage.load(Ordering::Acquire), 0);
+            assert!(!cache.dirty.0.block_hashes.load(Ordering::Acquire));
+        }
     }
 }

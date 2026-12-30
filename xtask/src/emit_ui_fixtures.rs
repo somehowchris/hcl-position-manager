@@ -19,10 +19,11 @@ use hpm_accounting::{
 };
 use hpm_api::dto::{
     AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, CompileResponse, ComponentReadiness,
-    DualValuationDto, GuardPinReceiptDto, HistoricalAnalyticsExportDto, PlanApiResponse,
-    PortfolioSnapshotDto, PositionNodeDto, ReadinessResponse, SignedBaseAmountWire,
-    SimulateResponse, SimulationCertificateDto, SimulationReportDto, TaxLotDto,
-    UnsignedEip1559TxDto, completeness_str, inefficiency_status_str, valuation_outcome_str,
+    DiagnosticEnvelopeDto, DualValuationDto, GuardPinReceiptDto, HistoricalAnalyticsExportDto,
+    HistoricalCheckpointRowDto, PlanApiResponse, PortfolioSnapshotDto, PositionNodeDto,
+    ProtocolCatalogResponse, ReadinessResponse, SignedBaseAmountWire, SimulateResponse,
+    SimulationCertificateDto, SimulationReportDto, SourceSpanDto, TaxLotDto, UnsignedEip1559TxDto,
+    completeness_str, inefficiency_status_str, valuation_outcome_str,
 };
 use hpm_api::{
     EventBus, StreamEventEnvelope, build_openapi_json, build_problem, build_protocol_catalog,
@@ -224,13 +225,12 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
                 32_768,
             )?;
 
-            let f05 = build_fixture_05_historical_analytics()?;
-            let e05 = write_fixture_json(
+            let f05_bytes = build_fixture_05_historical_analytics_bytes()?;
+            let e05 = write_fixture_bytes(
                 out_dir,
                 "05-historical-analytics-reconcile.json",
                 "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
-                &f05,
-                81_920,
+                f05_bytes,
             )?;
 
             let f06 = build_fixture_06_hazard_slab()?;
@@ -281,22 +281,17 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
     // Wave 2: registry-dependent fixtures (07, 08, 09) executed concurrently.
     let (e07, e08, e09) = std::thread::scope(|scope| {
         let h_f07 = scope.spawn(|| {
-            let f07 = build_fixture_07_score_editor_catalog(&protocol_registry, &contract_registry)?;
+            let (f07_bytes, protocol_count) =
+                build_fixture_07_score_editor_catalog_bytes(&protocol_registry, &contract_registry)?;
             let module_count = protocol_registry.len();
-            let protocol_count = f07
-                .get("catalog")
-                .and_then(|c| c.get("protocol_count"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
             let f07_desc = format!(
                 "Score Editor ADR-025 {module_count}-module protocol catalog, {protocol_count} protocols, compiled 4-layer strategy & diagnostics"
             );
-            write_fixture_json(
+            write_fixture_bytes(
                 out_dir,
                 "07-score-editor-catalog.json",
                 &f07_desc,
-                &f07,
-                147_456,
+                f07_bytes,
             )
         });
 
@@ -335,10 +330,7 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
         fixture_count: manifest_entries.len(),
         files: manifest_entries,
     };
-    let mut manifest_bytes = Vec::with_capacity(4_096);
-    serde_json::to_writer_pretty(&mut manifest_bytes, &manifest)
-        .map_err(|err| format!("failed serializing manifest.json: {err}"))?;
-    manifest_bytes.push(b'\n');
+    let manifest_bytes = encode_fixture_manifest_json(&manifest);
     fs::write(out_dir.join("manifest.json"), &manifest_bytes)
         .map_err(|err| format!("failed writing fixtures/ui/manifest.json: {err}"))?;
 
@@ -1712,35 +1704,252 @@ fn push_usdc_display(buf: &mut Vec<u8>, raw: u128) {
     buf.extend_from_slice(b" USDC");
 }
 
-/// Appends RFC 8259 JSON string content (without surrounding quotes), matching `serde_json`.
+#[inline]
+const fn swar_needs_json_escape(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = word.wrapping_sub(0x2020_2020_2020_2020) & !word & HI;
+    let q_xor = word ^ 0x2222_2222_2222_2222;
+    let quote = q_xor.wrapping_sub(LO) & !q_xor & HI;
+    let b_xor = word ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let slash = b_xor.wrapping_sub(LO) & !b_xor & HI;
+    (ctrl | quote | slash) != 0
+}
+
+#[inline]
+fn push_i64(buf: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        buf.push(b'-');
+    }
+    push_u64(buf, value.unsigned_abs());
+}
+
+/// Appends RFC 8259 JSON string content (without surrounding quotes) using SWAR chunked scanning
+/// and bulk slice copies, matching `serde_json` byte-for-byte.
 fn push_json_str_body(buf: &mut Vec<u8>, text: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = text.as_bytes();
-    if !bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20) {
-        buf.extend_from_slice(bytes);
-        return;
-    }
-    for &b in bytes {
-        match b {
-            b'"' => buf.extend_from_slice(b"\\\""),
-            b'\\' => buf.extend_from_slice(b"\\\\"),
-            0x08 => buf.extend_from_slice(b"\\b"),
-            0x0c => buf.extend_from_slice(b"\\f"),
-            b'\n' => buf.extend_from_slice(b"\\n"),
-            b'\r' => buf.extend_from_slice(b"\\r"),
-            b'\t' => buf.extend_from_slice(b"\\t"),
-            0x00..=0x1f => {
-                buf.extend_from_slice(b"\\u00");
-                let hi = usize::from(b >> 4);
-                let lo = usize::from(b & 0x0f);
-                if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
-                    buf.push(h);
-                    buf.push(l);
-                }
+    let len = bytes.len();
+    let mut run_start = 0usize;
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(rem) = bytes.get(pos..) else { break };
+        let (chunks, _) = rem.as_chunks::<8>();
+        for &chunk in chunks {
+            if swar_needs_json_escape(u64::from_ne_bytes(chunk)) {
+                break;
             }
-            _ => buf.push(b),
+            pos = pos.saturating_add(8);
+        }
+        while let Some(&b) = bytes.get(pos) {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                if let Some(clean) = bytes.get(run_start..pos) {
+                    buf.extend_from_slice(clean);
+                }
+                match b {
+                    b'"' => buf.extend_from_slice(b"\\\""),
+                    b'\\' => buf.extend_from_slice(b"\\\\"),
+                    0x08 => buf.extend_from_slice(b"\\b"),
+                    0x0c => buf.extend_from_slice(b"\\f"),
+                    b'\n' => buf.extend_from_slice(b"\\n"),
+                    b'\r' => buf.extend_from_slice(b"\\r"),
+                    b'\t' => buf.extend_from_slice(b"\\t"),
+                    _ => {
+                        buf.extend_from_slice(b"\\u00");
+                        let hi = usize::from(b >> 4);
+                        let lo = usize::from(b & 0x0f);
+                        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+                            buf.push(h);
+                            buf.push(l);
+                        }
+                    }
+                }
+                pos = pos.saturating_add(1);
+                run_start = pos;
+                break;
+            }
+            pos = pos.saturating_add(1);
         }
     }
+    if let Some(tail) = bytes.get(run_start..) {
+        buf.extend_from_slice(tail);
+    }
+}
+
+/// Compact zero-DOM pretty-JSON buffer writer (2-space indentation matching `serde_json`).
+struct PrettyJsonBuf(Vec<u8>);
+
+impl PrettyJsonBuf {
+    const SPACES: &'static [u8; 20] = b"                    ";
+
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    #[inline]
+    fn raw(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn indent(&mut self, n: usize) {
+        if let Some(sp) = Self::SPACES.get(..n) {
+            self.0.extend_from_slice(sp);
+        }
+    }
+
+    #[inline]
+    fn key(&mut self, ind: usize, k: &str) {
+        self.indent(ind);
+        self.0.push(b'"');
+        self.0.extend_from_slice(k.as_bytes());
+        self.0.extend_from_slice(b"\": ");
+    }
+
+    #[inline]
+    fn quoted(&mut self, s: &str) {
+        self.0.push(b'"');
+        push_json_str_body(&mut self.0, s);
+        self.0.push(b'"');
+    }
+
+    #[inline]
+    fn sf(&mut self, ind: usize, k: &str, v: &str) {
+        self.key(ind, k);
+        self.quoted(v);
+        self.raw(b",\n");
+    }
+
+    #[inline]
+    fn sl(&mut self, ind: usize, k: &str, v: &str) {
+        self.key(ind, k);
+        self.quoted(v);
+        self.0.push(b'\n');
+    }
+
+    #[inline]
+    fn osf(&mut self, ind: usize, k: &str, v: Option<&str>) {
+        self.key(ind, k);
+        if let Some(s) = v {
+            self.quoted(s);
+        } else {
+            self.raw(b"null");
+        }
+        self.raw(b",\n");
+    }
+
+    #[inline]
+    fn osl(&mut self, ind: usize, k: &str, v: Option<&str>) {
+        self.key(ind, k);
+        if let Some(s) = v {
+            self.quoted(s);
+        } else {
+            self.raw(b"null");
+        }
+        self.0.push(b'\n');
+    }
+
+    #[inline]
+    fn uf(&mut self, ind: usize, k: &str, v: u64) {
+        self.key(ind, k);
+        push_u64(&mut self.0, v);
+        self.raw(b",\n");
+    }
+
+    #[inline]
+    fn ul(&mut self, ind: usize, k: &str, v: u64) {
+        self.key(ind, k);
+        push_u64(&mut self.0, v);
+        self.0.push(b'\n');
+    }
+
+    #[inline]
+    fn zf(&mut self, ind: usize, k: &str, v: usize) {
+        self.uf(ind, k, u64::try_from(v).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn zl(&mut self, ind: usize, k: &str, v: usize) {
+        self.ul(ind, k, u64::try_from(v).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn ouf(&mut self, ind: usize, k: &str, v: Option<u64>) {
+        self.key(ind, k);
+        if let Some(n) = v {
+            push_u64(&mut self.0, n);
+        } else {
+            self.raw(b"null");
+        }
+        self.raw(b",\n");
+    }
+
+    #[inline]
+    fn oif(&mut self, ind: usize, k: &str, v: Option<i64>) {
+        self.key(ind, k);
+        if let Some(n) = v {
+            push_i64(&mut self.0, n);
+        } else {
+            self.raw(b"null");
+        }
+        self.raw(b",\n");
+    }
+
+    fn str_arr(&mut self, ind: usize, k: &str, items: &[String]) {
+        self.key(ind, k);
+        if items.is_empty() {
+            self.raw(b"[],\n");
+            return;
+        }
+        self.raw(b"[\n");
+        let item_ind = ind.saturating_add(2);
+        for (i, item) in items.iter().enumerate() {
+            self.indent(item_ind);
+            self.quoted(item);
+            self.raw(if i.saturating_add(1) < items.len() {
+                b",\n"
+            } else {
+                b"\n"
+            });
+        }
+        self.indent(ind);
+        self.raw(b"],\n");
+    }
+
+    #[inline]
+    fn close_item(&mut self, ind: usize, idx: usize, len: usize) {
+        self.indent(ind);
+        self.raw(if idx.saturating_add(1) < len {
+            b"},\n"
+        } else {
+            b"}\n"
+        });
+    }
+}
+
+fn encode_fixture_manifest_json(manifest: &FixtureManifest) -> Vec<u8> {
+    let mut w = PrettyJsonBuf::with_capacity(4_096);
+    w.raw(b"{\n");
+    w.sf(2, "schema_version", &manifest.schema_version);
+    w.uf(2, "frozen_clock_unix_secs", manifest.frozen_clock_unix_secs);
+    w.sf(2, "frozen_clock_iso", &manifest.frozen_clock_iso);
+    w.zf(2, "fixture_count", manifest.fixture_count);
+    w.key(2, "files");
+    if manifest.files.is_empty() {
+        w.raw(b"[]\n}\n");
+        return w.0;
+    }
+    w.raw(b"[\n");
+    for (i, e) in manifest.files.iter().enumerate() {
+        w.raw(b"    {\n");
+        w.sf(6, "file", &e.file);
+        w.sf(6, "scenario", &e.scenario);
+        w.zf(6, "bytes", e.bytes);
+        w.sl(6, "sha256", &e.sha256);
+        w.close_item(4, i, manifest.files.len());
+    }
+    w.raw(b"  ]\n}\n");
+    w.0
 }
 
 /// Writes a canonical alphabetically ordered `SignedBaseAmountWire` JSON object at `indent`.
@@ -2207,11 +2416,139 @@ fn write_fixture_04_ledger_wall_520(out_dir: &Path) -> Result<FixtureManifestEnt
 // Fixture 05: Historical Analytics TWR/MWR/Lots Reconciliation
 // ============================================================================
 
+fn write_checkpoint_row_json(w: &mut PrettyJsonBuf, r: &HistoricalCheckpointRowDto) {
+    w.raw(b"        {\n");
+    w.sf(10, "block_hash", &r.block_hash);
+    w.uf(10, "block_number", r.block_number);
+    w.sf(10, "chain", &r.chain);
+    w.sf(10, "completeness", &r.completeness);
+    w.oif(10, "cumulative_mwr_bps", r.cumulative_mwr_bps);
+    w.oif(10, "cumulative_twr_bps", r.cumulative_twr_bps);
+    w.sf(
+        10,
+        "external_cashflow_base_raw",
+        &r.external_cashflow_base_raw,
+    );
+    w.sf(10, "gas_fees_base_raw", &r.gas_fees_base_raw);
+    w.sf(10, "incentives_base_raw", &r.incentives_base_raw);
+    w.ouf(
+        10,
+        "inefficiency_gap_bps",
+        r.inefficiency_gap_bps.map(u64::from),
+    );
+    w.ouf(10, "layer_depth", r.layer_depth.map(u64::from));
+    w.sf(10, "native_yield_base_raw", &r.native_yield_base_raw);
+    w.osf(
+        10,
+        "onchain_mark_base_raw",
+        r.onchain_mark_base_raw.as_deref(),
+    );
+    w.osf(10, "position_id", r.position_id.as_deref());
+    w.sf(10, "principal_base_raw", &r.principal_base_raw);
+    w.osf(10, "protocol", r.protocol.as_deref());
+    w.sf(10, "protocol_fees_base_raw", &r.protocol_fees_base_raw);
+    w.sf(10, "realized_pnl_base_raw", &r.realized_pnl_base_raw);
+    w.sf(10, "swap_fees_base_raw", &r.swap_fees_base_raw);
+    w.osf(
+        10,
+        "swap_realizable_base_raw",
+        r.swap_realizable_base_raw.as_deref(),
+    );
+    w.uf(10, "timestamp_unix_secs", r.timestamp_unix_secs);
+    w.sl(10, "unrealized_pnl_base_raw", &r.unrealized_pnl_base_raw);
+}
+
+fn encode_fixture_05_historical_analytics_json(
+    a: &AnalyzeResponse,
+    journal_events_count: usize,
+) -> Vec<u8> {
+    let cap = 16_384usize
+        .saturating_add(a.export.series.len().saturating_mul(896))
+        .saturating_add(a.reconciliation_csv.len().saturating_mul(2))
+        .saturating_add(a.reconciliation_json.len().saturating_mul(2));
+    let mut w = PrettyJsonBuf::with_capacity(cap);
+    w.raw(b"{\n  \"analysis\": {\n");
+    w.sf(4, "address", &a.address);
+    w.sf(4, "chain", &a.chain);
+    w.zf(
+        4,
+        "discovered_interactions_count",
+        a.discovered_interactions_count,
+    );
+    w.zf(
+        4,
+        "discovered_positions_count",
+        a.discovered_positions_count,
+    );
+    let e = &a.export;
+    w.raw(b"    \"export\": {\n");
+    w.sf(6, "address", &e.address);
+    w.sf(6, "base_currency", &e.base_currency);
+    w.sf(6, "cost_basis_method", &e.cost_basis_method);
+    w.uf(6, "from_unix_secs", e.from_unix_secs);
+    w.sf(6, "schema_version", &e.schema_version);
+    w.raw(b"      \"series\": ");
+    if e.series.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, row) in e.series.iter().enumerate() {
+            write_checkpoint_row_json(&mut w, row);
+            w.close_item(8, i, e.series.len());
+        }
+        w.raw(b"      ],\n");
+    }
+    let s = &e.summary;
+    w.raw(b"      \"summary\": {\n");
+    w.oif(8, "cumulative_mwr_bps", s.cumulative_mwr_bps);
+    w.oif(8, "cumulative_twr_bps", s.cumulative_twr_bps);
+    w.osf(8, "end_nav_base_raw", s.end_nav_base_raw.as_deref());
+    w.uf(8, "max_drawdown_bps", u64::from(s.max_drawdown_bps));
+    w.sf(
+        8,
+        "net_external_cashflow_base_raw",
+        &s.net_external_cashflow_base_raw,
+    );
+    w.osf(8, "start_nav_base_raw", s.start_nav_base_raw.as_deref());
+    w.osl(8, "total_pnl_base_raw", s.total_pnl_base_raw.as_deref());
+    w.raw(b"      },\n");
+    w.ul(6, "to_unix_secs", e.to_unix_secs);
+    w.raw(b"    },\n");
+    w.str_arr(4, "lot_accounting_warnings", &a.lot_accounting_warnings);
+    w.raw(b"    \"lots\": ");
+    if a.lots.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, lot) in a.lots.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.uf(8, "acquired_unix_secs", lot.acquired_unix_secs);
+            w.sf(8, "asset", &lot.asset);
+            w.sf(8, "cost_basis_base_raw", &lot.cost_basis_base_raw);
+            w.uf(8, "lot_id", lot.lot_id);
+            w.sf(8, "original_quantity_raw", &lot.original_quantity_raw);
+            w.sl(8, "remaining_quantity_raw", &lot.remaining_quantity_raw);
+            w.close_item(6, i, a.lots.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.sf(4, "reconciliation_csv", &a.reconciliation_csv);
+    w.sf(4, "reconciliation_json", &a.reconciliation_json);
+    w.sl(4, "schema_version", &a.schema_version);
+    w.raw(b"  },\n");
+    w.uf(2, "frozen_unix_secs", FROZEN_UNIX_SECS);
+    w.zf(2, "journal_events_count", journal_events_count);
+    w.sf(2, "scenario", "historical_analytics_reconcile");
+    w.sl(2, "schema_version", SCHEMA_VERSION);
+    w.0.push(b'}');
+    w.0
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "builds 90-day multi-chain checkpoints with external deposits/withdrawals, honest Unpriced gap, LotLedger, and exact RFC 4180 CSV/JSON"
 )]
-fn build_fixture_05_historical_analytics() -> Result<serde_json::Value, String> {
+fn build_fixture_05_historical_analytics_bytes() -> Result<Vec<u8>, String> {
     let base_usdc = usdc_base_asset();
     let day_secs: u64 = 86_400;
     // Strictly aligned to Q3/Q4 2026 window: 2026-09-01T00:00:00Z ..= 2026-11-28T14:30:00Z
@@ -2415,13 +2752,10 @@ fn build_fixture_05_historical_analytics() -> Result<serde_json::Value, String> 
         reconciliation_json: json,
     };
 
-    Ok(serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "scenario": "historical_analytics_reconcile",
-        "frozen_unix_secs": FROZEN_UNIX_SECS,
-        "journal_events_count": ledger.journal().len(),
-        "analysis": response
-    }))
+    Ok(encode_fixture_05_historical_analytics_json(
+        &response,
+        ledger.journal().len(),
+    ))
 }
 
 // ============================================================================
@@ -2618,14 +2952,306 @@ fn build_fixture_06_hazard_slab() -> Result<serde_json::Value, String> {
 // Fixture 07: Score Editor ADR-025 35-Module Catalog + Real Compile & Diagnostics
 // ============================================================================
 
+fn write_source_span_json(w: &mut PrettyJsonBuf, sp: &SourceSpanDto, ind: usize) {
+    let f = ind.saturating_add(2);
+    w.raw(b"{\n");
+    w.uf(f, "end", u64::from(sp.end));
+    w.uf(f, "file_id", u64::from(sp.file_id));
+    if sp.start_col.is_some() || sp.start_line.is_some() {
+        w.uf(f, "start", u64::from(sp.start));
+    } else {
+        w.ul(f, "start", u64::from(sp.start));
+    }
+    if let Some(col) = sp.start_col {
+        if sp.start_line.is_some() {
+            w.uf(f, "start_col", u64::from(col));
+        } else {
+            w.ul(f, "start_col", u64::from(col));
+        }
+    }
+    if let Some(line) = sp.start_line {
+        w.ul(f, "start_line", u64::from(line));
+    }
+    w.indent(ind);
+    w.0.push(b'}');
+}
+
+fn write_diagnostic_envelope_json(w: &mut PrettyJsonBuf, env: &DiagnosticEnvelopeDto) {
+    w.raw(b"    \"diagnostics\": {\n      \"diagnostics\": ");
+    if env.diagnostics.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (di, d) in env.diagnostics.iter().enumerate() {
+            w.raw(b"        {\n");
+            w.sf(10, "code", &d.code);
+            w.osf(10, "help", d.help.as_deref());
+            w.sf(10, "hpm_code", &d.hpm_code);
+            w.raw(b"          \"labels\": ");
+            if d.labels.is_empty() {
+                w.raw(b"[],\n");
+            } else {
+                w.raw(b"[\n");
+                for (li, l) in d.labels.iter().enumerate() {
+                    w.raw(b"            {\n              \"is_primary\": ");
+                    w.raw(if l.is_primary {
+                        b"true,\n"
+                    } else {
+                        b"false,\n"
+                    });
+                    w.sf(14, "message", &l.message);
+                    w.raw(b"              \"span\": ");
+                    write_source_span_json(w, &l.span, 14);
+                    w.0.push(b'\n');
+                    w.close_item(12, li, d.labels.len());
+                }
+                w.raw(b"          ],\n");
+            }
+            w.sf(10, "message", &d.message);
+            w.raw(b"          \"primary_span\": ");
+            if let Some(ref ps) = d.primary_span {
+                write_source_span_json(w, ps, 10);
+            } else {
+                w.raw(b"null");
+            }
+            w.raw(b",\n          \"remediations\": ");
+            if d.remediations.is_empty() {
+                w.raw(b"[],\n");
+            } else {
+                w.raw(b"[\n");
+                for (ri, r) in d.remediations.iter().enumerate() {
+                    w.raw(b"            {\n");
+                    w.sf(14, "applicability", &r.applicability);
+                    w.raw(b"              \"edits\": ");
+                    if r.edits.is_empty() {
+                        w.raw(b"[],\n");
+                    } else {
+                        w.raw(b"[\n");
+                        for (ei, e) in r.edits.iter().enumerate() {
+                            w.raw(b"                {\n");
+                            w.sf(18, "replacement", &e.replacement);
+                            w.raw(b"                  \"span\": ");
+                            write_source_span_json(w, &e.span, 18);
+                            w.0.push(b'\n');
+                            w.close_item(16, ei, r.edits.len());
+                        }
+                        w.raw(b"              ],\n");
+                    }
+                    w.sl(14, "message", &r.message);
+                    w.close_item(12, ri, d.remediations.len());
+                }
+                w.raw(b"          ],\n");
+            }
+            w.sl(10, "severity", &d.severity);
+            w.close_item(8, di, env.diagnostics.len());
+        }
+        w.raw(b"      ],\n");
+    }
+    w.zf(6, "error_count", env.error_count);
+    w.sf(6, "schema_version", &env.schema_version);
+    w.zl(6, "warning_count", env.warning_count);
+    w.raw(b"    },\n");
+}
+
+fn write_compile_actions_and_calls_json(w: &mut PrettyJsonBuf, resp: &CompileResponse) {
+    w.raw(b"{\n    \"actions\": ");
+    if resp.actions.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, a) in resp.actions.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.sf(8, "chain", &a.chain);
+            w.sf(8, "label", &a.label);
+            w.uf(8, "node_id", u64::from(a.node_id));
+            w.sf(8, "op", &a.op);
+            w.sl(8, "stage", &a.stage);
+            w.close_item(6, i, resp.actions.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.raw(b"    \"contract_calls\": ");
+    if resp.contract_calls.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, c) in resp.contract_calls.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.zf(8, "arg_count", c.arg_count);
+            w.sf(8, "chain", &c.chain);
+            w.sf(8, "contract_alias", &c.contract_alias);
+            w.osf(8, "encoded_calldata_hex", c.encoded_calldata_hex.as_deref());
+            w.sf(8, "label", &c.label);
+            w.osf(8, "method_name", c.method_name.as_deref());
+            w.sf(8, "native_value_wei", &c.native_value_wei);
+            w.uf(8, "node_id", u64::from(c.node_id));
+            w.osf(8, "selector_hex", c.selector_hex.as_deref());
+            w.sl(8, "target", &c.target);
+            w.close_item(6, i, resp.contract_calls.len());
+        }
+        w.raw(b"    ],\n");
+    }
+}
+
+fn write_compile_response_json(w: &mut PrettyJsonBuf, resp: &CompileResponse) {
+    write_compile_actions_and_calls_json(w, resp);
+    write_diagnostic_envelope_json(w, &resp.diagnostics);
+    w.raw(b"    \"positions\": ");
+    if resp.positions.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, p) in resp.positions.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.sf(8, "base_currency", &p.base_currency);
+            w.sf(8, "chain", &p.chain);
+            w.sf(8, "custody_root", &p.custody_root);
+            w.sf(8, "id", &p.id);
+            w.uf(8, "layer_depth", u64::from(p.layer_depth));
+            w.sf(8, "layer_kind", &p.layer_kind);
+            w.sf(8, "owner", &p.owner);
+            w.osf(8, "parent", p.parent.as_deref());
+            w.osf(8, "pool_address", p.pool_address.as_deref());
+            w.osf(8, "protocol", p.protocol.as_deref());
+            w.sf(8, "receipt_asset", &p.receipt_asset);
+            w.sf(8, "receipt_standard", &p.receipt_standard);
+            w.osl(8, "underlying_protocol", p.underlying_protocol.as_deref());
+            w.close_item(6, i, resp.positions.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.osf(4, "program_id", resp.program_id.as_deref());
+    w.str_arr(4, "protocols_used", &resp.protocols_used);
+    if let Some(ref rendered) = resp.rendered_diagnostics {
+        w.sf(4, "rendered_diagnostics", rendered);
+    }
+    w.sf(4, "schema_version", &resp.schema_version);
+    w.raw(if resp.success {
+        b"    \"success\": true,\n    \"workspace\": "
+    } else {
+        b"    \"success\": false,\n    \"workspace\": "
+    });
+    if let Some(ref ws) = resp.workspace {
+        w.raw(b"{\n");
+        w.sf(6, "async_strategy", &ws.async_strategy);
+        w.osf(6, "base_currency", ws.base_currency.as_deref());
+        w.sf(6, "default_backend", &ws.default_backend);
+        w.osf(6, "default_owner", ws.default_owner.as_deref());
+        w.sf(6, "name", &ws.name);
+        w.sl(6, "schema_version", &ws.schema_version);
+        w.raw(b"    }\n  }");
+    } else {
+        w.raw(b"null\n  }");
+    }
+}
+
+fn write_protocol_catalog_json(w: &mut PrettyJsonBuf, cat: &ProtocolCatalogResponse) {
+    w.raw(b"{\n");
+    w.zf(4, "archetype_count", cat.archetype_count);
+    w.zf(4, "catalog_module_count", cat.catalog_module_count);
+    w.raw(b"    \"contract_bindings\": ");
+    if cat.contract_bindings.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, b) in cat.contract_bindings.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.sf(8, "abi_path", &b.abi_path);
+            w.sf(8, "address", &b.address);
+            w.uf(8, "chain_id", b.chain_id);
+            w.sf(8, "codehash", &b.codehash);
+            w.sf(8, "id", &b.id);
+            w.sf(8, "protocol", &b.protocol);
+            w.sf(8, "proxy_kind", &b.proxy_kind);
+            w.uf(8, "tier", u64::from(b.tier));
+            w.sl(8, "version", &b.version);
+            w.close_item(6, i, cat.contract_bindings.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.raw(b"    \"depends_on_dag\": ");
+    if cat.depends_on_dag.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, e) in cat.depends_on_dag.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.sf(8, "from_path", &e.from_path);
+            w.sl(8, "to_path", &e.to_path);
+            w.close_item(6, i, cat.depends_on_dag.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.zf(4, "manifest_contracts_count", cat.manifest_contracts_count);
+    w.zf(4, "module_count", cat.module_count);
+    w.raw(b"    \"modules\": ");
+    if cat.modules.is_empty() {
+        w.raw(b"[],\n");
+    } else {
+        w.raw(b"[\n");
+        for (i, m) in cat.modules.iter().enumerate() {
+            w.raw(b"      {\n");
+            w.str_arr(8, "depends_on", &m.depends_on);
+            w.sf(8, "id", &m.id);
+            w.sf(8, "import_snippet", &m.import_snippet);
+            w.sf(8, "kind", &m.kind);
+            w.sf(8, "path", &m.path);
+            w.str_arr(8, "protocols", &m.protocols);
+            w.sf(8, "sha256", &m.sha256);
+            w.sl(8, "version", &m.version);
+            w.close_item(6, i, cat.modules.len());
+        }
+        w.raw(b"    ],\n");
+    }
+    w.zf(4, "protocol_count", cat.protocol_count);
+    w.zf(4, "protocol_module_count", cat.protocol_module_count);
+    w.str_arr(4, "protocols", &cat.protocols);
+    w.sf(4, "schema_version", &cat.schema_version);
+    w.zl(
+        4,
+        "verified_contract_bindings_count",
+        cat.verified_contract_bindings_count,
+    );
+    w.raw(b"  }");
+}
+
+fn encode_fixture_07_score_editor_catalog_json(
+    catalog: &ProtocolCatalogResponse,
+    starter_strategy_hcl: &str,
+    valid_compile: &CompileResponse,
+    diagnostic_sample_hcl: &str,
+    diagnostic_compile: &CompileResponse,
+) -> Vec<u8> {
+    let cap = 24_576usize
+        .saturating_add(catalog.contract_bindings.len().saturating_mul(384))
+        .saturating_add(catalog.modules.len().saturating_mul(640))
+        .saturating_add(starter_strategy_hcl.len().saturating_mul(2))
+        .saturating_add(diagnostic_sample_hcl.len().saturating_mul(2));
+    let mut w = PrettyJsonBuf::with_capacity(cap);
+    w.raw(b"{\n  \"catalog\": ");
+    write_protocol_catalog_json(&mut w, catalog);
+    w.raw(b",\n  \"diagnostic_compile\": ");
+    write_compile_response_json(&mut w, diagnostic_compile);
+    w.raw(b",\n");
+    w.sf(2, "diagnostic_sample_hcl", diagnostic_sample_hcl);
+    w.uf(2, "frozen_unix_secs", FROZEN_UNIX_SECS);
+    w.sf(2, "scenario", "score_editor_adr025_catalog");
+    w.sf(2, "schema_version", SCHEMA_VERSION);
+    w.sf(2, "starter_strategy_hcl", starter_strategy_hcl);
+    w.raw(b"  \"valid_compile\": ");
+    write_compile_response_json(&mut w, valid_compile);
+    w.raw(b"\n}");
+    w.0
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "compiles both valid 4-layer HCL strategy and broken diagnostic HCL sample against live ADR-025 protocol registry"
 )]
-fn build_fixture_07_score_editor_catalog(
+fn build_fixture_07_score_editor_catalog_bytes(
     protocol_registry: &ProtocolModuleRegistry,
     contract_registry: &ContractRegistry,
-) -> Result<serde_json::Value, String> {
+) -> Result<(Vec<u8>, usize), String> {
     let weth_sha = sha_pin(protocol_registry, "protocols/weth/protocol.hcl")?;
     let clm_sha = sha_pin(protocol_registry, "protocols/beefy_clm/protocol.hcl")?;
     let pendle_sha = sha_pin(protocol_registry, "protocols/pendle_v4/protocol.hcl")?;
@@ -2837,16 +3463,15 @@ position "illegal_pendle" {{
         Ok::<_, String>((catalog, valid_compile, broken_compile))
     })?;
 
-    Ok(serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "scenario": "score_editor_adr025_catalog",
-        "frozen_unix_secs": FROZEN_UNIX_SECS,
-        "catalog": catalog,
-        "starter_strategy_hcl": valid_strategy,
-        "valid_compile": valid_compile,
-        "diagnostic_sample_hcl": broken_strategy,
-        "diagnostic_compile": broken_compile
-    }))
+    let protocol_count = catalog.protocol_count;
+    let bytes = encode_fixture_07_score_editor_catalog_json(
+        &catalog,
+        &valid_strategy,
+        &valid_compile,
+        &broken_strategy,
+        &broken_compile,
+    );
+    Ok((bytes, protocol_count))
 }
 
 // ============================================================================
@@ -3648,6 +4273,79 @@ mod tests {
             String::from_utf8(buf).expect("valid utf8"),
             serde_json::to_string(&tricky).expect("serde_json string"),
             "push_json_str_body must match serde_json escaping"
+        );
+    }
+
+    #[test]
+    fn direct_fixtures_05_07_and_manifest_match_serde_json_byte_for_byte() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let contracts =
+            super::ContractRegistry::load_from_dir(&root.join("contracts")).expect("contracts");
+        let protocols =
+            super::ProtocolModuleRegistry::load_from_workspace(root).expect("protocols");
+
+        let f05_direct = super::build_fixture_05_historical_analytics_bytes().expect("f05 direct");
+        let f05_val: serde_json::Value =
+            serde_json::from_slice(&f05_direct).expect("f05 direct valid JSON");
+        let mut f05_ref = Vec::with_capacity(f05_direct.len());
+        serde_json::to_writer_pretty(&mut f05_ref, &f05_val).expect("f05 ref");
+        assert_eq!(
+            f05_direct, f05_ref,
+            "direct Fixture 05 JSON must match serde_json::to_writer_pretty byte-for-byte"
+        );
+
+        let (f07_direct, proto_count) =
+            super::build_fixture_07_score_editor_catalog_bytes(&protocols, &contracts)
+                .expect("f07 direct");
+        let f07_val: serde_json::Value =
+            serde_json::from_slice(&f07_direct).expect("f07 direct valid JSON");
+        assert_eq!(
+            u64::try_from(proto_count).expect("u64"),
+            f07_val
+                .get("catalog")
+                .and_then(|c| c.get("protocol_count"))
+                .and_then(serde_json::Value::as_u64)
+                .expect("protocol_count")
+        );
+        let mut f07_ref = Vec::with_capacity(f07_direct.len());
+        serde_json::to_writer_pretty(&mut f07_ref, &f07_val).expect("f07 ref");
+        assert_eq!(
+            f07_direct, f07_ref,
+            "direct Fixture 07 JSON must match serde_json::to_writer_pretty byte-for-byte"
+        );
+
+        let manifest = super::FixtureManifest {
+            schema_version: String::from(super::SCHEMA_VERSION),
+            frozen_clock_unix_secs: super::FROZEN_UNIX_SECS,
+            frozen_clock_iso: super::format_unix_secs_iso8601(super::FROZEN_UNIX_SECS),
+            fixture_count: 2,
+            files: vec![
+                super::FixtureManifestEntry {
+                    file: String::from("05-historical-analytics-reconcile.json"),
+                    scenario: String::from("Historical \"quoted\" \\ scenario"),
+                    bytes: f05_direct.len(),
+                    sha256: String::from(
+                        "a949ffeee29df4c67c396a96be5b23172a8da82df2d881d91ab51aa65d8175ab",
+                    ),
+                },
+                super::FixtureManifestEntry {
+                    file: String::from("07-score-editor-catalog.json"),
+                    scenario: String::from("Score Editor catalog"),
+                    bytes: f07_direct.len(),
+                    sha256: String::from(
+                        "b177234f2695f05ae56cc2b4837408298049fba5b3cd2c8ebda1d1aacd2129ca",
+                    ),
+                },
+            ],
+        };
+        let man_direct = super::encode_fixture_manifest_json(&manifest);
+        let mut man_ref = Vec::with_capacity(man_direct.len());
+        serde_json::to_writer_pretty(&mut man_ref, &manifest).expect("manifest ref");
+        man_ref.push(b'\n');
+        assert_eq!(
+            man_direct, man_ref,
+            "direct manifest.json must match serde_json::to_writer_pretty byte-for-byte"
         );
     }
 }

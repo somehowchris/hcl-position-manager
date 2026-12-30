@@ -6,11 +6,13 @@
  * - Cursor-only `DOC_CACHE` fast path sends ~60 B scalar cursor queries and reuses cached
  *   `graph` / `diagnostics` object references (zero multi-MiB `postMessage` structured clone
  *   and zero downstream React graph re-renders on caret moves).
+ * - A clean V2 analysis can cover plain text appended to an existing EOF line comment.
  * - Clean silent degradation to pure-TS `fallbackAnalyzer.ts` when Worker or WASM fails
  *   (zero `console.*` errors, zero unsolicited backend HTTP calls).
  */
 
 import type { ProtocolModuleEntry } from "@/lib/api/types";
+import { sameGraphValue } from "./graphEquality";
 import type {
   HclAnalyzeIncrementalFullResponse,
   HclAnalyzeRequest,
@@ -48,6 +50,47 @@ interface PendingRequest {
 const WORKER_SCRIPT_URL = "/wasm/hcl-worker.js";
 const INIT_TIMEOUT_MS = 8_000;
 const RPC_TIMEOUT_MS = 5_000;
+// Keep in sync with MAX_WASM_SOURCE_BYTES in hpm-wasm/src/analyzer.rs.
+const MAX_WASM_SOURCE_BYTES = 2 * 1024 * 1024;
+
+interface TrailingComment {
+  readonly source: string;
+  readonly remainingBytes: number;
+}
+
+function eligibleTrailingComment(
+  req: HclAnalyzeRequest,
+  full: HclAnalyzeIncrementalFullResponse,
+): TrailingComment | null {
+  // Only a clean, fully parsed V2 document establishes this invariant. Its program
+  // digest covers desired state and providers, and no node spans the EOF comment.
+  const { source } = req;
+  if (
+    full.unchanged !== false ||
+    !full.doc_version ||
+    full.doc_version !== (full.doc_version >>> 0) ||
+    full.version !== req.version ||
+    !full.ok ||
+    full.diagnostics.length !== 0 ||
+    full.schema_generation !== "v2" ||
+    full.graph.mode !== "solved" ||
+    !full.program_id ||
+    full.active_node_id !== null ||
+    req.cursor_utf16 !== source.length ||
+    req.input_bindings !== undefined
+  ) {
+    return null;
+  }
+
+  // In a successful parse this line cannot close a string, template, block
+  // comment (e.g. "# */") or heredoc (the delimiter must be an identifier).
+  const newline = source.lastIndexOf("\n");
+  if (newline < 0 || !/^#[\w .,-]*$/.test(source.slice(newline + 1))) return null;
+  // The incremental WASM string bridge replaces lone surrogates, unlike JSON lookups.
+  if (!source.isWellFormed?.() || source.includes("\ufeff")) return null;
+  const remainingBytes = MAX_WASM_SOURCE_BYTES - new TextEncoder().encode(source).length;
+  return remainingBytes > 0 ? { source, remainingBytes } : null;
+}
 
 function canonicalBindingsKey(bindings?: Readonly<Record<string, string>>): string {
   if (!bindings) return "";
@@ -55,6 +98,43 @@ function canonicalBindingsKey(bindings?: Readonly<Record<string, string>>): stri
   if (keys.length === 0) return "";
   keys.sort();
   return JSON.stringify(keys.map((k) => [k, bindings[k] ?? ""]));
+}
+
+// intel.rs resolves these literal assignments from the current line and the
+// catalog. Template, registry, member and namespace queries need the full file.
+const STATIC_VALUE = /^[ \t]*(?:chain|source_chain|dest_chain|backend|default_backend|async_strategy|receipt_standard|layer_kind|schema_version|mode|source|protocol)[ \t]*=[ \t]*"[a-zA-Z0-9_./-]*$/;
+const INTEGER_VALUE = /^[ \t]*[a-zA-Z_][a-zA-Z0-9_]*[ \t]*=[ \t]*[0-9]+$/;
+
+function completionPrefix(req: HclCursorRequest): HclCursorRequest {
+  // Match MAX_WASM_SOURCE_BYTES in hpm-wasm/src/analyzer.rs.
+  const maxBytes = 2 * 1024 * 1024;
+  const { source, cursor_utf16: cursor } = req;
+  if (
+    source.length < 4096 ||
+    source.length > maxBytes ||
+    req.path !== undefined ||
+    !Number.isSafeInteger(cursor) ||
+    cursor <= 0 ||
+    cursor > source.length
+  ) return req;
+  const start = source.lastIndexOf("\n", cursor - 1) + 1;
+  if (start === 0 || cursor - start > 512) return req;
+  const line = source.slice(start, cursor);
+  if (!STATIC_VALUE.test(line) && !INTEGER_VALUE.test(line)) return req;
+
+  // Preserve the JSON decoder and WASM byte limit for malformed or large inputs.
+  if (!source.isWellFormed?.()) return req;
+  // Each non-ASCII UTF-16 unit adds at most two bytes. Bound the scan on
+  // Unicode-heavy files and send the full source when the size is uncertain.
+  if (source.length * 3 > maxBytes) {
+    const nonAscii = /[\u0080-\uffff]/g;
+    let remaining = Math.min(512, (maxBytes - source.length) / 2);
+    while (nonAscii.test(source)) {
+      remaining -= 1;
+      if (remaining < 0) return req;
+    }
+  }
+  return { source: line, cursor_utf16: line.length };
 }
 
 function isDeltaHit(
@@ -66,31 +146,6 @@ function isDeltaHit(
   readonly active_node_id: string | null;
 } {
   return "unchanged" in res && res.unchanged === true;
-}
-
-// The worker sends plain JSON with bounded nesting. Compare all fields, including
-// source spans and diagnostic markers that can change without changing the plan ID.
-function sameGraphValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!sameGraphValue(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  let count = 0;
-  for (const key in left) {
-    if (!Object.hasOwn(left, key)) continue;
-    if (!Object.hasOwn(right, key) || !sameGraphValue(left[key], right[key])) return false;
-    count += 1;
-  }
-  return count === Object.keys(right).length;
 }
 
 function normalizeFullAnalyzeResponse(
@@ -133,6 +188,7 @@ export class HclLspWorkerClient {
   private lastAnalyzeBindingsKey = "";
   private lastDocVersion = 0;
   private lastFullResponse: HclAnalyzeResponse | null = null;
+  private comment: TrailingComment | null = null;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly modeListeners = new Set<(mode: LspEngineMode) => void>();
 
@@ -146,6 +202,7 @@ export class HclLspWorkerClient {
 
   public setCatalogModules(modules: readonly ProtocolModuleEntry[]): void {
     this.catalogModules = modules;
+    this.comment = null;
   }
 
   public subscribeMode(listener: (mode: LspEngineMode) => void): () => void {
@@ -161,6 +218,7 @@ export class HclLspWorkerClient {
     this.lastAnalyzeBindingsKey = "";
     this.lastDocVersion = 0;
     this.lastFullResponse = null;
+    this.comment = null;
   }
 
   private setMode(next: LspEngineMode): void {
@@ -279,6 +337,7 @@ export class HclLspWorkerClient {
     version: number,
     activeNodeId: string | null,
   ): HclAnalyzeResponse | null {
+    this.comment = null;
     const cached = this.lastFullResponse;
     if (!cached) return null;
     if (cached.version === version && cached.active_node_id === activeNodeId) {
@@ -299,6 +358,11 @@ export class HclLspWorkerClient {
     return merged;
   }
 
+  /** A replacement editor may share this worker with its predecessor. */
+  public nextAnalyzeVersion(): number {
+    return this.latestAnalyzeVersion + 1;
+  }
+
   public async analyze(req: HclAnalyzeRequest): Promise<HclAnalyzeResponse | null> {
     if (req.version < this.latestAnalyzeVersion) {
       return null;
@@ -313,15 +377,36 @@ export class HclLspWorkerClient {
     if (activeMode === "wasm") {
       try {
         const bindingsKey = canonicalBindingsKey(req.input_bindings);
-        const matchesCachedDoc =
-          this.lastFullResponse !== null &&
+        const matchesContext =
           this.lastDocVersion > 0 &&
-          req.source === this.lastAnalyzeSource &&
           req.path === this.lastAnalyzePath &&
           bindingsKey === this.lastAnalyzeBindingsKey;
 
+        const comment = this.comment;
+        const added = comment ? req.source.length - comment.source.length : 0;
+        if (
+          comment &&
+          matchesContext &&
+          this.lastFullResponse &&
+          req.input_bindings === undefined &&
+          req.cursor_utf16 === req.source.length &&
+          req.version === (req.version >>> 0) &&
+          added > 0 &&
+          added <= comment.remainingBytes &&
+          req.source.startsWith(comment.source) &&
+          /^[\w .,-]+$/.test(req.source.slice(comment.source.length))
+        ) {
+          // Each added ASCII unit is one byte. Keep the actual worker source and
+          // doc_version paired: cursor RPCs must never target a synthetic document.
+          this.comment = { source: req.source, remainingBytes: comment.remainingBytes - added };
+          return { ...this.lastFullResponse, version: req.version };
+        }
+
+        // Retire the shortcut before any analysis RPC, even one whose reply becomes stale.
+        this.comment = null;
+
         // Cursor-only fast path: send scalar doc_version + cursor_utf16 (~60 B, zero source copy).
-        if (matchesCachedDoc) {
+        if (matchesContext && this.lastFullResponse && req.source === this.lastAnalyzeSource) {
           const cursorReq: HclWorkerCursorRequest = {
             doc_version: this.lastDocVersion,
             version: req.version,
@@ -343,12 +428,13 @@ export class HclLspWorkerClient {
           this.lastDocVersion = 0;
         }
 
-        const wireRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
+        const payload = { ...req, client_doc_version: this.lastDocVersion };
+        let wireRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
           "analyze",
-          { ...req, client_doc_version: this.lastDocVersion },
+          payload,
           RPC_TIMEOUT_MS,
         );
-        if (this.disposed || req.version < this.latestAnalyzeVersion) {
+        if (this.disposed || payload.version < this.latestAnalyzeVersion) {
           return null;
         }
 
@@ -362,29 +448,23 @@ export class HclLspWorkerClient {
           }
           // Unexpected delta without matching local full response: request full payload once.
           this.clearAnalyzeCache();
-          const fullRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
+          wireRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
             "analyze",
-            { ...req, client_doc_version: 0 },
+            { ...payload, client_doc_version: 0 },
             RPC_TIMEOUT_MS,
           );
-          if (this.disposed || req.version < this.latestAnalyzeVersion || isDeltaHit(fullRes)) {
+          if (this.disposed || payload.version < this.latestAnalyzeVersion || isDeltaHit(wireRes)) {
             return null;
           }
-          const normalized = normalizeFullAnalyzeResponse(fullRes);
-          this.lastAnalyzeSource = req.source;
-          this.lastAnalyzePath = req.path;
-          this.lastAnalyzeBindingsKey = bindingsKey;
-          this.lastDocVersion = typeof fullRes.doc_version === "number" ? fullRes.doc_version : 0;
-          this.lastFullResponse = normalized;
-          return normalized;
         }
 
         const normalized = normalizeFullAnalyzeResponse(wireRes, this.lastFullResponse?.graph);
-        this.lastAnalyzeSource = req.source;
-        this.lastAnalyzePath = req.path;
+        this.lastAnalyzeSource = payload.source;
+        this.lastAnalyzePath = payload.path;
         this.lastAnalyzeBindingsKey = bindingsKey;
         this.lastDocVersion = typeof wireRes.doc_version === "number" ? wireRes.doc_version : 0;
         this.lastFullResponse = normalized;
+        this.comment = eligibleTrailingComment(payload, wireRes);
         return normalized;
       } catch {
         this.failToFallback("WASM analyze call failed");
@@ -401,11 +481,37 @@ export class HclLspWorkerClient {
     return analyzeFallback(req, this.catalogModules);
   }
 
+  private lookupRequest(req: HclCursorRequest): HclCursorRequest {
+    // Lookups on earlier lines have identical tokens, spans and symbols. Query the
+    // worker's actual parsed snapshot there to avoid reparsing it on every hover.
+    // Unconfirmed edits and positions on the final line always use the supplied text.
+    const parsed = this.lastAnalyzeSource;
+    if (
+      this.comment &&
+      parsed !== null &&
+      req.source.length > parsed.length &&
+      req.source === this.comment.source &&
+      req.path === this.lastAnalyzePath &&
+      Number.isInteger(req.cursor_utf16) &&
+      req.cursor_utf16 >= 0 &&
+      req.cursor_utf16 < parsed.lastIndexOf("\n")
+    ) {
+      return { ...req, source: parsed };
+    }
+    return req;
+  }
+
   public async complete(req: HclCursorRequest): Promise<HclCompletionsResponse> {
     const activeMode = await this.ensureReady();
     if (activeMode === "wasm") {
+      const query = req.source === this.lastAnalyzeSource ? req : completionPrefix(req);
+      if (query !== req) return this.completeLiteral(query, req);
       try {
-        return await this.sendRaw<HclCompletionsResponse>("complete", req, RPC_TIMEOUT_MS);
+        return await this.sendRaw<HclCompletionsResponse>(
+          "complete",
+          this.lookupRequest(req),
+          RPC_TIMEOUT_MS,
+        );
       } catch {
         this.failToFallback("WASM complete call failed");
       }
@@ -414,11 +520,28 @@ export class HclLspWorkerClient {
     return completeFallback(req, this.catalogModules);
   }
 
+  private async completeLiteral(
+    query: HclCursorRequest,
+    full: HclCursorRequest,
+  ): Promise<HclCompletionsResponse> {
+    try {
+      const result = await this.sendRaw<HclCompletionsResponse>("complete", query, RPC_TIMEOUT_MS);
+      return {
+        items: result.items,
+        replace_from_utf16: full.cursor_utf16 - query.cursor_utf16 + result.replace_from_utf16,
+      };
+    } catch {
+      this.failToFallback("WASM complete call failed");
+      const { completeFallback } = await loadFallbackAnalyzer();
+      return completeFallback(full, this.catalogModules);
+    }
+  }
+
   public async hover(req: HclCursorRequest): Promise<HclHoverResponse> {
     const activeMode = await this.ensureReady();
     if (activeMode === "wasm") {
       try {
-        return await this.sendRaw<HclHoverResponse>("hover", req, RPC_TIMEOUT_MS);
+        return await this.sendRaw<HclHoverResponse>("hover", this.lookupRequest(req), RPC_TIMEOUT_MS);
       } catch {
         this.failToFallback("WASM hover call failed");
       }
@@ -431,7 +554,11 @@ export class HclLspWorkerClient {
     const activeMode = await this.ensureReady();
     if (activeMode === "wasm") {
       try {
-        return await this.sendRaw<HclDefinitionResponse>("definition", req, RPC_TIMEOUT_MS);
+        return await this.sendRaw<HclDefinitionResponse>(
+          "definition",
+          this.lookupRequest(req),
+          RPC_TIMEOUT_MS,
+        );
       } catch {
         this.failToFallback("WASM definition call failed");
       }

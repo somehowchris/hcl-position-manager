@@ -6,16 +6,20 @@ use std::hash::BuildHasherDefault;
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
-use hpm_domain::{DiagCode, ExecutionTarget, MakinaDialect};
+use hpm_domain::{Chain, DiagCode, ExecutionTarget, MakinaDialect};
 use smallvec::SmallVec;
 
 use super::{
-    ApprovalEmissionState, EncodedSwapBatch, FastAddrMap, LegFundingMode, SwapBatchError,
-    SwapBatchPlan, SwapIntermediateCheck, SwapOutputFloor, SwapVenueEncoding, ValidatedBatchLedger,
+    ApprovalEmissionState, CurveLiquidityAbi, CurveSelectorKind, EncodedSwapBatch, FastAddrMap,
+    FastApprovalTotals, IntermediateBalances, LegFundingMode, MAINNET_USDT_ADDRESS,
+    ShiftedWireKind, SwapBatchError, SwapBatchPlan, SwapIntermediateCheck, SwapOutputFloor,
+    SwapVenueEncoding, ValidatedBatchLedger, accumulate_erc20_approval, addr_tail_u64,
     b256_address, build_call, build_erc20_approve_call, build_erc20_transfer_call,
     build_erc20_transfer_from_call, collect_exact_approvals, encode_address_array_tail,
     encode_route_plan_calls, encode_swap_leg_call, erc20_addr, estimate_swap_batch_plan_shape,
-    pinned_dynamic_tail, static_word, validate_plan_invariants, write_abi_u64, write_abi_zero,
+    pinned_dynamic_tail, reject_public_multicall3_approval, static_word, validate_leg_basics,
+    validate_permit2_bounds, validate_plan_header, validate_plan_invariants,
+    validate_venue_and_calldata_len, write_abi_u64, write_abi_zero,
 };
 use crate::guard::{
     SnapshotBalanceDeltaCheck, SnapshotMaxSpendCheck, SnapshotPostConditionBundle,
@@ -23,14 +27,15 @@ use crate::guard::{
     snapshotBalancesCall,
 };
 use crate::makina::{
-    require_makina_authorization, verify_makina_program_and_estimate_len, write_abi_address,
+    abi_padded_len, require_makina_authorization, verify_makina_program_and_estimate_len,
+    write_abi_address, write_abi_usize,
 };
 use crate::spec::{
     CallArg, CallArgRole, CallKind, CallList, LoweringCall, LoweringPolicy, LoweringRequest,
     MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, PostConditionGuardSpec,
     ReturnCaptureMode, ReturnDataShape, default_policy,
 };
-use crate::weiroll::estimate_weiroll_program_shape;
+use crate::weiroll::{WEIROLL_MAX_STATE_SLOTS, estimate_weiroll_program_shape};
 use crate::{
     ERC20_APPROVE_SELECTOR, LoweringError, MULTICALL3_ADDRESS, PERMIT2_APPROVE_SELECTOR,
     SealedBundle, WeirollDialect, lower_bundle, lower_bundle_inner,
@@ -257,28 +262,14 @@ pub fn estimate_swap_batch_envelope(
         SwapBatchBackend::PrivateExecutor { guard } => {
             return estimate_private_executor_envelope(plan, guard);
         }
-        SwapBatchBackend::Weiroll(_) | SwapBatchBackend::Makina { .. } => {}
+        SwapBatchBackend::Weiroll(config) => {
+            return estimate_weiroll_swap_batch_envelope(plan, config);
+        }
+        SwapBatchBackend::Makina { .. } => {}
     }
 
     let policy = default_policy();
     let (calls, outer_size) = match backend {
-        SwapBatchBackend::Weiroll(config) => {
-            let program = prepare_vm_swap_batch(plan, config)?;
-            let shape = estimate_weiroll_program_shape(
-                &program.calls,
-                WeirollDialect::EnsoPinnedVm,
-                policy,
-            )?;
-            let size = 132usize
-                .saturating_add(
-                    shape
-                        .commands_len
-                        .saturating_add(shape.state_len)
-                        .saturating_mul(32),
-                )
-                .saturating_add(shape.state_tail_bytes);
-            (program.calls, size)
-        }
         SwapBatchBackend::Makina { config, context } => {
             if context.expected_root.is_zero() {
                 return Err(LoweringError::MakinaAuthorizationMissing {
@@ -294,7 +285,9 @@ pub fn estimate_swap_batch_envelope(
             )?;
             (program.calls, size)
         }
-        SwapBatchBackend::DirectHolder | SwapBatchBackend::PrivateExecutor { .. } => {
+        SwapBatchBackend::DirectHolder
+        | SwapBatchBackend::PrivateExecutor { .. }
+        | SwapBatchBackend::Weiroll(_) => {
             return Err(invalid("unreachable swap batch backend"));
         }
     };
@@ -1015,6 +1008,29 @@ fn record_small_pipe_endpoint(
     slots.push((token, slot));
 }
 
+fn eligible_pipe_pair(
+    plan: &SwapBatchPlan<'_>,
+    math: Option<Address>,
+    slot: TokenPipeSlot,
+) -> Option<(usize, usize)> {
+    let (PipeEndpoint::One(producer), PipeEndpoint::One(consumer)) = (slot.producer, slot.consumer)
+    else {
+        return None;
+    };
+    if consumer <= producer {
+        return None;
+    }
+    let (prod_leg, cons_leg) = (plan.legs.get(producer)?, plan.legs.get(consumer)?);
+    if (prod_leg.venue.output_capture() != SwapOutputCapture::Uint256 && math.is_none())
+        || cons_leg.amount_in != prod_leg.min_amount_out
+        || !cons_leg.venue.supports_runtime_piped_amount()
+        || (cons_leg.venue.funding_mode() == LegFundingMode::ApproveSpender && math.is_none())
+    {
+        return None;
+    }
+    Some((producer, consumer))
+}
+
 fn evaluate_pipe_pair(
     plan: &SwapBatchPlan<'_>,
     math: Option<Address>,
@@ -1023,28 +1039,12 @@ fn evaluate_pipe_pair(
     pipe_to_consumer: &mut SmallVec<[Option<usize>; 16]>,
     piped_tokens: &mut Vec<Address>,
 ) {
-    let (PipeEndpoint::One(producer), PipeEndpoint::One(consumer)) = (slot.producer, slot.consumer)
-    else {
-        return;
-    };
-    if consumer <= producer {
-        return;
+    if let Some((producer, consumer)) = eligible_pipe_pair(plan, math, slot) {
+        if let Some(entry) = pipe_to_consumer.get_mut(producer) {
+            *entry = Some(consumer);
+        }
+        piped_tokens.push(token);
     }
-    let (Some(prod_leg), Some(cons_leg)) = (plan.legs.get(producer), plan.legs.get(consumer))
-    else {
-        return;
-    };
-    if (prod_leg.venue.output_capture() != SwapOutputCapture::Uint256 && math.is_none())
-        || cons_leg.amount_in != prod_leg.min_amount_out
-        || !cons_leg.venue.supports_runtime_piped_amount()
-        || (cons_leg.venue.funding_mode() == LegFundingMode::ApproveSpender && math.is_none())
-    {
-        return;
-    }
-    if let Some(entry) = pipe_to_consumer.get_mut(producer) {
-        *entry = Some(consumer);
-    }
-    piped_tokens.push(token);
 }
 
 /// Plans all eligible single-producer -> single-consumer intermediate runtime amount pipes in a
@@ -1307,6 +1307,568 @@ fn assert_leg_delta(
     Ok(call)
 }
 
+/// Closed-form Weiroll `(arg_desc_count, state_tail_bytes)` for every [`SwapVenueEncoding`]
+/// variant (exact match to [`encode_swap_leg_call`] + `estimate_weiroll_program_shape`).
+#[inline]
+fn weiroll_venue_call_shape(venue: &SwapVenueEncoding) -> (usize, usize) {
+    match venue {
+        SwapVenueEncoding::UniV2 { .. }
+        | SwapVenueEncoding::ShiftedDirect {
+            wire_kind: ShiftedWireKind::SmarDex | ShiftedWireKind::Carbon { .. },
+            ..
+        } => (5, 384),
+        SwapVenueEncoding::AeroV2 { .. } => (5, 448),
+        SwapVenueEncoding::UniV3 {
+            has_deadline: true, ..
+        }
+        | SwapVenueEncoding::AeroCl { .. }
+        | SwapVenueEncoding::Balancer { .. }
+        | SwapVenueEncoding::MaverickV1 { .. }
+        | SwapVenueEncoding::KyberElastic { .. } => (8, 512),
+        SwapVenueEncoding::UniV3 {
+            has_deadline: false,
+            ..
+        }
+        | SwapVenueEncoding::AlgebraV3 { .. } => (7, 448),
+        SwapVenueEncoding::CurveNg { .. }
+        | SwapVenueEncoding::MaverickV2 { .. }
+        | SwapVenueEncoding::ShiftedDirect {
+            wire_kind: ShiftedWireKind::CowAmm,
+            ..
+        }
+        | SwapVenueEncoding::CurveExchange {
+            selector_kind: CurveSelectorKind::NgReceiver | CurveSelectorKind::CryptoReceiver,
+            ..
+        } => (5, 320),
+        SwapVenueEncoding::CurveExchange { .. }
+        | SwapVenueEncoding::FluidDex { .. }
+        | SwapVenueEncoding::Pendle { sy_to_pt: true, .. } => (4, 256),
+        SwapVenueEncoding::Erc4626 { is_deposit: true }
+        | SwapVenueEncoding::ConvexSidechainBooster { .. }
+        | SwapVenueEncoding::ConvexCrvDepositor { .. }
+        | SwapVenueEncoding::ConvexBooster {
+            is_deposit: false, ..
+        } => (2, 128),
+        SwapVenueEncoding::Erc4626 { is_deposit: false }
+        | SwapVenueEncoding::ConvexBooster {
+            is_deposit: true, ..
+        } => (3, 192),
+        SwapVenueEncoding::Pendle {
+            sy_to_pt: false, ..
+        } => (5, 544),
+        SwapVenueEncoding::UniV4 { .. } => (3, 1184),
+        SwapVenueEncoding::PancakeInfinityCl { .. }
+        | SwapVenueEncoding::PancakeInfinityBin { .. } => (3, 1216),
+        SwapVenueEncoding::AeroMetaRouter { .. } => (3, 608),
+        SwapVenueEncoding::BalancerV2Vault { .. } => (7, 640),
+        SwapVenueEncoding::LiquidityBook { .. } => (5, 608),
+        SwapVenueEncoding::AmbientCroc { .. } => (2, 448),
+        SwapVenueEncoding::EkuboCore { .. } => (9, 576),
+        SwapVenueEncoding::DodoProxy { .. } | SwapVenueEncoding::DodoProxyWithFunding { .. } => {
+            (8, 544)
+        }
+        SwapVenueEncoding::WooFiRouter { .. }
+        | SwapVenueEncoding::ShiftedDirect {
+            wire_kind: ShiftedWireKind::BancorV3,
+            ..
+        } => (6, 384),
+        SwapVenueEncoding::ShiftedDirect {
+            wire_kind: ShiftedWireKind::KyberDmm,
+            ..
+        }
+        | SwapVenueEncoding::LiquidityBookV20 { .. } => (6, 480),
+        SwapVenueEncoding::CamelotV2 { .. } => (6, 448),
+        SwapVenueEncoding::CurveLiquidity {
+            abi,
+            coin_count,
+            is_deposit,
+            ..
+        } => {
+            let extra = usize::from(matches!(abi, CurveLiquidityAbi::TricryptoNgWeth))
+                .saturating_add(usize::from(abi.has_receiver()));
+            if !*is_deposit {
+                let n = 3usize.saturating_add(extra);
+                (n, n.saturating_mul(64))
+            } else if matches!(abi, CurveLiquidityAbi::StableNg) {
+                let tail_len = usize::from(*coin_count)
+                    .saturating_add(1)
+                    .saturating_mul(32);
+                (3, 160usize.saturating_add(tail_len))
+            } else {
+                let n = usize::from(*coin_count)
+                    .saturating_add(1)
+                    .saturating_add(extra);
+                (n, n.saturating_mul(64))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct WeirollEnvelopeAcc {
+    commands_len: usize,
+    state_len: usize,
+    state_tail_bytes: usize,
+    approval_call_count: usize,
+    permit2_call_count: usize,
+}
+
+impl WeirollEnvelopeAcc {
+    #[inline]
+    const fn add_call(&mut self, arg_desc_count: usize, slots: usize, tail_bytes: usize) {
+        let cmd_words = if arg_desc_count > 6 { 2 } else { 1 };
+        self.commands_len = self.commands_len.saturating_add(cmd_words);
+        self.state_len = self.state_len.saturating_add(slots);
+        self.state_tail_bytes = self.state_tail_bytes.saturating_add(tail_bytes);
+    }
+
+    #[inline]
+    const fn add_snapshot(&mut self, token_count: usize) {
+        self.add_call(
+            2,
+            2,
+            128usize.saturating_add(token_count.saturating_mul(32)),
+        );
+    }
+
+    #[inline]
+    const fn add_static_approve(&mut self) {
+        self.approval_call_count = self.approval_call_count.saturating_add(1);
+        self.add_call(2, 2, 128);
+    }
+
+    #[inline]
+    const fn add_permit2_approve(&mut self) {
+        self.permit2_call_count = self.permit2_call_count.saturating_add(1);
+        self.add_call(4, 4, 256);
+    }
+
+    const fn finish(self) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+        if self.state_len > WEIROLL_MAX_STATE_SLOTS {
+            return Err(LoweringError::StateCapacityExceeded {
+                code: DiagCode::E4008,
+                requested: WEIROLL_MAX_STATE_SLOTS.saturating_add(1),
+                max_slots: WEIROLL_MAX_STATE_SLOTS,
+            });
+        }
+        let words = self.commands_len.saturating_add(self.state_len);
+        Ok(SwapBatchEnvelopeEstimate {
+            tx_count: 1,
+            approval_call_count: self.approval_call_count,
+            permit2_call_count: self.permit2_call_count,
+            total_calldata_bytes: 132usize
+                .saturating_add(words.saturating_mul(32))
+                .saturating_add(self.state_tail_bytes),
+            atomic_singleton_eligible: true,
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn estimate_weiroll_via_program(
+    plan: &SwapBatchPlan<'_>,
+    config: SwapVmConfig,
+) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+    let program = prepare_vm_swap_batch(plan, config)?;
+    let shape = estimate_weiroll_program_shape(
+        &program.calls,
+        WeirollDialect::EnsoPinnedVm,
+        default_policy(),
+    )?;
+    let mut approval_call_count: usize = 0;
+    let mut permit2_call_count: usize = 0;
+    for call in &program.calls {
+        if call.selector == Some(ERC20_APPROVE_SELECTOR) {
+            approval_call_count = approval_call_count.saturating_add(1);
+        } else if call.selector == Some(PERMIT2_APPROVE_SELECTOR) {
+            permit2_call_count = permit2_call_count.saturating_add(1);
+        }
+    }
+    let words = shape.commands_len.saturating_add(shape.state_len);
+    Ok(SwapBatchEnvelopeEstimate {
+        tx_count: 1,
+        approval_call_count,
+        permit2_call_count,
+        total_calldata_bytes: 132usize
+            .saturating_add(words.saturating_mul(32))
+            .saturating_add(shape.state_tail_bytes),
+        atomic_singleton_eligible: true,
+    })
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-only accumulator; inline Small variant avoids heap allocation for <=16-leg routes"
+)]
+enum PipeSlots {
+    Small(SmallVec<[(Address, TokenPipeSlot); 16]>),
+    Large(FastAddrMap<Address, TokenPipeSlot>),
+}
+
+impl PipeSlots {
+    fn new(leg_count: usize) -> Self {
+        if leg_count <= 16 {
+            Self::Small(SmallVec::new())
+        } else {
+            Self::Large(FastAddrMap::with_capacity_and_hasher(
+                leg_count,
+                BuildHasherDefault::default(),
+            ))
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, token: Address, index: usize, dir: PipeDirection) {
+        match self {
+            Self::Small(slots) => record_small_pipe_endpoint(slots, token, index, dir),
+            Self::Large(map) => {
+                let slot = map.entry(token).or_insert(TokenPipeSlot::EMPTY);
+                match dir {
+                    PipeDirection::Producer => slot.producer.record(index),
+                    PipeDirection::Consumer => slot.consumer.record(index),
+                }
+            }
+        }
+    }
+
+    fn resolve(
+        self,
+        plan: &SwapBatchPlan<'_>,
+        math: Option<Address>,
+    ) -> (SmallVec<[bool; 16]>, SmallVec<[bool; 16]>, usize) {
+        let n = plan.legs.len();
+        let mut prod: SmallVec<[bool; 16]> = SmallVec::with_capacity(n);
+        prod.resize(n, false);
+        let mut cons: SmallVec<[bool; 16]> = SmallVec::with_capacity(n);
+        cons.resize(n, false);
+        let mut piped_count: usize = 0;
+        let mut apply = |slot: TokenPipeSlot| {
+            if let Some((p, c)) = eligible_pipe_pair(plan, math, slot) {
+                if let Some(flag) = prod.get_mut(p) {
+                    *flag = true;
+                }
+                if let Some(flag) = cons.get_mut(c) {
+                    *flag = true;
+                }
+                piped_count = piped_count.saturating_add(1);
+            }
+        };
+        match self {
+            Self::Small(slots) => slots.into_iter().for_each(|(_, slot)| apply(slot)),
+            Self::Large(map) => map.into_values().for_each(apply),
+        }
+        (prod, cons, piped_count)
+    }
+}
+
+/// Zero-call-allocation closed-form estimator for [`SwapBatchBackend::Weiroll`] matching
+/// `prepare_vm_swap_batch` + `estimate_weiroll_program_shape` bit-for-bit across all 31
+/// [`SwapVenueEncoding`] variants, runtime pipes, approvals, residual sweeps, and `E4008`
+/// slot capacity bounds (`WEIROLL_MAX_STATE_SLOTS`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass closed-form validation and Weiroll slot/command accounting"
+)]
+fn estimate_weiroll_swap_batch_envelope(
+    plan: &SwapBatchPlan<'_>,
+    config: SwapVmConfig,
+) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
+    validate_guard(config.guard)?;
+    if let Some(math) = config.delta_math {
+        validate_guard(math)?;
+    }
+    validate_plan_header(plan)?;
+    let _root = erc20_addr(plan.token_in, 0)?;
+    let _out_token = erc20_addr(plan.token_out, 0)?;
+    if plan.deadline == 0 || plan.total_amount_in == U256::MAX {
+        return Err(invalid(
+            "atomic swap requires a bounded spend and a positive deadline",
+        ));
+    }
+
+    let n_legs = plan.legs.len();
+    let track_pipes = n_legs >= 2;
+    let mut pipe_slots = PipeSlots::new(if track_pipes { n_legs } else { 0 });
+    let mut root_in_sum = U256::ZERO;
+    let mut terminal_amount = U256::ZERO;
+    let mut available_intermediate = IntermediateBalances::new();
+    let mut has_terminal_leg = false;
+    let mut erc20_totals: FastApprovalTotals<(Address, Address)> = FastApprovalTotals::new();
+    let mut permit2_totals: FastApprovalTotals<(Address, Address, Address)> =
+        FastApprovalTotals::new();
+
+    for (leg_idx, leg) in plan.legs.iter().enumerate() {
+        validate_leg_basics(leg_idx, leg, plan)?;
+        let in_addr = erc20_addr(leg.token_in, leg_idx)?;
+        let out_addr = erc20_addr(leg.token_out, leg_idx)?;
+        reject_public_multicall3_approval(in_addr)?;
+        reject_public_multicall3_approval(out_addr)?;
+        if in_addr == out_addr {
+            return Err(invalid("leg token_in and token_out must be distinct"));
+        }
+        if leg.pool_address.is_zero() {
+            return Err(SwapBatchError::ZeroAddress { label: "pool" }.into());
+        }
+        if leg.token_in == plan.token_in {
+            root_in_sum = root_in_sum
+                .checked_add(leg.amount_in)
+                .ok_or_else(|| invalid("root input sum overflowed U256"))?;
+        } else {
+            if track_pipes {
+                pipe_slots.record(in_addr, leg_idx, PipeDirection::Consumer);
+            }
+            if available_intermediate
+                .consume(in_addr, leg.amount_in)
+                .is_err()
+            {
+                return Err(invalid(
+                    "leg consumes more intermediate token than produced",
+                ));
+            }
+        }
+        if leg.token_out == plan.token_in {
+            return Err(invalid("leg cycles output back into root input token"));
+        }
+        if leg.token_out == plan.token_out {
+            has_terminal_leg = true;
+            terminal_amount = terminal_amount
+                .checked_add(leg.min_amount_out)
+                .ok_or_else(|| invalid("terminal minimum output overflow"))?;
+        } else {
+            if track_pipes {
+                pipe_slots.record(out_addr, leg_idx, PipeDirection::Producer);
+            }
+            if available_intermediate
+                .produce(out_addr, leg.min_amount_out)
+                .is_none()
+            {
+                return Err(invalid("intermediate output sum overflowed U256"));
+            }
+        }
+
+        let target = leg.venue.target(leg.pool_address);
+        reject_public_multicall3_approval(target)?;
+        let _ = validate_venue_and_calldata_len(
+            leg_idx,
+            leg,
+            target,
+            in_addr,
+            out_addr,
+            plan.deadline,
+        )?;
+        match leg.venue.funding_mode() {
+            LegFundingMode::ApproveSpender => {
+                let spender = leg.venue.approval_spender(leg.pool_address);
+                accumulate_erc20_approval(&mut erc20_totals, in_addr, spender, leg.amount_in)?;
+            }
+            LegFundingMode::Permit2Allowance { permit2 } => {
+                accumulate_erc20_approval(&mut erc20_totals, in_addr, permit2, leg.amount_in)?;
+                let hash = addr_tail_u64(in_addr) ^ addr_tail_u64(permit2) ^ addr_tail_u64(target);
+                let next_p2 = permit2_totals
+                    .add_checked((in_addr, permit2, target), hash, leg.amount_in)
+                    .ok_or(SwapBatchError::ApprovalCapViolation {
+                        token: in_addr,
+                        spender: target,
+                    })?;
+                validate_permit2_bounds(leg_idx, next_p2, plan.deadline)?;
+            }
+            LegFundingMode::BurnFromCaller => {}
+        }
+    }
+    if root_in_sum != plan.total_amount_in || !has_terminal_leg {
+        return Err(invalid(
+            "swap batch conservation or terminal output mismatch",
+        ));
+    }
+
+    let has_distinct_executor = plan.holder != plan.executor;
+    let (producer_pipes, consumer_pipes, piped_count) = if track_pipes {
+        pipe_slots.resolve(plan, config.delta_math)
+    } else {
+        (SmallVec::new(), SmallVec::new(), 0)
+    };
+    let executor_tokens_len = piped_count.saturating_add(usize::from(has_distinct_executor));
+
+    let mut acc = WeirollEnvelopeAcc::default();
+    acc.add_snapshot(1);
+    acc.add_snapshot(1);
+    if executor_tokens_len > 0 {
+        acc.add_snapshot(executor_tokens_len);
+    }
+    if has_distinct_executor {
+        acc.add_call(3, 3, 192);
+    }
+
+    let is_zero_reset = |token: Address| -> bool {
+        (!plan.zero_reset_tokens.is_empty()
+            && plan.zero_reset_tokens.contains(&(plan.chain, token)))
+            || (plan.chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS)
+    };
+    let zero_reset_count: usize = match &erc20_totals {
+        FastApprovalTotals::Small { keys, .. } => {
+            keys.iter().filter(|(tok, _)| is_zero_reset(*tok)).count()
+        }
+        FastApprovalTotals::Large(map) => map.keys().filter(|(tok, _)| is_zero_reset(*tok)).count(),
+    };
+    for _ in 0..zero_reset_count {
+        acc.add_static_approve();
+    }
+
+    let mut piped_approve_count: usize = 0;
+    for (idx, leg) in plan.legs.iter().enumerate() {
+        let is_piped_consumer = consumer_pipes.get(idx).copied().unwrap_or(false);
+        let capture_hop = producer_pipes.get(idx).copied().unwrap_or(false);
+        let is_terminal = leg.token_out == plan.token_out;
+        let forward =
+            is_terminal && has_distinct_executor && !leg.venue.supports_explicit_recipient();
+
+        if is_piped_consumer {
+            match leg.venue.funding_mode() {
+                LegFundingMode::ApproveSpender => {
+                    piped_approve_count = piped_approve_count.saturating_add(1);
+                    acc.add_call(2, 1, 64);
+                    acc.approval_call_count = acc.approval_call_count.saturating_add(1);
+                    acc.add_call(2, 1, 64);
+                    acc.add_static_approve();
+                }
+                LegFundingMode::Permit2Allowance { .. } => {
+                    return estimate_weiroll_via_program(plan, config);
+                }
+                LegFundingMode::BurnFromCaller => {}
+            }
+        }
+        let local_check = (!is_terminal && leg.venue.requires_external_output_guard()) || forward;
+        if local_check && !capture_hop {
+            acc.add_snapshot(1);
+        }
+        let uses_delta_math = config.delta_math.is_some()
+            && ((capture_hop && leg.venue.output_capture() == SwapOutputCapture::BalanceDelta)
+                || forward);
+        if uses_delta_math {
+            acc.add_call(1, 2, 128);
+            acc.add_call(1, 2, 128);
+            acc.add_call(2, 1, 64);
+        }
+
+        let (arg_count, mut tail) = weiroll_venue_call_shape(&leg.venue);
+        let mut slots = arg_count;
+        if is_piped_consumer {
+            slots = slots.saturating_sub(1);
+            tail = tail.saturating_sub(64);
+        }
+        if capture_hop && !uses_delta_math {
+            slots = slots.saturating_add(1);
+            tail = tail.saturating_add(64);
+        }
+        acc.add_call(arg_count, slots, tail);
+        if local_check {
+            acc.add_call(1, 1, 192);
+        }
+        if forward {
+            if uses_delta_math {
+                acc.add_call(2, 1, 64);
+            } else {
+                acc.add_call(2, 2, 128);
+            }
+            acc.add_call(1, 1, 192);
+        }
+    }
+
+    for _ in 0..erc20_totals.len().saturating_sub(piped_approve_count) {
+        acc.add_static_approve();
+    }
+    for _ in 0..permit2_totals.len() {
+        acc.add_permit2_approve();
+    }
+    if has_distinct_executor {
+        let sweep_count = match &available_intermediate {
+            IntermediateBalances::Small(entries) => {
+                entries.iter().filter(|(_, amt)| !amt.is_zero()).count()
+            }
+            IntermediateBalances::Large(map) => map.values().filter(|amt| !amt.is_zero()).count(),
+        };
+        for _ in 0..sweep_count {
+            acc.add_call(2, 2, 128);
+        }
+    }
+    let terminal_tail_len = 896usize
+        .saturating_add(executor_tokens_len.saturating_mul(128))
+        .saturating_add(piped_approve_count.saturating_mul(96));
+    acc.add_call(
+        1,
+        1,
+        32usize.saturating_add(abi_padded_len(terminal_tail_len)),
+    );
+    acc.finish()
+}
+
+/// Single-allocation ABI encoder for routed [`SnapshotPostConditionBundle`]s (populated with
+/// `snapshotMaxSpends`, `snapshotBalanceDeltas`, and `zeroAllowances`), falling back to alloy
+/// `abi_encode_params` if any auxiliary check array is populated.
+fn encode_snapshot_bundle_params(b: &SnapshotPostConditionBundle) -> Bytes {
+    if !b.codeChecks.is_empty()
+        || !b.beaconChecks.is_empty()
+        || !b.diamondChecks.is_empty()
+        || !b.balanceFloors.is_empty()
+        || !b.aaveHealthChecks.is_empty()
+        || !b.compoundLiquidityChecks.is_empty()
+        || !b.debtTokenCaps.is_empty()
+    {
+        return Bytes::from(b.abi_encode_params());
+    }
+    let off_spends = 480usize;
+    let off_deltas = off_spends
+        .saturating_add(32)
+        .saturating_add(b.snapshotMaxSpends.len().saturating_mul(96));
+    let off_zero = off_deltas
+        .saturating_add(32)
+        .saturating_add(b.snapshotBalanceDeltas.len().saturating_mul(128));
+    let off_aave = off_zero
+        .saturating_add(32)
+        .saturating_add(b.zeroAllowances.len().saturating_mul(96));
+    let off_comp = off_aave.saturating_add(32);
+    let off_debt = off_comp.saturating_add(32);
+    let total = off_debt.saturating_add(32);
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&b.deadline.to_be_bytes::<32>());
+    write_abi_usize(&mut out, 352);
+    write_abi_usize(&mut out, 384);
+    write_abi_usize(&mut out, 416);
+    write_abi_usize(&mut out, 448);
+    write_abi_usize(&mut out, off_spends);
+    write_abi_usize(&mut out, off_deltas);
+    write_abi_usize(&mut out, off_zero);
+    write_abi_usize(&mut out, off_aave);
+    write_abi_usize(&mut out, off_comp);
+    write_abi_usize(&mut out, off_debt);
+    // 4 empty leading arrays (`codeChecks`, `beaconChecks`, `diamondChecks`, `balanceFloors`).
+    out.extend_from_slice(&[0u8; 128]);
+    write_abi_usize(&mut out, b.snapshotMaxSpends.len());
+    for c in &b.snapshotMaxSpends {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.maxSpend.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.snapshotBalanceDeltas.len());
+    for c in &b.snapshotBalanceDeltas {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.minIncrease.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxDecrease.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.zeroAllowances.len());
+    for c in &b.zeroAllowances {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.owner);
+        write_abi_address(&mut out, c.spender);
+    }
+    // 3 empty trailing arrays (`aaveHealthChecks`, `compoundLiquidityChecks`, `debtTokenCaps`).
+    out.extend_from_slice(&[0u8; 96]);
+    Bytes::from(out)
+}
+
 fn finish_program(
     mut calls: Vec<LoweringCall>,
     address: Address,
@@ -1319,7 +1881,7 @@ fn finish_program(
             .saturating_add(terminal.snapshotBalanceDeltas.len()),
     )
     .unwrap_or(u32::MAX);
-    let tail = Bytes::from(terminal.abi_encode_params());
+    let tail = encode_snapshot_bundle_params(terminal);
     let build_guard_call = |data: Bytes| {
         let mut call = build_call(
             address,
@@ -2188,7 +2750,7 @@ mod tests {
             if is_private {
                 total_calldata_bytes = total_calldata_bytes
                     .saturating_add(per_call_fixed)
-                    .saturating_add(crate::makina::abi_padded_len(raw.len()));
+                    .saturating_add(abi_padded_len(raw.len()));
             } else {
                 total_calldata_bytes = total_calldata_bytes.saturating_add(raw.len());
             }
@@ -2722,6 +3284,36 @@ mod tests {
                 "PrivateExecutor envelope mismatch for venue {}",
                 venue.venue_name()
             );
+
+            for (plan_ref, label) in [(&direct_plan, "holder"), (&priv_plan, "executor")] {
+                for delta_math in [None, Some(MATH)] {
+                    let cfg = SwapVmConfig {
+                        guard: GUARD,
+                        delta_math,
+                    };
+                    let fast_w =
+                        estimate_swap_batch_envelope(plan_ref, SwapBatchBackend::Weiroll(cfg))
+                            .map_err(|e| {
+                                format!(
+                                    "fast weiroll ({label}) failed for {}: {e}",
+                                    venue.venue_name()
+                                )
+                            })?;
+                    let ref_w = estimate_weiroll_via_program(plan_ref, cfg).map_err(|e| {
+                        format!(
+                            "ref weiroll ({label}) failed for {}: {e}",
+                            venue.venue_name()
+                        )
+                    })?;
+                    assert_eq!(
+                        fast_w,
+                        ref_w,
+                        "Weiroll ({label}, math={}) envelope mismatch for venue {}",
+                        delta_math.is_some(),
+                        venue.venue_name()
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -3072,5 +3664,308 @@ mod tests {
             .is_err()
         );
         assert!(prepare_private(&mismatch, GUARD).is_err());
+        let weiroll_cfg = SwapVmConfig {
+            guard: GUARD,
+            delta_math: Some(MATH),
+        };
+        assert!(
+            estimate_swap_batch_envelope(&zero_deadline, SwapBatchBackend::Weiroll(weiroll_cfg))
+                .is_err()
+        );
+        assert!(
+            estimate_swap_batch_envelope(&mismatch, SwapBatchBackend::Weiroll(weiroll_cfg))
+                .is_err()
+        );
+        for leg in &invalid_legs {
+            let plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: EXECUTOR,
+                token_in: tok_in,
+                token_out: tok_out,
+                total_amount_in: leg.amount_in,
+                deadline: DEADLINE,
+                legs: std::slice::from_ref(leg),
+                zero_reset_tokens: &zero_reset,
+            };
+            assert!(
+                estimate_swap_batch_envelope(&plan, SwapBatchBackend::Weiroll(weiroll_cfg))
+                    .is_err(),
+                "Weiroll must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+            assert!(
+                estimate_weiroll_via_program(&plan, weiroll_cfg).is_err(),
+                "Weiroll ref must fail closed for invalid leg {:?}",
+                leg.venue
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Weiroll pipes, zero-reset piped consumer, BurnFromCaller, spills, sweeps, and E4008"
+    )]
+    #[test]
+    fn weiroll_envelope_estimator_pipes_spills_usdt_residuals_and_e4008_parity()
+    -> Result<(), String> {
+        use crate::swap_batch::{CANONICAL_PERMIT2_ADDRESS, MAINNET_USDT_ADDRESS};
+
+        let chain = Chain::EthereumMainnet;
+        let usdt = AssetId::erc20(chain, MAINNET_USDT_ADDRESS);
+        let tok_out = AssetId::erc20(chain, addr_seed(9_100));
+        let reset_mid = addr_seed(7_901);
+        let mid2 = addr_seed(7_902);
+        let mid3 = addr_seed(7_903);
+        let mut zero_reset = BTreeSet::new();
+        zero_reset.insert((chain, reset_mid));
+
+        // 1. Multi-hop piped chain mixing BalanceDelta producer, zero-reset ApproveSpender piped
+        //    consumer, BurnFromCaller piped consumer, residual sweep, and forward terminal leg.
+        let chain_legs = [
+            SwapBatchLeg {
+                pool_address: addr_seed(811),
+                token_in: usdt,
+                token_out: AssetId::erc20(chain, reset_mid),
+                amount_in: U256::from(10_000u64),
+                min_amount_out: U256::from(8_000u64),
+                venue: SwapVenueEncoding::CurveNg { i: 0, j: 1 },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(812),
+                token_in: AssetId::erc20(chain, reset_mid),
+                token_out: AssetId::erc20(chain, mid2),
+                amount_in: U256::from(8_000u64),
+                min_amount_out: U256::from(7_000u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: addr_seed(813),
+                    fee_ppm: 500,
+                    has_deadline: true,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(814),
+                token_in: AssetId::erc20(chain, mid2),
+                token_out: AssetId::erc20(chain, mid3),
+                amount_in: U256::from(7_000u64),
+                min_amount_out: U256::from(6_500u64),
+                venue: SwapVenueEncoding::Erc4626 { is_deposit: false },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(815),
+                token_in: AssetId::erc20(chain, mid3),
+                token_out: tok_out,
+                amount_in: U256::from(5_000u64),
+                min_amount_out: U256::from(4_800u64),
+                venue: SwapVenueEncoding::Balancer {
+                    router: addr_seed(816),
+                    pool: addr_seed(817),
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
+                },
+            },
+        ];
+        for executor in [HOLDER, EXECUTOR] {
+            let plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor,
+                token_in: usdt,
+                token_out: tok_out,
+                total_amount_in: U256::from(10_000u64),
+                deadline: DEADLINE,
+                legs: &chain_legs,
+                zero_reset_tokens: &zero_reset,
+            };
+            for delta_math in [None, Some(MATH)] {
+                let cfg = SwapVmConfig {
+                    guard: GUARD,
+                    delta_math,
+                };
+                assert_eq!(
+                    estimate_swap_batch_envelope(&plan, SwapBatchBackend::Weiroll(cfg))
+                        .map_err(|e| e.to_string())?,
+                    estimate_weiroll_via_program(&plan, cfg).map_err(|e| e.to_string())?,
+                    "Weiroll piped chain mismatch (distinct={}, math={})",
+                    executor != HOLDER,
+                    delta_math.is_some()
+                );
+            }
+        }
+
+        // 2. Cross 16-key spill boundaries in FastApprovalTotals, IntermediateBalances, and
+        //    PipeSlots (N=16, 17, 19 under the 127-slot cap) and verify E4008 parity at N=20 UniV3.
+        for count in [16usize, 17, 19] {
+            let mut split_legs = Vec::with_capacity(count);
+            let mut chain_pipe_legs = Vec::with_capacity(count);
+            for i in 0..count {
+                let seed = u32::try_from(2_000usize.saturating_add(i))
+                    .map_err(|_| "seed overflow".to_owned())?;
+                split_legs.push(SwapBatchLeg {
+                    pool_address: addr_seed(seed.saturating_add(4_000)),
+                    token_in: usdt,
+                    token_out: tok_out,
+                    amount_in: U256::from(1_000u64),
+                    min_amount_out: U256::from(900u64),
+                    venue: SwapVenueEncoding::Erc4626 { is_deposit: true },
+                });
+                let token_in = if i == 0 {
+                    usdt
+                } else {
+                    AssetId::erc20(chain, addr_seed(seed))
+                };
+                let token_out = if i.saturating_add(1) == count {
+                    tok_out
+                } else {
+                    AssetId::erc20(chain, addr_seed(seed.saturating_add(1)))
+                };
+                chain_pipe_legs.push(SwapBatchLeg {
+                    pool_address: addr_seed(seed.saturating_add(5_000)),
+                    token_in,
+                    token_out,
+                    amount_in: U256::from(1_000u64),
+                    min_amount_out: U256::from(1_000u64),
+                    venue: SwapVenueEncoding::Erc4626 { is_deposit: false },
+                });
+            }
+            let total_split = U256::from(1_000u64).saturating_mul(U256::from(
+                u64::try_from(count).map_err(|_| "count overflow".to_owned())?,
+            ));
+            let cfg = SwapVmConfig {
+                guard: GUARD,
+                delta_math: Some(MATH),
+            };
+            let split_plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: EXECUTOR,
+                token_in: usdt,
+                token_out: tok_out,
+                total_amount_in: total_split,
+                deadline: DEADLINE,
+                legs: &split_legs,
+                zero_reset_tokens: &zero_reset,
+            };
+            assert_eq!(
+                estimate_swap_batch_envelope(&split_plan, SwapBatchBackend::Weiroll(cfg))
+                    .map_err(|e| e.to_string())?,
+                estimate_weiroll_via_program(&split_plan, cfg).map_err(|e| e.to_string())?,
+                "Weiroll FastApprovalTotals spill mismatch at N={count}"
+            );
+            let pipe_plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: EXECUTOR,
+                token_in: usdt,
+                token_out: tok_out,
+                total_amount_in: U256::from(1_000u64),
+                deadline: DEADLINE,
+                legs: &chain_pipe_legs,
+                zero_reset_tokens: &zero_reset,
+            };
+            assert_eq!(
+                estimate_swap_batch_envelope(&pipe_plan, SwapBatchBackend::Weiroll(cfg))
+                    .map_err(|e| e.to_string())?,
+                estimate_weiroll_via_program(&pipe_plan, cfg).map_err(|e| e.to_string())?,
+                "Weiroll PipeSlots/IntermediateBalances spill mismatch at N={count}"
+            );
+        }
+
+        // 3. E4008 StateCapacityExceeded parity when state_len > WEIROLL_MAX_STATE_SLOTS (127).
+        let mut overflow_legs = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let seed = u32::try_from(6_000usize.saturating_add(i))
+                .map_err(|_| "seed overflow".to_owned())?;
+            overflow_legs.push(SwapBatchLeg {
+                pool_address: addr_seed(seed),
+                token_in: usdt,
+                token_out: tok_out,
+                amount_in: U256::from(1_000u64),
+                min_amount_out: U256::from(900u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: addr_seed(seed.saturating_add(1_000)),
+                    fee_ppm: 500,
+                    has_deadline: true,
+                },
+            });
+        }
+        let overflow_plan = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: EXECUTOR,
+            token_in: usdt,
+            token_out: tok_out,
+            total_amount_in: U256::from(20_000u64),
+            deadline: DEADLINE,
+            legs: &overflow_legs,
+            zero_reset_tokens: &zero_reset,
+        };
+        let cfg = SwapVmConfig {
+            guard: GUARD,
+            delta_math: Some(MATH),
+        };
+        assert!(matches!(
+            estimate_swap_batch_envelope(&overflow_plan, SwapBatchBackend::Weiroll(cfg)),
+            Err(LoweringError::StateCapacityExceeded {
+                code: DiagCode::E4008,
+                requested: 128,
+                max_slots: 127,
+            })
+        ));
+        assert!(matches!(
+            estimate_weiroll_via_program(&overflow_plan, cfg),
+            Err(LoweringError::StateCapacityExceeded {
+                code: DiagCode::E4008,
+                requested: 128,
+                max_slots: 127,
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn encode_snapshot_bundle_params_exact_abi_parity() {
+        use crate::guard::BalanceFloorCheck;
+
+        let empty = SnapshotPostConditionBundle::default();
+        assert_eq!(
+            encode_snapshot_bundle_params(&empty),
+            Bytes::from(empty.abi_encode_params())
+        );
+
+        let populated = SnapshotPostConditionBundle {
+            deadline: U256::from(DEADLINE),
+            snapshotMaxSpends: vec![SnapshotMaxSpendCheck {
+                token: addr_seed(1),
+                account: HOLDER,
+                maxSpend: U256::from(123_456u64),
+            }],
+            snapshotBalanceDeltas: vec![
+                delta(addr_seed(2), HOLDER, U256::from(99_000u64)),
+                delta(addr_seed(3), EXECUTOR, U256::ZERO),
+            ],
+            zeroAllowances: vec![ZeroAllowanceCheck {
+                token: addr_seed(4),
+                owner: EXECUTOR,
+                spender: addr_seed(5),
+            }],
+            ..SnapshotPostConditionBundle::default()
+        };
+        assert_eq!(
+            encode_snapshot_bundle_params(&populated),
+            Bytes::from(populated.abi_encode_params())
+        );
+
+        let with_aux = SnapshotPostConditionBundle {
+            balanceFloors: vec![BalanceFloorCheck {
+                token: addr_seed(6),
+                account: HOLDER,
+                minPostBal: U256::from(1u64),
+            }],
+            ..populated
+        };
+        assert_eq!(
+            encode_snapshot_bundle_params(&with_aux),
+            Bytes::from(with_aux.abi_encode_params())
+        );
     }
 }

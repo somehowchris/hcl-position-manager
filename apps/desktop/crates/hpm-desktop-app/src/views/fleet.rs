@@ -623,13 +623,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     // Virtualized Still Water Ledger Wall (`hpm.fleet.table`) with shared Log Exit-Gap Ruler!
     let total_visible = visible_rows.len();
-    let max_page_start = if total_visible == 0 {
-        0
-    } else {
-        ((total_visible - 1) / DEFAULT_FLEET_WINDOW_ROWS) * DEFAULT_FLEET_WINDOW_ROWS
-    };
-    let start = app.fleet_window_start.min(max_page_start);
-    let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(total_visible);
+    let std::ops::Range { start, end } = app.fleet_table_window(total_visible);
     let slice = visible_rows.get(start..end).unwrap_or(&[]);
 
     let sort_header = |label: &'static str,

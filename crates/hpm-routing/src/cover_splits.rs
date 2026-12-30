@@ -45,10 +45,38 @@ impl CoverTarget {
     }
 
     #[inline]
+    pub(super) fn admits_floor(self, input: U256, floor: U256) -> bool {
+        if floor < self.output {
+            return false;
+        }
+        if self.reference_floor.is_zero() {
+            return true;
+        }
+        if self.ceiling.is_zero() {
+            return false;
+        }
+        // Exact division-free equivalence for `ceiling > 0`:
+        // `floor >= floor(reference_floor * input / ceiling)` iff
+        // `(floor + 1) * ceiling > reference_floor * input` (also returns `false` on `floor_at` overflow).
+        if let (Ok(f128), Ok(c128), Ok(r128), Ok(x128)) = (
+            u128::try_from(floor),
+            u128::try_from(self.ceiling),
+            u128::try_from(self.reference_floor),
+            u128::try_from(input),
+        ) && let Some(f_plus_1) = f128.checked_add(1)
+        {
+            return U256::from(f_plus_1).saturating_mul(U256::from(c128))
+                > U256::from(r128).saturating_mul(U256::from(x128));
+        }
+        U512::from(floor)
+            .saturating_add(U512::from(1u64))
+            .saturating_mul(U512::from(self.ceiling))
+            > U512::from(self.reference_floor).saturating_mul(U512::from(input))
+    }
+
+    #[inline]
     pub(super) fn admits(self, input: U256, output: ProbeOutput) -> bool {
-        output.floor >= self.output
-            && (self.reference_floor.is_zero()
-                || self.floor_at(input).is_some_and(|f| output.floor >= f))
+        self.admits_floor(input, output.floor)
     }
 
     #[inline]
@@ -77,6 +105,261 @@ struct TopoPrefix {
     min_in: u128,
     max_floor: U256,
     max_amt: U256,
+}
+
+enum OracleOutcome {
+    Inapplicable,
+    NoCover,
+    Best(u128, U256),
+}
+
+/// Lazy `i128` linear price-surplus suffix-max index (`surplus[k] = floor[k] * C - R * input[k]`),
+/// skipping hopeless `[lo, hi)` suffixes in `O(1)` when `reference_floor > 0` rejects `j0`.
+enum SurplusIndex {
+    Unbuilt,
+    Compact {
+        c_u128: u128,
+        r_u128: u128,
+        entries: Vec<(i128, i128)>,
+    },
+    Fallback,
+}
+
+impl SurplusIndex {
+    fn build<F>(len: usize, mut point_at: F, target: CoverTarget) -> Self
+    where
+        F: FnMut(usize) -> Option<(u128, U256)>,
+    {
+        let (Ok(c_u128), Ok(r_u128)) = (
+            u128::try_from(target.ceiling),
+            u128::try_from(target.reference_floor),
+        ) else {
+            return Self::Fallback;
+        };
+        let mut entries = Vec::with_capacity(len);
+        for idx in 0..len {
+            let Some((inp, flr)) = point_at(idx) else {
+                return Self::Fallback;
+            };
+            let Ok(f) = u128::try_from(flr) else {
+                return Self::Fallback;
+            };
+            let Some(pos) = f.checked_mul(c_u128).and_then(|v| i128::try_from(v).ok()) else {
+                return Self::Fallback;
+            };
+            let Some(neg) = inp.checked_mul(r_u128).and_then(|v| i128::try_from(v).ok()) else {
+                return Self::Fallback;
+            };
+            let Some(diff) = pos.checked_sub(neg) else {
+                return Self::Fallback;
+            };
+            entries.push((diff, i128::MIN));
+        }
+        let mut cur = i128::MIN;
+        for (val, suf) in entries.iter_mut().rev() {
+            cur = cur.max(*val);
+            *suf = cur;
+        }
+        Self::Compact {
+            c_u128,
+            r_u128,
+            entries,
+        }
+    }
+
+    fn first_admitted<F>(
+        &mut self,
+        len: usize,
+        (lo, hi): (usize, usize),
+        target: CoverTarget,
+        sa: u128,
+        base_floor: U256,
+        mut point_at: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize) -> Option<(u128, U256)>,
+    {
+        if lo >= hi {
+            return None;
+        }
+        if matches!(self, Self::Unbuilt) {
+            *self = Self::build(len, &mut point_at, target);
+        }
+        if let Self::Compact {
+            c_u128,
+            r_u128,
+            entries,
+        } = self
+            && let Some(rhs) = u128::try_from(base_floor)
+                .ok()
+                .and_then(|f| f.checked_add(1))
+                .and_then(|f1| f1.checked_mul(*c_u128))
+                .and_then(|v| i128::try_from(v).ok())
+                .zip(r_u128.checked_mul(sa).and_then(|v| i128::try_from(v).ok()))
+                .and_then(|(neg, pos)| pos.checked_sub(neg))
+        {
+            for idx in lo..hi {
+                let (val, suf) = entries.get(idx).copied().unwrap_or((i128::MIN, i128::MIN));
+                if suf <= rhs {
+                    return None;
+                }
+                if val > rhs {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        for idx in lo..hi {
+            if let Some((bi, bf)) = point_at(idx)
+                && let (Some(t), Some(cf)) = (sa.checked_add(bi), base_floor.checked_add(bf))
+                && target.admits_floor(U256::from(t), cf)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+}
+
+/// Flat-arena cache of Pareto-compressed `(input, floor)` envelopes for pairs of constant-gas
+/// paths (`limit <= 300`), storing all frontier points in one contiguous `Vec<(u128, u128)>`
+/// with a single shared scratch buffer so per-pair building performs zero extra heap allocations.
+struct PairCurveArena {
+    limit_opt: Option<u128>,
+    n_cands: usize,
+    slots: Vec<Option<usize>>,
+    ranges: Vec<(usize, usize)>,
+    surpluses: Vec<SurplusIndex>,
+    points: Vec<(u128, u128)>,
+    scratch: Vec<u128>,
+}
+
+impl PairCurveArena {
+    const fn new(limit_opt: Option<u128>, n_cands: usize) -> Self {
+        Self {
+            limit_opt,
+            n_cands,
+            slots: Vec::new(),
+            ranges: Vec::new(),
+            surpluses: Vec::new(),
+            points: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn ensure(&mut self, cands: &[PathPoints<'_>], ia: usize, ib: usize) -> Option<usize> {
+        let limit = self.limit_opt?;
+        let slot_idx = ia.checked_mul(self.n_cands)?.checked_add(ib)?;
+        if self.slots.is_empty() {
+            self.slots
+                .resize(self.n_cands.saturating_mul(self.n_cands), None);
+            self.points.reserve(512);
+        }
+        if let Some(id) = self.slots.get(slot_idx).copied().flatten() {
+            return Some(id);
+        }
+        let (ra, rb) = (cands.get(ia)?, cands.get(ib)?);
+        let ma = u128::try_from(ra.max_floor).ok()?;
+        let mb = u128::try_from(rb.max_floor).ok()?;
+        if ma.checked_add(mb).is_none_or(|s| s == u128::MAX) {
+            return None;
+        }
+        let cap = usize::try_from(limit).ok()?.checked_add(1)?;
+        self.scratch.clear();
+        self.scratch.resize(cap, u128::MAX);
+        for pt_a in &ra.points {
+            if pt_a.input.saturating_add(rb.min_input) > limit {
+                if ra.is_monotone {
+                    break;
+                }
+                continue;
+            }
+            let Ok(af) = u128::try_from(pt_a.output.floor) else {
+                continue;
+            };
+            let rem = limit.saturating_sub(pt_a.input);
+            for pt_b in &rb.points {
+                if pt_b.input > rem {
+                    if rb.is_monotone {
+                        break;
+                    }
+                    continue;
+                }
+                if let (Ok(bf), Ok(s)) = (
+                    u128::try_from(pt_b.output.floor),
+                    usize::try_from(pt_a.input.saturating_add(pt_b.input)),
+                ) && let Some(slot) = self.scratch.get_mut(s)
+                {
+                    let f = af.saturating_add(bf);
+                    if *slot == u128::MAX || f > *slot {
+                        *slot = f;
+                    }
+                }
+            }
+        }
+        let start = self.points.len();
+        let mut best: Option<u128> = None;
+        for (s, &f) in self.scratch.iter().enumerate() {
+            if f != u128::MAX
+                && best.is_none_or(|prev| f > prev)
+                && let Ok(inp) = u128::try_from(s)
+            {
+                best = Some(f);
+                self.points.push((inp, f));
+            }
+        }
+        let id = self.ranges.len();
+        self.ranges.push((start, self.points.len()));
+        self.surpluses.push(SurplusIndex::Unbuilt);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            *slot = Some(id);
+        }
+        Some(id)
+    }
+
+    #[inline]
+    fn slice_by_id(&self, id: usize) -> &[(u128, u128)] {
+        self.ranges
+            .get(id)
+            .and_then(|&(s, e)| self.points.get(s..e))
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    fn max_floor_within(&self, ia: usize, ib: usize, cap: u128) -> Option<U256> {
+        let slot_idx = ia.checked_mul(self.n_cands)?.checked_add(ib)?;
+        let id = self.slots.get(slot_idx).copied().flatten()?;
+        let pts = self.slice_by_id(id);
+        let idx = pts.partition_point(|&(inp, _)| inp <= cap);
+        idx.checked_sub(1)
+            .and_then(|i| pts.get(i))
+            .map(|&(_, f)| U256::from(f))
+    }
+}
+
+/// Exact division-free test for `floor(need * ri / rf) <= rem_cap` (`rf > 0`):
+/// equivalent to `need * ri < (rem_cap + 1) * rf`.
+#[inline]
+fn floor_rate_lb_within(need: U256, rate: Rate, rem_cap: u128) -> bool {
+    if need.is_zero() {
+        return true;
+    }
+    let (rf, ri) = rate;
+    if rf.is_zero() {
+        return false;
+    }
+    if let (Ok(n128), Ok(rf128), Some(cap_plus_1)) = (
+        u128::try_from(need),
+        u128::try_from(rf),
+        rem_cap.checked_add(1),
+    ) {
+        return U256::from(n128).saturating_mul(U256::from(ri))
+            < U256::from(cap_plus_1).saturating_mul(U256::from(rf128));
+    }
+    U512::from(need).saturating_mul(U512::from(ri))
+        < U512::from(rem_cap)
+            .saturating_add(U512::from(1u64))
+            .saturating_mul(U512::from(rf))
 }
 
 struct TopoCoverState {
@@ -292,14 +575,13 @@ impl SuffixBounds {
     }
 
     #[inline]
-    fn min_extra_input(&self, start: usize, need: U256) -> Option<u128> {
+    fn can_cover_within(&self, start: usize, need: U256, rem_cap: u128) -> bool {
         if need.is_zero() {
-            return Some(0);
+            return true;
         }
-        let &(rf, ri) = self.best_floor_rate.get(start)?;
-        u256_mul_div_floor(need, U256::from(ri), rf)
-            .ok()
-            .and_then(|v| u128::try_from(v).ok())
+        self.best_floor_rate
+            .get(start)
+            .is_some_and(|&rate| floor_rate_lb_within(need, rate, rem_cap))
     }
 }
 
@@ -386,6 +668,23 @@ fn sorted_min_input_for_floor(
         rem_f = rem_f.saturating_sub(take_f);
     }
     rem_f.is_zero().then_some(lp_lb.max(min_sum))
+}
+
+#[inline]
+fn sorted_can_cover_within(
+    cands: &[PathPoints<'_>],
+    order: &[usize],
+    need_floor: U256,
+    rem_cap: u128,
+) -> bool {
+    if let &[idx] = order {
+        return cands.get(idx).is_some_and(|row| {
+            row.min_input <= rem_cap
+                && row.max_floor >= need_floor
+                && floor_rate_lb_within(need_floor, row.best_floor_rate, rem_cap)
+        });
+    }
+    sorted_min_input_for_floor(cands, order, need_floor).is_some_and(|lb| lb <= rem_cap)
 }
 
 #[inline]
@@ -548,9 +847,31 @@ fn run_grid_search(
     if unreachable {
         target.reference_floor = U256::ZERO;
     }
+    let single_surplus_trees = if !unreachable
+        && !target.reference_floor.is_zero()
+        && !target.ceiling.is_zero()
+        && max_k >= 2
+    {
+        core::iter::repeat_with(|| SurplusIndex::Unbuilt)
+            .take(candidates.len())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pair_arena = PairCurveArena::new(
+        (!unreachable
+            && !target.reference_floor.is_zero()
+            && cfg.limit <= EXACT_GRID_CEILING
+            && max_k >= 3
+            && candidates.len() <= 64)
+            .then_some(cfg.limit),
+        candidates.len(),
+    );
     let mut search = GridSearch {
         candidates,
         bounds: &bounds,
+        single_surplus_trees,
+        pair_arena,
         target,
         unreachable,
         limit: cfg.limit,
@@ -631,6 +952,8 @@ impl BestCover {
 struct GridSearch<'a, 'p> {
     candidates: &'a [PathPoints<'p>],
     bounds: &'a SuffixBounds,
+    single_surplus_trees: Vec<SurplusIndex>,
+    pair_arena: PairCurveArena,
     target: CoverTarget,
     unreachable: bool,
     limit: u128,
@@ -740,10 +1063,11 @@ impl GridSearch<'_, '_> {
         let can_cover = !self.unreachable
             && p.max_floor.saturating_add(suf_floor) >= self.target.output
             && p.min_in <= cost_cap
-            && self
-                .bounds
-                .min_extra_input(p.start, self.target.output.saturating_sub(p.max_floor))
-                .is_some_and(|lb| p.min_in.checked_add(lb).is_some_and(|t| t <= cost_cap));
+            && self.bounds.can_cover_within(
+                p.start,
+                self.target.output.saturating_sub(p.max_floor),
+                cost_cap.saturating_sub(p.min_in),
+            );
         let keep_amt = self.best.is_empty()
             && self.want_max_out(p.max_amt.saturating_add(suf_amt).min(dantzig_amount_ub(
                 self.candidates,
@@ -792,12 +1116,12 @@ impl GridSearch<'_, '_> {
         let cost_cap = self.cost_budget_cap();
         let can_cover = !self.unreachable
             && topo_max_floor >= self.target.output
-            && sorted_min_input_for_floor(
+            && sorted_can_cover_within(
                 self.candidates,
                 &sort_by_floor_rate_desc(self.candidates, topo),
                 self.target.output,
-            )
-            .is_some_and(|lb| lb <= cost_cap);
+                cost_cap,
+            );
         let amt_ub = if self.best.is_empty() {
             topo_max_amt.min(dantzig_amount_ub(self.candidates, topo, None, self.limit))
         } else {
@@ -1016,6 +1340,320 @@ impl GridSearch<'_, '_> {
         }
     }
 
+    /// Two-pointer exact `(opt_spent, opt_floor)` oracle over a monotone left iterator and right
+    /// monotone point sequence, lazily building `rhs_surplus` only if `reference_floor > 0` rejects `j`.
+    fn oracle_best_pair_opt<I, F>(
+        target: CoverTarget,
+        (spent, base_floor, mut live_cap): (u128, U256, u128),
+        (lhs_max_floor, lhs): (U256, I),
+        (rhs_len, rhs_at): (usize, F),
+        rhs_surplus: &mut SurplusIndex,
+    ) -> Option<(u128, U256)>
+    where
+        I: Iterator<Item = (u128, U256)>,
+        F: Fn(usize) -> Option<(u128, U256)>,
+    {
+        let r_min_in = rhs_at(0)?.0;
+        let need_floor = target.output.saturating_sub(base_floor);
+        if lhs_max_floor.saturating_add(rhs_at(rhs_len.checked_sub(1)?)?.1) < need_floor {
+            return None;
+        }
+        let has_ref = !target.reference_floor.is_zero();
+        let mut best: Option<(u128, U256)> = None;
+        let mut j = rhs_len;
+        for (l_in, l_flr) in lhs {
+            let Some(sa) = spent.checked_add(l_in) else {
+                break;
+            };
+            if sa.saturating_add(r_min_in) > live_cap {
+                break;
+            }
+            while j > 0
+                && rhs_at(j.saturating_sub(1))
+                    .is_some_and(|(_, rf)| l_flr.saturating_add(rf) >= need_floor)
+            {
+                j = j.saturating_sub(1);
+            }
+            let Some((r_in, r_flr)) = rhs_at(j) else {
+                continue;
+            };
+            let Some(total) = sa.checked_add(r_in) else {
+                continue;
+            };
+            if total > live_cap {
+                continue;
+            }
+            let Some(comb_a_flr) = base_floor.checked_add(l_flr) else {
+                continue;
+            };
+            let cand = if !has_ref {
+                comb_a_flr.checked_add(r_flr).map(|f| (total, f))
+            } else if let Some(f0) = comb_a_flr.checked_add(r_flr)
+                && target.admits_floor(U256::from(total), f0)
+            {
+                Some((total, f0))
+            } else {
+                let rem_b = live_cap.saturating_sub(sa);
+                let mut lo = j.saturating_add(1);
+                let mut hi = rhs_len;
+                while lo < hi {
+                    let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
+                    if rhs_at(mid).is_some_and(|(inp, _)| inp <= rem_b) {
+                        lo = mid.saturating_add(1);
+                    } else {
+                        hi = mid;
+                    }
+                }
+                rhs_surplus
+                    .first_admitted(
+                        rhs_len,
+                        (j.saturating_add(1), lo),
+                        target,
+                        sa,
+                        comb_a_flr,
+                        &rhs_at,
+                    )
+                    .and_then(|jw| {
+                        let (wi, wf) = rhs_at(jw)?;
+                        let wt = sa.checked_add(wi)?;
+                        let cf = comb_a_flr.checked_add(wf)?;
+                        (wt <= live_cap && target.admits_floor(U256::from(wt), cf))
+                            .then_some((wt, cf))
+                    })
+            };
+            if let Some((wt, wf)) = cand
+                && best.is_none_or(|(bs, bf)| {
+                    (wt, core::cmp::Reverse(wf)) < (bs, core::cmp::Reverse(bf))
+                })
+            {
+                best = Some((wt, wf));
+                live_cap = live_cap.min(wt);
+            }
+        }
+        best
+    }
+
+    /// Recovers the exact original-order first allocation matching `(target_spent, target_floor)`
+    /// for a winning constant-gas topology, guaranteeing 100% bit-exact tie-break parity.
+    fn recover_exact_const_witness(
+        &self,
+        topo: &[usize],
+        spent: u128,
+        output: ProbeOutput,
+        (target_spent, target_floor): (u128, U256),
+        legs: &mut GridLegs,
+    ) -> Option<ProbeOutput> {
+        match *topo {
+            [ia, ib] => {
+                let (ra, rb) = (self.candidates.get(ia)?, self.candidates.get(ib)?);
+                let rem_in = target_spent.checked_sub(spent)?;
+                let forward =
+                    self.target.reference_floor.is_zero() && ra.is_monotone && rb.is_monotone;
+                let mut try_a = |pt_a: &Point| -> Option<ProbeOutput> {
+                    let b_in = rem_in.checked_sub(pt_a.input)?;
+                    let comb_a = add_probe(output, pt_a.output)?;
+                    let b_idx = if rb.is_monotone {
+                        rb.points.binary_search_by_key(&b_in, |p| p.input).ok()?
+                    } else {
+                        rb.points.iter().position(|p| p.input == b_in)?
+                    };
+                    let pt_b = rb.points.get(b_idx)?;
+                    let comb = add_probe(comb_a, pt_b.output)?;
+                    (comb.floor == target_floor).then(|| {
+                        legs.extend_from_slice(&[(ia, pt_a.input), (ib, pt_b.input)]);
+                        comb
+                    })
+                };
+                if forward {
+                    ra.points.iter().find_map(&mut try_a)
+                } else {
+                    ra.points.iter().rev().find_map(&mut try_a)
+                }
+            }
+            [first, ref rest @ ..] => {
+                let row = self.candidates.get(first)?;
+                let rem_total = target_spent.checked_sub(spent)?;
+                let tail_pair = if let &[i2, i3] = rest {
+                    Some((i2, i3))
+                } else {
+                    None
+                };
+                let saved = legs.len();
+                for pt in row.points.iter().rev() {
+                    let Some(rem_after) = rem_total.checked_sub(pt.input) else {
+                        continue;
+                    };
+                    let Some(comb) = add_probe(output, pt.output) else {
+                        continue;
+                    };
+                    if let Some((i2, i3)) = tail_pair
+                        && self
+                            .pair_arena
+                            .max_floor_within(i2, i3, rem_after)
+                            .is_some_and(|f| comb.floor.saturating_add(f) < target_floor)
+                    {
+                        continue;
+                    }
+                    legs.push((first, pt.input));
+                    if let Some(done) = self.recover_exact_const_witness(
+                        rest,
+                        spent.saturating_add(pt.input),
+                        comb,
+                        (target_spent, target_floor),
+                        legs,
+                    ) {
+                        return Some(done);
+                    }
+                    legs.truncate(saved);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn query_const_oracle_for_topo(
+        &mut self,
+        topo: &[usize],
+        spent: u128,
+        base_floor: U256,
+        live_cap: u128,
+    ) -> OracleOutcome {
+        let to_outcome = |opt: Option<(u128, U256)>| {
+            opt.map_or(OracleOutcome::NoCover, |(s, f)| OracleOutcome::Best(s, f))
+        };
+        match *topo {
+            [ia, ib]
+                if !self.target.reference_floor.is_zero()
+                    && !self.need_breach()
+                    && self.candidates.get(ia).is_some_and(|r| r.is_monotone)
+                    && self.candidates.get(ib).is_some_and(|r| r.is_monotone) =>
+            {
+                let (Some(ra), Some(rb), Some(surp)) = (
+                    self.candidates.get(ia),
+                    self.candidates.get(ib),
+                    self.single_surplus_trees.get_mut(ib),
+                ) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                to_outcome(Self::oracle_best_pair_opt(
+                    self.target,
+                    (spent, base_floor, live_cap),
+                    (
+                        ra.max_floor,
+                        ra.points.iter().map(|p| (p.input, p.output.floor)),
+                    ),
+                    (rb.points.len(), |k| {
+                        rb.points.get(k).map(|p| (p.input, p.output.floor))
+                    }),
+                    surp,
+                ))
+            }
+            [i0, i1, i2]
+                if self.pair_arena.limit_opt.is_some()
+                    && !self.target.reference_floor.is_zero()
+                    && self.candidates.get(i0).is_some_and(|r| r.is_monotone) =>
+            {
+                let Some(rid) = self.pair_arena.ensure(self.candidates, i1, i2) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                let Some(r0) = self.candidates.get(i0) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                let (Some(&(rs, re)), Some(r_surp)) = (
+                    self.pair_arena.ranges.get(rid),
+                    self.pair_arena.surpluses.get_mut(rid),
+                ) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                let r_pts = self.pair_arena.points.get(rs..re).unwrap_or_default();
+                to_outcome(Self::oracle_best_pair_opt(
+                    self.target,
+                    (spent, base_floor, live_cap),
+                    (
+                        r0.max_floor,
+                        r0.points.iter().map(|p| (p.input, p.output.floor)),
+                    ),
+                    (r_pts.len(), |k| {
+                        r_pts.get(k).map(|&(i, f)| (i, U256::from(f)))
+                    }),
+                    r_surp,
+                ))
+            }
+            [i0, i1, i2, i3] if self.pair_arena.limit_opt.is_some() => {
+                let (Some(lid), Some(rid)) = (
+                    self.pair_arena.ensure(self.candidates, i0, i1),
+                    self.pair_arena.ensure(self.candidates, i2, i3),
+                ) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                let (Some(&(ls, le)), Some(&(rs, re)), Some(r_surp)) = (
+                    self.pair_arena.ranges.get(lid),
+                    self.pair_arena.ranges.get(rid),
+                    self.pair_arena.surpluses.get_mut(rid),
+                ) else {
+                    return OracleOutcome::Inapplicable;
+                };
+                let l_pts = self.pair_arena.points.get(ls..le).unwrap_or_default();
+                let r_pts = self.pair_arena.points.get(rs..re).unwrap_or_default();
+                let lhs_max = l_pts.last().map_or(U256::ZERO, |&(_, f)| U256::from(f));
+                to_outcome(Self::oracle_best_pair_opt(
+                    self.target,
+                    (spent, base_floor, live_cap),
+                    (lhs_max, l_pts.iter().map(|&(i, f)| (i, U256::from(f)))),
+                    (r_pts.len(), |k| {
+                        r_pts.get(k).map(|&(i, f)| (i, U256::from(f)))
+                    }),
+                    r_surp,
+                ))
+            }
+            _ => OracleOutcome::Inapplicable,
+        }
+    }
+
+    fn try_solve_const_oracle(
+        &mut self,
+        topo: &[usize],
+        spent: u128,
+        output: ProbeOutput,
+        state: &mut TopoCoverState,
+        legs: &mut GridLegs,
+    ) -> bool {
+        if !state.const_gas {
+            return false;
+        }
+        let live_cap = self.live_cap(state);
+        let (opt_spent, opt_floor) =
+            match self.query_const_oracle_for_topo(topo, spent, output.floor, live_cap) {
+                OracleOutcome::Inapplicable => return false,
+                OracleOutcome::NoCover => return !self.need_breach(),
+                OracleOutcome::Best(s, f) => (s, f),
+            };
+        let key = (opt_spent, core::cmp::Reverse(opt_floor));
+        if state
+            .best_const
+            .as_ref()
+            .is_some_and(|b| key >= (b.0, core::cmp::Reverse(b.1.floor)))
+            || (self.best.len() >= self.finalist_limit
+                && self.best.last().is_some_and(|w| {
+                    (U256::from(opt_spent), core::cmp::Reverse(opt_floor)) >= w.key()
+                }))
+        {
+            return true;
+        }
+        let saved = legs.len();
+        if let Some(comb) =
+            self.recover_exact_const_witness(topo, spent, output, (opt_spent, opt_floor), legs)
+        {
+            self.max_out = self.max_out.max(comb.amount);
+            state.update_const(opt_spent, comb, legs);
+            legs.truncate(saved);
+            return true;
+        }
+        legs.truncate(saved);
+        false
+    }
+
     fn solve_topo_cover(
         &mut self,
         topo: &[usize],
@@ -1038,6 +1676,11 @@ impl GridSearch<'_, '_> {
             && self.candidates.get(ib).is_some_and(|r| r.is_monotone)
         {
             self.solve_const_monotone_pair((*first, ib), spent, output, state, legs);
+            return Ok(());
+        }
+        if matches!(topo.len(), 2..=4)
+            && self.try_solve_const_oracle(topo, spent, output, state, legs)
+        {
             return Ok(());
         }
         let Some(row) = self.candidates.get(*first) else {
@@ -1065,8 +1708,7 @@ impl GridSearch<'_, '_> {
             let child_need = self.target.output.saturating_sub(comb.floor);
             let rem_cap = live_cap.saturating_sub(total);
             if !child_need.is_zero()
-                && sorted_min_input_for_floor(self.candidates, &rest_sorted, child_need)
-                    .is_none_or(|lb| lb > rem_cap)
+                && !sorted_can_cover_within(self.candidates, &rest_sorted, child_need, rem_cap)
             {
                 continue;
             }
@@ -1537,5 +2179,192 @@ mod tests {
         assert_eq!(out.covers.len(), 0);
         assert!(out.complete);
         assert!(out.max_out >= U256::from(187u64));
+    }
+
+    #[test]
+    fn admits_floor_and_floor_rate_lb_within_match_u256_division_at_extremes() {
+        let targets = [
+            CoverTarget {
+                demand_index: 0,
+                output: U256::from(10u64),
+                ceiling: U256::ZERO,
+                reference_floor: U256::from(5u64),
+                slippage_bps: 0,
+            },
+            CoverTarget {
+                demand_index: 0,
+                output: U256::from(10u64),
+                ceiling: U256::from(100u64),
+                reference_floor: U256::ZERO,
+                slippage_bps: 0,
+            },
+            CoverTarget {
+                demand_index: 0,
+                output: U256::from(10u64),
+                ceiling: U256::from(7u64),
+                reference_floor: U256::from(23u64),
+                slippage_bps: 0,
+            },
+            CoverTarget {
+                demand_index: 0,
+                output: U256::from(1u64),
+                ceiling: U256::from(u128::MAX),
+                reference_floor: U256::from(u128::MAX),
+                slippage_bps: 0,
+            },
+            CoverTarget {
+                demand_index: 0,
+                output: U256::from(1u64),
+                ceiling: U256::from(3u64),
+                reference_floor: U256::MAX,
+                slippage_bps: 0,
+            },
+        ];
+        let vals = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(9u64),
+            U256::from(10u64),
+            U256::from(32u64),
+            U256::from(33u64),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX).saturating_add(U256::from(1u64)),
+            U256::MAX,
+        ];
+        for target in targets {
+            for &inp in &vals {
+                for &flr in &vals {
+                    let expected =
+                        flr >= target.output && target.floor_at(inp).is_some_and(|rf| flr >= rf);
+                    assert_eq!(
+                        target.admits_floor(inp, flr),
+                        expected,
+                        "admits_floor mismatch: target={target:?} inp={inp} flr={flr}"
+                    );
+                }
+            }
+        }
+        let rates: [Rate; 5] = [
+            (U256::ZERO, 1),
+            (U256::from(7u64), 3),
+            (U256::from(u128::MAX), u128::MAX),
+            (U256::MAX, 5),
+            (U256::from(1_000_000_000_000_000_000u128), 997),
+        ];
+        let caps = [0u128, 1, 2, 10, 100, u128::MAX - 1, u128::MAX];
+        for rate in rates {
+            for &need in &vals {
+                for &cap in &caps {
+                    let expected = if need.is_zero() {
+                        true
+                    } else if rate.0.is_zero() {
+                        false
+                    } else {
+                        u256_mul_div_floor(need, U256::from(rate.1), rate.0)
+                            .is_ok_and(|lb| lb <= U256::from(cap))
+                    };
+                    assert_eq!(
+                        floor_rate_lb_within(need, rate, cap),
+                        expected,
+                        "floor_rate_lb_within mismatch: need={need} rate={rate:?} cap={cap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mitm_oracle_and_surplus_index_match_exhaustive_on_tight_ref_floor_4split() {
+        let paths: Vec<CandidatePath> = (0..6u32).map(|i| mk_path(&[i])).collect();
+        let make_case = |scale: U256, non_monotone_last: bool| -> Vec<PathPoints<'_>> {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let i_u128 = u128::try_from(i).unwrap_or(0);
+                    let pts: Vec<Point> = (1..=10u128)
+                        .map(|x| {
+                            let base = x
+                                .saturating_mul(20u128.saturating_sub(i_u128))
+                                .saturating_sub(x.saturating_mul(x) / 2);
+                            let flr = if non_monotone_last && i == 5 && x == 6 {
+                                base.saturating_sub(8)
+                            } else {
+                                base
+                            };
+                            let flr_u = U256::from(flr).saturating_mul(scale);
+                            Point {
+                                input: x,
+                                output: ProbeOutput {
+                                    amount: flr_u.saturating_add(scale),
+                                    floor: flr_u,
+                                },
+                            }
+                        })
+                        .collect();
+                    let mut row = PathPoints::from_raw(i, p, pts).unwrap();
+                    row.const_gas = true;
+                    row
+                })
+                .collect()
+        };
+
+        for (case_idx, (scale, non_mono, ref_num, target_out_raw)) in [
+            (U256::from(1u64), false, 240u64, 180u64),
+            (U256::from(1u64), true, 235u64, 175u64),
+            (U256::from(1u64), false, 400u64, 180u64),
+            (U256::from(1u128 << 120), false, 230u64, 170u64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cands = make_case(scale, non_mono);
+            let limit = 18u128;
+            let target = CoverTarget {
+                demand_index: 0,
+                output: U256::from(target_out_raw).saturating_mul(scale),
+                ceiling: U256::from(limit),
+                reference_floor: U256::from(ref_num).saturating_mul(scale),
+                slippage_bps: 100,
+            };
+            let (ref_covers, ref_max_out, ref_breach) =
+                exhaustive_reference(&cands, target, limit, 4, 3, 2, u128::MAX);
+            let mut cost_fn =
+                |ps: &[&CandidatePath], amts: &[U256]| -> Result<U256, RoutingError> {
+                    let spent: U256 = amts.iter().copied().fold(U256::ZERO, U256::saturating_add);
+                    let gas = 2u128.saturating_mul(u128::try_from(ps.len()).unwrap_or(0));
+                    Ok(spent.saturating_add(U256::from(gas)))
+                };
+            let got = run_grid_search(
+                &mut cands,
+                target,
+                GridSearchConfig {
+                    limit,
+                    exact_grid: true,
+                    disjoint: true,
+                    max_splits: 4,
+                    finalist_limit: 3,
+                },
+                &mut cost_fn,
+            )
+            .unwrap();
+            assert_eq!(got.covers.len(), ref_covers.len(), "case {case_idx}");
+            for (rank, (&(ref_cost, _), (shape, spent))) in
+                ref_covers.iter().zip(got.covers.iter()).enumerate()
+            {
+                let got_cost = spent.saturating_add(U256::from(
+                    2u128.saturating_mul(u128::try_from(shape.paths.len()).unwrap_or(0)),
+                ));
+                assert_eq!(got_cost, ref_cost, "case {case_idx} rank {rank}");
+            }
+            if ref_covers.is_empty() {
+                assert_eq!(got.max_out, ref_max_out, "case {case_idx} max_out");
+                assert_eq!(
+                    got.price_breach.is_some(),
+                    ref_breach,
+                    "case {case_idx} breach"
+                );
+            }
+        }
     }
 }

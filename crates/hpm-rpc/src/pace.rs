@@ -29,7 +29,7 @@ const MAX_BURST: u32 = 128;
 pub(crate) struct Exhausted;
 
 /// Permission to send one call. `None` if nothing was held back at that time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ticket(Option<u32>);
 
 /// What became of a call.
@@ -58,6 +58,8 @@ struct State {
     /// that a burst counts once.
     epoch: u32,
     give_ups: u32,
+    /// Calls granted while others were held back.
+    grants: u32,
     /// Start of the refusals if no call was granted since.
     refused_since: Option<Instant>,
     /// The next call may leave now even if none is `free`.
@@ -89,6 +91,7 @@ impl State {
     /// Returns whether calls are still held back.
     fn on_granted(&mut self, ticket: Ticket) -> bool {
         let is_current = ticket.0 == Some(self.epoch);
+        self.grants = self.grants.wrapping_add(1);
         if is_current && self.refused_since.take().is_some() {
             self.burst = self.granted.max(1);
             self.free = self.burst.saturating_sub(1);
@@ -128,6 +131,7 @@ impl Pace {
             state: watch::Sender::new(State {
                 epoch: 0,
                 give_ups: 0,
+                grants: 0,
                 refused_since: None,
                 next_test: Instant::now(),
                 free: 0,
@@ -202,6 +206,12 @@ impl Pace {
             self.is_active.store(is_active, Ordering::Release);
         });
         result
+    }
+
+    /// Number of calls granted while others were held back. If it stays the same, the node granted
+    /// nothing.
+    pub(crate) fn grants(&self) -> u32 {
+        self.state.borrow().grants
     }
 
     /// Records that a batch was refused, which is only sent while nothing is held back.

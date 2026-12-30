@@ -728,6 +728,15 @@ fn cancel_bidirectional_bridges(
     let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
 
     for (fwd_nodes, rev_nodes) in matched_groups {
+        // If the smaller transfers would leave no positive residual floor
+        // on the larger ones, no pair can start a cancellation (in either order).
+        if fwd_nodes.len() > 1
+            && rev_nodes.len() > 1
+            && (all_residuals_blocked(arena, &fwd_nodes, &rev_nodes)
+                || all_residuals_blocked(arena, &rev_nodes, &fwd_nodes))
+        {
+            continue;
+        }
         cancel_bidirectional_group(
             arena,
             &fwd_nodes,
@@ -741,6 +750,30 @@ fn cancel_bidirectional_bridges(
     }
     clear_boundaries_batch(arena, &mut cleared_boundaries);
     Ok(())
+}
+
+/// A larger leg L cannot be partially cancelled by S when
+/// `L.min_dest_amount <= S.amount < L.amount`. Its residual would be no
+/// larger than L's fixed fee, which `bridge_residual_floor` refuses.
+/// Strictly separate the amounts so equal, fully cancellable legs never
+/// use this shortcut. Any unknown amount goes through the normal checks.
+fn all_residuals_blocked(arena: &FlowDagArena, larger: &[GraphIdx], smaller: &[GraphIdx]) -> bool {
+    let mut min_amount = u128::MAX;
+    let mut max_floor = 0;
+    for &idx in larger {
+        let Some(info) = extract_bridge_info(arena, idx) else {
+            return false;
+        };
+        min_amount = min_amount.min(info.amount);
+        max_floor = max_floor.max(info.min_dest_amount);
+        if max_floor >= min_amount {
+            return false;
+        }
+    }
+    smaller.iter().all(|&idx| {
+        extract_bridge_info(arena, idx)
+            .is_some_and(|leg| leg.amount >= max_floor && leg.amount < min_amount)
+    })
 }
 
 /// Amortized per-forward-bridge reachability cache over static `out_adj`/`in_adj` during Pass
@@ -835,6 +868,11 @@ fn cancel_bidirectional_group(
     cleared_boundaries: &mut Vec<BoundaryId>,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
+    // Every forward leg with the same predecessor and successor lists
+    // has the same paths to and from the opposite chain's legs. Reuse
+    // only a complete row of causal refusals, never a fee or amount
+    // refusal. The adjacency is immutable for this pass.
+    let mut blocked_neighbors = None;
     let mut rev_cursor: usize = 0;
     for &f_idx in fwd_nodes {
         let Ok(f_i) = usize::try_from(f_idx.0) else {
@@ -865,6 +903,11 @@ fn cancel_bidirectional_group(
         } else {
             BidirQueryMode::SingleRev
         };
+        let neighbors = (out_adj.get(f_i), in_adj.get(f_i));
+        if blocked_neighbors == Some(neighbors) {
+            continue;
+        }
+        let mut blocked = 0usize;
         for &r_idx in active_revs {
             let Ok(r_i) = usize::try_from(r_idx.0) else {
                 continue;
@@ -886,6 +929,7 @@ fn cancel_bidirectional_group(
             // Causally dependent opposing bridges are round-trips handled by 5A-1; never
             // cancel across an intervening destination write or required yield hop.
             if reach_cache.has_causal_path(out_adj, in_adj, f_i, r_i, query_mode) {
+                blocked = blocked.saturating_add(1);
                 continue;
             }
             let _ = try_cancel_bridge_pair_deferred(
@@ -896,6 +940,9 @@ fn cancel_bidirectional_group(
                 acc,
                 cleared_boundaries,
             )?;
+        }
+        if blocked == active_revs.len() {
+            blocked_neighbors = Some(neighbors);
         }
     }
     Ok(())
@@ -1335,6 +1382,11 @@ impl NodeBoundaries {
                 words_per_node,
                 bits,
             } => {
+                // No propagated ID can add to a vertex that already carries
+                // the complete palette.
+                if dst.as_slice() == palette.as_slice() {
+                    return;
+                }
                 let Some(base) = idx.checked_mul(*words_per_node) else {
                     return;
                 };
@@ -1409,6 +1461,7 @@ impl BoundaryIdAllocator {
 
 fn collect_used_boundary_ids(arena: &FlowDagArena) -> BTreeSet<u32> {
     let mut used_boundaries: BTreeSet<u32> = BTreeSet::new();
+    let mut previous = &[][..];
     for vertex in arena.vertices() {
         if let Some(pb) = vertex.produced_boundary {
             used_boundaries.insert(pb.0);
@@ -1416,8 +1469,9 @@ fn collect_used_boundary_ids(arena: &FlowDagArena) -> BTreeSet<u32> {
         if let Availability::AfterReceipt(b) = vertex.availability {
             used_boundaries.insert(b.0);
         }
-        for &b in &vertex.required_boundaries {
-            used_boundaries.insert(b.0);
+        if vertex.required_boundaries.as_slice() != previous {
+            previous = &vertex.required_boundaries;
+            used_boundaries.extend(previous.iter().map(|b| b.0));
         }
     }
     used_boundaries
@@ -1441,9 +1495,11 @@ fn collect_bridges_and_depths(
     // compiler bridge producer IDs or collide with explicit consumer boundary IDs.
     let mut boundary_ids = BoundaryIdAllocator::from_arena(arena);
 
+    let mut previous = &[][..];
     for vertex in arena.vertices_mut() {
-        for &b in &vertex.required_boundaries {
-            propagated_boundaries.insert(b);
+        if vertex.required_boundaries.as_slice() != previous {
+            previous = &vertex.required_boundaries;
+            propagated_boundaries.extend(previous.iter().copied());
         }
         if vertex.is_active()
             && let FlowNodePayload::BridgeLeg {
@@ -2422,7 +2478,8 @@ fn collect_member_boundaries_and_guards(
     for &m in members {
         if let Some(v) = arena.get_mut(m) {
             v.bundle_id = Some(bundle_id);
-            if !v.required_boundaries.is_empty() {
+            // The final result is a set. A repeated suffix adds no IDs.
+            if !req_bounds.ends_with(&v.required_boundaries) {
                 req_bounds.extend_from_slice(&v.required_boundaries);
             }
             if let FlowNodePayload::BorrowCapAssertion {
@@ -2677,6 +2734,69 @@ impl PredBundleArena {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleRole {
+    Write,
+    PassThrough,
+}
+
+/// A non-writing node with one consumer needs no stored bundle set. Expand
+/// its inputs once at that consumer, keeping the same first-seen order.
+/// Shared nodes still intern a single set for all downstream users.
+#[derive(Default)]
+struct DeferredJoins {
+    uses: Vec<u8>,
+    stack: Vec<usize>,
+    expanded: Vec<usize>,
+}
+
+impl DeferredJoins {
+    fn predecessors<'a>(
+        &'a mut self,
+        in_adj: &'a [SmallVec<[usize; 4]>],
+        node: usize,
+        role: BundleRole,
+    ) -> Option<&'a [usize]> {
+        let preds = in_adj.get(node).map_or(&[][..], SmallVec::as_slice);
+        if self.uses.is_empty() {
+            if role == BundleRole::Write || preds.len() < 2 {
+                return Some(preds);
+            }
+            self.uses.resize(in_adj.len(), 0);
+            for &p in in_adj.iter().flatten() {
+                if let Some(count) = self.uses.get_mut(p) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+
+        // Zero-use nodes never appear in another node's input list, so
+        // zero also identifies a deferred, previously single-use input.
+        if role == BundleRole::PassThrough
+            && let Some(count) = self.uses.get_mut(node)
+            && *count <= 1
+        {
+            *count = 0;
+            return None;
+        }
+        if !preds.iter().any(|&p| self.uses.get(p) == Some(&0)) {
+            return Some(preds);
+        }
+        self.expanded.clear();
+        self.stack.extend(preds.iter().rev().copied());
+        while let Some(p) = self.stack.pop() {
+            if self.uses.get(p) == Some(&0)
+                && let Some(inputs) = in_adj.get(p)
+            {
+                self.stack.extend(inputs.iter().rev().copied());
+            } else {
+                self.expanded.push(p);
+            }
+        }
+        Some(&self.expanded)
+    }
+}
+
 /// Materializes convex, acyclic [`AtomicBundle`]s respecting explicit `batch_id`s and splitting any
 /// group where an external bundle sits on a directed path `A1 -> B1 -> A2`, then verifies the
 /// contracted bundle graph via `hpm_kernel::verify_topo_order` and populates explicit
@@ -2692,6 +2812,7 @@ fn materialize_bundles_and_boundaries(
     let mut node_to_bundle: Vec<Option<u32>> = vec![None; n];
     let mut node_pred_set: Vec<PredBundleSet> = vec![PredBundleSet::Empty; n];
     let mut pred_arena = PredBundleArena::new();
+    let mut joins = DeferredJoins::default();
     let mut open_bundle_for_key: BTreeMap<BundleKey, u32> = BTreeMap::new();
     let mut bundle_members: Vec<(BundleKey, Vec<GraphIdx>)> = Vec::new();
     let mut bundle_dag = BundleDagBuilder::new();
@@ -2707,7 +2828,14 @@ fn materialize_bundles_and_boundaries(
 
         // Propagate predecessor bundles forward in topological order: O(1) sharing along
         // non-writing chains and O(sum(|pred_set|)) generation-stamped dedup on joins.
-        let preds = in_adj.get(u_i).map_or(&[][..], SmallVec::as_slice);
+        let role = if vertex.is_active() && vertex.is_onchain_write() {
+            BundleRole::Write
+        } else {
+            BundleRole::PassThrough
+        };
+        let Some(preds) = joins.predecessors(&in_adj, u_i, role) else {
+            continue;
+        };
         let resolved = pred_arena.resolve_predecessors(
             preds,
             &node_to_bundle,
@@ -2716,7 +2844,7 @@ fn materialize_bundles_and_boundaries(
             &mut pred_buf,
         );
 
-        if !vertex.is_active() || !vertex.is_onchain_write() {
+        if role == BundleRole::PassThrough {
             let stored = match resolved {
                 Some(shared) => shared,
                 None => pred_arena.intern_slice(&pred_buf)?,
@@ -3847,6 +3975,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_boundaries_keep_producer_ids_and_partial_requirements() {
+        let palette: Vec<_> = (0..70).map(BoundaryId).collect();
+        let masks = NodeBoundaries::MultiWord {
+            palette: palette.clone(),
+            words_per_node: 2,
+            bits: vec![u64::MAX, 63],
+        };
+        let mut arena = FlowDagArena::new();
+        let mut members = Vec::new();
+        for i in 0..3 {
+            let mut v = test_vertex(format!("v_{i}"), FlowNodeKind::Deposit, Chain::Base);
+            v.produced_boundary = Some(BoundaryId(100 + i));
+            v.availability = Availability::AfterReceipt(BoundaryId(200 + i));
+            v.required_boundaries.extend_from_slice(&palette);
+            if i == 2 {
+                // An equal-length but different set must retain its existing
+                // order and still acquire missing propagated boundaries.
+                v.required_boundaries.pop();
+                v.required_boundaries.push(BoundaryId(99));
+            }
+            masks.extend_vertex_required(0, &mut v.required_boundaries);
+            assert_eq!(v.required_boundaries.len(), if i == 2 { 71 } else { 70 });
+            assert_eq!(v.required_boundaries.last(), Some(&BoundaryId(69)));
+            members.push(arena.push_vertex(v).expect("vertex"));
+        }
+        let used = collect_used_boundary_ids(&arena);
+        for i in 0..3 {
+            assert!(used.contains(&(100 + i)) && used.contains(&(200 + i)));
+        }
+        let (required, _) = collect_member_boundaries_and_guards(&mut arena, 0, &members);
+        let mut expected = palette;
+        expected.push(BoundaryId(99));
+        assert_eq!(required, expected);
+    }
+
+    #[test]
     fn propagate_bridge_depths_general_fallback_matches_bitmask_over_64_boundaries() {
         let mut arena = FlowDagArena::new();
         // 3 vertices: 0 -> 1 (AsyncBridgeArrival) -> 2 (TokenFlow)
@@ -4126,6 +4290,51 @@ mod tests {
                 .last()
                 .is_some_and(|b| b.node_indices == vec![sink_idx]),
             "final split bundle must contain sink_idx cleanly"
+        );
+    }
+
+    #[test]
+    fn defer_single_use_joins_preserves_order_and_shared_inputs() {
+        // A chain of single-use non-writers joins each new write with the
+        // previous total. The last join feeds two writes, so it stays shared.
+        let mut inputs = vec![SmallVec::<[usize; 4]>::new(); 2];
+        let mut joins = DeferredJoins::default();
+        for _ in 1..=1024 {
+            let previous = inputs.len() - 1;
+            inputs.push(SmallVec::new());
+            inputs.push(SmallVec::from_slice(&[previous + 1, previous]));
+        }
+        let shared = inputs.len() - 1;
+        inputs.push(SmallVec::from_slice(&[shared, 0]));
+        inputs.push(SmallVec::from_slice(&[shared]));
+        for i in 0..shared {
+            if i <= 1 || i.is_multiple_of(2) {
+                assert_eq!(
+                    joins.predecessors(&inputs, i, BundleRole::Write),
+                    Some(&[][..])
+                );
+            } else {
+                assert!(
+                    joins
+                        .predecessors(&inputs, i, BundleRole::PassThrough)
+                        .is_none()
+                );
+            }
+        }
+
+        let mut expected: Vec<_> = (2..shared).step_by(2).rev().collect();
+        expected.push(1);
+        assert_eq!(
+            joins.predecessors(&inputs, shared, BundleRole::PassThrough),
+            Some(expected.as_slice())
+        );
+        assert_eq!(
+            joins.predecessors(&inputs, shared + 1, BundleRole::Write),
+            Some(&[shared, 0][..])
+        );
+        assert_eq!(
+            joins.predecessors(&inputs, shared + 2, BundleRole::Write),
+            Some(&[shared][..])
         );
     }
 
@@ -4872,6 +5081,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bidirectional_shared_write_preserves_independent_legs() {
+        let eth = AssetId::erc20(Chain::EthereumMainnet, test_token(1));
+        let base = AssetId::erc20(Chain::Base, test_token(2));
+        let owner = test_token(3);
+        let cfg = FlowPlannerConfig::new(base);
+        for (input, output) in [(eth, base), (base, eth)] {
+            let mut arena = FlowDagArena::new();
+            let gate = arena
+                .push_vertex(make_test_node_vertex(
+                    String::from("deposit"),
+                    FlowNodeKind::Deposit,
+                    output.chain,
+                    owner,
+                ))
+                .expect("gate");
+            for i in 0..10 {
+                let (from, to) = if i < 5 {
+                    (input, output)
+                } else {
+                    (output, input)
+                };
+                let leg = arena
+                    .push_vertex(make_test_bridge_vertex(
+                        format!("leg_{i}"),
+                        None,
+                        owner,
+                        "vault",
+                        owner,
+                        owner,
+                        from.chain,
+                        to.chain,
+                        from,
+                        to,
+                        if i == 3 { 999 } else { 1000 },
+                        990,
+                        AmountResolution::Resolved,
+                        IntermediateYieldRequirement::None,
+                    ))
+                    .expect("bridge");
+                match i {
+                    0..=2 => push_test_edge(&mut arena, leg, gate),
+                    // Identical adjacency, but only the second independent leg
+                    // can cancel. A fee refusal cannot stand in for a path.
+                    3 | 4 => {}
+                    _ => push_test_edge(&mut arena, gate, leg),
+                }
+            }
+            assert_pass5_matches_reference("shared write and independent legs", &arena, &cfg);
+        }
+    }
+
     fn push_test_edge(arena: &mut FlowDagArena, from: GraphIdx, to: GraphIdx) {
         arena
             .push_edge(crate::dag::FlowGraphEdge {
@@ -5356,6 +5617,58 @@ mod tests {
             opt_arena, ref_arena,
             "{label}: final arena vertex & edge state must match reference verbatim"
         );
+    }
+
+    #[test]
+    fn bidirectional_residual_floor_extremes_match_pairwise_proofs() {
+        let eth = AssetId::erc20(Chain::EthereumMainnet, test_token(1));
+        let base = AssetId::erc20(Chain::Base, test_token(2));
+        let owner = test_token(3);
+        let cfg = FlowPlannerConfig::new(base);
+        for (input, output) in [(eth, base), (base, eth)] {
+            // 990 leaves exactly the fee. 989 permits a positive residual,
+            // and 1000 can cancel an entire leg even with a nonzero fee.
+            for last in [990, 989, 999, 1000] {
+                let mut arena = FlowDagArena::new();
+                let mut larger = Vec::new();
+                let mut smaller = Vec::new();
+                for (from, to, amount, floor) in [
+                    (input, output, 1001, 987),
+                    (input, output, 1000, 990),
+                    (output, input, 992, 980),
+                    (output, input, last, 980),
+                ] {
+                    let idx = arena
+                        .push_vertex(make_test_bridge_vertex(
+                            format!("bridge_{}", arena.node_count()),
+                            None,
+                            owner,
+                            "vault",
+                            owner,
+                            owner,
+                            from.chain,
+                            to.chain,
+                            from,
+                            to,
+                            amount,
+                            floor,
+                            AmountResolution::Resolved,
+                            IntermediateYieldRequirement::None,
+                        ))
+                        .expect("bridge");
+                    if from == input {
+                        larger.push(idx);
+                    } else {
+                        smaller.push(idx);
+                    }
+                }
+                assert_eq!(
+                    all_residuals_blocked(&arena, &larger, &smaller),
+                    (990..1000).contains(&last)
+                );
+                assert_pass5_matches_reference("fixed residual fee", &arena, &cfg);
+            }
+        }
     }
 
     #[test]
