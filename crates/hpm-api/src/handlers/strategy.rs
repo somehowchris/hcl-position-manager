@@ -724,6 +724,7 @@ struct PreparedSimPlan {
 )]
 fn prepare_simulation_plan_blocking(
     state: &ApiState,
+    session_key: &str,
     req: SimulateRequest,
     cached_plan: Option<Arc<CachedPlan>>,
     instance: String,
@@ -772,6 +773,21 @@ fn prepare_simulation_plan_blocking(
             && let Some(cached_program) = cached.program.as_ref()
         {
             (Arc::clone(cached_program), Vec::new())
+        } else if raw_source.is_some()
+            && !state.compile_may_read_live_files(source_ref, &input_bindings, CompileMode::Check)
+            && let Some(cached) = state.get_cached_compile(&state.compile_cache_key(
+                session_key,
+                path_ref,
+                source_ref,
+                &input_bindings,
+                CompileMode::Check,
+            ))
+            && !cached.has_diagnostics
+            && let Some(program) = cached.plan_program()
+        {
+            // Source requests may reuse only unchanged, diagnostic-free compiler output.
+            // Always resolve the mandate, rebuild the plan and simulate the current request.
+            (program, Vec::new())
         } else {
             let outcome = if !input_bindings.is_empty() {
                 let opts = state.compile_options_with_bindings(CompileMode::Check, input_bindings);
@@ -1271,15 +1287,17 @@ pub async fn post_simulate(
     let plan_state = state.share();
     let plan_instance = String::from(instance.as_str());
     let plan_trace_id = String::from(trace_id.as_str());
-    let prep = tokio::task::spawn_blocking(move || {
+    let (prep, session_key) = tokio::task::spawn_blocking(move || {
         let _permit = plan_permit;
         prepare_simulation_plan_blocking(
             &plan_state,
+            &session_key,
             req,
             cached_plan,
             plan_instance,
             plan_trace_id,
         )
+        .map(|prep| (prep, session_key))
     })
     .await
     .map_err(|err| ApiError::Internal {
@@ -6170,6 +6188,7 @@ call "wrap_eth" {
         .expect("simulation request");
         let prep = prepare_simulation_plan_blocking(
             &state,
+            &session_key,
             req,
             state.get_plan(&session_key, sentinel_id),
             String::from("/v1/simulate"),
@@ -6179,6 +6198,84 @@ call "wrap_eth" {
         assert_eq!(prep.planned.plan.program_id, cached_program.program_id);
 
         state.set_clock_override_for_testing(None);
+    }
+
+    #[tokio::test]
+    async fn simulate_source_reuses_only_matching_clean_compiles() {
+        let token = "unit-simulate-compile-token-0123456789abcdef0123456789abcd";
+        let state = build_compile_cache_test_state(token);
+        state.set_clock_override_for_testing(Some(1_795_876_210));
+        let app = crate::build_router(state.share());
+        let session_key = AuthenticatedSession::from_token(token).session_key;
+        let source = TEST_WARNING_UNBOUND_INPUT_HCL;
+        let bindings = BTreeMap::from([(String::from("required_wei"), String::from("100"))]);
+        let request = serde_json::json!({
+            "source": source, "input_bindings": bindings, "chain": "base"
+        });
+        let cold = post_authed_raw(app.clone(), token, "/v1/simulate", request.clone()).await;
+        assert_eq!(cold.0, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 0);
+
+        let prepare = |session: &str, payload| {
+            prepare_simulation_plan_blocking(
+                &state,
+                session,
+                serde_json::from_value(payload).expect("simulate request"),
+                None,
+                String::from("/v1/simulate"),
+                String::from("compile-hit"),
+            )
+            .expect("prepare simulation")
+            .program
+        };
+        for inputs in [&bindings, &BTreeMap::new()] {
+            let payload = serde_json::json!({ "source": source, "input_bindings": inputs });
+            let compiled: CompileResponse =
+                post_authed_json(app.clone(), token, "/v1/compile", payload.clone()).await;
+            assert!(compiled.success);
+            let key = state.compile_cache_key(
+                &session_key,
+                "strategy.hcl",
+                source,
+                inputs,
+                CompileMode::Check,
+            );
+            let artifact = state.get_cached_compile(&key).expect("warm compile");
+            let program = artifact.plan_program().expect("retained program");
+            let prepared = prepare(&session_key, payload);
+            assert_eq!(artifact.has_diagnostics, inputs.is_empty());
+            assert_eq!(Arc::ptr_eq(&program, &prepared), !inputs.is_empty());
+            assert_eq!(prepared.program_id, program.program_id);
+            if !inputs.is_empty() {
+                assert!(!Arc::ptr_eq(
+                    &program,
+                    &prepare("other-session", request.clone())
+                ));
+                for (field, value) in [
+                    ("path", serde_json::json!("another.hcl")),
+                    ("source", serde_json::json!(format!("{source}\n# edit"))),
+                    ("input_bindings", serde_json::json!({"required_wei": "101"})),
+                ] {
+                    let mut changed = request.clone();
+                    let _ = changed
+                        .as_object_mut()
+                        .expect("object")
+                        .insert(String::from(field), value);
+                    assert!(!Arc::ptr_eq(&program, &prepare(&session_key, changed)));
+                }
+            }
+        }
+
+        let warm = post_authed_raw(app.clone(), token, "/v1/simulate", request.clone()).await;
+        assert_eq!(cold, warm);
+        let mut changed_nonce = request;
+        let _ = changed_nonce
+            .as_object_mut()
+            .expect("object")
+            .insert(String::from("nonce"), serde_json::json!(7));
+        let changed = post_authed_raw(app, token, "/v1/simulate", changed_nonce).await;
+        assert_eq!(changed.0, StatusCode::OK);
+        assert_ne!(changed.1, warm.1);
     }
 
     async fn post_authed_raw(
@@ -7388,6 +7485,7 @@ output "o9" { value = input.chunk }
         .expect("simulate request");
         let mut prep = prepare_simulation_plan_blocking(
             &state,
+            &AuthenticatedSession::from_token(token).session_key,
             prep_req,
             None,
             String::from("/v1/simulate"),
