@@ -2062,6 +2062,83 @@ const RailNodeButton = React.memo(function RailNodeButton({
   );
 });
 
+interface RoutedEdge {
+  readonly edge: RailEdgeData;
+  readonly from: Point;
+  readonly to: Point;
+  readonly direction: Point;
+  readonly path: string;
+}
+
+// Selecting a step changes the emphasis of its adjacent edges. Keep
+// other crossing edges intact until their route or zoom changes.
+const RailEdge = React.memo(function RailEdge({
+  route: { edge, from, to, direction, path },
+  relation,
+  invZoom,
+}: {
+  readonly route: RoutedEdge;
+  readonly relation: RailRelation | "context";
+  readonly invZoom: number;
+}) {
+  const dotRadius = 3 * invZoom;
+  const dotOffset = 3 * invZoom;
+  const arrowOffset = 4 * invZoom;
+  const arrowSize = (relation === "context" ? 4 : 5) * invZoom;
+  return (
+    <g
+      className="rail-edge"
+      data-live={edge.live}
+      data-rail-direction={relation}
+      data-kind={edge.kind}
+    >
+      <path
+        d={path}
+        fill="none"
+        stroke="currentColor"
+        vectorEffect="non-scaling-stroke"
+        className={`rail-edge-line${edge.live ? " glacier-edge-live" : ""}`}
+      />
+      <circle cx={from.x + direction.x * dotOffset} cy={from.y + direction.y * dotOffset} r={dotRadius} fill="currentColor" />
+      <circle cx={to.x - direction.x * dotOffset} cy={to.y - direction.y * dotOffset} r={dotRadius} fill="currentColor" />
+      <path
+        d={arrowAt({ x: to.x - direction.x * arrowOffset, y: to.y - direction.y * arrowOffset }, direction, arrowSize)}
+        fill="none"
+        stroke="currentColor"
+        vectorEffect="non-scaling-stroke"
+        className="rail-edge-arrow"
+      />
+    </g>
+  );
+});
+
+// Group by index in the complete plan so panning never moves a mounted edge
+// between parents. A selection visits only groups which touch the old or new step.
+const EDGE_GROUP_SIZE = 64;
+
+interface EdgeGroup {
+  readonly index: number;
+  readonly endpoints: Set<string>;
+  readonly routes: RoutedEdge[];
+}
+
+const RailEdgeGroup = React.memo(function RailEdgeGroup({
+  group,
+  selectedNodeId,
+  invZoom,
+}: {
+  readonly group: EdgeGroup;
+  readonly selectedNodeId: string | null;
+  readonly invZoom: number;
+}) {
+  return group.routes.map((route) => {
+    const { edge } = route;
+    const relation = edge.to === selectedNodeId ? "inbound"
+      : edge.from === selectedNodeId ? "outbound" : "context";
+    return <RailEdge key={edge.id} route={route} relation={relation} invZoom={invZoom} />;
+  });
+});
+
 interface RailGraphSvgProps {
   readonly canvasWindow: CanvasWindow | null;
   readonly bundles: readonly RailBundleData[];
@@ -2095,30 +2172,29 @@ const RailGraphSvg = React.memo(function RailGraphSvg({
   waveLabel,
   getBundleLabelRef,
 }: RailGraphSvgProps) {
-  const routedEdges = useMemo(() => {
-    const out: {
-      readonly edge: RailEdgeData;
-      readonly from: Point;
-      readonly to: Point;
-      readonly direction: Point;
-      readonly path: string;
-    }[] = [];
-    for (const edge of edges) {
+  const edgeGroups = useMemo(() => {
+    const out: EdgeGroup[] = [];
+    let group: EdgeGroup | undefined;
+    for (const [index, edge] of edges.entries()) {
       const src = nodeMap.get(edge.from);
       const dst = nodeMap.get(edge.to);
       if (!src || !dst) continue;
       // A long dependency can cross the stage with both endpoints out of view.
       if (!intersects(canvasWindow, Math.min(src.x, dst.x), Math.max(src.x, dst.x) + nodeW)) continue;
       const conn = railConnection(src, dst, edge.kind, nodeW, nodeH);
-      out.push({ edge, ...conn });
+      const groupIndex = Math.floor(index / EDGE_GROUP_SIZE);
+      if (group?.index !== groupIndex) {
+        group = { index: groupIndex, endpoints: new Set(), routes: [] };
+        out.push(group);
+      }
+      group.endpoints.add(edge.from);
+      group.endpoints.add(edge.to);
+      group.routes.push({ edge, ...conn });
     }
     return out;
   }, [edges, nodeMap, nodeW, nodeH, canvasWindow]);
 
   const invZoom = 1 / zoom;
-  const dotRadius = 3 * invZoom;
-  const dotOffset = 3 * invZoom;
-  const arrowOffset = 4 * invZoom;
 
   return (
     <svg
@@ -2150,37 +2226,14 @@ const RailGraphSvg = React.memo(function RailGraphSvg({
         );
       })}
 
-      {routedEdges.map(({ edge, from, to, direction, path }) => {
-        const relation: RailRelation | "context" = edge.to === selectedNodeId ? "inbound"
-          : edge.from === selectedNodeId ? "outbound" : "context";
-        const arrowSize = (relation === "context" ? 4 : 5) * invZoom;
-        return (
-          <g
-            key={edge.id}
-            className="rail-edge"
-            data-live={edge.live}
-            data-rail-direction={relation}
-            data-kind={edge.kind}
-          >
-            <path
-              d={path}
-              fill="none"
-              stroke="currentColor"
-              vectorEffect="non-scaling-stroke"
-              className={`rail-edge-line${edge.live ? " glacier-edge-live" : ""}`}
-            />
-            <circle cx={from.x + direction.x * dotOffset} cy={from.y + direction.y * dotOffset} r={dotRadius} fill="currentColor" />
-            <circle cx={to.x - direction.x * dotOffset} cy={to.y - direction.y * dotOffset} r={dotRadius} fill="currentColor" />
-            <path
-              d={arrowAt({ x: to.x - direction.x * arrowOffset, y: to.y - direction.y * arrowOffset }, direction, arrowSize)}
-              fill="none"
-              stroke="currentColor"
-              vectorEffect="non-scaling-stroke"
-              className="rail-edge-arrow"
-            />
-          </g>
-        );
-      })}
+      {edgeGroups.map((group) => (
+        <RailEdgeGroup
+          key={group.index}
+          group={group}
+          selectedNodeId={group.endpoints.has(selectedNodeId) ? selectedNodeId : null}
+          invZoom={invZoom}
+        />
+      ))}
 
       {/* Bundle header labels positioned clear of any vertical cross-chain drop line */}
       {bundleBaseLabels.map(({ bundle: b, baseX }) => (

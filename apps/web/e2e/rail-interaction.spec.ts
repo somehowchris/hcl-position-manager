@@ -188,6 +188,37 @@ test("a wide map keeps crossing edges, keyboard targets and detail during a drag
   await expect(buttons.first()).toContainText("Deposit 1");
 });
 
+test("edge arrows follow the selection and zoom across unchanged routes", async ({ page }) => {
+  await openWideRails(page, 128);
+  const canvas = page.getByTestId("rail-map-canvas");
+  const nodes = canvas.locator('button[data-testid^="rail-node-"]');
+  const edge = canvas.locator(".rail-edge").first();
+  const arrow = edge.locator(".rail-edge-arrow");
+  await page.getByTestId("rail-reset-view").click();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+  await expect(edge).toHaveAttribute("data-rail-direction", "outbound");
+  const selected = await arrow.getAttribute("d");
+  await nodes.first().press("ArrowRight");
+  await expect(edge).toHaveAttribute("data-rail-direction", "inbound");
+  await expect(arrow).toHaveAttribute("d", selected!);
+  await nodes.nth(1).press("ArrowRight");
+  await expect(edge).toHaveAttribute("data-rail-direction", "context");
+  await expect(arrow).not.toHaveAttribute("d", selected!);
+  const context = await arrow.getAttribute("d");
+  await page.getByTestId("rail-zoom-in").click();
+  await expect(arrow).not.toHaveAttribute("d", context!);
+  await page.getByTestId("rail-reset-view").click();
+  await expect(arrow).toHaveAttribute("d", context!);
+  const lastEdge = canvas.locator('.rail-edge[data-kind="data"]').last();
+  await expect(lastEdge).toHaveAttribute("data-rail-direction", "context");
+  await nodes.nth(2).press("End");
+  await expect(lastEdge).toHaveAttribute("data-rail-direction", "inbound");
+  await nodes.last().press("Home");
+  await expect(lastEdge).toHaveAttribute("data-rail-direction", "context");
+  await expect(edge).toHaveAttribute("data-rail-direction", "outbound");
+  await expect(arrow).toHaveAttribute("d", selected!);
+});
+
 test("the selected operation traces its direct dependencies and updates evidence", async ({ page }) => {
   await openRails(page);
 
