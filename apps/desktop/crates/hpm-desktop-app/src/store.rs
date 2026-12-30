@@ -795,7 +795,7 @@ pub struct HpmDesktopApp {
     monotonic_boot: Instant,
     /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
     pub hcl_editor: text_editor::Content,
-    score_cursor_line: Option<ScoreCursorLine>,
+    score_cursor_window: Option<ScoreCursorWindow>,
     /// Measured synchronous offline HCL analysis time in microseconds (`< 5,000 µs` target).
     pub last_intel_micros: u128,
     /// Optional deep-linked 1-based line highlighted in `focus_line_wash` inside Strategy Score.
@@ -1017,7 +1017,7 @@ impl HpmDesktopApp {
             in_flight_requests: BTreeMap::new(),
             monotonic_boot: Instant::now(),
             hcl_editor,
-            score_cursor_line: None,
+            score_cursor_window: None,
             last_intel_micros: 0,
             score_focus_line: None,
             sidebar_preferred_open: false,
@@ -2826,7 +2826,7 @@ impl HpmDesktopApp {
                     api_base_url: target,
                 });
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
-                self.score_cursor_line = None;
+                self.score_cursor_window = None;
                 t1
             }
             DesktopMessage::EnterDemoMode => {
@@ -2847,7 +2847,7 @@ impl HpmDesktopApp {
                 self.link_qr_data = qr_data;
                 self.link_sas_code = sas;
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
-                self.score_cursor_line = None;
+                self.score_cursor_window = None;
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
                 self.strata_index_cache = build_strata_index(
@@ -2872,7 +2872,7 @@ impl HpmDesktopApp {
                 self.history_export_json = None;
                 let t = self.dispatch_core(AppCommand::ExitDemoMode);
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
-                self.score_cursor_line = None;
+                self.score_cursor_window = None;
                 self.history_address_input.clear();
                 self.all_known_chains.clear();
                 self.fleet_selected_row_id = None;
@@ -3765,14 +3765,13 @@ impl HpmDesktopApp {
                 self.hcl_editor.perform(action);
                 let pos = self.hcl_editor.cursor().position;
                 if !is_edit
-                    && let Some(line) = &self.score_cursor_line
-                    && line.index == pos.line
+                    && let Some(window) = &self.score_cursor_window
+                    && let Some(cursor_utf16) = window.offset(pos)
                 {
-                    let cursor_utf16 = line.offset(pos.column);
                     return self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 });
                 }
                 let buffer = self.hcl_editor.text();
-                let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_line);
+                let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_window);
                 if is_edit {
                     let t0 = Instant::now();
                     let t = self.dispatch_core(AppCommand::EditHclBuffer {
@@ -3798,7 +3797,7 @@ impl HpmDesktopApp {
                 let cursor_utf16 = editor_offset(
                     self.hcl_editor.cursor().position,
                     &buffer,
-                    &mut self.score_cursor_line,
+                    &mut self.score_cursor_window,
                 );
                 let t0 = Instant::now();
                 let t = self.dispatch_core(AppCommand::EditHclBuffer {
@@ -6436,41 +6435,83 @@ pub fn visible_strata_nodes(
     out
 }
 
-// Keep at most one short line of the actual editor text. The core may have reset its
-// Score buffer independently. An edit, snippet insertion or editor replacement must
-// refresh or discard this line before subsequent navigation.
-struct ScoreCursorLine {
-    index: usize,
-    start: usize,
+// Keep up to 4 KiB of complete lines around the caret in the actual editor text.
+// The core can reset Score independently. Edits, snippets and editor replacements
+// must refresh or discard the window before subsequent navigation.
+struct ScoreCursorWindow {
+    first_line: usize,
+    start_utf16: usize,
     text: String,
 }
 
-impl ScoreCursorLine {
-    fn offset(&self, column: usize) -> usize {
-        self.start
-            .saturating_add(self.text.chars().take(column).map(char::len_utf16).sum())
+impl ScoreCursorWindow {
+    const MAX_BYTES: usize = 4096;
+
+    fn around(
+        text: &str,
+        index: usize,
+        line_start: usize,
+        line_len: usize,
+        start_utf16: usize,
+    ) -> Option<Self> {
+        // Use the same split-on-LF convention as editor_offset, including for
+        // mixed endings. Never let a partial line masquerade as a cache hit.
+        let margin = Self::MAX_BYTES.checked_sub(line_len)? / 2;
+        let line_end = line_start.checked_add(line_len)?;
+        let left = text.ceil_char_boundary(line_start.saturating_sub(margin));
+        let right = text.floor_char_boundary(line_end.saturating_add(margin).min(text.len()));
+        let start = if left == 0 {
+            0
+        } else {
+            text.get(left..line_start)?
+                .find('\n')
+                .map_or(line_start, |i| left + i + 1)
+        };
+        let end = if right == text.len() {
+            right
+        } else {
+            line_end + text.get(line_end..right)?.rfind('\n').unwrap_or(0)
+        };
+        let before = text.get(start..line_start)?;
+        Some(Self {
+            first_line: index.checked_sub(before.matches('\n').count())?,
+            start_utf16: start_utf16.checked_sub(before.encode_utf16().count())?,
+            text: text.get(start..end)?.to_owned(),
+        })
+    }
+
+    fn offset(&self, pos: text_editor::Position) -> Option<usize> {
+        let relative = pos.line.checked_sub(self.first_line)?;
+        let mut start = self.start_utf16;
+        for (index, line) in self.text.split('\n').enumerate() {
+            if index == relative {
+                return Some(
+                    start.saturating_add(line.chars().take(pos.column).map(char::len_utf16).sum()),
+                );
+            }
+            start = start
+                .saturating_add(line.encode_utf16().count())
+                .saturating_add(1);
+        }
+        None
     }
 }
 
 fn editor_offset(
     pos: text_editor::Position,
     full_text: &str,
-    cached: &mut Option<ScoreCursorLine>,
+    cached: &mut Option<ScoreCursorWindow>,
 ) -> usize {
     *cached = None;
     let mut utf16 = 0_usize;
+    let mut line_start = 0;
     for (idx, line) in full_text.split('\n').enumerate() {
         if idx == pos.line {
-            if line.len() <= 4096 {
-                *cached = Some(ScoreCursorLine {
-                    index: idx,
-                    start: utf16,
-                    text: line.to_owned(),
-                });
-            }
+            *cached = ScoreCursorWindow::around(full_text, idx, line_start, line.len(), utf16);
             let col_utf16: usize = line.chars().take(pos.column).map(char::len_utf16).sum();
             return utf16.saturating_add(col_utf16);
         }
+        line_start += line.len() + 1;
         utf16 = utf16
             .saturating_add(line.encode_utf16().count())
             .saturating_add(1);
@@ -8445,19 +8486,44 @@ mod editor_cursor_tests {
                 Action::Edit(Edit::Backspace),
                 Action::Move(Motion::Right),
                 Action::Move(Motion::DocumentEnd),
+                Action::Move(Motion::Up),
+                Action::Select(Motion::Up),
+                Action::Move(Motion::Down),
                 Action::Move(Motion::Left),
             ] {
                 compare(&mut app, action);
             }
         }
         let _ = app.update(DesktopMessage::EnterDemoMode);
-        assert!(app.score_cursor_line.is_none());
+        assert!(app.score_cursor_window.is_none());
         compare(&mut app, Action::Move(Motion::Right));
         let _ = app.update(DesktopMessage::ExitDemoMode);
-        assert!(app.score_cursor_line.is_none());
+        assert!(app.score_cursor_window.is_none());
         compare(&mut app, Action::Move(Motion::DocumentStart));
         let _ = app.update(DesktopMessage::ConnectLiveBackend);
-        assert!(app.score_cursor_line.is_none());
+        assert!(app.score_cursor_window.is_none());
+    }
+
+    #[test]
+    fn cursor_window_covers_only_whole_lines_around_the_caret() {
+        let long = "🧊".repeat(1024);
+        let text = format!("{long}\né\r\n💧x\n\nabc\n{long}");
+        let mut cached = None;
+        let at = |line, column| text_editor::Position { line, column };
+        let _ = super::editor_offset(at(2, 0), &text, &mut cached);
+        let window = cached.as_ref();
+        let lookup = |line, column| window.and_then(|w| w.offset(at(line, column)));
+        assert_eq!(lookup(0, 0), None);
+        assert_eq!(lookup(1, 2), Some(2051));
+        assert_eq!(lookup(2, 1), Some(2054));
+        assert_eq!(lookup(3, 0), Some(2056));
+        assert_eq!(lookup(4, usize::MAX), Some(2060));
+        assert_eq!(lookup(5, 0), None);
+        assert!(window.is_some_and(|w| w.text.len() <= 4096));
+
+        let _ = super::editor_offset(at(5, 2), &text, &mut cached);
+        assert_eq!(cached.as_ref().and_then(|w| w.offset(at(5, 2))), Some(2065));
+        assert_eq!(cached.as_ref().and_then(|w| w.offset(at(4, 0))), None);
     }
 
     #[test]
