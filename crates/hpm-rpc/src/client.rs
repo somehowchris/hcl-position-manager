@@ -1136,6 +1136,7 @@ impl ErpcClient {
         const HASHES_PER_REPLY: usize = 36_000;
         let cache_mode = read.cache_mode();
         let mut transactions = 0_usize;
+        let mut incomplete = false;
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
         let mut iter = waiters.into_iter();
@@ -1173,7 +1174,14 @@ impl ErpcClient {
                         continue;
                     }
                     if is_json_rpc_batch_unsupported_error(&detail) {
-                        self.disable_json_rpc_batch(chain);
+                        if cache_mode == CacheReadMode::SkipCacheRead
+                            && (err.is_deser_error()
+                                || matches!(err.as_transport_err(), Some(kind) if kind.recoverable()))
+                        {
+                            incomplete = true;
+                        } else {
+                            self.disable_json_rpc_batch(chain);
+                        }
                         retry_blocks.push(block);
                         if cache_mode == CacheReadMode::SkipCacheRead {
                             continue;
@@ -1199,6 +1207,13 @@ impl ErpcClient {
                     }));
                 }
             }
+        }
+
+        // One missing or malformed item among otherwise valid live headers
+        // needs a singleton retry. It does not establish that the gateway
+        // rejects arrays for every subsequent read on this chain.
+        if incomplete && (resolved.is_empty() || retry_blocks.len() > 1) {
+            self.disable_json_rpc_batch(chain);
         }
 
         // Only the successful array items have transaction counts. Limit

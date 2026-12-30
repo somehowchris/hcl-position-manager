@@ -4510,6 +4510,7 @@ impl CodeReplyGate {
 enum CheckedLogScript {
     DropFirstArray(AtomicBool),
     MixedReorg,
+    OmitIds(usize),
     Dense(DenseReply),
     DensityShift { dense_first: bool },
 }
@@ -4555,6 +4556,11 @@ impl CheckedLogScript {
 
 fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value) -> Value {
     let id = item.get("id").unwrap_or(&Value::Null);
+    if let Some(CheckedLogScript::OmitIds(count)) = state.checked_logs
+        && index < count
+    {
+        return rpc_result(&Value::Null, Value::Null);
+    }
     if matches!(state.checked_logs, Some(CheckedLogScript::MixedReorg)) {
         if index == 0 {
             return rpc_error(id, -32005, "payload too large");
@@ -5536,6 +5542,37 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
         // After the probe, 25 heights fit in [24, 1] or [12, 12, 1] for large blocks.
         let extra = usize::from(matches!(reply, DenseReply::Large));
         assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + extra + retries);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_keep_batching_after_one_missing_id_per_array() {
+    let chain = Chain::Base;
+    // One omitted ID per array needs two singleton retries. Two omissions
+    // in the probe retain the fallback to singles for the last 25 heights.
+    for (omitted, posts) in [(1, 7), (2, 30)] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::OmitIds(omitted)),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), omitted == 1);
     }
 }
 
