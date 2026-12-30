@@ -52,6 +52,76 @@ pub(crate) fn generation_gate(directory: &fs::Metadata) -> std::sync::Arc<parkin
     gate
 }
 
+#[cfg(target_os = "linux")]
+fn is_rollback_generation(name: &str) -> bool {
+    let Some((chain, generation)) = name
+        .strip_prefix("snapshot-chain-")
+        .and_then(|tail| tail.strip_suffix(".rkyv"))
+        .and_then(|stem| stem.split_once("-gen-"))
+    else {
+        return false;
+    };
+    let canonical = |part: &str| !part.starts_with(['+', '0']) && part.parse::<u64>().is_ok();
+    canonical(chain) && canonical(generation)
+}
+
+// Linux publishers and cleanup in other processes contend only on the old
+// generation itself. Never replace a file that appeared after a negative
+// lookup, or one that changed while we were acquiring its lock.
+#[cfg(target_os = "linux")]
+fn rename_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, Mode, OFlags, RenameFlags, openat, renameat_with};
+    use rustix::io::Errno;
+    use std::fs::{File, TryLockError};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    // A publisher can hold a journal transaction. Bound retries on a busy
+    // destination, including advisory locks held by non-participating tools.
+    for _ in 0..100 {
+        match renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => {}
+            // Older filesystems without no-replace retain the process-local
+            // guard and the original exclusive-directory contract.
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                if !path.try_exists()? {
+                    return fs::rename(temp, path);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let old = match openat(CWD, path, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        match old.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+        let locked = old.metadata()?;
+        if !locked.is_file() {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        let current = match path.symlink_metadata() {
+            Ok(current) => current,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if (current.dev(), current.ino()) == (locked.dev(), locked.ino()) {
+            return fs::rename(temp, path);
+        }
+    }
+    Err(Error::from(ErrorKind::WouldBlock))
+}
+
 /// Only a rollback tracked by the journal needs its writer handle after publication.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SnapshotHandle {
@@ -1721,6 +1791,10 @@ impl PoolSnapshot {
             if base_name.starts_with("snapshot-chain-") {
                 let gate = generation_gate(&fs::metadata(parent)?);
                 let _publish = gate.read();
+                #[cfg(target_os = "linux")]
+                if is_rollback_generation(base_name) {
+                    return rename_generation(&tmp_path, path);
+                }
                 return fs::rename(&tmp_path, path);
             }
             fs::rename(&tmp_path, path)
