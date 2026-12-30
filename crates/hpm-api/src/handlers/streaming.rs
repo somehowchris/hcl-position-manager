@@ -510,6 +510,10 @@ pub(crate) fn websocket_response(
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
+        // Telemetry subscribers often send only small pings or replay commands.
+        // Keep the initial per-connection read buffer small. Larger HCL requests
+        // are assembled across reads up to the configured message limit.
+        .read_buffer_size(8 * 1024)
         .max_message_size(max_bytes)
         .on_upgrade(move |socket| async move {
             let (mut sender, receiver) = socket.split();
@@ -1003,6 +1007,34 @@ mod ws_wire_tests {
             std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
                 .expect("read ex06");
         (state, source)
+    }
+
+    #[tokio::test]
+    async fn ws_check_larger_than_read_buffer_preserves_the_following_command() {
+        let token = "unit-ws-large-check-0123456789abcdef0123456789abcdef";
+        let (state, source) = ws_cache_fixture(token);
+        let (addr, shutdown) = crate::spawn_ephemeral_server(state).await.expect("server");
+        let mut ws = connect_ws_client(addr, token).await;
+        let cmd = serde_json::json!({
+            "op": "check_hcl",
+            "source": format!("#{}\n{source}", "x".repeat(24 * 1024)),
+        })
+        .to_string();
+        write_masked_ws_frame(&mut ws, &cmd).await;
+        write_masked_ws_frame(&mut ws, r#"{"op":"ping"}"#).await;
+        let check: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("check result");
+        assert_eq!(
+            check.pointer("/result/success"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        let pong: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("pong");
+        assert_eq!(
+            pong.get("type").and_then(serde_json::Value::as_str),
+            Some("pong")
+        );
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]
