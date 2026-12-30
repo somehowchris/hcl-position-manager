@@ -1017,6 +1017,137 @@ fn const_value_to_json_depth(
     }
 }
 
+/// Serialize CLI output values while borrowing the compiled program. In particular,
+/// a list of quantities needs no extra JSON tree or per-element display allocations.
+#[derive(Debug)]
+pub(crate) struct EvaluatedOutputs<'a>(pub(crate) Option<&'a CompiledProgram>);
+
+#[derive(Serialize)]
+struct OutputView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    ty: std::fmt::Arguments<'a>,
+    value: Option<ValueView<'a>>,
+    display: &'a str,
+}
+
+struct ValueView<'a> {
+    value: &'a ConstValue,
+    index: &'a AssetDisplayIndex<'a>,
+    formatted: &'a std::cell::Cell<String>,
+    depth: u8,
+}
+
+impl Serialize for EvaluatedOutputs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let Some(program) = self.0.filter(|p| !p.outputs.is_empty()) else {
+            return serializer.serialize_map(Some(0))?.end();
+        };
+        let mut outputs = serializer.serialize_map(Some(program.outputs.len()))?;
+        let index = AssetDisplayIndex::from_assets(&program.assets);
+        let formatted = std::cell::Cell::new(String::new());
+        let mut display = String::new();
+        for (name, compiled) in &program.outputs {
+            display.clear();
+            if let Some(cv) = &compiled.const_value {
+                push_const_value_human_depth(&mut display, cv, &index, 0);
+            } else {
+                display.push_str("<symbolic>");
+            }
+            outputs.serialize_entry(
+                name,
+                &OutputView {
+                    description: compiled.description.as_deref(),
+                    ty: format_args!("{:?}", compiled.ty),
+                    value: compiled.const_value.as_ref().map(|value| ValueView {
+                        value,
+                        index: &index,
+                        formatted: &formatted,
+                        depth: 0,
+                    }),
+                    display: &display,
+                },
+            )?;
+        }
+        outputs.end()
+    }
+}
+
+impl Serialize for ValueView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.depth >= 8 {
+            return serializer.serialize_none();
+        }
+        match self.value {
+            ConstValue::List(items) => serializer.collect_seq(items.iter().map(|value| Self {
+                value,
+                depth: self.depth.saturating_add(1),
+                ..*self
+            })),
+            ConstValue::String(text) => serializer.serialize_str(text),
+            ConstValue::Uint256(value) => {
+                serializer.serialize_str(format_u256_stack(*value, &mut [0; 80]))
+            }
+            ConstValue::Quantity(q) => {
+                // Field order matches the ordered serde_json::Map in quantity_to_json.
+                #[derive(Serialize)]
+                struct QuantityView<'a> {
+                    asset: AssetId,
+                    decimals: u8,
+                    formatted: &'a str,
+                    raw: &'a str,
+                    symbol: &'a str,
+                }
+                let (decimals, symbol) = self.index.resolve(q.asset());
+                let mut buf = [0; 80];
+                let raw = format_u256_stack(q.raw(), &mut buf);
+                let mut formatted = self.formatted.take();
+                formatted.clear();
+                push_unsigned_digits_scaled(&mut formatted, raw, decimals);
+                formatted.push(' ');
+                formatted.push_str(symbol);
+                let result = QuantityView {
+                    asset: q.asset(),
+                    decimals,
+                    formatted: &formatted,
+                    raw,
+                    symbol,
+                }
+                .serialize(serializer);
+                self.formatted.set(formatted);
+                result
+            }
+            ConstValue::Map(entries) => {
+                // Match serde_json::Map ordering and last-value-wins for duplicate
+                // rendered keys, including string and asset keys with matching text.
+                let mut ordered = BTreeMap::new();
+                for (key, value) in entries {
+                    let key = match key {
+                        ConstMapKey::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                        ConstMapKey::Asset { .. } => {
+                            std::borrow::Cow::Owned(format_const_map_key_owned(key, self.index))
+                        }
+                    };
+                    ordered.insert(key, value);
+                }
+                serializer.collect_map(ordered.into_iter().map(|(key, value)| {
+                    (
+                        key,
+                        Self {
+                            value,
+                            depth: self.depth.saturating_add(1),
+                            ..*self
+                        },
+                    )
+                }))
+            }
+            value => const_value_to_json_depth(value, self.index, self.depth).serialize(serializer),
+        }
+    }
+}
+
 /// Machine-readable JSON representation of an evaluated HCL `output "<name>"` block.
 #[derive(Debug, Serialize)]
 pub struct EvaluatedOutputJson {
@@ -1226,6 +1357,41 @@ mod tests {
             },
         ]);
         Ok((ConstValue::Map(map_entries), ConstValue::List(list_items)))
+    }
+
+    #[test]
+    fn borrowed_values_match_owned_json_for_mixed_lists_and_duplicate_keys() -> Result<(), String> {
+        let unknown = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xEE));
+        for count in [4, 24] {
+            let assets = make_asset_map_with_duplicate_alias(count);
+            let index = AssetDisplayIndex::from_assets(&assets);
+            let (map, list) = build_parity_values(&assets, unknown)?;
+            let duplicate = || ConstMapKey::String(String::from("z\n\"β"));
+            let mut nested = ConstValue::Map(vec![
+                (duplicate(), ConstValue::Null),
+                (ConstMapKey::String(String::from("a")), map),
+                (duplicate(), list),
+            ]);
+            for _ in 0..10 {
+                let formatted = std::cell::Cell::new(String::new());
+                let borrowed = ValueView {
+                    value: &nested,
+                    index: &index,
+                    formatted: &formatted,
+                    depth: 0,
+                };
+                let owned = const_value_to_json(&nested, &assets);
+                let mismatch = serde_json::to_vec_pretty(&borrowed).map_err(|e| e.to_string())?
+                    != serde_json::to_vec_pretty(&owned).map_err(|e| e.to_string())?
+                    || serde_json::to_vec(&borrowed).map_err(|e| e.to_string())?
+                        != serde_json::to_vec(&owned).map_err(|e| e.to_string())?;
+                if mismatch {
+                    return Err(String::from("borrowed quantity or key ordering changed"));
+                }
+                nested = ConstValue::List(vec![nested]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

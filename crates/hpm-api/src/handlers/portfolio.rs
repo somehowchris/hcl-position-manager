@@ -129,10 +129,8 @@ pub async fn get_positions(
         None
     };
 
-    // Zero-copy fast path for unfiltered snapshots: serialize `Arc<PortfolioSnapshotDto>` directly
-    // without copying a single nested `PositionNodeDto` or `String`!
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(Json(state.portfolio()).into_response());
+        return Ok(unfiltered_positions(&state));
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
@@ -218,6 +216,20 @@ pub async fn get_positions(
         HeaderValue::from_static("application/json"),
     );
     Ok(resp)
+}
+
+fn unfiltered_positions(state: &ApiState) -> Response {
+    let (snapshot, active) = state.portfolio_for_response();
+    if let Some(body) = active {
+        return json_bytes_response(body);
+    }
+    if !snapshot.positions.is_empty()
+        && let Ok(json) = serde_json::to_vec(snapshot.as_ref())
+    {
+        return json_bytes_response(state.share_portfolio_json(&snapshot, json));
+    }
+    // Preserve Axum's handling of empty portfolios and serialization errors.
+    Json(snapshot).into_response()
 }
 
 fn sum_filtered_signed(

@@ -909,6 +909,54 @@ fn new_fork_client(port: u16) -> Arc<ErpcClient> {
 }
 
 #[test]
+fn empty_calldata_to_pinned_contract_prefetches_fallback_reads() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (mut state, header, witness) = build_fixture_state();
+    let (mut bundle, req) = build_bundle_and_request(header, 1);
+    // The fixture router reads the same slots regardless of the first calldata word.
+    let tx = bundle.transactions.first_mut().expect("router transaction");
+    let state_mut = Arc::get_mut(&mut state).expect("unique fixture");
+    let hints = state_mut
+        .access_lists
+        .remove(&(ROUTER, tx.data.to_vec()))
+        .expect("router reads");
+    state_mut.access_lists.insert((ROUTER, Vec::new()), hints);
+    tx.data = Bytes::new();
+    tx.value = U256::from(1);
+    bundle.native_value = tx.value;
+    bundle.payload = LoweredPayload::RawCalldata {
+        txs: vec![RawCallTx {
+            to: ROUTER,
+            value: tx.value,
+            call_data: Bytes::new(),
+        }],
+    };
+    let oracle = Simulator::new(SimBackendDb::OfflineWitness(witness))
+        .simulate_bundle(&bundle, &req)
+        .expect("offline simulation");
+
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let fork = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+    let live = Simulator::new(SimBackendDb::ErpcFork(fork))
+        .simulate_bundle(&bundle, &req)
+        .expect("prefetched simulation");
+    assert!(live.report.success, "the router fallback must succeed");
+    assert_eq!(
+        compute_simulation_report_digest(&live.report),
+        compute_simulation_report_digest(&oracle.report),
+        "advisory fallback hints must preserve the report",
+    );
+    assert!(
+        state.http_requests.load(Ordering::Relaxed) <= 4,
+        "the router fallback must prefetch the router and pool slots",
+    );
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end parity test exercises full prefetch, accessList fallback, batch rejection, 5% faults, multi-candidate batching, and reorg fail-closed"

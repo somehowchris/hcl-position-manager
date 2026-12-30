@@ -784,7 +784,24 @@ fn build_prefix_overlay<'a>(
     Ok(overlay)
 }
 
-/// Extend a single, unbranched prefix. Without Curve NG, each leg updates only its own pool.
+/// Plain Curve swaps update one pool. Keep rebuilding prefixes for metapools,
+/// which can write a linked base pool too, and for unknown or missing metadata.
+fn is_plain_curve_pool(snapshot: &PoolSnapshot, pool: PoolId) -> bool {
+    use hpm_pool_state::CurveStableFlavor;
+
+    let flavor = snapshot
+        .csr
+        .locator(pool)
+        .filter(|loc| loc.protocol_tag == PoolKindTag::CurveNg)
+        .and_then(|loc| usize::try_from(loc.row_index).ok())
+        .and_then(|row| snapshot.curve_ng.flavor_at(row));
+    matches!(
+        flavor,
+        Some(CurveStableFlavor::StableNg | CurveStableFlavor::V1Plain)
+    )
+}
+
+/// Extend a single, unbranched prefix. Each leg here updates only its own pool.
 /// Keep first-touch order, replacing a repeated pool's score after the entire trade commits.
 fn advance_prefix_overlay(
     overlay: &mut PoolOverlay<'_>,
@@ -1118,12 +1135,10 @@ fn search_portfolio(
                         .and_then(|&idx| search.steps.get(idx))
                         .and_then(Option::as_ref)
                 {
-                    // Curve underlying swaps can also mutate a linked base pool.
-                    if prior
-                        .legs
-                        .iter()
-                        .any(|leg| leg.protocol_tag == PoolKindTag::CurveNg)
-                    {
+                    if prior.legs.iter().any(|leg| {
+                        leg.protocol_tag == PoolKindTag::CurveNg
+                            && !is_plain_curve_pool(snapshot, leg.pool_id)
+                    }) {
                         reuse_prefix = false;
                     } else {
                         advance_prefix_overlay(&mut overlay, &mut scores, prior)?;
@@ -7802,6 +7817,10 @@ mod tests {
         snap.curve_ng
             .lp_total_supply
             .push(U256Bytes::from(U256::ZERO));
+
+        // The base itself can extend a prefix, but an underlying swap can write both pools.
+        assert!(is_plain_curve_pool(&snap, PoolId(0)));
+        assert!(!is_plain_curve_pool(&snap, PoolId(2)));
 
         // Pool 1: Alt UniV2 (base_a -> base_b) so Trade 1 produces >= 2 beam prefixes
         snap.uni_v2.pool_ids.push(PoolId(1));

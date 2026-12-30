@@ -622,6 +622,51 @@ async fn hard_cap_2000_converges_without_thrashing_on_explicit_and_generic_32005
 }
 
 #[tokio::test]
+async fn dropped_log_batch_preserves_batching_once_then_falls_back_to_singles() {
+    for drops in [1, usize::MAX] {
+        let chain = Chain::Base;
+        let arrays = Arc::new(AtomicUsize::new(0));
+        let url = spawn_batch_capable_mock(chain, {
+            let arrays = Arc::clone(&arrays);
+            move |request| {
+                let arrays = Arc::clone(&arrays);
+                async move {
+                    let reply = |item: &Value| {
+                        let (from, to) = extract_filter_range(item);
+                        let rows = (from..=to)
+                            .filter(|height| height.is_multiple_of(10))
+                            .map(|height| synthetic_log(height, 0))
+                            .collect();
+                        rpc_ok(item.get("id").unwrap(), &Value::Array(rows))
+                    };
+                    match request.as_array() {
+                        Some(_) if arrays.fetch_add(1, Ordering::SeqCst) < drops => Value::Null,
+                        Some(items) => Value::Array(items.iter().rev().map(reply).collect()),
+                        None => reply(&request),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let client = test_client(chain, url).unwrap();
+        let scan = LogScanRequest::new(chain, 1, 5_000).with_max_chunk_size(10);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (1..=500).map(|n| (n * 10, 0)).collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), drops == 1);
+        let attempts = arrays.load(Ordering::SeqCst);
+        if drops == 1 {
+            assert!(attempts > 17);
+        } else {
+            // No more than 16 initial POSTs and one replay, even if every array loses its reply.
+            assert!((2..=17).contains(&attempts));
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_rejection_disables_batching_and_falls_back_with_exact_parity() {
     let chain = Chain::Optimism;
     let batch_rejections = Arc::new(AtomicUsize::new(0));

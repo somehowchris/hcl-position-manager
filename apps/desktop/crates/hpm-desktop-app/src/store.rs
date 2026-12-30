@@ -735,6 +735,7 @@ pub struct HpmDesktopApp {
     monotonic_boot: Instant,
     /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
     pub hcl_editor: text_editor::Content,
+    score_cursor_line: Option<ScoreCursorLine>,
     /// Measured synchronous offline HCL analysis time in microseconds (`< 5,000 µs` target).
     pub last_intel_micros: u128,
     /// Optional deep-linked 1-based line highlighted in `focus_line_wash` inside Strategy Score.
@@ -951,6 +952,7 @@ impl HpmDesktopApp {
             in_flight_requests: BTreeMap::new(),
             monotonic_boot: Instant::now(),
             hcl_editor,
+            score_cursor_line: None,
             last_intel_micros: 0,
             score_focus_line: None,
             sidebar_preferred_open: false,
@@ -1515,10 +1517,13 @@ impl HpmDesktopApp {
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
-        let score_navigation = matches!(
-            cmd,
-            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. }
-        );
+        let navigation_slice = match cmd {
+            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. } => {
+                DirtySlices::SCORE
+            }
+            AppCommand::SelectSaga { .. } => DirtySlices::SAGA,
+            _ => 0,
+        };
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
@@ -1546,7 +1551,12 @@ impl HpmDesktopApp {
                 };
             }
             if !out.dirty.is_empty() {
-                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), &out, score_navigation);
+                sync_dirty_slices(
+                    &mut self.snapshot,
+                    guard.snapshot(),
+                    &out,
+                    out.dirty.mask == navigation_slice,
+                );
             }
             (out, false)
         };
@@ -2711,6 +2721,7 @@ impl HpmDesktopApp {
                     api_base_url: target,
                 });
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 t1
             }
             DesktopMessage::EnterDemoMode => {
@@ -2731,6 +2742,7 @@ impl HpmDesktopApp {
                 self.link_qr_data = qr_data;
                 self.link_sas_code = sas;
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
                 self.strata_index_cache = build_strata_index(
@@ -2755,6 +2767,7 @@ impl HpmDesktopApp {
                 self.history_export_json = None;
                 let t = self.dispatch_core(AppCommand::ExitDemoMode);
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.score_cursor_line = None;
                 self.history_address_input.clear();
                 self.all_known_chains.clear();
                 self.fleet_selected_row_id = None;
@@ -3584,8 +3597,16 @@ impl HpmDesktopApp {
             DesktopMessage::ScoreEditorAction(action) => {
                 let is_edit = action.is_edit();
                 self.hcl_editor.perform(action);
+                let pos = self.hcl_editor.cursor().position;
+                if !is_edit
+                    && let Some(line) = &self.score_cursor_line
+                    && line.index == pos.line
+                {
+                    let cursor_utf16 = line.offset(pos.column);
+                    return self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 });
+                }
                 let buffer = self.hcl_editor.text();
-                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_line);
                 if is_edit {
                     let t0 = Instant::now();
                     let t = self.dispatch_core(AppCommand::EditHclBuffer {
@@ -3608,7 +3629,11 @@ impl HpmDesktopApp {
                         Arc::new(to_insert),
                     )));
                 let buffer = self.hcl_editor.text();
-                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                let cursor_utf16 = editor_offset(
+                    self.hcl_editor.cursor().position,
+                    &buffer,
+                    &mut self.score_cursor_line,
+                );
                 let t0 = Instant::now();
                 let t = self.dispatch_core(AppCommand::EditHclBuffer {
                     buffer,
@@ -5752,7 +5777,7 @@ fn sync_dirty_slices(
     dst: &mut ViewModelSnapshot,
     src: &ViewModelSnapshot,
     output: &hpm_app_core::DispatchOutput,
-    score_navigation: bool,
+    navigation: bool,
 ) {
     let dirty = output.dirty;
     if dirty.contains(DirtySlices::REVIEW) {
@@ -5770,13 +5795,14 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
     }
-    // Navigation changes only the caret and (on a move) possibly completions.
     // A skipped dispatch or a saturated revision makes the previous state ambiguous.
-    if score_navigation
-        && dirty.mask == DirtySlices::SCORE
+    let consecutive_navigation = navigation
         && output.effects.is_empty()
         && src.revision != u64::MAX
-        && dst.revision.checked_add(1) == Some(src.revision)
+        && dst.revision.checked_add(1) == Some(src.revision);
+    // Score navigation changes only the caret and possibly completions.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SCORE
         && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
         && dst.score.document_version == src.score.document_version
         && dst.score.file_path == src.score.file_path
@@ -5795,7 +5821,19 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::SENTINEL) {
         dst.sentinel.clone_from(&src.sentinel);
     }
-    if dirty.contains(DirtySlices::SAGA) {
+    // SelectSaga changes only the focused ID. Keep the records and their totals
+    // together. Every other command, including hydration, copies the full slice.
+    if consecutive_navigation
+        && dirty.mask == DirtySlices::SAGA
+        && src.slice_revs.saga_rev != u64::MAX
+        && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
+        && dst.saga.sagas.len() == src.saga.sagas.len()
+    {
+        sync_opt_string(
+            &mut dst.saga.selected_saga_id,
+            src.saga.selected_saga_id.as_deref(),
+        );
+    } else if dirty.contains(DirtySlices::SAGA) {
         dst.saga.clone_from(&src.saga);
     }
     if dirty.contains(DirtySlices::SIGNING_HANDOFF) {
@@ -6105,11 +6143,38 @@ pub fn visible_strata_nodes(
     out
 }
 
-fn compute_editor_cursor_utf16(editor: &text_editor::Content, full_text: &str) -> usize {
-    let pos = editor.cursor().position;
+// Keep at most one short line of the actual editor text. The core may have reset its
+// Score buffer independently. An edit, snippet insertion or editor replacement must
+// refresh or discard this line before subsequent navigation.
+struct ScoreCursorLine {
+    index: usize,
+    start: usize,
+    text: String,
+}
+
+impl ScoreCursorLine {
+    fn offset(&self, column: usize) -> usize {
+        self.start
+            .saturating_add(self.text.chars().take(column).map(char::len_utf16).sum())
+    }
+}
+
+fn editor_offset(
+    pos: text_editor::Position,
+    full_text: &str,
+    cached: &mut Option<ScoreCursorLine>,
+) -> usize {
+    *cached = None;
     let mut utf16 = 0_usize;
     for (idx, line) in full_text.split('\n').enumerate() {
         if idx == pos.line {
+            if line.len() <= 4096 {
+                *cached = Some(ScoreCursorLine {
+                    index: idx,
+                    start: utf16,
+                    text: line.to_owned(),
+                });
+            }
             let col_utf16: usize = line.chars().take(pos.column).map(char::len_utf16).sum();
             return utf16.saturating_add(col_utf16);
         }
@@ -6237,7 +6302,7 @@ fn sanitize_id_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod score_sync_tests {
+mod navigation_sync_tests {
     use hpm_app_core::{DispatchOutput, ViewModelSnapshot};
 
     use super::{
@@ -6304,6 +6369,48 @@ mod score_sync_tests {
         assert_eq!(app.snapshot.score.analysis.diagnostics, []);
         dispatch_and_compare(&mut app, AppCommand::FocusScoreLine { line: 3 });
         dispatch_and_compare(&mut app, AppCommand::ExitDemoMode);
+    }
+
+    #[test]
+    fn selecting_a_saga_preserves_records_and_matches_full_snapshots() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let records = app.snapshot.saga.sagas.as_ptr();
+        let first = app.snapshot.saga.sagas.first().map(|s| s.saga_id.clone());
+        assert!(first.is_some());
+        for saga_id in [None, first.clone(), first, Some("missing".to_owned()), None] {
+            dispatch_and_compare(&mut app, AppCommand::SelectSaga { saga_id });
+            assert_eq!(app.snapshot.saga.sagas.as_ptr(), records);
+            assert_eq!(app.snapshot.saga, app.core.lock().snapshot().saga);
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unexpected_selection_restores_the_full_saga_slice() {
+        let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+        let mut before = core.snapshot().clone();
+        let out = core.dispatch(AppCommand::SelectSaga {
+            saga_id: Some("missing".to_owned()),
+        });
+        let src = core.snapshot();
+        assert_eq!(out.dirty.mask, DirtySlices::SAGA);
+        before.saga.in_transit_usdc_display.push_str(" stale");
+        let check = |invalidate: fn(&mut ViewModelSnapshot, &mut DispatchOutput)| {
+            let mut dst = before.clone();
+            let mut output = out.clone();
+            invalidate(&mut dst, &mut output);
+            sync_dirty_slices(&mut dst, src, &output, true);
+            assert_eq!(&dst, src);
+        };
+        check(|dst, _| dst.revision = u64::MAX);
+        check(|dst, _| dst.slice_revs.saga_rev = u64::MAX);
+        check(|dst, _| dst.saga.sagas.clear());
+        check(|_, out| {
+            out.effects
+                .push(AppEffect::CancelRequest { request_seq: 1 });
+        });
+        check(|_, out| out.dirty.mark(DirtySlices::SHELL));
+        sync_dirty_slices(&mut before, src, &out, false);
+        assert_eq!(&before, src);
     }
 
     #[test]
@@ -7174,5 +7281,79 @@ mod fleet_freeze_tests {
         assert!(!app.fleet_still_water_frozen);
         assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
         assert_projection(&app);
+    }
+}
+
+#[cfg(test)]
+mod editor_cursor_tests {
+    use super::{DesktopMessage, HpmDesktopApp, TestHarnessConfig, text_editor};
+    use text_editor::{Action, Edit, Motion};
+
+    // Independent reference for the shell's previous split-on-LF and take(column) convention.
+    fn compare(app: &mut HpmDesktopApp, action: Action) {
+        let _ = app.update(DesktopMessage::ScoreEditorAction(action));
+        let text = app.hcl_editor.text();
+        let pos = app.hcl_editor.cursor().position;
+        let expected = text
+            .split('\n')
+            .enumerate()
+            .take(pos.line + 1)
+            .map(|(index, line)| {
+                if index == pos.line {
+                    line.chars().take(pos.column).map(char::len_utf16).sum()
+                } else {
+                    line.encode_utf16().count() + 1
+                }
+            })
+            .sum::<usize>();
+        assert_eq!(app.snapshot.score.cursor_utf16, expected);
+        assert_eq!(app.snapshot.score, app.core.lock().snapshot().score);
+    }
+
+    #[test]
+    fn navigation_uses_editor_offsets_after_edits_pastes_and_resets() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::default(), None, false);
+        for sep in ["\n", "\r\n", "\r", "\n\r"] {
+            let _ = app.update(DesktopMessage::InsertScoreSnippet(format!(
+                "# 🧊é{sep}# नमस्ते{sep}# final"
+            )));
+            for action in [
+                Action::Move(Motion::DocumentStart),
+                Action::Move(Motion::Right),
+                Action::Move(Motion::Right),
+                Action::Select(Motion::Right),
+                Action::Move(Motion::End),
+                Action::Scroll { lines: 1 },
+                Action::Edit(Edit::Insert('♧')),
+                Action::Move(Motion::Left),
+                Action::Edit(Edit::Enter),
+                Action::Move(Motion::Home),
+                Action::Edit(Edit::Backspace),
+                Action::Move(Motion::Right),
+                Action::Move(Motion::DocumentEnd),
+                Action::Move(Motion::Left),
+            ] {
+                compare(&mut app, action);
+            }
+        }
+        let _ = app.update(DesktopMessage::EnterDemoMode);
+        assert!(app.score_cursor_line.is_none());
+        compare(&mut app, Action::Move(Motion::Right));
+        let _ = app.update(DesktopMessage::ExitDemoMode);
+        assert!(app.score_cursor_line.is_none());
+        compare(&mut app, Action::Move(Motion::DocumentStart));
+        let _ = app.update(DesktopMessage::ConnectLiveBackend);
+        assert!(app.score_cursor_line.is_none());
+    }
+
+    #[test]
+    fn a_long_line_does_not_leave_a_copy_in_the_cache() {
+        let mut cached = None;
+        let pos = text_editor::Position { line: 1, column: 3 };
+        assert_eq!(super::editor_offset(pos, "abc\nxyz", &mut cached), 7);
+        assert!(cached.is_some());
+        let long = format!("abc\n{}", "🧊".repeat(8192));
+        assert_eq!(super::editor_offset(pos, &long, &mut cached), 10);
+        assert!(cached.is_none());
     }
 }
