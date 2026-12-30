@@ -2365,48 +2365,6 @@ impl ErpcClient {
         ordered
     }
 
-    async fn fetch_full_blocks_concurrent(
-        &self,
-        chain: Chain,
-        heights: &[u64],
-    ) -> Vec<Result<Option<BlockWithTransactions>, RpcError>> {
-        if heights.is_empty() {
-            return Vec::new();
-        }
-        if let [only] = heights {
-            let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
-                .request(
-                    chain,
-                    "eth_getBlockByNumber",
-                    (BlockNumberOrTag::Number(*only), true),
-                )
-                .await;
-            return vec![outcome];
-        }
-
-        let mut ordered: Vec<Result<Option<BlockWithTransactions>, RpcError>> =
-            (0..heights.len()).map(|_| Ok(None)).collect();
-        let mut fetches = stream::iter(heights.iter().copied().enumerate())
-            .map(|(idx, height)| async move {
-                let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
-                    .request(
-                        chain,
-                        "eth_getBlockByNumber",
-                        (BlockNumberOrTag::Number(height), true),
-                    )
-                    .await;
-                (idx, outcome)
-            })
-            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
-
-        while let Some((idx, outcome)) = fetches.next().await {
-            if let Some(slot) = ordered.get_mut(idx) {
-                *slot = outcome;
-            }
-        }
-        ordered
-    }
-
     async fn binary_search_nonce_block(
         &self,
         chain: Chain,
@@ -2500,12 +2458,22 @@ impl ErpcClient {
         while chunk_hi >= start {
             let span_from_start = chunk_hi.saturating_sub(start);
             let chunk_lo = chunk_hi.saturating_sub(span_from_start.min(max_step));
-            let heights: Vec<u64> = (chunk_lo..=chunk_hi).rev().collect();
-            let blocks = self.fetch_full_blocks_concurrent(chain, &heights).await;
+            // Preserve descending error and match precedence. Dropping the stream at a
+            // match cancels only older reads, including retries still in backoff.
+            let mut blocks = stream::iter((chunk_lo..=chunk_hi).rev())
+                .map(|height| async move {
+                    let result: Result<Option<BlockWithTransactions>, RpcError> = self
+                        .request(
+                            chain,
+                            "eth_getBlockByNumber",
+                            (BlockNumberOrTag::Number(height), true),
+                        )
+                        .await;
+                    (height, result)
+                })
+                .buffered(LINEAR_BATCH_WIDTH);
 
-            // Process strictly in descending block order so a match or canonicality failure at
-            // block `h` returns immediately without being clobbered by errors on older blocks `< h`.
-            for (height, block_res) in heights.into_iter().zip(blocks) {
+            while let Some((height, block_res)) = blocks.next().await {
                 let block = block_res?.ok_or_else(|| RpcError::BlockNotFound {
                     chain,
                     selector: height.to_string(),
@@ -7481,6 +7449,54 @@ mod tests {
                 assert_eq!(lo, target);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn find_tx_by_nonce_rechecks_the_anchor_without_waiting_for_older_blocks() {
+        let chain = Chain::Base;
+        let from = Address::repeat_byte(0x42);
+        let hash = B256::repeat_byte(0xc1);
+        let (url, requests) = spawn_unit_erpc(chain, {
+            let older_started = Arc::new(tokio::sync::Notify::new());
+            move |id, method, params| {
+                let older_started = Arc::clone(&older_started);
+                async move {
+                    assert_eq!(method, "eth_getBlockByNumber");
+                    let height = parse_hex_block(params.first()).unwrap();
+                    let full = params.get(1).and_then(Value::as_bool).unwrap();
+                    let transactions = match (height, full) {
+                        (138, true) => {
+                            older_started.notify_one();
+                            std::future::pending().await
+                        }
+                        (139, true) => {
+                            older_started.notified().await;
+                            json!([{"hash": hash, "type": "0x2", "from": from, "nonce": "0x5"}])
+                        }
+                        (139, false) => json!([]),
+                        _ => return unit_rpc_error(&id, -32000, "unexpected block request"),
+                    };
+                    unit_block_result(
+                        &id,
+                        height,
+                        1_700_000_000 + height * 2,
+                        unit_hash(height),
+                        unit_hash(height - 1),
+                        &transactions,
+                    )
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.find_tx_by_nonce(chain, from, 5, 138..=139),
+        )
+        .await
+        .expect("the older block cannot change the outcome");
+        assert_eq!(result.unwrap(), Some(hash));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
