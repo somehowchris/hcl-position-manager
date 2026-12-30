@@ -237,6 +237,65 @@ test("touch Strata rows grow around multiline descriptions and valuations", asyn
   }
 });
 
+test("Fleet releases a cached portfolio after switching views and refreshing", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("replace-snapshot", () =>
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" })));
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let version = 0;
+    let old: WeakRef<object> | undefined;
+    Object.defineProperty(window, "oldSnapshotAlive", { value: () => Boolean(old?.deref()) });
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      const response = new Response();
+      response.json = async () => {
+        version += 1;
+        // Use pre-normalized rows to check the lifetime of an offscreen
+        // ledger row, including its canvas mark, across live replacements.
+        const fleetRows = Array.from({ length: 200 }, (_, index) => ({
+          positionId: `claim-${index}`, label: `Version ${version} position ${index}`,
+          chain: "Base", protocol: "aave_v3", archetype: "lending", strategy: "yield",
+          markBase: 1000, exitBase: 1000, markOutcome: "valued", unwindOutcome: "valued",
+          principalBase: 1000, yieldBase: 0, incentivesBase: 0, feesBase: 0, debtBase: 0,
+          gapBps: 0, accruedYieldBps: 0, healthFactorBps: null, riskBand: "nominal",
+          status: "succeeded", reasonCodes: [], exceptionNote: null,
+        }));
+        if (version === 1) old = new WeakRef(fleetRows[100]!);
+        return { base_currency: "USDC", fleetRows };
+      };
+      return response;
+    };
+  });
+
+  await openPortfolio(page, "/positions");
+  await expect(page.getByTestId("strata-empty-state")).toBeVisible();
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+  const grid = page.getByTestId("fleet-virtual-list");
+  await expect(grid).toContainText("Version 1 position 0");
+  const oldSnapshotAlive = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { oldSnapshotAlive: () => boolean }).oldSnapshotAlive());
+  };
+  expect(await oldSnapshotAlive()).toBe(true);
+  // A second commit lets React retire its alternate tree.
+  for (const version of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("replace-snapshot")));
+    await expect(grid).toContainText(`Version ${version} position 0`);
+  }
+  await expect.poll(oldSnapshotAlive).toBe(false);
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Version 3 position 199");
+});
+
 test("Fleet updates values in place during inspection and releases rank after 800ms", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(() => {

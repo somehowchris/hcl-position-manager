@@ -466,6 +466,31 @@ function resolveCanvasPalette(
   return palette;
 }
 
+// The persistent theme observer should retain only the current draw ref.
+const useCanvasTheme = function useCanvasTheme(drawRef: React.RefObject<() => void>) {
+  // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
+  useEffect(() => {
+    const onThemeChange = () => {
+      cachedCanvasPalette = null;
+      drawRef.current();
+    };
+    const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
+    const prefersDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+    forcedColorsMedia.addEventListener("change", onThemeChange);
+    prefersDarkMedia.addEventListener("change", onThemeChange);
+    const attrObserver = new MutationObserver(onThemeChange);
+    attrObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-scheme", "data-cvd", "data-contrast"],
+    });
+    return () => {
+      forcedColorsMedia.removeEventListener("change", onThemeChange);
+      prefersDarkMedia.removeEventListener("change", onThemeChange);
+      attrObserver.disconnect();
+    };
+  }, [drawRef]);
+};
+
 /**
  * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
  * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
@@ -563,27 +588,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     draw();
   }, [draw]);
 
-  // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
-  useEffect(() => {
-    const onThemeChange = () => {
-      cachedCanvasPalette = null;
-      drawRef.current();
-    };
-    const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
-    const prefersDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
-    forcedColorsMedia.addEventListener("change", onThemeChange);
-    prefersDarkMedia.addEventListener("change", onThemeChange);
-    const attrObserver = new MutationObserver(onThemeChange);
-    attrObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-scheme", "data-cvd", "data-contrast"],
-    });
-    return () => {
-      forcedColorsMedia.removeEventListener("change", onThemeChange);
-      prefersDarkMedia.removeEventListener("change", onThemeChange);
-      attrObserver.disconnect();
-    };
-  }, []);
+  useCanvasTheme(drawRef);
 
   return (
     <canvas

@@ -158,10 +158,10 @@ export interface LedgerWallViewProps {
   readonly initialResult: ApiResult<PortfolioData> | null;
 }
 
-export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
-  const { locale, t } = usePreferences();
-  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
-  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
+// Keep mount-long callbacks separate from row arrays, indexes and render data.
+const useLedgerControls = function useLedgerControls(initialResult: LedgerWallViewProps["initialResult"]) {
+  // Keep the mount-time fetch decision, but let each refresh replace the entire snapshot.
+  const [{ result, shouldFetch }, setPortfolio] = useState(() => reconcileInitialPortfolio(initialResult));
   const [search, setSearch] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
   const [protocolFilter, setProtocolFilter] = useState("all");
@@ -188,7 +188,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const id = ++requestId.current;
     const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
     if (mountedRef.current && id === requestId.current) {
-      setResult(fresh);
+      setPortfolio((state) => state.result === fresh ? state : { ...state, result: fresh });
     }
   }, []);
 
@@ -213,7 +213,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     try {
       const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
       if (mountedRef.current && id === requestId.current) {
-        setResult(fresh);
+        setPortfolio((state) => state.result === fresh ? state : { ...state, result: fresh });
       }
     } finally {
       inFlightRef.current = false;
@@ -263,7 +263,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   useEffect(() => {
     mountedRef.current = true;
-    if (initialResolved.shouldFetch) {
+    if (shouldFetch) {
       void refresh();
     }
     const unsubscribe = subscribePortfolioInvalidation(scheduleSseRefresh);
@@ -276,7 +276,66 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       }
       unsubscribe();
     };
-  }, [initialResolved.shouldFetch, refresh, scheduleSseRefresh]);
+  }, [shouldFetch, refresh, scheduleSseRefresh]);
+
+  const rowIndexByIdRef = useRef<ReadonlyMap<string, number> | null>(null);
+  const activeRowIdRef = useRef<string | undefined>(undefined);
+
+  const handleSort = useCallback((key: SortKey) => {
+    setSelectedPositionId((prev) => prev ?? activeRowIdRef.current ?? null);
+    setSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: "desc" },
+    );
+  }, []);
+
+  const clearPendingFocus = useCallback(() => {
+    setPendingFocusId(null);
+  }, []);
+
+  const applyExceptionFilter = () => {
+    setSearch(EXCEPTION_TOKEN);
+    setChainFilter("all");
+    setProtocolFilter("all");
+    setRiskFilter("all");
+    ledgerRef.current?.scrollIntoView({ block: "start" });
+  };
+
+  const selectPosition = useCallback((positionId: string) => {
+    if (!rowIndexByIdRef.current?.has(positionId)) {
+      setSearch("");
+      setChainFilter("all");
+      setProtocolFilter("all");
+      setRiskFilter("all");
+    }
+    setSelectedPositionId(positionId);
+  }, []);
+
+  const locatePosition = useCallback(
+    (positionId: string) => {
+      selectPosition(positionId);
+      setPendingFocusId(positionId);
+    },
+    [selectPosition],
+  );
+
+  return {
+    result, refresh, search, setSearch, chainFilter, setChainFilter, protocolFilter, setProtocolFilter,
+    riskFilter, setRiskFilter, sortKey, sortDir, selectedPositionId, setSelectedPositionId, pendingFocusId,
+    ledgerRef, activeRowIdRef, rowIndexByIdRef, handleSort, clearPendingFocus, applyExceptionFilter,
+    selectPosition, locatePosition,
+  };
+};
+
+export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
+  const { locale, t } = usePreferences();
+  const {
+    result, refresh, search, setSearch, chainFilter, setChainFilter, protocolFilter, setProtocolFilter,
+    riskFilter, setRiskFilter, sortKey, sortDir, selectedPositionId, setSelectedPositionId, pendingFocusId,
+    ledgerRef, activeRowIdRef, rowIndexByIdRef, handleSort, clearPendingFocus, applyExceptionFilter,
+    selectPosition, locatePosition,
+  } = useLedgerControls(initialResult);
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const allRows = useMemo(() => (result?.ok ? result.data.fleetRows : []), [result]);
@@ -359,7 +418,6 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     return map;
   }, [filteredRows]);
 
-  const rowIndexByIdRef = useRef(rowIndexById);
   rowIndexByIdRef.current = rowIndexById;
 
   const minHf = useMemo(
@@ -377,51 +435,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     selectedPositionId !== null ? (rowIndexById.get(selectedPositionId) ?? -1) : -1;
   const activeRowIndex = selectedIndex < 0 && filteredRows.length > 0 ? 0 : selectedIndex;
   const activeRow = filteredRows[activeRowIndex];
-  const activeRowIdRef = useRef<string | undefined>(activeRow?.positionId);
   activeRowIdRef.current = activeRow?.positionId;
-
-  const handleSort = useCallback((key: SortKey) => {
-    setSelectedPositionId((prev) => prev ?? activeRowIdRef.current ?? null);
-    setSort((prev) =>
-      prev.key === key
-        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
-        : { key, dir: "desc" },
-    );
-  }, []);
-
-  const clearPendingFocus = useCallback(() => {
-    setPendingFocusId(null);
-  }, []);
 
   const hasPendingFocusTarget = useMemo(
     () => (pendingFocusId ? allRows.some((row) => row.positionId === pendingFocusId) : false),
     [allRows, pendingFocusId],
-  );
-
-  const applyExceptionFilter = () => {
-    setSearch(EXCEPTION_TOKEN);
-    setChainFilter("all");
-    setProtocolFilter("all");
-    setRiskFilter("all");
-    ledgerRef.current?.scrollIntoView({ block: "start" });
-  };
-
-  const selectPosition = useCallback((positionId: string) => {
-    if (!rowIndexByIdRef.current.has(positionId)) {
-      setSearch("");
-      setChainFilter("all");
-      setProtocolFilter("all");
-      setRiskFilter("all");
-    }
-    setSelectedPositionId(positionId);
-  }, []);
-
-  const locatePosition = useCallback(
-    (positionId: string) => {
-      selectPosition(positionId);
-      setPendingFocusId(positionId);
-    },
-    [selectPosition],
   );
 
   const reasonText = (code: string): string => {

@@ -71,7 +71,7 @@ export function reconcileStableRows(
 // - Pointer enter/leave and focus/blur mutate refs only (zero synchronous
 //   useLayoutEffect setState double-renders on hover, focus, sort, or search).
 // - React state updates ONLY when releasing a frozen order whose `pending > 0`.
-export function useStableLedger(sorted: readonly FleetPositionRow[], query: string) {
+const useInspection = function useInspection(sorted: readonly FleetPositionRow[], query: string) {
   const overRef = useRef(false);
   const focusedRef = useRef(false);
   const snapshotRef = useRef<{ query: string; order: readonly FleetPositionRow[] } | null>(null);
@@ -146,14 +146,22 @@ export function useStableLedger(sorted: readonly FleetPositionRow[], query: stri
     }
   }, [clearTimer]);
 
+  useEffect(() => () => clearTimer(), [clearTimer]);
+
+  return { latestRef, snapshotRef, overRef, focusedRef, pendingRef, setOver, setFocused, applyPending };
+};
+
+export function useStableLedger(sorted: readonly FleetPositionRow[], query: string) {
+  // The handlers should only retain the refs, not the first sorted array.
+  const { latestRef, snapshotRef, overRef, focusedRef, pendingRef, setOver, setFocused, applyPending } =
+    useInspection(sorted, query);
+
   useLayoutEffect(() => {
     latestRef.current = { sorted, query };
     if ((overRef.current || focusedRef.current) && snapshotRef.current?.query !== query) {
       snapshotRef.current = { query, order: sorted };
     }
-  }, [sorted, query]);
-
-  useEffect(() => () => clearTimer(), [clearTimer]);
+  }, [sorted, query, latestRef, snapshotRef, overRef, focusedRef]);
 
   const activeOrder =
     snapshotRef.current && snapshotRef.current.query === query ? snapshotRef.current.order : null;
@@ -165,7 +173,7 @@ export function useStableLedger(sorted: readonly FleetPositionRow[], query: stri
 
   useLayoutEffect(() => {
     pendingRef.current = pending;
-  }, [pending]);
+  }, [pending, pendingRef]);
 
   return { rows, pending, setOver, setFocused, applyPending };
 }
