@@ -511,6 +511,96 @@ function findClosest(target: string, candidates: readonly string[], maxDist = 2)
   return best;
 }
 
+function groupNames<K>(indices: Iterable<number>, key: (index: number) => K) {
+  const groups = new Map<K, number[]>();
+  for (const i of indices) {
+    const part = key(i);
+    const group = groups.get(part);
+    if (group) group.push(i);
+    else groups.set(part, [i]);
+  }
+  return groups;
+}
+
+// A single edit leaves either the prefix or the suffix of a declaration
+// intact. Try those buckets first for batches of distinct misspellings.
+// The caller has already ruled out exact matches.
+function oneEditLookup(names: readonly string[]) {
+  const byLength = groupNames(names.keys(), (i) => names[i]!.length);
+  const row = new Uint8Array(MAX_LEVENSHTEIN_LEN + 1);
+  const groups: {
+    len: number;
+    cut: number;
+    prefixes: Map<string, number[]>;
+    suffixes: Map<string, number[]>;
+  }[] = [];
+  for (const [len, indices] of byLength) {
+    if (len > MAX_LEVENSHTEIN_LEN) continue;
+    // Split near the middle of the variable part of generated names. The
+    // sample affects bucket sizes only. Every split is exact.
+    const first = names[indices[0]!]!;
+    const last = names[indices[indices.length - 1]!]!;
+    let start = 0;
+    let end = len;
+    while (start < end && first[start] === last[start]) start++;
+    while (start < end && first[end - 1] === last[end - 1]) end--;
+    const cut = Math.ceil((start + end) / 2);
+    groups.push({
+      len,
+      cut,
+      prefixes: groupNames(indices, (i) => names[i]!.slice(0, cut)),
+      suffixes: groupNames(indices, (i) => names[i]!.slice(cut)),
+    });
+  }
+
+  return (target: string) => {
+    // Check in declaration order within each bucket. An earlier index wins
+    // even when a match of another length or on the other side arrived first.
+    let best = names.length;
+    const check = (indices?: number[]) => {
+      if (!indices) return;
+      for (const i of indices) {
+        if (i >= best) break;
+        if (levenshtein(target, names[i]!, 1, row) <= 1) {
+          best = i;
+          break;
+        }
+      }
+    };
+    for (const { len, cut, prefixes, suffixes } of groups) {
+      if (Math.abs(target.length - len) > 1) continue;
+      const left = prefixes.get(target.slice(0, cut));
+      // Align the suffix to the end even when a unit was added or deleted.
+      const right = suffixes.get(target.slice(target.length - (len - cut)));
+      // In a skewed bucket a miss could cost two full searches. Use the
+      // ordinary search directly when the index would do little filtering.
+      if ((left?.length ?? 0) + (right?.length ?? 0) > names.length / 4) return undefined;
+      check(left);
+      check(right);
+    }
+    return names[best];
+  };
+}
+
+function referenceSuggestions(declarations: ReadonlySet<string>) {
+  let names: string[] | undefined;
+  let searches = 0;
+  let lookup: ReturnType<typeof oneEditLookup> | undefined;
+  let lastName: string | undefined;
+  let lastSuggestion: string | null = null;
+  return (target: string) => {
+    if (target.length > MAX_LEVENSHTEIN_LEN) return null;
+    if (target === lastName) return lastSuggestion;
+    names ??= Array.from(declarations);
+    // Defer the per-analysis index until there are many errors in a large
+    // namespace. Longer edits and misses still use the full search.
+    if (++searches === 16 && names.length >= 128) lookup = oneEditLookup(names);
+    lastName = target;
+    lastSuggestion = lookup?.(target) ?? findClosest(target, names, 3);
+    return lastSuggestion;
+  };
+}
+
 function unquote(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
@@ -1385,7 +1475,8 @@ export function analyzeFallback(
 
   // Declarations are complete for this analysis. Renaming one shared asset
   // can leave thousands of references with the same suggestion (or no match).
-  let lastSuggestion: { ns: string; name: string; closest: string | null } | undefined;
+  const assetSuggestion = referenceSuggestions(declaredAssets);
+  const positionSuggestion = referenceSuggestions(declaredPositions);
   let schemaGen: "v1" | "v2" = "v1";
 
   for (const b of blocks) {
@@ -1541,10 +1632,7 @@ export function analyzeFallback(
           const nameStart = refStart + ns.length + 1;
           const nameEnd = nameStart + refName.length;
           const span = spanFromUtf16(source, nameStart, nameEnd);
-          if (!lastSuggestion || lastSuggestion.name !== refName || lastSuggestion.ns !== ns) {
-            lastSuggestion = { ns, name: refName, closest: findClosest(refName, Array.from(table), 3) };
-          }
-          const closest = lastSuggestion.closest;
+          const closest = ns === "asset" ? assetSuggestion(refName) : positionSuggestion(refName);
           diagnostics.push({
             id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
             code: "E2001",

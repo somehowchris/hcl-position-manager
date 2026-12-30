@@ -204,6 +204,48 @@ test("asset hints match full UTF-16 edit distance and keep declaration order on 
   }
 });
 
+test("batches of unresolved references keep declaration order, edit limits and spans", () => {
+  // Exercise the index before probing ties across different buckets and lengths.
+  const padding = Array.from({ length: 128 }, (_, i) => "vault_" + String(i).padStart(3, "0"));
+  const declarations = [
+    ...padding, "prefix", "yabc", "abcx", "ydefg", "defx", "ébc", "tx_3456",
+    "w".repeat(64), "z".repeat(65),
+  ];
+  const cases: [string, string | undefined][] = [
+    ...padding.slice(0, 20).map((name): [string, string] => [name + "x", name]),
+    ["abc", "yabc"], // Earlier suffix match beats the prefix match "abcx".
+    ["defg", "ydefg"], // Length four is searched first and finds "defx".
+    ["prefixx", "prefix"],
+    ["pprefix", "prefix"],
+    ["refix", "prefix"],
+    ["prefi", "prefix"],
+    ["xbc", "ébc"],
+    ["tx_34", "tx_3456"],
+    ["tx_3", "tx_3456"],
+    ["tx_3456vvvv", undefined],
+    ["w".repeat(63) + "x", "w".repeat(64)],
+    ["w".repeat(65), undefined],
+    ["z".repeat(64), undefined],
+  ];
+  for (const ns of ["asset", "position"]) {
+    const source = [
+      ...declarations.map((name) => `${ns} "${name}" {}`),
+      `locals { x = [${ns}.prefix, ${cases.map(([name]) => ns + "." + name).join(", ")}] }`,
+    ].join("\n");
+    const { diagnostics } = analyzeFallback({ version: 1, source });
+    assert.equal(diagnostics.length, cases.length);
+    for (const [i, [target, expected]] of cases.entries()) {
+      const diag = diagnostics[i]!;
+      assert.equal(diag.code, "E2001");
+      assert.equal(source.slice(diag.span.start_utf16, diag.span.end_utf16), target);
+      assert.deepEqual(
+        diag.quick_fixes.flatMap((fix) => fix.edits),
+        expected ? [{ span: diag.span, replacement: expected }] : [],
+      );
+    }
+  }
+});
+
 test("reference diagnostics keep line comments across references and reset on LF", () => {
   const source = [
     'asset "token" {}',
