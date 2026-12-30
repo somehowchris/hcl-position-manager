@@ -608,7 +608,12 @@ impl StateStore {
     /// A rewind will replace this row. Take its validated plan only if the
     /// current transaction still sees every original byte. A failed write
     /// can leave an empty cache, but never a cursor from an uncommitted row.
-    pub(super) fn take_for_rewind(&self, id: RunId, step: u16, bytes: &[u8]) -> Option<ApplyRun> {
+    pub(super) fn take_for_rewind(
+        &self,
+        id: RunId,
+        step: u16,
+        bytes: &[u8],
+    ) -> Option<(ApplyRun, Vec<u8>)> {
         let cached = self.run_cache.0.lock().take_if(|entry| {
             matches!(&entry.run, CachedRun::Open(run) if run.run == id && step < run.next_step)
                 && entry.bytes == bytes
@@ -616,7 +621,7 @@ impl StateStore {
         let CachedRun::Open(run) = cached.run else {
             return None;
         };
-        Arc::into_inner(run)
+        Some((Arc::into_inner(run)?, cached.bytes))
     }
 
     /// Moves a run to `next_step` and `state`.
@@ -3116,6 +3121,16 @@ fn rewind_consumes_only_a_matching_open_plan_and_rechecks_the_row() {
     store.drop_reorged(rec.chain, block_hash).expect("rewind");
     assert!(store.run_cache.0.lock().is_none());
     assert_eq!(pending(), broadcast);
+    run.next_step = 0;
+    let expected = encode(Table::Runs, &run).expect("rewound row");
+    store
+        .read(|txn| {
+            let runs = txn.open_table(RUNS)?;
+            let row = runs.get(&run_key(&run.run))?.expect("run");
+            assert_eq!(row.value(), expected.as_slice());
+            Ok(())
+        })
+        .expect("check stored bytes");
     assert!(matches!(
         store.advance_run(run.run, 1, RunState::Active),
         Err(StateError::RunTransition {

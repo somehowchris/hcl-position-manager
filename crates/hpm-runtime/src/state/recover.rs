@@ -18,8 +18,8 @@ use redb::{ReadableTable, Table as RedbTable};
 use super::codec::{
     ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow,
     STORE_SCHEMA_VERSION, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
-    chain_prefix, check_version, decode, earmark_key, final_key, landed_pending_block_bounds,
-    parse_landed_pending_key, pending_key, run_key,
+    chain_prefix, check_version, decode, earmark_key, encode_into, final_key,
+    landed_pending_block_bounds, parse_landed_pending_key, pending_key, run_key,
 };
 use super::store::{
     EarmarkTables, PendingMove, active_earmark_above_bounds, check_earmark, decode_row,
@@ -446,13 +446,17 @@ fn reconcile_reorged_runs(
     relevant_ids.extend(runs_with_inflight.iter().copied());
 
     let mut all = Vec::with_capacity(relevant_ids.len());
+    let mut rewind_buffer = None;
     for run_id in relevant_ids {
         if let Some(row) = runs_table.get(&run_key(&run_id))? {
             let cached = reorged_min_step
                 .get(&run_id)
                 .and_then(|&step| store.take_for_rewind(run_id, step, row.value()));
             all.push(match cached {
-                Some(run) => run,
+                Some((run, bytes)) => {
+                    rewind_buffer = Some((run_id, bytes));
+                    run
+                }
                 None => decode_row(row.value())?,
             });
         }
@@ -529,7 +533,15 @@ fn reconcile_reorged_runs(
             open_runs.insert(run.run);
         }
         if modified.contains(&run.run) {
-            put(runs_table, Table::Runs, &run_key(&run.run), run)?;
+            // Reuse only the allocation of this run's discarded row. Encode
+            // the reconciled plan in full, including any changed state.
+            let key = run_key(&run.run);
+            if let Some((_, mut bytes)) = rewind_buffer.take_if(|(id, _)| *id == run.run) {
+                encode_into(Table::Runs, run, &mut bytes)?;
+                runs_table.insert(&key, bytes.as_slice())?;
+            } else {
+                put(runs_table, Table::Runs, &key, run)?;
+            }
             let key = active_run_key(run_holder(run), run.run);
             if open {
                 active_runs.insert(&key, ())?;
