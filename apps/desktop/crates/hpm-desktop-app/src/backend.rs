@@ -315,8 +315,8 @@ pub struct BackendHealthInfo {
 pub struct FetchedLiveSnapshot {
     /// Top-level portfolio owner, independent of address casing and position IDs.
     pub owner: Option<[u8; 20]>,
-    /// A configured store returned a complete list, which can legitimately be empty.
-    pub sagas_available: bool,
+    /// Local interval for a complete configured store read, including an empty list.
+    pub saga_read: Option<std::ops::Range<Instant>>,
     /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
     pub payload: LiveSnapshotPayload,
 }
@@ -1176,17 +1176,16 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
-        let sagas_handle = scope
-            .spawn(|| http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT));
+        let sagas_handle = scope.spawn(|| {
+            let start = Instant::now();
+            let response =
+                http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT)
+                    .ok()?;
+            Some((response, start..Instant::now()))
+        });
         let pos_res =
             http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
-        let sagas_res = sagas_handle.join().unwrap_or_else(|_| {
-            Err(BackendError::Transport {
-                endpoint: url.endpoint_display(),
-                detail: "sagas fetch worker exited unexpectedly".to_owned(),
-            })
-        });
-        (pos_res, sagas_res)
+        (pos_res, sagas_handle.join().ok().flatten())
     });
 
     let pos_resp = pos_res?;
@@ -1201,10 +1200,11 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let mut fleet_rows = Vec::new();
     flatten_positions(snap.positions, &mut fleet_rows);
 
-    let sagas = sagas_res
-        .ok()
-        .and_then(|sr| parse_saga_list(sr.status, &sr.body, owner));
-    let sagas_available = sagas.is_some();
+    let (sagas, saga_read) = sagas_res
+        .and_then(|(sr, read)| {
+            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, read))
+        })
+        .unzip();
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
         if let Some(bref) = snap.block_refs.first() {
@@ -1245,7 +1245,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     };
     Ok(FetchedLiveSnapshot {
         owner,
-        sagas_available,
+        saga_read,
         payload,
     })
 }
@@ -2788,7 +2788,7 @@ mod tests {
         server.join().expect("two requests");
         assert_eq!(snapshot.owner, Some([0x22; 20]));
         assert_eq!(snapshot.payload.sagas, []);
-        assert!(!snapshot.sagas_available);
+        assert!(snapshot.saga_read.is_none());
     }
 
     #[test]
@@ -3137,7 +3137,7 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
-        assert!(snap.sagas_available);
+        assert!(snap.saga_read.is_some());
         assert_eq!(snap.payload.sagas, []);
         assert_eq!(
             snap.owner.map(hex::encode),

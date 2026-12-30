@@ -809,6 +809,8 @@ pub struct HpmDesktopApp {
     fleet_source_generation: FleetSourceGeneration,
     /// Latest completed positions request, including failures, on this connection.
     fleet_last_reply_seq: Option<u64>,
+    /// Latest start of an accepted transfer read on this connection.
+    last_saga_read_start: Option<Instant>,
     /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
     /// A backend can change portfolios without changing the connection generation.
@@ -996,6 +998,7 @@ impl HpmDesktopApp {
             fleet_row_source: FleetRowSource::Live,
             fleet_source_generation: FleetSourceGeneration::default(),
             fleet_last_reply_seq: None,
+            last_saga_read_start: None,
             fleet_owner: None,
             saga_source_generation: 0,
             bridge_unavailable: false,
@@ -3028,22 +3031,32 @@ impl HpmDesktopApp {
                 match result {
                     Ok(FetchedLiveSnapshot {
                         owner,
-                        sagas_available,
+                        saga_read,
                         mut payload,
                     }) => {
                         self.accept_fleet_owner(owner);
-                        if crossed_owner {
-                            // The independent saga read may predate the switch, even
-                            // when empty. Keep the current bridge state until a fresh pair.
+                        // A higher request sequence can still carry an earlier transfer
+                        // read while its positions are delayed. Only disjoint intervals
+                        // establish an ordering. Keep the normal rule for overlaps.
+                        let older_read = saga_read
+                            .as_ref()
+                            .zip(self.last_saga_read_start)
+                            .is_some_and(|(read, last)| read.end < last);
+                        if crossed_owner || older_read {
                             payload.sagas.clear();
-                        } else if payload.sagas.is_empty() {
-                            // Core treats an empty vector as a partial snapshot. An explicit
-                            // empty list also retires receipts for the same verified owner.
-                            if sagas_available && !self.snapshot.saga.sagas.is_empty() {
-                                self.reset_saga_source(false);
+                        } else if let Some(read) = saga_read {
+                            self.last_saga_read_start =
+                                self.last_saga_read_start.max(Some(read.start));
+                            // Core treats an empty vector as a partial snapshot. Retire
+                            // receipts only on a confirmed empty list.
+                            if payload.sagas.is_empty() {
+                                if !self.snapshot.saga.sagas.is_empty() {
+                                    self.reset_saga_source(false);
+                                }
+                                self.bridge_unavailable = false;
                             }
-                            self.bridge_unavailable =
-                                !sagas_available && self.snapshot.saga.sagas.is_empty();
+                        } else {
+                            self.bridge_unavailable = self.snapshot.saga.sagas.is_empty();
                         }
                         let server_ms = payload.server_now_unix_ms;
                         let mono_ms =
@@ -3962,6 +3975,7 @@ impl HpmDesktopApp {
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
         self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
+        self.last_saga_read_start = None;
         self.fleet_owner = None;
         // Even an empty live slice can have a previously selected row held by a freeze.
         self.reset_fleet_view(if fleet_replaced {
@@ -6737,6 +6751,11 @@ mod fleet_freeze_tests {
         }
     }
 
+    fn saga_read() -> std::ops::Range<super::Instant> {
+        let now = super::Instant::now();
+        now..now
+    }
+
     fn complete(
         app: &mut HpmDesktopApp,
         request_seq: u64,
@@ -6749,7 +6768,7 @@ mod fleet_freeze_tests {
             result: Ok(FetchedLiveSnapshot {
                 owner,
                 // Empty synthetic payloads model a positions-only refresh.
-                sagas_available: !payload.sagas.is_empty(),
+                saga_read: (!payload.sagas.is_empty()).then(saga_read),
                 payload,
             }),
         });
@@ -6850,7 +6869,7 @@ mod fleet_freeze_tests {
             source_generation: generation,
             request_seq: 5,
             result: Ok(FetchedLiveSnapshot {
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 owner: Some([2; 20]),
                 payload: snapshot("Latest", 20),
             }),
@@ -6896,7 +6915,7 @@ mod fleet_freeze_tests {
             source_generation: previous,
             request_seq: 99,
             result: Ok(FetchedLiveSnapshot {
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 owner: Some([1; 20]),
                 payload: snapshot("Original", 30),
             }),
@@ -6972,7 +6991,7 @@ mod fleet_freeze_tests {
                 source_generation: previous,
                 request_seq: if reconnect { 99 } else { 3 },
                 result: Ok(FetchedLiveSnapshot {
-                    sagas_available: true,
+                    saga_read: Some(saga_read()),
                     owner: Some([1; 20]),
                     payload: old.clone(),
                 }),
@@ -7051,6 +7070,69 @@ mod fleet_freeze_tests {
     }
 
     #[test]
+    fn delayed_positions_must_not_republish_an_earlier_transfer_read() {
+        use std::time::{Duration, Instant};
+
+        let old = Instant::now();
+        let current = old + Duration::from_secs(1);
+        let fresh = current + Duration::from_secs(1);
+        let sender = Some([1; 20]);
+        let recipient = Some([2; 20]);
+        let (reserved, _) = settled_bridge();
+        for owner in [sender, recipient] {
+            for empty in [false, true] {
+                let mut app = live();
+                let source_generation = app.fleet_source_generation;
+                let reply =
+                    |request_seq, owner, payload, saga_read| DesktopMessage::LiveSnapshotLoaded {
+                        source_generation,
+                        request_seq,
+                        result: Ok(FetchedLiveSnapshot {
+                            owner,
+                            saga_read: Some(saga_read),
+                            payload,
+                        }),
+                    };
+                // Worker 3 reads transfers first but waits for positions. Both
+                // addresses participate, so the wallet filter alone cannot help.
+                let mut delayed = snapshot("Latest position", 50);
+                if !empty {
+                    let mut transfer = reserved.sagas.first().expect("reserved").clone();
+                    transfer.state = hpm_app_core::BridgeSagaState::SourceConfirmed;
+                    transfer.expected_amount_raw = 112_000_000;
+                    transfer.actual_delivered_amount_raw = None;
+                    delayed.sagas.push(transfer);
+                }
+                let _ = app.update(reply(2, sender, reserved.clone(), current..current));
+                let _ = app.update(reply(3, owner, delayed, old..old));
+                assert_eq!(
+                    app.visible_fleet_rows().first().expect("position").label,
+                    "Latest position"
+                );
+                assert_eq!(app.fleet_owner, owner);
+                if owner == sender {
+                    assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+                } else {
+                    assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                    assert_eq!(app.snapshot.saga.sagas, []);
+                }
+
+                // Intersecting intervals supply no proof of stale data.
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 4,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner,
+                        saga_read: Some(old..fresh),
+                        payload: replacement(),
+                    }),
+                });
+                assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+            }
+        }
+    }
+
+    #[test]
     fn confirmed_empty_retires_transfers_and_recovers_after_a_source_change() {
         let (old, id) = settled_bridge();
         let original = Some([1; 20]);
@@ -7077,7 +7159,7 @@ mod fleet_freeze_tests {
                 request_seq,
                 result: Ok(FetchedLiveSnapshot {
                     owner,
-                    sagas_available: true,
+                    saga_read: Some(saga_read()),
                     payload: replacement(),
                 }),
             };
@@ -7122,12 +7204,12 @@ mod fleet_freeze_tests {
             Err("late failure".into()),
             Ok(FetchedLiveSnapshot {
                 owner: Some([1; 20]),
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 payload: snapshot("Retired", 20),
             }),
             Ok(FetchedLiveSnapshot {
                 owner: None,
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 payload: snapshot("Unknown", 20),
             }),
         ] {
@@ -7172,7 +7254,7 @@ mod fleet_freeze_tests {
             request_seq,
             result: Ok(FetchedLiveSnapshot {
                 owner,
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 payload: snapshot("Current position", 50),
             }),
         };
@@ -7202,7 +7284,7 @@ mod fleet_freeze_tests {
             request_seq: 4,
             result: Ok(FetchedLiveSnapshot {
                 owner,
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 payload: old.clone(),
             }),
         });
@@ -7558,7 +7640,7 @@ mod fleet_freeze_tests {
             source_generation: previous,
             request_seq: 0,
             result: Ok(FetchedLiveSnapshot {
-                sagas_available: true,
+                saga_read: Some(saga_read()),
                 owner: Some([1; 20]),
                 payload: snapshot("Late", 50),
             }),
