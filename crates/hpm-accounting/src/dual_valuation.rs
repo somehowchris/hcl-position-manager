@@ -119,7 +119,7 @@ pub enum UnwindValuationInput {
 /// - Reverted unwinds emit `unwind_outcome = ValuationOutcome::NoExecutableRoute` and
 ///   `status = InefficiencyStatus::CriticalAnomalyOrTrap`.
 /// - Realizable proceeds are strictly capped by `exit_capacity_cap_base` (`FC-09`).
-/// - Spread basis points are rounded conservatively [`Rounding::Up`].
+/// - Spread basis points are rounded conservatively [`Rounding::Up`](hpm_kernel::Rounding::Up).
 ///
 /// # Errors
 ///
