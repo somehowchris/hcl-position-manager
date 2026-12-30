@@ -101,14 +101,14 @@ async fn errors_of(node: Node) -> [RpcError; 6] {
     };
     let calls = [MulticallRequest::allow_failure(Address::ZERO, Bytes::new())];
     let logs = LogScanRequest::new(Chain::Base, 0, 9);
-    let headers = [header; 32];
+    let repeated = [header; 32];
     let heights: Vec<u64> = (0..16).collect();
     let probes = client.header_probes(Chain::Base).unwrap();
     let (call, read, scan, live, ordered, probed) = tokio::join!(
         client.multicall3_pinned(&header, &calls),
         client.get_transaction_count_pinned(&header, Address::ZERO),
         client.get_logs_adaptive(&logs),
-        client.verify_headers_canonical(&headers),
+        client.verify_headers_canonical(&repeated),
         client.visit_snapshot_headers(Chain::Base, 0..=99, |_| ControlFlow::<()>::Continue(())),
         probes.visit(&heights, |_| Ok::<_, RpcError>(())),
     );
