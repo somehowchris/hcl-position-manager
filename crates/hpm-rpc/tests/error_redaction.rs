@@ -1,6 +1,7 @@
 //! What errors may repeat of the endpoint's URL and of the text that an upstream sent.
 #![expect(clippy::unwrap_used, reason = "integration test over local mock nodes")]
 
+use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest, MulticallRequest,
     PathValidationMode, RpcError, SnapshotHeader,
 };
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -25,6 +27,8 @@ enum Node {
     Silent,
     /// Sends this text as it is.
     Sends(String),
+    /// Answers every call of a request with an error of this text.
+    Refuses(String),
 }
 
 /// Reads one request and answers it like `node`.
@@ -42,15 +46,28 @@ async fn answer(stream: TcpStream, node: Node) -> std::io::Result<()> {
             length = value.trim().parse().unwrap_or(0);
         }
     }
-    let _ = stream.read_exact(&mut vec![0_u8; length]).await?;
+    let mut request = vec![0_u8; length];
+    let _ = stream.read_exact(&mut request).await?;
     match node {
         Node::Sends(reply) => stream.write_all(reply.as_bytes()).await,
+        Node::Refuses(message) => {
+            let error = json!({"code": -32000, "message": message});
+            let refusal =
+                |call: &Value| json!({"jsonrpc": "2.0", "id": call["id"], "error": error});
+            let body = match serde_json::from_slice(&request)? {
+                Value::Array(calls) => Value::Array(calls.iter().map(refusal).collect()),
+                call => refusal(&call),
+            };
+            let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            stream.write_all(reply.as_bytes()).await
+        }
         Node::Down | Node::Silent => std::future::pending().await,
     }
 }
 
-/// The errors of a call, a state read and a log scan at `node`.
-async fn errors_of(node: Node) -> [RpcError; 3] {
+/// The errors of a call, a state read, a log scan and the three ways to read many headers at
+/// `node`.
+async fn errors_of(node: Node) -> [RpcError; 6] {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     if matches!(node, Node::Down) {
@@ -84,12 +101,25 @@ async fn errors_of(node: Node) -> [RpcError; 3] {
     };
     let calls = [MulticallRequest::allow_failure(Address::ZERO, Bytes::new())];
     let logs = LogScanRequest::new(Chain::Base, 0, 9);
-    let (call, read, scan) = tokio::join!(
+    let headers = [header; 32];
+    let heights: Vec<u64> = (0..16).collect();
+    let probes = client.header_probes(Chain::Base).unwrap();
+    let (call, read, scan, live, ordered, probed) = tokio::join!(
         client.multicall3_pinned(&header, &calls),
         client.get_transaction_count_pinned(&header, Address::ZERO),
         client.get_logs_adaptive(&logs),
+        client.verify_headers_canonical(&headers),
+        client.visit_snapshot_headers(Chain::Base, 0..=99, |_| ControlFlow::<()>::Continue(())),
+        probes.visit(&heights, |_| Ok::<_, RpcError>(())),
     );
-    [call.unwrap_err(), read.unwrap_err(), scan.unwrap_err()]
+    [
+        call.unwrap_err(),
+        read.unwrap_err(),
+        scan.unwrap_err(),
+        live.unwrap_err(),
+        ordered.unwrap_err(),
+        probed.unwrap_err(),
+    ]
 }
 
 /// Providers put the key of an account into the path or the query of its URL.
@@ -110,6 +140,7 @@ async fn an_error_never_names_the_credentials_of_the_endpoint() {
         raw(502, "Connection: close", &echo),
         raw(200, "Connection: close", &echo_rpc),
         raw(400, "Connection: close", &echo_rpc),
+        Node::Refuses(echo),
     ] {
         for error in errors_of(node.clone()).await {
             for text in [error.to_string(), format!("{error:?}")] {

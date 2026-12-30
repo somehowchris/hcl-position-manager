@@ -51,7 +51,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
-use crate::transport::{excerpt, rpc_client};
+use crate::transport::{excerpt, hide_credentials, rpc_client};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -4082,6 +4082,21 @@ impl ErpcClient {
         }
 
         Ok(results)
+    }
+
+    /// A failed `method` call with the endpoint's own `detail`, without the credentials in its URL.
+    ///
+    /// Requests that bypass [`rpc_client`] must build their errors with this.
+    fn failed_call(&self, chain: Chain, method: &'static str, detail: &str) -> RpcError {
+        let url = self.config.endpoints().get(&chain);
+        RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: url.map_or_else(
+                || String::from(detail),
+                |url| hide_credentials(url, detail.as_bytes()).into_owned(),
+            ),
+        }
     }
 
     async fn send_batch_with_permit(

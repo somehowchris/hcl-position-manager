@@ -308,12 +308,8 @@ impl Reader<'_> {
         sends.clear();
     }
 
-    fn failed(&self, detail: impl Into<String>) -> RpcError {
-        RpcError::RpcCallFailed {
-            chain: self.chain,
-            method: METHOD,
-            detail: detail.into(),
-        }
+    fn failed(&self, detail: impl AsRef<str>) -> RpcError {
+        self.client.failed_call(self.chain, METHOD, detail.as_ref())
     }
 
     async fn header_chunk(

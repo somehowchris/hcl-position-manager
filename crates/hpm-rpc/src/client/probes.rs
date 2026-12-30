@@ -8,12 +8,14 @@ use alloy_json_rpc::{BorrowedResponse, BorrowedResponsePacket, Request, Response
 use alloy_rpc_types_eth::Block;
 use alloy_transport_http::reqwest;
 use hpm_domain::Chain;
+use url::Url;
 
 use super::{
     BatchChunkError, ErpcClient, MAX_TRANSIENT_READ_RETRIES, classify_batch_send_error,
     is_batch_payload_limit, snapshot_header,
 };
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
+use crate::transport::{excerpt, hide_credentials};
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
     classify_transient_transport_detail, format_error_chain,
@@ -158,12 +160,8 @@ impl HeaderProbes<'_> {
         ))
     }
 
-    fn failed(&self, detail: impl Into<String>) -> RpcError {
-        RpcError::RpcCallFailed {
-            chain: self.chain,
-            method: METHOD,
-            detail: detail.into(),
-        }
+    fn failed(&self, detail: impl AsRef<str>) -> RpcError {
+        self.client.failed_call(self.chain, METHOD, detail.as_ref())
     }
 
     async fn fetch(&self, heights: &[u64]) -> Result<Vec<Option<Outcome>>, RpcError> {
@@ -185,7 +183,7 @@ impl HeaderProbes<'_> {
                 .acquire()
                 .await
                 .map_err(|e| self.failed(e.to_string()))?;
-            let result = self.post(url.as_str(), &requests).await;
+            let result = self.post(url, &requests).await;
             drop(permit);
             let detail = match result {
                 Ok(slots) => return Ok(slots),
@@ -217,12 +215,12 @@ impl HeaderProbes<'_> {
 
     async fn post(
         &self,
-        url: &str,
+        url: &Url,
         requests: &[ProbeRequest],
     ) -> Result<Vec<Option<Outcome>>, String> {
         let mut response = self
             .http
-            .post(url)
+            .post(url.as_str())
             .json(requests)
             .send()
             .await
@@ -235,10 +233,9 @@ impl HeaderProbes<'_> {
             if status.is_success() {
                 Ok(Vec::new())
             } else {
-                let detail = body.get(..INITIAL_WINDOW).unwrap_or(body);
                 Err(format!(
                     "HTTP error {status}: {}",
-                    String::from_utf8_lossy(detail)
+                    excerpt(&hide_credentials(url, body))
                 ))
             }
         };
