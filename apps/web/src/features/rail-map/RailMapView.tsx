@@ -2376,12 +2376,15 @@ export interface RailMapViewProps {
   readonly initialResult: ApiResult<LatestReviewPayload> | null;
 }
 
-export function RailMapView({ initialResult }: RailMapViewProps) {
-  const { locale, t } = usePreferences();
-  const [initialResolved] = useState(() => reconcileInitialLatestReview(initialResult));
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(
-    initialResolved.result,
-  );
+// Mount-long callbacks share a lexical scope. Keep them separate from
+// the graph, node indexes and display data produced for each render.
+const useRailControls = function useRailControls(initialResult: RailMapViewProps["initialResult"]) {
+  // Only the fetch decision is fixed at mount. A separate initial result
+  // would retain the first cached graph after every subsequent refresh.
+  const [{ result, shouldFetch }, setRailState] = useState(() => {
+    const initial = reconcileInitialLatestReview(initialResult);
+    return { result: initial.result, shouldFetch: initial.shouldFetch };
+  });
   const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
   const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
   const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
@@ -2536,15 +2539,32 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         version,
       );
     }
-    setResult(fresh);
+    setRailState((previous) => ({ ...previous, result: fresh }));
   }, []);
   const refresh = useInvalidationRefresh(
-    initialResolved.shouldFetch,
+    shouldFetch,
     subscribeReviewInvalidation,
     getReviewCacheVersion,
     read,
     "view",
   );
+
+  return {
+    result, refresh, strategyOverride, setStrategyOverride, viewMode, setViewOverride, selection, setSelection,
+    viewport, fitBounds, revealBounds, windowed, canvasWindow, laneOverlayRef, getBundleLabelRef,
+    liveOverlayDataRef, bundleLabelRefCallbacks, shiftedBundleIdsRef, bundleLabelRefs, lastLiveViewportRef,
+    settledViewportRef, syncLaneOverlay, syncBundleLabels,
+  };
+};
+
+export function RailMapView({ initialResult }: RailMapViewProps) {
+  const { locale, t } = usePreferences();
+  const {
+    result, refresh, strategyOverride, setStrategyOverride, viewMode, setViewOverride, selection, setSelection,
+    viewport, fitBounds, revealBounds, windowed, canvasWindow, laneOverlayRef, getBundleLabelRef,
+    liveOverlayDataRef, bundleLabelRefCallbacks, shiftedBundleIdsRef, bundleLabelRefs, lastLiveViewportRef,
+    settledViewportRef, syncLaneOverlay, syncBundleLabels,
+  } = useRailControls(initialResult);
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const dag: RailDagData | null = result?.ok ? result.data.railDag : null;
@@ -2836,9 +2856,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   }, [activeNodes]);
   const maxY = (dag?.chains.length ?? 0) * RAIL_LANE_HEIGHT;
 
+  // Scope the callback to this plan, even when the next map has identical dimensions.
   const fitCanvas = useCallback(() => {
     if (maxX !== null) fitBounds({ minX: 0, minY: 0, maxX, maxY }, FIT_PADDING);
-  }, [maxX, maxY, fitBounds]);
+  }, [maxX, maxY, fitBounds, planId]);
 
   // Re-observing triggers an initial fit. Keep pan and zoom when a refresh
   // returns a new object for the same plan and layout.
