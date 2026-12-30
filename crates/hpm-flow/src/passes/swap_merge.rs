@@ -66,6 +66,19 @@ struct SwapGroupBucket {
     members: Vec<GraphIdx>,
 }
 
+impl SwapGroupBucket {
+    fn has_ordered_pair(&self, chains: &[usize]) -> bool {
+        self.members.array_windows().any(|&[a, b]| {
+            let (Ok(i), Ok(j)) = (usize::try_from(a.0), usize::try_from(b.0)) else {
+                return false;
+            };
+            chains
+                .get(i)
+                .is_some_and(|head| chains.get(j) == Some(head))
+        })
+    }
+}
+
 enum ExplicitQuoteScan {
     /// Policy can merge without an explicit table entry, or canonical/overflow invariants did not
     /// hold and full unpruned grouping is required.
@@ -495,6 +508,11 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     let initial_n = arena.node_count();
     let total_groups = grouped.len();
     let mut state = SwapContractionState::new(arena, initial_topo, total_groups);
+    let chains = if canonical_ids && total_groups > 1 {
+        state.dependency_chains(initial_topo)
+    } else {
+        None
+    };
     let mut replacements: Vec<Option<GraphIdx>> = Vec::new();
     let mut mutated = TopologyChange::Unchanged;
     let mut eval_scratch = SwapEvalScratch::default();
@@ -504,6 +522,13 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
             group.members.sort_unstable();
         }
 
+        // Earlier contractions cannot destroy a path between two uncontracted
+        // vertices. Misses still need the complete live cycle check below.
+        if let Some(chains) = &chains
+            && group.has_ordered_pair(chains)
+        {
+            continue;
+        }
         let Some((min_lvl, max_lvl)) = state.check_group_merge_cycle_safe(&group.members) else {
             continue;
         };
@@ -616,6 +641,23 @@ impl SwapContractionState {
             scratch: ReachabilityScratch::with_nodes(total_cap),
             level_heap: BinaryHeap::new(),
         }
+    }
+
+    /// Partition the input DAG into directed paths. Each vertex can extend
+    /// its chain to at most one unclaimed successor. Equal heads certify a path
+    /// without implying anything about vertices in distinct chains.
+    fn dependency_chains(&self, topo: &[GraphIdx]) -> Option<Vec<usize>> {
+        let mut heads = (0..topo.len()).collect::<Vec<_>>();
+        for u in topo {
+            let i = usize::try_from(u.0).ok()?;
+            for &j in self.out_adj.get(i)? {
+                if *heads.get(j)? == j {
+                    *heads.get_mut(j)? = *heads.get(i)?;
+                    break;
+                }
+            }
+        }
+        Some(heads)
     }
 
     /// Returns `Some((min_lvl, max_lvl))` iff NO directed path (length `>= 1`) connects any two
@@ -1537,6 +1579,56 @@ mod vertex_dedup_parity_tests {
         }
 
         (arena, members)
+    }
+
+    #[test]
+    fn swap_paths_survive_an_intermediate_merge_but_siblings_remain_independent() {
+        let (mut arena, _) = build_swap_arena_for_parity(6);
+        for (v, bps) in arena
+            .vertices_mut()
+            .iter_mut()
+            .zip([101, 102, 100, 100, 101, 102])
+        {
+            if let FlowNodePayload::SwapLeg {
+                max_slippage_bps, ..
+            } = &mut v.payload
+            {
+                *max_slippage_bps = bps;
+            }
+        }
+        // Group (2, 3) merges first. The path 0 -> 2 -> 4 still blocks (0, 4).
+        // Vertices 1 and 5 share a sink, which does not block (1, 5).
+        arena.edges_mut().clear();
+        for (from, to) in [(0, 2), (1, 3), (2, 4), (3, 4), (4, 6), (5, 6)] {
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: GraphIdx(from),
+                    to: GraphIdx(to),
+                    kind: DependencyKind::ResourceOrder,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .expect("edge");
+        }
+        let mut cfg = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        cfg.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut arena, &cfg, &mut acc).expect("Pass 3");
+        let members: Vec<_> = acc
+            .swap_consolidations
+            .iter()
+            .map(|swap| swap.member_nodes.clone())
+            .collect();
+        assert_eq!(
+            members,
+            [
+                vec![GraphIdx(2), GraphIdx(3)],
+                vec![GraphIdx(1), GraphIdx(5)]
+            ]
+        );
+        assert!(arena.has_path(GraphIdx(0), GraphIdx(4)));
+        assert!(arena.topo_order_verified().is_ok());
     }
 
     #[test]
