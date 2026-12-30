@@ -1171,8 +1171,8 @@ pub struct AppCore {
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
     hidden_fleet_rows: Vec<FleetRowView>,
-    // (query prefix bytes, rows already hidden before a prefix extension).
-    fleet_filter_prefix: Option<(usize, usize)>,
+    // Increasing pairs of (trimmed prefix byte length, number of leading hidden misses).
+    fleet_filter_prefixes: Vec<(usize, usize)>,
     // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
     live_fleet_projected: bool,
     raw_strata: Vec<RawStrataRow>,
@@ -1207,7 +1207,7 @@ impl AppCore {
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
             hidden_fleet_rows: Vec::new(),
-            fleet_filter_prefix: None,
+            fleet_filter_prefixes: Vec::new(),
             live_fleet_projected: false,
             raw_strata: Vec::new(),
             strata_index: HashMap::new(),
@@ -1274,7 +1274,7 @@ impl AppCore {
             raw_review,
             raw_fleet,
             hidden_fleet_rows: Vec::new(),
-            fleet_filter_prefix: None,
+            fleet_filter_prefixes: Vec::new(),
             live_fleet_projected: false,
             raw_strata,
             strata_index,
@@ -1710,7 +1710,7 @@ impl AppCore {
                 apply_fleet_filter_in_place(
                     &mut self.snapshot.fleet,
                     &mut self.hidden_fleet_rows,
-                    &mut self.fleet_filter_prefix,
+                    &mut self.fleet_filter_prefixes,
                     filter_only,
                     search_query,
                     chain_filter,
@@ -2655,7 +2655,7 @@ impl AppCore {
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
         self.hidden_fleet_rows.clear();
-        self.fleet_filter_prefix = None;
+        self.fleet_filter_prefixes = Vec::new();
         self.live_fleet_projected = false;
         self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
@@ -2713,7 +2713,7 @@ impl AppCore {
         // The next hydration builds fresh buffers. Don't retain the previous account's capacity.
         self.raw_fleet = Vec::new();
         self.hidden_fleet_rows.clear();
-        self.fleet_filter_prefix = None;
+        self.fleet_filter_prefixes = Vec::new();
         self.live_fleet_projected = false;
         self.raw_strata.clear();
         self.hidden_fleet_rows.shrink_to_fit();
@@ -2861,7 +2861,7 @@ impl AppCore {
         );
         self.snapshot.fleet = fleet;
         self.hidden_fleet_rows = hidden_rows;
-        self.fleet_filter_prefix = None;
+        self.fleet_filter_prefixes.clear();
     }
 
     fn handle_set_watch_only_address(
@@ -5176,7 +5176,7 @@ mod fleet_filter_tests {
         for (step, command) in commands.into_iter().enumerate() {
             if let AppCommand::UpdateFleetFilter { search_query, .. } = &command {
                 // Force a full scan without disturbing either row partition.
-                reference.fleet_filter_prefix = None;
+                reference.fleet_filter_prefixes.clear();
                 reference.snapshot.fleet.search_query = format!("{search_query}!");
             }
             let expected = reference.dispatch_with_fleet_filter_delta(command.clone());
@@ -5186,6 +5186,10 @@ mod fleet_filter_tests {
                 "dispatch at {step}"
             );
             assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
+            assert!(
+                core.fleet_filter_prefixes.len() <= 8,
+                "unbounded prefix history at {step}"
+            );
             assert_eq!(
                 core.hidden_fleet_rows, reference.hidden_fleet_rows,
                 "hidden at {step}"
@@ -5314,6 +5318,69 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn shortening_a_suffix_keeps_only_the_shared_misses() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(hydrate("USDC"));
+        for query in ["WE", "WET", "WETH", "WETHx", "WETHxy", "wethX", "weth"] {
+            core.dispatch(filter(query, None, RealizableDesc));
+        }
+        // Four rows never matched "WE", and a fifth missed "WETH".
+        assert_eq!(core.fleet_filter_prefixes, [(2, 4), (4, 5)]);
+        core.dispatch(filter("wet", None, RealizableDesc));
+        assert_eq!(core.fleet_filter_prefixes, [(2, 4)]);
+        core.dispatch(filter("we", Some("base"), RealizableDesc));
+        assert!(
+            core.fleet_filter_prefixes.is_empty(),
+            "stale prefix after switching chains"
+        );
+    }
+
+    #[test]
+    fn repeated_corrections_match_full_scan_across_prefix_eviction_and_ties() {
+        let mut input = payload(24);
+        for (index, row) in input.fleet_rows.iter_mut().enumerate() {
+            row.label = format!("WETH {}É", "x".repeat(index));
+            row.id = String::from("shared");
+            row.ice_realizable_raw = 10;
+        }
+        let mut commands = vec![refresh(&input), filter("we", None, RealizableDesc)];
+        for depth in (1..=20).chain((0..20).rev()) {
+            let query = format!("WETH {}", "X".repeat(depth));
+            commands.push(filter(&query, None, RealizableDesc));
+            if depth == 16 {
+                commands.push(filter(&format!("{query}É"), None, LabelAsc));
+                commands.push(filter(&format!("{query}é"), None, RealizableDesc));
+            }
+        }
+        commands.extend([
+            // The byte offset following the first X would split this scalar.
+            filter("WETH X", None, LabelAsc),
+            filter("WETH XX", None, LabelAsc),
+            filter("WETH É", None, LabelAsc),
+            filter("WETH xxx", Some("ethereum"), HealthFactorAsc),
+            filter("WETH xx", Some("BASE"), ExitGapDesc),
+            filter("WETH x", None, RealizableDesc),
+            filter("", None, RealizableDesc),
+        ]);
+        compare_full_scan(commands);
+    }
+
+    #[test]
+    fn a_hidden_row_updated_during_a_search_can_return_after_backspaces() {
+        compare_full_scan([
+            hydrate("USDC"),
+            filter("we", None, RealizableDesc),
+            filter("weth", None, RealizableDesc),
+            filter("wethx", None, RealizableDesc),
+            // The changed row still misses the current query but now matches "we".
+            hydrate("WET"),
+            filter("weth", None, RealizableDesc),
+            filter("wet", None, RealizableDesc),
+            filter("we", None, RealizableDesc),
+        ]);
+    }
+
+    #[test]
     fn replacing_fleet_partitions_discards_the_prefix() {
         let mut core = AppCore::new(TestHarnessConfig::default());
         core.dispatch(hydrate("USDC"));
@@ -5329,11 +5396,14 @@ mod fleet_filter_tests {
             core.dispatch(filter("we", None, RealizableDesc));
             core.dispatch(filter("wex", None, RealizableDesc));
             assert!(
-                core.fleet_filter_prefix.is_some(),
+                !core.fleet_filter_prefixes.is_empty(),
                 "missing prefix before {reset:?}"
             );
             core.dispatch(reset);
-            assert_eq!(core.fleet_filter_prefix, None, "stale prefix after reset");
+            assert!(
+                core.fleet_filter_prefixes.is_empty(),
+                "stale prefix after reset"
+            );
         }
     }
 
