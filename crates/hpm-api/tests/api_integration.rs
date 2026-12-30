@@ -6732,6 +6732,72 @@ async fn post_diff_pre_indexed_portfolio_matches_explicit_observed_positions_byt
 }
 
 #[tokio::test]
+async fn multi_frame_diff_keeps_its_snapshot_after_portfolio_replacement() {
+    use futures_util::TryStreamExt as _;
+
+    let state = build_test_state(test_api_config());
+    let strategy = valid_4layer_strategy_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let post = |body| app.clone().oneshot(authed_post("/v1/diff", body));
+    let empty = || empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_789_800_000);
+
+    // Exercise both a leading destroy row and two ranges split by a desired position.
+    let (no_positions, _) = strategy.split_once("position \"eth_root\"").unwrap();
+    for source in [no_positions, strategy.as_str()] {
+        let mut snapshot = empty();
+        let position = |id: &str| make_test_position(id, "base", "é\n\"pool", "123", "120");
+        snapshot.positions.push(position("eth_root"));
+        for i in 0..192 {
+            snapshot.positions.push(position(&format!("a{i}")));
+            snapshot.positions.push(position(&format!("z{i}")));
+        }
+        let observed: Vec<_> = snapshot
+            .positions
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "position_id": p.position_id, "chain": p.chain, "protocol": p.protocol,
+                    "receipt_asset": p.receipt_asset, "receipt_amount_raw": p.receipt_quantity_raw,
+                })
+            })
+            .collect();
+        state.set_portfolio(snapshot);
+        let held = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(held.headers()[header::CONTENT_TYPE], "application/json");
+
+        // The next request must see the replacement before we poll the first body.
+        state.set_portfolio(empty());
+        let fresh = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        let refreshed: DiffResponse =
+            serde_json::from_slice(&read_body_bytes(fresh).await).unwrap();
+        assert_eq!(refreshed.to_destroy, 0);
+
+        let explicit = post(serde_json::json!({"source": source, "observed_positions": observed}))
+            .await
+            .unwrap();
+        assert_eq!(explicit.status(), StatusCode::OK);
+        let expected = read_body_bytes(explicit).await;
+        assert_eq!(
+            held.headers()[header::CONTENT_LENGTH],
+            HeaderValue::from(expected.len())
+        );
+        let frames: Vec<_> = held
+            .into_body()
+            .into_data_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(frames.len() > 1, "large diff should share the indexed rows");
+        assert!(
+            frames.concat() == expected,
+            "held diff changed after replacement"
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_protocols_serves_byte_exact_pre_serialized_catalog() {
     let state = build_test_state(test_api_config());
     let expected_bytes = serde_json::to_vec(state.protocol_catalog()).unwrap();

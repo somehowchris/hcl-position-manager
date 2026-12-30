@@ -1404,7 +1404,8 @@ pub(crate) struct ObservedPositionIndex {
     non_zero_spans: Vec<(usize, usize)>,
     /// Single contiguous JSON byte arena holding comma-prefixed pre-serialized
     /// `PositionDiffEntryDto` destroy objects for every non-zero entry in `sorted_entries`.
-    destroy_json_arena: Vec<u8>,
+    destroy_json_arena: Bytes,
+    pub(crate) destroy_json_capacity: usize,
 }
 
 impl ObservedPositionIndex {
@@ -1471,7 +1472,8 @@ impl ObservedPositionIndex {
             sorted_entries,
             by_id,
             non_zero_spans,
-            destroy_json_arena,
+            destroy_json_capacity: destroy_json_arena.capacity(),
+            destroy_json_arena: Bytes::from(destroy_json_arena),
         }
     }
 
@@ -1483,13 +1485,14 @@ impl ObservedPositionIndex {
     /// Returns the contiguous comma-prefixed JSON byte slice for non-zero entries `lo..hi`
     /// (`lo < hi <= non_zero_len()`). Byte 0 of the returned slice is `b','`.
     #[must_use]
-    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<Bytes> {
         if lo >= hi {
             return None;
         }
         let &(start, _) = self.non_zero_spans.get(lo)?;
         let &(_, end) = self.non_zero_spans.get(hi.saturating_sub(1))?;
-        self.destroy_json_arena.get(start..end)
+        self.destroy_json_arena.get(start..end)?;
+        Some(self.destroy_json_arena.slice(start..end))
     }
 }
 
