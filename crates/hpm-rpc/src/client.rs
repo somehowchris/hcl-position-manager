@@ -4221,6 +4221,8 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
+    /// A single missing reply among at least two successful reads uses one pinned single
+    /// read without disabling batching for the chain.
     /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
     /// within the same attempt budget. Remaining size or compatibility failures fall back to
     /// bounded single reads. Only an array rejection disables batching for `header.chain`.
@@ -4296,6 +4298,7 @@ impl ErpcClient {
         mut items: Vec<PrefetchRpcItem>,
         acc: &mut PrefetchChunkResults,
     ) -> Result<Vec<PrefetchRpcItem>, RpcError> {
+        let mut missing = Vec::new();
         for (width, first_attempt) in [
             (PREFETCH_JSON_RPC_BATCH_MAX_CALLS, 1),
             (PREFETCH_REDUCED_WIDTH, 2),
@@ -4335,9 +4338,14 @@ impl ErpcClient {
                         remaining,
                     }) => {
                         unsupported |= matches!(reason, PrefetchFallback::BatchUnsupported);
-                        reduce &= matches!(reason, PrefetchFallback::ReduceWidth);
+                        // A dropped reply neither rejects this width nor prevents other
+                        // oversized chunks from trying smaller arrays.
+                        reduce &= matches!(
+                            reason,
+                            PrefetchFallback::ReduceWidth | PrefetchFallback::MissingReply
+                        );
                         acc.merge(partial);
-                        fallback.push((idx, remaining));
+                        fallback.push((idx, reason, remaining));
                     }
                     Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
                     Err(err) => {
@@ -4356,10 +4364,14 @@ impl ErpcClient {
             }
             drop(active);
             // Preserve request order across out-of-order POST completions.
-            fallback.sort_unstable_by_key(|(idx, _)| *idx);
+            fallback.sort_unstable_by_key(|(idx, ..)| *idx);
             let mut remaining = Vec::new();
-            for (_, chunk) in fallback {
-                remaining.extend(chunk);
+            for (_, reason, chunk) in fallback {
+                if reduce && matches!(reason, PrefetchFallback::MissingReply) {
+                    missing.extend(chunk);
+                } else {
+                    remaining.extend(chunk);
+                }
             }
             for (_, chunk) in chunks {
                 remaining.extend_from_slice(chunk);
@@ -4369,6 +4381,7 @@ impl ErpcClient {
                 break;
             }
         }
+        items.extend(missing);
         Ok(items)
     }
 
@@ -4433,66 +4446,51 @@ impl ErpcClient {
         chain: Chain,
         waiter: PrefetchWaiter,
         collected: &mut PrefetchChunkResults,
-    ) -> Option<(PrefetchRpcItem, RpcError)> {
-        match waiter {
+    ) -> Option<(bool, RpcError)> {
+        let (method, err) = match waiter {
             PrefetchWaiter::Balance(addr, w) => match w.await {
                 Ok(bal) => {
                     collected.balances.insert(addr, bal);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Balance(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBalance",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getBalance", err),
             },
             PrefetchWaiter::Code(addr, w) => match w.await {
                 Ok(code) => {
                     self.telemetry.inc_code_cache_misses();
                     collected.codes.insert(addr, code.0);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Code(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getCode",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getCode", err),
             },
             PrefetchWaiter::Nonce(addr, w) => match w.await {
                 Ok(nonce) => {
                     collected.nonces.insert(addr, nonce.to::<u64>());
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Nonce(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getTransactionCount", err),
             },
             PrefetchWaiter::Storage(addr, slot, w) => match w.await {
                 Ok(word) => {
                     collected.storage.insert((addr, slot), word);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Storage(addr, slot),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getStorageAt",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getStorageAt", err),
             },
-        }
+        };
+        let detail = err.to_string();
+        // As for log batches, a node can quote Alloy's message in an RPC error.
+        let missing = err.as_transport_err().is_some_and(|transport| {
+            transport.recoverable() && detail.starts_with("missing response for request with ID ")
+        });
+        Some((
+            missing,
+            RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail,
+            },
+        ))
     }
 
     async fn execute_prefetch_batch_chunk(
@@ -4547,9 +4545,10 @@ impl ErpcClient {
             // reorg wins over the first terminal error in request order.
             let mut retry_next = Vec::new();
             let mut fallback = None;
+            let mut lone_missing = false;
             let mut terminal = None;
             for (waiter, &item) in waiters.into_iter().zip(&pending) {
-                let Some((_, err)) = self
+                let Some((missing, err)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
@@ -4560,6 +4559,9 @@ impl ErpcClient {
                     }
                     continue;
                 };
+                // Require two matching IDs to rule out a single-object response. Any
+                // second failure keeps the existing mixed-error recovery and ordering.
+                lone_missing = missing && pending.len() >= 3 && retry_next.is_empty();
                 let mapped = err.map_pinned_canonicality(chain, header.block_hash);
                 match prefetch_fallback(mapped, attempt) {
                     Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
@@ -4576,7 +4578,12 @@ impl ErpcClient {
             if let Some(err) = terminal {
                 return Err(err);
             }
-            if let Some(reason) = fallback {
+            if let Some(mut reason) = fallback {
+                if lone_missing {
+                    // The only failure precedes any successful suffix in retry_next.
+                    retry_next.truncate(1);
+                    reason = PrefetchFallback::MissingReply;
+                }
                 return Ok(PrefetchChunkOutcome::Fallback {
                     reason,
                     partial: collected,
@@ -6680,6 +6687,7 @@ enum PrefetchChunkOutcome {
 }
 
 enum PrefetchFallback {
+    MissingReply,
     ReduceWidth,
     PayloadLimit,
     BatchUnsupported,
