@@ -31,6 +31,7 @@ import { Amount } from "@/components/glacier/FinancialPrimitives";
 import {
   fetchPortfolioCached,
   getPortfolioCacheVersion,
+  hasQueuedPortfolioInvalidation,
   invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
@@ -183,7 +184,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
     const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
-    if (canDisplay(fresh)) setResult(fresh);
+    if (canDisplay(fresh, hasQueuedPortfolioInvalidation)) setResult(fresh);
   }, []);
   const refresh = useInvalidationRefresh(
     initialResolved.shouldFetch,

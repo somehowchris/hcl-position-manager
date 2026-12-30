@@ -3,6 +3,7 @@ import test from "node:test";
 import { fetchPortfolioPositions } from "./client";
 import {
   SSE_INITIAL_RECONNECT_MS,
+  flushPendingWorkbenchSse,
   resetWorkbenchSseForTest,
   subscribeWorkbenchSse,
 } from "./sse-store";
@@ -17,6 +18,8 @@ import {
   getCachedPortfolio,
   getCachedProtocolCatalog,
   getPortfolioCacheVersion,
+  hasQueuedPortfolioInvalidation,
+  hasQueuedReviewInvalidation,
   hydrateLatestReviewCache,
   hydratePortfolioCache,
   invalidateLatestReviewCache,
@@ -169,6 +172,80 @@ test("evicted positions require fresh proof of an identical live response", asyn
     assert.equal(demo.ok && demo.source, "demo");
     response = new Response(null, { status: 503, headers });
     assert.equal((await fetchPortfolioPositions()).ok, false);
+  });
+});
+
+test("a resumed Positions response cannot fill the cache ahead of a queued invalidation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    stream.emitOpen();
+    const reads: Array<(result: ApiResult<PortfolioData>) => void> = [];
+    const shown: Array<string | null> = [];
+    const scheduler = createInvalidationRefresh(
+      getPortfolioCacheVersion,
+      async (_signal, canDisplay) => {
+        const fresh = await fetchPortfolioCached(() => new Promise((done) => reads.push(done)));
+        if (canDisplay(fresh, hasQueuedPortfolioInvalidation) && fresh.ok) {
+          shown.push(fresh.data.valuation.markBase);
+        }
+      },
+      { invalidate: invalidatePortfolioCache },
+    );
+    const unsubscribe = subscribePortfolioInvalidation(scheduler.invalidate);
+    scheduler.visibilityChanged(true);
+    scheduler.mount(true);
+    scheduler.visibilityChanged(false);
+    assert.equal(reads.length, 1);
+    stream.onmessage?.(new MessageEvent("message", { data: '{"event":"portfolio.updated"}' }));
+    reads[0]!({ ok: true, source: "live", data: makePortfolio("100") });
+    await new Promise<void>((done) => setImmediate(done));
+    assert.equal(getCachedPortfolio(), null);
+    assert.deepEqual(shown, []);
+    assert.equal(getPortfolioCacheVersion(), 0);
+    stream.onmessage?.(new MessageEvent("message", { data: '{"event":"portfolio.updated"}' }));
+    flushPendingWorkbenchSse();
+    t.mock.timers.tick(100);
+    assert.equal(getPortfolioCacheVersion(), 1);
+    assert.equal(reads.length, 2);
+    stream.onmessage?.(new MessageEvent("message", { data: '{"event":"heartbeat"}' }));
+    reads[1]!({ ok: true, source: "live", data: makePortfolio("200") });
+    await new Promise<void>((done) => setImmediate(done));
+    assert.deepEqual(shown, ["200"]);
+    assert.equal(getCachedPortfolio()?.data.valuation.markBase, "200");
+    unsubscribe();
+    scheduler.reset();
+    stop();
+  });
+});
+
+test("a preserved review read checks its own queued topics and still surfaces session errors", async () => {
+  await withBrowserWindow(async () => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    stream.emitOpen();
+    const checks: boolean[] = [];
+    const scheduler = createInvalidationRefresh(
+      () => 0,
+      async (_signal, canDisplay) => {
+        await Promise.resolve();
+        checks.push(canDisplay({ ok: true, source: "live", data: makeReview(100) }, hasQueuedReviewInvalidation));
+        checks.push(canDisplay({ ok: false, status: 401, offline: false, code: "", title: "", detail: "" }, hasQueuedReviewInvalidation));
+      },
+      "view",
+    );
+    for (const topic of ["portfolio.updated", "plan.created", "stream.resync_required"]) {
+      const pending = scheduler.refresh();
+      scheduler.visibilityChanged(true);
+      scheduler.visibilityChanged(false);
+      stream.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ event: topic }) }));
+      await pending;
+      flushPendingWorkbenchSse();
+    }
+    assert.deepEqual(checks, [true, true, false, true, false, true]);
+    scheduler.reset();
+    stop();
   });
 });
 

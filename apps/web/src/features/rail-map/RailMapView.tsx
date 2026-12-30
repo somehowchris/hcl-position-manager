@@ -26,6 +26,7 @@ import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
   getReviewCacheVersion,
+  hasQueuedReviewInvalidation,
   hydrateLatestReviewCache,
   reconcileInitialLatestReview,
   subscribeReviewInvalidation,
@@ -2528,7 +2529,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay, version: number) => {
     const start = clockSample();
     const fresh = await fetchLatestReview(signal);
-    if (!canDisplay(fresh)) return;
+    if (!canDisplay(fresh, hasQueuedReviewInvalidation)) return;
     if (fresh.ok && fresh.source === "live" && version === getReviewCacheVersion()) {
       const now = clockSample();
       const rev = fresh.data.review;

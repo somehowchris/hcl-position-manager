@@ -507,6 +507,55 @@ test("Fleet updates values in place during inspection and releases rank after 80
   await expect(first).toHaveAttribute("aria-selected", "true");
 });
 
+test("Fleet skips a resumed response overtaken by a queued portfolio update", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("fleet-update", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+  });
+  await openPortfolio(page, "/fleet");
+  const selected = page.getByTestId("fleet-selected-point");
+  await expect(selected).toBeVisible();
+  await selected.evaluate((point) => {
+    const fetch = window.fetch;
+    const update = () => window.dispatchEvent(new Event("fleet-update"));
+    let reads = 0;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      performance.mark("fleet-resume-read");
+      const first = ++reads === 1;
+      const response = new Response();
+      response.json = async () => {
+        // Queue the second update just before the resumed read returns its body.
+        if (first) update();
+        const label = first ? "Obsolete row" : "Current row";
+        return { base_currency: "USDC", positions: [{ position_id: "sample", label }] };
+      };
+      return response;
+    };
+    new MutationObserver(() => {
+      if (point.textContent?.includes("Obsolete row")) performance.mark("obsolete-fleet-row");
+    }).observe(point, { subtree: true, childList: true, characterData: true });
+    let hidden = true;
+    Object.defineProperty(document, "hidden", { get: () => hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+    update();
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(selected).toContainText("Current row");
+  expect(await page.evaluate(() => performance.getEntriesByName("obsolete-fleet-row").length)).toBe(0);
+  expect(await page.evaluate(() => performance.getEntriesByName("fleet-resume-read").length)).toBe(2);
+});
+
 test("SSE disconnect evicts warm nav cache and reconnects automatically with backoff", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(() => {
