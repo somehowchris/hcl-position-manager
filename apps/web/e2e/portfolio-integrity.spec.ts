@@ -69,6 +69,65 @@ test("Fleet preserves a separate dense nominal band only while alert marks stay 
   expect(await move(170)).toEqual({ ...initial, circles: 2398 });
 });
 
+for (const dpr of [0.75, 1, 2]) {
+  test.describe(`Fleet alert paths at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+
+    test("coincident triangles and diamonds keep pixels and positions", async ({ page }) => {
+      await installFixtureRoutes(page);
+      await page.addInitScript(() => {
+        const move = CanvasRenderingContext2D.prototype.moveTo;
+        CanvasRenderingContext2D.prototype.moveTo = function (...args) {
+          if (this.canvas.classList.contains("fleet-gap-canvas")) performance.mark("alert-contour");
+          move.apply(this, args);
+        };
+      });
+      let count = 256;
+      await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+        json: {
+          base_currency: "USDC",
+          positions: [110, 175, 270].flatMap((gap) => Array.from({ length: count }, (_, i) => ({
+            position_id: `deposit-${gap}-${i}`,
+            label: `Deposit ${gap} ${i}`,
+            dual_valuation: {
+              mark_outcome: "valued",
+              unwind_outcome: "valued",
+              onchain_mark_base: String((1000 + i % 64) * 10000),
+              swap_realizable_base: String((1000 + i % 64) * (10000 - gap)),
+              inefficiency_gap_bps: gap,
+            },
+          }))),
+        },
+      }));
+      const plot = async () => {
+        await openPortfolio(page, "/fleet");
+        return page.locator("canvas.fleet-gap-canvas").evaluate(async (canvas: HTMLCanvasElement) => {
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return {
+            image: canvas.toDataURL(),
+            contours: performance.getEntriesByName("alert-contour").length,
+          };
+        });
+      };
+
+      // Two critical outliers render in SVG. All 64 locations per band remain on canvas.
+      const reference = await plot();
+      expect(reference.contours).toBeGreaterThanOrEqual(3 * count - 2);
+      count = 3072;
+      const dense = await plot();
+      if (dpr < 1) {
+        // Subpixel outlines must retain every copy, even in a dense band.
+        expect(dense.contours).toBeGreaterThanOrEqual(3 * count - 2);
+      } else {
+        expect(dense.image).toBe(reference.image);
+        expect(dense.contours).toBeGreaterThanOrEqual(3 * 64);
+        expect(dense.contours).toBeLessThan(count - 2);
+      }
+      await expect(page.getByTestId("fleet-virtual-list")).toHaveAttribute("aria-rowcount", String(3 * count + 1));
+    });
+  });
+}
+
 test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {

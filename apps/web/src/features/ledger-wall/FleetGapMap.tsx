@@ -558,29 +558,29 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.strokeStyle = style.stroke;
       ctx.lineWidth = style.lineWidth;
       ctx.beginPath();
-      if (band === "critical") {
+      if (band === "critical" || band === "elevated" || band === "caution") {
+        // Each band shares one fill and stroke. Skip exact repeats only in the
+        // canvas path, keeping all positions for hit testing and selection.
+        // Preserve small paths and subpixel strokes, which can blend differently.
+        const seen = len >= 2048 && dpr >= 1 ? new Set<string>() : null;
+        const radius = band === "elevated" ? 4.75 : 4.5;
         for (let i = 0; i < len; i += 1) {
           const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 5);
-          ctx.lineTo(cx + 5, cy);
-          ctx.lineTo(cx, cy + 5);
-          ctx.lineTo(cx - 5, cy);
-          ctx.closePath();
-        }
-      } else if (band === "elevated") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 4.75);
-          ctx.lineTo(cx + 4.75, cy + 3.75);
-          ctx.lineTo(cx - 4.75, cy + 3.75);
-          ctx.closePath();
-        }
-      } else if (band === "caution") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
-          ctx.moveTo(cx, cy - 4.5);
-          ctx.lineTo(cx + 4.5, cy + 3.5);
-          ctx.lineTo(cx - 4.5, cy + 3.5);
+          if (seen) {
+            const key = `${cx}:${cy}`;
+            if (i >= 32 && seen.has(key)) continue;
+            if (seen.size < 32_768) seen.add(key);
+          }
+          if (band === "critical") {
+            ctx.moveTo(cx, cy - 5);
+            ctx.lineTo(cx + 5, cy);
+            ctx.lineTo(cx, cy + 5);
+            ctx.lineTo(cx - 5, cy);
+          } else {
+            ctx.moveTo(cx, cy - radius);
+            ctx.lineTo(cx + radius, cy + (radius - 1));
+            ctx.lineTo(cx - radius, cy + (radius - 1));
+          }
           ctx.closePath();
         }
       } else {
