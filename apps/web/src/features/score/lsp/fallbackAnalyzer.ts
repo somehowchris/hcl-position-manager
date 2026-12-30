@@ -1243,15 +1243,31 @@ function extractFallbackGraph(
     }
   }
 
-  // Assemble nodes with diagnostics & active cursor match
+  // Top-level blocks are disjoint and in source order. Scan diagnostics in that
+  // order too, without reordering the returned list (syntax errors come first).
+  const byStart = tempNodes.length > 0 && diagnostics.some(
+    (d, i) => i > 0 && d.span.start_utf16 < diagnostics[i - 1]!.span.start_utf16,
+  )
+    ? [...diagnostics].sort((a, b) => a.span.start_utf16 - b.span.start_utf16)
+    : diagnostics;
+  let firstDiag = 0;
   let activeNodeId: string | null = null;
   const nodes: LiveGraphNodeDto[] = tempNodes.map((n) => {
     const span = spanFromUtf16(source, n.block.start, n.block.end);
-    const matchingDiags = diagnostics.filter(
-      (d) => d.span.start_utf16 >= n.block.start && d.span.start_utf16 <= n.block.end,
-    );
-    const hasError = matchingDiags.some((d) => d.severity === "error");
-    const hasWarn = matchingDiags.some((d) => d.severity === "warning");
+    while (firstDiag < byStart.length && byStart[firstDiag]!.span.start_utf16 < n.block.start) {
+      firstDiag += 1;
+    }
+    // Both endpoints are inclusive, even where two adjacent blocks touch.
+    let count = 0;
+    let hasError = false;
+    let hasWarn = false;
+    for (let i = firstDiag; i < byStart.length; i++) {
+      const d = byStart[i]!;
+      if (d.span.start_utf16 > n.block.end) break;
+      count += 1;
+      if (d.severity === "error") hasError = true;
+      if (d.severity === "warning") hasWarn = true;
+    }
 
     if (
       cursorUtf16 !== undefined &&
@@ -1277,7 +1293,7 @@ function extractFallbackGraph(
       outputs: n.outputs,
       span,
       diagnostic_severity: hasError ? "error" : hasWarn ? "warning" : null,
-      diagnostic_count: matchingDiags.length,
+      diagnostic_count: count,
     };
   });
 
