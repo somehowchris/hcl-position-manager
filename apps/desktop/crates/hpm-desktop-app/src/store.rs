@@ -3029,7 +3029,7 @@ impl HpmDesktopApp {
                 request_seq,
                 result,
             } => {
-                self.in_flight_requests.remove(&request_seq);
+                let tracked = self.in_flight_requests.remove(&request_seq).is_some();
                 if self.snapshot.shell.operating_mode != OperatingMode::Live
                     || source_generation.backend != self.fleet_source_generation.backend
                     || self
@@ -3050,7 +3050,7 @@ impl HpmDesktopApp {
                 }
                 // An older success must not undo a newer failure and mark stale data online.
                 self.fleet_last_reply_seq = Some(request_seq);
-                match result {
+                let task = match result {
                     Ok(FetchedLiveSnapshot {
                         owner,
                         saga_read,
@@ -3088,7 +3088,24 @@ impl HpmDesktopApp {
                         self.saga_source_generation = self.saga_source_generation.wrapping_add(1);
                         self.dispatch_core(AppCommand::DisconnectBackend { reason })
                     }
+                };
+                // The desktop registers each request before starting it. Once
+                // the last eligible reply arrives and its status time has passed,
+                // every future read must be disjoint. Keep the ordering bounds.
+                if tracked
+                    && self.pending_sagas.is_some()
+                    && self
+                        .in_flight_requests
+                        .last_key_value()
+                        .is_none_or(|(&seq, _)| seq < request_seq)
+                    && self
+                        .last_saga_read
+                        .as_ref()
+                        .is_some_and(|last| last.end < Instant::now())
+                {
+                    self.pending_sagas = None;
                 }
+                task
             }
             DesktopMessage::SimulationFinished {
                 request_seq,
@@ -7395,6 +7412,52 @@ mod fleet_freeze_tests {
         complete(&mut app, 7, Some([2; 20]), replacement());
         assert_bridge_unavailable(&app);
         assert!(app.pending_sagas.is_none());
+    }
+
+    #[test]
+    fn only_a_newer_outstanding_refresh_can_use_the_pending_transfer_list() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, _) = settled_bridge();
+        for last in [4, 5] {
+            let newer = last == 5;
+            let mut app = live();
+            let owner = Some([1; 20]);
+            let source_generation = app.fleet_source_generation;
+            let base = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("earlier read");
+            let at = |offset| base + Duration::from_millis(offset);
+            let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq,
+                result: Ok(FetchedLiveSnapshot {
+                    owner,
+                    saga_read: Some(at(start)..at(end)),
+                    payload,
+                }),
+            };
+            // Keep request 2 outstanding. It is already too old to be accepted.
+            let tasks = app.execute_effects(
+                (2..=last)
+                    .map(|request_seq| super::AppEffect::RefreshPortfolioSnapshot { request_seq })
+                    .collect(),
+            );
+            let _ = app.update(reply(3, replacement(), 1, 4));
+            let _ = app.update(reply(4, reserved.clone(), 3, 7));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            assert_eq!(app.pending_sagas.is_some(), newer);
+            let _ = app.update(reply(2, replacement(), 3, 8));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            if newer {
+                let _ = app.update(reply(5, reserved.clone(), 5, 9));
+            } else {
+                let _ = app.update(reply(5, reserved.clone(), 10, 11));
+            }
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            assert!(app.pending_sagas.is_none());
+            drop(tasks);
+        }
     }
 
     #[test]
