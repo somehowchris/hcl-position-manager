@@ -5394,7 +5394,6 @@ impl ErpcClient {
                 observed_blocks.insert(number, hash);
             }
         }
-        self.verify_header_canonical(header).await?;
         let parent_checked_floor = header.block_number.saturating_sub(1);
         let chain = header.chain;
         observed_blocks.remove(&header.block_number);
@@ -5402,10 +5401,11 @@ impl ErpcClient {
         if observed_blocks.len() > DEFAULT_CODE_BATCH_CONCURRENCY
             && self.is_json_rpc_batch_supported(chain)
         {
-            self.verify_observed_log_blocks(chain, &observed_blocks)
+            self.verify_observed_log_blocks(header, &observed_blocks)
                 .await?;
             return Ok(logs);
         }
+        self.verify_header_canonical(header).await?;
         let mut checks = stream::iter(observed_blocks)
             .map(|(number, hash)| async move {
                 let canonical = self
@@ -5430,46 +5430,59 @@ impl ErpcClient {
 
     async fn verify_observed_log_blocks(
         &self,
-        chain: Chain,
+        header: &SnapshotHeader,
         observed_blocks: &BTreeMap<u64, B256>,
     ) -> Result<(), RpcError> {
-        // Up to four arrays of 24 headers. Splits and fallback singles
-        // share the previous 24-request budget across all chunks.
-        const MAX_ARRAYS: usize = 4;
-        let budget = Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY);
-        let mut checks = stream::iter(observed_blocks.keys().copied())
-            .chunks(DEFAULT_CODE_BATCH_CONCURRENCY)
-            .map(|blocks| {
-                let budget = &budget;
-                async move {
-                    let results = self
-                        .fetch_header_batch_chunk(
+        let chain = header.chain;
+        // Keep one request slot for the live tip check until it completes.
+        let budget = Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY - 1);
+        let verify_tip = async {
+            let result = self.verify_header_canonical(header).await;
+            budget.add_permits(1);
+            result
+        };
+        let check = |blocks: Vec<u64>| {
+            let budget = &budget;
+            async move {
+                let results = self
+                    .fetch_header_batch_chunk(chain, &blocks, budget, CacheReadMode::SkipCacheRead)
+                    .await?;
+                for (number, canonical) in results {
+                    let Some(&hash) = observed_blocks.get(&number) else {
+                        return Err(RpcError::BlockContextMismatch {
                             chain,
-                            &blocks,
-                            budget,
-                            CacheReadMode::SkipCacheRead,
-                        )
-                        .await?;
-                    for (number, canonical) in results {
-                        let Some(&hash) = observed_blocks.get(&number) else {
-                            return Err(RpcError::BlockContextMismatch {
-                                chain,
-                                block: number,
-                                detail: "unexpected log block",
-                            });
-                        };
-                        if canonical.block_hash != hash {
-                            return Err(RpcError::ReorgDetected {
-                                chain,
-                                expected: canonical.block_hash,
-                                observed: hash,
-                            });
-                        }
+                            block: number,
+                            detail: "unexpected log block",
+                        });
+                    };
+                    if canonical.block_hash != hash {
+                        return Err(RpcError::ReorgDetected {
+                            chain,
+                            expected: canonical.block_hash,
+                            observed: hash,
+                        });
                     }
-                    Ok(())
                 }
-            })
-            .buffer_unordered(MAX_ARRAYS);
+                Ok(())
+            }
+        };
+
+        // Probe array support with the first chunk alongside the post-scan
+        // tip check. Preserve tip error precedence and cache invalidation
+        // even if the historical read fails before the tip arrives.
+        let mut heights = observed_blocks.keys().copied();
+        let first = heights
+            .by_ref()
+            .take(DEFAULT_CODE_BATCH_CONCURRENCY)
+            .collect();
+        let probe = async { Ok::<_, RpcError>(check(first).await) };
+        let ((), result) = tokio::try_join!(verify_tip, probe)?;
+        result?;
+
+        let mut checks = stream::iter(heights)
+            .chunks(DEFAULT_CODE_BATCH_CONCURRENCY)
+            .map(check)
+            .buffer_unordered(4);
         while let Some(result) = checks.next().await {
             result?;
         }

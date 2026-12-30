@@ -5347,7 +5347,17 @@ async fn checked_logs_batch_only_older_heights_and_recover_live_after_disconnect
         .unwrap();
     assert_eq!(recovered, logs);
     assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+    // Log query, live tip, one rejected array and 49 live singles.
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 52);
     assert!(!client.is_json_rpc_batch_supported(chain));
+
+    state.reset_counters();
+    let repeated = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(repeated, logs);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 51);
 }
 
 #[tokio::test]
@@ -5371,6 +5381,44 @@ async fn checked_logs_keep_conflicting_hash_after_a_batch_limit_hint() {
         matches!(error, RpcError::ReorgDetected { expected, observed, .. }
         if expected == B256::repeat_byte(0xee) && [101,125].map(hash_for_block).contains(&observed))
     );
+}
+
+#[tokio::test]
+async fn checked_logs_prioritize_tip_mismatch_and_purge_even_when_the_probe_fails() {
+    let chain = Chain::Base;
+    let state = Arc::new(BatchFaultServerState {
+        checked_logs: Some(CheckedLogScript::MixedReorg),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let mut header = client
+        .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+        .await
+        .unwrap();
+    // The log's tip hash agrees, but the full live header check must still reject.
+    header.state_root = B256::ZERO;
+    let addr = numbered_address(73);
+    client
+        .get_code_pinned_assumed_canonical(&header, addr)
+        .await
+        .unwrap();
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 1);
+    let error = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RpcError::ReorgDetected { expected, observed, .. }
+        if expected == header.block_hash && observed == header.block_hash)
+    );
+    client
+        .get_code_pinned_assumed_canonical(&header, addr)
+        .await
+        .unwrap();
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
