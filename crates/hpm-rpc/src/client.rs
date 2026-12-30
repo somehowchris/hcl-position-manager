@@ -5613,6 +5613,16 @@ impl ErpcClient {
 
         if let Err(err) = send_res {
             let detail = err.to_string();
+            if let Some(http) = err
+                .as_transport_err()
+                .and_then(|transport| transport.as_http_error())
+                && http.status == 413
+                && http.body.trim().eq_ignore_ascii_case("batch too large")
+            {
+                return LogUnitOutcome::BatchTooLarge {
+                    windows: unit.windows,
+                };
+            }
             return classify_log_batch_send_error(chain, unit.windows, detail);
         }
 
@@ -5652,6 +5662,11 @@ impl ErpcClient {
             LogUnitOutcome::BatchPayloadLimit { windows } => {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 scheduler.on_batch_payload_limit(windows);
+                Ok(0)
+            }
+            LogUnitOutcome::BatchTooLarge { windows } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                scheduler.on_batch_too_large(windows);
                 Ok(0)
             }
             LogUnitOutcome::BatchRateLimited { windows, detail } => {
@@ -6129,6 +6144,9 @@ enum LogUnitOutcome {
         windows: Vec<BlockWindow>,
     },
     BatchPayloadLimit {
+        windows: Vec<BlockWindow>,
+    },
+    BatchTooLarge {
         windows: Vec<BlockWindow>,
     },
     BatchRateLimited {
