@@ -34,6 +34,7 @@ use super::codec::{
     holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key, pending_key,
     reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
+use super::recover::FinalityChecks;
 use super::tables::{
     ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARK_BLOCK_KEY_LEN, EARMARKS,
     IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
@@ -81,6 +82,7 @@ pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 pub struct StateStore {
     db: Database,
     earmark_types_checked: AtomicBool,
+    pub(super) finality_checks: FinalityChecks,
 }
 
 impl StateStore {
@@ -106,6 +108,7 @@ impl StateStore {
         let store = Self {
             db,
             earmark_types_checked: AtomicBool::new(false),
+            finality_checks: FinalityChecks::default(),
         };
         let fast_open_ready = store.read(|txn| {
             let existing_tables: BTreeSet<String> = txn
@@ -700,7 +703,11 @@ impl StateStore {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::Immediate)?;
         let value = f(&txn)?;
+        // Invalidate prior scans at the only commit gate. Neither operation
+        // takes the reader cache lock, even when a scan is in progress.
+        let generation = self.finality_checks.begin_commit();
         txn.commit()?;
+        self.finality_checks.finish_commit(generation);
         Ok(value)
     }
 
