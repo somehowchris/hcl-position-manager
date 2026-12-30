@@ -394,18 +394,17 @@ pub async fn post_plan(
                     CompileMode::Check,
                 )
             });
-            // Reuse cached `Arc<CompiledProgram>` ONLY when Stage-1 emitted zero diagnostics
-            // (zero errors AND zero warnings), preserving full warning fidelity in
-            // `PlanAndRouteRequest.initial_diagnostics` without cloning `Diagnostic` values.
             let cached = cache_key
                 .as_ref()
                 .and_then(|key| state.get_cached_compile(key));
             let vacant_key = cache_key.filter(|_| cached.is_none());
             let (program, input_bindings, initial_diagnostics) = if let Some(cached) = &cached
-                && !cached.has_diagnostics
                 && let Some(prog) = cached.plan_program()
             {
-                (prog, req.input_bindings, Vec::new())
+                // Successful compilation stores the same canonical warnings and notes in
+                // the program and the outcome. Give each plan its own copy for the planner.
+                let diagnostics = Vec::from(prog.diagnostics.diagnostics.as_slice());
+                (prog, req.input_bindings, diagnostics)
             } else {
                 let (outcome, input_bindings) = if req.input_bindings.is_empty() {
                     let outcome = compile_str(
@@ -6518,6 +6517,51 @@ withdraw "w{i}" {{
         .await;
         assert_eq!(spath, StatusCode::OK);
         assert_eq!(state.compile_cache_stats().0, 5);
+    }
+
+    #[tokio::test]
+    async fn plan_replays_each_cached_warning_without_promoting_the_program_to_simulation() {
+        let token = "unit-plan-warnings-token-0123456789abcdef0123456789abcdef";
+        let session_key = AuthenticatedSession::from_token(token).session_key;
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let source = format!(
+            "{TEST_WARNING_UNBOUND_INPUT_HCL}\ninput \"another_amount\" {{\n  type = \"uint256\"\n}}\n"
+        );
+        let compiled: CompileResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/compile",
+            serde_json::json!({"source": source}),
+        )
+        .await;
+        assert_eq!(compiled.diagnostics.warning_count, 2);
+        let key = state.compile_cache_key(
+            &session_key,
+            "strategy.hcl",
+            &source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        let cached = state.get_cached_compile(&key).expect("cached compile");
+        let program = cached.plan_program().expect("retained program");
+        assert_eq!(
+            DiagnosticEnvelopeDto::from_domain(&program.diagnostics, Some(&source)),
+            compiled.diagnostics
+        );
+        for sender in [Address::repeat_byte(0x11), Address::repeat_byte(0x22)] {
+            let plan: PlanApiResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/plan",
+                serde_json::json!({"source": source, "sender": sender.to_checksum(None)}),
+            )
+            .await;
+            assert_eq!(plan.diagnostics, compiled.diagnostics);
+            let saved = state.get_plan(&session_key, &plan.plan_id).expect("plan");
+            assert_eq!(saved.sender, sender);
+            assert!(saved.program.is_none());
+        }
     }
 
     #[tokio::test]
