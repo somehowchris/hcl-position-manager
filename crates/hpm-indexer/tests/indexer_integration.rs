@@ -3028,7 +3028,7 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     req.extra_tokens = vec![usdc];
     req.pricing = pricing;
 
-    let report = reconstruct_wallet_history(&client, &registry, &store, &req)
+    let mut report = reconstruct_wallet_history(&client, &registry, &store, &req)
         .await
         .unwrap();
 
@@ -3112,6 +3112,16 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     assert_eq!(strict_inputs.get(1).unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(2).unwrap().onchain_mark_base, None);
     assert_eq!(strict_inputs.get(3).unwrap().onchain_mark_base, None);
+    assert_eq!(
+        report.performance_summary(0),
+        build_historical_analytics_export(
+            wallet,
+            base_asset,
+            CostBasisMethod::Fifo,
+            &strict_inputs
+        )
+        .map(|export| export.summary)
+    );
 
     // 2. Policy max_stale_blocks = 10 accepts cp1 (age 5), while STILL refusing unavailable cp2 & unpriced cp3!
     let relaxed_inputs = report.to_accounting_checkpoints(10);
@@ -3130,12 +3140,100 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
         &relaxed_inputs,
     )
     .unwrap();
+    assert_eq!(report.performance_summary(10).as_ref(), Ok(&export.summary));
     assert!(export.series.len() >= 4);
+    assert!(export.series.iter().any(|row| row.position_id.is_some()));
     let csv = export_historical_csv(&export);
     assert!(csv.contains("timestamp_utc,chain_id,block_number"));
     assert!(csv.contains("unavailable"));
     let json_str = export_historical_json(&export).unwrap();
     assert!(json_str.contains("\"schema_version\""));
+
+    // Keep the priced deposit and the unavailable intermediate checkpoint from the
+    // loopback run. Close with a priced NAV and two layers sharing a protocol/contract.
+    let mut stale_layer = cp0.balances.first().expect("opening asset").clone();
+    let mut unknown_layer = stale_layer.clone();
+    stale_layer.value_base = Known::Stale {
+        value: U256::MAX,
+        observed_at: UnixMs(1_720_005_000_000),
+        older_than_blocks: 5,
+    };
+    unknown_layer.value_base = Known::Unknown(UnknownReason::MissingOraclePrice);
+    let closing = report.checkpoints.last_mut().expect("closing checkpoint");
+    closing.balances = vec![stale_layer, unknown_layer];
+    closing.total_mark_base = Known::Known(U256::from(1_700_000_000u64));
+
+    for limit in [4, 5] {
+        let inputs = report.to_accounting_checkpoints(limit);
+        let layers = &inputs.last().expect("closing input").position_layers;
+        assert_eq!(layers.len(), 2);
+        let first = layers.first().expect("stale layer");
+        let last = layers.last().expect("unknown layer");
+        assert_ne!(first.position_id, last.position_id);
+        assert_eq!(first.onchain_mark_base, (limit == 5).then_some(U256::MAX));
+        assert_eq!(last.onchain_mark_base, None);
+        let full = build_historical_analytics_export(
+            report.owner,
+            report.base_currency,
+            CostBasisMethod::Fifo,
+            &inputs,
+        )
+        .unwrap();
+        assert!(full.summary.total_pnl_base_raw.is_some());
+        assert_eq!(report.performance_summary(limit), Ok(full.summary));
+    }
+
+    // A huge *portfolio* mark must still fail, even if later NAVs recover.
+    report
+        .checkpoints
+        .get_mut(1)
+        .expect("deposit checkpoint")
+        .total_mark_base = Known::Known(U256::MAX);
+    let error = build_historical_analytics_export(
+        report.owner,
+        report.base_currency,
+        CostBasisMethod::Fifo,
+        &report.to_accounting_checkpoints(5),
+    )
+    .unwrap_err();
+    assert!(matches!(error, hpm_accounting::AccountingError::Math(_)));
+    assert_eq!(report.performance_summary(5), Err(error));
+
+    // Under the strict policy the intermediate NAV is stale, so a priced
+    // withdrawal breaks TWR without overflowing any checkpoint calculation.
+    // Only the final P&L (closing NAV - opening NAV + withdrawal) can overflow.
+    let mut history = report_cached;
+    let withdrawal = history
+        .checkpoints
+        .get_mut(1)
+        .and_then(|cp| cp.external_cashflows.first_mut())
+        .expect("intermediate transfer");
+    withdrawal.direction = CashflowDirection::Outflow;
+    withdrawal.amount_base = Known::Known(U256::MAX);
+    let mut closing_pnl = |nav: u64| {
+        history
+            .checkpoints
+            .last_mut()
+            .expect("closing checkpoint")
+            .total_mark_base = Known::Known(U256::from(nav));
+        let full = build_historical_analytics_export(
+            history.owner,
+            history.base_currency,
+            CostBasisMethod::Fifo,
+            &history.to_accounting_checkpoints(0),
+        )
+        .map(|export| export.summary);
+        let summary = history.performance_summary(0);
+        assert_eq!(summary, full);
+        summary.map(|s| s.total_pnl_base_raw)
+    };
+    assert_eq!(closing_pnl(1_000_000_000), Ok(Some(U256::MAX.to_string())));
+    assert_eq!(
+        closing_pnl(1_000_000_001),
+        Err(hpm_accounting::AccountingError::Math(
+            hpm_kernel::KernelMathError::Overflow
+        ))
+    );
 }
 
 // ============================================================================

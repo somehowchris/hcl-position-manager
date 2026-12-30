@@ -1107,6 +1107,271 @@ fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput
     ]
 }
 
+// Exercise both formatters that the terminal path skips. A failure building
+// the full bundle must be compared with the summary just like an arithmetic error.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the Result is the actual export outcome under test, a mismatch must fail the test"
+)]
+fn compare_historical_outputs(
+    checkpoints: &[HistoricalCheckpointInput],
+) -> Result<hpm_domain::HistoricalAnalyticsExport, AccountingError> {
+    let full = build_historical_analytics_export(
+        OWNER,
+        AssetId::native(Chain::Base),
+        CostBasisMethod::Fifo,
+        checkpoints,
+    )
+    .and_then(|export| {
+        let csv = export_historical_csv(&export);
+        assert_eq!(
+            csv.lines().count(),
+            export.series.len() + 1,
+            "expected a header and one CSV line per fixture row"
+        );
+        let json = export_historical_json(&export)?;
+        assert_eq!(
+            json,
+            serde_json::to_string_pretty(&export).expect("canonical JSON"),
+            "formatted JSON differs from the complete export"
+        );
+        Ok(export)
+    });
+    let summary = hpm_accounting::build_historical_performance_summary(checkpoints);
+    assert_eq!(
+        summary.as_ref(),
+        full.as_ref().map(|export| &export.summary),
+        "terminal and formatted results differ for {checkpoints:?}"
+    );
+    full
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn historical_summary_matches_mixed_layers(
+        samples in vec_of((1_000u64..2_000, -100i128..100, any::<bool>(), 0u8..5, 0u8..5), 3..9),
+    ) {
+        let price = |tag| match tag {
+            0 => None,
+            1 => Some(U256::ZERO),
+            2 => Some(U256::ONE),
+            3 => Some(U256::from(u128::MAX)),
+            _ => Some(U256::MAX),
+        };
+        let mut layer = build_acct003_checkpoints(0, 86_400)
+            .into_iter().flat_map(|cp| cp.position_layers).next().expect("fixture layer");
+        let mut checkpoints = Vec::new();
+        for (day, (nav, flow, use_swap, mark, unwind)) in (1u64..).zip(samples) {
+            let mut cp = make_mwr_cp(day * 86_400, day, None, SignedU256::from_i128(flow));
+            if use_swap {
+                cp.swap_realizable_base = Some(U256::from(nav));
+            } else {
+                cp.onchain_mark_base = Some(U256::from(nav));
+            }
+            layer.onchain_mark_base = price(mark);
+            layer.swap_realizable_base = price(unwind);
+            cp.position_layers.push(layer.clone());
+            checkpoints.push(cp);
+        }
+        let full = compare_historical_outputs(&checkpoints).expect("bounded portfolio returns");
+        assert!(full.summary.cumulative_twr_bps.is_some(), "complete portfolio marks");
+
+        // The same layered window must also fail identically on an overflowing withdrawal.
+        let last = checkpoints.last_mut().expect("at least three checkpoints");
+        last.external_cashflow_base = SignedU256::negative(U256::MAX);
+        let error = compare_historical_outputs(&checkpoints).expect_err("withdrawal plus NAV exceeds U256");
+        assert_eq!(error, AccountingError::Math(KernelMathError::Overflow));
+    }
+}
+
+#[test]
+fn historical_summary_matches_export_including_intermediate_errors() {
+    let checkpoints = build_acct003_checkpoints(1_767_225_600, 86_400);
+    assert!(
+        compare_historical_outputs(&checkpoints).is_ok(),
+        "priced layers and withdrawals"
+    );
+    assert_eq!(
+        compare_historical_outputs(&[]),
+        Err(AccountingError::EmptySeries)
+    );
+
+    let cp = |ts, nav| make_mwr_cp(ts, ts, nav, SignedU256::ZERO);
+    let start = cp(1, Some(U256::ONE));
+    let spike = cp(2, Some(U256::from(u64::MAX)));
+    let recovered = cp(3, Some(U256::ONE));
+    // The final return would fit, but the prefix return at t=2 does not fit i64.
+    assert_eq!(
+        compare_historical_outputs(&[start.clone(), spike.clone(), recovered]),
+        Err(AccountingError::Math(KernelMathError::Overflow))
+    );
+    assert_eq!(
+        compare_historical_outputs(&[start.clone(), spike, start.clone()]),
+        Err(AccountingError::NonMonotonicTimestamp {
+            previous: 2,
+            current: 1
+        })
+    );
+    let unpriced = make_mwr_cp(2, 2, None, SignedU256::positive(U256::ONE));
+    let summary = compare_historical_outputs(&[start, unpriced])
+        .expect("missing closing mark is allowed")
+        .summary;
+    assert_eq!(summary.total_pnl_base_raw, None);
+    assert_eq!(summary.cumulative_twr_bps, None);
+    assert_eq!(summary.cumulative_mwr_bps, None);
+
+    // An unpriced deposit breaks TWR, but net cashflows must still be checked.
+    let mut sparse = vec![
+        cp(1, Some(U256::ONE)),
+        make_mwr_cp(2, 2, None, SignedU256::positive(U256::MAX)),
+        make_mwr_cp(3, 3, None, SignedU256::positive(U256::ONE)),
+    ];
+    assert_eq!(
+        compare_historical_outputs(&sparse),
+        Err(AccountingError::Math(KernelMathError::Overflow))
+    );
+    sparse.push(cp(2, None));
+    assert_eq!(
+        compare_historical_outputs(&sparse),
+        Err(AccountingError::NonMonotonicTimestamp {
+            previous: 3,
+            current: 2
+        })
+    );
+}
+
+#[test]
+fn historical_summary_and_export_keep_the_last_of_tied_checkpoints() {
+    let opening = make_mwr_cp(0, 1, Some(U256::from(100)), SignedU256::ZERO);
+    let mut earlier = make_mwr_cp(86_400, 2, Some(U256::from(90)), SignedU256::ZERO);
+    let mut closing = make_mwr_cp(86_400, 3, Some(U256::from(120)), SignedU256::ZERO);
+    let mut layer = build_acct003_checkpoints(0, 86_400)
+        .into_iter()
+        .flat_map(|cp| cp.position_layers)
+        .next()
+        .expect("fixture layer");
+    layer.protocol = String::from("Vault, \"β\"");
+    earlier.position_layers.push(layer.clone());
+    closing.position_layers.push(layer);
+
+    // Sorting moves both portfolio rows ahead of the tied positions. Only
+    // the last portfolio row in input order receives the window MWR.
+    let full = compare_historical_outputs(&[opening, earlier, closing]).expect("tied rows");
+    let mwr = full.summary.cumulative_mwr_bps.expect("priced endpoints");
+    assert_eq!(full.summary.cumulative_twr_bps, Some(2_000));
+    let order: Vec<_> = full
+        .series
+        .iter()
+        .map(|r| {
+            (
+                r.block_number,
+                r.position_id.is_some(),
+                r.cumulative_mwr_bps,
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (1, false, None),
+            (2, false, None),
+            (3, false, Some(mwr)),
+            (2, true, None),
+            (3, true, None),
+        ]
+    );
+    assert_eq!(
+        export_historical_csv(&full)
+            .matches("\"Vault, \"\"β\"\"\"")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn historical_summary_checks_zero_and_extreme_marks_across_a_gap() {
+    let cp = |ts, nav| make_mwr_cp(ts, ts, nav, SignedU256::ZERO);
+    let mut gap = cp(2, None);
+    gap.completeness = ValuationCompleteness::Unavailable;
+
+    for (start, end, twr, drawdown, [opening_gap, closing_gap]) in [
+        (U256::ZERO, U256::MAX, None, 0, [0, 10_000]),
+        (U256::MAX, U256::ZERO, Some(-10_000), 10_000, [10_000, 0]),
+        (U256::MAX, U256::MAX, Some(0), 0, [0, 0]),
+    ] {
+        let mut first = cp(1, Some(start));
+        let mut last = cp(3, Some(end));
+        first.swap_realizable_base = Some(end);
+        last.swap_realizable_base = Some(start);
+        let full = compare_historical_outputs(&[first, gap.clone(), last])
+            .expect("zero and extreme marks are valid");
+        assert_eq!(full.summary.cumulative_twr_bps, twr);
+        assert_eq!(full.summary.max_drawdown_bps, drawdown);
+        assert_eq!(
+            full.series
+                .iter()
+                .map(|row| row.inefficiency_gap_bps)
+                .collect::<Vec<_>>(),
+            [Some(opening_gap), None, Some(closing_gap)]
+        );
+    }
+
+    // The gap cannot hide the overflow at the next priced point, even if
+    // the final NAV would imply a flat return.
+    let spike = [
+        cp(1, Some(U256::ONE)),
+        gap,
+        cp(3, Some(U256::MAX)),
+        cp(4, Some(U256::ONE)),
+    ];
+    assert_eq!(
+        compare_historical_outputs(&spike),
+        Err(AccountingError::Math(KernelMathError::Overflow))
+    );
+}
+
+#[test]
+fn historical_summary_tracks_each_sparse_prefix() {
+    // Without a flow a missing price leaves the last linked return intact.
+    // With a flow it invalidates that return even after prices recover.
+    let mut window = Vec::new();
+    for (time, mark, swap, deposit, twr, pnl) in [
+        (1, Some(100u64), Some(90u64), 0u64, None, Some("0")),
+        (2, None, Some(80), 0, Some(-2000), Some("-20")),
+        (2, None, None, 0, Some(-2000), None),
+        (3, Some(100), None, 0, Some(0), Some("0")),
+        (4, None, None, 25, None, None),
+        (5, Some(125), None, 0, None, Some("0")),
+    ] {
+        let mut cp = make_mwr_cp(
+            time,
+            time,
+            mark.map(U256::from),
+            SignedU256::positive(U256::from(deposit)),
+        );
+        cp.swap_realizable_base = swap.map(U256::from);
+        if mark.is_none() {
+            cp.completeness = if swap.is_some() {
+                ValuationCompleteness::Partial
+            } else {
+                ValuationCompleteness::Unavailable
+            };
+        }
+        window.push(cp);
+        let full = compare_historical_outputs(&window).expect("sparse export");
+        assert_eq!((full.from_unix_secs, full.to_unix_secs), (1, time));
+        let summary = full.summary;
+        assert_eq!(summary.cumulative_twr_bps, twr);
+        assert_eq!(summary.total_pnl_base_raw.as_deref(), pnl);
+        assert_eq!(summary.max_drawdown_bps, if time == 1 { 0 } else { 2000 });
+        let terminal = full.series.last().expect("terminal portfolio row");
+        assert_eq!(terminal.cumulative_twr_bps, twr);
+        assert_eq!(terminal.cumulative_mwr_bps, summary.cumulative_mwr_bps);
+    }
+}
+
 #[test]
 fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
@@ -1881,6 +2146,10 @@ fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
         exp_open.summary.total_pnl_base_raw, None,
         "missing opening NAV MUST NOT fabricate +500 gain P&L"
     );
+    assert_eq!(
+        hpm_accounting::build_historical_performance_summary(&missing_open),
+        Ok(exp_open.summary)
+    );
 
     // Missing closing NAV -> end_nav_base_raw and total_pnl_base_raw MUST be None (never -500!).
     let missing_close = vec![
@@ -1925,6 +2194,10 @@ fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
     assert_eq!(
         exp_close.summary.total_pnl_base_raw, None,
         "missing closing NAV MUST NOT fabricate -500 loss P&L"
+    );
+    assert_eq!(
+        hpm_accounting::build_historical_performance_summary(&missing_close),
+        Ok(exp_close.summary)
     );
 }
 

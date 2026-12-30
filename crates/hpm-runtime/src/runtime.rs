@@ -531,6 +531,62 @@ pub struct AnalyzeWalletHistoryRequest {
     pub max_stale_blocks: Option<u64>,
 }
 
+/// Reconstructed history and reconciled lots before choosing the form of the analytics.
+#[derive(Clone, Debug)]
+pub struct WalletHistoryAnalysis {
+    /// Current-snapshot position discovery report.
+    pub discovery: WalletDiscoveryReport,
+    /// Chronological checkpoints and external cashflows.
+    pub history: WalletHistoryReport,
+    /// Opening lots, acquisitions and disposals.
+    pub lot_ledger: LotLedger,
+    /// Unpriced holdings, unpriced cashflows and lot reconciliation failures.
+    pub lot_accounting_warnings: Vec<String>,
+    max_stale_blocks: u64,
+}
+
+impl WalletHistoryAnalysis {
+    /// Computes window performance without materializing detail rows or serialization buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Accounting`] on invalid checkpoints or arithmetic failure.
+    pub fn performance_summary(
+        &self,
+    ) -> Result<hpm_domain::HistoricalPerformanceSummary, RuntimeError> {
+        Ok(self.history.performance_summary(self.max_stale_blocks)?)
+    }
+
+    /// Builds all historical rows and both reconciliation formats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Accounting`] on invalid checkpoints or arithmetic failure.
+    pub fn into_bundle(self) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        let checkpoints = self
+            .history
+            .to_accounting_checkpoints(self.max_stale_blocks);
+        let export = build_historical_analytics_export(
+            self.history.owner,
+            self.history.base_currency,
+            self.lot_ledger.method(),
+            &checkpoints,
+        )?;
+        let csv = export_historical_csv(&export);
+        let json = export_historical_json(&export)?;
+
+        Ok(WalletAnalyticsBundle {
+            discovery: self.discovery,
+            history: self.history,
+            lot_ledger: self.lot_ledger,
+            lot_accounting_warnings: self.lot_accounting_warnings,
+            export,
+            csv,
+            json,
+        })
+    }
+}
+
 /// Complete generalized arbitrary-wallet historical analytics bundle emitted by
 /// [`HpmRuntime::analyze_wallet_history`].
 #[derive(Clone, Debug)]
@@ -1775,6 +1831,20 @@ impl HpmRuntime {
         &self,
         req: &AnalyzeWalletHistoryRequest,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        self.prepare_wallet_history(req).await?.into_bundle()
+    }
+
+    /// Reconstructs the wallet and reconciles lots once. Call
+    /// [`WalletHistoryAnalysis::performance_summary`] for display or
+    /// [`WalletHistoryAnalysis::into_bundle`] for a complete export.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same request, RPC, indexer and lot errors as [`Self::analyze_wallet_history`].
+    pub async fn prepare_wallet_history(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+    ) -> Result<WalletHistoryAnalysis, RuntimeError> {
         if req.discovery.owner.is_zero() || req.history.owner.is_zero() {
             return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
                 "wallet owner address must be non-zero",
@@ -1806,8 +1876,7 @@ impl HpmRuntime {
             .await?;
 
         let max_stale_blocks = req.max_stale_blocks.unwrap_or(self.config.max_stale_blocks);
-        let accounting_checkpoints = history.to_accounting_checkpoints(max_stale_blocks);
-        if accounting_checkpoints.is_empty() {
+        if history.checkpoints.is_empty() {
             return Err(RuntimeError::EmptyHistoryCheckpoints);
         }
 
@@ -1816,23 +1885,12 @@ impl HpmRuntime {
             .unwrap_or(self.config.cost_basis_method);
         let (lot_ledger, lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, cost_basis_method, max_stale_blocks)?;
-        let export = build_historical_analytics_export(
-            req.history.owner,
-            req.history.base_currency,
-            cost_basis_method,
-            &accounting_checkpoints,
-        )?;
-        let csv = export_historical_csv(&export);
-        let json = export_historical_json(&export)?;
-
-        Ok(WalletAnalyticsBundle {
+        Ok(WalletHistoryAnalysis {
             discovery,
             history,
             lot_ledger,
             lot_accounting_warnings,
-            export,
-            csv,
-            json,
+            max_stale_blocks,
         })
     }
 

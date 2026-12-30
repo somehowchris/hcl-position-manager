@@ -816,12 +816,14 @@ fn cli_tty_passphrase_non_interactive_fails_closed_and_reader_strips_crlf() -> T
     Ok(())
 }
 
-/// What the mock RPC answers for `eth_getCode`, at every address.
+/// Loopback fixture responses for contract code, balances and logs.
 #[derive(Clone, Copy, Debug)]
 enum MockRpcCode {
     /// A non-empty stub (`0x6000`): every address looks deployed, but no code matches a canonical
     /// codehash.
     Stub,
+    /// Only the native balance changes. No token transfers or protocol holdings.
+    NativeOnly,
     /// No code anywhere (`0x`): `simulate`/`execute` fall back to the bundled offline-witness
     /// Multicall3, WETH9 and guard bytecode while keeping the RPC's header.
     Empty,
@@ -830,7 +832,7 @@ enum MockRpcCode {
 impl MockRpcCode {
     const fn hex(self) -> &'static str {
         match self {
-            Self::Stub => "0x6000",
+            Self::Stub | Self::NativeOnly => "0x6000",
             Self::Empty => "0x",
         }
     }
@@ -1059,12 +1061,16 @@ fn build_mock_rpc_response(
                 "uncles": []
             })
         }
+        "eth_getBalance" if matches!(code, MockRpcCode::NativeOnly) => {
+            Value::String(format!("{:#x}", native_checkpoint_balance(req)))
+        }
         "eth_getBalance" => {
             // 2.5 ETH balance in wei
             Value::String(String::from("0x22b1c8c1227a0000"))
         }
         "eth_getTransactionCount" => Value::String(String::from("0x0")),
         "eth_getCode" => Value::String(String::from(code.hex())),
+        "eth_getLogs" if matches!(code, MockRpcCode::NativeOnly) => Value::Array(Vec::new()),
         "eth_getLogs" => {
             // Return one synthetic ERC-20 Transfer into `synthetic_wallet` at `head_block - 10`
             let log_block = head_block.saturating_sub(10);
@@ -1089,23 +1095,7 @@ fn build_mock_rpc_response(
                 }
             ])
         }
-        "eth_call" => {
-            // Return 32-byte zero/value or empty Multicall3 output cleanly:
-            // For Multicall3.aggregate3 (selector 0x82ad56cb), return an ABI-encoded empty or
-            // zero-matched Result3[] array matching the input call count so Multicall3 decodes
-            // cleanly!
-            let call_data_hex = params
-                .and_then(|p| p.first())
-                .and_then(|obj| obj.get("data").or_else(|| obj.get("input")))
-                .and_then(Value::as_str)
-                .unwrap_or("0x");
-            let trimmed = call_data_hex.trim_start_matches("0x");
-            if trimmed.starts_with("82ad56cb") {
-                Value::String(encode_mock_multicall3_return(trimmed))
-            } else {
-                Value::String(format!("0x{:064x}", 1_000_000_000u64))
-            }
-        }
+        "eth_call" => Value::String(mock_eth_call(req, code)),
         _ => Value::Null,
     };
 
@@ -1116,41 +1106,61 @@ fn build_mock_rpc_response(
     })
 }
 
-/// Decodes the Call3[] count from a `Multicall3.aggregate3` calldata payload and encodes a valid
-/// `Result3[]` returning `succeeded=true, returnData=uint256(100_000_000)` (`$1.00` in 8-dec USD
-/// oracle units / `100 USDC` in 6-dec token units) for every subcall!
-fn encode_mock_multicall3_return(hex_without_prefix: &str) -> String {
-    let raw = hex::decode(hex_without_prefix).unwrap_or_default();
-    // Standard ABI layout: 4-byte selector + 32-byte offset (0x20) + 32-byte array length
-    let count: usize = raw
-        .get(36..68)
-        .map_or(0, |slice| {
-            let val = U256::from_be_slice(slice);
-            usize::try_from(val).unwrap_or(0)
-        })
-        .min(250);
+// The mock hashes are block number + 1. Starting at block 10,000 and stepping
+// one day (43,200 blocks), lose 25% on day one and overflow return bps on day two.
+fn native_checkpoint_balance(req: &Value) -> U256 {
+    match req
+        .pointer("/params/1/blockHash")
+        .and_then(Value::as_str)
+        .and_then(|hash| u64::from_str_radix(hash.trim_start_matches("0x"), 16).ok())
+    {
+        Some(10_001) => U256::from(4_000_000_000_000_000_000u64),
+        Some(53_201) => U256::from(3_000_000_000_000_000_000u64),
+        Some(96_401) => U256::MAX,
+        _ => U256::ZERO,
+    }
+}
 
-    // Encode `Result3[]` = (bool success, bytes returnData)[]:
-    // head: offset to array (0x20)
-    // array: length (count) + count offsets + count tuples
-    // Each tuple: bool(1) [32B] + bytes offset (0x40) [32B] + bytes len (32) [32B] + 32B word = 128 bytes
-    let mut out = Vec::with_capacity(64usize.saturating_add(count.saturating_mul(160)));
-    out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
-    out.extend_from_slice(&U256::from(count).to_be_bytes::<32>());
-    let tuple_size = 128usize;
-    let offsets_bytes = count.saturating_mul(32);
-    for idx in 0..count {
-        let rel_offset = offsets_bytes.saturating_add(idx.saturating_mul(tuple_size));
-        out.extend_from_slice(&U256::from(rel_offset).to_be_bytes::<32>());
-    }
-    let word_val = U256::from(100_000_000u64);
-    for _ in 0..count {
-        out.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>()); // success = true
-        out.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>()); // offset to bytes = 0x40
-        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>()); // bytes.len = 32
-        out.extend_from_slice(&word_val.to_be_bytes::<32>()); // 100_000_000
-    }
-    format!("0x{}", hex::encode(out))
+/// Standard fixtures return one constant word per subcall. For a native-only
+/// wallet, zero-fill multi-word protocol observations as well as token balances.
+fn mock_eth_call(req: &Value, mode: MockRpcCode) -> String {
+    use alloy_sol_types::SolCall as _;
+    use hpm_rpc::multicall::{MULTICALL3_ADDRESS, Result3, aggregate3Call, getEthBalanceCall};
+
+    let input = req
+        .pointer("/params/0/data")
+        .or_else(|| req.pointer("/params/0/input"))
+        .and_then(Value::as_str)
+        .unwrap_or("0x");
+    let raw = hex::decode(input.trim_start_matches("0x")).unwrap_or_default();
+    let Ok(batch) = aggregate3Call::abi_decode(&raw) else {
+        return format!("0x{:064x}", 1_000_000_000u64);
+    };
+    let native = matches!(mode, MockRpcCode::NativeOnly).then(|| native_checkpoint_balance(req));
+    let results = batch
+        .calls
+        .iter()
+        .map(|call| {
+            let data = match native {
+                Some(balance)
+                    if call.target == MULTICALL3_ADDRESS
+                        && call.callData.starts_with(&getEthBalanceCall::SELECTOR) =>
+                {
+                    balance.to_be_bytes::<32>().to_vec()
+                }
+                Some(_) => vec![0; 32 * 12],
+                None => U256::from(100_000_000u64).to_be_bytes::<32>().to_vec(),
+            };
+            Result3 {
+                success: true,
+                returnData: data.into(),
+            }
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "0x{}",
+        hex::encode(aggregate3Call::abi_encode_returns(&results))
+    )
 }
 
 async fn diff_with_mock_head(replacement_hash: Option<B256>) -> TestResult<Output> {
@@ -1411,6 +1421,257 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     );
 
     Ok(())
+}
+
+const ANALYZE_FORMATS: [&str; 4] = ["human", "compact", "json", "ndjson"];
+
+// Give each process an empty cache so the RPC/cache counts in its report are comparable.
+fn run_mock_analyze(
+    workdir: &Path,
+    wallet: Address,
+    port: u16,
+    cache: &str,
+    format: &str,
+    end: &str,
+    extra: &[&str],
+) -> TestResult<Output> {
+    let address = format!("{wallet:#x}");
+    let url = format!("http://127.0.0.1:{port}");
+    let mut args = vec![
+        "--data-dir",
+        cache,
+        "--format",
+        format,
+        "analyze",
+        "--address",
+        &address,
+        "--chain",
+        "base",
+        "--from",
+        "1760020000",
+        "--to",
+        end,
+        "--rpc-url",
+        &url,
+    ];
+    args.extend_from_slice(extra);
+    run_hpm(&args, workdir)
+}
+
+#[tokio::test]
+async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::Stub).await?;
+    let outputs = tokio::task::spawn_blocking(move || {
+        let run = |name: &str, format: &str, extra: &[&str]| -> TestResult<Output> {
+            let out =
+                run_mock_analyze(dir.path(), wallet, port, name, format, "1760200000", extra)?;
+            assert_exit(&out, 0, name)?;
+            Ok(out)
+        };
+        let json = run("json", "json", &[])?;
+        let ndjson = run("ndjson", "ndjson", &[])?;
+        for format in ANALYZE_FORMATS {
+            let forced = run(&format!("forced-{format}"), format, &["--json"])?;
+            let expected = if format == "ndjson" { &ndjson } else { &json };
+            ensure!(
+                forced.stdout == expected.stdout,
+                "--format {format} --json changed the machine output"
+            );
+        }
+        Ok::<_, String>((
+            run("full", "human", &["--reconcile-export", "history.csv"])?,
+            run("human", "human", &[])?,
+            run("compact", "compact", &[])?,
+            json,
+            ndjson,
+        ))
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))??;
+    let _ = shutdown.send(());
+    let (full, human, compact, json, ndjson) = outputs;
+
+    // Only the artifact section should disappear, including when lot warnings are present.
+    let full_text = stdout_str(&full);
+    let (prefix, artifacts) = full_text
+        .split_once("├─ RECONCILIATION ARTIFACTS")
+        .ok_or_else(|| String::from("missing full reconciliation section"))?;
+    ensure!(
+        prefix.contains("INCOMPLETE LOT ACCOUNTING"),
+        "fixture must exercise lot warnings"
+    );
+    let (_, footer) = artifacts
+        .rsplit_once('╰')
+        .ok_or_else(|| String::from("missing report footer"))?;
+    let expected = format!("{prefix}╰{footer}");
+    ensure_eq!(stdout_str(&human), expected);
+    ensure_eq!(stdout_str(&compact), expected);
+
+    let machine = parse_stdout_json(&json)?;
+    ensure_eq!(parse_stdout_json(&ndjson)?, machine);
+    ensure!(
+        stdout_str(&json).lines().count() > 1,
+        "expected pretty JSON"
+    );
+    ensure_eq!(stdout_str(&ndjson).lines().count(), 1);
+    let series = machine
+        .pointer("/analytics/series")
+        .and_then(Value::as_array)
+        .ok_or_else(|| String::from("missing analytics series"))?;
+    ensure!(
+        series
+            .iter()
+            .any(|row| row.get("position_id").is_some_and(Value::is_string)),
+        "machine output lost position detail"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_analyze_priced_summary_matches_reconciliation() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::NativeOnly).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        // Half-day checkpoints insert a real zero between 4 ETH and 3 ETH.
+        // Unlike a missing price, zero breaks the return link on recovery.
+        for (interval, rows, twr, display, drawdown) in [
+            ("daily", 2, Some(-2500), "−2500 bps", 2500),
+            ("blocks:21600", 3, None, "n/a", 10_000),
+        ] {
+            let run = |format: &str, extra: &[&str]| {
+                let mut flags = vec!["--base-currency", "ETH", "--interval", interval];
+                flags.extend_from_slice(extra);
+                let cache = format!("{format}-{rows}");
+                run_mock_analyze(
+                    dir.path(),
+                    wallet,
+                    port,
+                    &cache,
+                    format,
+                    "1760106400",
+                    &flags,
+                )
+            };
+            let path = format!("history-{rows}.json");
+            let human = run("human", &[])?;
+            let compact = run("compact", &["--reconcile-export", &path])?;
+            let expected = format!(
+                "│  Start NAV : {:<28} │ End NAV      : 3.00 ETH\n\
+                 │  Net Flow  : {:<28} │ Total PnL    : −1.00 ETH\n\
+                 │  Cum. TWR  : {display:<28} │ Cum. MWR     : −2500 bps · Max DD: {drawdown} bps",
+                "4.00 ETH", "0.000000 ETH"
+            );
+            for output in [&human, &compact] {
+                assert_exit(output, 0, interval)?;
+                let text = stdout_str(output);
+                ensure!(
+                    text.contains(&expected),
+                    "unexpected {interval} summary:\n{text}"
+                );
+            }
+            let raw = fs::read(dir.path().join(path)).map_err(|e| format!("read export: {e}"))?;
+            let export: hpm_domain::HistoricalAnalyticsExport =
+                serde_json::from_slice(&raw).map_err(|e| format!("parse export: {e}"))?;
+            ensure_eq!(export.series.len(), rows);
+            if rows == 3 {
+                ensure_eq!(
+                    export
+                        .series
+                        .get(1)
+                        .and_then(|row| row.onchain_mark_base_raw.as_deref()),
+                    Some("0")
+                );
+            }
+            ensure_eq!(
+                export.summary.total_pnl_base_raw.as_deref(),
+                Some("-1000000000000000000")
+            );
+            ensure_eq!(export.summary.cumulative_twr_bps, twr);
+            ensure_eq!(export.summary.cumulative_mwr_bps, Some(-2500));
+            ensure_eq!(export.summary.max_drawdown_bps, drawdown);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))?;
+    let _ = shutdown.send(());
+    result
+}
+
+#[tokio::test]
+async fn cli_analyze_failures_match_reconciliation() -> TestResult {
+    let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let wallet = Address::repeat_byte(0x11);
+    let (port, shutdown) =
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::NativeOnly).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let run = |name: &str, format: &str, end: &str, extra: &[&str]| {
+            let mut flags = vec!["--base-currency", "ETH"];
+            flags.extend_from_slice(extra);
+            run_mock_analyze(dir.path(), wallet, port, name, format, end, &flags)
+        };
+
+        let full = run(
+            "full",
+            "human",
+            "1760192800",
+            &["--reconcile-export", "failed.json"],
+        )?;
+        assert_exit(&full, 5, "reconciliation overflow")?;
+        ensure!(full.stdout.is_empty(), "overflow emitted a partial report");
+        let diagnostic = stderr_str(&full);
+        ensure!(
+            diagnostic.contains("accounting error: kernel math error: arithmetic overflow"),
+            "wrong failure: {diagnostic}"
+        );
+        for format in ANALYZE_FORMATS {
+            let output = run(&format!("overflow-{format}"), format, "1760192800", &[])?;
+            assert_exit(&output, 5, format)?;
+            ensure!(
+                output.stdout.is_empty(),
+                "{format} overflow emitted a partial report"
+            );
+            ensure_eq!(
+                stderr_str(&output).lines().last(),
+                diagnostic.lines().last()
+            );
+        }
+        ensure!(
+            !dir.path().join("failed.json").exists(),
+            "overflow wrote an export"
+        );
+
+        fs::create_dir(dir.path().join("blocked.csv"))
+            .map_err(|e| format!("block CSV path: {e}"))?;
+        for format in ANALYZE_FORMATS {
+            for (mode, flags) in [
+                ("plain", &["--reconcile-export", "blocked.csv"][..]),
+                (
+                    "forced",
+                    &["--reconcile-export", "blocked.csv", "--json"][..],
+                ),
+            ] {
+                let name = format!("blocked-{format}-{mode}");
+                let blocked = run(&name, format, "1760106400", flags)?;
+                assert_exit(&blocked, 7, &name)?;
+                ensure!(
+                    blocked.stdout.is_empty()
+                        && stderr_str(&blocked).contains("write reconcile CSV"),
+                    "{name} hid the CSV write failure or printed a success report"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("join analyze: {e}"))?;
+    let _ = shutdown.send(());
+    result
 }
 
 #[test]

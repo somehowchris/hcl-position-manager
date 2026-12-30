@@ -1178,6 +1178,12 @@ pub struct WalletHistoryReport {
     pub cached_timestamp_resolutions: usize,
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointDetail {
+    Portfolio,
+    Positions,
+}
+
 impl WalletHistoryReport {
     /// Converts this reconstructed historical series directly into [`HistoricalCheckpointInput`]
     /// rows consumable by [`hpm_accounting::build_historical_analytics_export`] (`SPEC-04 §4.3`).
@@ -1187,13 +1193,35 @@ impl WalletHistoryReport {
     ///   succeeds AND `completeness != ValuationCompleteness::Unavailable`.
     /// - Missing archive state or unpriced assets yield `None` (NEVER fabricating `0`!).
     #[must_use]
+    pub fn to_accounting_checkpoints(
+        &self,
+        max_stale_blocks: u64,
+    ) -> Vec<HistoricalCheckpointInput> {
+        self.accounting_checkpoints(max_stale_blocks, CheckpointDetail::Positions)
+    }
+
+    /// Computes window performance without constructing rows for validated layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and arithmetic errors as the full accounting export.
+    pub fn performance_summary(
+        &self,
+        max_stale_blocks: u64,
+    ) -> Result<hpm_domain::HistoricalPerformanceSummary, hpm_accounting::AccountingError> {
+        let checkpoints =
+            self.accounting_checkpoints(max_stale_blocks, CheckpointDetail::Portfolio);
+        hpm_accounting::build_historical_performance_summary(&checkpoints)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "maps all checkpoints, cashflows, completeness states, and unique per-NFT position layers"
     )]
-    pub fn to_accounting_checkpoints(
+    fn accounting_checkpoints(
         &self,
         max_stale_blocks: u64,
+        detail: CheckpointDetail,
     ) -> Vec<HistoricalCheckpointInput> {
         let mut out = Vec::with_capacity(self.checkpoints.len());
         let mut cumulative_principal = SignedU256::ZERO;
@@ -1244,9 +1272,22 @@ impl WalletHistoryReport {
                 cp.completeness
             };
 
-            let mut position_layers = Vec::with_capacity(cp.balances.len());
+            let layer_prices = |bal: &HistoricalBalanceEntry| {
+                let mark = bal.value_base.clone().accept_stale(max_stale_blocks).ok();
+                (mark, None)
+            };
+            // Only omit layers that pass the same checks as the export. On failure keep
+            // the whole checkpoint, including duplicate IDs, so the accounting engine
+            // reports errors in its usual timestamp, prefix and layer order.
+            let omit_layers = matches!(detail, CheckpointDetail::Portfolio)
+                && cp.balances.iter().all(|bal| {
+                    let (mark, realizable) = layer_prices(bal);
+                    HistoricalPositionCheckpoint::validate_layer(mark, realizable).is_ok()
+                });
+            let balances: &[HistoricalBalanceEntry] = if omit_layers { &[] } else { &cp.balances };
+            let mut position_layers = Vec::with_capacity(balances.len());
             let mut pos_id_counts: BTreeMap<(ProtocolId, Address), usize> = BTreeMap::new();
-            for bal in &cp.balances {
+            for bal in balances {
                 let occ = pos_id_counts
                     .entry((bal.protocol, bal.contract))
                     .and_modify(|c| *c = c.saturating_add(1))
@@ -1259,7 +1300,7 @@ impl WalletHistoryReport {
                 let Ok(pos_id) = PositionId::new(raw_id) else {
                     continue;
                 };
-                let layer_mark = bal.value_base.clone().accept_stale(max_stale_blocks).ok();
+                let (layer_mark, swap_realizable_base) = layer_prices(bal);
                 let layer_comp = match (&bal.quantity, &bal.value_base) {
                     (Known::Unavailable(_) | Known::Unknown(_) | Known::Unsupported(_), _)
                     | (_, Known::Unavailable(_)) => ValuationCompleteness::Unavailable,
@@ -1279,7 +1320,7 @@ impl WalletHistoryReport {
                     protocol: format!("{:?}", bal.protocol),
                     layer_depth: 0,
                     onchain_mark_base: layer_mark,
-                    swap_realizable_base: None,
+                    swap_realizable_base,
                     external_cashflow_base: SignedU256::ZERO,
                     principal_base: SignedU256::ZERO,
                     native_yield_base: SignedU256::ZERO,
