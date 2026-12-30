@@ -753,6 +753,67 @@ async fn dense_wave_disconnects_and_size_rejections_share_one_recovery_probe() {
     }
 }
 
+fn denser_late_blocks(reply: &mut Value) {
+    // After 216 verified slots, half the next wave still fits at 50.
+    // The remaining blocks fit at 16 but exceed the body cap at 50.
+    let height = reply
+        .pointer("/0/result/number")
+        .or_else(|| reply.pointer("/result/number"))
+        .and_then(Value::as_str)
+        .and_then(|s| super::parse_hex_u64(s).ok());
+    add_transactions(
+        reply,
+        if height.is_some_and(|n| n <= 295) {
+            700
+        } else {
+            300
+        },
+    );
+}
+
+#[tokio::test]
+async fn partial_wave_loss_probes_one_single_even_with_healthy_siblings() {
+    for drops in [0, 2] {
+        let mut config = fixture(denser_late_blocks);
+        if drops == 2 {
+            config.live.drop_when =
+                Some(|req, _| matches!(first_batch_height(req), Some(345 | 295)));
+        }
+        config.live.throttle_singles = usize::MAX.into();
+        let (client, state) = start(config).await.unwrap();
+        let result = client.verify_headers_canonical(&headers(512)).await;
+        assert!(
+            matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("429"))
+        );
+        assert_eq!(state.live.dropped.load(SeqCst), drops);
+        assert_eq!(counts(&state), (12, 9, 419));
+        assert_eq!(client.telemetry().canonical_checks, 416);
+    }
+}
+
+#[tokio::test]
+async fn sudden_density_increase_shrinks_future_arrays_and_checks_the_last_header() {
+    for stale in [false, true] {
+        let mut config = fixture(denser_late_blocks);
+        if stale {
+            config.mismatch_block = 100;
+        }
+        let (client, state) = start(config).await.unwrap();
+        let result = client.verify_headers_canonical(&headers(512)).await;
+        if stale {
+            assert!(
+                matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == hash_for_block(100))
+            );
+        } else {
+            result.unwrap();
+        }
+        // Nine original arrays, 100 affected slots as singles, then six small arrays.
+        assert_eq!(counts(&state), (115, 15, 612));
+        assert_eq!(client.telemetry().canonical_checks, 512);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+}
+
 /// Loopback timing control for the final barrier only. Alternate order to reduce warm-up bias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "wall-clock probe with injected per-POST latency"]

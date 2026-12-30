@@ -33,10 +33,11 @@ struct LiveBatch<'a> {
     http: reqwest::Client,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Single {
     Initial,
     RejectedBatch,
+    OversizedBody,
     Retry(TransientRetryKind),
 }
 
@@ -98,6 +99,7 @@ impl ErpcClient {
             // overwrite a reorg, null or hard error already observed in a sibling.
             let mut pending = Vec::new();
             let mut dropped = None;
+            let mut lost_array = false;
             while let Some((chunk, reply)) = replies.next().await {
                 let (failed, bytes) = reply?;
                 // Keep the probe size if its average header would push a full array
@@ -105,6 +107,7 @@ impl ErpcClient {
                 if chunk.len() == SINGLE_WINDOW && bytes > BODY_LIMIT * SINGLE_WINDOW / BATCH_SIZE {
                     batch_size = SINGLE_WINDOW;
                 }
+                lost_array |= failed.len() == chunk.len();
                 if failed.len() == chunk.len()
                     && failed.iter().all(|(_, mode)| {
                         matches!(mode, Single::Retry(TransientRetryKind::ImmediateFirstEof))
@@ -129,15 +132,18 @@ impl ErpcClient {
             } else {
                 1
             };
-            let rejected = pending
-                .iter()
-                .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
+            let has_mode = |mode| pending.iter().any(|(_, item)| *item == mode);
+            let rejected = has_mode(Single::RejectedBatch);
+            // After local overflow, keep subsequent arrays at the probe size.
+            // An overflow at that size still switches this schedule to singles.
+            if has_mode(Single::OversizedBody) {
+                batch_size = SINGLE_WINDOW;
+            }
             let recovering = !pending.is_empty();
             let mut pending = pending.into_iter();
-            // If nothing in this wave got through, confirm that singles work before
-            // filling the window. Size rejections and disconnects can coincide.
-            let probe_after_drop = dropped.is_some() && !replay_available;
-            if recovering && (probe_after_drop || pending.len() == wave.len()) {
+            // A healthy sibling does not prove that singles work. Probe the first
+            // unresolved slot before opening a full recovery window.
+            if recovering && (lost_array || pending.len() >= SINGLE_WINDOW) {
                 self.verify_live_singles(pending.next(), attempts).await?;
             }
             self.verify_live_singles(pending, attempts).await?;
@@ -257,7 +263,12 @@ impl LiveBatch<'_> {
             Ok((status, Some(body))) => (status, body),
             Ok((status, None)) if status.is_success() => {
                 tracing::debug!(%self.chain, BODY_LIMIT, "live header batch exceeds local body limit");
-                return Ok((singles(headers, Single::RejectedBatch), 0));
+                let mode = if headers.len() > SINGLE_WINDOW {
+                    Single::OversizedBody
+                } else {
+                    Single::RejectedBatch
+                };
+                return Ok((singles(headers, mode), 0));
             }
             Ok((status, None)) => (status, Vec::new()),
             Err(err) => {
