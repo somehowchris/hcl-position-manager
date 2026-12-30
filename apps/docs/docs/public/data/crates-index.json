@@ -596,8 +596,8 @@
         "consts": 64,
         "enums": 12,
         "functions": 54,
-        "structs": 67,
-        "traits": 0,
+        "structs": 79,
+        "traits": 2,
         "type_aliases": 1
       },
       "rustdoc_path": "/rustdoc/hpm_exex_indexer/index.html",
@@ -1123,25 +1123,25 @@
       ],
       "key_structs": [
         "AddressBytes",
+        "AddressBytesPodRkyv",
         "AeroV2SoA",
         "B256Bytes",
         "BalancerSoA",
         "BinPageStore",
         "BlockHeaderRecord",
-        "CarbonOrder",
-        "ClmmDelta",
-        "ClmmSoA",
-        "CurveCryptoSoA",
-        "CurveNgSoA",
-        "DiscreteBinSoA"
+        "Bytes16",
+        "Bytes2",
+        "Bytes4",
+        "Bytes8",
+        "CarbonOrder"
       ],
       "name": "hpm-pool-state",
       "public_api_counts": {
         "consts": 4,
         "enums": 19,
         "functions": 5,
-        "structs": 51,
-        "traits": 0,
+        "structs": 61,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_pool_state/index.html",
@@ -1559,6 +1559,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 6,
+  "first_party_pub_traits": 9,
   "schema_version": "1.0.0"
 }
