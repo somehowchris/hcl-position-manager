@@ -61,6 +61,12 @@ erpc:
       cpu: 500m
       memory: 512Mi
   # Swappable RPC upstream endpoints (override to point at self-hosted Reth / Base-Reth nodes)
+  # On a chain with three or more archives, upstreams with `maxAvailableRecentBlocks` do not serve eth_getLogs
+  # (the chart removes it): eRPC can pick one as a voter for an old range, reject it locally, and cancel the
+  # archive requests in flight. Log reads need two voters, so one archive can still go down.
+  # Optimism has only two archives here, so its recent-only upstream keeps voting: recent logs survive an archive
+  # outage, but old ranges often fail. A third archive fixes that. Arbitrum has no archive, so its logs older than
+  # 128 blocks cannot be read by block number.
   upstreams:
     mainnet:
       - id: drpc-eth-archive-1

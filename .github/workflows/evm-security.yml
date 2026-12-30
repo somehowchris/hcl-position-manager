@@ -290,6 +290,10 @@ jobs:
           )
           REQUIRED_FINALITIES = ("realtime", "unfinalized", "finalized", "unknown")
           VALID_FINALITIES = set(REQUIRED_FINALITIES)
+          KNOWN_FAILSAFE_KEYS = {"matchMethod", "matchFinality", "timeout", "retry", "hedge", "consensus", "circuitBreaker"}
+          # Other keys can change who votes or skip consensus (such as directiveDefaults.skipConsensus).
+          KNOWN_NETWORK_KEYS = {"architecture", "evm", "failsafe"}
+          KNOWN_UPSTREAM_EVM_KEYS = {"chainId", "statePollerInterval", "maxAvailableRecentBlocks", "getLogsMaxAllowedRange"}
 
           def is_strict_int(val):
               return isinstance(val, int) and not isinstance(val, bool)
@@ -448,10 +452,13 @@ jobs:
 
           def normalize_failsafes(raw, scope):
               if isinstance(raw, dict):
-                  return [raw]
+                  raw = [raw]
               assert isinstance(raw, list) and raw, f"{scope}: TM-20 failsafe must be a non-empty list or object"
               for idx, fs in enumerate(raw):
                   assert isinstance(fs, dict), f"{scope}: TM-20 failsafe[{idx}] must be an object, got {type(fs).__name__}"
+                  # Any other selector could make eRPC skip this rule while the checks below still count it.
+                  unknown = set(fs) - KNOWN_FAILSAFE_KEYS
+                  assert not unknown, f"{scope}: TM-20 failsafe[{idx}] has keys this check cannot interpret: {sorted(unknown)}"
               return raw
 
           def validate_failsafe_rules(scope, failsafes):
@@ -557,6 +564,77 @@ jobs:
                   return h1 == h2 and (ns1 is None or ns2 is None or ns1 == ns2)
               return False
 
+          # Chains without a spare archive beyond the log quorum. Their recent-only upstreams keep voting on
+          # eth_getLogs, so that recent reads survive an archive outage; old ranges are unreliable or fail.
+          FEW_ARCHIVE_CHAINS = {10, 42161, 31337}
+
+          def validate_log_voters(label, proj):
+              """Where a spare archive exists, archives alone vote on eth_getLogs: a recent-only voter
+              (maxAvailableRecentBlocks) rejects old ranges locally and makes eRPC cancel the archive requests in
+              flight. Elsewhere every upstream votes, so that recent reads survive the loss of an archive."""
+              pid = proj.get("id")
+              defaults = proj.get("upstreamDefaults") or {}
+              default_allowed = defaults.get("allowMethods") or []
+              assert set(defaults.get("evm") or {}) <= {"statePollerInterval"}, (
+                  f"{label} ({pid} upstreamDefaults): evm may only set statePollerInterval; "
+                  f"set block availability on each upstream, where this check reads it"
+              )
+              # Providers and provider endpoints (alchemy://...) add upstreams that this check cannot see.
+              assert not proj.get("providers"), f"{label} ({pid}): providers are not allowed; list each upstream"
+              for up in proj.get("upstreams") or []:
+                  assert urllib.parse.urlparse(up["endpoint"]).scheme in ("http", "https"), (
+                      f"{label} ({pid} upstream={up.get('id')}): endpoint must be an http(s) URL"
+                  )
+                  unknown = set(up["evm"]) - KNOWN_UPSTREAM_EVM_KEYS
+                  assert not unknown, (
+                      f"{label} ({pid} upstream={up.get('id')}): evm keys this check cannot interpret: "
+                      f"{sorted(unknown)}; use maxAvailableRecentBlocks for a recent-only upstream"
+                  )
+                  window = up["evm"].get("maxAvailableRecentBlocks", 0)
+                  assert type(window) is int and window >= 0, (
+                      f"{label} ({pid} upstream={up.get('id')}): maxAvailableRecentBlocks must be a whole number, "
+                      f"got {window!r}"
+                  )
+              for net in proj.get("networks") or []:
+                  nid = net["evm"]["chainId"]
+                  scope = f"{label} ({pid} chain={nid})"
+                  raw_fs = net.get("failsafe") or (proj.get("networkDefaults") or {}).get("failsafe")
+                  rules = normalize_failsafes(raw_fs, scope)
+                  # validate_erpc has already checked that the first match for every finality has consensus.
+                  thresholds = [
+                      next(
+                          fs["consensus"]["agreementThreshold"]
+                          for fs in rules
+                          if parse_match_method(fs.get("matchMethod"), scope)("eth_getLogs")
+                          and finality_matches(fs.get("matchFinality"), finality, scope)
+                      )
+                      for finality in REQUIRED_FINALITIES
+                  ]
+                  need = max(thresholds)
+                  voters = [
+                      up
+                      for up in proj.get("upstreams") or []
+                      if up["evm"]["chainId"] == nid and "eth_getLogs" in up.get("allowMethods", default_allowed)
+                  ]
+                  recent = [up.get("id") for up in voters if up["evm"].get("maxAvailableRecentBlocks")]
+                  archives = [up.get("id") for up in voters if not up["evm"].get("maxAvailableRecentBlocks")]
+                  assert len(voters) >= need, f"{scope}: only {len(voters)} upstreams serve eth_getLogs, need >= {need}"
+                  if nid in FEW_ARCHIVE_CHAINS:
+                      assert len(archives) <= need, (
+                          f"{scope}: archives {archives} now include a spare; remove the chain from FEW_ARCHIVE_CHAINS"
+                      )
+                      silent = [
+                          up.get("id")
+                          for up in proj.get("upstreams") or []
+                          if up["evm"]["chainId"] == nid and up not in voters
+                      ]
+                      assert not silent, f"{scope}: no spare archive, so {silent} must allow eth_getLogs"
+                      continue
+                  assert len(archives) > need, (
+                      f"{scope}: only {len(archives)} archive upstreams serve eth_getLogs, need > {need}"
+                  )
+                  assert not recent, f"{scope}: recent-only upstreams {recent} must not allow eth_getLogs"
+
           def validate_erpc(label, cfg, default_ns=None):
               assert isinstance(cfg, dict) and cfg.get("projects"), f"{label}: invalid erpc.yaml root"
               for proj in cfg["projects"]:
@@ -598,6 +676,9 @@ jobs:
                   assert isinstance(networks, list) and networks, f"{label} ({pid}): no networks configured"
 
                   net_defaults = proj.get("networkDefaults") or {}
+                  for scope, net in [("networkDefaults", net_defaults)] + [(f"networks[{i}]", n) for i, n in enumerate(networks)]:
+                      unknown = set(net) - KNOWN_NETWORK_KEYS
+                      assert not unknown, f"{label} ({pid} {scope}): TM-20 keys this check cannot interpret: {sorted(unknown)}"
                   net_defaults_fs = None
                   if "failsafe" in net_defaults and net_defaults["failsafe"] is not None:
                       net_defaults_fs = normalize_failsafes(
@@ -666,6 +747,10 @@ jobs:
           assert len(configs) == 4, f"Expected 4 eRPC configs, found {len(configs)}"
           for label, cfg, default_ns in configs:
               validate_erpc(label, cfg, default_ns)
+              # infra/erpc/erpc.yaml still lets its recent-only upstreams vote on eth_getLogs.
+              if label != "infra/erpc/erpc.yaml":
+                  for proj in cfg["projects"]:
+                      validate_log_voters(label, proj)
           PY
       - name: Validate Static Kubernetes Manifests via kubeconform
         if: hashFiles('infra/k8s/**/*.yaml', 'infra/k8s/**/*.yml') != ''

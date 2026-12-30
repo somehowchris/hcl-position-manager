@@ -168,6 +168,21 @@ data:
             evm:
               chainId: 1
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 20s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -197,6 +212,21 @@ data:
             evm:
               chainId: 8453
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -226,6 +256,21 @@ data:
             evm:
               chainId: 10
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -255,6 +300,21 @@ data:
             evm:
               chainId: 42161
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -318,6 +378,37 @@ data:
             type: evm
             endpoint: https://ethereum-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
+            allowMethods:
+              - "eth_blockNumber"
+              - "eth_call"
+              - "eth_chainId"
+              - "eth_createAccessList"
+              - "eth_estimateGas"
+              - "eth_feeHistory"
+              - "eth_gasPrice"
+              - "eth_getBalance"
+              - "eth_getBlockByHash"
+              - "eth_getBlockByNumber"
+              - "eth_getBlockReceipts"
+              - "eth_getCode"
+              - "eth_getProof"
+              - "eth_getStorageAt"
+              - "eth_getTransactionByHash"
+              - "eth_getTransactionCount"
+              - "eth_getTransactionReceipt"
+              - "eth_maxPriorityFeePerGas"
+              - "eth_sendRawTransaction"
+              - "net_version"
+              - "web3_clientVersion"
+            ignoreMethods:
+              - "*"
+              - "eth_sendTransaction"
+              - "eth_sign*"
+              - "personal_*"
+              - "debug_*"
+              - "admin_*"
+              - "anvil_*"
+              - "hardhat_*"
             evm:
               chainId: 1
               statePollerInterval: 6s
@@ -360,6 +451,37 @@ data:
             type: evm
             endpoint: https://base-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
+            allowMethods:
+              - "eth_blockNumber"
+              - "eth_call"
+              - "eth_chainId"
+              - "eth_createAccessList"
+              - "eth_estimateGas"
+              - "eth_feeHistory"
+              - "eth_gasPrice"
+              - "eth_getBalance"
+              - "eth_getBlockByHash"
+              - "eth_getBlockByNumber"
+              - "eth_getBlockReceipts"
+              - "eth_getCode"
+              - "eth_getProof"
+              - "eth_getStorageAt"
+              - "eth_getTransactionByHash"
+              - "eth_getTransactionCount"
+              - "eth_getTransactionReceipt"
+              - "eth_maxPriorityFeePerGas"
+              - "eth_sendRawTransaction"
+              - "net_version"
+              - "web3_clientVersion"
+            ignoreMethods:
+              - "*"
+              - "eth_sendTransaction"
+              - "eth_sign*"
+              - "personal_*"
+              - "debug_*"
+              - "admin_*"
+              - "anvil_*"
+              - "hardhat_*"
             evm:
               chainId: 8453
               maxAvailableRecentBlocks: 128
@@ -490,7 +612,7 @@ spec:
         helm.sh/chart: hpm-stack-1.0.0
         app.kubernetes.io/version: "1.0.0"
       annotations:
-        hpm.dev/erpc-config-sha256: "213575a2a02cf8e10b4f5e896954256246bf555956d199f3320557a4adbe1b85"
+        hpm.dev/erpc-config-sha256: "e507d73eb32096efee4ad577d6adc7e460337988d14f85d691db593213373090"
     spec:
       automountServiceAccountToken: false
       securityContext:

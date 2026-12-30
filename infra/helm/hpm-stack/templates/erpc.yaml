@@ -1,3 +1,38 @@
+{{- define "hpm-stack.erpcConfigMap" -}}
+{{- $allowMethods := list
+  "eth_blockNumber"
+  "eth_call"
+  "eth_chainId"
+  "eth_createAccessList"
+  "eth_estimateGas"
+  "eth_feeHistory"
+  "eth_gasPrice"
+  "eth_getBalance"
+  "eth_getBlockByHash"
+  "eth_getBlockByNumber"
+  "eth_getBlockReceipts"
+  "eth_getCode"
+  "eth_getLogs"
+  "eth_getProof"
+  "eth_getStorageAt"
+  "eth_getTransactionByHash"
+  "eth_getTransactionCount"
+  "eth_getTransactionReceipt"
+  "eth_maxPriorityFeePerGas"
+  "eth_sendRawTransaction"
+  "net_version"
+  "web3_clientVersion"
+-}}
+{{- $ignoreMethods := list
+  "*"
+  "eth_sendTransaction"
+  "eth_sign*"
+  "personal_*"
+  "debug_*"
+  "admin_*"
+  "anvil_*"
+  "hardhat_*"
+-}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -120,37 +155,13 @@ data:
           # Explicit read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
           # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer methods.
           allowMethods:
-            - "eth_blockNumber"
-            - "eth_call"
-            - "eth_chainId"
-            - "eth_createAccessList"
-            - "eth_estimateGas"
-            - "eth_feeHistory"
-            - "eth_gasPrice"
-            - "eth_getBalance"
-            - "eth_getBlockByHash"
-            - "eth_getBlockByNumber"
-            - "eth_getBlockReceipts"
-            - "eth_getCode"
-            - "eth_getLogs"
-            - "eth_getProof"
-            - "eth_getStorageAt"
-            - "eth_getTransactionByHash"
-            - "eth_getTransactionCount"
-            - "eth_getTransactionReceipt"
-            - "eth_maxPriorityFeePerGas"
-            - "eth_sendRawTransaction"
-            - "net_version"
-            - "web3_clientVersion"
+            {{- range $allowMethods }}
+            - {{ . | quote }}
+            {{- end }}
           ignoreMethods:
-            - "*"
-            - "eth_sendTransaction"
-            - "eth_sign*"
-            - "personal_*"
-            - "debug_*"
-            - "admin_*"
-            - "anvil_*"
-            - "hardhat_*"
+            {{- range $ignoreMethods }}
+            - {{ . | quote }}
+            {{- end }}
           jsonRpc:
             supportsBatch: true
             batchMaxSize: 50
@@ -162,6 +173,21 @@ data:
             evm:
               chainId: 1
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 20s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -191,6 +217,21 @@ data:
             evm:
               chainId: 8453
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -220,6 +261,21 @@ data:
             evm:
               chainId: 10
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -249,6 +305,21 @@ data:
             evm:
               chainId: 42161
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -279,6 +350,17 @@ data:
             evm:
               chainId: {{ .Values.smoke.anvil.chainId }}
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 10s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -301,11 +383,14 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.mainnet "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 1
               statePollerInterval: 6s
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -317,10 +402,13 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.base "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 8453
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -332,10 +420,13 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.optimism "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 10
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -347,10 +438,13 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.arbitrum "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 42161
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -377,6 +471,8 @@ data:
               timeout:
                 duration: 10s
           {{- end }}
+{{- end -}}
+{{ include "hpm-stack.erpcConfigMap" . }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -395,7 +491,7 @@ spec:
       labels:
         {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 8 }}
       annotations:
-        hpm.dev/erpc-config-sha256: {{ .Values.erpc | toJson | sha256sum | quote }}
+        hpm.dev/erpc-config-sha256: {{ include "hpm-stack.erpcConfigMap" . | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       securityContext:
