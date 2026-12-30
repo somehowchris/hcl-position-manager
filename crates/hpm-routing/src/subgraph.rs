@@ -1887,6 +1887,13 @@ pub(crate) struct Stage1PrefixCache {
 }
 
 impl Stage1PrefixCache {
+    fn matches_query(&self, query: &PathQuery) -> bool {
+        self.src == query.src
+            && self.dst == query.dst
+            && self.max_hops == query.max_hops
+            && matches!(query.depth, DepthMode::Hydrated)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "builds immutable per-trade Stage-1 prefix cache atop GraphRoutingIndex across direct, backward-dst, src-out, and hop-2 scans"
@@ -2480,13 +2487,9 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         result.pools_scanned = result.pools_scanned.saturating_add(backward);
         return Ok(result);
     }
-    if prefix_cache.is_some_and(|cache| {
-        matches!(families, PathFamilies::Mixed)
-            && cache.src == query.src
-            && cache.dst == query.dst
-            && cache.max_hops == query.max_hops
-            && matches!(query.depth, DepthMode::Hydrated)
-    }) {
+    if matches!(families, PathFamilies::Mixed)
+        && prefix_cache.is_some_and(|cache| cache.matches_query(&query))
+    {
         return extract_candidate_subgraph_with_graph(
             view,
             None,
@@ -2672,12 +2675,7 @@ fn extract_candidate_subgraph_with_graph<'s>(
     let mut paths: SmallVec<[CandidatePath; MAX_CANDIDATE_PATHS]> = SmallVec::new();
     match families {
         PathFamilies::Mixed => {
-            if let Some(cache) = prefix_cache
-                && cache.src == src
-                && cache.dst == dst
-                && cache.max_hops == max_hops
-                && matches!(query.depth, DepthMode::Hydrated)
-            {
+            if let Some(cache) = prefix_cache.filter(|cache| cache.matches_query(&query)) {
                 enumerate_paths_with_prefix_cache(
                     view,
                     eligible,

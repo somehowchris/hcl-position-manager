@@ -366,7 +366,7 @@ const useStrataModel = function useStrataModel(initialResult: StrataViewProps["i
   return {
     result, shouldFetch, setPortfolio, hasInitializedTreeRef, setExpandedIds, setSelectedId,
     tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
-    stateRef, scrollParentRef, rowVirtualizer, isDemo, baseCurrency,
+    stateRef, scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
   };
 };
 
@@ -550,7 +550,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const model = useStrataModel(initialResult);
   const {
     result, tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
-    scrollParentRef, rowVirtualizer, isDemo, baseCurrency,
+    scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
   } = model;
   const {
     refresh, treeControlId, changeExpansion, handleSelectRow, handleToggleExpand, focusInspector,
