@@ -734,6 +734,9 @@ export const HclCodeMirror = React.memo(function HclCodeMirror({
           refreshServerDiagnosticsEffect.of(null),
         ],
       });
+      // An explicit compile already returned diagnostics. Merge those immediately
+      // while edits that clear the panel keep the normal typing debounce.
+      if (diagnostics.length > 0) forceLinting(view);
     } else {
       view.dispatch({ effects: diagnosticConfig.reconfigure(buildDiagnosticPlugin(diagnostics)) });
     }
