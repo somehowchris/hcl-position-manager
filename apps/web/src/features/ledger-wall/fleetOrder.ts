@@ -44,7 +44,30 @@ export function createFleetOrder(
   let order: readonly number[] = [];
   let previous: readonly FleetPositionRow[] = [];
 
-  return (matches: (entry: IndexedFleetRow) => boolean): readonly FleetPositionRow[] => {
+  // Appending plain text to an unfiltered search cannot add matches. Keep
+  // only a small set of those matches, already in display order.
+  const sparseLimit = 1024;
+  let sparse: IndexedFleetRow[] | null = null;
+  let prefix = "";
+  return (
+    matches: (entry: IndexedFleetRow) => boolean,
+    plainText = "",
+  ): readonly FleetPositionRow[] => {
+    const narrow = sparse !== null && prefix !== "" && plainText.startsWith(prefix);
+    prefix = plainText;
+    if (sparse !== null && narrow) {
+      const kept = sparse.filter((entry) => {
+        if (matches(entry)) return true;
+        included[entry.sourceIndex] = 0;
+        return false;
+      });
+      if (kept.length !== sparse.length) {
+        sparse = kept;
+        previous = kept.map((entry) => entry.row);
+      }
+      return previous;
+    }
+
     let changed = false;
     let count = 0;
     for (let i = 0; i < entries.length; i += 1) {
@@ -56,10 +79,15 @@ export function createFleetOrder(
     // Preserve the grid's rows and ID map even when the query text changes.
     if (!changed) return previous;
 
+    sparse = plainText && count <= sparseLimit ? [] : null;
     let rows: FleetPositionRow[] = [];
     if (count > 0 && count <= order.length) {
       for (const index of order) {
-        if (included[index]) rows.push(entries[index]!.row);
+        if (included[index]) {
+          const entry = entries[index]!;
+          rows.push(entry.row);
+          sparse?.push(entry);
+        }
       }
     }
     if (rows.length !== count) {
@@ -67,6 +95,7 @@ export function createFleetOrder(
       const sorted = entries.filter((_, i) => included[i]).sort(compare);
       order = sorted.map((entry) => entry.sourceIndex);
       rows = sorted.map((entry) => entry.row);
+      if (sparse) sparse = sorted;
     }
     previous = rows;
     return rows;
