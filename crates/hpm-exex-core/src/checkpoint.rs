@@ -15,7 +15,10 @@
 
 use hpm_domain::AlertSeverity;
 use hpm_pool_state::{AddressBytes, B256Bytes, PoolSnapshot, U256Bytes};
-use rkyv::rancor::Error as RkyvError;
+use rkyv::rancor::{Error as RkyvError, Strategy};
+use rkyv::ser::Serializer;
+use rkyv::ser::allocator::SubAllocator;
+use rkyv::ser::writer::Buffer;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -24,6 +27,131 @@ use crate::ipc::{INDEXER_LANE_BULK, INDEXER_LANE_PRIORITY};
 
 /// Domain separator for [`BlockStateDeltaHeader::compute_payload_blake3`].
 const BLOCK_DELTA_BLAKE3_DOMAIN: &[u8] = b"hpm.exex.block_delta.v1";
+
+/// Upper-bound out-of-line archived bytes for a `String` in `rkyv 0.8` (strings `<= 8` bytes are
+/// stored inline inside `ArchivedString`; longer strings precede the root plus <= 8 B alignment).
+#[inline]
+const fn out_of_line_str_cap(s: &str) -> usize {
+    if s.len() <= 8 {
+        0
+    } else {
+        s.len().saturating_add(8)
+    }
+}
+
+/// Upper-bound out-of-line archived bytes for an `Option<String>` in `rkyv 0.8`.
+#[inline]
+const fn out_of_line_opt_str_cap(s: Option<&str>) -> usize {
+    match s {
+        Some(v) => out_of_line_str_cap(v),
+        None => 0,
+    }
+}
+
+/// Aligns `n` up to a 16-byte boundary with saturating arithmetic (matching `AlignedVec<16>`).
+#[inline]
+const fn align_up_16(n: usize) -> usize {
+    let rem = n & 15;
+    if rem == 0 {
+        n
+    } else {
+        n.saturating_add(16usize.saturating_sub(rem))
+    }
+}
+
+#[inline]
+fn serialize_no_scratch_to_aligned<T>(
+    value: &T,
+    capacity: usize,
+    label: &str,
+) -> Result<AlignedVec<16>, ExExCoreError>
+where
+    T: RkyvSerialize<Strategy<Serializer<AlignedVec<16>, (), ()>, RkyvError>>,
+{
+    let mut serializer = Serializer::new(AlignedVec::<16>::with_capacity(capacity), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map_err(|err| ExExCoreError::Bytecheck(format!("serialize {label}: {err}")))?;
+    Ok(serializer.into_writer())
+}
+
+#[inline]
+fn serialize_no_scratch_into_aligned<T>(
+    value: &T,
+    dst: &mut AlignedVec<16>,
+    capacity: usize,
+    label: &str,
+) -> Result<(), ExExCoreError>
+where
+    T: for<'a> RkyvSerialize<Strategy<Serializer<&'a mut AlignedVec<16>, (), ()>, RkyvError>>,
+{
+    dst.clear();
+    if dst.capacity() < capacity {
+        dst.reserve(capacity);
+    }
+    let mut serializer = Serializer::new(&mut *dst, (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map(|_| ())
+        .map_err(|err| ExExCoreError::Bytecheck(format!("serialize {label}: {err}")))
+}
+
+#[inline]
+fn serialize_zst_vec_to_aligned<T>(
+    value: &T,
+    capacity: usize,
+    label: &str,
+) -> Result<AlignedVec<16>, ExExCoreError>
+where
+    T: for<'a> RkyvSerialize<Strategy<Serializer<AlignedVec<16>, SubAllocator<'a>, ()>, RkyvError>>,
+{
+    let mut serializer = Serializer::new(
+        AlignedVec::<16>::with_capacity(capacity),
+        SubAllocator::empty(),
+        (),
+    );
+    rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map_err(|err| ExExCoreError::Bytecheck(format!("serialize {label}: {err}")))?;
+    Ok(serializer.into_writer())
+}
+
+#[inline]
+fn serialize_zst_vec_into_aligned<T>(
+    value: &T,
+    dst: &mut AlignedVec<16>,
+    capacity: usize,
+    label: &str,
+) -> Result<(), ExExCoreError>
+where
+    T: for<'a, 'b> RkyvSerialize<
+        Strategy<Serializer<&'a mut AlignedVec<16>, SubAllocator<'b>, ()>, RkyvError>,
+    >,
+{
+    dst.clear();
+    if dst.capacity() < capacity {
+        dst.reserve(capacity);
+    }
+    let mut serializer = Serializer::new(&mut *dst, SubAllocator::empty(), ());
+    rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map(|_| ())
+        .map_err(|err| ExExCoreError::Bytecheck(format!("serialize {label}: {err}")))
+}
+
+#[inline]
+fn serialize_fixed_into_stack<'a, T, const N: usize>(
+    value: &T,
+    dst: &'a mut [u8; N],
+    label: &str,
+) -> Result<&'a [u8], ExExCoreError>
+where
+    T: for<'b> RkyvSerialize<Strategy<Serializer<Buffer<'b>, (), ()>, RkyvError>>,
+{
+    let mut serializer = Serializer::new(Buffer::from(dst.as_mut_slice()), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map_err(|err| ExExCoreError::Bytecheck(format!("serialize {label}: {err}")))?;
+    let written = serializer.into_writer().len();
+    dst.get(..written).ok_or_else(|| {
+        ExExCoreError::Bytecheck(format!("serialized {label} length exceeds ARCHIVED_LEN"))
+    })
+}
 
 /// Unified durable `ExEx` checkpoint committed atomically in `redb` (`Durability::Immediate`)
 /// strictly BEFORE emitting `ExExEvent::FinishedHeight` (`SPEC-14 §5.2`, `SPEC-15 §5.2`).
@@ -52,15 +180,53 @@ pub struct ExExCheckpoint {
 }
 
 impl ExExCheckpoint {
-    /// Serializes this checkpoint with `rkyv 0.8.18`.
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this checkpoint
+    /// in a single allocation without growth reallocations.
+    #[must_use]
+    pub const fn rkyv_capacity_hint(&self) -> usize {
+        align_up_16(
+            size_of::<ArchivedExExCheckpoint>()
+                .saturating_add(out_of_line_str_cap(self.rkyv_snapshot_file.as_str()))
+                .saturating_add(16),
+        )
+    }
+
+    /// Serializes this checkpoint with `rkyv 0.8.18` directly into an exact-capacity 16-byte
+    /// aligned [`AlignedVec<16>`] with zero `Arena` scratch allocation and zero `Share` overhead.
     ///
     /// # Errors
     ///
     /// Returns [`ExExCoreError::WalOrCheckpointCorrupt`] (`E9001`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
-        rkyv::to_bytes::<RkyvError>(self).map_err(|err| {
+        let mut serializer = Serializer::new(
+            AlignedVec::<16>::with_capacity(self.rkyv_capacity_hint()),
+            (),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer).map_err(|err| {
             ExExCoreError::WalOrCheckpointCorrupt(format!("serialize checkpoint: {err}"))
-        })
+        })?;
+        Ok(serializer.into_writer())
+    }
+
+    /// Serializes this checkpoint into a caller-owned reusable [`AlignedVec<16>`] with zero heap
+    /// allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::WalOrCheckpointCorrupt`] (`E9001`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        let cap = self.rkyv_capacity_hint();
+        dst.clear();
+        if dst.capacity() < cap {
+            dst.reserve(cap);
+        }
+        let mut serializer = Serializer::new(&mut *dst, (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer)
+            .map(|_| ())
+            .map_err(|err| {
+                ExExCoreError::WalOrCheckpointCorrupt(format!("serialize checkpoint: {err}"))
+            })
     }
 
     /// Validates (`bytecheck`) and deserializes an [`ExExCheckpoint`] from `rkyv` bytes,
@@ -122,6 +288,48 @@ pub struct PublishedSnapshotHeader {
 }
 
 impl PublishedSnapshotHeader {
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this header in a
+    /// single allocation without growth reallocations.
+    #[must_use]
+    pub fn rkyv_capacity_hint(&self) -> usize {
+        align_up_16(
+            size_of::<ArchivedPublishedSnapshotHeader>()
+                .saturating_add(out_of_line_str_cap(&self.rkyv_snapshot_path))
+                .saturating_add(out_of_line_opt_str_cap(
+                    self.bridge_snapshot_path.as_deref(),
+                ))
+                .saturating_add(out_of_line_opt_str_cap(
+                    self.protocol_snapshot_path.as_deref(),
+                ))
+                .saturating_add(16),
+        )
+    }
+
+    /// Serializes this header with `rkyv 0.8.18` directly into a pre-sized [`AlignedVec<16>`]
+    /// without `Arena` scratch allocation or `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_no_scratch_to_aligned(self, self.rkyv_capacity_hint(), "PublishedSnapshotHeader")
+    }
+
+    /// Serializes this header into a caller-owned reusable [`AlignedVec<16>`] with zero heap
+    /// allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        serialize_no_scratch_into_aligned(
+            self,
+            dst,
+            self.rkyv_capacity_hint(),
+            "PublishedSnapshotHeader",
+        )
+    }
+
     /// Verifies that [`Self::format_version`] equals [`PoolSnapshot::FORMAT_VERSION`] (`8`).
     ///
     /// # Errors
@@ -307,6 +515,34 @@ pub struct DiscoveredEntityEvent {
     pub trust_tier: DiscoveryTrustTier,
 }
 
+impl DiscoveredEntityEvent {
+    /// Exact archived byte size of [`DiscoveredEntityEvent`].
+    pub const ARCHIVED_LEN: usize = size_of::<ArchivedDiscoveredEntityEvent>();
+
+    /// Serializes this event with `rkyv 0.8.18` directly into stack buffer `dst` with zero heap
+    /// allocations, zero `Arena` scratch, and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into<'a>(
+        &self,
+        dst: &'a mut [u8; Self::ARCHIVED_LEN],
+    ) -> Result<&'a [u8], ExExCoreError> {
+        serialize_fixed_into_stack(self, dst, "DiscoveredEntityEvent")
+    }
+
+    /// Serializes this event into an exact-capacity 16-byte-aligned [`AlignedVec<16>`] with zero
+    /// `Arena` scratch allocation or growth reallocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_no_scratch_to_aligned(self, Self::ARCHIVED_LEN, "DiscoveredEntityEvent")
+    }
+}
+
 /// Incremental per-block state delta frame streamed on IPC `lane_id = 1` (`SPEC-14 §5.2`,
 /// `SPEC-15 §5.2`).
 ///
@@ -335,6 +571,44 @@ pub struct BlockStateDeltaHeader {
 }
 
 impl BlockStateDeltaHeader {
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this delta header
+    /// in a single allocation without growth reallocations.
+    #[must_use]
+    pub const fn rkyv_capacity_hint(&self) -> usize {
+        align_up_16(
+            size_of::<ArchivedBlockStateDeltaHeader>()
+                .saturating_add(self.touched_pool_ids.len().saturating_mul(4))
+                .saturating_add(self.block_delta_rkyv.len())
+                .saturating_add(self.aux_delta_rkyv.len())
+                .saturating_add(48),
+        )
+    }
+
+    /// Serializes this delta header with `rkyv 0.8.18` directly into a pre-sized [`AlignedVec<16>`]
+    /// with zero `Arena` allocation and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_zst_vec_to_aligned(self, self.rkyv_capacity_hint(), "BlockStateDeltaHeader")
+    }
+
+    /// Serializes this delta header into a caller-owned reusable [`AlignedVec<16>`] with zero heap
+    /// allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        serialize_zst_vec_into_aligned(
+            self,
+            dst,
+            self.rkyv_capacity_hint(),
+            "BlockStateDeltaHeader",
+        )
+    }
+
     /// Computes the canonical domain-separated BLAKE3 digest over [`Self::block_delta_rkyv`] and
     /// [`Self::aux_delta_rkyv`].
     #[must_use]
@@ -425,6 +699,52 @@ pub struct ProtocolRiskSignal {
     pub severity: RiskSeverity,
     /// Structured risk event payload.
     pub kind: ProtocolRiskKind,
+}
+
+impl ProtocolRiskSignal {
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this risk signal
+    /// in a single allocation without growth reallocations.
+    #[must_use]
+    pub const fn rkyv_capacity_hint(&self) -> usize {
+        let extra = match &self.kind {
+            ProtocolRiskKind::DiamondFacetCut {
+                affected_selectors, ..
+            } => affected_selectors.len().saturating_mul(4).saturating_add(8),
+            ProtocolRiskKind::ProxyImplementationChanged { .. }
+            | ProtocolRiskKind::BeaconImplementationChanged { .. }
+            | ProtocolRiskKind::ProtocolPausedOrCapChanged { .. }
+            | ProtocolRiskKind::GovernanceTimelockEvent { .. }
+            | ProtocolRiskKind::OracleAnomaly { .. }
+            | ProtocolRiskKind::BridgeRiskStateChanged { .. }
+            | ProtocolRiskKind::MetamorphicOrSelfdestructDetected { .. }
+            | ProtocolRiskKind::UnexpectedEip7702Delegation { .. } => 0,
+        };
+        align_up_16(
+            size_of::<ArchivedProtocolRiskSignal>()
+                .saturating_add(extra)
+                .saturating_add(16),
+        )
+    }
+
+    /// Serializes this risk signal with `rkyv 0.8.18` directly into a pre-sized [`AlignedVec<16>`]
+    /// with zero `Arena` allocation and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_zst_vec_to_aligned(self, self.rkyv_capacity_hint(), "ProtocolRiskSignal")
+    }
+
+    /// Serializes this risk signal into a caller-owned reusable [`AlignedVec<16>`] with zero heap
+    /// allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        serialize_zst_vec_into_aligned(self, dst, self.rkyv_capacity_hint(), "ProtocolRiskSignal")
+    }
 }
 
 /// Structured protocol/admin/proxy/bridge/oracle risk taxonomy carried inside
@@ -561,6 +881,34 @@ pub struct WatchlistAck {
     pub revision: u64,
 }
 
+impl WatchlistAck {
+    /// Exact archived byte size of [`WatchlistAck`] (`16` bytes).
+    pub const ARCHIVED_LEN: usize = size_of::<ArchivedWatchlistAck>();
+
+    /// Serializes this acknowledgment with `rkyv 0.8.18` directly into stack buffer `dst` with
+    /// zero heap allocations, zero `Arena` scratch, and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into<'a>(
+        &self,
+        dst: &'a mut [u8; Self::ARCHIVED_LEN],
+    ) -> Result<&'a [u8], ExExCoreError> {
+        serialize_fixed_into_stack(self, dst, "WatchlistAck")
+    }
+
+    /// Serializes this acknowledgment into an exact-capacity 16-byte-aligned [`AlignedVec<16>`]
+    /// with zero `Arena` scratch allocation or growth reallocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_no_scratch_to_aligned(self, Self::ARCHIVED_LEN, "WatchlistAck")
+    }
+}
+
 /// Top-level `rkyv`-archived IPC event stream from `ExEx` #2 (`SPEC-15`) -> `ExEx` #1 (`SPEC-14`)
 /// and downstream consumers over `/run/hpm/exex-indexer.sock`. Locked 1:1 across both specs.
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -594,6 +942,70 @@ pub enum IndexerIpcEvent {
 }
 
 impl IndexerIpcEvent {
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this IPC event
+    /// in a single allocation without growth reallocations.
+    #[must_use]
+    pub fn rkyv_capacity_hint(&self) -> usize {
+        let extra = match self {
+            Self::SnapshotPublished(header) => out_of_line_str_cap(&header.rkyv_snapshot_path)
+                .saturating_add(out_of_line_opt_str_cap(
+                    header.bridge_snapshot_path.as_deref(),
+                ))
+                .saturating_add(out_of_line_opt_str_cap(
+                    header.protocol_snapshot_path.as_deref(),
+                )),
+            Self::EntityDiscovered(_) | Self::WatchlistAck { .. } => 0,
+            Self::EntityReorged { entity_keys, .. } => {
+                entity_keys.len().saturating_mul(32).saturating_add(16)
+            }
+            Self::ProtocolRiskSignal(signal) => match &signal.kind {
+                ProtocolRiskKind::DiamondFacetCut {
+                    affected_selectors, ..
+                } => affected_selectors.len().saturating_mul(4).saturating_add(8),
+                ProtocolRiskKind::ProxyImplementationChanged { .. }
+                | ProtocolRiskKind::BeaconImplementationChanged { .. }
+                | ProtocolRiskKind::ProtocolPausedOrCapChanged { .. }
+                | ProtocolRiskKind::GovernanceTimelockEvent { .. }
+                | ProtocolRiskKind::OracleAnomaly { .. }
+                | ProtocolRiskKind::BridgeRiskStateChanged { .. }
+                | ProtocolRiskKind::MetamorphicOrSelfdestructDetected { .. }
+                | ProtocolRiskKind::UnexpectedEip7702Delegation { .. } => 0,
+            },
+            Self::BlockDelta(delta) => delta
+                .touched_pool_ids
+                .len()
+                .saturating_mul(4)
+                .saturating_add(delta.block_delta_rkyv.len())
+                .saturating_add(delta.aux_delta_rkyv.len())
+                .saturating_add(48),
+        };
+        align_up_16(
+            size_of::<ArchivedIndexerIpcEvent>()
+                .saturating_add(extra)
+                .saturating_add(16),
+        )
+    }
+
+    /// Serializes this IPC event with `rkyv 0.8.18` directly into a pre-sized [`AlignedVec<16>`]
+    /// with zero `Arena` allocation and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_zst_vec_to_aligned(self, self.rkyv_capacity_hint(), "IndexerIpcEvent")
+    }
+
+    /// Serializes this IPC event into a caller-owned reusable [`AlignedVec<16>`] with zero heap
+    /// allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        serialize_zst_vec_into_aligned(self, dst, self.rkyv_capacity_hint(), "IndexerIpcEvent")
+    }
+
     /// Returns the canonical `HPMX` priority lane for this event:
     /// - `INDEXER_LANE_PRIORITY` (`0`, non-droppable) for `ProtocolRiskSignal`, `EntityReorged`,
     ///   and `WatchlistAck`.
@@ -648,6 +1060,52 @@ pub struct SentinelWatchlistSync {
     pub watched_bridges: Vec<AddressBytes>,
     /// Watched holder custody accounts (Safes, Makina Calibers, EOAs).
     pub watched_custody_accounts: Vec<AddressBytes>,
+}
+
+impl SentinelWatchlistSync {
+    /// Returns a conservative 16-byte-aligned byte capacity sufficient to archive this watchlist
+    /// sync message in a single allocation without growth reallocations.
+    #[must_use]
+    pub const fn rkyv_capacity_hint(&self) -> usize {
+        let addr_entries = self
+            .watched_pools
+            .len()
+            .saturating_add(self.watched_protocols_and_proxies.len())
+            .saturating_add(self.watched_oracles.len())
+            .saturating_add(self.watched_bridges.len())
+            .saturating_add(self.watched_custody_accounts.len());
+        align_up_16(
+            size_of::<ArchivedSentinelWatchlistSync>()
+                .saturating_add(addr_entries.saturating_mul(20))
+                .saturating_add(self.watched_singleton_pool_ids.len().saturating_mul(32))
+                .saturating_add(64),
+        )
+    }
+
+    /// Serializes this watchlist sync with `rkyv 0.8.18` directly into a pre-sized
+    /// [`AlignedVec<16>`] with zero `Arena` allocation and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        serialize_zst_vec_to_aligned(self, self.rkyv_capacity_hint(), "SentinelWatchlistSync")
+    }
+
+    /// Serializes this watchlist sync into a caller-owned reusable [`AlignedVec<16>`] with zero
+    /// heap allocations once `dst` has sufficient capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn encode_rkyv_into(&self, dst: &mut AlignedVec<16>) -> Result<(), ExExCoreError> {
+        serialize_zst_vec_into_aligned(
+            self,
+            dst,
+            self.rkyv_capacity_hint(),
+            "SentinelWatchlistSync",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -769,5 +1227,297 @@ mod tests {
         header.format_version = 7;
         let err = header.validate_format_version().unwrap_err();
         assert_eq!(err.diag_code(), hpm_domain::DiagCode::E9001);
+    }
+
+    #[test]
+    fn zero_arena_checkpoint_snapshot_and_fixed_encoders_match_reference() {
+        let mut reusable = AlignedVec::<16>::new();
+        reusable.extend_from_slice(&[0xEE; 128]);
+
+        // 1. ExExCheckpoint across inline (0, 1, 8 B) and out-of-line (9, 64, 512 B) strings.
+        for path_len in [0usize, 1, 7, 8, 9, 16, 48, 512] {
+            let ckpt = ExExCheckpoint {
+                chain_id: 8453,
+                block_number: 25_000_000 + u64::try_from(path_len).unwrap_or(0),
+                block_hash: B256Bytes([0x11; 32]),
+                parent_hash: B256Bytes([0x10; 32]),
+                state_root: B256Bytes([0x22; 32]),
+                reorg_epoch: 3,
+                wal_generation: 42,
+                finished_height: 25_000_000,
+                rkyv_snapshot_file: "a".repeat(path_len),
+                watchlist_revision: 7,
+            };
+            let reference = rkyv::to_bytes::<RkyvError>(&ckpt).expect("ref ckpt");
+            let fast = ckpt.to_rkyv_bytes().expect("fast ckpt");
+            assert_eq!(fast.as_slice(), reference.as_slice());
+            assert!(ckpt.rkyv_capacity_hint() >= fast.len());
+            ckpt.encode_rkyv_into(&mut reusable).expect("into ckpt");
+            assert_eq!(reusable.as_slice(), reference.as_slice());
+            assert_eq!(
+                rkyv_to_aligned_bytes(&ckpt)
+                    .expect("generic ckpt")
+                    .as_slice(),
+                reference.as_slice()
+            );
+        }
+
+        // 2. WatchlistAck & DiscoveredEntityEvent into dirty 0xFF stack buffers and AlignedVec.
+        let ack = WatchlistAck {
+            chain_id: 42161,
+            revision: 999_999,
+        };
+        let ack_ref = rkyv::to_bytes::<RkyvError>(&ack).expect("ref ack");
+        let mut ack_buf = [0xFFu8; WatchlistAck::ARCHIVED_LEN];
+        let ack_slice = ack.encode_rkyv_into(&mut ack_buf).expect("stack ack");
+        assert_eq!(ack_slice, ack_ref.as_slice());
+        assert_eq!(
+            ack.to_rkyv_bytes().expect("owned ack").as_slice(),
+            ack_ref.as_slice()
+        );
+
+        for tier in [
+            DiscoveryTrustTier::ManifestPinned,
+            DiscoveryTrustTier::RegistryVerified,
+            DiscoveryTrustTier::UnverifiedHeuristic,
+        ] {
+            let ev = DiscoveredEntityEvent {
+                chain_id: 10,
+                block_number: 130_000_000,
+                block_hash: B256Bytes([0x55; 32]),
+                entity_key: B256Bytes([0x66; 32]),
+                address: AddressBytes([0x77; 20]),
+                kind_tag: 4,
+                trust_tier: tier,
+            };
+            let ev_ref = rkyv::to_bytes::<RkyvError>(&ev).expect("ref discovered");
+            let mut ev_buf = [0xFFu8; DiscoveredEntityEvent::ARCHIVED_LEN];
+            let ev_slice = ev.encode_rkyv_into(&mut ev_buf).expect("stack discovered");
+            assert_eq!(ev_slice, ev_ref.as_slice());
+            assert_eq!(
+                ev.to_rkyv_bytes().expect("owned discovered").as_slice(),
+                ev_ref.as_slice()
+            );
+        }
+
+        // 3. PublishedSnapshotHeader across None/Some short/long optional paths.
+        for (b, p) in [
+            (None, None),
+            (Some("short".to_owned()), Some("12345678".to_owned())),
+            (
+                Some("/run/hpm/snapshots/base-bridges-42.rkyv".to_owned()),
+                Some("/run/hpm/snapshots/base-protocols-42.rkyv".to_owned()),
+            ),
+        ] {
+            let hdr = PublishedSnapshotHeader {
+                chain_id: 8453,
+                block_number: 25_000_123,
+                block_hash: B256Bytes([0x12; 32]),
+                parent_hash: B256Bytes([0x11; 32]),
+                state_root: B256Bytes([0x34; 32]),
+                timestamp: 1_760_000_100,
+                generation: 99,
+                format_version: PoolSnapshot::FORMAT_VERSION,
+                pool_snapshot_blake3: B256Bytes([0x56; 32]),
+                rkyv_snapshot_path: "/run/hpm/snapshots/base-99.rkyv".to_owned(),
+                bridge_snapshot_path: b,
+                protocol_snapshot_path: p,
+            };
+            let hdr_ref = rkyv::to_bytes::<RkyvError>(&hdr).expect("ref snapshot hdr");
+            let fast_hdr = hdr.to_rkyv_bytes().expect("fast snapshot hdr");
+            assert_eq!(fast_hdr.as_slice(), hdr_ref.as_slice());
+            assert!(hdr.rkyv_capacity_hint() >= fast_hdr.len());
+            hdr.encode_rkyv_into(&mut reusable)
+                .expect("into snapshot hdr");
+            assert_eq!(reusable.as_slice(), hdr_ref.as_slice());
+        }
+    }
+
+    #[test]
+    fn zero_arena_risk_signal_encoders_match_reference_across_all_nine_variants() {
+        let mut reusable = AlignedVec::<16>::new();
+        let risk_kinds = vec![
+            ProtocolRiskKind::ProxyImplementationChanged {
+                contract: AddressBytes([0x01; 20]),
+                proxy_kind: 1,
+                old_impl: AddressBytes([0x02; 20]),
+                new_impl: AddressBytes([0x03; 20]),
+                old_codehash: B256Bytes([0x04; 32]),
+                new_codehash: B256Bytes([0x05; 32]),
+            },
+            ProtocolRiskKind::BeaconImplementationChanged {
+                beacon: AddressBytes([0x11; 20]),
+                affected_proxies_count: 17,
+                old_impl: AddressBytes([0x12; 20]),
+                new_impl: AddressBytes([0x13; 20]),
+            },
+            ProtocolRiskKind::DiamondFacetCut {
+                diamond: AddressBytes([0x21; 20]),
+                affected_selectors: vec![[0xaa, 0xbb, 0xcc, 0xdd]; 32],
+            },
+            ProtocolRiskKind::ProtocolPausedOrCapChanged {
+                protocol_id: 4,
+                target: AddressBytes([0x31; 20]),
+                pause_mask: 0x000f,
+                new_supply_cap: Some(U256Bytes([0x41; 32])),
+                new_borrow_cap: None,
+            },
+            ProtocolRiskKind::GovernanceTimelockEvent {
+                timelock: AddressBytes([0x41; 20]),
+                op_id: B256Bytes([0x42; 32]),
+                stage: TimelockStage::Queued,
+                eta_unix_secs: 1_760_086_400,
+                target: AddressBytes([0x43; 20]),
+                selector: [0x12, 0x34, 0x56, 0x78],
+            },
+            ProtocolRiskKind::OracleAnomaly {
+                oracle: AddressBytes([0x51; 20]),
+                feed_id: Some(B256Bytes([0x52; 32])),
+                old_answer_e18: U256Bytes([0x53; 32]),
+                new_answer_e18: U256Bytes([0x54; 32]),
+                deviation_bps: 750,
+                stale_secs: 4200,
+            },
+            ProtocolRiskKind::BridgeRiskStateChanged {
+                protocol_tag: 2,
+                contract: AddressBytes([0x61; 20]),
+                pause_mask: 3,
+                rate_limit_remaining_bps: 1500,
+                disputed_root: Some(B256Bytes([0x62; 32])),
+            },
+            ProtocolRiskKind::MetamorphicOrSelfdestructDetected {
+                contract: AddressBytes([0x71; 20]),
+                codehash: B256Bytes([0x72; 32]),
+            },
+            ProtocolRiskKind::UnexpectedEip7702Delegation {
+                account: AddressBytes([0x81; 20]),
+                delegate: AddressBytes([0x82; 20]),
+            },
+        ];
+        for (idx, kind) in risk_kinds.into_iter().enumerate() {
+            let sig = ProtocolRiskSignal {
+                chain_id: 1,
+                block_number: 22_000_000 + u64::try_from(idx).unwrap_or(0),
+                block_hash: B256Bytes([0x91; 32]),
+                tx_hash: B256Bytes([0x92; 32]),
+                tx_index: u32::try_from(idx).unwrap_or(0),
+                severity: RiskSeverity::Critical,
+                kind,
+            };
+            let sig_ref = rkyv::to_bytes::<RkyvError>(&sig).expect("ref risk");
+            let fast_sig = sig.to_rkyv_bytes().expect("fast risk");
+            assert_eq!(fast_sig.as_slice(), sig_ref.as_slice());
+            assert!(sig.rkyv_capacity_hint() >= fast_sig.len());
+            sig.encode_rkyv_into(&mut reusable).expect("into risk");
+            assert_eq!(reusable.as_slice(), sig_ref.as_slice());
+
+            let ev = IndexerIpcEvent::ProtocolRiskSignal(sig);
+            let ev_ref = rkyv::to_bytes::<RkyvError>(&ev).expect("ref ipc risk");
+            let fast_ev = ev.to_rkyv_bytes().expect("fast ipc risk");
+            assert_eq!(fast_ev.as_slice(), ev_ref.as_slice());
+            assert!(ev.rkyv_capacity_hint() >= fast_ev.len());
+            ev.encode_rkyv_into(&mut reusable).expect("into ipc risk");
+            assert_eq!(reusable.as_slice(), ev_ref.as_slice());
+        }
+    }
+
+    #[test]
+    fn zero_arena_delta_ipc_and_watchlist_encoders_match_reference() {
+        let mut reusable = AlignedVec::<16>::new();
+
+        let mut delta = BlockStateDeltaHeader {
+            chain_id: 8453,
+            block_number: 25_000_500,
+            block_hash: B256Bytes([0xAA; 32]),
+            parent_hash: B256Bytes([0xA9; 32]),
+            generation: 500,
+            touched_pool_ids: (0u32..128).collect(),
+            block_delta_rkyv: vec![0x5Au8; 4096],
+            aux_delta_rkyv: vec![0xA5u8; 1024],
+            payload_blake3: B256Bytes::default(),
+        };
+        delta.payload_blake3 = delta.compute_payload_blake3();
+        let delta_ref = rkyv::to_bytes::<RkyvError>(&delta).expect("ref delta");
+        let fast_delta = delta.to_rkyv_bytes().expect("fast delta");
+        assert_eq!(fast_delta.as_slice(), delta_ref.as_slice());
+        assert!(delta.rkyv_capacity_hint() >= fast_delta.len());
+        delta.encode_rkyv_into(&mut reusable).expect("into delta");
+        assert_eq!(reusable.as_slice(), delta_ref.as_slice());
+
+        let ipc_events = vec![
+            IndexerIpcEvent::SnapshotPublished(PublishedSnapshotHeader {
+                chain_id: 8453,
+                block_number: 25_000_500,
+                block_hash: B256Bytes([0xAA; 32]),
+                parent_hash: B256Bytes([0xA9; 32]),
+                state_root: B256Bytes([0xAB; 32]),
+                timestamp: 1_760_000_500,
+                generation: 500,
+                format_version: PoolSnapshot::FORMAT_VERSION,
+                pool_snapshot_blake3: B256Bytes([0xAC; 32]),
+                rkyv_snapshot_path: "/run/hpm/snapshots/base-500.rkyv".to_owned(),
+                bridge_snapshot_path: Some("/run/hpm/snapshots/base-bridge-500.rkyv".to_owned()),
+                protocol_snapshot_path: None,
+            }),
+            IndexerIpcEvent::EntityDiscovered(DiscoveredEntityEvent {
+                chain_id: 8453,
+                block_number: 25_000_500,
+                block_hash: B256Bytes([0xAA; 32]),
+                entity_key: B256Bytes([0xBB; 32]),
+                address: AddressBytes([0xCC; 20]),
+                kind_tag: 1,
+                trust_tier: DiscoveryTrustTier::ManifestPinned,
+            }),
+            IndexerIpcEvent::EntityReorged {
+                chain_id: 8453,
+                reverted_to_block: 25_000_498,
+                reverted_to_hash: B256Bytes([0xA8; 32]),
+                entity_keys: vec![B256Bytes([0xDD; 32]); 64],
+            },
+            IndexerIpcEvent::WatchlistAck {
+                chain_id: 8453,
+                revision: 42,
+            },
+            IndexerIpcEvent::BlockDelta(delta),
+        ];
+        for ev in &ipc_events {
+            let ev_ref = rkyv::to_bytes::<RkyvError>(ev).expect("ref ipc ev");
+            let fast_ev = ev.to_rkyv_bytes().expect("fast ipc ev");
+            assert_eq!(fast_ev.as_slice(), ev_ref.as_slice());
+            assert!(ev.rkyv_capacity_hint() >= fast_ev.len());
+            ev.encode_rkyv_into(&mut reusable).expect("into ipc ev");
+            assert_eq!(reusable.as_slice(), ev_ref.as_slice());
+            assert_eq!(
+                rkyv_to_aligned_bytes(ev)
+                    .expect("generic ipc ev")
+                    .as_slice(),
+                ev_ref.as_slice()
+            );
+        }
+
+        for count in [0usize, 1, 64, 512] {
+            let sync = SentinelWatchlistSync {
+                chain_id: 8453,
+                watchlist_revision: u64::try_from(count).unwrap_or(0),
+                watched_pools: vec![AddressBytes([0x01; 20]); count],
+                watched_singleton_pool_ids: vec![B256Bytes([0x02; 32]); count / 2],
+                watched_protocols_and_proxies: vec![AddressBytes([0x03; 20]); count / 4],
+                watched_oracles: vec![AddressBytes([0x04; 20]); count / 8],
+                watched_bridges: vec![AddressBytes([0x05; 20]); count / 16],
+                watched_custody_accounts: vec![AddressBytes([0x06; 20]); count.min(8)],
+            };
+            let sync_ref = rkyv::to_bytes::<RkyvError>(&sync).expect("ref sync");
+            let fast_sync = sync.to_rkyv_bytes().expect("fast sync");
+            assert_eq!(fast_sync.as_slice(), sync_ref.as_slice());
+            assert!(sync.rkyv_capacity_hint() >= fast_sync.len());
+            sync.encode_rkyv_into(&mut reusable).expect("into sync");
+            assert_eq!(reusable.as_slice(), sync_ref.as_slice());
+            assert_eq!(
+                rkyv_to_aligned_bytes(&sync)
+                    .expect("generic sync")
+                    .as_slice(),
+                sync_ref.as_slice()
+            );
+        }
     }
 }
