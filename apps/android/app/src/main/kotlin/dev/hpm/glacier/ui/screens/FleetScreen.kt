@@ -29,7 +29,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -63,16 +62,8 @@ import dev.hpm.glacier.design.StillWaterPendingPill
 import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 import dev.hpm.glacier.design.rememberStillWaterListState
-import kotlin.math.ln
 
 private val FLEET_CHAIN_FILTERS: List<String> = listOf("All", "Ethereum", "Base", "Arbitrum", "Optimism")
-
-@Immutable
-private data class GapScatterPoint(
-    val xNorm: Float,
-    val yNorm: Float,
-    val isSaffron: Boolean,
-)
 
 /**
  * Portfolio Fleet Ledger Wall (`ui-v3` `fleet-1440.png` + Fable 5.2 upgrades).
@@ -147,23 +138,8 @@ fun FleetScreen(
 
     val needsYou = remember(slice.rows) { slice.rows.filter { it.needsAttentionReason != null } }
     val distinctChainCount = remember(slice.rows) { slice.rows.map { it.chainLabel }.distinct().size }
-    val scatterPoints = remember(slice.rows, logExitGapPositionBps) {
-        var maxMinor = 1_000_000L
-        for (row in slice.rows) {
-            if (!row.exitUnavailable && row.realizableMinor > maxMinor) {
-                maxMinor = row.realizableMinor
-            }
-        }
-        val maxLogVal = ln(maxMinor.toDouble()).toFloat().coerceAtLeast(1f)
-        val pts = ArrayList<GapScatterPoint>(slice.rows.size)
-        for (row in slice.rows) {
-            if (!row.exitUnavailable && row.realizableMinor > 0L) {
-                val xNorm = (ln(row.realizableMinor.toDouble().coerceAtLeast(1.0)).toFloat() / maxLogVal).coerceIn(0.05f, 1f)
-                val yNorm = (logExitGapPositionBps(row.exitGapBps).toFloat() / 10_000f).coerceIn(0.05f, 1f)
-                pts.add(GapScatterPoint(xNorm = xNorm, yNorm = yNorm, isSaffron = row.exitGapBps >= 80))
-            }
-        }
-        pts
+    val scatter = remember(slice.rows, logExitGapPositionBps) {
+        deferredFleetScatter(slice.rows, logExitGapPositionBps)
     }
     val density = LocalDensity.current
     val defaultDotStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
@@ -396,6 +372,7 @@ fun FleetScreen(
 
             // Log-scale Exit Friction Map scatter (pre-filtered points + hoisted Strokes, zero DrawScope allocs)
             item(key = "gap_map", contentType = "gap_map") {
+                val scatterPoints = scatter.value
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
