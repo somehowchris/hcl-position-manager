@@ -1773,6 +1773,37 @@ impl ExecutionJournal {
         Ok(Some(rec))
     }
 
+    /// Returns entries for an optional execution and all pending entries.
+    /// Read clean, current journals with a shared lock. A journal requiring
+    /// recovery or migration still goes through [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalStorage`] on open, migration or read failure.
+    pub fn inspect_status(
+        path: &Path,
+        execution_id: Option<ExecutionId>,
+    ) -> Result<(Vec<JournalEntry>, Vec<JournalEntry>), ExecError> {
+        if let Ok(db) = redb::ReadOnlyDatabase::open(path)
+            && is_journal_up_to_date(&db)?
+        {
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+            let queried = match execution_id {
+                Some(id) => Self::load_entries_for_execution_in(&read_txn, id)?,
+                None => Vec::new(),
+            };
+            return Ok((queried, Self::list_pending_entries_in(&read_txn)?));
+        }
+        let journal = Self::open(path)?;
+        let queried = match execution_id {
+            Some(id) => journal.load_entries_for_execution(id)?,
+            None => Vec::new(),
+        };
+        Ok((queried, journal.list_pending_entries()?))
+    }
+
     /// Loads ALL journal entries belonging to `execution_id`, sorted ascending by `tx_index`
     /// (`R2-M1`: enables multi-envelope canonical settlement verification).
     ///
@@ -1787,6 +1818,13 @@ impl ExecutionJournal {
             .db
             .begin_read()
             .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        Self::load_entries_for_execution_in(&read_txn, execution_id)
+    }
+
+    fn load_entries_for_execution_in(
+        read_txn: &redb::ReadTransaction,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
         let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
             ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
         })?;
@@ -2056,6 +2094,12 @@ impl ExecutionJournal {
             .db
             .begin_read()
             .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        Self::list_pending_entries_in(&read_txn)
+    }
+
+    fn list_pending_entries_in(
+        read_txn: &redb::ReadTransaction,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
         let pending_idx = read_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
             ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
         })?;
@@ -2569,7 +2613,7 @@ pub(crate) fn check_fee_bump(current: TxFees, offered: TxFees) -> Result<(), Exe
 
 /// Checks in a single read-only transaction (zero write txn, zero `fsync`) whether `db` already
 /// has all journal tables initialized and `journal_meta["schema_version"] == CURRENT`.
-fn is_journal_up_to_date(db: &Database) -> Result<bool, ExecError> {
+fn is_journal_up_to_date(db: &impl ReadableDatabase) -> Result<bool, ExecError> {
     let read_txn = db
         .begin_read()
         .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
@@ -4433,6 +4477,28 @@ pub(crate) mod tests {
             let _ = confirmed.remove("logs");
         }
         row
+    }
+
+    #[test]
+    fn status_rebuilds_the_pending_index_then_shares_a_read_lock() {
+        let (dir, journal) = journal();
+        let path = dir.path().join("journal.redb");
+        let entry = executable_entry();
+        let id = entry.execution_id;
+        put_entry(&journal, &entry);
+        assert!(ExecutionJournal::inspect_status(&path, Some(id)).is_err());
+        clear_meta_and_pending_index(&journal);
+        drop(journal);
+
+        let (queried, pending) =
+            ExecutionJournal::inspect_status(&path, Some(id)).expect("migrate");
+        assert_eq!(queried, [entry]);
+        assert_eq!(queried, pending);
+        let _reader = redb::ReadOnlyDatabase::open(&path).expect("reader");
+        assert_eq!(
+            ExecutionJournal::inspect_status(&path, Some(id)).expect("shared"),
+            (queried, pending)
+        );
     }
 
     #[test]

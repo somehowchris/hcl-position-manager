@@ -85,26 +85,13 @@ pub fn run(
     let saga_path = data_dir.join("sagas.redb");
 
     let (queried_saga, active_sagas) = if saga_path.is_file() {
-        let saga_store = CrossChainSagaStore::open(&saga_path)?;
-        saga_store.verify_store_invariants()?;
-        let queried = match queried_saga_id {
-            Some(id) => saga_store.load_saga(id)?,
-            None => None,
-        };
-        let active = saga_store.list_active_sagas()?;
-        (queried, active)
+        CrossChainSagaStore::inspect_status(&saga_path, queried_saga_id)?
     } else {
         (None, Vec::new())
     };
 
     let (queried_execution_entries, pending_journal_entries) = if journal_path.is_file() {
-        let journal = ExecutionJournal::open(&journal_path)?;
-        let queried = match queried_exec_id {
-            Some(id) => journal.load_entries_for_execution(id)?,
-            None => Vec::new(),
-        };
-        let pending = journal.list_pending_entries()?;
-        (queried, pending)
+        ExecutionJournal::inspect_status(&journal_path, queried_exec_id)?
     } else {
         (Vec::new(), Vec::new())
     };
