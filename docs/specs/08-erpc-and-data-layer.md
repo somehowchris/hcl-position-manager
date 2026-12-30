@@ -142,7 +142,7 @@ To power the **Historical Analytics Dashboard** (`hpm analyze --address <addr> -
 - For each checkpoint block $B_k \in \{B_0, \dots, B_N\}$:
   1. `hpm-protocols` emits a batched `Multicall3.aggregate3` read plan covering all protocol positions active at or before $B_k$ (balances, NFT `positions(tokenId)`, vault `convertToAssets` / `getPricePerFullShare`, lending collateral & debt indices, accrued unclaimed incentives, and spot pool states for base-currency Dual Valuation!).
   2. `hpm-rpc` dispatches the batch to `erpc` at `BlockId::Number(B_k)` — `erpc` automatically routes historical blocks ($B_k < \text{head} - 128$) exclusively to **Tier A archive upstreams** (`drpc`, `pokt/nodies`, `mevblocker`, `mainnet.base.org`) and caches the finalized response permanently (`ttl: 0`).
-  3. Writes immutable checkpoint records into `redb` (`historical_checkpoints(chain_id, owner, block_num) -> rkyv-encoded PositionCheckpoint`) so re-opening the Historical Analytics Dashboard or exporting CSV/JSON reconciliations is instantaneous (`< 5 ms` from disk!).
+  3. Writes immutable checkpoint records into `redb` (`historical_checkpoints(chain_id, owner, block_num) -> rkyv-encoded PositionCheckpoint`) so re-opening the Historical Analytics Dashboard or exporting CSV/JSON reconciliations is instantaneous (`< 5 ms` from disk!). The oracle's answer for a block is kept the same way in `block_prices`, keyed by block hash, oracle and token list, so a repeated analysis asks again only for blocks it has not priced.
 
 ---
 

@@ -45,9 +45,9 @@ use hpm_indexer::merkl::{
 };
 use hpm_indexer::{
     AssetBasePrice, BalancerVaultBinding, BytecodeCheckPolicy, CacheOrigin, CashflowDirection,
-    CheckpointCadence, DeltaSyncConfig, DeltaSyncEngine, DiscoveredPositionKind,
-    HistoricalPricingTable, HubTokenClass, HydrationConfig, IndexerError, IndexerStore,
-    NonLogRefreshMode, PoolSeed, PositionActivityStatus, ReversibleAuxiliaryDelta,
+    CheckpointCacheMode, CheckpointCadence, DeltaSyncConfig, DeltaSyncEngine,
+    DiscoveredPositionKind, HistoricalPricingTable, HubTokenClass, HydrationConfig, IndexerError,
+    IndexerStore, NonLogRefreshMode, PoolSeed, PositionActivityStatus, ReversibleAuxiliaryDelta,
     TickHydrationMode, TokenSeed, WalletDiscoveryRequest, WalletHistoryRequest,
     compute_univ4_pool_id, discover_wallet_positions, hydrate_latest_pool_snapshot,
     hydrate_pool_snapshot, reconstruct_wallet_history, resolve_block_by_timestamp_cached,
@@ -4450,7 +4450,7 @@ async fn erc721_self_transfer_stays_active_and_history_slices_footprint_causally
     req.protocols = vec![ProtocolId::UniswapV3, ProtocolId::Weth];
     req.pricing = pricing;
     req.initial_log_chunk_size = 64;
-    req.cache_mode = hpm_indexer::CheckpointCacheMode::ForceRecompute;
+    req.cache_mode = CheckpointCacheMode::ForceRecompute;
 
     let hist = reconstruct_wallet_history(&client, &registry, &store, &req)
         .await
@@ -5137,7 +5137,7 @@ async fn history_cashflow_missing_block_header_fails_closed_never_fabricates_fro
     );
     req.protocols = vec![ProtocolId::Weth];
     req.initial_log_chunk_size = 128;
-    req.cache_mode = hpm_indexer::CheckpointCacheMode::ForceRecompute;
+    req.cache_mode = CheckpointCacheMode::ForceRecompute;
 
     let err = reconstruct_wallet_history(&client, &registry, &store, &req)
         .await
@@ -12407,6 +12407,129 @@ async fn history_cold_vs_warm_exact_report_equality_and_multicall_eth_balance_fo
 }
 
 #[tokio::test]
+async fn repeated_history_reads_only_prices_it_does_not_know() {
+    let registry = load_workspace_registry().unwrap();
+    let oracle = registry
+        .get_by_id(&ContractId::new("aave_v3_oracle_base").unwrap())
+        .unwrap()
+        .address;
+    let wallet = address!("6666666666666666666666666666666666661011");
+    let eoa = address!("6666666666666666666666666666666666669999");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth = address!("4200000000000000000000000000000000000006");
+    let base_ts: u64 = 1_810_000_000;
+    let block = |number: u64, branch: u64| MockBlock {
+        number,
+        hash: keccak256((number + branch).to_be_bytes()),
+        parent_hash: keccak256((number - 1).to_be_bytes()),
+        state_root: keccak256((number + 780_000).to_be_bytes()),
+        timestamp: base_ts + (number - 1_000) * 60,
+        base_fee: 1_000_000,
+    };
+    let price_call = |token: Address| {
+        let mut call = vec![0xb3, 0x59, 0x6f, 0x07];
+        call.extend_from_slice(B256::left_padding_from(token.as_slice()).as_slice());
+        call
+    };
+    let transfer = |from: &MockBlock| MockLogEntry {
+        block_number: from.number,
+        block_hash: from.hash,
+        tx_hash: B256::repeat_byte(0xE0),
+        tx_index: 0,
+        log_index: 0,
+        address: weth,
+        topics: vec![
+            erc20_abi::Transfer::SIGNATURE_HASH,
+            B256::left_padding_from(eoa.as_slice()),
+            B256::left_padding_from(wallet.as_slice()),
+        ],
+        data: U256::from(10_u64.pow(18)).to_be_bytes::<32>().to_vec(),
+    };
+    let set_prices = |mock: &mut MockRpcState, at: &MockBlock, eth_usd: u64| {
+        for (token, usd) in [(weth, eth_usd), (usdc, 1)] {
+            let price = U256::from(usd * 100_000_000).abi_encode();
+            mock.set_call_ok(at.hash, oracle, price_call(token), price);
+        }
+    };
+
+    // Checkpoints at 1000, 1100 and 1200 and a transfer at 1050. The oracle fails at 1200, as do
+    // all tokens but two everywhere.
+    let mut mock = MockRpcState::default();
+    for number in 1_000..=1_300 {
+        mock.put_block(block(number, 0));
+    }
+    for (number, eth_usd) in [(1_000, 1_900), (1_050, 2_000), (1_100, 2_100)] {
+        set_prices(&mut mock, &block(number, 0), eth_usd);
+    }
+    mock.logs.push(transfer(&block(1_050, 0)));
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let base = AssetId::erc20(Chain::Base, usdc);
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 200 * 60,
+        CheckpointCadence::CustomIntervalSecs(100 * 60),
+        1_000..=1_300,
+        base,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = HistoricalPricingTable::strict_canonical_aave_oracle(base, 6);
+    let run = async |store: &IndexerStore, req: &WalletHistoryRequest| {
+        let before = state.read().multicall_calls.load(Ordering::SeqCst);
+        let report = reconstruct_wallet_history(&client, &registry, store, req)
+            .await
+            .unwrap();
+        let calls = state.read().multicall_calls.load(Ordering::SeqCst) - before;
+        assert_eq!(report.all_cashflows.len(), 1);
+        let transfer = report.all_cashflows.first().unwrap();
+        let marks: Vec<_> = report
+            .checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.total_mark_base.clone(), checkpoint.completeness))
+            .collect();
+        ((transfer.amount_base.clone(), marks), calls)
+    };
+    let worth = |usd: u64| Known::Known(U256::from(usd * 1_000_000));
+
+    let (cold, calls) = run(&store, &req).await;
+    assert_eq!(cold.0, worth(2_000));
+    assert_eq!(
+        calls,
+        3 + 4,
+        "three checkpoints and the prices of four blocks"
+    );
+
+    // Only the block without prices is asked for again, also after the store was reopened.
+    assert_eq!(run(&store, &req).await, (cold.clone(), 1));
+    drop(store);
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    assert_eq!(run(&store, &req).await, (cold.clone(), 1));
+
+    req.cache_mode = CheckpointCacheMode::ForceRecompute;
+    assert_eq!(run(&store, &req).await, (cold, 3 + 4));
+    req.cache_mode = CheckpointCacheMode::UseAndPopulateCache;
+
+    // Another block with another price takes the place of the one with the transfer.
+    {
+        let mut mock = state.write();
+        let replaced = block(1_050, 500_000);
+        set_prices(&mut mock, &replaced, 3_000);
+        mock.logs = vec![transfer(&replaced)];
+        mock.put_block(replaced);
+    }
+    assert_eq!(run(&store, &req).await.0.0, worth(3_000));
+
+    store.reset_chain_state_for_rehydrate(Chain::Base).unwrap();
+    assert_eq!(run(&store, &req).await.1, 3 + 4);
+}
+
+#[tokio::test]
 async fn history_slow_network_respects_concurrency_bounds_and_fails_closed_on_drops() {
     use std::time::Duration;
 
@@ -13493,7 +13616,7 @@ async fn history_mid_run_parent_hash_reorg_invalidates_run_cache_and_matches_fre
     let fresh_tmp = TempDir::new().unwrap();
     let fresh_store = IndexerStore::open(fresh_tmp.path()).unwrap();
     let mut fresh_req = req.clone();
-    fresh_req.cache_mode = hpm_indexer::CheckpointCacheMode::ForceRecompute;
+    fresh_req.cache_mode = CheckpointCacheMode::ForceRecompute;
     let fresh = reconstruct_wallet_history(&client, &registry, &fresh_store, &fresh_req)
         .await
         .unwrap();
