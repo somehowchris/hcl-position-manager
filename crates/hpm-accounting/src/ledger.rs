@@ -2377,31 +2377,46 @@ fn pop_front_consumed(
                     consumed.push(consumed_lot_with_id(entry.lot.lot_id, &slice));
                 }
             }
+            // Deque pops leave a contiguous suffix of the indexed lots. Drop the map
+            // once a third has retired so successive rebuilds shrink geometrically.
+            if let Some(index) = queue.seq_index_lazy.get()
+                && index.len().saturating_sub(lots.len()) >= index.len().div_ceil(3)
+            {
+                let _ = queue.seq_index_lazy.take();
+            }
         }
         LotStorage::Indexed(idx) => {
+            // Surviving slots keep their numbers, even if a backdated purchase
+            // changed relief order. As for remove_slot, release a sparse lazy
+            // index. Check before the loop to skip removals on a bulk drain.
+            if queue.seq_index_lazy.get().is_some_and(|index| {
+                let left = index.len().saturating_sub(pop_count);
+                left == 0 || left < index.capacity() / 4
+            }) {
+                let _ = queue.seq_index_lazy.take();
+            }
+            let mut index = queue
+                .seq_index_active
+                .as_mut()
+                .or_else(|| queue.seq_index_lazy.get_mut());
             for _ in 0..pop_count {
                 if let Some(slot) = idx.order_index.pop_front()
                     && let Some(entry) = idx.slots.get_mut(slot).and_then(Option::take)
                     && let Some(slice) = slices.next()
                 {
                     idx.free_slots.push(slot);
-                    if let Some(active) = queue.seq_index_active.as_mut() {
-                        let _ = active.remove(&entry.lot.acquisition_seq);
+                    if let Some(index) = &mut index {
+                        let removed = index.remove(&entry.lot.acquisition_seq);
+                        debug_assert_eq!(
+                            removed,
+                            Some(slot),
+                            "the index must name the recycled slot"
+                        );
                     }
                     consumed.push(consumed_lot_with_id(entry.lot.lot_id, &slice));
                 }
             }
         }
-    }
-    if let Some(index) = queue.seq_index_lazy.get() {
-        // Deque pops leave a contiguous suffix of the indexed lots. Drop the map
-        // once a third has retired so successive rebuilds shrink geometrically.
-        if let LotStorage::Deque { lots, .. } = &queue.storage
-            && index.len().saturating_sub(lots.len()) < index.len().div_ceil(3)
-        {
-            return;
-        }
-        let _ = queue.seq_index_lazy.take();
     }
 }
 
@@ -2836,6 +2851,56 @@ mod tests {
                     Some(lot)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn indexed_pops_keep_survivors_and_forget_recycled_slots() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            for i in 0..15 {
+                ledger
+                    .record_acquisition(buy(&i.to_string(), i * 2))
+                    .expect("acquire");
+            }
+            let late = ledger.next_acquisition_seq;
+            ledger.record_acquisition(buy("late", 1)).expect("backdate");
+            assert!(matches!(queue(&ledger).storage, LotStorage::Indexed(_)));
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            let pos = position();
+            assert!(ledger.open_lot_of(&pos, ASSET, late).is_some());
+            ledger
+                .record_disposal(&sell("", 25))
+                .expect("sell two and split");
+            assert_lazy_index(&ledger);
+            let fresh = ledger.next_acquisition_seq;
+            ledger
+                .record_acquisition(buy("fresh", 7))
+                .expect("reuse slot");
+            assert_lazy_index(&ledger);
+            for sold in [AcquisitionSeq::FIRST, late] {
+                assert!(ledger.open_lot_of(&pos, ASSET, sold).is_none());
+            }
+            assert_eq!(
+                ledger
+                    .open_lot_of(&pos, ASSET, fresh)
+                    .expect("fresh")
+                    .lot_id,
+                "fresh"
+            );
+            for lot in ledger.open_lots() {
+                assert_eq!(
+                    ledger.open_lot_of(&pos, ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+
+            ledger.record_disposal(&sell("", 135)).expect("leave one");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&pos, ASSET, late).is_none());
+            assert_lazy_index(&ledger);
+            ledger.record_disposal(&sell("", 10)).expect("drain");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
         }
     }
 
