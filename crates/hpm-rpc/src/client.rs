@@ -3990,20 +3990,32 @@ impl ErpcClient {
         chain: Chain,
         method: &'static str,
         batch: alloy_rpc_client::BatchRequest<'_>,
-    ) -> Result<(), RpcError> {
-        let _permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: format!("rpc concurrency semaphore closed: {e}"),
-            })?;
-        batch.send().await.map_err(|err| RpcError::RpcCallFailed {
+    ) -> Result<(), (RpcError, Option<TransientRetryKind>)> {
+        let failed = |detail| RpcError::RpcCallFailed {
             chain,
             method,
-            detail: err.to_string(),
+            detail,
+        };
+        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+            (
+                failed(format!("rpc concurrency semaphore closed: {e}")),
+                None,
+            )
+        })?;
+        batch.send().await.map_err(|err| {
+            // HTTP error bodies and JSON-RPC diagnostics cannot signal a lost connection.
+            let kind = match &err {
+                alloy_json_rpc::RpcError::Transport(transport)
+                    if !transport.is_http_error() && !transport.is_non_retryable() =>
+                {
+                    classify_transient_transport_detail(
+                        RpcFailureLayer::Transport,
+                        &format_error_chain(&err),
+                    )
+                }
+                _ => None,
+            };
+            (failed(err.to_string()), kind)
         })
     }
 
@@ -4041,7 +4053,7 @@ impl ErpcClient {
                 break;
             }
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, kind)) = self
                 .send_batch_with_permit(chain, "eth_createAccessList", batch)
                 .await
             {
@@ -4056,6 +4068,11 @@ impl ErpcClient {
                 let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
                 if matches!(mapped, RpcError::ReorgDetected { .. }) {
                     return Err(mapped);
+                }
+                // Retry one unanswered, read-only advisory array within the existing
+                // attempt budget. Missing hints can leave every storage read serial.
+                if attempt == 1 && kind == Some(TransientRetryKind::ImmediateFirstEof) {
+                    continue;
                 }
                 if attempt <= 3 && mapped.can_retry_pinned_read() {
                     tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
@@ -4365,7 +4382,7 @@ impl ErpcClient {
             let mut batch = client.new_batch();
             let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, _)) = self
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
