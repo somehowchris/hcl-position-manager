@@ -3408,6 +3408,7 @@ dependencies = [
  "alloy-sol-types",
  "blake3",
  "bytes",
+ "futures-util",
  "hashbrown 0.15.5",
  "hpm-accounting",
  "hpm-domain",

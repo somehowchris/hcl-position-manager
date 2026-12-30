@@ -13,6 +13,7 @@ alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 hashbrown.workspace = true
 hpm-accounting.workspace = true
 hpm-domain.workspace = true
