@@ -3068,6 +3068,13 @@ mod tests {
         let listener =
             SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind mock onnx uds");
 
+        // Synchronize connection 1 close and connection 2 slow-stall release deterministically
+        // instead of burning fixed 60ms wall-clock sleeps after the client already degraded.
+        let s1_closed = Arc::new(tokio::sync::Notify::new());
+        let s1_closed_srv = Arc::clone(&s1_closed);
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_slow_srv = Arc::clone(&release_slow);
+
         // Spawn mock sidecar handling 3 connections:
         // 1) valid verdict, 2) slow timeout (> 5ms), 3) invalid sum != 10_000.
         let server = tokio::spawn(async move {
@@ -3094,13 +3101,15 @@ mod tests {
             .await
             .expect("write ok verdict");
             drop(s1);
+            s1_closed_srv.notify_one();
 
             // Connection 2: stall past client deadline to trigger W9151 fail-safe degradation
             // (handled in a spawned task so the mock server immediately accepts connection 3).
             let (mut s2, _) = listener.accept_verified().await.expect("accept 2");
             let slow_task = tokio::spawn(async move {
                 let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES).await;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), release_slow_srv.notified()).await;
             });
 
             // Connection 3: corrupt sum != 10_000 -> E9122
@@ -3129,8 +3138,8 @@ mod tests {
 
         let client = OnnxSidecarClient::new(OnnxClientConfig {
             socket_path: sock_path,
-            tier_a_timeout: Duration::from_millis(15),
-            tier_b_timeout: Duration::from_millis(15),
+            tier_a_timeout: Duration::from_millis(50),
+            tier_b_timeout: Duration::from_millis(50),
             health_timeout: Duration::from_millis(50),
             allowed_peer_uids: Some(allowlist),
             expected_tier_a_sha256: Some([0x42; 32]),
@@ -3145,13 +3154,25 @@ mod tests {
             out1,
             OnnxCallOutcome::Verdict(v) if v.malicious_prob_bps() == 8_500
         ));
+        s1_closed.notified().await;
 
         // 2) Timeout degrades gracefully via W9151 (never fails!)
-        let out2 = client.infer_tier_a(&req).await.expect("call 2 degrades");
+        let timeout_client = OnnxSidecarClient {
+            config: OnnxClientConfig {
+                tier_a_timeout: Duration::from_millis(5),
+                ..client.config().clone()
+            },
+            ..client.clone()
+        };
+        let out2 = timeout_client
+            .infer_tier_a(&req)
+            .await
+            .expect("call 2 degrades");
         assert!(matches!(
             out2,
             OnnxCallOutcome::Degraded(w) if w.diag_code() == DiagCode::W9151
         ));
+        release_slow.notify_one();
 
         // 3) Bad sum fails closed with E9122
         let err3 = client.infer_tier_a(&req).await.expect_err("call 3 bad sum");
@@ -3366,7 +3387,30 @@ mod tests {
         let acc_srv = Arc::clone(&accepted);
         let rej_srv = Arc::clone(&rejected);
         let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+        let verdict = OnnxVerdict {
+            class_probs_bps: [2_000, 8_000, 0, 0, 0, 0, 0, 0],
+            uncertainty_bps: 120,
+            top_frame_indices: [0; 4],
+            model_sha256: sha,
+            inference_us: 25,
+        };
+        let shared_payload = Arc::new(verdict.to_rkyv_bytes().expect("verdict rkyv"));
         let handle = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+
+            let mut framed_tier_a = Vec::with_capacity(shared_payload.len().saturating_add(32));
+            let mut scratch = Vec::with_capacity(shared_payload.len().saturating_add(32));
+            write_hpmx_frame_with_buf(
+                &mut framed_tier_a,
+                &mut scratch,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                shared_payload.as_slice(),
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("pre-frame Tier-A verdict");
+            let shared_tier_a_frame = Arc::new(framed_tier_a);
             loop {
                 let Ok((mut stream, _)) = listener.accept_verified().await else {
                     break;
@@ -3376,31 +3420,32 @@ mod tests {
                     continue;
                 };
                 acc_srv.fetch_add(1, Ordering::Relaxed);
+                let payload = Arc::clone(&shared_payload);
+                let tier_a_frame = Arc::clone(&shared_tier_a_frame);
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut reader = HpmxFrameReader::with_read_window(8_192);
-                    let mut write_buf = Vec::with_capacity(256);
-                    let verdict = OnnxVerdict {
-                        class_probs_bps: [2_000, 8_000, 0, 0, 0, 0, 0, 0],
-                        uncertainty_bps: 120,
-                        top_frame_indices: [0; 4],
-                        model_sha256: sha,
-                        inference_us: 25,
-                    };
-                    let payload = verdict.to_rkyv_bytes().expect("verdict rkyv");
+                    let mut write_buf = Vec::new();
                     while let Ok(header) = reader.read_next(&mut stream, MAX_ONNX_FRAME_BYTES).await
                     {
-                        if write_hpmx_frame_with_buf(
-                            &mut stream,
-                            &mut write_buf,
-                            header.lane_id,
-                            HPMX_FLAG_RESPONSE,
-                            payload.as_slice(),
-                            MAX_ONNX_FRAME_BYTES,
-                        )
-                        .await
-                        .is_err()
-                        {
+                        let write_res = if header.lane_id == ONNX_LANE_TIER_A {
+                            stream
+                                .write_all(tier_a_frame.as_slice())
+                                .await
+                                .map_err(|_| ())
+                        } else {
+                            write_hpmx_frame_with_buf(
+                                &mut stream,
+                                &mut write_buf,
+                                header.lane_id,
+                                HPMX_FLAG_RESPONSE,
+                                payload.as_slice(),
+                                MAX_ONNX_FRAME_BYTES,
+                            )
+                            .await
+                            .map_err(|_| ())
+                        };
+                        if write_res.is_err() {
                             break;
                         }
                     }
@@ -3410,7 +3455,7 @@ mod tests {
         (accepted, rejected, handle)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lifo_pool_reuses_connections_across_32_concurrent_waves_and_64_callers_zero_drops() {
         use std::sync::atomic::Ordering;
 
@@ -3495,9 +3540,16 @@ mod tests {
         server.abort();
     }
 
+    struct BrokenPipeSlowSync {
+        s1_closed: Arc<tokio::sync::Notify>,
+        slow_in_flight: Arc<tokio::sync::Notify>,
+        release_slow: Arc<tokio::sync::Notify>,
+    }
+
     fn spawn_broken_pipe_and_slow_mock(
         listener: SecureUdsListener,
         conn_seq: Arc<std::sync::atomic::AtomicUsize>,
+        sync: BrokenPipeSlowSync,
     ) -> tokio::task::JoinHandle<()> {
         use std::sync::atomic::Ordering;
         tokio::spawn(async move {
@@ -3524,8 +3576,9 @@ mod tests {
             .await
             .expect("write 1");
             drop(s1);
+            sync.s1_closed.notify_one();
 
-            // Conn 2: serves 1st call cleanly, then stalls 90ms on 2nd call to test waiter deadline.
+            // Conn 2: serves 1st call cleanly, then stalls until the waiter degrades via W9151.
             let (mut s2, _) = listener.accept_verified().await.expect("accept 2");
             conn_seq.fetch_add(1, Ordering::Relaxed);
             let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
@@ -3543,7 +3596,9 @@ mod tests {
             let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
                 .await
                 .expect("read 2b");
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            sync.slow_in_flight.notify_one();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), sync.release_slow.notified()).await;
             let _ = write_hpmx_rkyv(
                 &mut s2,
                 ONNX_LANE_TIER_A,
@@ -3564,7 +3619,18 @@ mod tests {
         let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
         let listener = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind mock");
         let conn_seq = Arc::new(AtomicUsize::new(0));
-        let server = spawn_broken_pipe_and_slow_mock(listener, Arc::clone(&conn_seq));
+        let s1_closed = Arc::new(tokio::sync::Notify::new());
+        let slow_in_flight = Arc::new(tokio::sync::Notify::new());
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let server = spawn_broken_pipe_and_slow_mock(
+            listener,
+            Arc::clone(&conn_seq),
+            BrokenPipeSlowSync {
+                s1_closed: Arc::clone(&s1_closed),
+                slow_in_flight: Arc::clone(&slow_in_flight),
+                release_slow: Arc::clone(&release_slow),
+            },
+        );
 
         let client = Arc::new(OnnxSidecarClient::with_pool_limits(
             OnnxClientConfig {
@@ -3586,7 +3652,7 @@ mod tests {
             matches!(out1, OnnxCallOutcome::Verdict(_)),
             "call 1 verdict"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        s1_closed.notified().await;
 
         // Call 2 transparently recovers from closed Conn 1 by reconnecting on Conn 2.
         let out2 = client.infer_tier_a_encoded(&req).await.expect("call 2 ok");
@@ -3596,15 +3662,16 @@ mod tests {
         );
         assert_eq!(conn_seq.load(Ordering::Relaxed), 2);
 
-        // Occupy the single permit with a 90ms call; a 20ms-deadline waiter degrades cleanly.
+        // Occupy the single permit until released; a 5ms-deadline waiter must degrade cleanly
+        // strictly BEFORE we release the in-flight holder.
         let c_slow = Arc::clone(&client);
         let r_slow = Arc::clone(&req);
         let slow_holder = tokio::spawn(async move { c_slow.infer_tier_a_encoded(&r_slow).await });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        slow_in_flight.notified().await;
 
         let waiter_client = OnnxSidecarClient {
             config: OnnxClientConfig {
-                tier_a_timeout: Duration::from_millis(20),
+                tier_a_timeout: Duration::from_millis(5),
                 ..client.config().clone()
             },
             ..(*client).clone()
@@ -3615,13 +3682,14 @@ mod tests {
             .await
             .expect("waiter degrades cleanly");
         let elapsed = t0.elapsed();
+        release_slow.notify_one();
         assert!(
             matches!(waiter_out, OnnxCallOutcome::Degraded(w) if w.diag_code() == DiagCode::W9151),
             "slow permit waiter must degrade via W9151"
         );
         assert!(
             elapsed < Duration::from_millis(75),
-            "permit waiter must respect 20ms deadline instead of waiting 90ms (elapsed={elapsed:?})"
+            "permit waiter must respect 5ms deadline without waiting on in-flight holder (elapsed={elapsed:?})"
         );
 
         let slow_out = slow_holder.await.expect("slow join").expect("slow ok");

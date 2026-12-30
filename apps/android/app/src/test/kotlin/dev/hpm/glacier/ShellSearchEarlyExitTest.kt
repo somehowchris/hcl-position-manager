@@ -1,6 +1,7 @@
 package dev.hpm.glacier
 
 import dev.hpm.glacier.bridge.FleetPositionRow
+import dev.hpm.glacier.ui.PositionSearch
 import dev.hpm.glacier.ui.containsQueryIgnoreCase
 import dev.hpm.glacier.ui.findTopMatchingPositions
 import org.junit.Assert.assertEquals
@@ -94,6 +95,48 @@ class ShellSearchEarlyExitTest {
                 assertEquals("Parity mismatch for size=$size query='$q'", expected, actual)
                 assertTrue(actual.size <= 5)
             }
+        }
+    }
+
+    @Test
+    fun extendingAnExhaustiveSearchOnlyExaminesThePriorHits() {
+        val fleet = buildFleet(500)
+        var reads = 0
+        val counted = object : AbstractList<FleetPositionRow>() {
+            override val size: Int get() = fleet.size
+            override fun get(index: Int): FleetPositionRow {
+                reads++
+                return fleet[index]
+            }
+        }
+        val search = PositionSearch(counted)
+        for (q in listOf("Ma", "Makina", "MaX", "Makina Rare")) {
+            assertEquals(referenceSearch(fleet, q), search.find(q))
+        }
+        assertEquals(fleet.size, reads)
+    }
+
+    @Test
+    fun narrowingNeverDropsLaterHitsOrReusesIncompleteResults() {
+        val fleet = List(5) { makeRow(it, "Alpha", "Aave", "Base") } + listOf(
+            makeRow(5, "Alpine", "Alpha", "Base"),
+            makeRow(6, "Alpine peak", "Lido", "Ethereum"),
+        )
+        val search = PositionSearch(fleet)
+        for (q in listOf("", "Al", "Alp", "Alpin", "Alpine p", "Alpine x", "Alpine", "Al", "Lido", "Base")) {
+            assertEquals("query '$q'", referenceSearch(fleet, q), search.find(q))
+        }
+    }
+
+    @Test
+    fun unicodeCaseChangesAndClearingRestartTheSearch() {
+        val fleet = listOf(
+            makeRow(1, "ΟΣΑ", "Aave", "Base"),
+            makeRow(2, "İstanbul", "Morpho", "Ethereum"),
+        )
+        val search = PositionSearch(fleet)
+        for (q in listOf("ΟΣ", "ΟΣΑ", "i", "i\u0307stanbul", "missing", "", "Morpho")) {
+            assertEquals("query '$q'", referenceSearch(fleet, q), search.find(q))
         }
     }
 

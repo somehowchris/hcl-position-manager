@@ -1517,15 +1517,28 @@ impl OfflineWitnessSnapshot {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OfflineAccountIndex {
-    info: Option<SimAccountInfo>,
-    storage: HashMap<U256, U256>,
+    info: SimAccountInfo,
+    storage: OnceLock<HashMap<U256, U256>>,
 }
 
-/// Fast `hashbrown::HashMap` read index built once from an immutable [`OfflineWitnessSnapshot`] so
-/// hot `basic_account`, `code_by_hash`, `storage_at`, and `block_hash` lookups avoid `BTreeMap`
-/// tree traversals while preserving `TMPO19-13` fail-closed missing-witness semantics.
+impl OfflineAccountIndex {
+    #[inline]
+    fn storage_at(&self, snapshot: &OfflineWitnessSnapshot, address: Address, slot: U256) -> U256 {
+        let slots = self.storage.get_or_init(|| {
+            snapshot
+                .storage
+                .range((address, U256::ZERO)..=(address, U256::MAX))
+                .map(|(&(_, key), &value)| (key, value))
+                .collect()
+        });
+        slots.get(&slot).copied().unwrap_or(U256::ZERO)
+    }
+}
+
+/// Read index shared by all handles to an immutable [`OfflineWitnessSnapshot`]. Large storage
+/// tables are indexed one account at a time, only on first use.
 #[derive(Debug)]
 struct OfflineWitnessIndex {
     accounts: HashMap<Address, OfflineAccountIndex>,
@@ -1537,17 +1550,32 @@ impl OfflineWitnessIndex {
     fn from_snapshot(snapshot: &OfflineWitnessSnapshot) -> Self {
         let mut accounts: HashMap<Address, OfflineAccountIndex> =
             HashMap::with_capacity(snapshot.accounts.len());
+        // When there are only a few slots per account, a single linear pass is cheaper
+        // than seeking to each account's range on a full read.
+        let eager = !snapshot.storage.is_empty()
+            && snapshot.storage.len() <= snapshot.accounts.len().saturating_mul(8);
         for (&addr, info) in &snapshot.accounts {
             accounts.insert(
                 addr,
                 OfflineAccountIndex {
-                    info: Some(info.without_code()),
-                    storage: HashMap::new(),
+                    info: info.without_code(),
+                    storage: if eager {
+                        OnceLock::from(HashMap::new())
+                    } else {
+                        OnceLock::new()
+                    },
                 },
             );
         }
-        for (&(addr, slot), &val) in &snapshot.storage {
-            accounts.entry(addr).or_default().storage.insert(slot, val);
+
+        if eager {
+            for (&(addr, slot), &value) in &snapshot.storage {
+                if let Some(acct) = accounts.get_mut(&addr)
+                    && let Some(slots) = acct.storage.get_mut()
+                {
+                    slots.insert(slot, value);
+                }
+            }
         }
 
         let mut code_by_hash: HashMap<B256, SimBytecode> =
@@ -1571,7 +1599,7 @@ impl OfflineWitnessIndex {
 }
 
 /// Deterministic, air-gapped in-memory state database backed by an immutable
-/// `Arc<OfflineWitnessSnapshot>` and a pre-built `hashbrown::HashMap` read index.
+/// `Arc<OfflineWitnessSnapshot>` and a shared read index with lazy per-account storage.
 ///
 /// Cloning is `O(1)` (`Arc::clone`), allowing parallel candidate simulations to share a single
 /// base snapshot while isolating mutations in per-candidate [`CoWStateDelta`] overlays.
@@ -1662,13 +1690,8 @@ impl OfflineWitnessDb {
 impl SimStateRead for OfflineWitnessDb {
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        if let Some(info) = self
-            .index
-            .accounts
-            .get(&address)
-            .and_then(|acct| acct.info.as_ref())
-        {
-            return Ok(Some(info.without_code()));
+        if let Some(acct) = self.index.accounts.get(&address) {
+            return Ok(Some(acct.info.without_code()));
         }
         match self.miss_policy {
             WitnessMissPolicy::FailClosed => Err(SimError::MissingWitness {
@@ -1695,14 +1718,14 @@ impl SimStateRead for OfflineWitnessDb {
     #[inline]
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
         if let Some(acct) = self.index.accounts.get(&address) {
-            if let Some(&val) = acct.storage.get(&slot) {
-                return Ok(val);
-            }
-            if acct.info.is_some() || self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup
-            {
-                return Ok(U256::ZERO);
-            }
-        } else if self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup {
+            return Ok(acct.storage_at(&self.snapshot, address, slot));
+        }
+        // A snapshot may witness a specific slot without an account header. Such a slot is
+        // readable, but it cannot vouch for any other slot under the fail-closed policy.
+        if let Some(&value) = self.snapshot.storage.get(&(address, slot)) {
+            return Ok(value);
+        }
+        if self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup {
             return Ok(U256::ZERO);
         }
         Err(SimError::MissingWitness {
@@ -2092,6 +2115,8 @@ struct ForkStateCache {
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
     block_hashes: ShardedMap<u64, B256>,
+    /// Read-ahead hint only. Concurrent misses can affect batch width, never verification.
+    ancestor_window: AtomicU64,
     prefetched_probes: ShardedMap<B256, ()>,
     gas_quote: Mutex<(u64, Option<PinnedGasQuote>)>,
 }
@@ -2107,6 +2132,7 @@ impl Default for ForkStateCache {
             code_by_hash: ShardedMap::new(),
             storage: ShardedMap::new(),
             block_hashes: ShardedMap::new(),
+            ancestor_window: AtomicU64::new(1),
             prefetched_probes: ShardedMap::new(),
             gas_quote: Mutex::new((0, None)),
         }
@@ -2119,6 +2145,23 @@ impl ForkStateCache {
         self.epoch.0.load(AtomicOrdering::Acquire)
     }
 
+    /// Reset on a jump or an incomplete batch. Only a successful adjacent
+    /// extension can grow the window for the next miss.
+    fn take_ancestor_window(
+        &self,
+        client: &ErpcClient,
+        header: &SnapshotHeader,
+        current: u64,
+        target: u64,
+    ) -> u64 {
+        let window = self.ancestor_window.swap(1, AtomicOrdering::Relaxed);
+        if current.saturating_sub(target) == 1 && client.is_json_rpc_batch_supported(header.chain) {
+            window
+        } else {
+            0
+        }
+    }
+
     fn clear(&self) {
         let _guard = self.clear_lock.lock();
         self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
@@ -2128,6 +2171,7 @@ impl ForkStateCache {
         // `basic_account` -> `code_by_hash` sequence never observes missing code after a clear.
         self.storage.clear();
         self.block_hashes.clear();
+        self.ancestor_window.store(1, AtomicOrdering::Relaxed);
         self.prefetched_probes.clear();
         let mut quote = self.gas_quote.lock();
         quote.0 = quote.0.wrapping_add(1);
@@ -2763,21 +2807,30 @@ async fn fetch_ancestor_block_hashes(
         return Ok(chain_links);
     }
 
-    // Speculatively batch-fetch `target_number..=cur_number` in 1 JSON-RPC array batch
+    // Loops over successively older `BLOCKHASH` values would otherwise need
+    // a two-header batch per step. Reset on a jump or any unverified link.
+    let mut window = cache.take_ancestor_window(client, header, cur_number, target_number);
+    let floor = target_number
+        .saturating_sub(window.saturating_sub(1))
+        .max(header.block_number.saturating_sub(256));
+    // Speculatively batch-fetch `floor..=cur_number` in 1 JSON-RPC array batch
     // (at most 256 headers) so every `parent_hash` link including the terminal link to
     // `target_number` is cross-checked locally against the next header in the batch.
     let speculative = client
-        .fetch_headers_by_range_batch(header.chain, target_number..=cur_number)
+        .fetch_headers_by_range_batch(header.chain, floor..=cur_number)
         .await
         .unwrap_or_default();
 
-    while cur_number > target_number {
+    while cur_number > floor {
         let prev_num = cur_number.saturating_sub(1);
         let speculative_claimed_parent = if let Some(blk) = speculative.get(&cur_number)
             && blk.block_number == cur_number
             && blk.block_hash == cur_hash
         {
             if blk.parent_hash == cur_hash || (prev_num > 0 && blk.parent_hash.is_zero()) {
+                if cur_number <= target_number {
+                    break;
+                }
                 return Err(SimError::ReorgDetected {
                     expected: cur_hash,
                     observed: blk.parent_hash,
@@ -2800,6 +2853,12 @@ async fn fetch_ancestor_block_hashes(
             None
         };
 
+        // Cache extra ancestors only along the same corroborated chain. Never
+        // walk by hash or fail the requested lookup for an optional older link.
+        if cur_number <= target_number {
+            break;
+        }
+        window = 0;
         let blk = client
             .fetch_block_by_hash(header.chain, cur_hash)
             .await
@@ -2827,6 +2886,12 @@ async fn fetch_ancestor_block_hashes(
         chain_links.push((cur_number, cur_hash));
     }
 
+    if window > 0 && cur_number == floor {
+        // Double only after verifying the entire contiguous batch.
+        cache
+            .ancestor_window
+            .store(window.saturating_mul(2).min(32), AtomicOrdering::Relaxed);
+    }
     Ok(chain_links)
 }
 
@@ -3743,6 +3808,58 @@ mod tests {
         assert_send_sync::<OfflineWitnessDb>();
         assert_send_sync::<ErpcForkDb>();
         assert_send_sync::<SimBackendDb>();
+    }
+
+    #[test]
+    fn offline_storage_index_is_lazy_shared_and_isolated_by_account() {
+        let first = Address::repeat_byte(0x31);
+        let next = Address::repeat_byte(0x32);
+        let orphan = Address::repeat_byte(0x33);
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_empty_account(first);
+        snap.insert_empty_account(next);
+        for i in 1u64..=16 {
+            snap.insert_storage(first, U256::from(i), U256::from(i));
+        }
+        snap.insert_storage(first, U256::ZERO, U256::from(11));
+        snap.insert_storage(first, U256::MAX, U256::from(12));
+        snap.insert_storage(next, U256::ZERO, U256::from(21));
+        snap.insert_storage(orphan, U256::ZERO, U256::from(31));
+
+        let shared = Arc::new(snap);
+        let db = OfflineWitnessDb::from_shared(Arc::clone(&shared), WitnessMissPolicy::FailClosed);
+        let indexed = |addr| {
+            db.index
+                .accounts
+                .get(&addr)
+                .is_some_and(|acct| acct.storage.get().is_some())
+        };
+        assert!(!indexed(first));
+        assert!(!indexed(next));
+        let other = db.share();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(other.storage_at(first, U256::ZERO), Ok(U256::from(11)));
+            });
+            assert_eq!(db.storage_at(first, U256::MAX), Ok(U256::from(12)));
+        });
+        assert!(indexed(first));
+        assert!(!indexed(next));
+        assert_eq!(other.storage_at(next, U256::ZERO), Ok(U256::from(21)));
+        assert!(indexed(next));
+        assert_eq!(db.storage_at(next, U256::MAX), Ok(U256::ZERO));
+
+        let lenient =
+            OfflineWitnessDb::from_shared(shared, WitnessMissPolicy::AllowEmptyAccountLookup);
+        for handle in [&db, &lenient] {
+            assert_eq!(handle.storage_at(orphan, U256::ZERO), Ok(U256::from(31)));
+        }
+        assert!(matches!(
+            db.storage_at(orphan, U256::MAX),
+            Err(SimError::MissingWitness { .. })
+        ));
+        assert_eq!(lenient.storage_at(orphan, U256::MAX), Ok(U256::ZERO));
+        assert_eq!(lenient.basic_account(orphan), Ok(None));
     }
 
     #[test]

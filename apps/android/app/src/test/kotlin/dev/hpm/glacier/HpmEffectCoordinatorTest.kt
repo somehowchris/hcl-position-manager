@@ -158,6 +158,40 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun failedPositionsRefreshUpdatesConnectivityBeforeErrorBodyCompletes() {
+        val headersSent = CountDownLatch(1)
+        val releaseBody = CountDownLatch(1)
+        val server = LoopbackTestServer { _, out ->
+            val headers = "HTTP/1.1 503 Service Unavailable\r\n" +
+                "Content-Length: 4\r\nETag: \"failed\"\r\nConnection: close\r\n\r\n"
+            out.write(headers.toByteArray())
+            out.flush()
+            headersSent.countDown()
+            releaseBody.await(10, TimeUnit.SECONDS)
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val base = "http://127.0.0.1:${server.port}"
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(base))
+            val before = repo.fleet.value
+            val request = worker.submit { runBlocking { coordinator.executeRefreshPortfolioSnapshot() } }
+            assertTrue(headersSent.await(5, TimeUnit.SECONDS))
+            request.get(3, TimeUnit.SECONDS)
+            assertEquals(ConnectivityState.OFFLINE_503, repo.shell.value.connectivity)
+            assertEquals(before, repo.fleet.value)
+            assertNull(coordinator.cachedEtagFor("$base/v1/positions"))
+        } finally {
+            releaseBody.countDown()
+            coordinator.stop()
+            worker.shutdownNow()
+            server.close()
+        }
+    }
+
+    @Test
     fun refreshFetchesPositionsWithEtag304AndIssuesNoUnusedSagasFetch() = runBlocking {
         val positionsCalls = AtomicInteger(0)
         val sagasCalls = AtomicInteger(0)
