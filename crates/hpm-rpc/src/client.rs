@@ -5616,14 +5616,42 @@ impl ErpcClient {
             return classify_log_batch_send_error(chain, unit.windows, detail);
         }
 
+        Self::collect_log_batch_waiters(chain, unit.windows, waiters).await
+    }
+
+    async fn collect_log_batch_waiters(
+        chain: Chain,
+        windows: Vec<BlockWindow>,
+        waiters: Vec<(BlockWindow, Waiter<Vec<Log>>)>,
+    ) -> LogUnitOutcome {
+        let mut missing_id = false;
         let mut results = Vec::with_capacity(waiters.len());
         for (w, waiter) in waiters {
-            let item_res = waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getLogs",
-                detail: err.to_string(),
+            let item_res = waiter.await.map_err(|err| {
+                // Only a missing waiter qualifies. A node can return the same
+                // text in an ordinary JSON-RPC error.
+                let detail = err.to_string();
+                if let Some(transport) = err.as_transport_err()
+                    && transport.recoverable()
+                    && detail.starts_with("missing response for request with ID ")
+                {
+                    missing_id = true;
+                }
+                RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getLogs",
+                    detail,
+                }
             });
             results.push((w, item_res));
+        }
+        // Require two matched IDs to rule out a single-object reply. Mixed errors
+        // keep the existing batch rejection and item error precedence.
+        if missing_id
+            && results.len() >= 3
+            && results.iter().filter(|(_, res)| res.is_err()).count() == 1
+        {
+            return LogUnitOutcome::BatchIncomplete { windows };
         }
         LogUnitOutcome::Items {
             was_batch: LogUnitBatchKind::Batch,
@@ -5661,6 +5689,14 @@ impl ErpcClient {
             LogUnitOutcome::BatchTransientTimeout { windows, detail } => {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 scheduler.on_transient_timeout(chain, windows, detail)
+            }
+            LogUnitOutcome::BatchIncomplete { windows } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                if !scheduler.retry_incomplete_batch(&windows) {
+                    self.disable_json_rpc_batch(chain);
+                    scheduler.on_batch_unsupported(windows);
+                }
+                Ok(0)
             }
             LogUnitOutcome::Items { was_batch, results } => {
                 self.apply_log_item_results(chain, scheduler, completed_pages, was_batch, results)
@@ -6138,6 +6174,9 @@ enum LogUnitOutcome {
     BatchTransientTimeout {
         windows: Vec<BlockWindow>,
         detail: String,
+    },
+    BatchIncomplete {
+        windows: Vec<BlockWindow>,
     },
     Fatal(RpcError),
 }
