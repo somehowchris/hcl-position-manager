@@ -605,6 +605,20 @@ impl StateStore {
         })
     }
 
+    /// A rewind will replace this row. Take its validated plan only if the
+    /// current transaction still sees every original byte. A failed write
+    /// can leave an empty cache, but never a cursor from an uncommitted row.
+    pub(super) fn take_for_rewind(&self, id: RunId, step: u16, bytes: &[u8]) -> Option<ApplyRun> {
+        let cached = self.run_cache.0.lock().take_if(|entry| {
+            matches!(&entry.run, CachedRun::Open(run) if run.run == id && step < run.next_step)
+                && entry.bytes == bytes
+        })?;
+        let CachedRun::Open(run) = cached.run else {
+            return None;
+        };
+        Arc::into_inner(run)
+    }
+
     /// Moves a run to `next_step` and `state`.
     ///
     /// A run passes a step once that step's executable is included (§5.3.8: the next executable
@@ -3029,5 +3043,85 @@ fn switching_to_a_smaller_row_releases_oversized_capacity() {
             assert!(entry.bytes.capacity() <= 2 * entry.bytes.len());
         }
     }
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn rewind_consumes_only_a_matching_open_plan_and_rechecks_the_row() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(21)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.write_pending(&rec).expect("pending");
+    let tx_hash = B256::repeat_byte(22);
+    let block_hash = B256::repeat_byte(23);
+    let broadcast = PendingState::Broadcast { tx_hash, nonce: 1 };
+    store
+        .mark_pending(rec.executable, broadcast)
+        .expect("broadcast");
+    let included = PendingState::Included {
+        tx_hash,
+        block: 2,
+        block_hash,
+        success: true,
+    };
+    store
+        .mark_pending(rec.executable, included)
+        .expect("included");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("advance");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("warm");
+    assert!(store.run_cache.0.lock().is_some());
+
+    // Same key and length, wrong record version. Recovery must still fail
+    // and roll back the pending transition made before reading the run.
+    let replace = |row: &ApplyRun| {
+        store
+            .write(|txn| {
+                put(
+                    &mut txn.open_table(RUNS)?,
+                    Table::Runs,
+                    &run_key(&row.run),
+                    row,
+                )
+            })
+            .expect("write test row");
+    };
+    let pending = || {
+        store
+            .read(|txn| {
+                get_row::<_, PendingRow>(&txn.open_table(PENDING)?, &pending_key(&rec.executable))
+            })
+            .expect("read pending")
+            .expect("pending row")
+            .record
+            .state
+    };
+    run.next_step = 1;
+    let version = run.schema_version;
+    run.schema_version = 0;
+    replace(&run);
+    assert!(matches!(
+        store.drop_reorged(rec.chain, block_hash),
+        Err(StateError::VersionMismatch { found: 0, .. })
+    ));
+    assert_eq!(pending(), included);
+    assert!(store.run_cache.0.lock().is_some());
+    run.schema_version = version;
+    replace(&run);
+    store.drop_reorged(rec.chain, block_hash).expect("rewind");
+    assert!(store.run_cache.0.lock().is_none());
+    assert_eq!(pending(), broadcast);
+    assert!(matches!(
+        store.advance_run(run.run, 1, RunState::Active),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::StepNotIncluded,
+            ..
+        })
+    ));
     store.verify_invariants().expect("valid store");
 }

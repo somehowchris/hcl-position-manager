@@ -215,6 +215,7 @@ impl StateStore {
                     runs_with_inflight.insert(RunId(B256::from(*run_bytes.value())));
                 }
                 reconcile_reorged_runs(
+                    self,
                     &mut txn.open_table(RUNS)?,
                     &mut active_runs,
                     &mut earmarks,
@@ -433,6 +434,7 @@ fn restore_binding(
 /// most one open run per holder across all currently open runs and `Finished` runs that now have
 /// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
 fn reconcile_reorged_runs(
+    store: &StateStore,
     runs_table: &mut RedbTable<'_, &'static [u8; ID_KEY_LEN], &'static [u8]>,
     active_runs: &mut RedbTable<'_, &'static [u8; ACTIVE_RUN_KEY_LEN], ()>,
     earmarks: &mut EarmarkTables<'_>,
@@ -445,8 +447,14 @@ fn reconcile_reorged_runs(
 
     let mut all = Vec::with_capacity(relevant_ids.len());
     for run_id in relevant_ids {
-        if let Some(run) = get_row::<_, ApplyRun>(&*runs_table, &run_key(&run_id))? {
-            all.push(run);
+        if let Some(row) = runs_table.get(&run_key(&run_id))? {
+            let cached = reorged_min_step
+                .get(&run_id)
+                .and_then(|&step| store.take_for_rewind(run_id, step, row.value()));
+            all.push(match cached {
+                Some(run) => run,
+                None => decode_row(row.value())?,
+            });
         }
     }
     let mut modified: BTreeSet<RunId> = BTreeSet::new();
