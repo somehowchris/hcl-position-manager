@@ -2011,7 +2011,7 @@ pub async fn post_diff(
     let worker_state = state.share();
     let err_instance = String::from(instance.as_str());
     let err_trace_id = String::from(trace_id.as_str());
-    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+    tokio::task::spawn_blocking(move || -> Result<Response, ApiError> {
         let _permit = permit;
         let path = req.path.as_deref().unwrap_or("strategy.hcl");
         let bindings_bytes = input_bindings_bytes(&req.input_bindings);
@@ -2204,6 +2204,8 @@ pub async fn post_diff(
                 entries: entries.as_slice(),
                 diagnostics,
             })
+            .map(Bytes::from)
+            .map(json_bytes_ok_response)
             .map_err(|err| ApiError::Internal {
                 diag_code: DiagCode::E8001,
                 detail: format!("failed serializing diff response: {err}"),
@@ -2244,7 +2246,7 @@ pub async fn post_diff(
             excluded_non_zero_slots.sort_unstable();
             excluded_non_zero_slots.dedup();
             let total_non_zero = observed_index.non_zero_len();
-            let mut destroyed_ranges: Vec<&[u8]> =
+            let mut destroyed_ranges: Vec<Bytes> =
                 Vec::with_capacity(excluded_non_zero_slots.len().saturating_add(1));
             let mut destroyed_bytes = 0usize;
             let mut cursor = 0usize;
@@ -2274,8 +2276,9 @@ pub async fn post_diff(
                 program_id.as_str(),
                 counts,
                 &desired_entries,
-                &destroyed_ranges,
+                destroyed_ranges,
                 destroyed_bytes,
+                observed_index.destroy_json_capacity,
                 diagnostics,
             )
             .map_err(|err| ApiError::Internal {
@@ -2292,14 +2295,7 @@ pub async fn post_diff(
         detail: format!("strategy diff worker failed: {err}"),
         instance: err_instance,
         trace_id: err_trace_id,
-    })??;
-
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Ok(resp)
+    })?
 }
 
 #[derive(Debug)]
@@ -2438,13 +2434,19 @@ fn encode_diff_response_json(
     program_id: &str,
     counts: DiffSummaryCounts,
     desired_entries: &[PositionDiffEntryDto],
-    destroyed_ranges: &[&[u8]],
+    destroyed_ranges: Vec<Bytes>,
     destroyed_bytes: usize,
+    arena_capacity: usize,
     diagnostics: &DiagnosticEnvelopeDto,
-) -> Result<Vec<u8>, std::io::Error> {
+) -> Result<Response, std::io::Error> {
+    // Avoid pinning large allocations for small or sparse replies, and
+    // avoid turning a fragmented response into many small socket writes.
+    let share = destroyed_bytes >= 64 * 1024
+        && destroyed_bytes.saturating_mul(2) >= arena_capacity
+        && destroyed_ranges.len() <= 128;
     let cap = 256usize
         .saturating_add(desired_entries.len().saturating_mul(256))
-        .saturating_add(destroyed_bytes);
+        .saturating_add(if share { 0 } else { destroyed_bytes });
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(br#"{"schema_version":"#);
     serde_json::to_writer(&mut out, SCHEMA_VERSION).map_err(std::io::Error::other)?;
@@ -2463,19 +2465,40 @@ fn encode_diff_response_json(
         serde_json::to_writer(&mut out, entry).map_err(std::io::Error::other)?;
         wrote_any = true;
     }
-    for chunk in destroyed_ranges {
-        // Every chunk in `destroy_json_arena` starts with a leading `b','` byte.
-        if wrote_any {
-            out.extend_from_slice(chunk);
-        } else if let Some(without_leading_comma) = chunk.strip_prefix(b",") {
-            out.extend_from_slice(without_leading_comma);
+    let mut parts = Vec::new();
+    if share {
+        parts.reserve(destroyed_ranges.len().saturating_add(2));
+        parts.push(Bytes::from(core::mem::take(&mut out)));
+    }
+    for mut chunk in destroyed_ranges {
+        // Every chunk starts with a leading comma, except at the very start of the list.
+        if !wrote_any && chunk.first() == Some(&b',') {
+            chunk = chunk.slice(1..);
+        }
+        if share {
+            parts.push(chunk);
+        } else {
+            out.extend_from_slice(&chunk);
         }
         wrote_any = true;
     }
     out.extend_from_slice(br#"],"diagnostics":"#);
     serde_json::to_writer(&mut out, diagnostics).map_err(std::io::Error::other)?;
     out.push(b'}');
-    Ok(out)
+    if !share {
+        return Ok(json_bytes_ok_response(Bytes::from(out)));
+    }
+    parts.push(Bytes::from(out));
+    let len = parts.iter().map(Bytes::len).sum::<usize>();
+    let stream = stream::iter(parts.into_iter().map(Ok::<_, std::convert::Infallible>));
+    let mut resp = axum::body::Body::from_stream(stream).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 /// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
