@@ -2661,6 +2661,40 @@ mod tests {
     use super::{CryptoFlavor, POW10_I512, POW10_U512, cubic_scale_divisor, pow10};
     use crate::math::fixed::I512;
 
+    fn run_parallel_range(total: usize, batch: usize, work: impl Fn(usize) + Sync) {
+        const MAX_WORKERS: usize = 8;
+        let batch = batch.max(1);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(total.div_ceil(batch));
+        if workers <= 1 {
+            for idx in 0..total {
+                work(idx);
+            }
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                loop {
+                    let start = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = start.saturating_add(batch).min(total);
+                    for idx in start..end {
+                        work(idx);
+                    }
+                }
+            };
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+
     fn ref_cubic_scale_divisor(threshold: U512, flavor: CryptoFlavor) -> I512 {
         let exponents: &[usize] = if matches!(flavor, CryptoFlavor::Three) {
             &[48, 44, 40, 36, 32, 28, 24, 20]
@@ -2698,7 +2732,8 @@ mod tests {
             samples.push(p2);
             samples.push(p2 + U512::ONE);
         }
-        for threshold in samples {
+        run_parallel_range(samples.len(), 16, |idx| {
+            let threshold = samples.get(idx).copied().unwrap();
             for flavor in [CryptoFlavor::Two, CryptoFlavor::Three] {
                 assert_eq!(
                     cubic_scale_divisor(threshold, flavor),
@@ -2706,7 +2741,7 @@ mod tests {
                     "divisor mismatch at threshold={threshold}"
                 );
             }
-        }
+        });
 
         // Verify every compile-time `Recip64` constant matches `reciprocal_2by1`.
         for (d, r) in [
@@ -3251,6 +3286,7 @@ mod tests {
             prng
         };
 
+        let mut all_cases: Vec<(usize, U256)> = Vec::with_capacity(256 * 20);
         for bits in 1usize..=256 {
             let lo = U256::ONE << (bits - 1);
             let hi = if bits == 256 {
@@ -3258,61 +3294,62 @@ mod tests {
             } else {
                 (U256::ONE << bits) - U256::ONE
             };
-            let mut cases = vec![lo, hi];
+            all_cases.push((bits, lo));
+            all_cases.push((bits, hi));
             if lo > U256::ONE {
-                cases.push(lo + U256::ONE);
+                all_cases.push((bits, lo + U256::ONE));
             }
             if hi > lo {
-                cases.push(hi - U256::ONE);
+                all_cases.push((bits, hi - U256::ONE));
             }
             for _ in 0..16 {
                 let raw = U256::from_limbs([next_u64(), next_u64(), next_u64(), next_u64()]);
                 let masked = (raw >> (256 - bits)) | lo;
-                cases.push(masked);
-            }
-            for val in cases {
-                let approx = cbrt_divfree_u256(val);
-                let lo_cand = U256::from(approx.saturating_sub(1));
-                let hi_cand = U256::from(approx.saturating_add(2));
-                assert!(
-                    lo_cand
-                        .checked_mul(lo_cand)
-                        .and_then(|s| s.checked_mul(lo_cand))
-                        .is_some_and(|c| c <= val),
-                    "cbrt_divfree_u256 too high (> +1) at bits={bits}, val={val}, approx={approx}"
-                );
-                assert!(
-                    hi_cand
-                        .checked_mul(hi_cand)
-                        .and_then(|s| s.checked_mul(hi_cand))
-                        .is_none_or(|c| c > val),
-                    "cbrt_divfree_u256 too low (< -1) at bits={bits}, val={val}, approx={approx}"
-                );
-
-                // Verify 0-wei parity with Vyper's 7-iteration scaled Newton cbrt on the same scaled input.
-                let s512 = u256_to_u512(val);
-                let log2 = s512.bit_len().saturating_sub(1);
-                let mantissa: u64 = match log2 % 3 {
-                    0 => 1_000_000,
-                    1 => 1_260_000,
-                    _ => 1_587_600,
-                };
-                let mut ref_root =
-                    ((U512::ONE << (log2 / 3)) * U512::from(mantissa)) / U512::from(1_000_000u64);
-                for _ in 0..7 {
-                    if ref_root.is_zero() {
-                        break;
-                    }
-                    ref_root =
-                        ((ref_root << 1usize) + s512 / (ref_root * ref_root)) / U512::from(3u64);
-                }
-                assert_eq!(
-                    U512::from(curve_cbrt_u256_exact(val)),
-                    ref_root,
-                    "curve_cbrt_u256_exact diverged from Vyper at bits={bits}, val={val}"
-                );
+                all_cases.push((bits, masked));
             }
         }
+        run_parallel_range(all_cases.len(), 64, |idx| {
+            let (bits, val) = all_cases.get(idx).copied().unwrap();
+            let approx = cbrt_divfree_u256(val);
+            let lo_cand = U256::from(approx.saturating_sub(1));
+            let hi_cand = U256::from(approx.saturating_add(2));
+            assert!(
+                lo_cand
+                    .checked_mul(lo_cand)
+                    .and_then(|s| s.checked_mul(lo_cand))
+                    .is_some_and(|c| c <= val),
+                "cbrt_divfree_u256 too high (> +1) at bits={bits}, val={val}, approx={approx}"
+            );
+            assert!(
+                hi_cand
+                    .checked_mul(hi_cand)
+                    .and_then(|s| s.checked_mul(hi_cand))
+                    .is_none_or(|c| c > val),
+                "cbrt_divfree_u256 too low (< -1) at bits={bits}, val={val}, approx={approx}"
+            );
+
+            // Verify 0-wei parity with Vyper's 7-iteration scaled Newton cbrt on the same scaled input.
+            let s512 = u256_to_u512(val);
+            let log2 = s512.bit_len().saturating_sub(1);
+            let mantissa: u64 = match log2 % 3 {
+                0 => 1_000_000,
+                1 => 1_260_000,
+                _ => 1_587_600,
+            };
+            let mut ref_root =
+                ((U512::ONE << (log2 / 3)) * U512::from(mantissa)) / U512::from(1_000_000u64);
+            for _ in 0..7 {
+                if ref_root.is_zero() {
+                    break;
+                }
+                ref_root = ((ref_root << 1usize) + s512 / (ref_root * ref_root)) / U512::from(3u64);
+            }
+            assert_eq!(
+                U512::from(curve_cbrt_u256_exact(val)),
+                ref_root,
+                "curve_cbrt_u256_exact diverged from Vyper at bits={bits}, val={val}"
+            );
+        });
     }
 
     #[test]
@@ -3321,61 +3358,77 @@ mod tests {
 
         use super::{MAX_D_U128, RecipSmall, WAD_U128, newton_y, newton_y_u128, newton_y_u512};
 
-        let mut fast_two_hits = 0usize;
-        let mut fallback_two_hits = 0usize;
-        for ann in [4_000u64, 400_000, 400_001, 40_000_000] {
-            for gamma in [
-                10_000_000_000u64,
-                145_000_000_000_000,
-                19_999_999_999_999_999,
-                20_000_000_000_000_000,
-                20_000_000_000_000_001,
-                150_000_000_000_000_000,
-            ] {
-                for d_u128 in [
-                    1_000_000_000_000_000_000u128,
-                    10_000_000u128 * WAD_U128,
-                    MAX_D_U128,
-                ] {
-                    let d_recip = RecipSmall::new(d_u128);
-                    for ratio_bps in [500u128, 2_500, 5_000, 10_000, 20_000, 80_000] {
-                        let x_val = (d_u128 / 10_000).saturating_mul(ratio_bps) + 7;
-                        for out_idx in [0usize, 1] {
-                            let xp = if out_idx == 1 {
-                                [U256::from(x_val), U256::from(d_u128 / 2)]
-                            } else {
-                                [U256::from(d_u128 / 2), U256::from(x_val)]
-                            };
-                            let ref_res = newton_y_u512(ann, gamma, &xp, d_u128, out_idx, d_recip)
-                                .map_err(|e| e.to_string());
-                            let fast_opt = newton_y_u128(ann, gamma, &xp, d_u128, out_idx, d_recip)
-                                .map(|r| r.map_err(|e| e.to_string()));
-                            if let Some(fast_res) = fast_opt {
-                                fast_two_hits += 1;
-                                assert_eq!(
-                                    fast_res, ref_res,
-                                    "TwoCrypto u128/u512 mismatch ann={ann} gamma={gamma} d={d_u128} x={x_val}"
-                                );
-                            } else {
-                                fallback_two_hits += 1;
-                            }
-                            assert_eq!(
-                                newton_y(
-                                    U256::from(ann),
-                                    U256::from(gamma),
-                                    &xp,
-                                    U256::from(d_u128),
-                                    out_idx
-                                )
-                                .map_err(|e| e.to_string()),
-                                ref_res
-                            );
-                        }
-                    }
-                }
+        let anns = [4_000u64, 400_000, 400_001, 40_000_000];
+        let gammas = [
+            10_000_000_000u64,
+            145_000_000_000_000,
+            19_999_999_999_999_999,
+            20_000_000_000_000_000,
+            20_000_000_000_000_001,
+            150_000_000_000_000_000,
+        ];
+        let ds = [
+            (
+                1_000_000_000_000_000_000u128,
+                RecipSmall::new(1_000_000_000_000_000_000u128),
+            ),
+            (
+                10_000_000u128 * WAD_U128,
+                RecipSmall::new(10_000_000u128 * WAD_U128),
+            ),
+            (MAX_D_U128, RecipSmall::new(MAX_D_U128)),
+        ];
+        let ratios = [500u128, 2_500, 5_000, 10_000, 20_000, 80_000];
+        let total = anns.len() * gammas.len() * ds.len() * ratios.len() * 2;
+        let fast_two_hits = std::sync::atomic::AtomicUsize::new(0);
+        let fallback_two_hits = std::sync::atomic::AtomicUsize::new(0);
+
+        run_parallel_range(total, 16, |mut idx| {
+            let out_idx = idx % 2;
+            idx /= 2;
+            let ratio_bps = ratios.get(idx % ratios.len()).copied().unwrap();
+            idx /= ratios.len();
+            let (d_u128, d_recip) = ds.get(idx % ds.len()).copied().unwrap();
+            idx /= ds.len();
+            let gamma = gammas.get(idx % gammas.len()).copied().unwrap();
+            idx /= gammas.len();
+            let ann = anns.get(idx).copied().unwrap();
+
+            let x_val = (d_u128 / 10_000).saturating_mul(ratio_bps) + 7;
+            let xp = if out_idx == 1 {
+                [U256::from(x_val), U256::from(d_u128 / 2)]
+            } else {
+                [U256::from(d_u128 / 2), U256::from(x_val)]
+            };
+            let ref_res =
+                newton_y_u512(ann, gamma, &xp, d_u128, out_idx, d_recip).map_err(|e| e.to_string());
+            let fast_opt = newton_y_u128(ann, gamma, &xp, d_u128, out_idx, d_recip)
+                .map(|r| r.map_err(|e| e.to_string()));
+            if let Some(fast_res) = fast_opt {
+                fast_two_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    fast_res, ref_res,
+                    "TwoCrypto u128/u512 mismatch ann={ann} gamma={gamma} d={d_u128} x={x_val}"
+                );
+            } else {
+                fallback_two_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-        }
-        assert!(fast_two_hits > 100 && fallback_two_hits > 0);
+            assert_eq!(
+                newton_y(
+                    U256::from(ann),
+                    U256::from(gamma),
+                    &xp,
+                    U256::from(d_u128),
+                    out_idx
+                )
+                .map_err(|e| e.to_string()),
+                ref_res
+            );
+        });
+        assert!(
+            fast_two_hits.load(std::sync::atomic::Ordering::Relaxed) > 100
+                && fallback_two_hits.load(std::sync::atomic::Ordering::Relaxed) > 0
+        );
     }
 
     #[test]
@@ -3384,64 +3437,77 @@ mod tests {
 
         use super::{MAX_D_U128, RecipSmall, WAD_U128, newton_y, newton_y_u128, newton_y_u512};
 
-        let mut fast_tri_hits = 0usize;
-        for ann in [2_700u64, 2_000_000, 46_105_987, 270_000_000] {
-            for gamma in [
-                10_000_000_000u64,
-                11_809_167_828_999,
-                10_000_000_000_000_000,
-                50_000_000_000_000_000,
-            ] {
-                for d_u128 in [
-                    1_000_000_000_000_000_000u128,
-                    30_000_000u128 * WAD_U128,
-                    MAX_D_U128 / 10,
-                ] {
-                    let d_recip = RecipSmall::new(d_u128);
-                    for (rx, rz) in [
-                        (3_333u128, 3_333u128),
-                        (1_000, 6_000),
-                        (6_500, 5_500),
-                        (500, 500),
-                        (20_000, 20_000),
-                    ] {
-                        let x_val = U256::from((d_u128 / 10_000).saturating_mul(rx) + 3);
-                        let z_val = U256::from((d_u128 / 10_000).saturating_mul(rz) + 7);
-                        let fill = U256::from(d_u128 / 3);
-                        for out_idx in [0usize, 1, 2] {
-                            let xp = match out_idx {
-                                0 => [fill, x_val, z_val],
-                                1 => [x_val, fill, z_val],
-                                _ => [x_val, z_val, fill],
-                            };
-                            let ref_res = newton_y_u512(ann, gamma, &xp, d_u128, out_idx, d_recip)
-                                .map_err(|e| e.to_string());
-                            let fast_opt = newton_y_u128(ann, gamma, &xp, d_u128, out_idx, d_recip)
-                                .map(|r| r.map_err(|e| e.to_string()));
-                            if let Some(fast_res) = fast_opt {
-                                fast_tri_hits += 1;
-                                assert_eq!(
-                                    fast_res, ref_res,
-                                    "TriCrypto u128/u512 mismatch ann={ann} gamma={gamma} d={d_u128} rx={rx} rz={rz}"
-                                );
-                            }
-                            assert_eq!(
-                                newton_y(
-                                    U256::from(ann),
-                                    U256::from(gamma),
-                                    &xp,
-                                    U256::from(d_u128),
-                                    out_idx
-                                )
-                                .map_err(|e| e.to_string()),
-                                ref_res
-                            );
-                        }
-                    }
-                }
+        let anns = [2_700u64, 2_000_000, 46_105_987, 270_000_000];
+        let gammas = [
+            10_000_000_000u64,
+            11_809_167_828_999,
+            10_000_000_000_000_000,
+            50_000_000_000_000_000,
+        ];
+        let ds = [
+            (
+                1_000_000_000_000_000_000u128,
+                RecipSmall::new(1_000_000_000_000_000_000u128),
+            ),
+            (
+                30_000_000u128 * WAD_U128,
+                RecipSmall::new(30_000_000u128 * WAD_U128),
+            ),
+            (MAX_D_U128 / 10, RecipSmall::new(MAX_D_U128 / 10)),
+        ];
+        let ratio_pairs = [
+            (3_333u128, 3_333u128),
+            (1_000, 6_000),
+            (6_500, 5_500),
+            (500, 500),
+            (20_000, 20_000),
+        ];
+        let total = anns.len() * gammas.len() * ds.len() * ratio_pairs.len() * 3;
+        let fast_tri_hits = std::sync::atomic::AtomicUsize::new(0);
+
+        run_parallel_range(total, 16, |mut idx| {
+            let out_idx = idx % 3;
+            idx /= 3;
+            let (rx, rz) = ratio_pairs.get(idx % ratio_pairs.len()).copied().unwrap();
+            idx /= ratio_pairs.len();
+            let (d_u128, d_recip) = ds.get(idx % ds.len()).copied().unwrap();
+            idx /= ds.len();
+            let gamma = gammas.get(idx % gammas.len()).copied().unwrap();
+            idx /= gammas.len();
+            let ann = anns.get(idx).copied().unwrap();
+
+            let x_val = U256::from((d_u128 / 10_000).saturating_mul(rx) + 3);
+            let z_val = U256::from((d_u128 / 10_000).saturating_mul(rz) + 7);
+            let fill = U256::from(d_u128 / 3);
+            let xp = match out_idx {
+                0 => [fill, x_val, z_val],
+                1 => [x_val, fill, z_val],
+                _ => [x_val, z_val, fill],
+            };
+            let ref_res =
+                newton_y_u512(ann, gamma, &xp, d_u128, out_idx, d_recip).map_err(|e| e.to_string());
+            let fast_opt = newton_y_u128(ann, gamma, &xp, d_u128, out_idx, d_recip)
+                .map(|r| r.map_err(|e| e.to_string()));
+            if let Some(fast_res) = fast_opt {
+                fast_tri_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    fast_res, ref_res,
+                    "TriCrypto u128/u512 mismatch ann={ann} gamma={gamma} d={d_u128} rx={rx} rz={rz}"
+                );
             }
-        }
-        assert!(fast_tri_hits > 100);
+            assert_eq!(
+                newton_y(
+                    U256::from(ann),
+                    U256::from(gamma),
+                    &xp,
+                    U256::from(d_u128),
+                    out_idx
+                )
+                .map_err(|e| e.to_string()),
+                ref_res
+            );
+        });
+        assert!(fast_tri_hits.load(std::sync::atomic::Ordering::Relaxed) > 100);
     }
 
     #[test]

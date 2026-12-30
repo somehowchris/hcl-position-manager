@@ -789,6 +789,82 @@ impl LogFilter {
     }
 }
 
+// A shared emitter and topic can cover many positions in one receipt. Only
+// narrow a large group if an indexed unsigned filter proves at most one match.
+const MIN_FILTER_GROUP: usize = 32;
+
+struct IndexedUintFilter {
+    topic_idx: usize,
+    by_value: HashMap<B256, usize>,
+}
+
+impl IndexedUintFilter {
+    fn build(
+        rules: &ReceiptRules,
+        active: &[CompiledYieldRule<'_>],
+        group: &[usize],
+    ) -> Option<Self> {
+        let rule_at = |idx: usize| rules.yields.get(active.get(idx)?.rule_idx);
+        let first = rule_at(*group.first()?)?;
+        // Stay on the ordinary path for nested ABI definitions. For flat
+        // events compare the full ABI, including names and indexed flags.
+        if first.event.inputs.iter().any(|p| !p.components.is_empty()) {
+            return None;
+        }
+        let spec = compile_event_spec(&first.event).ok()?;
+        let (filter_idx, topic_idx) =
+            first
+                .filter
+                .iter()
+                .enumerate()
+                .find_map(|(i, (name, value))| {
+                    let FieldLoc::Indexed(idx) = spec.field_loc(name)? else {
+                        return None;
+                    };
+                    (matches!(value, AbiValue::Uint(..))
+                        && matches!(spec.indexed_types.get(idx)?.kind, SolTypeKind::Uint(_)))
+                    .then_some((i, idx.saturating_add(1)))
+                })?;
+
+        let mut by_value = HashMap::with_capacity(group.len());
+        for &active_idx in group {
+            let rule = rule_at(active_idx)?;
+            // The decoder must still validate all the same indexed and
+            // payload fields. Identical field names preserve the union mask.
+            if rule.event != first.event
+                || rule.asset_field != first.asset_field
+                || rule.amount_field != first.amount_field
+                || !rule
+                    .filter
+                    .iter()
+                    .map(|(k, _)| k)
+                    .eq(first.filter.iter().map(|(k, _)| k))
+            {
+                return None;
+            }
+            let (_, AbiValue::Uint(value, _)) = rule.filter.get(filter_idx)? else {
+                return None;
+            };
+            // Numeric comparison ignores the ABI width. Never break ties
+            // here: duplicates require the usual ambiguity check.
+            if by_value
+                .insert(B256::from(value.to_be_bytes::<32>()), active_idx)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            topic_idx,
+            by_value,
+        })
+    }
+
+    fn candidate(&self, log: &DecodableLog) -> Option<&usize> {
+        self.by_value.get(log.topics.get(self.topic_idx)?)
+    }
+}
+
 enum ActiveYieldLookup {
     Inline,
     SortedByTopic {
@@ -1069,6 +1145,76 @@ fn ensure_compiled_spec<'a>(compiled: &mut CompiledYieldRule<'a>, rule: &'a Yiel
     }
 }
 
+// When many positions pay the same token from distinct contracts, a transfer
+// can satisfy at most one active rule for that token. Restrict this to the
+// canonical ERC-20 event to preserve decoding, field names and swap exclusions.
+fn transfer_senders(
+    rules: &ReceiptRules,
+    active: &[CompiledYieldRule<'_>],
+    group: &[usize],
+) -> Option<HashMap<Address, usize>> {
+    let mut senders = HashMap::with_capacity(group.len());
+    for &idx in group {
+        let compiled = active.get(idx)?;
+        let event = &rules.yields.get(compiled.rule_idx)?.event;
+        let [from, to, amount] = event.inputs.as_slice() else {
+            return None;
+        };
+        if !compiled.is_erc20_transfer
+            || event.name != "Transfer"
+            || from.name != "from"
+            || to.name != "to"
+            || amount.name != "value"
+            || event.inputs.iter().any(|p| !p.components.is_empty())
+            || senders.insert(compiled.expected_from?, idx).is_some()
+        {
+            return None;
+        }
+    }
+    Some(senders)
+}
+
+#[derive(Default)]
+struct TransferGroups {
+    by_token: HashMap<Address, Option<HashMap<Address, usize>>>,
+}
+
+impl TransferGroups {
+    fn narrow<'a>(
+        &'a mut self,
+        rules: &ReceiptRules,
+        compiled: &CompiledYieldSet<'_>,
+        group: &'a [usize],
+        log: &DecodableLog,
+        log_count: usize,
+    ) -> &'a [usize] {
+        // Keep the same bound on expanded emitter pairs as the existing
+        // lookup. Skip short receipts, small groups and malformed logs.
+        if group.len() >= 32
+            && log_count >= 4
+            && matches!(compiled.lookup, ActiveYieldLookup::Indexed { .. })
+            && let [TRANSFER_TOPIC, from, to] = log.topics.as_slice()
+            && let Some(sender) = decode_topic_address(*from)
+            && decode_topic_address(*to).is_some()
+            && log.data.len() >= 32
+            && let Some(index) = self
+                .by_token
+                .entry(log.address)
+                .or_insert_with(|| transfer_senders(rules, &compiled.active, group))
+                .as_ref()
+        {
+            // A miss means every rule rejects this source. All of them
+            // classify it identically as unrelated swap or filter mismatch.
+            index
+                .get(&sender)
+                .or_else(|| group.first())
+                .map_or(group, std::slice::from_ref)
+        } else {
+            group
+        }
+    }
+}
+
 fn decode_yields(
     chain: Chain,
     rules: &ReceiptRules,
@@ -1080,6 +1226,7 @@ fn decode_yields(
         return Ok((Vec::new(), BookedLogIndices::new()));
     }
 
+    let mut transfer_groups = TransferGroups::default();
     let mut yield_set = compile_active_yield_rules(rules, logs)?;
     if yield_set.active.is_empty() {
         return Ok((Vec::new(), BookedLogIndices::new()));
@@ -1088,6 +1235,7 @@ fn decode_yields(
     let mut proceeds = Vec::new();
     let mut booked_log_indices = BookedLogIndices::new();
     let mut inline_candidates: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut filters = HashMap::new();
 
     for log in logs {
         let Some(topic0) = log.topics.first().copied() else {
@@ -1139,12 +1287,27 @@ fn decode_yields(
                 let Some(found) = by_emitter_topic.get(&(log.address, topic0)) else {
                     continue;
                 };
-                found.as_slice()
+                // Wait for a successful match before building any index.
+                // Cache ineligible groups too. A miss still uses the ordinary
+                // decoder to preserve validation and first-error precedence.
+                if found.len() >= MIN_FILTER_GROUP && !proceeds.is_empty() {
+                    filters
+                        .entry((log.address, topic0))
+                        .or_insert_with(|| {
+                            IndexedUintFilter::build(rules, &yield_set.active, found)
+                        })
+                        .as_ref()
+                        .and_then(|filter| filter.candidate(log))
+                        .map_or(found.as_slice(), std::slice::from_ref)
+                } else {
+                    found.as_slice()
+                }
             }
         };
         if candidates.is_empty() {
             continue;
         }
+        let candidates = transfer_groups.narrow(rules, &yield_set, candidates, log, logs.len());
         if let Some(proceed) = match_log_against_yield_candidates(
             chain,
             rules,
@@ -3045,6 +3208,82 @@ mod tests {
     }
 
     #[test]
+    fn receipt_decode_indexed_yields_validate_hits_misses_and_ambiguity() {
+        let event = Event::parse(
+            "event ClaimFees(address indexed recipient, uint256 indexed tokenId, address indexed token, uint256 amount)",
+        )
+        .expect("ClaimFees event");
+        let rule_for = |id: u64, bits| {
+            claim_fees_rule(
+                &format!("pos_{id}"),
+                event.clone(),
+                vec![
+                    ("recipient".into(), AbiValue::Address(HOLDER)),
+                    ("tokenId".into(), AbiValue::Uint(U256::from(id), bits)),
+                ],
+            )
+        };
+        let mut rules = ReceiptRules {
+            yields: (1..=64).map(|id| rule_for(id, 256)).collect(),
+            ..ReceiptRules::default()
+        };
+        let claim = |id: u64, log_index| DecodableLog {
+            address: MANAGER,
+            topics: vec![
+                event.selector(),
+                addr_topic(HOLDER),
+                u256_topic(U256::from(id)),
+                addr_topic(QUOTE_TOKEN),
+            ],
+            data: u256_data(U256::from(id)),
+            log_index,
+            removed: false,
+        };
+        let decode = |rules: &ReceiptRules, second| {
+            decode_logs(
+                Chain::Base,
+                rules,
+                &[claim(17, 7), second],
+                HOLDER,
+                &BTreeSet::new(),
+            )
+        };
+        let decoded = decode(&rules, claim(63, 8)).expect("distinct ids");
+        assert_eq!(
+            decoded
+                .proceeds
+                .iter()
+                .map(|p| &p.source)
+                .collect::<Vec<_>>(),
+            [&src("pos_17"), &src("pos_63")]
+        );
+        let mut wrong_recipient = claim(63, 8);
+        *wrong_recipient.topics.get_mut(1).expect("recipient") = addr_topic(OTHER);
+        for log in [wrong_recipient, claim(65, 8)] {
+            assert_eq!(
+                decode(&rules, log),
+                Err(DecodeError::FilterMismatch {
+                    event: "ClaimFees".into(),
+                    log_index: 8
+                })
+            );
+        }
+        for id in [63, 65] {
+            let mut malformed = claim(id, 8);
+            malformed.data = Bytes::new();
+            assert!(matches!(
+                decode(&rules, malformed),
+                Err(DecodeError::EventDecodeFailed { log_index: 8, .. })
+            ));
+        }
+        rules.yields.push(rule_for(63, 64));
+        assert_eq!(
+            decode(&rules, claim(63, 8)),
+            Err(DecodeError::AmbiguousYieldLog { log_index: 8 })
+        );
+    }
+
+    #[test]
     fn receipt_decode_surplus_single_pass_preserves_deterministic_asset_order() {
         let rules = ReceiptRules {
             binds: None,
@@ -3422,6 +3661,85 @@ mod tests {
             native_alias: None,
             program_assets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn receipt_decode_shared_token_sender_filters_preserve_swaps_and_ambiguity() {
+        let event =
+            Event::parse("event Transfer(address indexed from, address indexed to, uint256 value)")
+                .expect("Transfer event");
+        let make_rule = |i: u8| {
+            make_transfer_yield_rule(
+                &format!("stake_{i}"),
+                REWARD_TOKEN,
+                Address::repeat_byte(i),
+                event.clone(),
+            )
+        };
+        let mut rules = ReceiptRules {
+            yields: (1..=64).map(make_rule).collect(),
+            outputs: vec![OutputRule {
+                token: AssetId::erc20(Chain::Base, REWARD_TOKEN),
+                to: HOLDER,
+                bucket: BucketId(B256::ZERO),
+                enforced_min: U256::from(1),
+            }],
+            ..ReceiptRules::default()
+        };
+        let transfer =
+            |sender, index| erc20_transfer_log(REWARD_TOKEN, sender, HOLDER, U256::from(7), index);
+        let sender = Address::repeat_byte(64);
+        let senders = BTreeSet::from([sender, ROUTER]);
+        let decode = |rules: &ReceiptRules, last| {
+            let logs = [
+                transfer(Address::repeat_byte(1), 0),
+                transfer(ROUTER, 1),
+                transfer(Address::repeat_byte(2), 2),
+                last,
+            ];
+            decode_logs(Chain::Base, rules, &logs, HOLDER, &senders)
+        };
+        let matched = transfer(sender, 3);
+        let decoded = decode(&rules, matched.clone()).expect("matched even when also a sender");
+        assert_eq!(
+            decoded
+                .proceeds
+                .iter()
+                .map(|p| &p.source)
+                .collect::<Vec<_>>(),
+            [&src("stake_1"), &src("stake_2"), &src("stake_64")]
+        );
+        assert_eq!(decoded.surplus.len(), 1);
+        assert_eq!(
+            decoded.surplus.first().map(|s| s.amount),
+            Some(U256::from(6))
+        );
+        for bad in [
+            transfer(GAUGE, 3),
+            erc20_transfer_log(REWARD_TOKEN, sender, OTHER, U256::from(7), 3),
+        ] {
+            assert_eq!(
+                decode(&rules, bad),
+                Err(DecodeError::FilterMismatch {
+                    event: "Transfer".into(),
+                    log_index: 3,
+                })
+            );
+        }
+        let mut malformed = transfer(ROUTER, 3);
+        malformed.data = Bytes::new();
+        assert!(
+            matches!(
+                decode(&rules, malformed),
+                Err(DecodeError::EventDecodeFailed { log_index: 3, .. })
+            ),
+            "validate swap data"
+        );
+        rules.yields.push(make_rule(64));
+        assert_eq!(
+            decode(&rules, matched),
+            Err(DecodeError::AmbiguousYieldLog { log_index: 3 })
+        );
     }
 
     #[test]

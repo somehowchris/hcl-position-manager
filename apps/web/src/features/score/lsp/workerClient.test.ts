@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import type { HclAnalyzeResponse, LiveGraphDto, LspWorkerRequest, LspWorkerResponse } from "./types";
+import { gunzipSync } from "node:zlib";
+import type {
+  HclAnalyzeRequest,
+  HclAnalyzeResponse,
+  LiveGraphDto,
+  LspWorkerRequest,
+  LspWorkerResponse,
+} from "./types";
 import { HclLspWorkerClient } from "./workerClient";
 
 function makeFullResponse(version: number, activeNodeId: string | null): HclAnalyzeResponse {
@@ -110,6 +118,83 @@ function withMockBrowserWorker(
     });
   });
 }
+
+test("uncached literal suggestions use a line prefix and return absolute UTF-16 offsets", async () => {
+  const before = "# € 🏔\r\n".repeat(800);
+  const items = [{ label: "base", replace_span: null }];
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { source } = payload as { source: string };
+      return { id, ok: true, data: { items, replace_from_utf16: source.length - 1 } };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      for (const line of ['  chain = "b', '\tsource = "protocols/w', "  amount = 1"]) {
+        const cursor = before.length + line.length;
+        const reply = await client.complete({ source: before + line + 'ase"\n}', cursor_utf16: cursor });
+        assert.deepEqual(sent.at(-1)?.payload, { source: line, cursor_utf16: line.length });
+        assert.deepEqual(reply, { items, replace_from_utf16: cursor - 1 });
+      }
+      client.dispose();
+    },
+  );
+});
+
+test("context-sensitive, cached and potentially oversized completions retain the full request", async () => {
+  const before = "# notes\n".repeat(1024);
+  const cached = before + '  chain = "a';
+  await withMockBrowserWorker(
+    ({ id, type }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      if (type === "analyze") return { id, ok: true, data: makeFullResponse(1, null) };
+      return { id, ok: true, data: { items: [], replace_from_utf16: 0 } };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      await client.analyze({ version: 1, source: cached });
+      for (const source of [
+        cached,
+        '  chain = "b',
+        before + '  template = "a',
+        before + '  registry_ref = "a',
+        before + '  chain = "token::ap',
+        before + '  source = "escaped\\"',
+        before + "  position = asset.a",
+        before + "  amount = token::balance",
+        before + "  amount = var.b2",
+        before + '\ud800\n  chain = "b',
+        "€".repeat(700_000) + '\n  chain = "b',
+        " ".repeat(2 * 1024 * 1024) + '\n  chain = "b',
+      ]) {
+        const req = { source, cursor_utf16: source.length };
+        assert.equal((await client.complete(req)).replace_from_utf16, 0);
+        assert.equal(sent.at(-1)?.payload, req);
+      }
+      client.dispose();
+    },
+  );
+});
+
+test("a short completion failure retries the original document in fallback mode", async () => {
+  const before = "# notes\n".repeat(1024);
+  const line = '  chain = "b';
+  const source = before + line + 'ase"';
+  await withMockBrowserWorker(
+    ({ id, type }) => type === "init"
+      ? { id, ok: true, data: { ok: true } }
+      : { id, ok: false, error: "worker unavailable" },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      const reply = await client.complete({ source, cursor_utf16: before.length + line.length });
+      assert.equal(client.getMode(), "fallback");
+      assert.deepEqual(sent.at(-1)?.payload, { source: line, cursor_utf16: line.length });
+      assert.equal(reply.replace_from_utf16, before.length + line.length - 1);
+      assert.ok(reply.items.some(({ label }) => label === "base"));
+      client.dispose();
+    },
+  );
+});
 
 test("HclLspWorkerClient uses compact cursor RPC on DOC_CACHE hit and preserves graph/diagnostics object identity", async () => {
   let activeDocVersion = 1;
@@ -318,6 +403,203 @@ test("a late full response cannot replace the last accepted graph", async () => 
       const edited = await client.analyze({ version: 3, source: "current # edit" });
       assert.ok(current);
       assert.equal(edited?.graph, current.graph);
+      client.dispose();
+    },
+  );
+});
+
+test("trailing comment edits match independent full WASM analyses, including IDs, spans and cursor queries", async () => {
+  const assets = new URL("../../../../public/wasm/", import.meta.url);
+  const binary = readFileSync(new URL("hpm_wasm_bg.wasm", assets));
+  const catalog = gunzipSync(readFileSync(new URL("hpm-catalog.gz.bin", assets)));
+  const worker = await import(new URL("hpm_wasm.js", assets).href);
+  worker.initSync({ module: binary });
+  assert.ok(JSON.parse(worker.init_catalog_bytes(catalog)).ok);
+  // Replay only after clearing DOC_CACHE so the oracle never warms the client's worker.
+  const replay: (() => void)[] = [];
+  const example = readFileSync(
+    new URL("../../../../../../examples/desired-state/01-weth-wrap-v2.hcl", import.meta.url),
+    "utf8",
+  );
+
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const p = payload as HclAnalyzeRequest & { client_doc_version: number; doc_version: number };
+      let raw: string;
+      if (type === "analyze") {
+        raw = worker.analyze_incremental(
+          p.source, p.cursor_utf16, p.client_doc_version, p.version, p.path,
+          JSON.stringify(p.input_bindings),
+        );
+      } else if (type === "cursor") {
+        raw = worker.active_node_at_cursor(p.doc_version, p.version, p.cursor_utf16);
+      } else {
+        raw = worker[type](JSON.stringify(payload));
+      }
+      return { id, ok: true, data: JSON.parse(raw) };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      await client.ensureReady();
+      let version = 0;
+      const check = async (
+        source: string,
+        expected: "analyze" | "cursor" | "local",
+        options: Partial<HclAnalyzeRequest> = {},
+      ) => {
+        const req = { source, version: ++version, cursor_utf16: source.length, ...options };
+        const before = sent.length;
+        const result = await client.analyze(req);
+        replay.push(() => assert.deepEqual(result, JSON.parse(worker.analyze(JSON.stringify(req)))));
+        assert.deepEqual(sent.slice(before).map((r) => r.type), expected === "local" ? [] : [expected]);
+        assert.ok(result);
+        return result;
+      };
+
+      const base = "# 😀\r\n" + example.replaceAll("\n", "\r\n") + "# editing ";
+      const initial = await check(base, "analyze");
+      const edited = base + "some words, 1.2-3";
+      for (let n = base.length + 1; n <= edited.length; n++) {
+        const result = await check(edited.slice(0, n), "local");
+        assert.equal(result.graph, initial.graph);
+        assert.equal(result.diagnostics, initial.diagnostics);
+      }
+
+      const offset = edited.lastIndexOf("asset.weth") + 7;
+      for (const op of ["definition", "hover", "complete"] as const) {
+        for (const cursor_utf16 of [0, offset, edited.lastIndexOf("#") + 1, edited.length]) {
+          const request = { source: edited, cursor_utf16 };
+          const result = await client[op](request);
+          replay.push(() => assert.deepEqual(result, JSON.parse(worker[op](JSON.stringify(request)))));
+          const source = cursor_utf16 <= offset ? base : edited;
+          assert.deepEqual(sent.at(-1)?.payload, { source, cursor_utf16 });
+        }
+        for (const request of [
+          { source: edited.replace("weth", "xxxx"), cursor_utf16: offset },
+          { source: edited, cursor_utf16: offset, path: "other.hcl" },
+        ]) {
+          await client[op](request);
+          assert.deepEqual(sent.at(-1)?.payload, request);
+        }
+      }
+      await check(edited, "analyze", { cursor_utf16: offset });
+      await check(edited, "cursor");
+      const changed = await check(edited.replace('units("2.5"', 'units("3.5"'), "analyze");
+      assert.notEqual(changed.program_id, initial.program_id);
+      await check(base, "analyze");
+      const changedPrefix = base.replace('units("2.5"', 'units("3.5"') + "x";
+      assert.notEqual((await check(changedPrefix, "analyze")).program_id, initial.program_id);
+      await check(base, "analyze");
+      await check(base + "x", "analyze", { cursor_utf16: offset });
+      await check(base + "xy", "analyze");
+
+      for (const suffix of ["\n", "\r", "\r\n", "\u2028", "\u2029", "\ufeff", "😀", "a\ninvalid {"]) {
+        await check(base, "analyze");
+        await check(base + suffix, "analyze");
+      }
+      const closed = example + "/* multiline\n# */";
+      assert.ok((await check(closed, "analyze")).ok);
+      assert.equal((await check(closed + "x", "analyze")).ok, false);
+      for (const prefix of ['x = <<END\n', 'x = "open\n', "/* unclosed\n", "position {\n"]) {
+        const broken = example + prefix + "# editing";
+        assert.ok((await check(broken, "analyze")).diagnostics.length);
+        await check(broken + "x", "analyze");
+      }
+
+      await check(base, "analyze");
+      await check(base + "a", "analyze", { path: "draft.hcl" });
+      await check(base + "ab", "analyze", { path: "draft.hcl", input_bindings: { x: "1" } });
+      await check(base + "abc", "analyze", { path: "draft.hcl", input_bindings: { x: "2" } });
+      await check(base + "abcd", "analyze", { path: "draft.hcl" });
+      await check(base + "abcde", "local", { path: "draft.hcl" });
+      await check(base + "abcdef", "analyze");
+
+      const padded = base + " ".repeat(2 * 1024 * 1024 - Buffer.byteLength(base) - 2);
+      await check(padded, "analyze");
+      await check(padded + "x", "local");
+      await check(padded + "xy", "local");
+      assert.equal((await check(padded + "xyz", "analyze")).ok, false);
+      client.dispose();
+    },
+  );
+  assert.ok(JSON.parse(worker.init_catalog_bytes(catalog)).ok);
+  for (const compare of replay) compare();
+});
+
+test("only a current, clean full V2 reply can start a comment burst", async () => {
+  const slow = Promise.withResolvers<LspWorkerResponse>();
+  const started = Promise.withResolvers<number>();
+  const full = {
+    ...makeFullResponse(1, null),
+    schema_generation: "v2",
+    unchanged: false,
+    doc_version: 1,
+  };
+  const invalid = [
+    { ok: false },
+    { diagnostics: [{ severity: "warning" }] },
+    { program_id: null },
+    { schema_generation: "v1" },
+    { unchanged: undefined },
+    { doc_version: 0 },
+    { doc_version: undefined },
+    { version: 0 },
+    { active_node_id: "pos:pos_a" },
+  ];
+  let override: object = {};
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { source, version } = payload as HclAnalyzeRequest;
+      if (source === "slow") {
+        started.resolve(id);
+        return slow.promise;
+      }
+      return { id, ok: true, data: { ...full, version, doc_version: id, ...override } };
+    },
+    async (sent) => {
+      let client = new HclLspWorkerClient();
+      let version = 0;
+      const analyze = (source: string) =>
+        client.analyze({ source, version: ++version, cursor_utf16: source.length });
+      for (const fields of invalid) {
+        const source = "ok\n# invalid";
+        override = fields;
+        await analyze(source);
+        override = {};
+        const before = sent.length;
+        await analyze(source + "x");
+        assert.equal(sent[before]?.type, "analyze", JSON.stringify(fields));
+      }
+      for (const source of ["\ufeffok\n# note", "# \ud800\n# note", "ok\n// note", "ok # note"]) {
+        await analyze(source);
+        const before = sent.length;
+        await analyze(source + "x");
+        assert.equal(sent[before]?.type, "analyze");
+      }
+
+      const base = "ok\n# editing ";
+      await analyze(base);
+      const pending = analyze("slow");
+      const id = await started.promise;
+      const before = sent.length;
+      const current = await analyze(base + "a");
+      assert.equal(sent[before]?.type, "analyze");
+      slow.resolve({ id, ok: true, data: { ...full, version: version - 1 } });
+      assert.equal(await pending, null);
+      const warm = await analyze(base + "ab");
+      assert.equal(warm?.graph, current?.graph);
+      assert.equal(sent.length, before + 1);
+
+      client.setCatalogModules([]);
+      await analyze(base + "abc");
+      assert.equal(sent.length, before + 2);
+      client.dispose();
+      assert.equal(await analyze(base + "abcd"), null);
+      client = new HclLspWorkerClient();
+      await analyze(base + "abcde");
+      assert.deepEqual(sent.slice(-2).map((r) => r.type), ["init", "analyze"]);
       client.dispose();
     },
   );

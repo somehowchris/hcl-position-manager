@@ -211,6 +211,27 @@ class NativeReportsTest(unittest.TestCase):
                 verify(env, root)
             verify(dict(env, NATIVE_SCOPE="linux-only", APPLE_RESULT="skipped", ANDROID_RESULT="skipped"), root)
 
+    def test_a_single_report_is_read_without_its_named_folder(self):
+        env = dict(SCOPE_RESULT="success", NATIVE_SCOPE="linux-only", DESKTOP_RESULT="success",
+                   APPLE_RESULT="skipped", ANDROID_RESULT="skipped", HEAD_SHA="head",
+                   ANY_REGRESSION="false")
+        good = dict(platform="linux-desktop", git_sha="head", passed=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                verify(env, root)
+            path = root / "report.json"
+            path.write_text(json.dumps(good))
+            verify(env, root)
+            for change in ({"platform": "macos-desktop"}, {"git_sha": "other"}, {"passed": False}):
+                path.write_text(json.dumps(good | change))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify(env, root)
+            # One stray report never stands in for a matrix of several.
+            path.write_text(json.dumps(good))
+            with self.assertRaises(FileNotFoundError):
+                verify(env | {"NATIVE_SCOPE": "desktop"}, root)
+
 
 if __name__ == "__main__":
     unittest.main()
