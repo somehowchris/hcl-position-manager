@@ -33,7 +33,8 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 
 use hpm_domain::{FileId, SourceFile, SourceSpan};
 use hpm_hcl::{AstArena, BlockKind, BlockNode, ExprKind};
@@ -54,6 +55,9 @@ const PIN_PREFIX: &str = "sha256:";
 
 /// Staging names tried before a write gives up; each attempt takes a fresh sequence number.
 const STAGING_ATTEMPTS: u32 = 16;
+
+/// Upper bound on worker threads for parallel `.hcl` module loading and disk-parity overlap.
+const MAX_LOAD_WORKERS: usize = 8;
 
 /// What `xtask protocols pin` does with the computed pins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +226,162 @@ fn pin(workspace_root: &Path, mode: Mode) -> Result<String, PinError> {
     }
 }
 
+/// Reads and parses a single protocol module and verifies its imports against its manifest entry.
+fn load_one_module(workspace_root: &Path, entry: &RawModule) -> Result<Module, PinError> {
+    let text = read_confined(workspace_root, &entry.path)?;
+    let imports = import_pins(&entry.path, &text)?;
+    check_imports(entry, &imports)?;
+    Ok(Module { text, imports })
+}
+
+/// Zero-syscall LPT heuristic: schedule provider modules (largest files, e.g. `aero/provider.hcl`)
+/// and high-fan-in catalog modules first so the critical-path parse starts at t=0 rather than
+/// tail-stalling at the end of manifest order.
+fn lpt_dispatch_order(entries: &[RawModule]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let key = |idx: usize| {
+            entries.get(idx).map_or((false, 0usize, 0usize), |e| {
+                (
+                    e.kind == ProtocolModuleKind::Provider,
+                    e.depends_on.len(),
+                    idx,
+                )
+            })
+        };
+        key(b).cmp(&key(a))
+    });
+    order
+}
+
+type ModuleResult = (usize, Result<Module, PinError>);
+type WorkerOutput = (Vec<ModuleResult>, Option<Result<(), PinError>>);
+
+/// Reassembles parallel worker outputs in exact manifest order, reporting the earliest failing
+/// module before any overlapped disk-parity error.
+fn collect_loaded_modules(
+    count: usize,
+    worker_results: Vec<WorkerOutput>,
+) -> Result<Vec<Module>, PinError> {
+    let mut ordered: Vec<Option<Result<Module, PinError>>> = (0..count).map(|_| None).collect();
+    let mut parity_result: Option<Result<(), PinError>> = None;
+    for (local, parity_part) in worker_results {
+        if let Some(res) = parity_part {
+            parity_result = Some(res);
+        }
+        for (idx, res) in local {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(res);
+            }
+        }
+    }
+    let mut loaded = Vec::with_capacity(count);
+    for slot in ordered {
+        let res = slot.ok_or_else(|| {
+            PinError::Manifest(String::from(
+                "internal error: missing loaded protocol module",
+            ))
+        })?;
+        loaded.push(res?);
+    }
+    if let Some(res) = parity_result {
+        res?;
+    }
+    Ok(loaded)
+}
+
+/// Loads `entries` in parallel across bounded lock-free worker threads (with graceful sequential
+/// fallback if spawning helpers fails), optionally overlapping `check_disk_parity` inside the
+/// same `thread::scope`. Returns modules in manifest order, preserving exact sequential error
+/// priority (earliest failing module before parity error).
+fn load_modules_parallel(
+    workspace_root: &Path,
+    entries: &[RawModule],
+    parity_listed: Option<&BTreeSet<String>>,
+) -> Result<Vec<Module>, PinError> {
+    let count = entries.len();
+    let has_parity = parity_listed.is_some();
+    let total_tasks = count.saturating_add(usize::from(has_parity));
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_LOAD_WORKERS)
+        .min(total_tasks);
+
+    if workers <= 1 || count <= 1 {
+        let mut loaded = Vec::with_capacity(count);
+        for entry in entries {
+            loaded.push(load_one_module(workspace_root, entry)?);
+        }
+        if let Some(listed) = parity_listed {
+            check_disk_parity(workspace_root, listed).map_err(PinError::Parity)?;
+        }
+        return Ok(loaded);
+    }
+
+    let dispatch_order = lpt_dispatch_order(entries);
+    // Start the heaviest modules on the first workers, then overlap `check_disk_parity`.
+    let parity_slot = count.min(4);
+    let next_task = AtomicUsize::new(0);
+    let run_worker = || -> WorkerOutput {
+        let mut local = Vec::new();
+        let mut parity_out: Option<Result<(), PinError>> = None;
+        loop {
+            let task = next_task.fetch_add(1, Ordering::Relaxed);
+            if has_parity && task == parity_slot {
+                if let Some(listed) = parity_listed {
+                    parity_out = Some(
+                        check_disk_parity(workspace_root, listed)
+                            .map(|_| ())
+                            .map_err(PinError::Parity),
+                    );
+                }
+                continue;
+            }
+            let disp_idx = if has_parity && task > parity_slot {
+                task.saturating_sub(1)
+            } else {
+                task
+            };
+            let Some(&idx) = dispatch_order.get(disp_idx) else {
+                break;
+            };
+            let Some(entry) = entries.get(idx) else {
+                break;
+            };
+            local.push((idx, load_one_module(workspace_root, entry)));
+        }
+        (local, parity_out)
+    };
+
+    let worker_results = thread::scope(|scope| {
+        let helpers = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            if let Ok(handle) = thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, run_worker)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len().saturating_add(1));
+        results.push(run_worker());
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => results.push(part),
+                Err(_) => results.push((
+                    Vec::new(),
+                    Some(Err(PinError::Manifest(String::from(
+                        "protocols pin worker panicked",
+                    )))),
+                )),
+            }
+        }
+        results
+    });
+    collect_loaded_modules(count, worker_results)
+}
+
 /// Reads the manifest and every module it lists, and locates every pin.
 fn load(workspace_root: &Path) -> Result<Tree, PinError> {
     let manifest = read_confined(workspace_root, MANIFEST_PATH)?;
@@ -241,42 +401,60 @@ fn load(workspace_root: &Path) -> Result<Tree, PinError> {
     }
 
     let mut ids = BTreeSet::new();
+    let mut listed = BTreeSet::new();
     let mut manifest_pins = Vec::with_capacity(raw.modules.len());
-    let mut modules = BTreeMap::new();
-    for entry in raw.modules {
-        validate_module_path(&entry.path)?;
-        if !ids.insert(entry.id.clone()) {
-            return Err(PinError::Manifest(format!(
-                "duplicate module id `{}`",
-                entry.id
-            )));
+    // Track the earliest manifest-level error and how many preceding entries must still be
+    // loaded first to preserve exact sequential per-entry error priority.
+    let mut meta_stop: Option<(usize, PinError)> = None;
+    for (idx, entry) in raw.modules.iter().enumerate() {
+        if let Err(err) = validate_module_path(&entry.path) {
+            meta_stop = Some((idx, err));
+            break;
         }
-        let value =
-            unquoted(&manifest, entry.sha256.span(), entry.sha256.get_ref()).ok_or_else(|| {
+        if !ids.insert(entry.id.as_str()) {
+            meta_stop = Some((
+                idx,
+                PinError::Manifest(format!("duplicate module id `{}`", entry.id)),
+            ));
+            break;
+        }
+        let Some(value) = unquoted(&manifest, entry.sha256.span(), entry.sha256.get_ref()) else {
+            meta_stop = Some((
+                idx,
                 PinError::Manifest(format!(
                     "the `sha256` of `{}` must be a plain double-quoted string",
                     entry.path
-                ))
-            })?;
+                )),
+            ));
+            break;
+        };
+        if !listed.insert(entry.path.clone()) {
+            // Sequential `load()` reads/parses this entry before `modules.insert` detects the
+            // duplicate path, so include `idx` in the prefix loaded before reporting the error.
+            meta_stop = Some((
+                idx.saturating_add(1),
+                PinError::Manifest(format!("duplicate module path `{}`", entry.path)),
+            ));
+            break;
+        }
         manifest_pins.push(ManifestPin {
             path: entry.path.clone(),
             value,
         });
-        let text = read_confined(workspace_root, &entry.path)?;
-        let imports = import_pins(&entry.path, &text)?;
-        check_imports(&entry, &imports)?;
-        let module = Module { text, imports };
-        if modules.insert(entry.path.clone(), module).is_some() {
-            return Err(PinError::Manifest(format!(
-                "duplicate module path `{}`",
-                entry.path
-            )));
-        }
     }
-    // The same disk-to-manifest parity `verify-protocols` requires: a module the manifest omits
-    // has no pin to check, so `--check` would pass without checking it.
-    let listed: BTreeSet<String> = modules.keys().cloned().collect();
-    check_disk_parity(workspace_root, &listed).map_err(PinError::Parity)?;
+
+    if let Some((prefix_len, err)) = meta_stop {
+        let prefix = raw.modules.get(..prefix_len).unwrap_or(&[]);
+        let _ = load_modules_parallel(workspace_root, prefix, None)?;
+        return Err(err);
+    }
+
+    // Overlap parallel `.hcl` reads + `hpm-hcl` parses with `check_disk_parity` inside one scope.
+    let loaded = load_modules_parallel(workspace_root, &raw.modules, Some(&listed))?;
+    let mut modules = BTreeMap::new();
+    for (entry, module) in raw.modules.into_iter().zip(loaded) {
+        modules.insert(entry.path, module);
+    }
     Ok(Tree {
         manifest,
         manifest_pins,
@@ -305,46 +483,110 @@ fn check_imports(entry: &RawModule, imports: &[ImportPin]) -> Result<(), PinErro
     Ok(())
 }
 
+/// Validates splice ranges and checks whether every replacement already matches `text` verbatim.
+/// Returns `Ok(None)` when `text` needs no rewrite (zero heap allocation), or `Ok(Some(spliced))`
+/// when at least one pin changed.
+fn splice_prefixed_if_changed(
+    path: &str,
+    text: &str,
+    prefix: &str,
+    replacements: &[(Range<usize>, &str)],
+) -> Result<Option<String>, PinError> {
+    let unpinnable = |detail: String| PinError::Unpinnable {
+        path: String::from(path),
+        detail,
+    };
+    let mut cursor = 0usize;
+    let mut changed = false;
+    for (range, digest) in replacements {
+        if text.get(cursor..range.start).is_none() {
+            return Err(unpinnable(format!(
+                "pin at byte {} overlaps or precedes the previous one",
+                range.start
+            )));
+        }
+        let existing = text
+            .get(range.clone())
+            .ok_or_else(|| unpinnable(format!("pin ends past the file at byte {}", range.end)))?;
+        if !changed
+            && existing
+                .strip_prefix(prefix)
+                .is_none_or(|rest| rest != *digest)
+        {
+            changed = true;
+        }
+        cursor = range.end;
+    }
+    if text.get(cursor..).is_none() {
+        return Err(unpinnable(format!(
+            "pin ends past the file at byte {cursor}"
+        )));
+    }
+    if !changed {
+        return Ok(None);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    for (range, digest) in replacements {
+        if let Some(kept) = text.get(pos..range.start) {
+            out.push_str(kept);
+        }
+        out.push_str(prefix);
+        out.push_str(digest);
+        pos = range.end;
+    }
+    if let Some(rest) = text.get(pos..) {
+        out.push_str(rest);
+    }
+    Ok(Some(out))
+}
+
 /// Computes every file whose pins change, hashing modules in dependency order.
 fn plan(tree: &Tree) -> Result<Vec<Rewrite>, PinError> {
-    let mut digests: BTreeMap<&str, String> = BTreeMap::new();
+    let mut digests: HashMap<&str, String> = HashMap::with_capacity(tree.modules.len());
     let mut rewrites = Vec::new();
     for (path, module) in dependency_order(&tree.modules)? {
-        let replacements = module
-            .imports
-            .iter()
-            .map(|pin| {
-                digests
+        if module.imports.is_empty() {
+            digests.insert(path, sha256_hex(module.text.as_bytes()));
+            continue;
+        }
+        let rewritten = {
+            let mut import_replacements: Vec<(Range<usize>, &str)> =
+                Vec::with_capacity(module.imports.len());
+            for pin in &module.imports {
+                let digest = digests
                     .get(pin.source.as_str())
-                    .map(|digest| (pin.value.clone(), format!("{PIN_PREFIX}{digest}")))
                     .ok_or_else(|| PinError::Import {
                         path: String::from(path),
                         detail: format!("imports `{}`, which is not hashed yet", pin.source),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let text = splice(path, &module.text, &replacements)?;
-        digests.insert(path, sha256_hex(text.as_bytes()));
-        if text != module.text {
+                    })?;
+                import_replacements.push((pin.value.clone(), digest.as_str()));
+            }
+            splice_prefixed_if_changed(path, &module.text, PIN_PREFIX, &import_replacements)?
+        };
+        if let Some(text) = rewritten {
+            digests.insert(path, sha256_hex(text.as_bytes()));
             rewrites.push(Rewrite {
                 path: String::from(path),
                 text,
             });
+        } else {
+            digests.insert(path, sha256_hex(module.text.as_bytes()));
         }
     }
 
-    let replacements = tree
-        .manifest_pins
-        .iter()
-        .map(|pin| {
-            digests
-                .get(pin.path.as_str())
-                .map(|digest| (pin.value.clone(), digest.clone()))
-                .ok_or_else(|| PinError::Manifest(format!("`{}` was not hashed", pin.path)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let manifest = splice(MANIFEST_PATH, &tree.manifest, &replacements)?;
-    if manifest != tree.manifest {
+    let mut manifest_replacements: Vec<(Range<usize>, &str)> =
+        Vec::with_capacity(tree.manifest_pins.len());
+    for pin in &tree.manifest_pins {
+        let digest = digests
+            .get(pin.path.as_str())
+            .ok_or_else(|| PinError::Manifest(format!("`{}` was not hashed", pin.path)))?;
+        manifest_replacements.push((pin.value.clone(), digest.as_str()));
+    }
+    if let Some(manifest) =
+        splice_prefixed_if_changed(MANIFEST_PATH, &tree.manifest, "", &manifest_replacements)?
+    {
         rewrites.push(Rewrite {
             path: String::from(MANIFEST_PATH),
             text: manifest,
@@ -514,36 +756,6 @@ fn unquoted(text: &str, quoted: Range<usize>, value: &str) -> Option<Range<usize
         .strip_prefix('"')?
         .strip_suffix('"')?;
     (inner == value).then_some(quoted.start.checked_add(1)?..quoted.end.checked_sub(1)?)
-}
-
-/// `text` with each byte range replaced, ranges given in increasing, non-overlapping order.
-fn splice(
-    path: &str,
-    text: &str,
-    replacements: &[(Range<usize>, String)],
-) -> Result<String, PinError> {
-    let unpinnable = |detail: String| PinError::Unpinnable {
-        path: String::from(path),
-        detail,
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    for (range, replacement) in replacements {
-        let kept = text.get(cursor..range.start).ok_or_else(|| {
-            unpinnable(format!(
-                "pin at byte {} overlaps or precedes the previous one",
-                range.start
-            ))
-        })?;
-        out.push_str(kept);
-        out.push_str(replacement);
-        cursor = range.end;
-    }
-    let rest = text
-        .get(cursor..)
-        .ok_or_else(|| unpinnable(format!("pin ends past the file at byte {cursor}")))?;
-    out.push_str(rest);
-    Ok(out)
 }
 
 /// A manifest module path: `protocols/…/<name>.hcl`, validated through `hpm_protocols`.
@@ -1500,5 +1712,63 @@ mod tests {
                 .map_err(|e| e.to_string());
             assert_eq!(actual, expected, "dependency_order parity for `{label}`");
         }
+    }
+
+    #[test]
+    fn parallel_load_preserves_exact_manifest_error_priority_and_parity_ordering() {
+        // 1. Multiple failing modules + disk-parity violation -> earliest manifest entry wins.
+        let scratch = Scratch::new("pin-protocols-err-priority");
+        scratch.write(BASE, "not valid hcl {{{");
+        scratch.write(MID, "also broken {{{");
+        scratch.write("protocols/unlisted/extra.hcl", &base_text());
+        scratch.write(
+            MANIFEST,
+            &manifest(&[
+                manifest_entry("base", "archetype", BASE, STALE, &[]),
+                manifest_entry("mid", "protocol", MID, STALE, &[]),
+            ]),
+        );
+        let err = pin(scratch.root(), Mode::Check).expect_err("broken module fails first");
+        assert!(
+            matches!(err, PinError::Unpinnable { ref path, .. } if path == BASE),
+            "expected earliest manifest entry error for {BASE}, got {err:?}"
+        );
+
+        // 2. Earlier module error beats later manifest duplicate-id error (exact sequential order).
+        let scratch_meta = Scratch::new("pin-protocols-meta-priority");
+        scratch_meta.write(BASE, "not valid hcl {{{");
+        scratch_meta.write(MID, &base_text());
+        scratch_meta.write(
+            MANIFEST,
+            &manifest(&[
+                manifest_entry("dup", "archetype", BASE, STALE, &[]),
+                manifest_entry("dup", "protocol", MID, STALE, &[]),
+            ]),
+        );
+        let err_meta =
+            pin(scratch_meta.root(), Mode::Check).expect_err("earlier module beats later dup id");
+        assert!(
+            matches!(err_meta, PinError::Unpinnable { ref path, .. } if path == BASE),
+            "expected {BASE} unpinnable before later duplicate id, got {err_meta:?}"
+        );
+
+        // 3. When all modules load cleanly, overlapped disk-parity failure is still surfaced.
+        let scratch_parity = Scratch::new("pin-protocols-parity-overlap");
+        scratch_parity.write(BASE, &base_text());
+        scratch_parity.write(MID, &mid_text(STALE));
+        scratch_parity.write("protocols/unlisted/stray.hcl", &base_text());
+        scratch_parity.write(
+            MANIFEST,
+            &manifest(&[
+                manifest_entry("base", "archetype", BASE, STALE, &[]),
+                manifest_entry("mid", "protocol", MID, STALE, &[BASE]),
+            ]),
+        );
+        let err_parity =
+            pin(scratch_parity.root(), Mode::Check).expect_err("stray disk file must fail parity");
+        assert!(
+            matches!(err_parity, PinError::Parity(_)),
+            "expected Parity error, got {err_parity:?}"
+        );
     }
 }

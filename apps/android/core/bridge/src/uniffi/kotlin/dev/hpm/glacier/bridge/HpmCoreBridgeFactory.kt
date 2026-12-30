@@ -46,6 +46,7 @@ internal object HpmCoreBridgeFactory {
 private class DirectUniFfiCoreBridge(
     private val handle: HpmCoreHandle,
 ) : HpmCoreBridge {
+    private val exitGapPositions = ExitGapPositionCache(::ffiLogExitGapPositionBps)
 
     override val abiVersion: String
         get() = ffiAbiVersion()
@@ -153,7 +154,7 @@ private class DirectUniFfiCoreBridge(
         runCatching { ffiValidateZeroPiiPushJson(payloadJson) }
 
     override fun logExitGapPositionBps(gapBps: Int): Int =
-        ffiLogExitGapPositionBps(gapBps.coerceAtLeast(0).toUInt()).toInt()
+        exitGapPositions.positionBps(gapBps)
 
     override fun classifySagaHorizonJson(
         startedAtUnixMs: Long,

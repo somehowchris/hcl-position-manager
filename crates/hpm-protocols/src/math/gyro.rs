@@ -3060,13 +3060,112 @@ mod tests {
     use alloy_primitives::{I256, U256, U512, Uint};
     use hpm_kernel::Rounding;
     use hpm_pool_state::GyroFlavor;
-    use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy};
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
 
     use super::{
         GyroEParams, GyroPoolView, WAD, WAD_U512, gyro3_exact_nonneg, mul_div_u512,
         quote_gyro_exact_in, solve_gyro3_cancelled_cubic_newton, solve_gyro3_invariant,
         solve_gyro3_newton,
     };
+
+    fn run_parallel_range(total: usize, batch: usize, work: impl Fn(usize) + Sync) {
+        const MAX_WORKERS: usize = 8;
+        let batch = batch.max(1);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(total.div_ceil(batch));
+        if workers <= 1 {
+            for idx in 0..total {
+                work(idx);
+            }
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                loop {
+                    let start = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = start.saturating_add(batch).min(total);
+                    for idx in start..end {
+                        work(idx);
+                    }
+                }
+            };
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    fn run_proptest_parallel<S, F>(cases: u32, strategy: S, check: F)
+    where
+        S: Strategy,
+        S::Value: Sync + core::fmt::Debug,
+        F: Fn(&S::Value) -> Result<(), String> + Sync,
+    {
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let count = usize::try_from(cases).unwrap_or(0);
+        let mut trees = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tree = strategy
+                .new_tree(&mut runner)
+                .expect("proptest strategy generation");
+            values.push(tree.current());
+            trees.push(tree);
+        }
+        let first_fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        run_parallel_range(values.len(), 4, |idx| {
+            if let Some(val) = values.get(idx)
+                && check(val).is_err()
+            {
+                first_fail.fetch_min(idx, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let fail_idx = first_fail.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(tree) = trees.get_mut(fail_idx) {
+            let mut best = tree.current();
+            let mut err = check(&best).unwrap_err();
+            let max_shrink = runner.config().max_shrink_iters();
+            let mut iters = 0u32;
+            if tree.simplify() {
+                while iters < max_shrink {
+                    iters = iters.saturating_add(1);
+                    let cand = tree.current();
+                    match check(&cand) {
+                        Err(e) => {
+                            best = cand;
+                            err = e;
+                            if !tree.simplify() {
+                                break;
+                            }
+                        }
+                        Ok(()) => {
+                            if !tree.complicate() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                Ok(()),
+                Err::<(), String>(err),
+                "proptest failed on minimal input {best:?}"
+            );
+        }
+    }
 
     type U1024 = Uint<1024, 16>;
 
@@ -3343,18 +3442,17 @@ mod tests {
         );
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        /// Checked integer Newton-Raphson (Stage 1 & Stage 2) for Gyro3 matches exact 160-iter
-        /// binary search to 0 wei.
-        #[test]
-        fn gyro3_newton_matches_exact_binary_search_zero_wei(
-            b0_u in 1_000u128..10_000_000_000u128,
-            b1_u in 1_000u128..10_000_000_000u128,
-            b2_u in 1_000u128..10_000_000_000u128,
-            alpha_bps in 1_000u64..9_990u64,
-        ) {
+    /// Checked integer Newton-Raphson (Stage 1 & Stage 2) for Gyro3 matches exact 160-iter
+    /// binary search to 0 wei.
+    #[test]
+    fn gyro3_newton_matches_exact_binary_search_zero_wei() {
+        let strat = (
+            1_000u128..10_000_000_000u128,
+            1_000u128..10_000_000_000u128,
+            1_000u128..10_000_000_000u128,
+            1_000u64..9_990u64,
+        );
+        run_proptest_parallel(256, strat, |&(b0_u, b1_u, b2_u, alpha_bps)| {
             let scale = U512::from(1_000_000_000_000u64);
             let b0 = U512::from(b0_u) * scale;
             let b1 = U512::from(b1_u) * scale;
@@ -3366,23 +3464,37 @@ mod tests {
             let cancelled =
                 solve_gyro3_cancelled_cubic_newton(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
             let reference = ref_gyro3_exact_bsearch(a, [b0, b1, b2], lo_bound, hi_bound);
-            prop_assert_eq!(newton, reference);
-            prop_assert_eq!(cancelled, reference);
-            prop_assert_eq!(
-                solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap(),
-                reference
-            );
-        }
+            if newton != reference {
+                return Err(format!(
+                    "Stage 1 mismatch: got={newton:?} want={reference:?}"
+                ));
+            }
+            if cancelled != reference {
+                return Err(format!(
+                    "Stage 2 mismatch: got={cancelled:?} want={reference:?}"
+                ));
+            }
+            let solved = solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
+            if solved != reference {
+                return Err(format!(
+                    "solve_gyro3_invariant mismatch: got={solved:?} want={reference:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
 
-        /// Stage-2 cancelled-cubic Newton matches exact 1024-bit cubic root to 0 wei across
-        /// large Stage-1-overflowing tight-peg and high-supply pools.
-        #[test]
-        fn gyro3_stage2_matches_u1024_exact_on_overflow_pools(
-            b0_m in 1_000u128..100_000_000u128,
-            b1_m in 1_000u128..100_000_000u128,
-            b2_m in 1_000u128..100_000_000u128,
-            oma_exp in 11u32..17u32,
-        ) {
+    /// Stage-2 cancelled-cubic Newton matches exact 1024-bit cubic root to 0 wei across
+    /// large Stage-1-overflowing tight-peg and high-supply pools.
+    #[test]
+    fn gyro3_stage2_matches_u1024_exact_on_overflow_pools() {
+        let strat = (
+            1_000u128..100_000_000u128,
+            1_000u128..100_000_000u128,
+            1_000u128..100_000_000u128,
+            11u32..17u32,
+        );
+        run_proptest_parallel(256, strat, |&(b0_m, b1_m, b2_m, oma_exp)| {
             let scale = U512::from(1_000_000u64) * WAD_U512;
             let b = [
                 U512::from(b0_m) * scale,
@@ -3394,13 +3506,18 @@ mod tests {
             let (lo_bound, hi_bound) = gyro3_bounds(a, b);
             if let Some(stage2) = solve_gyro3_cancelled_cubic_newton(a, b, lo_bound, hi_bound) {
                 let reference = ref_gyro3_u1024_exact_bsearch(a, b, lo_bound, hi_bound);
-                prop_assert_eq!(stage2, reference);
-                prop_assert!(gyro3_u1024_exact_nonneg(stage2.1, a, b));
-                if stage2.1 > lo_bound {
-                    prop_assert!(!gyro3_u1024_exact_nonneg(stage2.0, a, b));
+                if stage2 != reference {
+                    return Err(format!("stage2={stage2:?} != reference={reference:?}"));
+                }
+                if !gyro3_u1024_exact_nonneg(stage2.1, a, b) {
+                    return Err("F(stage2.1) < 0".to_owned());
+                }
+                if stage2.1 > lo_bound && gyro3_u1024_exact_nonneg(stage2.0, a, b) {
+                    return Err("F(stage2.0) >= 0".to_owned());
                 }
             }
-        }
+            Ok(())
+        });
     }
 
     #[test]
@@ -3416,6 +3533,15 @@ mod tests {
             GyroEParams, GyroPoolView, PreparedGyro, derive_eclp_params, quote_gyro_exact_in,
         };
         use crate::math::fixed::WAD;
+
+        struct PreparedSuite<'a> {
+            label: &'static str,
+            view: &'a GyroPoolView<'a>,
+            idx_in: usize,
+            idx_out: usize,
+            prepared: PreparedGyro,
+            amts: Vec<U256>,
+        }
 
         let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
         let gen_amounts = |state: &mut u64| -> Vec<U256> {
@@ -3462,30 +3588,6 @@ mod tests {
             swap_fee_wad: 1_000_000_000_000_000,
             params: eclp,
         };
-        for (idx_in, idx_out) in [(0usize, 1usize), (1, 0)] {
-            let prepared = PreparedGyro::prepare(&view_e, idx_in, idx_out).expect("prepare gyroe");
-            let amts = gen_amounts(&mut rng);
-            for (i, &raw) in amts.iter().enumerate() {
-                let amt = if idx_in == 1 {
-                    raw / U256::from(1_000_000_000_000u64)
-                } else {
-                    raw
-                };
-                let unprep = quote_gyro_exact_in(&view_e, idx_in, idx_out, amt);
-                let prep = prepared.quote(amt);
-                assert_eq!(
-                    (
-                        prep.as_ref().ok(),
-                        prep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    (
-                        unprep.as_ref().ok(),
-                        unprep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    "GyroE mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
-                );
-            }
-        }
 
         // 2. Gyro2
         let mut params2 = GyroEParams::zeroed();
@@ -3503,25 +3605,6 @@ mod tests {
             swap_fee_wad: 500_000_000_000_000,
             params: params2,
         };
-        for (idx_in, idx_out) in [(0usize, 1usize), (1, 0)] {
-            let prepared = PreparedGyro::prepare(&view_2, idx_in, idx_out).expect("prepare gyro2");
-            let amts = gen_amounts(&mut rng);
-            for (i, &amt) in amts.iter().enumerate() {
-                let unprep = quote_gyro_exact_in(&view_2, idx_in, idx_out, amt);
-                let prep = prepared.quote(amt);
-                assert_eq!(
-                    (
-                        prep.as_ref().ok(),
-                        prep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    (
-                        unprep.as_ref().ok(),
-                        unprep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    "Gyro2 mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
-                );
-            }
-        }
 
         // 3. Gyro3
         let mut params3 = GyroEParams::zeroed();
@@ -3539,25 +3622,92 @@ mod tests {
             swap_fee_wad: 800_000_000_000_000,
             params: params3,
         };
-        for (idx_in, idx_out) in [(0usize, 1usize), (1, 2), (2, 0)] {
-            let prepared = PreparedGyro::prepare(&view_3, idx_in, idx_out).expect("prepare gyro3");
-            let amts = gen_amounts(&mut rng);
-            for (i, &amt) in amts.iter().enumerate() {
-                let unprep = quote_gyro_exact_in(&view_3, idx_in, idx_out, amt);
-                let prep = prepared.quote(amt);
-                assert_eq!(
-                    (
-                        prep.as_ref().ok(),
-                        prep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    (
-                        unprep.as_ref().ok(),
-                        unprep.as_ref().err().map(core::mem::discriminant),
-                    ),
-                    "Gyro3 mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
-                );
-            }
-        }
+
+        // Pre-generate all 7 direction datasets serially so every RNG value is 100% bit-identical.
+        let suites = [
+            PreparedSuite {
+                label: "GyroE",
+                view: &view_e,
+                idx_in: 0,
+                idx_out: 1,
+                prepared: PreparedGyro::prepare(&view_e, 0, 1).expect("prepare gyroe"),
+                amts: gen_amounts(&mut rng),
+            },
+            PreparedSuite {
+                label: "GyroE",
+                view: &view_e,
+                idx_in: 1,
+                idx_out: 0,
+                prepared: PreparedGyro::prepare(&view_e, 1, 0).expect("prepare gyroe"),
+                amts: gen_amounts(&mut rng)
+                    .into_iter()
+                    .map(|raw| raw / U256::from(1_000_000_000_000u64))
+                    .collect(),
+            },
+            PreparedSuite {
+                label: "Gyro2",
+                view: &view_2,
+                idx_in: 0,
+                idx_out: 1,
+                prepared: PreparedGyro::prepare(&view_2, 0, 1).expect("prepare gyro2"),
+                amts: gen_amounts(&mut rng),
+            },
+            PreparedSuite {
+                label: "Gyro2",
+                view: &view_2,
+                idx_in: 1,
+                idx_out: 0,
+                prepared: PreparedGyro::prepare(&view_2, 1, 0).expect("prepare gyro2"),
+                amts: gen_amounts(&mut rng),
+            },
+            PreparedSuite {
+                label: "Gyro3",
+                view: &view_3,
+                idx_in: 0,
+                idx_out: 1,
+                prepared: PreparedGyro::prepare(&view_3, 0, 1).expect("prepare gyro3"),
+                amts: gen_amounts(&mut rng),
+            },
+            PreparedSuite {
+                label: "Gyro3",
+                view: &view_3,
+                idx_in: 1,
+                idx_out: 2,
+                prepared: PreparedGyro::prepare(&view_3, 1, 2).expect("prepare gyro3"),
+                amts: gen_amounts(&mut rng),
+            },
+            PreparedSuite {
+                label: "Gyro3",
+                view: &view_3,
+                idx_in: 2,
+                idx_out: 0,
+                prepared: PreparedGyro::prepare(&view_3, 2, 0).expect("prepare gyro3"),
+                amts: gen_amounts(&mut rng),
+            },
+        ];
+
+        let per_suite = 1_005usize;
+        run_parallel_range(suites.len() * per_suite, 32, |work_idx| {
+            let suite = suites.get(work_idx / per_suite).unwrap();
+            let i = work_idx % per_suite;
+            let amt = suite.amts.get(i).copied().unwrap();
+            let unprep = quote_gyro_exact_in(suite.view, suite.idx_in, suite.idx_out, amt);
+            let prep = suite.prepared.quote(amt);
+            assert_eq!(
+                (
+                    prep.as_ref().ok(),
+                    prep.as_ref().err().map(core::mem::discriminant),
+                ),
+                (
+                    unprep.as_ref().ok(),
+                    unprep.as_ref().err().map(core::mem::discriminant),
+                ),
+                "{} mismatch dir={}->{} i={i} amt={amt}",
+                suite.label,
+                suite.idx_in,
+                suite.idx_out
+            );
+        });
     }
 
     #[test]
@@ -3765,6 +3915,7 @@ mod tests {
             );
         }
 
+        let mut eclp_cases: Vec<(u32, I256, I256, I256, I256, I256)> = Vec::with_capacity(400);
         for case in 0..400u32 {
             let angle_steps = 1 + (next_u64() % 999_999);
             let c_u = angle_steps * 1_000_000_000_000;
@@ -3782,28 +3933,18 @@ mod tests {
                 } else {
                     u128::from(next_u64() % 5_000_000_000_000_000_000)
                 };
-            let ci = I256::try_from(c_u).unwrap();
-            let si = I256::try_from(s_u).unwrap();
-            let ai = I256::try_from(alpha_u).unwrap();
-            let bi = I256::try_from(beta_u).unwrap();
-            let li = I256::try_from(lam_u).unwrap();
-            let p_fast = derive_eclp_params(ci, si, ai, bi, li);
-            let p_cold = derive_eclp_params_cold(ci, si, ai, bi, li);
-            assert_eq!(
-                (
-                    p_fast.as_ref().ok(),
-                    p_fast.as_ref().err().map(core::mem::discriminant)
-                ),
-                (
-                    p_cold.as_ref().ok(),
-                    p_cold.as_ref().err().map(core::mem::discriminant)
-                ),
-                "derive_eclp_params mismatch case={case}"
-            );
+            eclp_cases.push((
+                case,
+                I256::try_from(c_u).unwrap(),
+                I256::try_from(s_u).unwrap(),
+                I256::try_from(alpha_u).unwrap(),
+                I256::try_from(beta_u).unwrap(),
+                I256::try_from(lam_u).unwrap(),
+            ));
         }
 
-        // 2. 400 randomized Gyro3 Stage-1 & Stage-2 exact 1-wei bracket proofs across tight pegs,
-        //    deep reserves, asymmetric pools, and overflow cliffs.
+        // 2. Pre-generate 400 randomized Gyro3 Stage-1 & Stage-2 cases preserving exact RNG order.
+        let mut gyro3_cases: Vec<(u64, u64, U512, U512, U512)> = Vec::with_capacity(400);
         for case in 0..400u32 {
             let a_u64 = match case % 4 {
                 0 => 999_990_000_000_000_000u64 + (next_u64() % 9_999_000_000_000),
@@ -3812,8 +3953,6 @@ mod tests {
                 _ => 500_000_000_000_000_000u64 + (next_u64() % 499_000_000_000_000_000),
             };
             let oma_u64 = 1_000_000_000_000_000_000u64 - a_u64;
-            let a = U512::from(a_u64);
-            let oma = U512::from(oma_u64);
             let scale_mult = if case % 3 == 0 {
                 U512::from(1_000_000_000_000_000_000_000_000u128)
             } else {
@@ -3822,37 +3961,63 @@ mod tests {
             let b0 = U512::from(1 + (next_u64() % 5_000_000)) * scale_mult;
             let b1 = U512::from(1 + (next_u64() % 5_000_000)) * scale_mult;
             let b2 = U512::from(1 + (next_u64() % 5_000_000)) * scale_mult;
-            let b_min = b0.min(b1).min(b2);
-            let b_max = b0.max(b1).max(b2);
-            let lo_b = mul_div_u512(b_min, WAD_U512, oma, Rounding::Down)
-                .unwrap()
-                .max(U512::from(1u64));
-            let hi_b = mul_div_u512(b_max, WAD_U512, oma, Rounding::Up)
-                .unwrap()
-                .max(lo_b);
-            let wb = [b0 * WAD_U512, b1 * WAD_U512, b2 * WAD_U512];
-
-            if let Some((lo, hi)) = solve_gyro3_newton(a, [b0, b1, b2], lo_b, hi_b) {
-                assert!(hi.saturating_sub(lo) <= U512::from(1u64));
-                assert_eq!(gyro3_exact_nonneg(hi, a, wb), Some(true));
-                if hi > lo_b {
-                    assert_eq!(
-                        gyro3_exact_nonneg(hi - U512::from(1u64), a, wb),
-                        Some(false)
-                    );
-                }
-            }
-            if let Some((lo, hi)) = solve_gyro3_cancelled_cubic_newton(a, [b0, b1, b2], lo_b, hi_b)
-            {
-                assert!(hi.saturating_sub(lo) <= U512::from(1u64));
-                assert_eq!(gyro3_cancelled_exact_nonneg(hi, oma_u64, wb), Some(true));
-                if hi > lo_b {
-                    assert_eq!(
-                        gyro3_cancelled_exact_nonneg(hi - U512::from(1u64), oma_u64, wb),
-                        Some(false)
-                    );
-                }
-            }
+            gyro3_cases.push((a_u64, oma_u64, b0, b1, b2));
         }
+
+        let eclp_len = eclp_cases.len();
+        run_parallel_range(eclp_len + gyro3_cases.len(), 16, |work_idx| {
+            if work_idx < eclp_len {
+                let &(case, ci, si, ai, bi, li) = eclp_cases.get(work_idx).unwrap();
+                let p_fast = derive_eclp_params(ci, si, ai, bi, li);
+                let p_cold = derive_eclp_params_cold(ci, si, ai, bi, li);
+                assert_eq!(
+                    (
+                        p_fast.as_ref().ok(),
+                        p_fast.as_ref().err().map(core::mem::discriminant)
+                    ),
+                    (
+                        p_cold.as_ref().ok(),
+                        p_cold.as_ref().err().map(core::mem::discriminant)
+                    ),
+                    "derive_eclp_params mismatch case={case}"
+                );
+            } else {
+                let &(a_u64, oma_u64, b0, b1, b2) = gyro3_cases.get(work_idx - eclp_len).unwrap();
+                let a = U512::from(a_u64);
+                let oma = U512::from(oma_u64);
+                let b_min = b0.min(b1).min(b2);
+                let b_max = b0.max(b1).max(b2);
+                let lo_b = mul_div_u512(b_min, WAD_U512, oma, Rounding::Down)
+                    .unwrap()
+                    .max(U512::from(1u64));
+                let hi_b = mul_div_u512(b_max, WAD_U512, oma, Rounding::Up)
+                    .unwrap()
+                    .max(lo_b);
+                let wb = [b0 * WAD_U512, b1 * WAD_U512, b2 * WAD_U512];
+
+                if let Some((lo, hi)) = solve_gyro3_newton(a, [b0, b1, b2], lo_b, hi_b) {
+                    assert!(hi.saturating_sub(lo) <= U512::from(1u64));
+                    assert_eq!(gyro3_exact_nonneg(hi, a, wb), Some(true));
+                    if hi > lo_b {
+                        assert_eq!(
+                            gyro3_exact_nonneg(hi - U512::from(1u64), a, wb),
+                            Some(false)
+                        );
+                    }
+                }
+                if let Some((lo, hi)) =
+                    solve_gyro3_cancelled_cubic_newton(a, [b0, b1, b2], lo_b, hi_b)
+                {
+                    assert!(hi.saturating_sub(lo) <= U512::from(1u64));
+                    assert_eq!(gyro3_cancelled_exact_nonneg(hi, oma_u64, wb), Some(true));
+                    if hi > lo_b {
+                        assert_eq!(
+                            gyro3_cancelled_exact_nonneg(hi - U512::from(1u64), oma_u64, wb),
+                            Some(false)
+                        );
+                    }
+                }
+            }
+        });
     }
 }
