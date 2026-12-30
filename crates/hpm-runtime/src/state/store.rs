@@ -2273,7 +2273,7 @@ fn try_release_batch(
     }
 
     let mut earmarks = EarmarkTables::open(txn)?;
-    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), |record| {
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), Vec::push, |record| {
         let policy = record.policy.as_str();
         let released = if policies.contains_key(policy) {
             Released::Source(&record.source)
@@ -2297,13 +2297,15 @@ fn try_release_batch(
 /// Collect primary keys for disjoint targets, in scan order within each target.
 /// No other writer can change them in this transaction. On inconsistent rows,
 /// defer to individual scans so each operation checks only its own matches.
-fn batch_earmark_keys(
+fn batch_earmark_keys<K>(
     earmarks: &EarmarkTables<'_>,
     scope: &OpScope<'_>,
     count: usize,
+    push: impl Fn(&mut Vec<K>, EarmarkKey),
     target: impl Fn(&EarmarkRecord) -> Option<usize>,
-) -> Result<Option<Vec<Vec<EarmarkKey>>>, StateError> {
-    let mut ordered = vec![Vec::new(); count];
+) -> Result<Option<Vec<Vec<K>>>, StateError> {
+    let mut ordered = Vec::with_capacity(count);
+    ordered.resize_with(count, Vec::new);
     for chain in scope.chains() {
         let (first, last) = holder_earmark_bounds(chain, scope.holder);
         for entry in earmarks.active.range(&first..=&last)? {
@@ -2328,7 +2330,7 @@ fn batch_earmark_keys(
                     if keys.is_empty() {
                         keys.reserve_exact(1);
                     }
-                    keys.push(record.key);
+                    push(keys, record.key);
                 }
             }
         }
@@ -2416,24 +2418,25 @@ fn try_resplit_batch(
     }
 
     let mut earmarks = EarmarkTables::open(txn)?;
-    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), |record| {
-        targets
-            .get(&(record.policy.as_str(), record.policy_id))
-            .copied()
-    })?
+    let Some(ordered) =
+        batch_earmark_keys(&earmarks, scope, targets.len(), ParentRun::push, |record| {
+            targets
+                .get(&(record.policy.as_str(), record.policy_id))
+                .copied()
+        })?
     else {
         return Ok(false);
     };
     drop(targets);
-    for ((target, from), keys) in splits.into_iter().zip(ordered) {
+    for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
         // Children can only reuse keys within their receipt log. Within a log
         // the active index and EarmarkKey both order parents by leg, then part.
-        for log in keys.chunk_by(|a, b| {
+        for log in keys.chunk_by_mut(|a, b| {
             a.chain == b.chain && a.tx_hash == b.tx_hash && a.log_index == b.log_index
         }) {
             let parents = ResplitParents::Indexed {
                 from: *from,
-                keys: log.iter(),
+                keys: log,
                 displaced: BTreeMap::new(),
             };
             resplit_rows(&mut earmarks, scope, target, parents)?;
@@ -2442,13 +2445,60 @@ fn try_resplit_batch(
     Ok(true)
 }
 
+/// A consecutive interval of selected parts on the same leg. Gaps (including
+/// fully reserved parts) and changes of receipt or leg start another interval.
+struct ParentRun {
+    chain: Chain,
+    tx_hash: B256,
+    log_index: u32,
+    leg: u16,
+    first: u16,
+    last: u16,
+}
+
+impl ParentRun {
+    const fn key(&self, part: u16) -> EarmarkKey {
+        EarmarkKey {
+            chain: self.chain,
+            tx_hash: self.tx_hash,
+            log_index: self.log_index,
+            leg: self.leg,
+            part,
+        }
+    }
+
+    fn push(runs: &mut Vec<Self>, key: EarmarkKey) {
+        if let Some(run) = runs.last_mut()
+            && run.last.checked_add(1) == Some(key.part)
+            && run.key(key.part) == key
+        {
+            run.last = key.part;
+        } else {
+            runs.push(Self {
+                chain: key.chain,
+                tx_hash: key.tx_hash,
+                log_index: key.log_index,
+                leg: key.leg,
+                first: key.part,
+                last: key.part,
+            });
+        }
+    }
+
+    /// Compare against the closest part in this interval. Only a key on
+    /// this exact receipt and leg can compare equal.
+    fn compare(&self, key: EarmarkKey) -> core::cmp::Ordering {
+        self.key(key.part.clamp(self.first, self.last)).cmp(&key)
+    }
+}
+
 /// The parents as they were at the start of this edit. Individual scans already
 /// hold the rows. A batch keeps the keys and reads each parent once on demand.
 enum ResplitParents<'a> {
     Selected(std::vec::IntoIter<(EarmarkRow, u128)>),
     Indexed {
         from: PolicyId,
-        keys: std::slice::Iter<'a, EarmarkKey>,
+        keys: &'a mut [ParentRun],
         displaced: BTreeMap<EarmarkKey, EarmarkRow>,
     },
 }
@@ -2467,10 +2517,16 @@ impl ResplitParents<'_> {
                 keys,
                 displaced,
             } => {
-                for key in keys.by_ref() {
-                    let row = match displaced.remove(key) {
+                while let Some(run) = keys.first_mut() {
+                    let key = run.key(run.first);
+                    if key.part == run.last {
+                        let _ = keys.split_off_first_mut();
+                    } else {
+                        run.first = run.first.saturating_add(1);
+                    }
+                    let row = match displaced.remove(&key) {
                         Some(saved) => saved,
-                        None => holder_earmark(&earmarks.primary, holder, key)?,
+                        None => holder_earmark(&earmarks.primary, holder, &key)?,
                     };
                     // A previous edit may have replaced the row at this key.
                     if row.record.policy == policy && row.record.policy_id == *from {
@@ -2487,7 +2543,10 @@ impl ResplitParents<'_> {
 
     /// A malformed tail outside the active index can make a child overwrite
     /// a pending parent. Move that parent's read ahead of the first overwrite.
-    /// Normal children append, so no extra reads or saved rows are needed.
+    /// A child that displaces a pending parent lies below the damaged tail,
+    /// so the same leg keeps overwriting the same key. At most one pending
+    /// parent per target leg in this log can be displaced. Normal children
+    /// append, so no extra reads or saved rows are needed.
     fn before_child(
         &mut self,
         earmarks: &EarmarkTables<'_>,
@@ -2497,7 +2556,7 @@ impl ResplitParents<'_> {
         if let Self::Indexed {
             keys, displaced, ..
         } = self
-            && keys.as_slice().binary_search(&key).is_ok()
+            && keys.binary_search_by(|run| run.compare(key)).is_ok()
             && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
         {
             slot.insert(holder_earmark(&earmarks.primary, holder, &key)?);

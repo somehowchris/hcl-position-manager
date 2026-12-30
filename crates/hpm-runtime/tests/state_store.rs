@@ -2106,6 +2106,71 @@ fn state_store_resplit_batch_matches_individual_selection_when_a_child_reuses_a_
     }
 }
 
+#[test]
+fn state_store_resplit_displaces_pending_parents_on_several_legs() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |leg, part| EarmarkKey {
+        part,
+        ..earmark_key_of(source, 0, 1, leg)
+    };
+    let mut parents = Vec::new();
+    let mut holds = Vec::new();
+    for leg in 0..4 {
+        for part in 0..96 {
+            let mut row = earmark(key(leg, part), "compound", at, 1_000 + u128::from(part));
+            if leg == 2 && part == 95 {
+                row.policy_id = policy_id(3);
+            }
+            parents.push(row);
+        }
+        holds.extend([(key(leg, 62), 1_062), (key(leg, 95), 31)]);
+    }
+    harvest(&store, source, HOLDER, at, parents);
+    let run = run_id(0xa1);
+    store.begin_run(&apply_run(run, HOLDER, 0)).expect("begin");
+    store.reserve_earmarks(run, &holds).expect("reserve");
+    drop(store);
+
+    // Each malformed tail points the next child at part 95. Many children
+    // overwrite it before its turn. Only legs 0, 1 and 3 have a parent
+    // in this edit there. A later edit must see the last child on leg 2.
+    for leg in 0..4 {
+        overwrite_earmark(
+            &fixture,
+            &key(leg, 96),
+            &earmark(key(leg, 94), "compound", at, 1),
+        );
+    }
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[2_500; 4]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+
+    let limited = Fixture::new();
+    std::fs::copy(&fixture.path, &limited.path).expect("copy");
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+
+    // The last leg fills only after many children have been written.
+    let tail = key(3, u16::MAX - 70);
+    overwrite_earmark(&limited, &tail, &earmark(tail, "compound", at, 1));
+    let before = snapshot(&limited.open());
+    assert!(matches!(
+        limited.open().apply_state_ops(run, &ops, &desired),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::LegFull
+        })
+    ));
+    assert_eq!(snapshot(&limited.open()), before);
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();
