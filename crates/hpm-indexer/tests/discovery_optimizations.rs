@@ -91,6 +91,7 @@ struct DiscoveryOptMockRpc {
     direct_balance_mode: DirectBalanceMode,
     max_log_span: Option<u64>,
     max_logs_per_response: Option<usize>,
+    omit_counterparty_block_numbers: bool,
     wallet_get_logs_calls: AtomicUsize,
     counterparty_get_logs_calls: AtomicUsize,
     get_logs_limit_errors: AtomicUsize,
@@ -111,6 +112,7 @@ impl DiscoveryOptMockRpc {
             direct_balance_mode: DirectBalanceMode::Succeed,
             max_log_span: None,
             max_logs_per_response: None,
+            omit_counterparty_block_numbers: false,
             wallet_get_logs_calls: AtomicUsize::new(0),
             counterparty_get_logs_calls: AtomicUsize::new(0),
             get_logs_limit_errors: AtomicUsize::new(0),
@@ -415,7 +417,8 @@ impl DiscoveryOptMockRpc {
                         "address": format!("{:#x}", log.address),
                         "topics": log.topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
                         "data": format!("{}", AlloyBytes::from(log.data.clone())),
-                        "blockNumber": format!("{:#x}", log.block_number),
+                        "blockNumber": (addrs.is_empty() || !self.omit_counterparty_block_numbers)
+                            .then(|| format!("{:#x}", log.block_number)),
                         "blockHash": format!("{:#x}", log.block_hash),
                         "transactionHash": format!("{:#x}", log.tx_hash),
                         "transactionIndex": format!("{:#x}", log.tx_index),
@@ -1257,6 +1260,54 @@ fn push_noise_balancer_swaps(
             topics: swap_ev.topics().to_vec(),
             data: swap_ev.data.to_vec(),
         });
+    }
+}
+
+#[tokio::test]
+async fn isolated_swaps_preserve_block_inference_on_provider_limits() {
+    let registry = load_registry();
+    let (from, to) = (100, 1_000);
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+
+    // An ordinary multi-block scan rejects unnumbered logs. A limit at an
+    // intervening block forces exact reads that can infer both heights.
+    for (unnumbered, hot_gap, external) in [(false, true, 0), (true, false, 4), (true, true, 0)] {
+        let mut mock = DiscoveryOptMockRpc::new();
+        mock.add_block(from, block_ts(from));
+        mock.add_block(to, block_ts(to));
+        mock.omit_counterparty_block_numbers = unnumbered;
+        mock.max_logs_per_response = Some(8);
+        let cp = make_counterparty(1);
+        add_balancer_swap_tx(&mut mock, 110, 1, 3, cp, U256::from(500), U256::from(495));
+        if hot_gap {
+            push_noise_balancer_swaps(&mut mock, 500, cp, 9, 0);
+        }
+        add_balancer_swap_tx(&mut mock, 951, 2, 6, cp, U256::from(510), U256::from(505));
+
+        let rpc = Arc::new(mock);
+        let client = spawn_mock(Arc::clone(&rpc)).await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let rep = reconstruct_wallet_history(&client, &registry, &store, &req)
+            .await
+            .unwrap();
+        assert_eq!(rep.all_cashflows.len(), external);
+        let mut ranges = rpc.recorded_cp_ranges.read().clone();
+        if unnumbered {
+            assert!(ranges.contains(&(110, 951, 1)));
+        } else {
+            ranges.sort_unstable();
+            assert_eq!(ranges, [(110, 110, 1), (951, 951, 1)]);
+        }
     }
 }
 
