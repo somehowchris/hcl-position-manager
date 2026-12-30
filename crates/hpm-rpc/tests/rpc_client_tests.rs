@@ -4491,6 +4491,7 @@ enum CheckedLogScript {
 #[derive(Clone, Copy)]
 enum DenseReply {
     Valid,
+    Large,
     Shuffled,
     MissingId,
     ProtocolError,
@@ -4536,11 +4537,16 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
     }
     if let Some(CheckedLogScript::Dense(reply)) = state.checked_logs {
         let mut response = reply_batch_fault_item(state, item);
-        let mut hashes = vec![json!(B256::repeat_byte(0x78)); 700];
+        let count = if matches!(reply, DenseReply::Large) {
+            3_000
+        } else {
+            700
+        };
+        let mut hashes = vec![json!(B256::repeat_byte(0x78)); count];
         // Block 125 is in the second array, after a successful live probe.
         if item.pointer("/params/0").and_then(Value::as_str) == Some("0x7d") {
             match reply {
-                DenseReply::Valid | DenseReply::Shuffled => {}
+                DenseReply::Valid | DenseReply::Large | DenseReply::Shuffled => {}
                 DenseReply::ProtocolError => {
                     return rpc_error(id, -32003, "invalid block selector");
                 }
@@ -5394,6 +5400,21 @@ async fn checked_logs_batch_only_older_heights_and_recover_live_after_disconnect
     assert_eq!(state.http_posts.load(Ordering::SeqCst), 6);
     assert!(client.is_json_rpc_batch_supported(chain));
 
+    // A rejected 24-height probe needs seven POSTs to split to six.
+    // The remaining 25 heights use five POSTs without repeating the 413s.
+    for (cap, expected_posts) in [(8, 14), (usize::MAX, 5)] {
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        state.reset_counters();
+        let repeated = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(repeated, logs);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), expected_posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
     state.batch_supported.store(false, Ordering::SeqCst);
     state.reset_counters();
     let recovered = client
@@ -5420,6 +5441,7 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
     let chain = Chain::Base;
     for reply in [
         DenseReply::Valid,
+        DenseReply::Large,
         DenseReply::Shuffled,
         DenseReply::MissingId,
         DenseReply::ProtocolError,
@@ -5466,7 +5488,9 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
         ));
         assert_eq!(result.unwrap().len(), 52);
         assert_eq!(state.header_items.load(Ordering::SeqCst), 50 + retries);
-        assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + retries);
+        // After the probe, 25 heights fit in [24, 1] or [12, 12, 1] for large blocks.
+        let extra = usize::from(matches!(reply, DenseReply::Large));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + extra + retries);
     }
 }
 

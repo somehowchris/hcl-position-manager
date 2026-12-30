@@ -972,8 +972,8 @@ impl ErpcClient {
 
         while let Some(chunk_res) = chunk_stream.next().await {
             match chunk_res {
-                Ok(pairs) => {
-                    for (block, hdr) in pairs {
+                Ok(batch) => {
+                    for (block, hdr) in batch.pairs {
                         results.insert(block, hdr);
                     }
                 }
@@ -992,8 +992,9 @@ impl ErpcClient {
         initial_chunk: &[u64],
         fallback_budget: &Semaphore,
         cache_mode: CacheReadMode,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
+    ) -> Result<HeaderBatch, RpcError> {
         let mut out = Vec::with_capacity(initial_chunk.len());
+        let mut next_width = initial_chunk.len();
         let mut pending: Vec<&[u64]> = vec![initial_chunk];
 
         while let Some(slice) = pending.pop() {
@@ -1012,7 +1013,10 @@ impl ErpcClient {
                 .send_header_json_rpc_batch(chain, slice, fallback_budget, cache_mode)
                 .await
             {
-                Ok(mut pairs) => out.append(&mut pairs),
+                Ok(mut batch) => {
+                    next_width = next_width.min(batch.next_width);
+                    out.append(&mut batch.pairs);
+                }
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(chain);
                     let mut pairs = self
@@ -1022,6 +1026,7 @@ impl ErpcClient {
                 }
                 Err(BatchChunkError::PayloadTooLarge) if slice.len() > 1 => {
                     let mid = slice.len() / 2;
+                    next_width = next_width.min(slice.len().div_ceil(2));
                     if let Some((left, right)) = slice.split_at_checked(mid) {
                         pending.push(right);
                         pending.push(left);
@@ -1036,7 +1041,10 @@ impl ErpcClient {
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
             }
         }
-        Ok(out)
+        Ok(HeaderBatch {
+            pairs: out,
+            next_width,
+        })
     }
 
     async fn send_header_json_rpc_batch(
@@ -1045,7 +1053,7 @@ impl ErpcClient {
         blocks: &[u64],
         fallback_budget: &Semaphore,
         cache_mode: CacheReadMode,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+    ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let client = self
             .resolve_client_for(chain, cache_mode)
@@ -1128,8 +1136,11 @@ impl ErpcClient {
         waiters: Vec<(u64, Waiter<Option<Block>>)>,
         fallback_budget: &Semaphore,
         cache_mode: CacheReadMode,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+    ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
+        // About 2.5 MB at 69 JSON bytes per transaction hash.
+        const HASHES_PER_REPLY: usize = 36_000;
+        let mut transactions = 0_usize;
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
         let mut iter = waiters.into_iter();
@@ -1138,6 +1149,7 @@ impl ErpcClient {
             match waiter.await {
                 Ok(Some(blk)) => {
                     let hdr = snapshot_header(chain, &blk.header);
+                    transactions = transactions.saturating_add(blk.transactions.len());
                     if hdr.block_number != block {
                         return Err(BatchChunkError::Rpc(RpcError::BlockContextMismatch {
                             chain,
@@ -1198,6 +1210,10 @@ impl ErpcClient {
             }
         }
 
+        // Only the successful array items have transaction counts. Limit
+        // the increase in calls to a factor of two for density alone.
+        let average = transactions.div_ceil(resolved.len().max(1)).max(1);
+        let next_width = (HASHES_PER_REPLY / average).max(DEFAULT_CODE_BATCH_CONCURRENCY / 2);
         if !retry_blocks.is_empty() {
             let mut recovered = self
                 .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget, cache_mode)
@@ -1205,7 +1221,10 @@ impl ErpcClient {
                 .map_err(BatchChunkError::Rpc)?;
             resolved.append(&mut recovered);
         }
-        Ok(resolved)
+        Ok(HeaderBatch {
+            pairs: resolved,
+            next_width,
+        })
     }
 
     async fn fetch_headers_single_concurrent(
@@ -5447,7 +5466,7 @@ impl ErpcClient {
                 let results = self
                     .fetch_header_batch_chunk(chain, &blocks, budget, CacheReadMode::SkipCacheRead)
                     .await?;
-                for (number, canonical) in results {
+                for (number, canonical) in results.pairs {
                     let Some(&hash) = observed_blocks.get(&number) else {
                         return Err(RpcError::BlockContextMismatch {
                             chain,
@@ -5463,7 +5482,7 @@ impl ErpcClient {
                         });
                     }
                 }
-                Ok(())
+                Ok::<_, RpcError>(results.next_width)
             }
         };
 
@@ -5477,10 +5496,11 @@ impl ErpcClient {
             .collect();
         let probe = async { Ok::<_, RpcError>(check(first).await) };
         let ((), result) = tokio::try_join!(verify_tip, probe)?;
-        result?;
-
+        // Size the remaining arrays from this scan's live probe. The next
+        // scan starts fresh, even on the same chain and client.
+        let width = result?;
         let mut checks = stream::iter(heights)
-            .chunks(DEFAULT_CODE_BATCH_CONCURRENCY)
+            .chunks(width)
             .map(check)
             .buffer_unordered(4);
         while let Some(result) = checks.next().await {
@@ -6243,6 +6263,11 @@ enum AccountStateBatchOutcome {
         layer: RpcFailureLayer,
         detail: String,
     },
+}
+
+struct HeaderBatch {
+    pairs: Vec<(u64, SnapshotHeader)>,
+    next_width: usize,
 }
 
 enum BatchChunkError {
