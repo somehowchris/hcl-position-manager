@@ -40,7 +40,10 @@ use hpm_rpc::{
 
 mod published_window;
 
-use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
+use crate::abi_ext::{
+    V3_MINT_TOPIC0S, V3_SWAP_TOPIC0S, balancer_ext, curve_ng_ext, decode_v3_mint, decode_v3_swap,
+    pendle_ext, univ3_ext,
+};
 use crate::error::IndexerError;
 use crate::hydration::{
     BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
@@ -303,9 +306,7 @@ pub fn delta_sync_topic0s() -> Vec<B256> {
         // AeroV2 / SolidlyV2
         solidly_v2_abi::Sync::SIGNATURE_HASH,
         solidly_v2_abi::Swap::SIGNATURE_HASH,
-        // UniV3 / AeroCl
-        uni_v3_abi::Swap::SIGNATURE_HASH,
-        univ3_ext::Mint::SIGNATURE_HASH,
+        // UniV3 / AeroCl; their `Swap` and `Mint` differ between forks and are added below
         univ3_ext::Burn::SIGNATURE_HASH,
         // UniV4
         uni_v4_abi::Swap::SIGNATURE_HASH,
@@ -334,6 +335,8 @@ pub fn delta_sync_topic0s() -> Vec<B256> {
         erc4626_abi::Deposit::SIGNATURE_HASH,
         erc4626_abi::Withdraw::SIGNATURE_HASH,
     ];
+    topics.extend(V3_SWAP_TOPIC0S);
+    topics.extend(V3_MINT_TOPIC0S);
     topics.extend(factory_creation_topic0s());
     topics.sort_unstable();
     topics.dedup();
@@ -3922,14 +3925,12 @@ fn build_block_delta(
             continue;
         }
 
-        if topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
+        if let Some(swap) = decode_v3_swap(log.data())
             && let Some((tag, row_u32)) = lookup_clmm_v3_or_aero(lookup, emitter)
         {
-            let decoded = uni_v3_abi::Swap::decode_log_data(log.data()).map_err(|e| {
-                IndexerError::AbiDecode {
-                    context: "CLMM.Swap",
-                    detail: Cow::Owned(e.to_string()),
-                }
+            let decoded = swap.map_err(|e| IndexerError::AbiDecode {
+                context: "CLMM.Swap",
+                detail: Cow::Owned(e.to_string()),
             })?;
             let prev = read_clmm_point(working, tag, row_u32)?;
             let next = ClmmStatePoint {
@@ -3944,15 +3945,13 @@ fn build_block_delta(
             continue;
         }
 
-        if topic0 == univ3_ext::Mint::SIGNATURE_HASH
+        if let Some(mint) = decode_v3_mint(log.data())
             && let Some((tag, row_u32)) = lookup_clmm_v3_or_aero(lookup, emitter)
         {
-            let decoded =
-                univ3_ext::Mint::decode_raw_log(log.topics().iter().copied(), &log.data().data)
-                    .map_err(|e| IndexerError::AbiDecode {
-                        context: "CLMM.Mint",
-                        detail: Cow::Owned(e.to_string()),
-                    })?;
+            let decoded = mint.map_err(|e| IndexerError::AbiDecode {
+                context: "CLMM.Mint",
+                detail: Cow::Owned(e.to_string()),
+            })?;
             let delta_i128 = i128::try_from(decoded.amount)
                 .map_err(|_| IndexerError::Overflow("CLMM Mint amount exceeds i128::MAX"))?;
             apply_clmm_liquidity_delta(
@@ -4632,6 +4631,11 @@ struct ClmmLiquidityMutation {
     liq_delta: i128,
 }
 
+/// A burn of more liquidity than is stored. An event was missed earlier, so repeating the sync does not
+/// help.
+const CLMM_LIQUIDITY_UNDERFLOW: &str = "CLMM liquidity underflow: the stored pools miss an earlier \
+     event; rebuild them once with `hpm index --chain <this chain> --full-rehydrate`";
+
 const fn is_tick_within_hydrated_coverage(
     coverage: TickWordCoverage,
     tick_spacing: i32,
@@ -4669,7 +4673,7 @@ fn apply_clmm_liquidity_delta(
                 .1
                 .liquidity
                 .checked_sub(sub)
-                .ok_or(IndexerError::Overflow("CLMM active liquidity underflow"))?;
+                .ok_or(IndexerError::Overflow(CLMM_LIQUIDITY_UNDERFLOW))?;
         }
     }
 
@@ -4731,13 +4735,10 @@ fn apply_clmm_liquidity_delta(
                     .ok_or(IndexerError::Overflow("CLMM tick liquidity_gross overflow"))?;
             } else {
                 let sub = mutation.liq_delta.unsigned_abs();
-                staged.next_gross =
-                    staged
-                        .next_gross
-                        .checked_sub(sub)
-                        .ok_or(IndexerError::Overflow(
-                            "CLMM tick liquidity_gross underflow",
-                        ))?;
+                staged.next_gross = staged
+                    .next_gross
+                    .checked_sub(sub)
+                    .ok_or(IndexerError::Overflow(CLMM_LIQUIDITY_UNDERFLOW))?;
             }
             staged.next_net =
                 if is_lower {
@@ -10767,7 +10768,7 @@ mod pipeline_batch_tests {
     use super::*;
     use crate::abi_ext::{solidly_v2_ext, univ2_ext};
     use alloy_primitives::aliases::{I24, U24, U112, U160};
-    use alloy_primitives::{Bytes as AlloyBytes, address, keccak256};
+    use alloy_primitives::{Bytes as AlloyBytes, I256, address, keccak256};
     use alloy_sol_types::{SolEvent, SolValue};
     use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
     use hpm_pool_state::{
@@ -11435,6 +11436,135 @@ mod pipeline_batch_tests {
             topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
             data: (r0, r1).abi_encode(),
         });
+    }
+
+    /// Moves the CLMM pool of [`build_five_family_snapshot`] into the table `tag`.
+    fn five_family_snapshot_with_clmm_in(tag: PoolKindTag, base: &TestBlock) -> PoolSnapshot {
+        let (mut snapshot, _) = build_five_family_snapshot(base);
+        if tag == PoolKindTag::UniV3 {
+            snapshot.uni_v3 = std::mem::take(&mut snapshot.aero_cl);
+            for locator in &mut snapshot.csr.pool_locator {
+                if locator.protocol_tag == PoolKindTag::AeroCl {
+                    locator.protocol_tag = tag;
+                }
+            }
+            snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+        }
+        snapshot.validate_invariants().unwrap();
+        snapshot
+    }
+
+    /// Price, tick and liquidity of the CLMM pool after a real sync over one block with `logs`.
+    async fn clmm_after(
+        tag: PoolKindTag,
+        logs: Vec<(Vec<B256>, Vec<u8>)>,
+    ) -> Result<(U256, i32, u128), IndexerError> {
+        let base = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"fork_events_1000"),
+            parent_hash: keccak256(b"fork_events_999"),
+            timestamp: 1_750_000_000,
+        };
+        let next = TestBlock {
+            number: 1_001,
+            hash: keccak256(b"fork_events_1001"),
+            parent_hash: base.hash,
+            timestamp: 1_750_000_002,
+        };
+        let snapshot = five_family_snapshot_with_clmm_in(tag, &base);
+        let v4_id = compute_univ4_pool_id(&snapshot.uni_v4.pool_keys[0]).unwrap();
+        let mut rpc = TestRpc::default();
+        seed_five_family_block(&mut rpc, &next, 1, v4_id);
+        for (index, (topics, data)) in (1_u64..).zip(logs) {
+            rpc.logs.push(TestLog {
+                block_number: next.number,
+                block_hash: next.hash,
+                tx_index: 1,
+                log_index: index,
+                address: P_AERO_CL,
+                topics,
+                data,
+            });
+        }
+        rpc.put_block(base);
+        rpc.put_block(next);
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, snapshot).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let report = Box::pin(engine.sync_to_block(Chain::Base, 1_001)).await?;
+        let table = clmm_table_ref(&report.snapshot, tag).unwrap();
+        Ok((
+            table.sqrt_price_x96[0].to_u256(),
+            table.tick[0],
+            table.liquidity[0],
+        ))
+    }
+
+    fn tick_topic(tick: i32) -> B256 {
+        B256::from(I256::try_from(tick).unwrap().into_raw())
+    }
+
+    /// `PancakeSwap` v3 appends two protocol fee fields to `Swap`, which gives it another topic.
+    #[tokio::test]
+    async fn a_pancake_v3_swap_moves_price_tick_and_liquidity() {
+        let sqrt_price = U256::from((1_u128 << 96) + 123_456_789);
+        let topics = vec![
+            keccak256(b"Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)"),
+            T0.into_word(),
+            T1.into_word(),
+        ];
+        let data = (
+            I256::ONE,
+            I256::MINUS_ONE,
+            sqrt_price,
+            1_234_567_u128,
+            I24::try_from(-42).unwrap(),
+            77_u128,
+            88_u128,
+        )
+            .abi_encode();
+        let after = clmm_after(PoolKindTag::UniV3, vec![(topics, data)]).await;
+        assert_eq!(after.unwrap(), (sqrt_price, -42, 1_234_567));
+    }
+
+    /// Ramses v3 puts the position index into `Mint`, which gives it another topic, and keeps the
+    /// `Burn` of Uniswap v3. A burn of liquidity whose mint was missed cannot be applied.
+    #[tokio::test]
+    async fn a_ramses_v3_position_can_be_minted_and_burned() {
+        let amount = 5_000_000_u128;
+        let mint = (
+            vec![
+                keccak256(b"Mint(address,address,uint256,int24,int24,uint128,uint256,uint256)"),
+                T0.into_word(),
+                tick_topic(-600),
+                tick_topic(600),
+            ],
+            (T0, U256::from(9), amount, U256::ONE, U256::ONE).abi_encode(),
+        );
+        let burn = (
+            vec![
+                univ3_ext::Burn::SIGNATURE_HASH,
+                T0.into_word(),
+                tick_topic(-600),
+                tick_topic(600),
+            ],
+            (amount, U256::ONE, U256::ONE).abi_encode(),
+        );
+        let liquidity = |state: Result<(U256, i32, u128), IndexerError>| state.unwrap().2;
+        let minted = clmm_after(PoolKindTag::AeroCl, vec![mint.clone()]).await;
+        assert_eq!(liquidity(minted), 7_000_000);
+        let burned = clmm_after(PoolKindTag::AeroCl, vec![mint, burn.clone()]).await;
+        assert_eq!(liquidity(burned), 2_000_000);
+        // A store that missed the mint before this event was known stays stuck until it is rebuilt.
+        let stuck = clmm_after(PoolKindTag::AeroCl, vec![burn]).await;
+        assert!(
+            stuck
+                .unwrap_err()
+                .to_string()
+                .contains("hpm index --chain <this chain> --full-rehydrate")
+        );
     }
 
     #[tokio::test]
