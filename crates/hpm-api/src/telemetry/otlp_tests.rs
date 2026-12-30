@@ -43,9 +43,24 @@ fn span(id: usize) -> CompletedHttpSpan {
 }
 
 async fn receive(listener: &TcpListener, expected: &[CompletedHttpSpan]) -> TcpStream {
+    receive_at(listener, "/v1/traces", expected).await
+}
+
+async fn receive_at(
+    listener: &TcpListener,
+    path: &str,
+    expected: &[CompletedHttpSpan],
+) -> TcpStream {
     let (socket, _) = listener.accept().await.expect("accept POST");
     let mut reader = BufReader::new(socket);
     let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read request line");
+    let mut request = line.split_whitespace();
+    assert_eq!(request.next(), Some("POST"), "unexpected request: {line}");
+    assert_eq!(request.next(), Some(path), "unexpected target: {line}");
     let mut length = None;
     loop {
         line.clear();
@@ -349,4 +364,63 @@ async fn oversized_escaped_paths_are_sent_alone_and_counted_by_response() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn only_redirects_preserving_the_post_can_acknowledge_a_batch() {
+    let check = async {
+        for code in [301, 302, 303, 307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind collector");
+            let url = format!(
+                "http://{}",
+                listener.local_addr().expect("collector address")
+            );
+            let metrics = Arc::new(ApiMetrics::new());
+            let exporter = OtlpSpanExporter::start_optional(Some(&url), Arc::clone(&metrics));
+            exporter.record_span(span(1));
+            let mut first = receive(&listener, &[span(1)]).await;
+            let queued: Vec<_> = (2..=257).map(span).collect();
+            for item in &queued {
+                exporter.record_span(item.clone());
+            }
+            first.write_all(OK).await.expect("acknowledge first POST");
+            let mut batch = receive(&listener, &queued).await;
+            let later: Vec<_> = (258..=274).map(span).collect();
+            for item in &later {
+                exporter.record_span(item.clone());
+            }
+            drop(exporter);
+            let redirect = format!(
+                "HTTP/1.1 {code} Redirect\r\nLocation: /sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            batch
+                .write_all(redirect.as_bytes())
+                .await
+                .expect("redirect batch");
+
+            // The next POST proves the previous attempt settled. Expect the full
+            // batch at /sink only when the redirect preserves the method and body.
+            let (limit, mut successes, failures) = if matches!(code, 307 | 308) {
+                let mut redirected = receive_at(&listener, "/sink", &queued).await;
+                redirected
+                    .write_all(OK)
+                    .await
+                    .expect("accept redirected POST");
+                (later.len(), 257, 0)
+            } else {
+                (OTLP_FALLBACK_BATCH, 1, 1)
+            };
+            for chunk in later.chunks(limit) {
+                let mut next = receive(&listener, chunk).await;
+                assert_counts(&metrics, successes, failures);
+                next.write_all(OK).await.expect("accept later spans");
+                successes += chunk.len();
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), check)
+        .await
+        .expect("drain redirects");
 }

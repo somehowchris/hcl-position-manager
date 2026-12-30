@@ -344,6 +344,11 @@ impl OtlpSpanExporter {
     /// the whole batch. Only explicit HTTP 413 rejections of batches larger than 16 trigger a
     /// split and a permanent 16-span ceiling for this exporter.
     ///
+    /// The exporter follows HTTP 307 and 308 redirects, which preserve the POST body.
+    /// A 301, 302 or 303 counts as one failed attempt without replay. If the redirect
+    /// persists, batches stay at 16 spans, increasing request volume. Configure the
+    /// collector's direct trace endpoint in that case.
+    ///
     /// Dropping the sender lets the worker drain the queue while the runtime is alive.
     /// Cancelling an in-flight POST counts as one failed attempt. Acceptance is unknown,
     /// and spans still waiting to be sent do not count as attempts.
@@ -362,6 +367,16 @@ impl OtlpSpanExporter {
         };
         let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
+            // A 2xx for a redirected GET cannot acknowledge the original spans.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                match attempt.status() {
+                    reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT => {
+                        reqwest::redirect::Policy::default().redirect(attempt)
+                    }
+                    _ => attempt.stop(),
+                }
+            }))
             .build()
         else {
             return Self::disabled();
