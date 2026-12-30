@@ -5984,26 +5984,17 @@ impl ErpcClient {
             )));
         }
 
-        if low_block == high_block {
-            let best = self
+        let (mut best, hi_hdr) = if low_block == high_block {
+            let single = self
                 .fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block))
                 .await?;
-            if best.timestamp > target_unix_secs {
-                return Err(RpcError::BlockNotFound {
-                    chain,
-                    selector: format!(
-                        "no block in [{low_block}, {high_block}] has timestamp <= {target_unix_secs} (block {low_block} has timestamp {})",
-                        best.timestamp
-                    ),
-                });
-            }
-            return Ok(best);
-        }
-
-        let (mut best, hi_hdr) = tokio::try_join!(
-            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
-            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
-        )?;
+            (single, single)
+        } else {
+            tokio::try_join!(
+                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
+                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
+            )?
+        };
         if best.timestamp > target_unix_secs {
             return Err(RpcError::BlockNotFound {
                 chain,
@@ -6023,6 +6014,7 @@ impl ErpcClient {
 
         while high_block - low_block > 1 {
             let old_span = high_block - low_block;
+            let old_low_ts = low_ts;
             if matches!(strategy, TimestampProbeStrategy::Midpoint) && old_span >= 4 {
                 let probe_count = if old_span > TIMESTAMP_WIDE_SPAN_THRESHOLD {
                     TIMESTAMP_WIDE_MIDPOINT_PROBES
@@ -6069,6 +6061,15 @@ impl ErpcClient {
                     high_ts = hdr.timestamp;
                     high_block = probe;
                 }
+            }
+            // A first exact secant hit may leave most of the interval above it.
+            // Keep secant for one more step to check its successor. If the timestamp
+            // repeats, the ordinary midpoint fallback still handles the plateau.
+            if strategy == TimestampProbeStrategy::Secant
+                && old_low_ts < target_unix_secs
+                && low_ts == target_unix_secs
+            {
+                continue;
             }
             let new_span = high_block - low_block;
             // Fall back to midpoint whenever a probe shrinks the interval by less than 25%, and
@@ -8134,6 +8135,15 @@ mod tests {
                         1_700_000_000 + (num - 712_345) * 60
                     }
                 }
+                // Mode 4: exact early hit followed by 100 more matching blocks.
+                4 => {
+                    1_700_000_000
+                        + if (123_456..=123_556).contains(&num) {
+                            123_456
+                        } else {
+                            num
+                        } * 12
+                }
                 // Mode 3: non-linear piecewise curve with flat step + steep jump.
                 _ => {
                     if num < 10_000 {
@@ -8197,6 +8207,24 @@ mod tests {
             "steady 1M curve exceeded 5 calls: {}",
             requests.load(Ordering::SeqCst)
         );
+
+        // An exact hit in the first quarter still needs only its immediate successor.
+        requests.store(0, Ordering::SeqCst);
+        let early = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000 + 123_456 * 12, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(early.block_number, 123_456);
+        assert!(requests.load(Ordering::SeqCst) <= 5);
+
+        mode.store(4, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let tied = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000 + 123_456 * 12, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(tied.block_number, 123_556);
+        assert!(requests.load(Ordering::SeqCst) <= 48);
 
         // 2. 50K equal-timestamp plateau resolves exact last plateau block in <= 36 calls with K=3 concurrency.
         mode.store(1, Ordering::SeqCst);
