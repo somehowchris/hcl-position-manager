@@ -178,6 +178,45 @@ export interface VirtualizedFleetGridProps {
   readonly onClearPendingFocus: () => void;
 }
 
+// Keep the first options retained by the virtualizer independent of portfolio data.
+const useGridWindow = function useGridWindow(
+  filteredRows: readonly FleetPositionRow[],
+  activeRowIndex: number,
+  onSelectPositionId: (id: string) => void,
+  scrollParentRef: React.RefObject<HTMLDivElement | null>,
+  isWideLedger: boolean,
+) {
+  // TanStack rebuilds measurements for every row when this callback changes.
+  const rows = useRef(filteredRows);
+  rows.current = filteredRows;
+  const getItemKey = useCallback(
+    (index: number) => rows.current[index]?.positionId ?? index,
+    [filteredRows],
+  );
+  const rowVirtualizer = useVirtualizer({
+    count: filteredRows.length,
+    getScrollElement: () => scrollParentRef.current,
+    getItemKey,
+    estimateSize: () => (isWideLedger ? 40 : 134),
+    rangeExtractor: (range) => {
+      const indexes = defaultRangeExtractor(range);
+      if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
+      return [...indexes, activeRowIndex].sort((a, b) => a - b);
+    },
+    scrollPaddingStart: 42,
+    overscan: 10,
+  });
+  const handleRowSelect = useCallback(
+    (positionId: string) => {
+      onSelectPositionId(positionId);
+      scrollParentRef.current?.focus({ preventScroll: true });
+    },
+    [onSelectPositionId, scrollParentRef],
+  );
+
+  return { rowVirtualizer, handleRowSelect };
+};
+
 /**
  * Isolated `React.memo`'d virtualized grid component owning `useVirtualizer`.
  * Scroll ticks re-render ONLY the visible virtualized rows here — never the 1,200-line
@@ -216,24 +255,9 @@ export const VirtualizedFleetGrid = React.memo(function VirtualizedFleetGrid({
   const fixedDesktopRowHeight = isWideLedger && !isCoarsePointer;
 
   const rowId = (positionId: string) => `${gridId}-${encodeURIComponent(positionId)}`;
-  // TanStack rebuilds measurements for every row when this callback changes.
-  const getItemKey = useCallback(
-    (index: number) => filteredRows[index]?.positionId ?? index,
-    [filteredRows],
+  const { rowVirtualizer, handleRowSelect } = useGridWindow(
+    filteredRows, activeRowIndex, onSelectPositionId, scrollParentRef, isWideLedger,
   );
-  const rowVirtualizer = useVirtualizer({
-    count: filteredRows.length,
-    getScrollElement: () => scrollParentRef.current,
-    getItemKey,
-    estimateSize: () => (isWideLedger ? 40 : 134),
-    rangeExtractor: (range) => {
-      const indexes = defaultRangeExtractor(range);
-      if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
-      return [...indexes, activeRowIndex].sort((a, b) => a - b);
-    },
-    scrollPaddingStart: 42,
-    overscan: 10,
-  });
   const virtualRows = rowVirtualizer.getVirtualItems();
   const activeRowMounted = virtualRows.some((row) => row.index === activeRowIndex);
 
@@ -292,14 +316,6 @@ export const VirtualizedFleetGrid = React.memo(function VirtualizedFleetGrid({
     onSelectPositionId(row.positionId);
     rowVirtualizer.scrollToIndex(index, { align: "auto" });
   };
-
-  const handleRowSelect = useCallback(
-    (positionId: string) => {
-      onSelectPositionId(positionId);
-      scrollParentRef.current?.focus({ preventScroll: true });
-    },
-    [onSelectPositionId],
-  );
 
   const sortIndicator = (key: LedgerSortKey) =>
     sortKey === key ? <span aria-hidden="true">{sortDir === "desc" ? " ↓" : " ↑"}</span> : null;
