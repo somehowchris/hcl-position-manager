@@ -22,10 +22,10 @@ use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta,
-    ClmmSoA, JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId,
-    TokenMeta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
+    AddressBytes, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta, ClmmSoA,
+    JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+    PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId, TokenMeta, U256Bytes,
+    UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
@@ -127,10 +127,6 @@ const REORG_ANCESTOR_DEEP_WAVE: usize = 32;
 /// reconciles any ahead-of-snapshot journal deltas seamlessly. Always clamped strictly below the
 /// journal retention depth so journal pruning never overtakes the oldest required replay base.
 pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
-
-/// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
-/// contiguous header range in [`DeltaSyncEngine`].
-const HEADER_FETCH_CONCURRENCY: usize = 16;
 
 /// Maximum concurrent blocks prefetched ahead for read-only EIP-1898-pinned pool state refreshes
 /// across all four refresh families during multi-block catch-up windows in [`DeltaSyncEngine`].
@@ -517,10 +513,12 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
         }
 
-        let mut working = PoolSnapshot::clone(active.as_ref());
+        // Header and log reads can stall or fail. Keep the reconciled snapshot
+        // shared until a rollback or forward application needs a private copy.
+        let mut working = Arc::clone(&active);
         let mut reorg_recovery = if diverged {
             Some(
-                self.rollback_to_common_ancestor(chain, &mut working)
+                self.rollback_to_common_ancestor(chain, Arc::make_mut(&mut working))
                     .await?,
             )
         } else {
@@ -528,7 +526,9 @@ impl<'a> DeltaSyncEngine<'a> {
         };
         if target_block <= working.header.block_number {
             // Publish the rollback or restore the reconciled baseline if a writer replaced it.
-            let published = self.store.set_active_snapshot_in_memory(chain, working)?;
+            let published = self
+                .store
+                .set_active_snapshot_in_memory(chain, Arc::unwrap_or_clone(working))?;
             return Ok(DeltaSyncReport::without_forward_blocks(
                 chain,
                 published,
@@ -566,6 +566,7 @@ impl<'a> DeltaSyncEngine<'a> {
             on_reorg = OnFetchReorg::Fail;
         };
 
+        let mut working = Arc::unwrap_or_clone(working);
         if self.non_log_refresh_mode == NonLogRefreshMode::PublishedBlockOnly {
             return Box::pin(self.sync_published_windows(
                 chain,
@@ -600,6 +601,10 @@ impl<'a> DeltaSyncEngine<'a> {
         };
 
         let mut pending_batch = PendingSyncBatch::default();
+        // Log updates never change which pool families require pinned reads. Recheck
+        // after a factory admission. A single-block sync already checks each family
+        // during its inline refresh, so avoid a separate scan there.
+        let mut needs_refresh = headers.len() == 1 || has_any_pinned_refresh_pools(&working);
         let mut win_start: usize = 0;
         while win_start < headers.len() {
             let win_end = win_start
@@ -610,7 +615,7 @@ impl<'a> DeltaSyncEngine<'a> {
             // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
             // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
             // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
-            let did_prefetch = window_headers.len() > 1 && has_any_pinned_refresh_pools(&working);
+            let did_prefetch = window_headers.len() > 1 && needs_refresh;
             let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
                 if did_prefetch {
                     self.prefetch_block_window(
@@ -650,7 +655,6 @@ impl<'a> DeltaSyncEngine<'a> {
                 let block_logs = logs_by_block
                     .get(&hdr.block_number)
                     .map_or(&[][..], Vec::as_slice);
-                let block_log_count = block_logs.len();
                 let blocks_since_disk = last_disk_checkpoint_block
                     .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
                 let checkpoint_mode = if cadence <= 1
@@ -672,6 +676,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         );
                         return Err(err);
                     }
+                    // None triggers inline refresh. When the snapshot has only log-driven
+                    // pools, the four refreshes would all return empty results.
+                    None if !needs_refresh => Some(PrefetchedBlockRefresh::default()),
                     None => None,
                 };
                 let (counts, block_creations, new_watch_addrs, snap_path) =
@@ -701,7 +708,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         }
                     };
                 blocks_applied = blocks_applied.saturating_add(1);
-                logs_processed = logs_processed.saturating_add(block_log_count);
+                if let Some(logs) = logs_by_block.remove(&hdr.block_number) {
+                    logs_processed = logs_processed.saturating_add(logs.len());
+                }
                 uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
                 clmm_updates = clmm_updates.saturating_add(counts.clmm);
                 auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
@@ -738,6 +747,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         )
                         .await?;
                     }
+                    needs_refresh = has_any_pinned_refresh_pools(&working);
                     next_win_start = idx.saturating_add(1);
                     break;
                 }
@@ -818,7 +828,7 @@ impl<'a> DeltaSyncEngine<'a> {
     async fn fetch_verified_headers_and_logs(
         &self,
         chain: Chain,
-        working: &mut PoolSnapshot,
+        working: &mut Arc<PoolSnapshot>,
         lookup: &PoolAddressLookup,
         target_block: u64,
         on_reorg: OnFetchReorg,
@@ -846,7 +856,9 @@ impl<'a> DeltaSyncEngine<'a> {
 
         if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
             if on_reorg == OnFetchReorg::Recover {
-                let recovery = self.rollback_to_common_ancestor(chain, working).await?;
+                let recovery = self
+                    .rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                    .await?;
                 *reorg_recovery = Some(recovery);
                 return Ok(None);
             }
@@ -933,7 +945,10 @@ impl<'a> DeltaSyncEngine<'a> {
         if let Some((expected, observed)) = post_scan_reorg {
             if on_reorg == OnFetchReorg::Recover {
                 if self.tip_diverged(chain, working).await? {
-                    *reorg_recovery = Some(self.rollback_to_common_ancestor(chain, working).await?);
+                    *reorg_recovery = Some(
+                        self.rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                            .await?,
+                    );
                 }
                 return Ok(None);
             }
@@ -1117,17 +1132,16 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let ancestor_bytes = B256Bytes::from(ancestor_hash);
         // Validate unwind plan (primary + mandatory atomic aux rows) non-destructively first (`R2-M3`).
-        let planned = self.store.journal().plan_rollback_to_block_with_aux(
+        let unwound_blocks = self.store.journal().validate_rollback_to_block_with_aux(
             chain,
             ancestor_block,
             ancestor_bytes,
-            AuxDeltaPresencePolicy::RequirePresent,
         )?;
         tracing::warn!(
             %chain,
             rolled_back_from = local_tip,
             common_ancestor = ancestor_block,
-            unwound_blocks = planned.len(),
+            unwound_blocks,
             "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
@@ -1783,14 +1797,12 @@ impl<'a> DeltaSyncEngine<'a> {
         if eligible.is_empty() {
             return Ok(Vec::new());
         }
-        let (watermarks, persisted_creations) = self
-            .store
-            .load_watermarks_and_creations_after_min(chain, &eligible)?;
-        let creations_by_factory = group_creations_by_factory(&persisted_creations);
-        let mut seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
+        let scan = self.store.load_factory_watermark_scan(chain, &eligible)?;
+        let creations_by_factory = group_creations_by_factory(&scan.creations);
+        let mut seed_index = SnapshotSeedIndex::with_query_hint(scan.scanned_rows);
         let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
         for factory in eligible {
-            let floor = watermarks.get(&factory).copied().unwrap_or(0);
+            let floor = scan.watermarks.get(&factory).copied().unwrap_or(0);
             let events = creations_by_factory
                 .get(&factory)
                 .map_or(&[][..], Vec::as_slice);
@@ -2350,6 +2362,49 @@ fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
         || crate::hydration::refresh::has_solidly_fee_pools(working)
 }
 
+/// An applied update between positive gross amounts changes only tick liquidity.
+/// The atomic tick writer checked the old values and bounds. Tick positions, page
+/// ranges and column lengths are unchanged, and every updated gross stays nonzero.
+/// Keep full validation for mixed, structural and large tick batches.
+fn validate_block_mutations(
+    working: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    let ticks = &aux.clmm_tick_net_deltas;
+    if aux.structural_swap.is_some()
+        || !aux.extended_pool_deltas.is_empty()
+        || (!ticks.is_empty()
+            && (ticks.len() > INLINE_ATOMIC_UPDATES_CAP
+                || aux.total_updates() != ticks.len()
+                || ticks
+                    .iter()
+                    .any(|d| d.prev_liquidity_gross == 0 || d.next_liquidity_gross == 0)))
+    {
+        working.validate_invariants()?;
+        return Ok(());
+    }
+
+    let mut touched = collect_touched_pool_ids(working, delta, aux);
+    // An out-of-range change need not have changed the pool's active liquidity.
+    for d in ticks {
+        let table = clmm_table_ref(working, d.protocol)?;
+        let row = usize::try_from(d.pool_row_index)
+            .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+        let pool = table
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick pool row out of bounds",
+            )))?;
+        if touched.last() != Some(pool) {
+            touched.push(*pool);
+        }
+    }
+    working.validate_incremental_reserve_mutation(&touched)?;
+    Ok(())
+}
+
 fn collect_touched_pool_ids(
     working: &PoolSnapshot,
     delta: &ReversibleBlockDelta,
@@ -2592,12 +2647,7 @@ fn apply_block(
     working.header.parent_hash = B256Bytes::from(header.parent_hash);
     working.header.state_root = B256Bytes::from(header.state_root);
     working.header.timestamp = header.timestamp;
-    if aux.clmm_tick_net_deltas.is_empty() && aux.extended_pool_deltas.is_empty() {
-        let touched = collect_touched_pool_ids(working, delta, aux);
-        working.validate_incremental_reserve_mutation(&touched)?;
-    } else {
-        working.validate_invariants()?;
-    }
+    validate_block_mutations(working, delta, aux)?;
     Ok(BlockApplyCounts {
         uni_v2: delta.uni_v2_deltas.len(),
         clmm: delta.clmm_deltas.len().saturating_add(
@@ -3695,34 +3745,25 @@ async fn fetch_contiguous_headers(
     target_block: u64,
     initial_parent: B256,
 ) -> Result<(Vec<SnapshotHeader>, Option<(u64, B256, B256)>), IndexerError> {
-    let span_len =
-        usize::try_from(target_block.saturating_sub(from_block).saturating_add(1)).unwrap_or(1);
-    let mut headers = Vec::with_capacity(span_len);
-    let mut expected_parent = initial_parent;
-    let mut parent_mismatch: Option<(u64, B256, B256)> = None;
+    use std::ops::ControlFlow;
 
-    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(16);
-    let mut batch_start = from_block;
-    while batch_start <= target_block && parent_mismatch.is_none() {
-        let batch_end = batch_start
-            .saturating_add(batch_width.saturating_sub(1))
-            .min(target_block);
-        let batch = fetch_header_batch(client, chain, batch_start, batch_end).await;
-        for (blk, result) in batch {
-            let hdr = result?;
-            if hdr.parent_hash != expected_parent {
-                parent_mismatch = Some((blk, expected_parent, hdr.parent_hash));
-                break;
+    let mut headers = Vec::new();
+    let mut expected_parent = initial_parent;
+    let outcome = client
+        .visit_snapshot_headers(chain, from_block..=target_block, |header| {
+            if header.parent_hash != expected_parent {
+                return ControlFlow::Break((
+                    header.block_number,
+                    expected_parent,
+                    header.parent_hash,
+                ));
             }
-            expected_parent = hdr.block_hash;
-            headers.push(hdr);
-        }
-        match batch_end.checked_add(1) {
-            Some(next) => batch_start = next,
-            None => break,
-        }
-    }
-    Ok((headers, parent_mismatch))
+            expected_parent = header.block_hash;
+            headers.push(header);
+            ControlFlow::Continue(())
+        })
+        .await?;
+    Ok((headers, outcome.break_value()))
 }
 
 fn verify_logs_match_headers(
@@ -3744,50 +3785,6 @@ fn verify_logs_match_headers(
         }
     }
     Ok(())
-}
-
-async fn fetch_header_batch(
-    client: &ErpcClient,
-    chain: Chain,
-    start_block: u64,
-    end_block: u64,
-) -> Vec<(u64, Result<SnapshotHeader, hpm_rpc::RpcError>)> {
-    if start_block == end_block {
-        return vec![(
-            start_block,
-            client
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(start_block))
-                .await,
-        )];
-    }
-    let mut running: Vec<_> = (start_block..=end_block)
-        .map(|blk| {
-            Box::pin(async move {
-                (
-                    blk,
-                    client
-                        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk))
-                        .await,
-                )
-            })
-        })
-        .collect();
-    let mut completed = Vec::with_capacity(running.len());
-    while !running.is_empty() {
-        let (pos, item) = std::future::poll_fn(|cx| {
-            for (pos, fut) in running.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((pos, item));
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        drop(running.swap_remove(pos));
-        completed.push(item);
-    }
-    completed.sort_unstable_by_key(|(blk, _)| *blk);
-    completed
 }
 
 impl PoolAddressLookup {
@@ -10498,8 +10495,7 @@ mod seed_index_tests {
         );
     }
 
-    #[test]
-    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+    fn watermark_client() -> ErpcClient {
         use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 
         let url = url::Url::parse("http://127.0.0.1:4000/main/evm/1").expect("valid url");
@@ -10509,11 +10505,68 @@ mod seed_index_tests {
             PathValidationMode::RequireErpcChainPath,
         )
         .expect("valid erpc config");
-        let client = ErpcClient::new(cfg).expect("erpc client");
+        ErpcClient::new(cfg).expect("erpc client")
+    }
 
+    #[test]
+    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+        let client = watermark_client();
         for (pool_count, v4_creations) in [(6_u32, 2_u32), (48_u32, 12_u32)] {
             assert_safe_watermark_regime(&client, pool_count, v4_creations);
         }
+    }
+
+    #[test]
+    fn filtered_creations_still_count_for_univ4_key_validation() {
+        let chain = Chain::EthereumMainnet;
+        let client = watermark_client();
+        let store = IndexerStore::open_in_memory().unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let mut snapshot = empty_snapshot();
+        let key = UniV4PoolKey {
+            currency0: synthetic_addr(0xe0, 0).into(),
+            currency1: synthetic_addr(0xe1, 0).into(),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: Address::ZERO.into(),
+        };
+        snapshot.uni_v4.pool_keys = vec![key; SEED_INDEX_MIN_COLUMN_LEN - 1];
+        snapshot.uni_v4.pool_keys.push(UniV4PoolKey {
+            fee: u32::MAX,
+            ..key
+        });
+        let id = compute_univ4_pool_id(&key).unwrap();
+        let factory = synthetic_addr(0xf4, 1);
+        let watched = [WatchedFactory {
+            address: factory,
+            pool_kind: PoolKindTag::UniV4,
+        }];
+        let check = || {
+            engine.compute_safe_factory_watermark_updates(
+                chain,
+                &snapshot,
+                1_000,
+                &BTreeSet::new(),
+                &watched,
+            )
+        };
+        let event = |log, address| {
+            make_creation_record(999, log, address, PoolKindTag::UniV4, address, Some(id))
+        };
+        store
+            .record_factory_creations(chain, &[event(0, factory)])
+            .unwrap();
+        // A linear probe stops on the first match. Crossing the original scan threshold
+        // must still surface the bad final key, even with just one watched event.
+        assert_eq!(check().unwrap(), [(factory, 1_000)]);
+        let unrelated: Vec<_> = (1..u64::try_from(SEED_INDEX_MIN_QUERIES).unwrap())
+            .map(|log| event(log, synthetic_addr(0xf4, 2)))
+            .collect();
+        store.record_factory_creations(chain, &unrelated).unwrap();
+        assert!(matches!(
+            check(),
+            Err(IndexerError::Overflow("UniV4 fee exceeds uint24"))
+        ));
     }
 
     #[test]
@@ -10971,6 +11024,8 @@ mod pool_address_lookup_tests {
     reason = "unit tests constructing deterministic mock-RPC delta-sync fixtures"
 )]
 mod pipeline_batch_tests {
+    mod catchup;
+
     use super::*;
     use crate::abi_ext::{solidly_v2_ext, univ2_ext};
     use alloy_primitives::aliases::{I24, U24, U112, U160};
@@ -11040,6 +11095,7 @@ mod pipeline_batch_tests {
         code: BTreeMap<Address, Vec<u8>>,
         calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
         logs: Vec<TestLog>,
+        gateway: catchup::Gateway,
     }
 
     impl TestRpc {
@@ -11254,25 +11310,36 @@ mod pipeline_batch_tests {
                         }
                     };
                     let val: Value = serde_json::from_str(&body).unwrap();
-                    let method = val.get("method").and_then(Value::as_str).unwrap();
-                    let params = val
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let id = val.get("id").cloned().unwrap_or_else(|| json!(1));
-                    let reply = rpc
-                        .read()
-                        .respond(method, &params)
-                        .map_or_else(
-                            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
-                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    let (delay, drop_reply, too_large) = rpc.write().gateway.accept(&val);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if drop_reply {
+                        return;
+                    }
+                    let overflow = rpc.read().gateway.overflow;
+                    if let Some(overflow) = overflow {
+                        overflow.send(&mut stream).await;
+                        return;
+                    }
+                    let (status, reply) = if too_large {
+                        ("413 Payload Too Large", String::from("payload too large"))
+                    } else {
+                        ("200 OK", rpc.read().reply(&val).to_string())
+                    };
+                    let resp = if let Some(tail) = rpc.read().gateway.streamed_tail
+                        && reply.len() > 8 * 1024 * 1024
+                        && let Some(prefix) = reply.strip_suffix(']')
+                    {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{prefix}{tail}"
                         )
-                        .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                        reply.len()
-                    );
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                    };
                     let _ = stream.write_all(resp.as_bytes()).await;
                 });
             }
@@ -11644,6 +11711,49 @@ mod pipeline_batch_tests {
             topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
             data: (r0, r1).abi_encode(),
         });
+    }
+
+    #[tokio::test]
+    async fn fetching_forward_headers_and_logs_keeps_the_snapshot_shared() {
+        let tip = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"tip"),
+            parent_hash: keccak256(b"parent"),
+            timestamp: 1_750_000_000,
+        };
+        let (snapshot, _) = build_five_family_snapshot(&tip);
+        let lookup = PoolAddressLookup::from_snapshot(&snapshot, &HashMap::new(), &[]).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(TestBlock {
+            number: 1_001,
+            hash: keccak256(b"next"),
+            parent_hash: tip.hash,
+            timestamp: tip.timestamp + 2,
+        });
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let snapshot = Arc::new(snapshot);
+        let mut working = Arc::clone(&snapshot);
+        let mut recovery = None;
+
+        // The first range is valid. The second requests an unavailable header.
+        for target in [1_001, 1_002] {
+            let fetched = engine
+                .fetch_verified_headers_and_logs(
+                    Chain::Base,
+                    &mut working,
+                    &lookup,
+                    target,
+                    OnFetchReorg::Recover,
+                    &mut recovery,
+                )
+                .await;
+            assert_eq!(fetched.is_ok(), target == 1_001);
+            assert!(recovery.is_none());
+            assert!(Arc::ptr_eq(&working, &snapshot));
+        }
     }
 
     #[tokio::test]
@@ -12115,6 +12225,8 @@ mod pipeline_batch_tests {
 
         let rep = engine.sync_to_block(Chain::Base, 1_005).await.unwrap();
         assert_eq!(rep.blocks_applied, 5);
+        // Five original Sync logs, one creation and two later Sync logs from the new pair.
+        assert_eq!(rep.logs_processed, 8);
         assert_eq!(rep.factory_pool_creations.len(), 1);
         assert_eq!(rep.snapshot.uni_v2.addresses.len(), 2);
         assert_eq!(rep.snapshot.uni_v2.addresses[1].to_address(), new_pair);
@@ -12219,7 +12331,7 @@ mod pipeline_batch_tests {
         );
         assert!(corrupt.validate_invariants().is_err());
 
-        // Guard condition check: non-empty tick-net or extended deltas force full validation.
+        // Adding a tick changes the page shape, so this block needs full validation.
         let aux_with_tick = ReversibleAuxiliaryDelta {
             clmm_tick_net_deltas: vec![ClmmTickNetAuxDelta {
                 protocol: PoolKindTag::AeroCl,
@@ -12232,10 +12344,30 @@ mod pipeline_batch_tests {
             }],
             ..aux_pure
         };
+        apply_forward_auxiliary_delta(&mut snap, &aux_with_tick).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        let mut corrupt = snap.clone();
+        corrupt.aero_cl.tick_spacing.clear();
+        assert!(validate_block_mutations(&corrupt, &delta, &aux_with_tick).is_err());
+
+        // A tick-only update outside the active range still checks the pool's
+        // locator. The reserve mutation above only touches the V2 pool.
+        let mut existing = aux_with_tick;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_gross = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_gross = 2_000;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_net = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_net = 2_000;
+        apply_forward_auxiliary_delta(&mut snap, &existing).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        assert!(validate_block_mutations(&snap, &delta, &existing).is_ok());
+        let mut corrupt = snap;
+        corrupt.csr.pool_locator[2].row_index = u32::MAX;
         assert!(
-            !(aux_with_tick.clmm_tick_net_deltas.is_empty()
-                && aux_with_tick.extended_pool_deltas.is_empty())
+            corrupt
+                .validate_incremental_reserve_mutation(&touched)
+                .is_ok()
         );
+        assert!(validate_block_mutations(&corrupt, &delta, &existing).is_err());
     }
 }
 

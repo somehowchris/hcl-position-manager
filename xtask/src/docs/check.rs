@@ -281,11 +281,15 @@ struct RemainingDocsChecks {
     violations: Vec<String>,
 }
 
-fn run_remaining_docs_checks(workspace_root: &Path) -> Result<RemainingDocsChecks, String> {
-    let mut violations = Vec::new();
-    let docs_root = workspace_root.join("apps").join("docs");
+struct SmallDocsChecks {
+    step2: Result<Vec<String>, String>,
+    step4: Result<(usize, Vec<String>), String>,
+    step6: Vec<String>,
+    step11: Result<Vec<String>, String>,
+}
 
-    // 2. Canonical OpenAPI byte parity vs fixtures/ui/openapi.json.
+fn check_openapi_parity(workspace_root: &Path, docs_root: &Path) -> Result<Vec<String>, String> {
+    let mut violations = Vec::new();
     let fixture_openapi = fs::read(workspace_root.join("fixtures/ui/openapi.json"))
         .map_err(|e| format!("failed reading fixtures/ui/openapi.json: {e}"))?;
     let docs_openapi =
@@ -295,29 +299,113 @@ fn run_remaining_docs_checks(workspace_root: &Path) -> Result<RemainingDocsCheck
             "apps/docs/docs/public/data/openapi.json is not byte-identical to fixtures/ui/openapi.json",
         ));
     }
+    Ok(violations)
+}
 
-    // 3. Fenced ```hcl compilation check across all apps/docs/docs/pages/**/*.{md,mdx}.
-    let hcl_stats = check_fenced_hcl_blocks(workspace_root, &mut violations)?;
+fn run_small_docs_checks(workspace_root: &Path, docs_root: &Path) -> SmallDocsChecks {
+    let step2 = check_openapi_parity(workspace_root, docs_root);
+    let mut step4_v = Vec::new();
+    let step4 = check_web_ui_routes(workspace_root, &mut step4_v).map(|n| (n, step4_v));
+    let mut step6 = Vec::new();
+    check_agents_md(workspace_root, &mut step6);
+    let mut step11_v = Vec::new();
+    let step11 = check_docs_theme(workspace_root, &mut step11_v).map(|()| step11_v);
+    SmallDocsChecks {
+        step2,
+        step4,
+        step6,
+        step11,
+    }
+}
 
-    // 4. 1:1 Glacier Web UI route parity vs apps/web/src/app/**/page.tsx.
-    let web_ui_routes = check_web_ui_routes(workspace_root, &mut violations)?;
+fn run_remaining_docs_checks(workspace_root: &Path) -> Result<RemainingDocsChecks, String> {
+    let docs_root = workspace_root.join("apps").join("docs");
 
-    // 5. All workspace crates have README.md + #![doc = include_str!("../README.md")].
-    let crate_readmes = check_crate_readmes(workspace_root, &mut violations)?;
+    // Overlap all independent Steps 2–11 concurrently while preserving exact deterministic
+    // Step 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 10 -> 11 error priority and violation order.
+    let (small_res, step3_res, step5_res, step7_res, step8_10_res) = std::thread::scope(|scope| {
+        let step3_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let mut v = Vec::new();
+                check_fenced_hcl_blocks(workspace_root, &mut v).map(|stats| (stats, v))
+            })
+            .ok();
+        let step5_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let mut v = Vec::new();
+                check_crate_readmes(workspace_root, &mut v).map(|n| (n, v))
+            })
+            .ok();
+        let step8_10_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let mut v = Vec::new();
+                check_pages_and_token_refs(workspace_root, &mut v)
+                    .map(|(pages, refs)| (pages, refs, v))
+            })
+            .ok();
+        let small_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || run_small_docs_checks(workspace_root, &docs_root))
+            .ok();
 
-    // 6. Root AGENTS.md exists and referenced relative paths exist on disk.
-    check_agents_md(workspace_root, &mut violations);
+        // Run Step 7 (critical path) directly on the current thread at t = 0.
+        let mut step7_v = Vec::new();
+        let step7_res =
+            check_public_docs_hygiene_parallel(workspace_root, &mut step7_v).map(|()| step7_v);
 
-    // 7. Check the site for internal paths, secrets, held-out addresses and example 04 references.
-    check_public_docs_hygiene_parallel(workspace_root, &mut violations)?;
+        let small_res = small_handle.map_or_else(
+            || Ok(run_small_docs_checks(workspace_root, &docs_root)),
+            |h| {
+                h.join()
+                    .map_err(|_| String::from("docs check helper worker panicked"))
+            },
+        );
+        let step3_res = step3_handle.map_or_else(
+            || {
+                let mut v = Vec::new();
+                check_fenced_hcl_blocks(workspace_root, &mut v).map(|stats| (stats, v))
+            },
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("docs check Step 3 worker panicked")))
+            },
+        );
+        let step5_res = step5_handle.map_or_else(
+            || {
+                let mut v = Vec::new();
+                check_crate_readmes(workspace_root, &mut v).map(|n| (n, v))
+            },
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("docs check Step 5 worker panicked")))
+            },
+        );
+        let step8_10_res = step8_10_handle.map_or_else(
+            || {
+                let mut v = Vec::new();
+                check_pages_and_token_refs(workspace_root, &mut v)
+                    .map(|(pages, refs)| (pages, refs, v))
+            },
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("docs check Steps 8-10 worker panicked")))
+            },
+        );
+        (small_res, step3_res, step5_res, step7_res, step8_10_res)
+    });
 
-    // 8–10. Single-walk parallel scan: Ask AI frontmatter (Step 8), Glacier Ledger token refs
-    //       (Step 9), and phone-line inline literals (Step 10), preserving exact Step 8 -> 9 -> 10
-    //       violation order and error priority.
-    let (ask_ai_pages, token_refs) = check_pages_and_token_refs(workspace_root, &mut violations)?;
-
-    // 11. The docs theme stays native: Vocs tokens and plain unlayered rules only.
-    check_docs_theme(workspace_root, &mut violations)?;
+    let small = small_res?;
+    let mut violations = small.step2?;
+    let (hcl_stats, step3_v) = step3_res?;
+    violations.extend(step3_v);
+    let (web_ui_routes, step4_v) = small.step4?;
+    violations.extend(step4_v);
+    let (crate_readmes, step5_v) = step5_res?;
+    violations.extend(step5_v);
+    violations.extend(small.step6);
+    violations.extend(step7_res?);
+    let (ask_ai_pages, token_refs, step8_10_v) = step8_10_res?;
+    violations.extend(step8_10_v);
+    violations.extend(small.step11?);
 
     Ok(RemainingDocsChecks {
         hcl_stats,
@@ -333,11 +421,18 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // Overlap Step 1 (Stage-1 generated-file drift & stale override check) concurrently with
     // Steps 2–11, merging violations and errors in exact deterministic Step 1..=11 order.
     let (step1_res, rest_res) = std::thread::scope(|scope| {
-        let step1 = scope.spawn(|| check_generated_docs_step(workspace_root));
+        let step1 = std::thread::Builder::new()
+            .spawn_scoped(scope, || check_generated_docs_step(workspace_root))
+            .ok();
         let rest = run_remaining_docs_checks(workspace_root);
-        let step1_joined = step1
-            .join()
-            .unwrap_or_else(|_| Err(String::from("docs check Step 1 worker panicked")));
+        let step1_joined = step1.map_or_else(
+            || check_generated_docs_step(workspace_root),
+            |handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(String::from("docs check Step 1 worker panicked")))
+            },
+        );
         (step1_joined, rest)
     });
 
@@ -426,119 +521,242 @@ fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && trimmed.get(count..).unwrap_or("").trim().is_empty()
 }
 
-fn check_fenced_hcl_blocks_in_source(
-    rel: &str,
-    raw: &str,
-    contracts: &ContractRegistry,
-    compile_opts: &hpm_hcl::CompileOptions,
-    stats: &mut HclCheckStats,
-    violations: &mut Vec<String>,
-) {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut idx = 0usize;
-    while let Some(&line) = lines.get(idx) {
+enum ExtractedHclKind {
+    Unclosed,
+    Roadmap { has_banner: bool },
+    ExpectError { expected_code: String, body: String },
+    Valid { body: String },
+}
+
+struct ExtractedHclBlock {
+    start_line: usize,
+    kind: ExtractedHclKind,
+}
+
+struct ExtractedHclFile {
+    rel: String,
+    blocks: Vec<ExtractedHclBlock>,
+}
+
+fn contains_hcl_ascii_ci(bytes: &[u8]) -> bool {
+    bytes
+        .windows(3)
+        .any(|w| matches!(w, [b'h' | b'H', b'c' | b'C', b'l' | b'L']))
+}
+
+fn extract_fenced_hcl_blocks_in_source(raw: &str) -> Vec<ExtractedHclBlock> {
+    if !contains_hcl_ascii_ci(raw.as_bytes()) {
+        return Vec::new();
+    }
+    let mut blocks = Vec::new();
+    let mut recent_lines = [""; 14];
+    let mut iter = raw.lines().enumerate();
+    while let Some((fence_line_idx, line)) = iter.next() {
         let Some((fence_char, fence_len, info)) = parse_fence_open(line) else {
-            idx = idx.saturating_add(1);
+            if let Some(slot) = recent_lines.get_mut(fence_line_idx % 14) {
+                *slot = line;
+            }
             continue;
         };
         let info_trimmed = info.trim();
         let mut info_tokens = info_trimmed.split_whitespace();
         let lang = info_tokens.next().unwrap_or("");
         let is_hcl = lang.eq_ignore_ascii_case("hcl");
-        let fence_line_idx = idx;
         let start_line = fence_line_idx.saturating_add(1);
+        let rest_tokens: Vec<&str> = if is_hcl {
+            info_tokens.collect()
+        } else {
+            Vec::new()
+        };
+        let is_roadmap = is_hcl
+            && rest_tokens
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("roadmap"));
+        // Strictly BEFORE `fence_line_idx`, matching `lines[fence_line_idx.saturating_sub(14)..fence_line_idx]`.
+        let has_banner = is_roadmap
+            && recent_lines.iter().any(|&l| {
+                let lower = l.to_ascii_lowercase();
+                lower.contains("roadmap")
+                    || lower.contains("planned")
+                    || lower.contains("not yet implemented")
+            });
+        if let Some(slot) = recent_lines.get_mut(fence_line_idx % 14) {
+            *slot = line;
+        }
 
         let mut body = String::new();
         let mut closed = false;
-        idx = idx.saturating_add(1);
-        while let Some(&inner) = lines.get(idx) {
+        for (inner_idx, inner) in iter.by_ref() {
+            if let Some(slot) = recent_lines.get_mut(inner_idx % 14) {
+                *slot = inner;
+            }
             if is_fence_close(inner, fence_char, fence_len) {
                 closed = true;
                 break;
             }
-            if is_hcl {
+            if is_hcl && !is_roadmap {
                 body.push_str(inner);
                 body.push('\n');
             }
-            idx = idx.saturating_add(1);
         }
 
         if !closed && is_hcl {
-            violations.push(format!(
-                "{rel}:{start_line}: unclosed fenced `hcl` code block"
-            ));
+            blocks.push(ExtractedHclBlock {
+                start_line,
+                kind: ExtractedHclKind::Unclosed,
+            });
             break;
         }
 
         if is_hcl {
-            let rest_tokens: Vec<&str> = info_tokens.collect();
-            if rest_tokens
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("roadmap"))
-            {
-                stats.roadmap = stats.roadmap.saturating_add(1);
-                // Strictly BEFORE the fence line (`fence_line_idx`), fixing the off-by-one bug
-                // where `start_line = fence_line_idx + 1` included the fence line itself (`#582` #9)!
-                let window_start = fence_line_idx.saturating_sub(14);
-                let has_banner = lines
-                    .get(window_start..fence_line_idx)
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(|l| {
-                        let lower = l.to_ascii_lowercase();
-                        lower.contains("roadmap")
-                            || lower.contains("planned")
-                            || lower.contains("not yet implemented")
-                    });
-                if !has_banner {
-                    violations.push(format!(
-                        "{rel}:{start_line}: `hcl roadmap` block must be preceded within 14 lines by a Roadmap/Planned callout"
-                    ));
-                }
+            let kind = if is_roadmap {
+                ExtractedHclKind::Roadmap { has_banner }
             } else if let Some(expected_code) = rest_tokens
                 .iter()
                 .find_map(|tok| tok.strip_prefix("expect-error="))
             {
-                stats.expect_error = stats.expect_error.saturating_add(1);
-                let outcome = compile_any_str(rel, body, Some(contracts), compile_opts);
-                let matched = outcome
+                ExtractedHclKind::ExpectError {
+                    expected_code: expected_code.to_owned(),
+                    body,
+                }
+            } else {
+                ExtractedHclKind::Valid { body }
+            };
+            blocks.push(ExtractedHclBlock { start_line, kind });
+        }
+    }
+    blocks
+}
+
+fn collect_and_extract_hcl_files(
+    workspace_root: &Path,
+    pages_dir: &Path,
+) -> Result<Vec<ExtractedHclFile>, String> {
+    let mut md_files = Vec::new();
+    collect_files_by_ext(pages_dir, &["md", "mdx"], &mut md_files)?;
+    md_files.sort();
+    let mut extracted = Vec::new();
+    for file in md_files {
+        let raw = fs::read_to_string(&file)
+            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+        let blocks = extract_fenced_hcl_blocks_in_source(&raw);
+        if !blocks.is_empty() {
+            let rel = file
+                .strip_prefix(workspace_root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            extracted.push(ExtractedHclFile { rel, blocks });
+        }
+    }
+    Ok(extracted)
+}
+
+fn compile_extracted_hcl_block(
+    rel: &str,
+    block: &ExtractedHclBlock,
+    contracts: &ContractRegistry,
+    compile_opts: &hpm_hcl::CompileOptions,
+) -> Option<String> {
+    match &block.kind {
+        ExtractedHclKind::ExpectError {
+            expected_code,
+            body,
+        } => {
+            let outcome = compile_any_str(rel, body.clone(), Some(contracts), compile_opts);
+            let matched = outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == expected_code.as_str());
+            if matched {
+                None
+            } else {
+                let actual_codes: Vec<&str> = outcome
                     .diagnostics
                     .diagnostics
                     .iter()
-                    .any(|d| d.code.as_str() == expected_code);
-                if !matched {
-                    let actual_codes: Vec<&str> = outcome
-                        .diagnostics
-                        .diagnostics
-                        .iter()
-                        .map(|d| d.code.as_str())
-                        .collect();
-                    violations.push(format!(
-                        "{rel}:{start_line}: expected HCL diagnostic `{expected_code}`, got {actual_codes:?}"
-                    ));
-                }
-            } else {
-                stats.valid = stats.valid.saturating_add(1);
-                let outcome = compile_any_str(rel, body, Some(contracts), compile_opts);
-                if outcome.diagnostics.has_errors() || outcome.file.is_none() {
-                    let errs: Vec<String> = outcome
-                        .diagnostics
-                        .diagnostics
-                        .iter()
-                        .map(|d| format!("{}: {}", d.code.as_str(), d.message))
-                        .collect();
-                    violations.push(format!(
-                        "{rel}:{start_line}: fenced ```hcl block failed to compile: {}",
-                        errs.join("; ")
-                    ));
-                }
+                    .map(|d| d.code.as_str())
+                    .collect();
+                Some(format!(
+                    "{rel}:{}: expected HCL diagnostic `{expected_code}`, got {actual_codes:?}",
+                    block.start_line
+                ))
             }
         }
-        idx = idx.saturating_add(1);
+        ExtractedHclKind::Valid { body } => {
+            let outcome = compile_any_str(rel, body.clone(), Some(contracts), compile_opts);
+            if outcome.diagnostics.has_errors() || outcome.file.is_none() {
+                let errs: Vec<String> = outcome
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+                    .collect();
+                Some(format!(
+                    "{rel}:{}: fenced ```hcl block failed to compile: {}",
+                    block.start_line,
+                    errs.join("; ")
+                ))
+            } else {
+                None
+            }
+        }
+        ExtractedHclKind::Unclosed | ExtractedHclKind::Roadmap { .. } => None,
     }
 }
 
-type HclFileOutcome = Result<(HclCheckStats, Vec<String>), String>;
+fn compile_hcl_jobs_parallel(
+    extracted_files: &[ExtractedHclFile],
+    jobs: &[(usize, usize)],
+    contracts: &ContractRegistry,
+    compile_opts: &hpm_hcl::CompileOptions,
+) -> Vec<Option<String>> {
+    let run_one = |job_idx: usize| -> Option<String> {
+        let &(file_idx, block_idx) = jobs.get(job_idx)?;
+        let file = extracted_files.get(file_idx)?;
+        let block = file.blocks.get(block_idx)?;
+        compile_extracted_hcl_block(&file.rel, block, contracts, compile_opts)
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(jobs.len())
+        .min(8);
+    if workers <= 1 {
+        return (0..jobs.len()).map(run_one).collect();
+    }
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<(usize, Option<String>)> = std::thread::scope(|scope| {
+        let run_worker = || {
+            let mut local = Vec::new();
+            loop {
+                let job_idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if job_idx >= jobs.len() {
+                    break;
+                }
+                local.push((job_idx, run_one(job_idx)));
+            }
+            local
+        };
+        let spawned = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(spawned);
+        for _ in 0..spawned {
+            if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(h);
+            }
+        }
+        let mut merged = Vec::with_capacity(jobs.len());
+        merged.extend(run_worker());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, v)| v).collect()
+}
 
 fn check_fenced_hcl_blocks(
     workspace_root: &Path,
@@ -550,96 +768,97 @@ fn check_fenced_hcl_blocks(
         return Ok(HclCheckStats::default());
     }
 
-    let contracts = ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
-        .map_err(|e| format!("failed loading ContractRegistry: {e}"))?;
-    let protocols = ProtocolModuleRegistry::load_from_workspace(workspace_root)
-        .map_err(|e| format!("failed loading ProtocolModuleRegistry: {e}"))?;
-    let compile_opts = protocols.build_compile_options(CompileMode::Check);
+    // Overlap ContractRegistry loading, ProtocolModuleRegistry loading + CompileOptions build,
+    // and walking/extracting fenced HCL blocks from all docs pages concurrently.
+    let (contracts_res, compile_opts_res, extracted_res) = std::thread::scope(|scope| {
+        let contracts_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+                    .map_err(|e| format!("failed loading ContractRegistry: {e}"))
+            })
+            .ok();
+        let extracted_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                collect_and_extract_hcl_files(workspace_root, &pages_dir)
+            })
+            .ok();
+        let compile_opts_res = ProtocolModuleRegistry::load_from_workspace(workspace_root)
+            .map_err(|e| format!("failed loading ProtocolModuleRegistry: {e}"))
+            .map(|protocols| protocols.build_compile_options(CompileMode::Check));
+        let contracts_res = contracts_handle.map_or_else(
+            || {
+                ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+                    .map_err(|e| format!("failed loading ContractRegistry: {e}"))
+            },
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("ContractRegistry worker panicked")))
+            },
+        );
+        let extracted_res = extracted_handle.map_or_else(
+            || collect_and_extract_hcl_files(workspace_root, &pages_dir),
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("docs HCL extraction worker panicked")))
+            },
+        );
+        (contracts_res, compile_opts_res, extracted_res)
+    });
 
-    let mut md_files = Vec::new();
-    collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut md_files)?;
-    md_files.sort();
+    let contracts = contracts_res?;
+    let compile_opts = compile_opts_res?;
+    let extracted_files = extracted_res?;
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(md_files.len())
-        .min(16);
-
-    if workers <= 1 {
-        let mut stats = HclCheckStats::default();
-        for file in md_files {
-            let rel = file
-                .strip_prefix(workspace_root)
-                .unwrap_or(&file)
-                .display()
-                .to_string();
-            let raw = fs::read_to_string(&file)
-                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-            check_fenced_hcl_blocks_in_source(
-                &rel,
-                &raw,
-                &contracts,
-                &compile_opts,
-                &mut stats,
-                violations,
-            );
-        }
-        return Ok(stats);
-    }
-
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let mut outcomes: Vec<(usize, HclFileOutcome)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(file) = md_files.get(idx) else {
-                        break;
-                    };
-                    let rel = file
-                        .strip_prefix(workspace_root)
-                        .unwrap_or(file)
-                        .display()
-                        .to_string();
-                    let res = fs::read_to_string(file)
-                        .map_err(|e| format!("failed reading {}: {e}", file.display()))
-                        .map(|raw| {
-                            let mut local_stats = HclCheckStats::default();
-                            let mut local_violations = Vec::new();
-                            check_fenced_hcl_blocks_in_source(
-                                &rel,
-                                &raw,
-                                &contracts,
-                                &compile_opts,
-                                &mut local_stats,
-                                &mut local_violations,
-                            );
-                            (local_stats, local_violations)
-                        });
-                    local.push((idx, res));
-                }
-                local
-            }));
-        }
-        let mut merged = Vec::with_capacity(md_files.len());
-        for handle in handles {
-            if let Ok(part) = handle.join() {
-                merged.extend(part);
+    let mut compile_jobs = Vec::new();
+    for (file_idx, file) in extracted_files.iter().enumerate() {
+        for (block_idx, block) in file.blocks.iter().enumerate() {
+            if matches!(
+                block.kind,
+                ExtractedHclKind::ExpectError { .. } | ExtractedHclKind::Valid { .. }
+            ) {
+                compile_jobs.push((file_idx, block_idx));
             }
         }
-        merged
-    });
-    outcomes.sort_unstable_by_key(|(idx, _)| *idx);
+    }
+    let compiled =
+        compile_hcl_jobs_parallel(&extracted_files, &compile_jobs, &contracts, &compile_opts);
 
     let mut stats = HclCheckStats::default();
-    for (_, res) in outcomes {
-        let (file_stats, file_violations) = res?;
-        stats.valid = stats.valid.saturating_add(file_stats.valid);
-        stats.expect_error = stats.expect_error.saturating_add(file_stats.expect_error);
-        stats.roadmap = stats.roadmap.saturating_add(file_stats.roadmap);
-        violations.extend(file_violations);
+    let mut job_cursor = 0usize;
+    for file in &extracted_files {
+        for block in &file.blocks {
+            match block.kind {
+                ExtractedHclKind::Unclosed => {
+                    violations.push(format!(
+                        "{}:{}: unclosed fenced `hcl` code block",
+                        file.rel, block.start_line
+                    ));
+                }
+                ExtractedHclKind::Roadmap { has_banner } => {
+                    stats.roadmap = stats.roadmap.saturating_add(1);
+                    if !has_banner {
+                        violations.push(format!(
+                            "{}:{}: `hcl roadmap` block must be preceded within 14 lines by a Roadmap/Planned callout",
+                            file.rel, block.start_line
+                        ));
+                    }
+                }
+                ExtractedHclKind::ExpectError { .. } => {
+                    stats.expect_error = stats.expect_error.saturating_add(1);
+                    if let Some(Some(msg)) = compiled.get(job_cursor) {
+                        violations.push(msg.clone());
+                    }
+                    job_cursor = job_cursor.saturating_add(1);
+                }
+                ExtractedHclKind::Valid { .. } => {
+                    stats.valid = stats.valid.saturating_add(1);
+                    if let Some(Some(msg)) = compiled.get(job_cursor) {
+                        violations.push(msg.clone());
+                    }
+                    job_cursor = job_cursor.saturating_add(1);
+                }
+            }
+        }
     }
 
     Ok(stats)
@@ -1015,12 +1234,12 @@ fn check_public_docs_hygiene_parallel(
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(scan_files.len())
-        .min(16);
+        .min(8);
     if workers <= 1 {
         return check_public_docs_hygiene(workspace_root, violations);
     }
 
-    // Schedule largest files first (LPT) so multi-hundred-KB PNG/lock assets never tail-stall.
+    // Schedule largest files first (LPT) so multi-hundred-KB assets never tail-stall.
     let mut order: Vec<(usize, u64)> = scan_files
         .iter()
         .enumerate()
@@ -1030,33 +1249,38 @@ fn check_public_docs_hygiene_parallel(
 
     let next_job = std::sync::atomic::AtomicUsize::new(0);
     let mut results: Vec<(usize, Result<Vec<String>, String>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(orig_idx, _)) = order.get(job) else {
-                        break;
-                    };
-                    let Some(file) = scan_files.get(orig_idx) else {
-                        break;
-                    };
-                    let rel = file
-                        .strip_prefix(workspace_root)
-                        .unwrap_or(file)
-                        .display()
-                        .to_string()
-                        .replace('\\', "/");
-                    let outcome = fs::read(file)
-                        .map_err(|e| format!("failed reading {rel}: {e}"))
-                        .map(|bytes| public_doc_violations(&rel, &bytes, &HELD_OUT));
-                    local.push((orig_idx, outcome));
-                }
-                local
-            }));
+        let run_worker = || {
+            let mut local = Vec::new();
+            loop {
+                let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(orig_idx, _)) = order.get(job) else {
+                    break;
+                };
+                let Some(file) = scan_files.get(orig_idx) else {
+                    break;
+                };
+                let rel = file
+                    .strip_prefix(workspace_root)
+                    .unwrap_or(file)
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+                let outcome = fs::read(file)
+                    .map_err(|e| format!("failed reading {rel}: {e}"))
+                    .map(|bytes| public_doc_violations(&rel, &bytes, &HELD_OUT));
+                local.push((orig_idx, outcome));
+            }
+            local
+        };
+        let spawned = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(spawned);
+        for _ in 0..spawned {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(handle);
+            }
         }
         let mut merged = Vec::with_capacity(scan_files.len());
+        merged.extend(run_worker());
         for handle in handles {
             if let Ok(part) = handle.join() {
                 merged.extend(part);
@@ -1124,34 +1348,177 @@ fn check_public_docs_hygiene(
     Ok(())
 }
 
+const HYGIENE_REFERENCE: u8 = 1 << 0;
+const HYGIENE_LEGACY_AUDIT: u8 = 1 << 1;
+const HYGIENE_PRIVATE_KEY: u8 = 1 << 2;
+const HYGIENE_REVIEWS: u8 = 1 << 3;
+const HYGIENE_DESIRED_STATE: u8 = 1 << 4;
+const HYGIENE_INCLUDE: u8 = 1 << 5;
+const HYGIENE_SITE_TRIGGER_MASK: u8 = HYGIENE_REVIEWS | HYGIENE_DESIRED_STATE | HYGIENE_INCLUDE;
+
+/// Single-allocation NUL-byte stripper bit-identical to [`heldout::readable`], avoiding repeated
+/// `Vec` doublings on binary assets while borrowing zero-copy when no NUL byte is present.
+fn strip_nul_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let Some(first_nul) = bytes.iter().position(|&b| b == 0) else {
+        return Cow::Borrowed(bytes);
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    if let Some(head) = bytes.get(..first_nul) {
+        out.extend_from_slice(head);
+    }
+    let mut pos = first_nul.saturating_add(1);
+    while let Some(tail) = bytes.get(pos..) {
+        let Some(rel_nul) = tail.iter().position(|&b| b == 0) else {
+            out.extend_from_slice(tail);
+            break;
+        };
+        if let Some(chunk) = tail.get(..rel_nul) {
+            out.extend_from_slice(chunk);
+        }
+        pos = pos.saturating_add(rel_nul).saturating_add(1);
+    }
+    Cow::Owned(out)
+}
+
+#[inline]
+const fn swar_eq_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HygieneScope {
+    RootDoc,
+    PublishedSite,
+}
+
+#[inline]
+fn check_hygiene_anchor(haystack: &[u8], pos: usize, b: u8, scope: HygieneScope, mask: &mut u8) {
+    let on_site = scope == HygieneScope::PublishedSite;
+    match b {
+        b'.' if (*mask & HYGIENE_REFERENCE) == 0
+            && haystack.get(pos..pos.saturating_add(11)) == Some(b".reference/") =>
+        {
+            *mask |= HYGIENE_REFERENCE;
+        }
+        b'-' => {
+            if (*mask & HYGIENE_LEGACY_AUDIT) == 0
+                && let Some(start) = pos.checked_sub(6)
+                && haystack.get(start..pos.saturating_add(6)) == Some(b"legacy-audit")
+            {
+                *mask |= HYGIENE_LEGACY_AUDIT;
+            }
+            if on_site
+                && (*mask & HYGIENE_DESIRED_STATE) == 0
+                && let Some(start) = pos.checked_sub(7)
+                && haystack.get(start..pos.saturating_add(6)) == Some(b"desired-state")
+            {
+                *mask |= HYGIENE_DESIRED_STATE;
+            }
+        }
+        b'_' if (*mask & HYGIENE_PRIVATE_KEY) == 0
+            && let Some(start) = pos.checked_sub(7)
+            && haystack.get(start..pos.saturating_add(10)) == Some(b"private_key = \"0x") =>
+        {
+            *mask |= HYGIENE_PRIVATE_KEY;
+        }
+        b'v' if on_site
+            && (*mask & HYGIENE_REVIEWS) == 0
+            && let Some(start) = pos.checked_sub(2)
+            && haystack.get(start..pos.saturating_add(5)) == Some(b"reviews") =>
+        {
+            *mask |= HYGIENE_REVIEWS;
+        }
+        b'[' if on_site
+            && (*mask & HYGIENE_INCLUDE) == 0
+            && haystack.get(pos..pos.saturating_add(9)) == Some(b"[!include") =>
+        {
+            *mask |= HYGIENE_INCLUDE;
+        }
+        _ => {}
+    }
+}
+
+/// Safe `u64` SWAR single-pass byte scanner for the pure-ASCII hygiene tokens and site triggers.
+///
+/// Pure-ASCII needles are invariant under `String::from_utf8_lossy`, and [`collapsed_paths`] only
+/// collapses path separators / `.` / `seg/..` at delimiter boundaries, so `"docs/reviews/"` and
+/// `"examples/desired-state/04"` can appear in the raw or collapsed text only if the raw bytes
+/// already contain `b"reviews"` or `b"desired-state"`.
+fn scan_hygiene_triggers(haystack: &[u8], scope: HygieneScope) -> u8 {
+    let on_site = scope == HygieneScope::PublishedSite;
+    let mut mask = 0u8;
+    let full_mask = if on_site { 0b0011_1111 } else { 0b0000_0111 };
+    let (chunks, remainder) = haystack.as_chunks::<8>();
+    let remainder_offset = chunks.len().saturating_mul(8);
+    for (chunk_idx, &arr) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(arr);
+        let mut hits =
+            swar_eq_byte(word, b'.') | swar_eq_byte(word, b'-') | swar_eq_byte(word, b'_');
+        if on_site {
+            hits |= swar_eq_byte(word, b'v') | swar_eq_byte(word, b'[');
+        }
+        if hits != 0 {
+            let base = chunk_idx.saturating_mul(8);
+            while hits != 0 {
+                let lane = usize::try_from(hits.trailing_zeros() >> 3).unwrap_or(0);
+                let pos = base.saturating_add(lane);
+                if let Some(&b) = haystack.get(pos) {
+                    check_hygiene_anchor(haystack, pos, b, scope, &mut mask);
+                }
+                hits &= hits.wrapping_sub(1);
+            }
+            if mask == full_mask {
+                return mask;
+            }
+        }
+    }
+    for (offset, &b) in remainder.iter().enumerate() {
+        let pos = remainder_offset.saturating_add(offset);
+        check_hygiene_anchor(haystack, pos, b, scope, &mut mask);
+    }
+    mask
+}
+
 /// Every hygiene violation in one public file, read as `check-heldout` reads it (a file holding NUL
 /// bytes, such as UTF-16 text or an image, with the NULs removed), so no file is skipped.
 fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<String> {
-    let text = heldout::readable(bytes);
-    let content = String::from_utf8_lossy(&text);
+    let text = strip_nul_bytes(bytes);
+    let scope = if rel.starts_with("apps/docs/") {
+        HygieneScope::PublishedSite
+    } else {
+        HygieneScope::RootDoc
+    };
+    let triggers = scan_hygiene_triggers(&text, scope);
     let mut found = Vec::new();
-    for forbidden in FORBIDDEN_EVERYWHERE {
-        if content.contains(forbidden) {
+    for (idx, forbidden) in FORBIDDEN_EVERYWHERE.iter().enumerate() {
+        let bit = 1u8.wrapping_shl(u32::try_from(idx).unwrap_or(0));
+        if (triggers & bit) != 0 {
             found.push(format!(
                 "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
             ));
         }
     }
-    if rel.starts_with("apps/docs/") {
-        let paths = collapsed_paths(&content);
-        let collapsed_differs = matches!(paths, Cow::Owned(_));
-        for (forbidden, what) in FORBIDDEN_ON_SITE {
-            if content.contains(forbidden) || (collapsed_differs && paths.contains(forbidden)) {
-                found.push(format!(
-                    "public-docs hygiene violation in {rel}: public site must not reference {what}"
-                ));
+    if scope == HygieneScope::PublishedSite && (triggers & HYGIENE_SITE_TRIGGER_MASK) != 0 {
+        let content = String::from_utf8_lossy(&text);
+        if (triggers & (HYGIENE_REVIEWS | HYGIENE_DESIRED_STATE)) != 0 {
+            let paths = collapsed_paths(&content);
+            let collapsed_differs = matches!(paths, Cow::Owned(_));
+            for (forbidden, what) in FORBIDDEN_ON_SITE {
+                if content.contains(forbidden) || (collapsed_differs && paths.contains(forbidden)) {
+                    found.push(format!(
+                        "public-docs hygiene violation in {rel}: public site must not reference {what}"
+                    ));
+                }
             }
         }
-        for target in escaping_includes(&content) {
-            found.push(format!(
-                "public-docs hygiene violation in {rel}: `[!include ~/{target}]` leaves apps/docs/docs \
-                 (the build refuses it too)"
-            ));
+        if (triggers & HYGIENE_INCLUDE) != 0 {
+            for target in escaping_includes(&content) {
+                found.push(format!(
+                    "public-docs hygiene violation in {rel}: `[!include ~/{target}]` leaves apps/docs/docs \
+                     (the build refuses it too)"
+                ));
+            }
         }
     }
     for sighting in heldout::sightings(&text, held_out) {
@@ -1470,7 +1837,9 @@ fn collect_doc_check_inputs(
     workspace_root: &Path,
 ) -> Result<(theme::Palette, Vec<PathBuf>), String> {
     let (palette_res, paths_res) = std::thread::scope(|scope| {
-        let palette_handle = scope.spawn(|| theme::load_palette(workspace_root));
+        let palette_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || theme::load_palette(workspace_root))
+            .ok();
         let paths_res = (|| -> Result<Vec<PathBuf>, String> {
             let mut paths = Vec::new();
             collect_public_doc_files(&workspace_root.join("apps/docs"), Path::new(""), &mut paths)?;
@@ -1483,10 +1852,13 @@ fn collect_doc_check_inputs(
             paths.sort();
             Ok(paths)
         })();
-        let palette_res = match palette_handle.join() {
-            Ok(res) => res,
-            Err(payload) => std::panic::resume_unwind(payload),
-        };
+        let palette_res = palette_handle.map_or_else(
+            || theme::load_palette(workspace_root),
+            |handle| match handle.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        );
         (palette_res, paths_res)
     });
     Ok((palette_res?, paths_res?))
@@ -1518,7 +1890,7 @@ fn check_pages_and_token_refs(
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(files.len())
-        .min(8);
+        .min(4);
 
     let mut outcomes: Vec<(usize, Result<DocFileCheckOutcome, String>)> = if workers <= 1 {
         files
@@ -1552,7 +1924,9 @@ fn check_pages_and_token_refs(
             let spawned = workers.saturating_sub(1);
             let mut handles = Vec::with_capacity(spawned);
             for _ in 0..spawned {
-                handles.push(scope.spawn(run_worker));
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
             }
             let mut merged = Vec::with_capacity(files_ref.len());
             merged.extend(run_worker());
@@ -3821,5 +4195,226 @@ mod hygiene_tests {
         let stress = "a/b/c/../d/e/../f/g/../h/i ".repeat(667);
         let expected = "a/b/d/f/h/i ".repeat(667);
         assert_eq!(super::collapsed_paths(&stress).as_ref(), expected);
+    }
+
+    #[test]
+    fn strip_nul_bytes_and_swar_hygiene_triggers_match_reference_on_adversarial_inputs() {
+        use std::borrow::Cow;
+
+        fn reference_public_doc_violations(
+            rel: &str,
+            bytes: &[u8],
+            held_out: &[HeldOut],
+        ) -> Vec<String> {
+            let text = crate::heldout::readable(bytes);
+            let content = String::from_utf8_lossy(&text);
+            let mut found = Vec::new();
+            for forbidden in super::FORBIDDEN_EVERYWHERE {
+                if content.contains(forbidden) {
+                    found.push(format!(
+                        "public-docs hygiene violation in {rel}: contains forbidden internal token `{forbidden}`"
+                    ));
+                }
+            }
+            if rel.starts_with("apps/docs/") {
+                let paths = super::collapsed_paths(&content);
+                let collapsed_differs = matches!(paths, Cow::Owned(_));
+                for (forbidden, what) in super::FORBIDDEN_ON_SITE {
+                    if content.contains(forbidden)
+                        || (collapsed_differs && paths.contains(forbidden))
+                    {
+                        found.push(format!(
+                            "public-docs hygiene violation in {rel}: public site must not reference {what}"
+                        ));
+                    }
+                }
+                for target in super::escaping_includes(&content) {
+                    found.push(format!(
+                        "public-docs hygiene violation in {rel}: `[!include ~/{target}]` leaves apps/docs/docs \
+                         (the build refuses it too)"
+                    ));
+                }
+            }
+            for sighting in crate::heldout::sightings(&text, held_out) {
+                found.push(format!(
+                    "public-docs hygiene violation in {rel}:{}: held-out benchmark address {} (ADR-010)",
+                    sighting.line, sighting.id
+                ));
+            }
+            found
+        }
+
+        // 1. NUL stripping exact parity (empty, no NUL, leading/trailing/adjacent/UTF-16/binary)
+        for sample in [
+            b"".as_slice(),
+            b"no nuls here",
+            b"\0",
+            b"\0\0\0",
+            b"\0lead",
+            b"trail\0",
+            b"a\0\0b\0c",
+            b"\xff\x00\xfe\x00\x80\x00",
+        ] {
+            let got = super::strip_nul_bytes(sample);
+            let expected = crate::heldout::readable(sample);
+            assert_eq!(got.as_ref(), expected.as_ref());
+            assert_eq!(matches!(got, Cow::Borrowed(_)), !sample.contains(&0));
+        }
+
+        // 2. Every trigger at every 8-byte SWAR alignment offset (0..16), wrapped in invalid UTF-8
+        //    and NUL bytes, across both published site and root docs scopes.
+        let needles: &[&[u8]] = &[
+            b".reference/",
+            b"legacy-audit",
+            b"private_key = \"0xdeadbeef\"",
+            b"docs/reviews/phase1.md",
+            b"docs/specs/../reviews/audit.md",
+            b"docs\\reviews\\secret.md",
+            b"examples/desired-state/04-saero.hcl",
+            b"examples/desired-state/x/../04-saero.hcl",
+            b"examples\\desired-state\\04",
+            b"[!include ~/../../STATE.md]",
+            b"[!include ../../../secret.txt]",
+            b"https://example.com/a//b/c\\d/../e/./f",
+            b"\xff\xfe\x80\xc0https://clean.example/no-triggers\xff",
+        ];
+        let held = injected();
+        for &needle in needles {
+            for pad in 0..16usize {
+                let mut payload = vec![b'x'; pad];
+                payload.extend_from_slice(b"\xff\x00");
+                payload.extend_from_slice(needle);
+                payload.extend_from_slice(b"\x00\xfe");
+                for rel in ["apps/docs/docs/pages/test.mdx", "README.md"] {
+                    let got = public_doc_violations(rel, &payload, &held);
+                    let expected = reference_public_doc_violations(rel, &payload, &held);
+                    assert_eq!(
+                        got, expected,
+                        "hygiene parity mismatch rel={rel} pad={pad} needle={needle:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. Remainder-only short inputs (< 8 bytes) and multi-violation ordering parity.
+        let multi = b"\xfflegacy-audit\n.reference/\nprivate_key = \"0x1\"\ndocs/x/../reviews/a\n\
+                      examples\\desired-state\\04\n[!include ~/../../x]\n";
+        assert_eq!(
+            public_doc_violations("apps/docs/docs/pages/m.mdx", multi, &held),
+            reference_public_doc_violations("apps/docs/docs/pages/m.mdx", multi, &held),
+        );
+    }
+
+    #[test]
+    fn hcl_fence_extractor_matches_window_and_nested_fence_edges() {
+        // Nested ```hcl inside ````markdown must be ignored; uppercase roadmap banner at exactly
+        // 14 lines before passes, at 15 lines before fails, and unclosed fence reports start_line.
+        let mut src = String::from("````markdown\n```hcl\nnot real hcl\n```\n````\n");
+        src.push_str("> Planned feature\n");
+        for _ in 0..13 {
+            src.push_str("filler line\n");
+        }
+        src.push_str("```HCL ROADMAP\nfuture {}\n```\n");
+        src.push_str("> Planned too far\n");
+        for _ in 0..14 {
+            src.push_str("filler line\n");
+        }
+        src.push_str("```hcl roadmap\nfuture2 {}\n```\n");
+        src.push_str("```hcl\nunclosed {\n");
+
+        let blocks = super::extract_fenced_hcl_blocks_in_source(&src);
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(
+            blocks.first().map(|b| &b.kind),
+            Some(super::ExtractedHclKind::Roadmap { has_banner: true })
+        ));
+        assert!(matches!(
+            blocks.get(1).map(|b| &b.kind),
+            Some(super::ExtractedHclKind::Roadmap { has_banner: false })
+        ));
+        assert!(matches!(
+            blocks.get(2).map(|b| &b.kind),
+            Some(super::ExtractedHclKind::Unclosed)
+        ));
+    }
+
+    #[test]
+    fn parallel_remaining_docs_checks_preserve_exact_step_order_and_error_priority() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let real_tokens = std::fs::read(repo_root.join("apps/web/src/styles/tokens.css"))
+            .expect("read workspace tokens.css");
+        let scratch = Scratch::new("docs-check-parallel-order");
+
+        // Error priority: missing fixtures/ui/openapi.json (Step 2) must win over missing crates/ (Step 5)
+        // and missing apps/docs/docs/pages (Step 8).
+        let err = super::run_remaining_docs_checks(scratch.root())
+            .err()
+            .expect("must fail on Step 2");
+        assert!(
+            err.contains("fixtures/ui/openapi.json"),
+            "Step 2 error must take priority: {err}"
+        );
+
+        // Violation order across Steps 2, 3, 4, 5, 6, 7, 8, 9, 10, 11.
+        scratch.write("fixtures/ui/openapi.json", b"{}");
+        scratch.write("apps/docs/docs/public/data/openapi.json", b"{\"drift\":1}");
+        scratch.write(
+            "apps/web/src/app/page.tsx",
+            b"export default function P() {}",
+        );
+        scratch.write("apps/web/src/styles/tokens.css", &real_tokens);
+        scratch.write("crates/demo/src/lib.rs", b"pub fn x() {}\n");
+        scratch.write("AGENTS.md", b"See `crates/does-not-exist/src/lib.rs`\n");
+        scratch.write(
+            "apps/docs/docs/pages/a.mdx",
+            b"---\ntitle: A\n---\n\n# Bad `heading`\n\nUse `var(--gl-missing-tok)` and .reference/x\n\n```hcl roadmap\nfuture {}\n```\n",
+        );
+        scratch.write(
+            "apps/docs/docs/pages/_root.css",
+            b"a { color: red !important; }\n",
+        );
+        scratch.write("apps/docs/vocs.config.ts", b"export default {}\n");
+        scratch.write(
+            "contracts/manifest.toml",
+            b"schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\ncodehash_algorithm = \"keccak256\"\nverification_policy = \"rpc-only-codehash-plus-sourcify-abi\"\nstandards = []\ncontracts = []\n\n[verified_blocks]\n",
+        );
+        scratch.write(
+            "protocols/manifest.toml",
+            b"schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\nmodules = []\n",
+        );
+
+        let res = super::run_remaining_docs_checks(scratch.root()).expect("checks complete");
+        let joined = res.violations.join("\n");
+        let step2_pos = joined.find("byte-identical").expect("Step 2 violation");
+        let step3_pos = joined.find("`hcl roadmap`").expect("Step 3 violation");
+        let step4_pos = joined.find("web-ui.mdx").expect("Step 4 violation");
+        let step5_pos = joined
+            .find("crates/demo/README.md")
+            .expect("Step 5 violation");
+        let step6_pos = joined
+            .find("AGENTS.md references")
+            .expect("Step 6 violation");
+        let step7_pos = joined
+            .find("public-docs hygiene")
+            .expect("Step 7 violation");
+        let step8_pos = joined.find("showAskAi").expect("Step 8 violation");
+        let step9_pos = joined.find("--gl-missing-tok").expect("Step 9 violation");
+        let step10_pos = joined
+            .find("heading holds inline")
+            .expect("Step 10 violation");
+        let step11_pos = joined.find("!important").expect("Step 11 violation");
+        assert!(
+            step2_pos < step3_pos
+                && step3_pos < step4_pos
+                && step4_pos < step5_pos
+                && step5_pos < step6_pos
+                && step6_pos < step7_pos
+                && step7_pos < step8_pos
+                && step8_pos < step9_pos
+                && step9_pos < step10_pos
+                && step10_pos < step11_pos,
+            "violations out of Step 2..11 order:\n{joined}"
+        );
     }
 }

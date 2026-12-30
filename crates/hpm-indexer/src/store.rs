@@ -1406,6 +1406,15 @@ pub(crate) struct FactoryResumeState {
     pub(crate) cursor: Option<(u64, u64)>,
 }
 
+/// Factory floors and the creations still above their own floor, from one read transaction.
+#[derive(Debug, Default)]
+pub(crate) struct FactoryWatermarkScan {
+    pub(crate) watermarks: HashMap<Address, u64>,
+    pub(crate) creations: Vec<PersistedFactoryCreation>,
+    /// Preserve the unfiltered query hint. It determines whether a `UniV4` lookup checks every key.
+    pub(crate) scanned_rows: usize,
+}
+
 /// Durable `rkyv` record of a factory pool-creation log observed during incremental
 /// `DeltaSyncEngine` sync (automatically pruned on reorg rollback).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -1772,6 +1781,7 @@ pub(crate) struct RouteSeedScan {
     union: std::collections::BTreeSet<[u8; 20]>,
     keys: BTreeMap<std::collections::BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
     generation: Option<(Chain, u64, Arc<()>)>,
+    venues_checked: Option<(Chain, Arc<()>, usize)>,
 }
 
 impl RouteSeedScan {
@@ -1788,6 +1798,7 @@ impl RouteSeedScan {
             union,
             keys,
             generation: None,
+            venues_checked: None,
         }
     }
 
@@ -1827,6 +1838,8 @@ pub struct IndexerStore {
     meta_db: Database,
     /// All changes to `DISCOVERED_POOL_SEEDS_TABLE` must use `commit_seed_write`.
     seed_generation: SyncMutex<Arc<()>>,
+    /// Every venue metadata mutation must commit via `commit_venue_write`.
+    venue_generation: SyncMutex<Arc<()>>,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
@@ -1908,6 +1921,7 @@ impl IndexerStore {
             journal,
             meta_db,
             seed_generation: SyncMutex::default(),
+            venue_generation: SyncMutex::default(),
             active_snapshots: scc::HashMap::new(),
             chain_sync_locks: scc::HashMap::new(),
             chain_publish_locks: scc::HashMap::new(),
@@ -1960,6 +1974,7 @@ impl IndexerStore {
             journal,
             meta_db,
             seed_generation: SyncMutex::default(),
+            venue_generation: SyncMutex::default(),
             active_snapshots,
             chain_sync_locks,
             chain_publish_locks,
@@ -2038,6 +2053,17 @@ impl IndexerStore {
         ctx: &str,
     ) -> Result<(), IndexerError> {
         let mut generation = self.seed_generation.lock();
+        *generation = Arc::new(());
+        // Compound resets and purges clear seeds and venue metadata together.
+        self.commit_venue_write(txn, ctx)
+    }
+
+    fn commit_venue_write(
+        &self,
+        txn: redb::WriteTransaction,
+        ctx: &str,
+    ) -> Result<(), IndexerError> {
+        let mut generation = self.venue_generation.lock();
         *generation = Arc::new(());
         self.commit_durable_meta_write(txn, ctx)
     }
@@ -2822,6 +2848,31 @@ impl IndexerStore {
             }
         }
         self.commit_ephemeral_meta_write(write_txn, "commit header write")
+    }
+
+    /// Check for any persisted anchor, even when its timestamp is stale after a reorg.
+    pub(crate) fn has_cached_header_in_range(
+        &self,
+        chain: Chain,
+        low: u64,
+        high: u64,
+    ) -> Result<bool, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin header read: {e}"))))?;
+        let table = read
+            .open_table(BLOCK_HEADER_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
+        let mut range = table
+            .range((cid, low)..=(cid, high))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range header cache: {e}"))))?;
+        range
+            .next()
+            .transpose()
+            .map(|entry| entry.is_some())
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter header cache: {e}"))))
     }
 
     /// Looks up a cached archive [`SnapshotHeader`] by exact `(chain, block_number)`.
@@ -3684,13 +3735,11 @@ impl IndexerStore {
     fn save_refresh_meta(
         &self,
         chain: Chain,
-        mut records: Vec<([u8; 20], PoolRefreshMetaRecord)>,
+        records: Vec<([u8; 20], PoolRefreshMetaRecord)>,
     ) -> Result<(), IndexerError> {
         if records.is_empty() {
             return Ok(());
         }
-        // Many UniV4 pools share a manager and StateView. Keep differing writes in seed order.
-        records.dedup();
 
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin refresh meta write: {e}")))
@@ -4524,10 +4573,7 @@ impl IndexerStore {
                     IndexerError::Store(Cow::Owned(format!("insert raw venue meta: {e}")))
                 })?;
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit raw venue meta test write: {e}")))
-        })?;
-        Ok(())
+        self.commit_venue_write(write_txn, "commit raw venue meta test write")
     }
 
     /// Persists factory pool-creation events observed during incremental delta sync.
@@ -4690,7 +4736,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        self.commit_durable_meta_write(write_txn, "commit venue meta write")
+        self.commit_venue_write(write_txn, "commit venue meta write")
     }
 
     /// Loads all persisted [`PoolVenueMeta`] entries for `chain`.
@@ -4709,6 +4755,7 @@ impl IndexerStore {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Returns one metadata slot per cached seed, preserving misses and duplicate addresses.
     /// Even if no seed has a fee-cap address, a cache hit must validate the entire chain.
     pub(crate) fn load_pair_venue_meta(
@@ -4716,7 +4763,56 @@ impl IndexerStore {
         chain: Chain,
         addresses: impl ExactSizeIterator<Item = Option<Address>>,
     ) -> Result<Vec<Option<PoolVenueMeta>>, IndexerError> {
+        self.load_route_venue_meta(chain, addresses, None)
+    }
+
+    /// Validate the entire chain once per route and venue generation. A later
+    /// sparse request can then use point reads from a fresh redb snapshot.
+    pub(crate) fn load_route_venue_meta(
+        &self,
+        chain: Chain,
+        addresses: impl ExactSizeIterator<Item = Option<Address>>,
+        scan: Option<&SyncMutex<RouteSeedScan>>,
+    ) -> Result<Vec<Option<PoolVenueMeta>>, IndexerError> {
         let mut out = vec![None; addresses.len()];
+        let checked = scan.and_then(|cache| {
+            let cache = cache.try_lock()?;
+            let (seen_chain, generation, n) = cache.venues_checked.as_ref()?;
+            Some((*seen_chain, Arc::clone(generation), *n))
+        });
+        let guard = scan.and_then(|_| self.venue_generation.try_lock());
+        if let Some((seen_chain, seen_generation, rows)) = checked
+            && seen_chain == chain
+            && guard
+                .as_ref()
+                .is_some_and(|g| Arc::ptr_eq(g, &seen_generation))
+            && addresses.len().saturating_mul(16) < rows
+        {
+            // Pin the read transaction before dropping the generation lock.
+            let txn = self.meta_db.begin_read().map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("begin venue meta read: {e}")))
+            })?;
+            drop(guard);
+            let table = txn.open_table(DISCOVERED_VENUE_META_SCAN).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open venue meta table: {e}")))
+            })?;
+            let mut aligned = AlignedVec::<16>::new();
+            for (address, slot) in addresses.zip(&mut out) {
+                if let Some(addr) = address
+                    && let Some(row) = table
+                        .get((chain.chain_id().0, &addr.into_array()))
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("get venue meta: {e}")))
+                        })?
+                {
+                    *slot = Some(decode_venue_meta(row.value(), &mut aligned)?);
+                }
+            }
+            return Ok(out);
+        }
+        // Any intervening commit changes the generation. A stale token can
+        // never authorize a later point read even if this scan races a writer.
+        let generation = guard.map(|g| Arc::clone(&g));
         let mut requested = Vec::with_capacity(addresses.len());
         for (address, slot) in addresses.zip(&mut out) {
             if let Some(addr) = address {
@@ -4726,13 +4822,20 @@ impl IndexerStore {
         // Merge the sorted requests with redb's (chain, address) range in a single pass.
         requested.sort_unstable_by_key(|&(addr, _)| addr);
         let mut pending = requested.into_iter().peekable();
+        let mut rows = 0usize;
         self.scan_discovered_venue_meta(chain, |addr, meta| {
+            rows = rows.saturating_add(1);
             while let Some((wanted, slot)) = pending.next_if(|&(wanted, _)| wanted <= addr) {
                 if wanted == addr {
                     *slot = Some(meta);
                 }
             }
         })?;
+        if let Some((cache, token)) = scan.zip(generation)
+            && let Some(mut state) = cache.try_lock()
+        {
+            state.venues_checked = Some((chain, token, rows));
+        }
         Ok(out)
     }
 
@@ -4775,7 +4878,7 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        read_factory_creations_from_block(&read_txn, cid, 0)
+        read_factory_creations_from_block(&read_txn, cid, 0, |_| true)
     }
 
     /// Loads persisted factory pool-creation events for `chain` strictly after `after_block`
@@ -4796,19 +4899,18 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        read_factory_creations_from_block(&read_txn, cid, start_block)
+        read_factory_creations_from_block(&read_txn, cid, start_block, |_| true)
     }
 
-    /// Reads current watermarks for `factories` and all factory creation events strictly above
-    /// their minimum watermark (`block_number > min_watermark`) inside a single `redb` read
-    /// transaction.
-    pub(crate) fn load_watermarks_and_creations_after_min(
+    /// Validates the entire range above the minimum watermark, retaining only creations
+    /// for requested factories above their respective watermarks.
+    pub(crate) fn load_factory_watermark_scan(
         &self,
         chain: Chain,
         factories: &[Address],
-    ) -> Result<(HashMap<Address, u64>, Vec<PersistedFactoryCreation>), IndexerError> {
+    ) -> Result<FactoryWatermarkScan, IndexerError> {
         if factories.is_empty() {
-            return Ok((HashMap::new(), Vec::new()));
+            return Ok(FactoryWatermarkScan::default());
         }
         let cid = chain.chain_id().0;
         let read_txn = self.meta_db.begin_read().map_err(|e| {
@@ -4829,11 +4931,23 @@ impl IndexerStore {
             min_watermark = min_watermark.min(wm);
             watermarks.insert(factory, wm);
         }
+        let mut scanned_rows = 0_usize;
         let creations = match min_watermark.checked_add(1) {
-            Some(start_block) => read_factory_creations_from_block(&read_txn, cid, start_block)?,
+            Some(start_block) => {
+                read_factory_creations_from_block(&read_txn, cid, start_block, |row| {
+                    scanned_rows = scanned_rows.saturating_add(1);
+                    watermarks
+                        .get(&Address::new(row.factory.0))
+                        .is_some_and(|&floor| row.block_number.to_native() > floor)
+                })?
+            }
             None => Vec::new(),
         };
-        Ok((watermarks, creations))
+        Ok(FactoryWatermarkScan {
+            watermarks,
+            creations,
+            scanned_rows,
+        })
     }
 
     /// Purges cached block headers, `ts_to_block` entries, historical wallet checkpoints, factory
@@ -5373,6 +5487,21 @@ impl IndexerStore {
                 touched.push(pid);
             }
         }
+        // A mint outside the active range can change ticks without a primary CLMM delta.
+        for d in &aux.clmm_tick_net_deltas {
+            let ids = match d.protocol {
+                PoolKindTag::UniV3 => &snapshot.uni_v3.pool_ids,
+                PoolKindTag::AeroCl => &snapshot.aero_cl.pool_ids,
+                PoolKindTag::UniV4 => &snapshot.uni_v4.clmm.pool_ids,
+                _ => continue, // Already rejected by the atomic tick writer.
+            };
+            if let Ok(row) = usize::try_from(d.pool_row_index)
+                && let Some(&pid) = ids.get(row)
+                && touched.last() != Some(&pid)
+            {
+                touched.push(pid);
+            }
+        }
         for d in &aux.erc4626_deltas {
             if let Ok(row) = usize::try_from(d.row_index)
                 && let Some(&pid) = snapshot.erc4626.pool_ids.get(row)
@@ -5401,6 +5530,27 @@ impl IndexerStore {
                 touched.push(pid);
             }
         }
+    }
+
+    // Starting from a validated snapshot, the atomic tick writer checks the old
+    // values. Positive gross amounts on both sides preserve tick order, page
+    // lengths and the nonzero-gross invariant. Keep full checks for structural,
+    // mixed and large tick batches and always validate the completed replay.
+    fn can_replay_incrementally(aux: &ReversibleAuxiliaryDelta, final_block: u64) -> bool {
+        if aux.structural_swap.is_some() || !aux.extended_pool_deltas.is_empty() {
+            return false;
+        }
+        let ticks = &aux.clmm_tick_net_deltas;
+        if ticks.is_empty() {
+            return !aux.balancer_deltas.iter().any(|d| d.parameters.is_some());
+        }
+        // The last block always gets a full check, even for a single tick update.
+        aux.block_number != final_block
+            && ticks.len() <= 32
+            && aux.total_updates() == ticks.len()
+            && ticks
+                .iter()
+                .all(|d| d.prev_liquidity_gross > 0 && d.next_liquidity_gross > 0)
     }
 
     fn replay_ahead_of_snapshot_journal(
@@ -5455,12 +5605,7 @@ impl IndexerStore {
                 )));
             }
 
-            let is_pure_reserve = aux.structural_swap.is_none()
-                && aux.clmm_tick_net_deltas.is_empty()
-                && aux.extended_pool_deltas.is_empty()
-                && !aux.balancer_deltas.iter().any(|d| d.parameters.is_some());
-
-            if is_pure_reserve {
+            if Self::can_replay_incrementally(&aux, final_block) {
                 touched.clear();
                 Self::apply_forward_delta_in_place(&mut working, &delta, &mut touched)?;
                 crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
@@ -6306,6 +6451,7 @@ fn read_factory_creations_from_block(
     read_txn: &redb::ReadTransaction,
     cid: u64,
     start_block: u64,
+    mut keep: impl FnMut(&ArchivedPersistedFactoryCreation) -> bool,
 ) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
     let table = read_txn
         .open_table(FACTORY_CREATION_EVENTS_TABLE)
@@ -6322,11 +6468,17 @@ fn read_factory_creations_from_block(
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}"))))?;
         aligned.clear();
         aligned.extend_from_slice(v.value());
-        let creation = rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
-            .map_err(|e| {
-                IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")))
-            })?;
-        out.push(creation);
+        let decode_error =
+            |e| IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")));
+        let archived =
+            rkyv::access::<ArchivedPersistedFactoryCreation, RkyvError>(aligned.as_slice())
+                .map_err(decode_error)?;
+        if keep(archived) {
+            out.push(
+                rkyv::deserialize::<PersistedFactoryCreation, RkyvError>(archived)
+                    .map_err(decode_error)?,
+            );
+        }
     }
     Ok(out)
 }
@@ -6641,7 +6793,7 @@ fn write_factory_creations(
 fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRecord)> {
     let mut records: Vec<([u8; 20], PoolRefreshMetaRecord)> = Vec::new();
     for seed in seeds {
-        match seed {
+        let record = match seed {
             PoolSeed::Balancer {
                 address,
                 vault_binding,
@@ -6663,27 +6815,30 @@ fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRec
                         vault: vault.into_array(),
                     },
                 };
-                records.push((address.into_array(), rec));
+                (address.into_array(), rec)
             }
             PoolSeed::UniV4 {
                 pool_manager,
                 state_view,
                 ..
-            } => records.push((
+            } => (
                 pool_manager.into_array(),
                 PoolRefreshMetaRecord::UniV4StateView {
                     address: state_view.into_array(),
                 },
-            )),
-            PoolSeed::Pendle { market, router, .. } => {
-                records.push((
-                    market.into_array(),
-                    PoolRefreshMetaRecord::PendleRouter {
-                        router: router.into_array(),
-                    },
-                ));
-            }
-            _ => {}
+            ),
+            PoolSeed::Pendle { market, router, .. } => (
+                market.into_array(),
+                PoolRefreshMetaRecord::PendleRouter {
+                    router: router.into_array(),
+                },
+            ),
+            _ => continue,
+        };
+        // Many UniV4 pools share one manager and StateView. Collapse adjacent identical
+        // writes before growing the buffer, keeping every change in seed order.
+        if records.last() != Some(&record) {
+            records.push(record);
         }
     }
     records
@@ -7690,6 +7845,29 @@ mod cursor_tests {
         }
     }
 
+    fn make_creation(
+        block_number: u64,
+        log_index: u64,
+        factory: Address,
+    ) -> super::PersistedFactoryCreation {
+        super::PersistedFactoryCreation {
+            block_number,
+            log_index,
+            block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
+            factory: super::AddressBytes::from(factory),
+            pool_kind: super::PoolKindTag::UniV2,
+            pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
+            pool_id: None,
+            tokens: vec![
+                super::AddressBytes::from(Address::repeat_byte(0x01)),
+                super::AddressBytes::from(Address::repeat_byte(0x02)),
+            ],
+            fee_param: Some(3_000),
+            tick_spacing: None,
+            hooks: None,
+        }
+    }
+
     #[test]
     fn advance_factory_watermarks_batch_and_range_creations_after_block() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -7710,23 +7888,6 @@ mod cursor_tests {
         assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), Some(105));
         assert_eq!(store.get_factory_watermark(chain, f3).unwrap(), Some(110));
 
-        let make_creation =
-            |block_number: u64, log_index: u64, factory: Address| super::PersistedFactoryCreation {
-                block_number,
-                log_index,
-                block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
-                factory: super::AddressBytes::from(factory),
-                pool_kind: super::PoolKindTag::UniV2,
-                pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
-                pool_id: None,
-                tokens: vec![
-                    super::AddressBytes::from(Address::repeat_byte(0x01)),
-                    super::AddressBytes::from(Address::repeat_byte(0x02)),
-                ],
-                fee_param: Some(3_000),
-                tick_spacing: None,
-                hooks: None,
-            };
         store
             .record_factory_creations(
                 chain,
@@ -7750,13 +7911,81 @@ mod cursor_tests {
             .unwrap();
         assert_eq!(after_max.len(), 0);
 
-        let (wms, pending) = store
-            .load_watermarks_and_creations_after_min(chain, &[f2, f3])
+        let scan = store.load_factory_watermark_scan(chain, &[f2, f3]).unwrap();
+        assert_eq!(scan.watermarks.get(&f2), Some(&105));
+        assert_eq!(scan.watermarks.get(&f3), Some(&110));
+        assert_eq!(scan.scanned_rows, 1);
+        assert!(
+            scan.creations.is_empty(),
+            "the event at f3's floor is covered"
+        );
+
+        // Duplicate watches, a missing floor, and an unwatched factory in the scanned range.
+        let missing = Address::repeat_byte(0xA4);
+        let watches = [f1, f2, missing, f1];
+        let newer = [make_creation(110, 4, f2), make_creation(110, 5, missing)];
+        store.record_factory_creations(chain, &newer).unwrap();
+        let scan = store.load_factory_watermark_scan(chain, &watches).unwrap();
+        assert_eq!(scan.watermarks.get(&missing), Some(&0));
+        assert_eq!(scan.scanned_rows, 6);
+        assert_eq!(scan.creations, newer);
+
+        store
+            .invalidate_history_caches_from_block(chain, 110)
             .unwrap();
-        assert_eq!(wms.get(&f2), Some(&105));
-        assert_eq!(wms.get(&f3), Some(&110));
-        let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
-        assert_eq!(pending_blocks, vec![110]);
+        let rewound = store.load_factory_watermark_scan(chain, &watches).unwrap();
+        assert_eq!(rewound.scanned_rows, 3);
+        assert!(rewound.creations.is_empty(), "reorg removed both new logs");
+        assert_eq!(scan.creations, newer, "prior batches own their events");
+    }
+
+    #[test]
+    fn watermark_scan_uses_archived_heights_and_validates_filtered_rows_in_order() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let ahead = Address::repeat_byte(1);
+        let behind = Address::repeat_byte(2);
+        store.set_factory_watermark(chain, ahead, 10).unwrap();
+        let insert = |height, bytes: &[u8]| {
+            let tx = store.meta_db.begin_write().unwrap();
+            tx.open_table(super::FACTORY_CREATION_EVENTS_TABLE)
+                .unwrap()
+                .insert((chain.chain_id().0, height, 0), bytes)
+                .unwrap();
+            tx.commit().unwrap();
+        };
+        let pending = make_creation(11, 0, ahead);
+        let covered = make_creation(10, 0, ahead);
+        let encoded = rkyv::to_bytes::<super::RkyvError>(&covered).unwrap();
+        // The range uses the key, but the original pending check used the decoded value.
+        insert(9, &rkyv::to_bytes::<super::RkyvError>(&pending).unwrap());
+        insert(12, &encoded);
+        let scan = store
+            .load_factory_watermark_scan(chain, &[ahead, behind])
+            .unwrap();
+        assert_eq!(scan.scanned_rows, 2);
+        assert_eq!(scan.creations, [pending]);
+        assert_eq!(
+            store.load_factory_creations_after_block(chain, 10).unwrap(),
+            [covered]
+        );
+
+        // Truncate the token array of the covered row, leaving its archived root in place.
+        insert(12, encoded.get(16..).unwrap());
+        let first_error = store.load_factory_creations(chain).unwrap_err();
+        assert!(matches!(first_error, super::IndexerError::Archive(_)));
+        insert(13, &[]);
+        for factories in [&[ahead, behind][..], &[behind][..]] {
+            let error = store
+                .load_factory_watermark_scan(chain, factories)
+                .unwrap_err();
+            assert_eq!(error.to_string(), first_error.to_string());
+        }
+        store.set_factory_watermark(chain, ahead, u64::MAX).unwrap();
+        for factories in [&[ahead][..], &[]] {
+            let empty = store.load_factory_watermark_scan(chain, factories).unwrap();
+            assert_eq!(empty.scanned_rows, 0);
+        }
     }
 
     #[test]
@@ -7795,6 +8024,19 @@ mod cursor_tests {
             pool(8, updated_manager, view_b),
             pool(9, manager, view_a),
         ];
+        let view = PoolRefreshMeta::UniV4StateView;
+        assert_eq!(
+            super::refresh_meta_from_seeds(&seeds).collect::<Vec<_>>(),
+            [
+                (manager, view(view_a)),
+                (manager, view(view_b)),
+                (manager, view(view_a)),
+                (same_view_manager, view(view_a)),
+                (updated_manager, view(view_a)),
+                (updated_manager, view(view_b)),
+                (manager, view(view_a)),
+            ]
+        );
         store
             .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
             .unwrap();
@@ -7927,25 +8169,128 @@ mod cursor_tests {
         assert!(!meta.contains_key(&other_chain_pool));
     }
 
-    #[test]
-    fn pair_venue_meta_preserves_seed_order_duplicates_misses_and_chain_bounds() {
+    fn sample_venue_meta(i: u8) -> super::PoolVenueMeta {
         use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
         use hpm_pool_state::{AddressBytes, PoolVenueMeta};
+
+        PoolVenueMeta {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(i)),
+            base_gas_units: 95_000 + u32::from(i),
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        }
+    }
+
+    #[test]
+    fn route_venue_meta_pins_one_snapshot_and_revalidates_after_writes() {
+        use super::{RouteSeedScan, SyncMutex};
+        use std::collections::BTreeMap;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let addr = Address::repeat_byte;
+        let meta = sample_venue_meta;
+        let rows = (0..128).map(|i| (addr(i), meta(i))).collect();
+        store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+
+        let scan = SyncMutex::new(RouteSeedScan::new(std::iter::empty()));
+        let checked_rows = || scan.lock().venues_checked.as_ref().map(|entry| entry.2);
+        let requests = [Some(addr(1)), None, Some(addr(128)), Some(addr(1))];
+        let read = || store.load_route_venue_meta(chain, requests.into_iter(), Some(&scan));
+        let expected = [Some(meta(1)), None, None, Some(meta(1))];
+        assert_eq!(read().unwrap(), expected);
+        assert_eq!(checked_rows(), Some(rows.len()));
+        assert_eq!(read().unwrap(), expected);
+
+        // Commit between two point reads of the same address. The lookup must
+        // finish on the old snapshot, and the next lookup must validate the new one.
+        let updates = BTreeMap::from([(addr(1), meta(2)), (addr(128), meta(3))]);
+        let overlapping = requests.into_iter().enumerate().map(|(i, address)| {
+            if i == 1 {
+                assert!(
+                    store.venue_generation.try_lock().is_some(),
+                    "the writer must be able to commit while a point read is in progress"
+                );
+                std::thread::scope(|scope| {
+                    scope.spawn(|| store.upsert_discovered_venue_meta(chain, &updates).unwrap());
+                });
+            }
+            address
+        });
+        assert_eq!(
+            store
+                .load_route_venue_meta(chain, overlapping, Some(&scan))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            read().unwrap(),
+            [Some(meta(2)), None, Some(meta(3)), Some(meta(2))]
+        );
+        assert_eq!(checked_rows(), Some(rows.len() + 1));
+
+        for clear in [
+            IndexerStore::reset_chain_state_for_rehydrate,
+            IndexerStore::purge_orphaned_discovery_metadata,
+            IndexerStore::purge_v4_discovery_seeds,
+        ] {
+            clear(&store, chain).unwrap();
+            assert_eq!(read().unwrap(), [None; 4]);
+            assert_eq!(checked_rows(), Some(0));
+            store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+            assert_eq!(read().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn route_venue_meta_rejects_unrequested_corruption_across_chains_and_writes() {
+        use super::{IndexerError, RouteSeedScan, SyncMutex};
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let other = Chain::EthereumMainnet;
+        let addr = Address::repeat_byte;
+        let rows = (0..64).map(|i| (addr(i), sample_venue_meta(i))).collect();
+        store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+        store
+            .insert_raw_discovered_venue_meta_for_test(other, addr(63), &[1])
+            .unwrap();
+
+        let scan = SyncMutex::new(RouteSeedScan::new(std::iter::empty()));
+        let read = |chain, request| {
+            store.load_route_venue_meta(chain, std::iter::once(request), Some(&scan))
+        };
+        let request = Some(addr(0));
+        assert_eq!(read(chain, request).unwrap(), [Some(sample_venue_meta(0))]);
+        assert!(matches!(
+            read(other, request),
+            Err(IndexerError::Archive(_))
+        ));
+        assert_eq!(read(chain, request).unwrap(), [Some(sample_venue_meta(0))]);
+
+        // Corrupt the last row after validation. A failed scan must never authorize a retry.
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, addr(63), &[1])
+            .unwrap();
+        for target in [request, None, request] {
+            assert!(matches!(read(chain, target), Err(IndexerError::Archive(_))));
+        }
+        store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+        assert_eq!(read(chain, request).unwrap(), [Some(sample_venue_meta(0))]);
+    }
+
+    #[test]
+    fn pair_venue_meta_preserves_seed_order_duplicates_misses_and_chain_bounds() {
         use std::collections::BTreeMap;
 
         let dir = tempfile::TempDir::new().unwrap();
         let chain = Chain::Base;
         let other = Chain::EthereumMainnet;
         let addr = Address::repeat_byte;
-        let meta = |i: u8| PoolVenueMeta {
-            protocol_id: ProtocolId::UniswapV2,
-            version: ProtocolVersion::V2,
-            wire_abi: SwapWireAbi::UniV2,
-            venue_anchor: AddressBytes::from(addr(i)),
-            base_gas_units: 95_000 + u32::from(i),
-            per_step_gas_units: 0,
-            singleton_group: 0,
-        };
+        let meta = sample_venue_meta;
         let rows = (0..=u8::MAX)
             .filter(|&i| i != 17)
             .map(|i| (addr(i), meta(i)))

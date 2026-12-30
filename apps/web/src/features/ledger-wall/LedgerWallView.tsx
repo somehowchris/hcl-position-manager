@@ -15,7 +15,7 @@
  *   virtualized body `role="rowgroup"` (`@tanstack/react-virtual`).
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -30,6 +30,8 @@ import {
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import {
   fetchPortfolioCached,
+  getPortfolioCacheVersion,
+  invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
@@ -37,6 +39,7 @@ import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
 import { useStableLedger } from "./useStableLedger";
 import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import type { ApiResult, FleetPositionRow, PortfolioData } from "@/lib/api/types";
 import {
   formatBps,
@@ -53,8 +56,9 @@ type RiskBand = FleetPositionRow["riskBand"];
 
 /** Query token that selects exactly the exception queue population. */
 const EXCEPTION_TOKEN = "needs:review";
-const SSE_COALESCE_WINDOW_MS = 600;
-const SSE_TRAILING_DEBOUNCE_MS = 220;
+
+// Preserve Fleet's longer quiet period for bursts of large portfolio reads.
+const portfolioCache = { invalidate: invalidatePortfolioCache, quietMs: 220 };
 
 const SEVERITY_RANK: Record<RiskBand, number> = {
   critical: 0,
@@ -177,106 +181,17 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   const ledgerRef = useRef<HTMLSpanElement | null>(null);
 
-  const requestId = useRef(0);
-  const mountedRef = useRef(true);
-  const inFlightRef = useRef(false);
-  const pendingSseRef = useRef(false);
-  const lastSseStartRef = useRef<number | null>(null);
-  const sseTimerRef = useRef<number | null>(null);
-
-  const refresh = useCallback(async () => {
-    const id = ++requestId.current;
-    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
-    if (mountedRef.current && id === requestId.current) {
-      setResult(fresh);
-    }
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
+    const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
+    if (canDisplay(fresh)) setResult(fresh);
   }, []);
-
-  /**
-   * Coalesces rapid `portfolio.updated` SSE bursts using leading-edge single-flight + trailing
-   * debounce: a single event refreshes immediately (0ms delay), while a 10-event burst collapses
-   * into at most 1–2 refreshes (leading + final trailing snapshot).
-   */
-  const runSseRefresh = useCallback(async () => {
-    if (inFlightRef.current) {
-      pendingSseRef.current = true;
-      return;
-    }
-    if (sseTimerRef.current !== null) {
-      window.clearTimeout(sseTimerRef.current);
-      sseTimerRef.current = null;
-    }
-    inFlightRef.current = true;
-    pendingSseRef.current = false;
-    lastSseStartRef.current = performance.now();
-    const id = ++requestId.current;
-    try {
-      const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
-      if (mountedRef.current && id === requestId.current) {
-        setResult(fresh);
-      }
-    } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current && pendingSseRef.current && sseTimerRef.current === null) {
-        sseTimerRef.current = window.setTimeout(() => {
-          sseTimerRef.current = null;
-          if (mountedRef.current && pendingSseRef.current) {
-            void runSseRefresh();
-          }
-        }, SSE_TRAILING_DEBOUNCE_MS);
-      }
-    }
-  }, []);
-
-  const scheduleSseRefresh = useCallback(() => {
-    if (inFlightRef.current) {
-      pendingSseRef.current = true;
-      return;
-    }
-    // If a trailing burst debounce is already armed, reset it so rapid bursts stay coalesced
-    // into a single trailing refresh rather than firing mid-burst.
-    if (sseTimerRef.current !== null) {
-      pendingSseRef.current = true;
-      window.clearTimeout(sseTimerRef.current);
-      sseTimerRef.current = window.setTimeout(() => {
-        sseTimerRef.current = null;
-        if (mountedRef.current && pendingSseRef.current) {
-          void runSseRefresh();
-        }
-      }, SSE_TRAILING_DEBOUNCE_MS);
-      return;
-    }
-    const now = performance.now();
-    const lastStart = lastSseStartRef.current;
-    if (lastStart === null || now - lastStart >= SSE_COALESCE_WINDOW_MS) {
-      void runSseRefresh();
-      return;
-    }
-    pendingSseRef.current = true;
-    sseTimerRef.current = window.setTimeout(() => {
-      sseTimerRef.current = null;
-      if (mountedRef.current && pendingSseRef.current) {
-        void runSseRefresh();
-      }
-    }, SSE_TRAILING_DEBOUNCE_MS);
-  }, [runSseRefresh]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    if (initialResolved.shouldFetch) {
-      void refresh();
-    }
-    const unsubscribe = subscribePortfolioInvalidation(scheduleSseRefresh);
-    return () => {
-      mountedRef.current = false;
-      requestId.current++;
-      if (sseTimerRef.current !== null) {
-        window.clearTimeout(sseTimerRef.current);
-        sseTimerRef.current = null;
-      }
-      unsubscribe();
-    };
-  }, [initialResolved.shouldFetch, refresh, scheduleSseRefresh]);
+  const refresh = useInvalidationRefresh(
+    initialResolved.shouldFetch,
+    subscribePortfolioInvalidation,
+    getPortfolioCacheVersion,
+    read,
+    portfolioCache,
+  );
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const allRows = useMemo(() => (result?.ok ? result.data.fleetRows : []), [result]);
@@ -331,8 +246,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   );
 
   const selectRows = useMemo(
-    () => createFleetOrder(indexedRows, sortKey, sortDir, hasNonAsciiLabels ? labelCollator : null),
-    [indexedRows, sortKey, sortDir, hasNonAsciiLabels, labelCollator],
+    () => createFleetOrder(indexedRows, sortKey, "desc", hasNonAsciiLabels ? labelCollator : null),
+    [indexedRows, sortKey, hasNonAsciiLabels, labelCollator],
   );
   const sortedRows = useMemo(
     () =>
@@ -342,8 +257,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           (protocolFilter === "all" || entry.row.protocol === protocolFilter) &&
           (riskFilter === "all" || entry.row.riskBand === riskFilter) &&
           (parsedSearch.length === 0 || matchesIndexedRow(entry, parsedSearch)),
+        sortDir,
       ),
-    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch],
+    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch, sortDir],
   );
 
   const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(

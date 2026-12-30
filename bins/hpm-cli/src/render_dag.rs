@@ -18,13 +18,27 @@ use crate::output::{TerminalStyle, glyphs};
 use crate::workspace::chain_slug;
 
 enum NodeLookup<'a> {
+    Identity(&'a [FlowNode]),
     Dense(Vec<Option<&'a FlowNode>>),
     Sparse(BTreeMap<u32, &'a FlowNode>),
 }
 
 impl<'a> NodeLookup<'a> {
     fn build(nodes: &'a [FlowNode]) -> Self {
-        let max_idx = nodes.iter().map(|n| n.idx.0).max().unwrap_or(0);
+        let mut is_identity = true;
+        let mut max_idx = 0u32;
+        for (pos, node) in nodes.iter().enumerate() {
+            let id = node.idx.0;
+            if usize::try_from(id) != Ok(pos) {
+                is_identity = false;
+            }
+            if id > max_idx {
+                max_idx = id;
+            }
+        }
+        if is_identity {
+            return Self::Identity(nodes);
+        }
         let dense_len = usize::try_from(max_idx).ok().and_then(|m| m.checked_add(1));
         if let Some(len) = dense_len
             && len <= nodes.len().saturating_mul(2).saturating_add(64)
@@ -49,11 +63,114 @@ impl<'a> NodeLookup<'a> {
     #[inline]
     fn get(&self, id: u32) -> Option<&'a FlowNode> {
         match self {
+            Self::Identity(nodes) => usize::try_from(id).ok().and_then(|idx| nodes.get(idx)),
             Self::Dense(table) => usize::try_from(id)
                 .ok()
                 .and_then(|idx| table.get(idx).copied().flatten()),
             Self::Sparse(map) => map.get(&id).copied(),
         }
+    }
+}
+
+const DEC_SMALL_STR: [&str; 100] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99",
+];
+
+const DEC_PAIR_STR: [&str; 100] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15",
+    "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+    "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47",
+    "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63",
+    "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79",
+    "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95",
+    "96", "97", "98", "99",
+];
+
+#[inline]
+fn push_u64(out: &mut String, mut n: u64) {
+    if n < 100 {
+        if let Some(&s) = DEC_SMALL_STR.get(usize::try_from(n).unwrap_or(0)) {
+            out.push_str(s);
+        }
+        return;
+    }
+    if n < 10_000 {
+        let hi = usize::try_from(n / 100).unwrap_or(0);
+        let lo = usize::try_from(n % 100).unwrap_or(0);
+        if let Some(&s) = DEC_SMALL_STR.get(hi) {
+            out.push_str(s);
+        }
+        if let Some(&s) = DEC_PAIR_STR.get(lo) {
+            out.push_str(s);
+        }
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n >= 100 {
+        let pair_idx = usize::try_from(n % 100).unwrap_or(0);
+        n /= 100;
+        pos = pos.saturating_sub(2);
+        if let (Some(&pair_str), Some(dst)) = (
+            DEC_PAIR_STR.get(pair_idx),
+            buf.get_mut(pos..pos.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(pair_str.as_bytes());
+        }
+    }
+    if n >= 10 {
+        let pair_idx = usize::try_from(n).unwrap_or(0);
+        pos = pos.saturating_sub(2);
+        if let (Some(&pair_str), Some(dst)) = (
+            DEC_PAIR_STR.get(pair_idx),
+            buf.get_mut(pos..pos.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(pair_str.as_bytes());
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(dst) = buf.get_mut(pos) {
+            *dst = b'0'.saturating_add(u8::try_from(n).unwrap_or(0));
+        }
+    }
+    if let Some(slice) = buf.get(pos..)
+        && let Ok(s) = core::str::from_utf8(slice)
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_u32(out: &mut String, n: u32) {
+    push_u64(out, u64::from(n));
+}
+
+#[inline]
+fn push_u16(out: &mut String, n: u16) {
+    push_u64(out, u64::from(n));
+}
+
+#[inline]
+fn push_usize(out: &mut String, n: usize) {
+    if let Ok(v) = u64::try_from(n) {
+        push_u64(out, v);
+    } else {
+        let _ = write!(out, "{n}");
+    }
+}
+
+#[inline]
+fn push_u256_dec(out: &mut String, val: alloy_primitives::U256) {
+    if let Ok(v) = u64::try_from(val) {
+        push_u64(out, v);
+    } else {
+        let _ = write!(out, "{val}");
     }
 }
 
@@ -68,25 +185,42 @@ const fn hex_nibble(n: u8) -> u8 {
 
 #[inline]
 fn write_short_b256_hex(out: &mut String, hash: alloy_primitives::B256) {
-    let b = hash.as_slice();
-    let mut buf = [0u8; 19];
+    let [b0, b1, b2, b3, .., b29, b30, b31] = hash.0;
+    let buf: [u8; 19] = [
+        b'0',
+        b'x',
+        hex_nibble(b0 >> 4),
+        hex_nibble(b0 & 0x0f),
+        hex_nibble(b1 >> 4),
+        hex_nibble(b1 & 0x0f),
+        hex_nibble(b2 >> 4),
+        hex_nibble(b2 & 0x0f),
+        hex_nibble(b3 >> 4),
+        hex_nibble(b3 & 0x0f),
+        // UTF-8 encoding of '…' (U+2026) is [0xE2, 0x80, 0xA6].
+        0xE2,
+        0x80,
+        0xA6,
+        hex_nibble(b29 >> 4),
+        hex_nibble(b29 & 0x0f),
+        hex_nibble(b30 >> 4),
+        hex_nibble(b30 & 0x0f),
+        hex_nibble(b31 >> 4),
+        hex_nibble(b31 & 0x0f),
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_address_hex(out: &mut String, addr: alloy_primitives::Address) {
+    let bytes = addr.as_slice();
+    let mut buf = [0u8; 42];
     buf[0] = b'0';
     buf[1] = b'x';
-    for (i, &byte) in b.get(0..4).unwrap_or(&[]).iter().enumerate() {
+    for (i, &byte) in bytes.iter().enumerate() {
         let pos = 2usize.saturating_add(i.saturating_mul(2));
-        if let Some(hi) = buf.get_mut(pos) {
-            *hi = hex_nibble(byte >> 4);
-        }
-        if let Some(lo) = buf.get_mut(pos.saturating_add(1)) {
-            *lo = hex_nibble(byte & 0x0f);
-        }
-    }
-    // UTF-8 encoding of '…' (U+2026) is [0xE2, 0x80, 0xA6].
-    buf[10] = 0xE2;
-    buf[11] = 0x80;
-    buf[12] = 0xA6;
-    for (i, &byte) in b.get(29..32).unwrap_or(&[]).iter().enumerate() {
-        let pos = 13usize.saturating_add(i.saturating_mul(2));
         if let Some(hi) = buf.get_mut(pos) {
             *hi = hex_nibble(byte >> 4);
         }
@@ -128,10 +262,30 @@ pub fn render_plan_dag(
     route: Option<&RoutingResult>,
     style: TerminalStyle,
 ) -> String {
-    let est_cap = 2048usize
-        .saturating_add(plan.dag.nodes.len().saturating_mul(144))
-        .saturating_add(plan.dag.atomic_bundles.len().saturating_mul(280))
-        .saturating_add(plan.dag.async_boundaries.len().saturating_mul(320));
+    let ansi_extra = if style.is_color_enabled() {
+        20usize
+    } else {
+        0usize
+    };
+    let route_est = route.map_or(0, |r| {
+        512usize.saturating_add(r.best.legs.len().saturating_mul(128))
+    });
+    let est_cap = 1024usize
+        .saturating_add(plan.dag.nodes.len().saturating_mul(112))
+        .saturating_add(
+            plan.dag
+                .atomic_bundles
+                .len()
+                .saturating_mul(464usize.saturating_add(ansi_extra)),
+        )
+        .saturating_add(
+            plan.dag
+                .async_boundaries
+                .len()
+                .saturating_mul(280usize.saturating_add(ansi_extra)),
+        )
+        .saturating_add(plan.dag.edges.len().min(24).saturating_mul(96))
+        .saturating_add(route_est);
     let mut out = String::with_capacity(est_cap);
     let strategy_label = match plan.async_strategy {
         AsyncExecutionStrategy::ParallelPreAsync => "parallel_pre_async (DEFAULT)",
@@ -142,52 +296,22 @@ pub fn render_plan_dag(
     push_signal_start(&mut out, style);
     out.push_str("HPM FLOW EXECUTION DAG");
     push_style_reset(&mut out, style);
-    out.push_str(" ───────────────────────────────────────────────╮\n");
-
-    out.push_str("│ Plan: ");
+    out.push_str(" ───────────────────────────────────────────────╮\n│ Plan: ");
     write_short_b256_hex(&mut out, plan.plan_id.0);
-    let (approval_glyph, approval_text) = if plan.can_approve {
-        (glyphs::PASS, "READY")
+    out.push_str(" │ Strategy: ");
+    out.push_str(strategy_label);
+    out.push_str(" │ Approval: ");
+    if plan.can_approve {
+        out.push_str(glyphs::PASS);
+        out.push_str(" READY │\n");
     } else {
-        (glyphs::PAUSED, "SIMULATION REQUIRED")
-    };
-    let _ = writeln!(
-        out,
-        " │ Strategy: {strategy_label} │ Approval: {approval_glyph} {approval_text} │",
-    );
+        out.push_str(glyphs::PAUSED);
+        out.push_str(" SIMULATION REQUIRED │\n");
+    }
 
-    // Optimization telemetry summary
-    let opt = &plan.optimization_summary;
-    out.push_str(
-        "├─ OPTIMIZATION TELEMETRY (5-PASS COMPILER) ───────────────────────────────────────────┤\n",
-    );
-    let _ = writeln!(
-        out,
-        "│  {} Pooled RPC reads: {}   │ Coalesced approvals: {}   │ Merged swaps: {}",
-        glyphs::PASS,
-        opt.pooled_reads_count,
-        opt.coalesced_approvals_count,
-        opt.merged_swap_groups,
-    );
-    let _ = writeln!(
-        out,
-        "│  {} Netted flows: {}       │ Eliminated bridges: {}    │ Est. gas saved: {} units",
-        glyphs::PASS,
-        opt.netted_flows.len(),
-        opt.eliminated_bridges_count,
-        opt.estimated_gas_saved_units,
-    );
+    render_telemetry_and_topology_header(&mut out, plan);
 
     let nodes_by_idx = NodeLookup::build(&plan.dag.nodes);
-
-    let _ = writeln!(
-        out,
-        "├─ FLOW GRAPH TOPOLOGY ({} nodes · {} edges · {} atomic bundles · {} async boundaries) ─┤",
-        plan.dag.nodes.len(),
-        plan.dag.edges.len(),
-        plan.dag.atomic_bundles.len(),
-        plan.dag.async_boundaries.len(),
-    );
 
     if plan.dag.atomic_bundles.is_empty() {
         render_unbundled_nodes(&mut out, &plan.dag.nodes, style);
@@ -216,16 +340,49 @@ pub fn render_plan_dag(
     out
 }
 
+fn render_telemetry_and_topology_header(out: &mut String, plan: &PlanResponse) {
+    let opt = &plan.optimization_summary;
+    out.push_str(
+        "├─ OPTIMIZATION TELEMETRY (5-PASS COMPILER) ───────────────────────────────────────────┤\n│  ",
+    );
+    out.push_str(glyphs::PASS);
+    out.push_str(" Pooled RPC reads: ");
+    push_u32(out, opt.pooled_reads_count);
+    out.push_str("   │ Coalesced approvals: ");
+    push_u32(out, opt.coalesced_approvals_count);
+    out.push_str("   │ Merged swaps: ");
+    push_u32(out, opt.merged_swap_groups);
+    out.push_str("\n│  ");
+    out.push_str(glyphs::PASS);
+    out.push_str(" Netted flows: ");
+    push_usize(out, opt.netted_flows.len());
+    out.push_str("       │ Eliminated bridges: ");
+    push_u32(out, opt.eliminated_bridges_count);
+    out.push_str("    │ Est. gas saved: ");
+    push_u64(out, opt.estimated_gas_saved_units);
+    out.push_str(" units\n├─ FLOW GRAPH TOPOLOGY (");
+    push_usize(out, plan.dag.nodes.len());
+    out.push_str(" nodes · ");
+    push_usize(out, plan.dag.edges.len());
+    out.push_str(" edges · ");
+    push_usize(out, plan.dag.atomic_bundles.len());
+    out.push_str(" atomic bundles · ");
+    push_usize(out, plan.dag.async_boundaries.len());
+    out.push_str(" async boundaries) ─┤\n");
+}
+
+#[inline]
 fn render_wave_header(out: &mut String, wave: u16, strategy_label: &str, style: TerminalStyle) {
     out.push_str("│  ");
     push_signal_start(out, style);
     if wave == 0 {
-        let _ = write!(out, "WAVE 0 — PRE-ASYNC ({strategy_label})");
+        out.push_str("WAVE 0 — PRE-ASYNC (");
+        out.push_str(strategy_label);
+        out.push(')');
     } else {
-        let _ = write!(
-            out,
-            "WAVE {wave} — POST-ASYNC (REQUIRES FRESH RE-SIMULATION & RE-APPROVAL)"
-        );
+        out.push_str("WAVE ");
+        push_u16(out, wave);
+        out.push_str(" — POST-ASYNC (REQUIRES FRESH RE-SIMULATION & RE-APPROVAL)");
     }
     push_style_reset(out, style);
     out.push('\n');
@@ -236,39 +393,69 @@ fn build_wave_buckets<'a, T>(
     wave_slots: usize,
     wave_of: impl Fn(&T) -> usize,
 ) -> (Vec<usize>, Vec<Option<&'a T>>) {
-    let mut offsets = vec![0usize; wave_slots.saturating_add(1)];
+    let mut ends = vec![0usize; wave_slots.saturating_add(1)];
     if items.is_empty() {
-        return (offsets, Vec::new());
+        return (ends, Vec::new());
     }
-    let mut counts = vec![0usize; wave_slots];
     let mut total_in_range = 0usize;
     for item in items {
-        if let Some(c) = counts.get_mut(wave_of(item)) {
+        let slot_idx = wave_of(item).saturating_add(1);
+        if let Some(c) = ends.get_mut(slot_idx) {
             *c = c.saturating_add(1);
             total_in_range = total_in_range.saturating_add(1);
         }
     }
     let mut run = 0usize;
-    for (i, &c) in counts.iter().enumerate() {
-        if let Some(slot) = offsets.get_mut(i) {
-            *slot = run;
-        }
-        run = run.saturating_add(c);
+    for slot in &mut ends {
+        run = run.saturating_add(*slot);
+        *slot = run;
     }
-    if let Some(last) = offsets.get_mut(wave_slots) {
-        *last = run;
-    }
-    let mut cursor = offsets.get(..wave_slots).unwrap_or(&[]).to_vec();
     let mut flat: Vec<Option<&'a T>> = vec![None; total_in_range];
     for item in items {
-        if let Some(pos) = cursor.get_mut(wave_of(item)) {
+        let w = wave_of(item);
+        if w < wave_slots
+            && let Some(pos) = ends.get_mut(w)
+        {
             if let Some(slot) = flat.get_mut(*pos) {
                 *slot = Some(item);
             }
             *pos = pos.saturating_add(1);
         }
     }
-    (offsets, flat)
+    (ends, flat)
+}
+
+fn render_waves_sorted(
+    out: &mut String,
+    atomic_bundles: &[AtomicBundle],
+    async_boundaries: &[AsyncBoundary],
+    nodes_by_idx: &NodeLookup<'_>,
+    strategy_label: &str,
+    style: TerminalStyle,
+) {
+    let mut b_idx = 0usize;
+    let mut a_idx = 0usize;
+    while let Some(first_bundle) = atomic_bundles.get(b_idx) {
+        let wave = first_bundle.wave;
+        render_wave_header(out, wave, strategy_label, style);
+        while let Some(bundle) = atomic_bundles.get(b_idx)
+            && bundle.wave == wave
+        {
+            render_atomic_bundle_box(out, bundle, nodes_by_idx, style);
+            b_idx = b_idx.saturating_add(1);
+        }
+        while let Some(boundary) = async_boundaries.get(a_idx)
+            && boundary.from_wave < wave
+        {
+            a_idx = a_idx.saturating_add(1);
+        }
+        while let Some(boundary) = async_boundaries.get(a_idx)
+            && boundary.from_wave == wave
+        {
+            render_async_boundary(out, boundary, style);
+            a_idx = a_idx.saturating_add(1);
+        }
+    }
 }
 
 fn render_waves_section(
@@ -280,21 +467,40 @@ fn render_waves_section(
     style: TerminalStyle,
 ) {
     const MAX_DENSE_WAVES: usize = 4_096;
+    let bundles_sorted = atomic_bundles
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if a.wave <= b.wave));
+    let boundaries_sorted = async_boundaries
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if a.from_wave <= b.from_wave));
+    if bundles_sorted && boundaries_sorted {
+        render_waves_sorted(
+            out,
+            atomic_bundles,
+            async_boundaries,
+            nodes_by_idx,
+            strategy_label,
+            style,
+        );
+        return;
+    }
+
     let max_wave = atomic_bundles.iter().map(|b| b.wave).max().unwrap_or(0);
     let wave_slots = usize::from(max_wave).saturating_add(1);
 
     if wave_slots <= MAX_DENSE_WAVES {
-        let (bundle_offsets, flat_bundles) =
+        let (bundle_ends, flat_bundles) =
             build_wave_buckets(atomic_bundles, wave_slots, |b| usize::from(b.wave));
-        let (bnd_offsets, flat_boundaries) =
+        let (bnd_ends, flat_boundaries) =
             build_wave_buckets(async_boundaries, wave_slots, |b| usize::from(b.from_wave));
 
         for w in 0..wave_slots {
-            let b_start = bundle_offsets.get(w).copied().unwrap_or(0);
-            let b_end = bundle_offsets
-                .get(w.saturating_add(1))
-                .copied()
-                .unwrap_or(b_start);
+            let b_start = if w == 0 {
+                0
+            } else {
+                bundle_ends.get(w.saturating_sub(1)).copied().unwrap_or(0)
+            };
+            let b_end = bundle_ends.get(w).copied().unwrap_or(b_start);
             if b_start == b_end {
                 continue;
             }
@@ -308,11 +514,12 @@ fn render_waves_section(
             {
                 render_atomic_bundle_box(out, bundle, nodes_by_idx, style);
             }
-            let a_start = bnd_offsets.get(w).copied().unwrap_or(0);
-            let a_end = bnd_offsets
-                .get(w.saturating_add(1))
-                .copied()
-                .unwrap_or(a_start);
+            let a_start = if w == 0 {
+                0
+            } else {
+                bnd_ends.get(w.saturating_sub(1)).copied().unwrap_or(0)
+            };
+            let a_end = bnd_ends.get(w).copied().unwrap_or(a_start);
             for boundary in flat_boundaries
                 .get(a_start..a_end)
                 .unwrap_or(&[])
@@ -351,21 +558,23 @@ fn render_waves_section(
 
 fn render_unbundled_nodes(out: &mut String, nodes: &[FlowNode], style: TerminalStyle) {
     if nodes.is_empty() {
-        let _ = writeln!(
-            out,
-            "│  {} (no executable flow nodes — declarative check-only workspace)",
-            glyphs::IDLE
-        );
+        out.push_str("│  ");
+        out.push_str(glyphs::IDLE);
+        out.push_str(" (no executable flow nodes — declarative check-only workspace)\n");
         return;
     }
     for node in nodes {
-        let icon = node_state_glyph(node.state);
-        let kind = node_kind_label(node.kind);
-        let _ = write!(out, "│  {icon} [#{}] {kind:<14} ", node.idx.0);
+        out.push_str("│  ");
+        out.push_str(node_state_glyph(node.state));
+        out.push_str(" [#");
+        push_u32(out, node.idx.0);
+        out.push_str(node_kind_unbundled_suffix(node.kind));
         push_signal_start(out, style);
         out.push_str(&node.label);
         push_style_reset(out, style);
-        let _ = writeln!(out, " ({})", chain_slug(node.chain));
+        out.push_str(" (");
+        out.push_str(chain_slug(node.chain));
+        out.push_str(")\n");
     }
 }
 
@@ -379,48 +588,57 @@ fn render_atomic_bundle_box(
     let chain_label = chain_slug(bundle.chain);
     out.push_str("│  ┌─ ");
     push_signal_start(out, style);
-    let _ = write!(
-        out,
-        "⟦ B{}: {chain_label} · {target_label} · Atomic · exec=",
-        bundle.bundle_id
-    );
+    out.push_str("⟦ B");
+    push_u32(out, bundle.bundle_id);
+    out.push_str(": ");
+    out.push_str(chain_label);
+    out.push_str(" · ");
+    out.push_str(target_label);
+    out.push_str(" · Atomic · exec=");
     write_short_b256_hex(out, bundle.execution_id);
     out.push_str(" ⟧");
     push_style_reset(out, style);
     out.push_str(" ─┐\n");
 
     if !bundle.required_boundaries.is_empty() {
-        let _ = write!(out, "│  │  {} Gated by boundaries: [", glyphs::BRIDGE_OPEN);
+        out.push_str("│  │  ");
+        out.push_str(glyphs::BRIDGE_OPEN);
+        out.push_str(" Gated by boundaries: [");
         for (i, b) in bundle.required_boundaries.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(", AB-");
+            } else {
+                out.push_str("AB-");
             }
-            let _ = write!(out, "AB-{}", b.0);
+            push_u32(out, b.0);
         }
         out.push_str("]\n");
     }
     if bundle.node_indices.is_empty() {
-        let _ = writeln!(out, "│  │  {} (empty bundle)", glyphs::IDLE);
+        out.push_str("│  │  ");
+        out.push_str(glyphs::IDLE);
+        out.push_str(" (empty bundle)\n");
     } else {
+        let last_pos = bundle.node_indices.len().saturating_sub(1);
         for (pos, idx) in bundle.node_indices.iter().enumerate() {
-            let connector = if pos.saturating_add(1) < bundle.node_indices.len() {
-                "├─▶"
+            let prefix = if pos < last_pos {
+                "│  │  ├─▶ "
             } else {
-                "└─▶"
+                "│  │  └─▶ "
             };
+            out.push_str(prefix);
             if let Some(node) = nodes_by_idx.get(idx.0) {
-                let icon = node_state_glyph(node.state);
-                let kind = node_kind_label(node.kind);
-                let _ = write!(
-                    out,
-                    "│  │  {connector} {icon} [#{id}] {kind}: {label}",
-                    id = node.idx.0,
-                    label = node.label,
-                );
+                out.push_str(node_state_glyph(node.state));
+                out.push_str(" [#");
+                push_u32(out, node.idx.0);
+                out.push_str(node_kind_bundle_suffix(node.kind));
+                out.push_str(&node.label);
                 write_node_token_hint(out, node);
                 out.push('\n');
             } else {
-                let _ = writeln!(out, "│  │  {connector} [#{id}]", id = idx.0);
+                out.push_str("[#");
+                push_u32(out, idx.0);
+                out.push_str("]\n");
             }
         }
     }
@@ -432,22 +650,26 @@ fn render_atomic_bundle_box(
 fn render_async_boundary(out: &mut String, boundary: &AsyncBoundary, style: TerminalStyle) {
     out.push_str("│          │\n│          ▼\n│  ");
     push_warn_start(out, style);
-    let _ = write!(
-        out,
-        "═══ {} ASYNC BRIDGE BOUNDARY [AB-{}]: {} ({} -> {}, est. {}s–{}s) ═══",
-        glyphs::BRIDGE_SOLID,
-        boundary.boundary_id,
-        boundary.bridge_protocol,
-        chain_slug(boundary.source_chain),
-        chain_slug(boundary.dest_chain),
-        boundary.expected_arrival_p50_secs,
-        boundary.expected_arrival_p95_secs,
-    );
+    out.push_str("═══ ");
+    out.push_str(glyphs::BRIDGE_SOLID);
+    out.push_str(" ASYNC BRIDGE BOUNDARY [AB-");
+    push_u32(out, boundary.boundary_id);
+    out.push_str("]: ");
+    out.push_str(&boundary.bridge_protocol);
+    out.push_str(" (");
+    out.push_str(chain_slug(boundary.source_chain));
+    out.push_str(" -> ");
+    out.push_str(chain_slug(boundary.dest_chain));
+    out.push_str(", est. ");
+    push_u64(out, boundary.expected_arrival_p50_secs);
+    out.push_str("s–");
+    push_u64(out, boundary.expected_arrival_p95_secs);
+    out.push_str("s) ═══");
     push_style_reset(out, style);
-    let _ = writeln!(
-        out,
-        "\n│  {} [PAUSE: RPC arrival check -> fresh pool sync -> local REVM re-sim -> explicit re-approval]\n│          ▼",
-        glyphs::PAUSED
+    out.push_str("\n│  ");
+    out.push_str(glyphs::PAUSED);
+    out.push_str(
+        " [PAUSE: RPC arrival check -> fresh pool sync -> local REVM re-sim -> explicit re-approval]\n│          ▼\n",
     );
 }
 
@@ -456,12 +678,12 @@ fn render_edges_section(out: &mut String, edges: &[FlowEdge], nodes_by_idx: &Nod
         "├─ DEPENDENCY EDGES ───────────────────────────────────────────────────────────────────┤\n",
     );
     for edge in edges.iter().take(24) {
-        let (arrow, kind_label) = match edge.kind {
-            DependencyKind::TokenFlow => ("──▶", "token_flow"),
-            DependencyKind::RuntimeBinding => ("══▶", "runtime_binding"),
-            DependencyKind::ResourceOrder => ("┊─▶", "resource_order"),
-            DependencyKind::AsyncBridgeArrival => ("◆═▶", "async_bridge_arrival"),
-            DependencyKind::SnapshotGuard => ("┄─▶", "snapshot_guard"),
+        let (arrow_spaced, kind_bracketed) = match edge.kind {
+            DependencyKind::TokenFlow => (" ──▶ [#", "  [token_flow]"),
+            DependencyKind::RuntimeBinding => (" ══▶ [#", "  [runtime_binding]"),
+            DependencyKind::ResourceOrder => (" ┊─▶ [#", "  [resource_order]"),
+            DependencyKind::AsyncBridgeArrival => (" ◆═▶ [#", "  [async_bridge_arrival]"),
+            DependencyKind::SnapshotGuard => (" ┄─▶ [#", "  [snapshot_guard]"),
         };
         let from_lbl = nodes_by_idx
             .get(edge.from.0)
@@ -469,68 +691,81 @@ fn render_edges_section(out: &mut String, edges: &[FlowEdge], nodes_by_idx: &Nod
         let to_lbl = nodes_by_idx
             .get(edge.to.0)
             .map_or("node", |n| n.label.as_str());
-        let _ = write!(
-            out,
-            "│  [#{}] {from_lbl} {arrow} [#{}] {to_lbl}  [{kind_label}]",
-            edge.from.0, edge.to.0
-        );
+        out.push_str("│  [#");
+        push_u32(out, edge.from.0);
+        out.push_str("] ");
+        out.push_str(from_lbl);
+        out.push_str(arrow_spaced);
+        push_u32(out, edge.to.0);
+        out.push_str("] ");
+        out.push_str(to_lbl);
+        out.push_str(kind_bracketed);
         if let Some(a) = edge.amount_raw.as_deref() {
-            let _ = write!(out, " (raw={a})");
+            out.push_str(" (raw=");
+            out.push_str(a);
+            out.push(')');
         }
         out.push('\n');
     }
     if edges.len() > 24 {
-        let _ = writeln!(
-            out,
-            "│  … and {} more edge(s)",
-            edges.len().saturating_sub(24)
-        );
+        out.push_str("│  … and ");
+        push_usize(out, edges.len().saturating_sub(24));
+        out.push_str(" more edge(s)\n");
     }
 }
 
 fn render_convex_route_section(out: &mut String, routing: &RoutingResult, style: TerminalStyle) {
     out.push_str(
-        "├─ 5-STAGE CONVEX CFMM ROUTER SUMMARY ─────────────────────────────────────────────────┤\n",
+        "├─ 5-STAGE CONVEX CFMM ROUTER SUMMARY ─────────────────────────────────────────────────┤\n│  ",
     );
-    let _ = writeln!(
-        out,
-        "│  {} Solver: {:?} │ Finalists: {} │ Est. gas: {} units │ Netted CoW records: {}",
-        glyphs::PASS,
-        routing.best.telemetry.solver_backend,
-        routing.finalists.len(),
-        routing.best.expected_gas_units,
-        routing.best.cow_netting.len(),
-    );
+    out.push_str(glyphs::PASS);
+    out.push_str(" Solver: ");
+    let _ = write!(out, "{:?}", routing.best.telemetry.solver_backend);
+    out.push_str(" │ Finalists: ");
+    push_usize(out, routing.finalists.len());
+    out.push_str(" │ Est. gas: ");
+    push_u64(out, routing.best.expected_gas_units);
+    out.push_str(" units │ Netted CoW records: ");
+    push_usize(out, routing.best.cow_netting.len());
+    out.push_str("\n│  ");
     let gross_out = routing
         .best
         .net_out_by_token
         .first()
         .map_or(alloy_primitives::U256::ZERO, |(_, amt)| *amt);
-    out.push_str("│  ");
     push_signal_start(out, style);
     out.push('▸');
     push_style_reset(out, style);
-    let _ = writeln!(
-        out,
-        " Gross out: {} │ Net out (after gas): {} │ Price impact: {} bps",
-        gross_out, routing.best.net_output_after_gas, routing.best.price_impact_bps,
-    );
+    out.push_str(" Gross out: ");
+    push_u256_dec(out, gross_out);
+    out.push_str(" │ Net out (after gas): ");
+    push_u256_dec(out, routing.best.net_output_after_gas);
+    out.push_str(" │ Price impact: ");
+    push_u32(out, routing.best.price_impact_bps);
+    out.push_str(" bps\n");
     for (idx, leg) in routing.best.legs.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "│     leg #{idx}: pool={:#x} ({:?}) in={} -> out={} (min={})",
-            leg.pool_address,
-            leg.protocol_tag,
-            leg.amount_in,
-            leg.expected_amount_out,
-            leg.min_amount_out,
-        );
+        out.push_str("│     leg #");
+        push_usize(out, idx);
+        out.push_str(": pool=");
+        write_address_hex(out, leg.pool_address);
+        out.push_str(" (");
+        let _ = write!(out, "{:?}", leg.protocol_tag);
+        out.push_str(") in=");
+        push_u256_dec(out, leg.amount_in);
+        out.push_str(" -> out=");
+        push_u256_dec(out, leg.expected_amount_out);
+        out.push_str(" (min=");
+        push_u256_dec(out, leg.min_amount_out);
+        out.push_str(")\n");
     }
 }
 
+#[inline]
 fn write_node_token_hint(out: &mut String, node: &FlowNode) {
     if let Some(first_in) = node.token_in.first() {
-        let _ = write!(out, " [in: {}]", first_in.display);
+        out.push_str(" [in: ");
+        out.push_str(&first_in.display);
+        out.push(']');
     }
     if let Some(first_out) = node.token_out.first() {
         let is_duplicate_min = node
@@ -538,11 +773,15 @@ fn write_node_token_hint(out: &mut String, node: &FlowNode) {
             .as_ref()
             .is_some_and(|min_out| first_out == min_out || first_out.display == min_out.display);
         if !is_duplicate_min {
-            let _ = write!(out, " [out: {}]", first_out.display);
+            out.push_str(" [out: ");
+            out.push_str(&first_out.display);
+            out.push(']');
         }
     }
     if let Some(min_out) = &node.min_amount_out {
-        let _ = write!(out, " [{}]", min_out.display);
+        out.push_str(" [");
+        out.push_str(&min_out.display);
+        out.push(']');
     }
 }
 
@@ -1138,6 +1377,121 @@ mod render_dag_csr_parity_tests {
         );
         assert_plain_and_ansi_parity(&stress_500);
     }
+
+    #[test]
+    fn render_plan_dag_exact_parity_unsorted_dense_sparse_and_orphan_boundaries() {
+        // 1. Unsorted bundles & boundaries exercising dense CSR bucket path + non-identity Dense NodeLookup.
+        let unsorted_dense = mk_plan(
+            AsyncExecutionStrategy::SequentialSourceFirst,
+            ApprovalState::Ready,
+            ExecutionDag {
+                nodes: vec![
+                    mk_node(5, 2, "five", Chain::ArbitrumOne),
+                    mk_node(2, 0, "two", Chain::Base),
+                    mk_node(3, 1, "three", Chain::Optimism),
+                ],
+                edges: Vec::new(),
+                atomic_bundles: vec![
+                    mk_bundle(20, 3, Chain::ArbitrumOne, vec![GraphIdx(5)]),
+                    mk_bundle(10, 0, Chain::Base, vec![GraphIdx(2)]),
+                    mk_bundle(15, 3, Chain::Optimism, vec![GraphIdx(3)]),
+                ],
+                async_boundaries: vec![
+                    mk_boundary(9, 4, 5),
+                    mk_boundary(2, 3, 4),
+                    mk_boundary(1, 0, 3),
+                    mk_boundary(7, 1, 2),
+                ],
+            },
+        );
+        assert_plain_and_ansi_parity(&unsorted_dense);
+
+        // 2. Unsorted sparse (> 4096) waves exercising BTreeMap fallback.
+        let unsorted_sparse = mk_plan(
+            AsyncExecutionStrategy::ParallelPreAsync,
+            ApprovalState::Pending,
+            ExecutionDag {
+                nodes: vec![mk_node(0, 0, "n0", Chain::Base)],
+                edges: Vec::new(),
+                atomic_bundles: vec![
+                    mk_bundle(2, 6_000, Chain::Base, vec![GraphIdx(0)]),
+                    mk_bundle(1, 10, Chain::Base, vec![GraphIdx(0)]),
+                ],
+                async_boundaries: vec![
+                    mk_boundary(3, 6_000, 6_001),
+                    mk_boundary(1, 5, 6),
+                    mk_boundary(2, 10, 6_000),
+                ],
+            },
+        );
+        assert_plain_and_ansi_parity(&unsorted_sparse);
+
+        // 3. Sorted bundles with orphan boundaries before, between, and after bundle waves.
+        let sorted_orphans = mk_plan(
+            AsyncExecutionStrategy::ParallelPreAsync,
+            ApprovalState::Ready,
+            ExecutionDag {
+                nodes: vec![mk_node(0, 2, "n0", Chain::Base)],
+                edges: Vec::new(),
+                atomic_bundles: vec![
+                    mk_bundle(1, 2, Chain::Base, vec![GraphIdx(0)]),
+                    mk_bundle(2, 5, Chain::Base, vec![GraphIdx(0)]),
+                ],
+                async_boundaries: vec![
+                    mk_boundary(1, 0, 1),
+                    mk_boundary(2, 2, 5),
+                    mk_boundary(3, 3, 4),
+                    mk_boundary(4, 5, 6),
+                    mk_boundary(5, 9, 10),
+                ],
+            },
+        );
+        assert_plain_and_ansi_parity(&sorted_orphans);
+    }
+
+    #[test]
+    fn fast_decimal_and_address_formatters_match_std_fmt() {
+        let mut buf = String::new();
+        for n in [
+            0u64,
+            1,
+            9,
+            10,
+            42,
+            99,
+            100,
+            101,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            99_999,
+            125_000,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            buf.clear();
+            push_u64(&mut buf, n);
+            assert_eq!(buf, n.to_string(), "push_u64 mismatch for {n}");
+        }
+        for v in [
+            alloy_primitives::U256::ZERO,
+            alloy_primitives::U256::from(u64::MAX),
+            alloy_primitives::U256::from(u128::MAX),
+            alloy_primitives::U256::MAX,
+        ] {
+            buf.clear();
+            push_u256_dec(&mut buf, v);
+            assert_eq!(buf, v.to_string(), "push_u256_dec mismatch for {v}");
+        }
+        let addr = Address::from([
+            0x00, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x0f, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff, 0x01, 0x23, 0x45, 0x67,
+        ]);
+        buf.clear();
+        write_address_hex(&mut buf, addr);
+        assert_eq!(buf, format!("{addr:#x}"));
+    }
 }
 
 const fn node_state_glyph(state: NodeStateDto) -> &'static str {
@@ -1149,6 +1503,7 @@ const fn node_state_glyph(state: NodeStateDto) -> &'static str {
     }
 }
 
+#[cfg(test)]
 const fn node_kind_label(kind: FlowNodeKind) -> &'static str {
     match kind {
         FlowNodeKind::CompilePure => "compile_pure",
@@ -1163,6 +1518,40 @@ const fn node_kind_label(kind: FlowNodeKind) -> &'static str {
         FlowNodeKind::Repay => "repay",
         FlowNodeKind::Bridge => "bridge",
         FlowNodeKind::Assert => "assert",
+    }
+}
+
+const fn node_kind_bundle_suffix(kind: FlowNodeKind) -> &'static str {
+    match kind {
+        FlowNodeKind::CompilePure => "] compile_pure: ",
+        FlowNodeKind::OffchainRead => "] offchain_read: ",
+        FlowNodeKind::ConvexSwap => "] convex_swap: ",
+        FlowNodeKind::ExternalQuote => "] external_quote: ",
+        FlowNodeKind::Deposit => "] deposit: ",
+        FlowNodeKind::Update => "] update: ",
+        FlowNodeKind::Withdraw => "] withdraw: ",
+        FlowNodeKind::Claim => "] claim: ",
+        FlowNodeKind::Borrow => "] borrow: ",
+        FlowNodeKind::Repay => "] repay: ",
+        FlowNodeKind::Bridge => "] bridge: ",
+        FlowNodeKind::Assert => "] assert: ",
+    }
+}
+
+const fn node_kind_unbundled_suffix(kind: FlowNodeKind) -> &'static str {
+    match kind {
+        FlowNodeKind::CompilePure => "] compile_pure   ",
+        FlowNodeKind::OffchainRead => "] offchain_read  ",
+        FlowNodeKind::ConvexSwap => "] convex_swap    ",
+        FlowNodeKind::ExternalQuote => "] external_quote ",
+        FlowNodeKind::Deposit => "] deposit        ",
+        FlowNodeKind::Update => "] update         ",
+        FlowNodeKind::Withdraw => "] withdraw       ",
+        FlowNodeKind::Claim => "] claim          ",
+        FlowNodeKind::Borrow => "] borrow         ",
+        FlowNodeKind::Repay => "] repay          ",
+        FlowNodeKind::Bridge => "] bridge         ",
+        FlowNodeKind::Assert => "] assert         ",
     }
 }
 

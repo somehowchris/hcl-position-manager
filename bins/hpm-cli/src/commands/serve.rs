@@ -37,6 +37,20 @@ pub struct ServeArgs {
     pub cors_origins: Vec<String>,
 }
 
+// Probe without listening. The later real bind remains authoritative, including
+// when a competing process starts while we recover the durable stores.
+fn probe_address(addr: SocketAddr) -> std::io::Result<()> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    // Match the default set by Mio for TcpListener::bind on Unix.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)
+}
+
 /// Executes `hpm serve`, binding the `hpm-api` Axum HTTP/SSE/WebSocket server until `Ctrl+C`.
 ///
 /// # Errors
@@ -82,6 +96,15 @@ pub async fn run(
     // 4. Load verified workspace contract & ADR-025 protocol registries.
     let regs = WorkspaceRegistries::load(workspace_root)?;
     let contract_count = regs.contracts.iter_contracts().count();
+
+    // Port zero asks for an ephemeral address. Defer all other errors to the
+    // existing listener to preserve startup behavior.
+    if args.bind.port() != 0
+        && let Err(error) = probe_address(args.bind)
+        && error.kind() == std::io::ErrorKind::AddrInUse
+    {
+        return Err(CliError::io("serve hpm-api HTTP/SSE/WS listener", error));
+    }
 
     // 5. Wire runtime with zero-custody strict defaults and durable stores.
     let mut runtime =

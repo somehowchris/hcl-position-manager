@@ -563,6 +563,7 @@ struct CompilerState<'a> {
     options: &'a CompileOptions,
     workspace: WorkspaceMetadata,
     env: EvalEnv,
+    locals: BTreeMap<String, Arc<TypedValue>>,
     action_output_index: ActionOutputIndex,
     map_index_cache: ConstMapIndexCache,
     active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
@@ -641,6 +642,7 @@ impl<'a> CompilerState<'a> {
             options,
             workspace: WorkspaceMetadata::default(),
             env: EvalEnv::default(),
+            locals: BTreeMap::new(),
             action_output_index: BTreeMap::new(),
             map_index_cache: ConstMapIndexCache::new(),
             active_overlay: None,
@@ -684,6 +686,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_compiler_locals(&self.locals)
         .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner)
     }
@@ -702,6 +705,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_compiler_locals(&self.locals)
         .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner);
         let mut sink = SsaEvalSink {
@@ -717,8 +721,8 @@ impl<'a> CompilerState<'a> {
         }
     }
 
-    fn insert_local(&mut self, name: String, val: TypedValue) {
-        if self.env.locals.insert(name, val).is_some() {
+    fn insert_local(&mut self, name: String, val: Arc<TypedValue>) {
+        if self.locals.insert(name, val).is_some() {
             self.map_index_cache.clear();
         }
     }
@@ -1775,8 +1779,11 @@ impl<'a> CompilerState<'a> {
                 continue;
             }
             let prev_overlay = self.swap_overlay(item.param_bindings.as_ref());
-            if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
+            if let Some(val) = self.eval_scope().collection_alias(arena, item.expr_id) {
                 self.insert_local(name.to_owned(), val);
+            } else if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics)
+            {
+                self.insert_local(name.to_owned(), Arc::new(val));
             }
             self.active_overlay = prev_overlay;
         }
@@ -1798,7 +1805,7 @@ impl<'a> CompilerState<'a> {
             };
             let prev_overlay = core::mem::replace(&mut self.active_overlay, item.param_bindings);
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.insert_local(item.name, val);
+                self.insert_local(item.name, Arc::new(val));
             }
             self.active_overlay = prev_overlay;
         }
@@ -8492,6 +8499,108 @@ output "again" {{ value = input.again }}
             [Diagnostic::new(DiagCode::E0103, error.to_string()).with_span(span)],
             "preserve the parser error at the input label"
         );
+    }
+
+    #[test]
+    fn local_collection_aliases_share_the_original_across_an_alias_chain() {
+        let source = SourceFile::new(
+            hpm_domain::FileId(0),
+            "aliases.hcl",
+            r"locals {
+  leaf = local.middle
+  middle = locals.original
+  projected = local.original.rows
+  original = { rows = [1, 2, 3] }
+}",
+        )
+        .expect("valid test source");
+        let parsed = parse_source(&source);
+        let mut diagnostics = parsed.diagnostics;
+        let block = ScheduledBlock {
+            arena_idx: 0,
+            block_id: *parsed.arena.top_blocks.first().expect("locals block"),
+            instance_prefix: None,
+            module_namespace: None,
+            param_bindings: None,
+        };
+        let opts = CompileOptions::default();
+        let mut state = CompilerState::new(None, &opts, 1);
+        state.compile_locals(&[parsed.arena], &[block], &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{diagnostics:?}");
+        let original = state.locals.get("original").expect("original map");
+        for name in ["middle", "leaf"] {
+            let alias = state.locals.get(name).expect("shared alias");
+            assert!(
+                Arc::ptr_eq(original, alias),
+                "alias {name} must share the map"
+            );
+        }
+        let projected = state.locals.get("projected").expect("projected list");
+        assert!(
+            matches!(projected.as_const(), Some(ConstValue::List(rows)) if rows.len() == 3),
+            "a projection must still evaluate"
+        );
+        let replacement = Arc::clone(projected);
+        state.insert_local("original".to_owned(), replacement);
+        let original = state.locals.get("original").expect("rebound source");
+        let alias = state.locals.get("leaf").expect("snapshot of original");
+        assert!(
+            matches!(original.as_const(), Some(ConstValue::List(_))),
+            "replacement must apply"
+        );
+        assert!(
+            matches!(alias.as_const(), Some(ConstValue::Map(_))),
+            "replacing a binding must leave its earlier aliases intact"
+        );
+    }
+
+    #[test]
+    fn local_aliases_preserve_template_shadowing_and_comprehension_projections() {
+        let out = compile_str(
+            "ledger.hcl",
+            r#"
+locals {
+  limits = { a = [2, 3], b = [5, 8] }
+  table = { a = [0], b = [0] }
+}
+template "ledger" {
+  locals { table = local.limits }
+  output "values" { value = [for n in local.table[param.desk] : n * 2] }
+}
+use "one" {
+  template = "ledger"
+  desk = "a"
+  limits = { a = [55] }
+}
+use "two" {
+  template = "ledger"
+  desk = "b"
+  limits = { b = [66] }
+}
+output "outside" { value = local.table.a }
+"#,
+            None,
+            &CompileOptions::default(),
+        );
+        assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+        let program = out.program.expect("successful compilation");
+        for (name, values) in [
+            ("one_values", vec![4_u64, 6]),
+            ("two_values", vec![10, 16]),
+            ("outside", vec![0]),
+        ] {
+            let output = program.outputs.get(name).expect("expected output");
+            assert_eq!(
+                output.const_value,
+                Some(ConstValue::List(
+                    values
+                        .into_iter()
+                        .map(|n| ConstValue::Uint256(U256::from(n)))
+                        .collect()
+                )),
+                "value of {name}"
+            );
+        }
     }
 
     #[test]

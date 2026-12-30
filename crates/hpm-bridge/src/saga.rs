@@ -3451,7 +3451,7 @@ impl CrossChainSagaStore {
             .open_table(SAGA_META_TABLE)
             .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
 
-        let mut sagas: BTreeMap<B256, SagaRecord> = BTreeMap::new();
+        let mut sagas = Vec::new();
         let mut expected_live_fps: BTreeMap<B256, u64> = BTreeMap::new();
         let mut computed_fp_lo = 0u64;
         let mut computed_fp_hi = 0u64;
@@ -3469,10 +3469,11 @@ impl CrossChainSagaStore {
             if !rec.state.is_strictly_terminal() {
                 let _ = expected_live_fps.insert(rec.saga_id, row_lo);
             }
-            sagas.insert(rec.saga_id, rec);
+            sagas.push((rec.saga_id, SagaAudit::from(&rec)));
         }
 
-        let mut receipts: BTreeMap<B256, ReceiptReservationRecord> = BTreeMap::new();
+        order_audit_rows(&mut sagas);
+        let mut receipts = Vec::new();
         for row in res_tbl
             .iter()
             .map_err(|e| BridgeError::Storage(format!("receipt_res iter failed: {e}")))?
@@ -3482,8 +3483,15 @@ impl CrossChainSagaStore {
             let rec: ReceiptReservationRecord = serde_json::from_slice(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt receipt_res: {e}")))?;
             audit_receipt_row(&rec, &sagas)?;
-            receipts.insert(rec.receipt_key, rec);
+            receipts.push((
+                rec.receipt_key,
+                ReceiptAudit {
+                    owner_saga_id: rec.owner_saga_id,
+                    claimed: false,
+                },
+            ));
         }
+        order_audit_rows(&mut receipts);
 
         let mut claims_count = 0u64;
         for row in claims_tbl
@@ -3498,9 +3506,8 @@ impl CrossChainSagaStore {
             claims_count = claims_count.saturating_add(1);
         }
 
-        let mut claimed_receipt_owners: BTreeMap<B256, B256> = BTreeMap::new();
-        for saga in sagas.values() {
-            audit_saga_row(saga, &receipts, &mut claimed_receipt_owners)?;
+        for (id, saga) in &sagas {
+            audit_saga_row(*id, saga, &mut receipts)?;
         }
 
         audit_secondary_indexes(
@@ -4015,7 +4022,7 @@ where
 }
 
 fn audit_secondary_indexes<B, A, L>(
-    sagas: &BTreeMap<B256, SagaRecord>,
+    sagas: &[(B256, SagaAudit)],
     expected_live_fps: &BTreeMap<B256, u64>,
     by_boundary_tbl: &B,
     active_tbl: &A,
@@ -4028,13 +4035,11 @@ where
 {
     let mut expected_active: BTreeSet<B256> = BTreeSet::new();
     let mut expected_by_boundary: BTreeMap<(u32, [u8; 32]), u8> = BTreeMap::new();
-    for saga in sagas.values() {
+    for (saga_id, saga) in sagas {
         if !saga.state.is_terminal_or_custody_safe() {
-            let _ = expected_active.insert(saga.saga_id);
-            let _ = expected_by_boundary.insert(
-                (saga.boundary_id.0, saga.saga_id.0),
-                saga_state_tag(saga.state),
-            );
+            let _ = expected_active.insert(*saga_id);
+            let _ = expected_by_boundary
+                .insert((saga.boundary_id.0, saga_id.0), saga_state_tag(saga.state));
         }
     }
 
@@ -6054,7 +6059,7 @@ where
 
 fn audit_submission_claim_row(
     claim: &ActiveSubmissionClaimRecord,
-    sagas: &BTreeMap<B256, SagaRecord>,
+    sagas: &[(B256, SagaAudit)],
 ) -> Result<(), BridgeError> {
     if claim.claim_id != claim.compute_claim_id() {
         return Err(BridgeError::Storage(format!(
@@ -6062,7 +6067,7 @@ fn audit_submission_claim_row(
             claim.saga_id
         )));
     }
-    let Some(saga) = sagas.get(&claim.saga_id) else {
+    let Some(saga) = audit_saga_by_id(sagas, claim.saga_id) else {
         return Err(BridgeError::Storage(format!(
             "submission_claims references missing saga {}",
             claim.saga_id
@@ -6231,7 +6236,7 @@ fn claim_vacant_receipt_cas(
 
 fn audit_receipt_row(
     rec: &ReceiptReservationRecord,
-    sagas: &BTreeMap<B256, SagaRecord>,
+    sagas: &[(B256, SagaAudit)],
 ) -> Result<(), BridgeError> {
     if rec.claim_count != 1 {
         return Err(BridgeError::Storage(format!(
@@ -6239,7 +6244,7 @@ fn audit_receipt_row(
             rec.receipt_key, rec.claim_count
         )));
     }
-    let Some(owner) = sagas.get(&rec.owner_saga_id) else {
+    let Some(owner) = audit_saga_by_id(sagas, rec.owner_saga_id) else {
         return Err(BridgeError::Storage(format!(
             "receipt {} references missing owner saga {}",
             rec.receipt_key, rec.owner_saga_id
@@ -6254,87 +6259,155 @@ fn audit_receipt_row(
     Ok(())
 }
 
+// redb supplies strictly increasing keys. A malformed value may contain a different
+// id or repeat an earlier one. Preserve BTreeMap insertion semantics for those rows.
+fn order_audit_rows<T>(rows: &mut Vec<(B256, T)>) {
+    if !rows.is_sorted_by(|a, b| a.0 < b.0) {
+        rows.sort_by_key(|(key, _)| *key);
+        rows.dedup_by(|next, prev| {
+            if next.0 != prev.0 {
+                return false;
+            }
+            std::mem::swap(next, prev);
+            true
+        });
+    }
+}
+
+fn audit_saga_by_id(sagas: &[(B256, SagaAudit)], id: B256) -> Option<&SagaAudit> {
+    let index = sagas.binary_search_by_key(&id, |(key, _)| *key).ok()?;
+    sagas.get(index).map(|(_, saga)| saga)
+}
+
+// Keep only the evidence used by the later checks. Decode every field first, then
+// report errors in the original order (receipts, claims, sagas, indexes, metadata).
+struct SagaAudit {
+    boundary_id: BoundaryId,
+    protocol: BridgeProtocol,
+    strategy: AsyncExecutionStrategy,
+    pre_async_executed: bool,
+    state: SagaState,
+    has_nonce_lease: bool,
+    reserved_receipt_key: Option<B256>,
+    reserve_count: u32,
+    spend: SpendAudit,
+}
+
+#[derive(PartialEq, Eq)]
+enum SpendAudit {
+    None,
+    WithoutApproval,
+    AmountMismatch,
+    Approved,
+}
+
+impl From<&SagaRecord> for SagaAudit {
+    fn from(row: &SagaRecord) -> Self {
+        let amount = row.post_async_spent;
+        let spend = if amount.is_zero() {
+            SpendAudit::None
+        } else if let Some(approval) = row.post_async_approval {
+            if amount != approval.spend_amt || amount > row.verified_delivered_amount {
+                SpendAudit::AmountMismatch
+            } else {
+                SpendAudit::Approved
+            }
+        } else {
+            SpendAudit::WithoutApproval
+        };
+        Self {
+            boundary_id: row.boundary_id,
+            protocol: row.protocol,
+            strategy: row.strategy,
+            pre_async_executed: row.pre_async_executed,
+            state: row.state,
+            has_nonce_lease: row.source_nonce_lease_digest.is_some(),
+            reserved_receipt_key: row.reserved_receipt_key,
+            reserve_count: row.reserve_count,
+            spend,
+        }
+    }
+}
+
+struct ReceiptAudit {
+    owner_saga_id: B256,
+    claimed: bool,
+}
+
 fn audit_saga_row(
-    saga: &SagaRecord,
-    receipts: &BTreeMap<B256, ReceiptReservationRecord>,
-    claimed_receipt_owners: &mut BTreeMap<B256, B256>,
+    saga_id: B256,
+    saga: &SagaAudit,
+    receipts: &mut [(B256, ReceiptAudit)],
 ) -> Result<(), BridgeError> {
     if saga.strategy == AsyncExecutionStrategy::SequentialSourceFirst && saga.pre_async_executed {
         return Err(BridgeError::Storage(format!(
-            "SequentialModeIsolation violated for saga {}",
-            saga.saga_id
+            "SequentialModeIsolation violated for saga {saga_id}"
         )));
     }
-    if saga.state != SagaState::Created && saga.source_nonce_lease_digest.is_none() {
+    if saga.state != SagaState::Created && !saga.has_nonce_lease {
         return Err(BridgeError::Storage(format!(
-            "JournalBeforeBroadcast violated for saga {}",
-            saga.saga_id
+            "JournalBeforeBroadcast violated for saga {saga_id}"
         )));
     }
     if saga.reserve_count > 1 {
         return Err(BridgeError::Storage(format!(
             "AtMostOnceReservation violated: saga {} reserve_count {}",
-            saga.saga_id, saga.reserve_count
+            saga_id, saga.reserve_count
         )));
     }
     if let Some(rk) = saga.reserved_receipt_key {
         if saga.reserve_count != 1 {
             return Err(BridgeError::Storage(format!(
-                "saga {} holds receipt {rk} with reserve_count != 1",
-                saga.saga_id
+                "saga {saga_id} holds receipt {rk} with reserve_count != 1"
             )));
         }
-        let Some(res_rec) = receipts.get(&rk) else {
+        let Some((_, res_rec)) = receipts
+            .binary_search_by_key(&rk, |(k, _)| *k)
+            .ok()
+            .and_then(|i| receipts.get_mut(i))
+        else {
             return Err(BridgeError::Storage(format!(
-                "saga {} references missing receipt_res entry {rk}",
-                saga.saga_id
+                "saga {saga_id} references missing receipt_res entry {rk}"
             )));
         };
-        if res_rec.owner_saga_id != saga.saga_id {
+        if res_rec.owner_saga_id != saga_id {
             return Err(BridgeError::Storage(format!(
                 "cross-saga ownership mismatch on receipt {rk}"
             )));
         }
-        if let Some(prev) = claimed_receipt_owners.insert(rk, saga.saga_id) {
+        if std::mem::replace(&mut res_rec.claimed, true) {
+            let prev = res_rec.owner_saga_id;
             return Err(BridgeError::Storage(format!(
-                "cross-saga duplicate reservation on receipt {rk}: {prev} and {}",
-                saga.saga_id
+                "cross-saga duplicate reservation on receipt {rk}: {prev} and {saga_id}"
             )));
         }
     }
     if saga.state == SagaState::Refunded {
         if saga.protocol == BridgeProtocol::CctpV2 {
             return Err(BridgeError::Storage(format!(
-                "CCTP v2 saga {} illegally in Refunded state",
-                saga.saga_id
+                "CCTP v2 saga {saga_id} illegally in Refunded state"
             )));
         }
-        if saga.reserved_receipt_key.is_some() || !saga.post_async_spent.is_zero() {
+        if saga.reserved_receipt_key.is_some() || saga.spend != SpendAudit::None {
             return Err(BridgeError::Storage(format!(
-                "RefundAndReservationExclusive violated for saga {}",
-                saga.saga_id
+                "RefundAndReservationExclusive violated for saga {saga_id}"
             )));
         }
     }
-    if !saga.post_async_spent.is_zero() {
+    if saga.spend != SpendAudit::None {
         let Some(rk) = saga.reserved_receipt_key else {
             return Err(BridgeError::Storage(format!(
-                "NoUnreservedSpend violated: saga {} spent without receipt",
-                saga.saga_id
+                "NoUnreservedSpend violated: saga {saga_id} spent without receipt"
             )));
         };
-        let Some(appr) = saga.post_async_approval else {
+        if saga.spend == SpendAudit::WithoutApproval {
             return Err(BridgeError::Storage(format!(
-                "AuthorizedBroadcastOnly violated: saga {} spent without approval",
-                saga.saga_id
+                "AuthorizedBroadcastOnly violated: saga {saga_id} spent without approval"
             )));
-        };
-        let spend_mismatch = saga.post_async_spent != appr.spend_amt;
-        let exceeds_delivered = saga.post_async_spent > saga.verified_delivered_amount;
-        if spend_mismatch || exceeds_delivered {
+        }
+        if saga.spend == SpendAudit::AmountMismatch {
             return Err(BridgeError::Storage(format!(
-                "NoUnreservedSpend amount mismatch for saga {} on receipt {rk}",
-                saga.saga_id
+                "NoUnreservedSpend amount mismatch for saga {saga_id} on receipt {rk}"
             )));
         }
     }
@@ -6639,6 +6712,57 @@ mod rollback_drift_tests {
             status_note: None,
             created_at_unix_secs: 1_000,
             updated_at_unix_secs: 1_050,
+        }
+    }
+
+    #[test]
+    fn audit_checks_receipts_before_spend_and_keeps_the_last_row_for_a_repeated_id() {
+        let store = CrossChainSagaStore::open_in_memory().expect("store");
+        let id = B256::repeat_byte(0x51);
+        let key = B256::repeat_byte(0x72);
+        let mut saga = build_saga_record(id, BoundaryId(1), SagaState::Settled, Some(key));
+        let mut receipt = ReceiptReservationRecord {
+            receipt_key: key,
+            owner_saga_id: id,
+            claim_count: 2,
+            protocol: saga.protocol,
+            dst_block_hash: B256::repeat_byte(0x55),
+            dst_block_number: 64_000_000,
+            verified_delivered_amount: saga.verified_delivered_amount,
+            reserved_at_unix_secs: 1_050,
+        };
+        let txn = store.db.begin_write().expect("write");
+        {
+            let mut sagas = txn.open_table(BRIDGE_SAGAS_TABLE).expect("sagas");
+            let first = serde_json::to_vec(&saga).expect("first");
+            let _ = sagas.insert(&id.0, first.as_slice()).expect("first row");
+            saga.post_async_spent = U256::from(9);
+            saga.post_async_approval = Some(PostAsyncApprovalRecord {
+                version: 1,
+                exec_id: ExecutionId(B256::repeat_byte(0x66)),
+                spend_amt: U256::from(8),
+                expires_at_unix_secs: 1_900,
+                approved_at_unix_secs: 1_100,
+            });
+            let last = serde_json::to_vec(&saga).expect("last");
+            let _ = sagas
+                .insert(&[0x99; 32], last.as_slice())
+                .expect("repeated id");
+        }
+        txn.commit().expect("commit sagas");
+        for expected in ["AtMostOnceReservation", "NoUnreservedSpend amount mismatch"] {
+            let txn = store.db.begin_write().expect("write receipt");
+            {
+                let mut table = txn.open_table(RECEIPT_RES_TABLE).expect("receipts");
+                let bytes = serde_json::to_vec(&receipt).expect("receipt");
+                let _ = table.insert(&key.0, bytes.as_slice()).expect("insert");
+            }
+            txn.commit().expect("commit receipt");
+            let error = store
+                .verify_store_invariants()
+                .expect_err("invalid history");
+            assert!(error.to_string().contains(expected), "{error}");
+            receipt.claim_count = 1;
         }
     }
 

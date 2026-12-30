@@ -126,8 +126,14 @@ impl ProviderLibrary {
     /// the resulting library digest is completely invariant to input module declaration order.
     #[must_use]
     pub fn from_modules(modules: Vec<(String, CompiledProvider)>) -> Self {
+        Self::from_modules_with_aliases(modules, BTreeMap::new())
+    }
+
+    pub(crate) fn from_modules_with_aliases(
+        modules: Vec<(String, CompiledProvider)>,
+        mut alias_to_source: BTreeMap<String, String>,
+    ) -> Self {
         let mut providers_by_source: BTreeMap<String, CompiledProvider> = BTreeMap::new();
-        let mut alias_to_source: BTreeMap<String, String> = BTreeMap::new();
 
         for (alias, provider) in modules {
             let source_key = String::from(provider.source.as_str());
