@@ -2966,6 +2966,13 @@ fn forget_op(name: &str) -> StateOp {
     }
 }
 
+fn unmanage_op(name: &str) -> StateOp {
+    StateOp::Unmanage {
+        resource: position(name),
+        ends_at: None,
+    }
+}
+
 #[test]
 fn state_store_forget_batch_removes_bindings_and_unsettled_sources_on_pinned_chains() {
     let fixture = Fixture::new();
@@ -3072,10 +3079,7 @@ fn state_store_forget_batch_reports_the_first_blocked_op_and_rolls_back() {
     let mixed = [
         forget_op("old"),
         forget_op("spare"),
-        StateOp::Unmanage {
-            resource: position("spare"),
-            ends_at: None,
-        },
+        unmanage_op("spare"),
         forget_op("left"),
         forget_op("right"),
     ];
@@ -3089,6 +3093,111 @@ fn state_store_forget_batch_reports_the_first_blocked_op_and_rolls_back() {
     assert_eq!(snapshot(&reopened), before);
     assert_eq!(reopened.unsettled_sources().expect("sources"), sources);
     reopened.verify_invariants().expect("no partial writes");
+}
+
+#[test]
+fn state_store_mixed_binding_edits_only_block_removals_and_preserve_order() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    for name in ["first", "old", "live", "gone", "last"] {
+        let origin = BindingOrigin::Imported { block: PLAN_BLOCK };
+        store
+            .import_binding(&binding(name, HOLDER, origin, settled_at(PLAN_BLOCK)))
+            .expect("imported");
+    }
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let kind = PendingKind::Update {
+        resource: position("live"),
+    };
+    let update = pending(&run, 0, kind, written(run.run, 0));
+    store.write_pending(&update).expect("pending update");
+    let before = snapshot(&store);
+    let sources = store.unsettled_sources().expect("sources");
+    let edits = [
+        unmanage_op("first"),
+        forget_op("old"),
+        unmanage_op("live"),
+        forget_op("gone"),
+        unmanage_op("last"),
+        forget_op("live"),
+    ];
+    assert!(matches!(
+        store.apply_state_ops(run.run, &edits, &BTreeMap::new()),
+        Err(StateError::BindingInFlight { executable, address, .. })
+            if executable == update.executable && address == position("live").to_string()
+    ));
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(store.unsettled_sources().expect("rollback"), sources);
+    let (_, prefix) = edits.split_last().expect("blocked removal");
+    store
+        .apply_state_ops(run.run, prefix, &BTreeMap::new())
+        .expect("unmanaging the in-flight position is allowed");
+    drop(store);
+
+    let reopened = fixture.open();
+    let after = snapshot(&reopened);
+    assert_eq!(after.pending, [update]);
+    assert_eq!(after.bindings.len(), 3);
+    for name in ["first", "live", "last"] {
+        assert_eq!(
+            after
+                .bindings
+                .get(&position(name))
+                .map(|row| row.management),
+            Some(Management::Unmanaged)
+        );
+    }
+    reopened.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn state_store_mixed_binding_edits_refuse_corruption_in_operation_order() {
+    const RAW_PENDING: TableDefinition<'_, &[u8; 32], &[u8]> = TableDefinition::new("pending");
+    let (fixture, store, run) = state_ops_store();
+    let record = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    store.write_pending(&record).expect("pending approval");
+    drop(store);
+    {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("write");
+        let key = binding_key(Chain::Base, HOLDER, &position("old"));
+        txn.open_table(RAW_BINDINGS)
+            .expect("bindings")
+            .insert(key.as_slice(), b"broken".as_slice())
+            .expect("damage binding");
+        txn.open_table(RAW_PENDING)
+            .expect("pending")
+            .insert(&pending_key(&record.executable), b"broken".as_slice())
+            .expect("damage pending row");
+        txn.commit().expect("commit");
+    }
+
+    let store = fixture.open();
+    let mut ops = [
+        unmanage_op("old"),
+        forget_op("vault"),
+        unmanage_op("vault"),
+        forget_op("old"),
+    ];
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &BTreeMap::new()),
+        Err(StateError::Corrupt {
+            table: Table::Bindings,
+            ..
+        })
+    ));
+    ops.swap(0, 1);
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &BTreeMap::new()),
+        Err(StateError::Corrupt {
+            table: Table::Pending,
+            ..
+        })
+    ));
+    store
+        .apply_state_ops(run.run, &[unmanage_op("vault")], &BTreeMap::new())
+        .expect("Unmanage alone never needs the pending table");
 }
 
 #[test]
