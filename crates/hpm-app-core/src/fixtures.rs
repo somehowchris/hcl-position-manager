@@ -1598,28 +1598,43 @@ pub(crate) fn project_history_slice(
     snapshot_pin_label: &str,
     selected_point_index: Option<usize>,
     raw_points: &[RawHistoryPoint],
+    mut points: Vec<HistoryPointView>,
     locale: Locale,
     privacy: PrivacyMode,
 ) -> HistorySlice {
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
-    let points = raw_points
-        .iter()
-        .map(|pt| HistoryPointView {
-            timestamp_unix_ms: pt.timestamp_unix_ms,
-            date_label: String::from(pt.date_label.as_str()),
-            mark_raw: pt.mark_raw,
-            realizable_raw: pt.realizable_raw,
-            mark_display: pt.mark_raw.map_or_else(
-                || String::from("Unpriced"),
-                |v| format_amount_display_i128(v, spec),
-            ),
-            realizable_display: pt.realizable_raw.map_or_else(
-                || String::from("Unpriced"),
-                |v| format_amount_display_i128(v, spec),
-            ),
-            exit_gap_bps: pt.exit_gap_bps,
-        })
-        .collect();
+    let project = |pt: &RawHistoryPoint| HistoryPointView {
+        timestamp_unix_ms: pt.timestamp_unix_ms,
+        date_label: String::from(pt.date_label.as_str()),
+        mark_raw: pt.mark_raw,
+        realizable_raw: pt.realizable_raw,
+        mark_display: pt.mark_raw.map_or_else(
+            || String::from("Unpriced"),
+            |v| format_amount_display_i128(v, spec),
+        ),
+        realizable_display: pt.realizable_raw.map_or_else(
+            || String::from("Unpriced"),
+            |v| format_amount_display_i128(v, spec),
+        ),
+        exit_gap_bps: pt.exit_gap_bps,
+    };
+    if points.len() == raw_points.len() {
+        // A moving window can shift timestamps without changing daily valuations.
+        // Only the raw amounts determine their displays under the same preferences.
+        for (view, raw) in points.iter_mut().zip(raw_points) {
+            if view.mark_raw == raw.mark_raw
+                && view.realizable_raw == raw.realizable_raw
+                && view.date_label == raw.date_label
+            {
+                view.timestamp_unix_ms = raw.timestamp_unix_ms;
+                view.exit_gap_bps = raw.exit_gap_bps;
+            } else {
+                *view = project(raw);
+            }
+        }
+    } else {
+        points = raw_points.iter().map(project).collect();
+    }
 
     let total = u32::try_from(raw_points.len()).unwrap_or(0);
     let has_completed = completed_address.is_some() && total > 0;
@@ -2049,6 +2064,7 @@ pub(crate) fn build_demo_bundle(
         "base#54218400",
         None,
         &raw_history,
+        Vec::new(),
         locale,
         privacy,
     );
