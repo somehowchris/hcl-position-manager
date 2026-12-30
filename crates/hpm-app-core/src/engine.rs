@@ -3043,7 +3043,45 @@ impl AppCore {
             privacy,
         );
         let transit = self.saga_counters.transit_totals();
-        self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
+        // Live partitions match a fresh projection (including tied keys) until a
+        // filter edit. In redacted mode no amount needs a row-to-source lookup.
+        if self.live_fleet_projected && privacy == PrivacyMode::Redacted {
+            let projection = FleetProjection::Reuse(
+                std::mem::take(&mut self.snapshot.fleet.rows),
+                std::mem::take(&mut self.hidden_fleet_rows),
+            );
+            self.reproject_fleet(transit, projection);
+            // Each total uses the same format spec as its column, including the
+            // explicit sign on deltas. Redacted displays are independent of value.
+            let fleet = &mut self.snapshot.fleet;
+            let redact = |display: &mut String, mask: &str| {
+                display.clear();
+                display.reserve_exact(mask.len());
+                display.push_str(mask);
+            };
+            for row in fleet.rows.iter_mut().chain(&mut self.hidden_fleet_rows) {
+                if row.firn_mark.locale != locale
+                    && let Some(hf) = row.health_factor_bps
+                {
+                    row.health_factor_display = crate::format::format_health_factor_bps(hf, locale);
+                }
+                redact(&mut row.firn_mark.display, &fleet.total_firn_mark.display);
+                redact(
+                    &mut row.ice_realizable.display,
+                    &fleet.total_ice_realizable.display,
+                );
+                redact(&mut row.delta_24h_display, &fleet.delta_24h_display);
+                row.firn_mark.locale = locale;
+                row.ice_realizable.locale = locale;
+                row.firn_mark.privacy = privacy;
+                row.ice_realizable.privacy = privacy;
+            }
+        } else {
+            // Release the old views before allocating the replacement partitions.
+            self.snapshot.fleet.rows = Vec::new();
+            self.hidden_fleet_rows = Vec::new();
+            self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
+        }
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
@@ -5029,6 +5067,10 @@ mod fleet_filter_tests {
     use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
 
     fn hydrate(last_label: &str) -> AppCommand {
+        AppCommand::HydrateLiveSnapshot(Box::new(fleet_payload(last_label)))
+    }
+
+    fn fleet_payload(last_label: &str) -> LiveSnapshotPayload {
         // Identical IDs and sort keys, with distinct amounts to expose any reordering.
         let fleet_rows = ["WETH", "WBTC", "WET", "WETH", "Éther", "éther", last_label]
             .into_iter()
@@ -5048,7 +5090,7 @@ mod fleet_filter_tests {
                 tone: StatusTone::Lagoon,
             })
             .collect();
-        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+        LiveSnapshotPayload {
             server_now_unix_ms: 1_760_000_000_000,
             chain_id: 8453,
             chain_label: String::from("Base"),
@@ -5056,7 +5098,7 @@ mod fleet_filter_tests {
             block_hash: format!("0x{:064x}", 1000),
             fleet_rows,
             sagas: Vec::new(),
-        }))
+        }
     }
 
     fn filter(query: &str, chain: Option<&str>, sort_by: FleetSortBy) -> AppCommand {
@@ -5082,6 +5124,70 @@ mod fleet_filter_tests {
                 expected,
                 "dispatch at {step}"
             );
+            assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
+            assert_eq!(
+                core.hidden_fleet_rows, reference.hidden_fleet_rows,
+                "hidden at {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_redaction_matches_full_projection_across_locale_and_filter_changes() {
+        let mut payload = fleet_payload("USDC");
+        for row in &mut payload.fleet_rows {
+            row.health_factor_bps = match row.label.as_str() {
+                "WETH" => Some(10_000_000),
+                "WET" => Some(9_999_999),
+                "WBTC" => Some(u32::MAX),
+                _ => None,
+            };
+            row.delta_24h_raw = if row.chain == "base" {
+                -1_200_000
+            } else {
+                500_000
+            };
+        }
+
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        // Filter before hydration so both partitions are eligible for reuse.
+        for command in [
+            filter("wet", None, RealizableDesc),
+            AppCommand::HydrateLiveSnapshot(Box::new(payload)),
+            AppCommand::ToggleFleetPin {
+                position_id: String::from("shared"),
+            },
+        ] {
+            reference.dispatch(command.clone());
+            core.dispatch(command);
+        }
+        assert!(core.live_fleet_projected, "live partitions ready for reuse");
+        assert_eq!(core.snapshot.fleet.rows.len(), 3);
+        assert_eq!(core.hidden_fleet_rows.len(), 4);
+        // Force display changes on the reference to rebuild both partitions from raw rows.
+        reference.live_fleet_projected = false;
+        for (step, command) in [
+            AppCommand::TogglePrivacyMode,
+            AppCommand::SetLocale {
+                locale: Locale::DeCh,
+            },
+            AppCommand::SetLocale {
+                locale: Locale::Pseudo,
+            },
+            AppCommand::TogglePrivacyMode,
+            AppCommand::TogglePrivacyMode,
+            filter("", None, RealizableDesc),
+            AppCommand::SetLocale {
+                locale: Locale::DeCh,
+            },
+            AppCommand::TogglePrivacyMode,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = reference.dispatch(command.clone());
+            assert_eq!(core.dispatch(command), expected, "dispatch at {step}");
             assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
             assert_eq!(
                 core.hidden_fleet_rows, reference.hidden_fleet_rows,
