@@ -1833,6 +1833,15 @@ async fn resolve_checkpoint_schedule_with_cache(
     }
 
     if !cached_to_verify.is_empty() {
+        if cached_to_verify.len() > 2 * HISTORY_RPC_CONCURRENCY
+            && client.is_json_rpc_batch_supported(chain)
+        {
+            if verify_schedule_anchors(client, store, chain, &cached_to_verify, run_cache).await? {
+                cached_to_verify.clear();
+            } else {
+                any_cold_target = true;
+            }
+        }
         let verify_outcomes = run_bounded_indexed(
             HISTORY_RPC_CONCURRENCY,
             cached_to_verify.into_values().map(|hdr| {
@@ -3390,6 +3399,57 @@ async fn run_optional_shared_discovery_probes(
     Ok(Some(res))
 }
 
+/// Live-check the sorted timestamp anchors and their proving successors. No
+/// member enters the run cache until every response passes the batch barrier.
+async fn verify_schedule_anchors(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    cached: &BTreeMap<u64, SnapshotHeader>,
+    run_cache: &RunHeaderCache,
+) -> Result<bool, IndexerError> {
+    let headers: Vec<_> = cached.values().copied().collect();
+    match client.verify_headers_canonical(&headers).await {
+        Ok(()) => {
+            for header in headers {
+                insert_verified_anchor(store, chain, header, run_cache)?;
+            }
+            Ok(true)
+        }
+        Err(err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. })) => {
+            // Preserve the invalidation even if the provider changes branch again
+            // during recovery. Recheck the original candidates individually, since
+            // other cached anchors can still be good on the new canonical branch.
+            run_cache.clear();
+            let failed = headers.iter().find(|h| match &err {
+                RpcError::ReorgDetected { expected, .. } => h.block_hash == *expected,
+                RpcError::BlockNotFound { selector, .. } => {
+                    selector == &format!("{:?}", BlockNumberOrTag::Number(h.block_number))
+                }
+                _ => false,
+            });
+            if let Some(header) = failed.or_else(|| headers.first()) {
+                store.invalidate_history_caches_from_block(chain, header.block_number)?;
+            }
+            Ok(false)
+        }
+        Err(err) => Err(IndexerError::Rpc(err)),
+    }
+}
+
+fn insert_verified_anchor(
+    store: &IndexerStore,
+    chain: Chain,
+    header: SnapshotHeader,
+    run_cache: &RunHeaderCache,
+) -> Result<(), IndexerError> {
+    if let Err(err) = run_cache.insert_checked(header, CacheOrigin::RedbCache) {
+        store.invalidate_history_caches_from_block(chain, header.block_number.saturating_sub(1))?;
+        return Err(IndexerError::Rpc(err));
+    }
+    Ok(())
+}
+
 async fn verify_cached_header_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3402,13 +3462,7 @@ async fn verify_cached_header_with_cache(
     }
     match client.verify_header_canonical(&header).await {
         Ok(()) => {
-            if let Err(reorg_err) = run_cache.insert_checked(header, CacheOrigin::RedbCache) {
-                store.invalidate_history_caches_from_block(
-                    chain,
-                    header.block_number.saturating_sub(1),
-                )?;
-                return Err(IndexerError::Rpc(reorg_err));
-            }
+            insert_verified_anchor(store, chain, header, &run_cache)?;
             Ok((true, 1))
         }
         Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
@@ -5515,6 +5569,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
+        let live_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batches = Arc::clone(&live_batches);
 
         let srv = thread::spawn(move || {
             let block_json = |num: u64| -> serde_json::Value {
@@ -5609,6 +5665,13 @@ mod tests {
                 let body = &buf[he..];
                 let req_v: serde_json::Value =
                     serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                if req_v.is_array()
+                    && String::from_utf8_lossy(&buf[..he])
+                        .to_ascii_lowercase()
+                        .contains("x-erpc-skip-cache-read: true")
+                {
+                    batches.fetch_add(1, Ordering::SeqCst);
+                }
                 let resp_v = match req_v {
                     serde_json::Value::Array(items) => {
                         serde_json::Value::Array(items.iter().map(handle_one).collect())
@@ -5705,6 +5768,62 @@ mod tests {
             mem_warm.iter().all(|r| r.origin == CacheOrigin::RedbCache),
             "warm batched schedule must hit redb cache for every checkpoint: {mem_warm:?}"
         );
+
+        // Request twenty cached anchor/successor pairs. Short schedules above
+        // keep the original single reads. Larger ones must still bypass eRPC's cache.
+        assert_eq!(live_batches.load(Ordering::SeqCst), 0);
+        let store = IndexerStore::open_in_memory().unwrap();
+        let longer = from_ts + 19 * 120;
+        let resolve = || {
+            resolve_checkpoint_schedule(
+                &erpc,
+                &store,
+                Chain::Base,
+                from_ts,
+                longer,
+                &cadence,
+                95,
+                295,
+            )
+        };
+        let expected = resolve().await.unwrap();
+        let warm = resolve().await.unwrap();
+        assert!(live_batches.load(Ordering::SeqCst) > 0);
+        assert_eq!(warm.len(), 20);
+        assert!(
+            warm.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.header.to_block_ref() == b.header.to_block_ref()
+                    && a.header.state_root == b.header.state_root
+                    && a.origin == CacheOrigin::RedbCache
+                    && a.rpc_calls_used == 0)
+        );
+
+        // A stale header with the same hash must still invalidate the suffix.
+        let target = warm[17];
+        let stale = SnapshotHeader {
+            state_root: B256::ZERO,
+            ..target.header
+        };
+        store
+            .cache_ts_resolution(Chain::Base, target.target_unix_secs, &stale)
+            .unwrap();
+        let recovered = resolve().await.unwrap();
+        assert_eq!(recovered.len(), warm.len());
+        assert!(
+            recovered
+                .iter()
+                .zip(&warm)
+                .all(|(a, b)| a.header.to_block_ref() == b.header.to_block_ref()
+                    && a.header.state_root == b.header.state_root)
+        );
+        assert_eq!(recovered[17].origin, CacheOrigin::RpcArchive);
+        let saved = store
+            .get_cached_ts_resolution(Chain::Base, target.target_unix_secs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.state_root, target.header.state_root);
+        assert_eq!(saved.to_block_ref(), target.header.to_block_ref());
 
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
