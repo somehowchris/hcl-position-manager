@@ -6399,41 +6399,53 @@ impl StagedSnapshot {
             .unwrap_or_else(|| Path::new("."));
         // Hard-link `tmp_latest` directly from the writer's unique `tmp_versioned` inode before
         //    renaming both into place so both paths publish the exact same writer-owned inode.
-        let linked = fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok();
+        let link = fs::hard_link(&self.tmp_versioned, &self.tmp_latest);
+        let linked = link.is_ok();
+        // A crash can leave just the link name behind. Try one more exclusive
+        // link before streaming another archive under the publication lock.
+        let retried = link.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) && {
+            self.tmp_latest.add_extension("retry");
+            fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
+        };
         if let Err(err) = fs::rename(&self.tmp_versioned, versioned_path) {
-            if linked {
+            if linked || retried {
                 let _ = fs::remove_file(&self.tmp_latest);
             }
             return Err(IndexerError::Io(err));
         }
         self.renamed = true;
-        if linked {
-            if let Err(err) = fs::rename(&self.tmp_latest, latest_path) {
-                let _ = fs::remove_file(&self.tmp_latest);
-                return Err(IndexerError::Io(err));
-            }
-            // Defensive cleanup in the degenerate POSIX case where both names already referenced the
-            // same inode (in which case `rename` is a no-op and leaves `tmp_latest` behind).
+        if linked || retried {
+            // Preserve the fallback's sync order and I/O errors on a collision.
+            let result = if retried {
+                sync_directory(parent).and_then(|()| {
+                    fs::rename(&self.tmp_latest, latest_path)
+                        .map_err(|err| IndexerError::PoolState(PoolStateError::Io(err)))
+                })
+            } else {
+                fs::rename(&self.tmp_latest, latest_path).map_err(IndexerError::Io)
+            };
+            // Also clean up if both names referenced one inode and rename was a no-op.
             let _ = fs::remove_file(&self.tmp_latest);
+            result?;
+            if linked {
+                return sync_directory(parent);
+            }
+        } else {
             sync_directory(parent)?;
-            return Ok(());
+            // Hard links are unavailable or both temporary link names are taken.
+            let mut latest = Self::write(
+                versioned_path,
+                latest_path,
+                snapshot,
+                std::sync::Weak::clone(&self.generation),
+            )
+            .map_err(|error| match error {
+                IndexerError::Io(io) => IndexerError::PoolState(PoolStateError::Io(io)),
+                other => other,
+            })?;
+            fs::rename(&latest.tmp_versioned, latest_path).map_err(PoolStateError::Io)?;
+            latest.renamed = true;
         }
-        sync_directory(parent)?;
-        // Hard links are unavailable or the temporary link name is taken.
-        // Stage a second inode with the same bounded writer. Keep the
-        // fallback's I/O errors and directory sync after the latest rename.
-        let mut latest = Self::write(
-            versioned_path,
-            latest_path,
-            snapshot,
-            std::sync::Weak::clone(&self.generation),
-        )
-        .map_err(|error| match error {
-            IndexerError::Io(io) => IndexerError::PoolState(PoolStateError::Io(io)),
-            other => other,
-        })?;
-        fs::rename(&latest.tmp_versioned, latest_path).map_err(PoolStateError::Io)?;
-        latest.renamed = true;
         fs::File::open(parent)
             .and_then(|dir| dir.sync_all())
             .map_err(PoolStateError::Io)?;
@@ -7502,21 +7514,7 @@ mod cursor_tests {
         let (active, path) = store.publish_snapshot(Chain::Base, snapshot).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), expected.as_slice());
 
-        // A foreign file occupying the temporary link name forces the fallback.
-        let chain = Chain::Base;
-        let (versioned, latest, staged) = store.prepare_snapshot_write(chain, &active).unwrap();
-        let foreign = staged.tmp_latest.clone();
-        std::fs::write(&foreign, b"unrelated").unwrap();
-        {
-            let lock = store.chain_publish_lock(chain);
-            let _guard = lock.lock();
-            store
-                .replace_snapshot_files(chain, &active, &versioned, &latest, staged)
-                .unwrap();
-        }
-        assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
-        assert_eq!(std::fs::read(versioned).unwrap(), expected.as_slice());
-        assert_eq!(std::fs::read(latest).unwrap(), expected.as_slice());
+        check_occupied_links(&store, &active, expected.as_slice());
         drop(store);
         let store = IndexerStore::open(dir.path()).unwrap();
         let reopened = store.active_snapshot(Chain::Base).unwrap();
@@ -7524,6 +7522,48 @@ mod cursor_tests {
             reopened.to_rkyv_bytes().unwrap().as_slice(),
             expected.as_slice()
         );
+    }
+
+    fn check_occupied_links(
+        store: &IndexerStore,
+        active: &hpm_pool_state::PoolSnapshot,
+        expected: &[u8],
+    ) {
+        // A single occupied link still permits sharing the staged inode.
+        // Blocking the retry as well must exercise the streamed fallback.
+        let chain = Chain::Base;
+        for block_retry in [false, true] {
+            let (versioned, latest, staged) = store.prepare_snapshot_write(chain, active).unwrap();
+            let foreign = staged.tmp_latest.clone();
+            let retry = foreign.with_added_extension("retry");
+            std::fs::write(&foreign, b"unrelated").unwrap();
+            if block_retry {
+                std::fs::write(&retry, b"also unrelated").unwrap();
+            }
+            let lock = store.chain_publish_lock(chain);
+            let guard = lock.lock();
+            store
+                .replace_snapshot_files(chain, active, &versioned, &latest, staged)
+                .unwrap();
+            drop(guard);
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
+            if block_retry {
+                assert_eq!(std::fs::read(&retry).unwrap(), b"also unrelated");
+            } else {
+                assert!(!retry.exists());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let versioned_inode = versioned.metadata().unwrap().ino();
+                assert_eq!(
+                    versioned_inode == latest.metadata().unwrap().ino(),
+                    !block_retry
+                );
+            }
+            assert_eq!(std::fs::read(versioned).unwrap(), expected);
+            assert_eq!(std::fs::read(latest).unwrap(), expected);
+        }
     }
 
     #[test]
