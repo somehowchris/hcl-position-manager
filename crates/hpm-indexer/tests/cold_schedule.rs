@@ -69,6 +69,8 @@ enum Fault {
     BadSuffix,
     DroppedRejection,
     LargeMember,
+    Pause,
+    BadHash,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,8 @@ struct Trace {
     fifth_post: Vec<u64>,
     max_bytes: usize,
     max_after_jump: usize,
+    paused: Arc<tokio::sync::Notify>,
+    closed: Arc<tokio::sync::Notify>,
 }
 
 fn height(request: &Value) -> u64 {
@@ -158,6 +162,10 @@ impl Archive {
                     if self.fault == Fault::ReorgOnRetry {
                         replies[7]["result"] = Value::Null;
                     }
+                }
+                Fault::BadHash => {
+                    replies[4]["result"]["transactions"] = json!(vec![hash(1); 16_385]);
+                    replies[4]["result"]["transactions"][16_384] = json!("0x00");
                 }
                 Fault::LargeMember => {
                     replies[4]["result"]["providerMeta"] = json!("x".repeat(8 * 1024 * 1024));
@@ -227,7 +235,24 @@ impl Archive {
         stream: &mut TcpStream,
         post: usize,
         response: &str,
+        posts: &Mutex<Trace>,
     ) -> std::io::Result<()> {
+        if self.fault == Fault::Pause && post == 5 {
+            // Stop after a complete 64 KiB window and part of the next member.
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&response.as_bytes()[..96 * 1024]).await?;
+            posts.lock().paused.notify_one();
+            assert!(
+                stream.read_u8().await.is_err(),
+                "cancelled body must close the socket"
+            );
+            posts.lock().closed.notify_one();
+            return Ok(());
+        }
         if self.delivery == Delivery::Reversed {
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
@@ -338,7 +363,7 @@ impl Archive {
                 }
             }
             if self
-                .write_response(reader.get_mut(), post, &response)
+                .write_response(reader.get_mut(), post, &response, &posts)
                 .await
                 .is_err()
             {
@@ -668,6 +693,7 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
         (Fault::NullThenReorg, Delivery::ChunkedForward),
         (Fault::ReorgThenThrottle, Delivery::ChunkedReversed),
         (Fault::BadSuffix, Delivery::ChunkedReversed),
+        (Fault::BadHash, Delivery::ChunkedForward),
         (Fault::DroppedRejection, Delivery::ChunkedForward),
         (Fault::ReorgOnRetry, Delivery::Reversed),
         (Fault::Outage, Delivery::Reversed),
@@ -690,7 +716,9 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
             .await
             .expect_err("late failure");
         let expected = match fault {
-            Fault::Outage => matches!(error, IndexerError::Rpc(RpcError::RpcCallFailed { .. })),
+            Fault::Outage | Fault::BadHash => {
+                matches!(error, IndexerError::Rpc(RpcError::RpcCallFailed { .. }))
+            }
             Fault::NullThenReorg | Fault::BadSuffix | Fault::DroppedRejection => {
                 matches!(error, IndexerError::Rpc(RpcError::BlockNotFound { .. }))
             }
@@ -769,6 +797,85 @@ async fn late_recovery_only_reissues_the_failed_heights() {
             247
         );
     }
+}
+
+#[tokio::test]
+async fn nonlinear_clocks_keep_the_search_result_and_charge_every_probe() {
+    let clocks: [fn(u64) -> u64; 3] = [
+        |n| uneven(n) + (n - LOW) / 4_013 * 7,
+        |n| uneven(n) + n.saturating_sub(LOW + 320_000) / 8,
+        |n| uneven(n) + 40_000 * u64::from(n >= LOW + 950_000),
+    ];
+    for timestamp in clocks {
+        for count in [64_u64, 512] {
+            let archive = Archive {
+                timestamp,
+                ..Archive::default()
+            };
+            let (client, log) = archive.start().await;
+            let store = IndexerStore::open_in_memory().unwrap();
+            let times: Vec<_> = (0..count)
+                .map(|i| timestamp(LOW) + (timestamp(HIGH) - timestamp(LOW)) * i / (count - 1))
+                .collect();
+            let schedule = resolve(&client, &store, &times).await.unwrap();
+            check_schedule(archive, &store, &times, &schedule);
+            let log = log.lock();
+            let projected = log.sizes.iter().filter(|&&n| n > 1).sum::<usize>();
+            assert!(projected <= times.len() * 4);
+            assert!(log.sizes.iter().all(|&n| n <= 16));
+            let attempts = log.sizes.iter().sum::<usize>();
+            assert_eq!(
+                attempts,
+                2 + schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_a_fragmented_member_discards_staged_writes_and_releases_reader() {
+    let archive = Archive {
+        fault: Fault::Pause,
+        transactions: 128,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times = targets();
+    let timeout = Duration::from_secs(10);
+    let paused = Arc::clone(&log.lock().paused);
+    let closed = Arc::clone(&log.lock().closed);
+    let reached_pause = tokio::time::timeout(timeout, async {
+        tokio::select! {
+            _ = resolve(&client, &store, &times) => false,
+            () = paused.notified() => true,
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reached_pause);
+    tokio::time::timeout(timeout, closed.notified())
+        .await
+        .unwrap();
+    {
+        let trace = log.lock();
+        assert_eq!(trace.sizes, [1, 1, 4, 8, 16]);
+        for &block in trace.requests.keys() {
+            assert!(
+                store
+                    .get_cached_block_header(CHAIN, block)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    for &ts in &times {
+        assert!(store.get_cached_ts_resolution(CHAIN, ts).unwrap().is_none());
+    }
+    assert!(client.is_json_rpc_batch_supported(CHAIN));
+    let schedule = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &schedule);
+    assert_eq!(&log.lock().sizes[5..10], &[1, 1, 4, 8, 16]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

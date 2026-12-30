@@ -24,6 +24,36 @@ const PROBES_PER_POST: usize = 16;
 const HASHES_PER_POST: usize = 32_768;
 const INITIAL_WINDOW: usize = 64 * 1024;
 
+// Large hash lists would otherwise be buffered by Alloy's untagged
+// BlockTransactions and then collected into a second, unused vector.
+#[derive(serde::Deserialize)]
+struct HashBlock {
+    #[serde(deserialize_with = "count_hashes")]
+    transactions: usize,
+    #[serde(flatten)]
+    block: Block,
+}
+
+fn count_hashes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    struct Count;
+    impl<'de> serde::de::Visitor<'de> for Count {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an array of transaction hashes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while seq.next_element::<alloy_primitives::B256>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    de.deserialize_seq(Count)
+}
+
 type ProbeRequest = Request<(BlockNumberOrTag, bool)>;
 type Outcome = Result<(SnapshotHeader, usize), ProbeFailure>;
 
@@ -268,6 +298,16 @@ impl HeaderProbes<'_> {
     fn decode(&self, block: BlockNumberOrTag, reply: BorrowedResponse<'_>) -> Outcome {
         let payload = match reply.payload {
             ResponsePayload::Success(raw) => {
+                // Keep Alloy's full decoder for small blocks, full transactions,
+                // unexpected shapes and all failure diagnostics.
+                if raw.get().len() >= INITIAL_WINDOW
+                    && let Ok(hash_block) = serde_json::from_str::<HashBlock>(raw.get())
+                {
+                    return Ok((
+                        snapshot_header(self.chain, &hash_block.block.header),
+                        hash_block.transactions,
+                    ));
+                }
                 return match serde_json::from_str::<Option<Block>>(raw.get()) {
                     Ok(Some(blk)) => Ok((
                         snapshot_header(self.chain, &blk.header),
