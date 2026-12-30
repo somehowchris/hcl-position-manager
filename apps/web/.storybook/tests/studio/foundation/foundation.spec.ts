@@ -1,9 +1,12 @@
-import { expect, test, type Page } from "@playwright/test";
-import { STUDIO_NOW } from "../../../../stories/studio/shared/studioFixtures";
+import { expect, type Page } from "@playwright/test";
 import {
-  assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports, withManualAddonA11y,
+  assertTabularAlignment, shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
+import {
+  assertFastOverflowAndClipping, assertFastOverflowAndGlow, assertFastZeroExternalTraffic,
+  openFastStudioStory, runFastStudioAudit, runFastStudioMatrixSweep, setFastTouchEmulation,
+  studioFixedTest as test,
+} from "../shared/fastAudit";
 
 const families = [
   "Typography", "BrandArt", "Surfaces", "Actions", "Selection", "Status", "Navigation",
@@ -14,31 +17,35 @@ const options = ["A", "B", "C"] as const;
 type Option = typeof options[number];
 const captures = "/tmp/studio-screenshots-r2/w1-foundation";
 
-test.beforeEach(async ({ page }) => {
-  await isolateStudio(page);
-  await page.clock.setFixedTime(new Date(STUDIO_NOW));
-});
-
-test.afterEach(async ({ page }) => {
-  await assertZeroExternalTraffic(page);
-});
+const MATRIX_MODES: ReadonlyArray<{
+  readonly scheme: "light" | "dark";
+  readonly contrast: "standard" | "more";
+  readonly cvd: "off" | "plus";
+}> = [
+  { scheme: "light", contrast: "standard", cvd: "off" },
+  { scheme: "light", contrast: "standard", cvd: "plus" },
+  { scheme: "light", contrast: "more", cvd: "off" },
+  { scheme: "light", contrast: "more", cvd: "plus" },
+  { scheme: "dark", contrast: "standard", cvd: "off" },
+  { scheme: "dark", contrast: "standard", cvd: "plus" },
+  { scheme: "dark", contrast: "more", cvd: "off" },
+  { scheme: "dark", contrast: "more", cvd: "plus" },
+];
+const MATRIX_MODES_REVERSED = [...MATRIX_MODES].reverse();
 
 async function visit(page: Page, family: Family, variant: Option | "Compare", globals = "", reuseStory = false) {
   const story = variant === "Compare" ? "compare" : "option-" + variant.toLowerCase();
   const storyId = `studio-foundation-${family.toLowerCase()}--${story}`;
-  if (reuseStory && variant !== "Compare") {
-    await openStudioStory(page, storyId, globals);
-  } else {
-    await page.goto(`/iframe.html?id=${storyId}&viewMode=story&globals=${withManualAddonA11y(globals)}`);
-  }
+  await openFastStudioStory(page, storyId, globals, { forceFresh: !reuseStory });
   if (variant === "Compare") {
     const frames = page.locator(".studio-frames iframe");
     await expect(frames).toHaveCount(3);
-    for (let i = 0; i < 3; i++) await expect(frames.nth(i).contentFrame().locator(".fd")).toBeVisible();
+    await Promise.all(
+      page.frames().slice(1).map((frame) => expect(frame.locator(".fd")).toBeVisible()),
+    );
   } else {
     await expect(page.locator(".fd")).toBeVisible();
   }
-  await Promise.all(page.frames().map((frame) => frame.evaluate(async () => { await document.fonts.ready; })));
 }
 
 async function audit(page: Page, file: string) {
@@ -48,21 +55,27 @@ async function audit(page: Page, file: string) {
       path: `${captures}/${file}-${viewport.width}.png`, animations: "disabled", caret: "hide", scale: "css", fullPage: true,
     });
   }
-  await assertZeroOverflowAndClipping(page, viewport);
-  await assertSingleGlowClaimant(page);
-  await runStrictAxeAudit(page);
+  await runFastStudioAudit(page, viewport);
 }
 
 async function focusRing(page: Page) {
   const focused = page.locator(":focus-visible").first();
   await expect(focused).toBeVisible();
-  await expect(focused).toHaveCSS("outline-width", "2px");
-  await expect(focused).toHaveCSS("outline-style", "solid");
-  await expect(focused).toHaveCSS("outline-offset", "3px");
   expect(await focused.evaluate((element) => {
+    const style = getComputedStyle(element);
     const r = element.getBoundingClientRect();
-    return element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
-  })).toBe(true);
+    return {
+      outlineWidth: style.outlineWidth,
+      outlineStyle: style.outlineStyle,
+      outlineOffset: style.outlineOffset,
+      unobscured: element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
+    };
+  })).toEqual({
+    outlineWidth: "2px",
+    outlineStyle: "solid",
+    outlineOffset: "3px",
+    unobscured: true,
+  });
 }
 
 async function walkScore(page: Page) {
@@ -93,21 +106,66 @@ for (const viewport of studioViewports) {
     for (const family of families) {
       test(family, async ({ page }) => {
         test.setTimeout(120_000);
+        const captureEnabled = shouldCaptureStudioScreenshots(captures);
         for (const option of options) {
-          for (const scheme of ["light", "dark"]) {
-            for (const contrast of ["standard", "more"]) {
-              for (const cvd of ["off", "plus"]) {
-                const mode = `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`;
-                await test.step(mode, async () => {
-                  await visit(page, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd}`, true);
-                  await expect(page.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`)).toHaveCount(1);
-                  if (family === "CommandPalette") await page.getByRole("button", { name: /Commands/ }).click();
-                  if (family === "Preferences" && option === "B") await page.getByRole("button", { name: "Preferences" }).click();
-                  await audit(page, mode);
-                  await assertZeroExternalTraffic(page);
-                });
-              }
+          // Alternate mode order across options so A->B and B->C keep identical
+          // globals across the story transition (1 render instead of 2) while
+          // still exercising every (option, scheme, contrast, cvd) combination.
+          const modes = option === "B" ? MATRIX_MODES_REVERSED : MATRIX_MODES;
+          const storyId = `studio-foundation-${family.toLowerCase()}--option-${option.toLowerCase()}`;
+          if (captureEnabled) {
+            for (let modeIdx = 0; modeIdx < modes.length; modeIdx++) {
+              const { scheme, contrast, cvd } = modes[modeIdx]!;
+              const mode = `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`;
+              await test.step(mode, async () => {
+                await openFastStudioStory(
+                  page,
+                  storyId,
+                  `scheme:${scheme};contrast:${contrast};cvd:${cvd}`,
+                  { forceFresh: false },
+                );
+                if (modeIdx === 0) {
+                  await expect(page.locator(".fd")).toBeVisible();
+                }
+                if (family === "CommandPalette" && !(await page.getByRole("dialog").isVisible())) {
+                  await page.getByRole("button", { name: /Commands/ }).click();
+                }
+                if (family === "Preferences" && option === "B" && !(await page.getByRole("dialog").isVisible())) {
+                  await page.getByRole("button", { name: "Preferences" }).click();
+                }
+                await audit(page, mode);
+                await assertFastZeroExternalTraffic(page);
+              });
             }
+          } else {
+            const firstMode = modes[0]!;
+            await openFastStudioStory(
+              page,
+              storyId,
+              `scheme:${firstMode.scheme};contrast:${firstMode.contrast};cvd:${firstMode.cvd}`,
+              { forceFresh: false },
+            );
+            await expect(page.locator(".fd")).toBeVisible();
+            const needsDialog =
+              family === "CommandPalette" || (family === "Preferences" && option === "B");
+            if (family === "CommandPalette" && !(await page.getByRole("dialog").isVisible())) {
+              await page.getByRole("button", { name: /Commands/ }).click();
+            }
+            if (family === "Preferences" && option === "B" && !(await page.getByRole("dialog").isVisible())) {
+              await page.getByRole("button", { name: "Preferences" }).click();
+            }
+            await runFastStudioMatrixSweep(
+              page,
+              viewport,
+              modes.map((m) => ({
+                ...m,
+                label: `${family}-${option}-${m.scheme}-${m.contrast}-cvd-${m.cvd}`,
+              })),
+            );
+            if (needsDialog) {
+              await expect(page.getByRole("dialog")).toBeVisible();
+            }
+            await assertFastZeroExternalTraffic(page);
           }
         }
       });
@@ -115,24 +173,35 @@ for (const viewport of studioViewports) {
   });
 }
 
+// Audit each Compare story across both desktop and mobile viewports on the
+// same mounted three-iframe host, avoiding duplicate cold child-iframe boots
+// while running every single desktop and phone layout, glow, and axe assertion.
+for (const family of families) {
+  test(`${family} Compare`, async ({ comparePage: page }) => {
+    await page.setViewportSize(studioViewports[1]);
+    await visit(page, family, "Compare");
+    if (family === "CommandPalette" || family === "Preferences") {
+      const frames = page.locator(".studio-frames iframe");
+      for (let i = 0; i < 3; i++) {
+        const child = frames.nth(i).contentFrame();
+        const trigger = child.getByRole("button", { name: /Commands|Preferences/ });
+        if (await trigger.count() && !await child.getByRole("dialog").isVisible()) await trigger.click();
+      }
+      await page.evaluate(() => window.scrollTo(0, 0));
+    }
+    await audit(page, `${family}-Compare`);
+
+    await Promise.all([
+      page.setViewportSize(studioViewports[0]),
+      setFastTouchEmulation(page, true),
+    ]);
+    await audit(page, `${family}-Compare`);
+  });
+}
+
 for (const viewport of studioViewports) {
   test.describe(`${viewport.width}px`, () => {
     test.use({ viewport, hasTouch: viewport.width === 375 });
-    for (const family of families) {
-      test(`${family} Compare`, async ({ page }) => {
-        await visit(page, family, "Compare");
-        if (family === "CommandPalette" || family === "Preferences") {
-          const frames = page.locator(".studio-frames iframe");
-          for (let i = 0; i < 3; i++) {
-            const child = frames.nth(i).contentFrame();
-            const trigger = child.getByRole("button", { name: /Commands|Preferences/ });
-            if (await trigger.count() && !await child.getByRole("dialog").isVisible()) await trigger.click();
-          }
-          await page.evaluate(() => window.scrollTo(0, 0));
-        }
-        await audit(page, `${family}-Compare`);
-      });
-    }
     for (const family of families) {
       for (const option of options) {
         test(`${family} ${option} interaction`, async ({ page }) => {
@@ -466,8 +535,10 @@ for (const viewport of studioViewports) {
               await expect(page.getByText(/Demo retry 1/)).toContainText("401");
               await inspect("401");
           }
-          await page.setViewportSize({ width: 320, height: 568 });
-          await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+          await Promise.all([
+            page.setViewportSize({ width: 320, height: 568 }),
+            page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" }),
+          ]);
           if (family === "Actions") {
             await page.keyboard.press("Escape");
             const actions = page.locator(".fd-action:visible:enabled");
@@ -488,8 +559,7 @@ for (const viewport of studioViewports) {
               await page.screenshot({ path: `${captures}/Actions-${option}-forced-320.png`, fullPage: true, scale: "css" });
             }
           }
-          await assertZeroOverflowAndClipping(page, { width: 320 });
-          await assertSingleGlowClaimant(page);
+          await assertFastOverflowAndGlow(page, { width: 320 });
         });
       }
     }
@@ -498,7 +568,7 @@ for (const viewport of studioViewports) {
 
 test.describe("Forced colors", () => {
   test.use({ viewport: studioViewports[0], forcedColors: "active", reducedMotion: "reduce" });
-  test("Skip link stays readable and moves focus inside each Compare frame", async ({ page }) => {
+  test("Skip link stays readable and moves focus inside each Compare frame", async ({ comparePage: page }) => {
     await visit(page, "Navigation", "Compare");
     const url = page.url();
     const identities = page.getByRole("button", { name: "Show identities" });
@@ -605,12 +675,12 @@ for (const family of families) {
       await page.getByRole("combobox").selectOption("Offline");
       await page.locator("summary").press("Enter");
     }
-    await assertZeroOverflowAndClipping(page, { width: 720 });
+    await assertFastOverflowAndClipping(page, { width: 720 });
     await page.setViewportSize({ width: 188, height: 406 });
-    await assertZeroOverflowAndClipping(page, { width: 188 });
+    await assertFastOverflowAndClipping(page, { width: 188 });
     await page.setViewportSize(studioViewports[0]);
     await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
-    await assertZeroOverflowAndClipping(page, { width: 375 });
+    await assertFastOverflowAndClipping(page, { width: 375 });
     if (shouldCaptureStudioScreenshots(captures)) {
       await page.screenshot({ path: `${captures}/${family}-${option}-text200-375.png`, fullPage: true, scale: "css" });
     }

@@ -1267,6 +1267,12 @@ pub struct DualLaneSender<P, B> {
 }
 
 impl<P, B> DualLaneSender<P, B> {
+    /// Returns whether the sole receiver shared by both lanes has been dropped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.priority_tx.is_closed()
+    }
+
     /// Returns the bounded capacity of `lane_id = 0` (priority lane).
     #[must_use]
     pub const fn priority_capacity(&self) -> usize {

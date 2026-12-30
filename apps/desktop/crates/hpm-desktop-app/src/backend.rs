@@ -12,9 +12,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hpm_app_core::engine::{
@@ -113,16 +113,27 @@ pub enum SseStreamSignal {
     },
 }
 
+#[derive(Debug, Default)]
+struct SseStop {
+    requested: AtomicBool,
+    // Do not keep a failed socket alive during reconnect backoff.
+    stream: Mutex<Weak<TcpStream>>,
+}
+
 /// RAII cancellation handle shutting down a persistent SSE stream worker thread on drop.
 #[derive(Debug)]
 pub struct SseStreamStopHandle {
-    stop: Arc<AtomicBool>,
+    stop: Arc<SseStop>,
     worker: Option<std::thread::Thread>,
 }
 
 impl Drop for SseStreamStopHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.requested.store(true, Ordering::Release);
+        let active = self.stop.stream.lock().upgrade();
+        if let Some(stream) = active {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         if let Some(worker) = &self.worker {
             worker.unpark();
         }
@@ -598,6 +609,48 @@ fn http_request_with_timeout(
     extra_headers: &[(&str, &str)],
     read_timeout: Duration,
 ) -> Result<HttpResponse, BackendError> {
+    http_request_interruptible(
+        url,
+        method,
+        path_suffix,
+        body_json,
+        extra_headers,
+        read_timeout,
+        None,
+    )
+}
+
+// Each History worker owns its own registration. Clear it before returning any
+// connection to the pool so a late abort cannot disrupt a subsequent request.
+#[derive(Default)]
+enum HistorySocket {
+    #[default]
+    Idle,
+    Reading(TcpStream),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct CancelHistory(Arc<Mutex<HistorySocket>>);
+
+impl Drop for CancelHistory {
+    fn drop(&mut self) {
+        let old = std::mem::replace(&mut *self.0.lock(), HistorySocket::Cancelled);
+        if let HistorySocket::Reading(socket) = old {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn http_request_interruptible(
+    url: &ParsedHttpUrl,
+    method: &str,
+    path_suffix: &str,
+    body_json: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    read_timeout: Duration,
+    history: Option<&Mutex<HistorySocket>>,
+) -> Result<HttpResponse, BackendError> {
     let full_path = url.full_path(path_suffix);
 
     let mut req = String::with_capacity(256);
@@ -618,17 +671,46 @@ fn http_request_with_timeout(
     }
     req.push_str("\r\n");
 
-    // 1. Try reusing a warm keep-alive socket from the per-host pool (transparently retrying once
-    //    on a fresh connection if the idle socket was closed by the peer before status line).
-    if let Some(mut pooled_reader) = checkout_pooled_conn(url) {
-        match send_http_once(
-            &mut pooled_reader,
+    let cancelled = || BackendError::Transport {
+        endpoint: url.endpoint_display(),
+        detail: "history request cancelled".to_owned(),
+    };
+    let send = |reader: &mut BufReader<TcpStream>| {
+        if let Some(slot) = history {
+            let mut socket = slot.lock();
+            if matches!(*socket, HistorySocket::Cancelled) {
+                return Err(HttpAttemptError::Fatal(cancelled()));
+            }
+            // Cloning only duplicates the OS handle. If unavailable, keep the
+            // existing read timeout and still discard the cancelled result.
+            if let Ok(handle) = reader.get_ref().try_clone() {
+                *socket = HistorySocket::Reading(handle);
+            }
+        }
+        let response = send_http_once(
+            reader,
             url,
             req.as_bytes(),
             body_json,
             &full_path,
             read_timeout,
-        ) {
+        );
+        if let Some(slot) = history {
+            let mut socket = slot.lock();
+            if matches!(*socket, HistorySocket::Cancelled) {
+                // A local shutdown is neither a complete response nor a stale
+                // keep-alive socket to retry.
+                return Err(HttpAttemptError::Fatal(cancelled()));
+            }
+            *socket = HistorySocket::Idle;
+        }
+        response
+    };
+
+    // 1. Try reusing a warm keep-alive socket from the per-host pool (transparently retrying once
+    //    on a fresh connection if the idle socket was closed by the peer before status line).
+    if let Some(mut pooled_reader) = checkout_pooled_conn(url) {
+        match send(&mut pooled_reader) {
             Ok((resp, can_reuse)) => {
                 if can_reuse {
                     checkin_pooled_conn(url, pooled_reader);
@@ -643,16 +725,12 @@ fn http_request_with_timeout(
     }
 
     // 2. Open a fresh TCP connection and return it to the pool when response framing allows reuse.
+    if history.is_some_and(|slot| matches!(*slot.lock(), HistorySocket::Cancelled)) {
+        return Err(cancelled());
+    }
     let stream = connect_stream(url, read_timeout)?;
     let mut reader = BufReader::new(stream);
-    match send_http_once(
-        &mut reader,
-        url,
-        req.as_bytes(),
-        body_json,
-        &full_path,
-        read_timeout,
-    ) {
+    match send(&mut reader) {
         Ok((resp, can_reuse)) => {
             if can_reuse {
                 checkin_pooled_conn(url, reader);
@@ -1442,12 +1520,39 @@ fn convert_simulate_response(
 }
 
 /// Fetch arbitrary-wallet RPC-only historical analytics via `POST /v1/analyze` (`ADR-010`, `P0-02`).
-pub fn fetch_history_analytics(
+pub async fn query_history(
+    base: String,
+    request_seq: u64,
+    address: String,
+    window_days: u16,
+    now_unix_ms: u64,
+) -> Result<FetchedHistoryBundle, String> {
+    // Aborting an Iced task drops its future. A running spawn_blocking job
+    // otherwise outlives the future, including the full HTTP read timeout.
+    let stop = CancelHistory::default();
+    let socket = Arc::clone(&stop.0);
+    tokio::task::spawn_blocking(move || {
+        fetch_history_analytics(
+            &base,
+            request_seq,
+            &address,
+            window_days,
+            now_unix_ms,
+            &socket,
+        )
+    })
+    .await
+    .map_err(|err| format!("history query failed: {err}"))?
+    .map_err(|err| err.to_string())
+}
+
+fn fetch_history_analytics(
     api_base_url: &str,
     request_seq: u64,
     address: &str,
     window_days: u16,
     now_unix_ms: u64,
+    socket: &Mutex<HistorySocket>,
 ) -> Result<FetchedHistoryBundle, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let to_unix_secs = (now_unix_ms / 1_000).max(86_400);
@@ -1465,13 +1570,14 @@ pub fn fetch_history_analytics(
         path: "/v1/analyze".to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request_with_timeout(
+    let resp = http_request_interruptible(
         &url,
         "POST",
         "/v1/analyze",
         Some(&req_body),
         &[],
         LONG_READ_TIMEOUT,
+        Some(socket),
     )?;
     ensure_success(&resp, "/v1/analyze")?;
     let parsed: AnalyzeRespWire =
@@ -1727,7 +1833,7 @@ fn spawn_sse_stream_channel_with_idle_timeout(
     SseStreamStopHandle,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(SseStop::default());
     let stop_worker = Arc::clone(&stop);
     let init_ms = initial_backoff_ms.max(10);
     let max_ms = max_backoff_ms.max(init_ms);
@@ -1780,7 +1886,7 @@ fn run_persistent_sse_loop(
     max_backoff_ms: u64,
     idle_timeout: Duration,
     tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
-    stop: &AtomicBool,
+    stop: &SseStop,
 ) {
     let Ok(url) = ParsedHttpUrl::parse(api_base_url) else {
         let _ = tx.send(SseStreamSignal::Disconnected {
@@ -1791,7 +1897,7 @@ fn run_persistent_sse_loop(
     };
 
     let mut backoff_ms = initial_backoff_ms;
-    while !stop.load(Ordering::Acquire) && !tx.is_closed() {
+    while !stop.requested.load(Ordering::Acquire) && !tx.is_closed() {
         let last_id = cursor.lock().clone();
         match stream_sse_once(&url, last_id.as_deref(), cursor, idle_timeout, tx, stop) {
             SseSessionEnd::Stopped => break,
@@ -1802,7 +1908,7 @@ fn run_persistent_sse_loop(
                 if delivered_any {
                     backoff_ms = initial_backoff_ms;
                 }
-                if stop.load(Ordering::Acquire) || tx.is_closed() {
+                if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
                     break;
                 }
                 if tx
@@ -1811,7 +1917,7 @@ fn run_persistent_sse_loop(
                 {
                     break;
                 }
-                if sleep_interruptible(backoff_ms, stop) {
+                if sleep_interruptible(backoff_ms, &stop.requested) {
                     break;
                 }
                 backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
@@ -1825,18 +1931,35 @@ enum SseSessionEnd {
     Dropped { reason: String, delivered_any: bool },
 }
 
+// A chunk terminator or partial line can consume bytes and then block inside
+// the same decoder call. Measure silence from the last actual socket read.
+struct SseSocket<'a> {
+    socket: &'a TcpStream,
+    last_activity: Instant,
+}
+
+impl Read for SseSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.socket.read(buf)?;
+        if n != 0 {
+            self.last_activity = Instant::now();
+        }
+        Ok(n)
+    }
+}
+
 fn stream_sse_once(
     url: &ParsedHttpUrl,
     last_event_id: Option<&str>,
     cursor: &Arc<Mutex<Option<String>>>,
     idle_timeout: Duration,
     tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
-    stop: &AtomicBool,
+    stop: &SseStop,
 ) -> SseSessionEnd {
     let full_path = url.full_path("/v1/events");
     let poll_timeout = SSE_STREAM_POLL_TIMEOUT.min(idle_timeout.max(Duration::from_millis(10)));
-    let mut stream = match connect_stream(url, poll_timeout) {
-        Ok(s) => s,
+    let active = match connect_stream(url, poll_timeout) {
+        Ok(s) => Arc::new(s),
         Err(err) => {
             return SseSessionEnd::Dropped {
                 reason: err.to_string(),
@@ -1845,6 +1968,13 @@ fn stream_sse_once(
         }
     };
 
+    // Publish before checking cancellation so a concurrent stop either
+    // interrupts this socket or prevents its first write.
+    *stop.stream.lock() = Arc::downgrade(&active);
+    if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
+        return SseSessionEnd::Stopped;
+    }
+    let mut stream = active.as_ref();
     let mut req = String::with_capacity(256);
     let _ = write!(req, "GET {full_path} HTTP/1.1\r\n");
     let _ = write!(req, "Host: {}\r\n", url.host_header());
@@ -1873,11 +2003,14 @@ fn stream_sse_once(
         };
     }
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(SseSocket {
+        socket: stream,
+        last_activity: Instant::now(),
+    });
     let mut status_line = String::new();
     let header_deadline = Instant::now() + READ_TIMEOUT;
     loop {
-        if stop.load(Ordering::Acquire) || tx.is_closed() {
+        if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
             return SseSessionEnd::Stopped;
         }
         match reader.read_line(&mut status_line) {
@@ -1927,7 +2060,7 @@ fn stream_sse_once(
     let mut is_chunked = false;
     let mut hdr_line = String::new();
     loop {
-        if stop.load(Ordering::Acquire) || tx.is_closed() {
+        if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
             return SseSessionEnd::Stopped;
         }
         match reader.read_line(&mut hdr_line) {
@@ -1972,7 +2105,10 @@ fn stream_sse_once(
         }
     }
 
-    if tx.send(SseStreamSignal::Connected).is_err() {
+    // Preserve short header polls for the header deadline. During the
+    // body a quiet connection sleeps until data, cancellation or timeout.
+    let _ = stream.set_read_timeout(Some(idle_timeout));
+    if stop.requested.load(Ordering::Acquire) || tx.send(SseStreamSignal::Connected).is_err() {
         return SseSessionEnd::Stopped;
     }
 
@@ -1981,18 +2117,20 @@ fn stream_sse_once(
     let mut cur_event = String::new();
     let mut cur_data = String::new();
     let mut line_decoder = SseStreamLineDecoder::new(is_chunked);
-    let mut last_activity = Instant::now();
 
     loop {
-        if stop.load(Ordering::Acquire) || tx.is_closed() {
+        if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
             return SseSessionEnd::Stopped;
         }
-        match line_decoder.next_line(&mut reader) {
-            SseLineRead::Progress => {
-                last_activity = Instant::now();
-            }
-            SseLineRead::Timeout => {
-                if last_activity.elapsed() >= idle_timeout {
+        let line = line_decoder.next_line(&mut reader);
+        // Local shutdown can return EOF. Never flush a pending event or
+        // advance the reconnect cursor in response to cancellation.
+        if stop.requested.load(Ordering::Acquire) || tx.is_closed() {
+            return SseSessionEnd::Stopped;
+        }
+        match line {
+            SseLineRead::Timeout | SseLineRead::Progress => {
+                if reader.get_ref().last_activity.elapsed() >= idle_timeout {
                     return SseSessionEnd::Dropped {
                         reason: format!(
                             "SSE stream idle timeout after {}ms without server activity",
@@ -2003,7 +2141,6 @@ fn stream_sse_once(
                 }
             }
             SseLineRead::Line(raw_line) => {
-                last_activity = Instant::now();
                 let trimmed = raw_line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     if let Some(ev) = take_sse_frame(&mut cur_id, &mut cur_event, &mut cur_data) {
@@ -2784,6 +2921,59 @@ mod tests {
         String::from_utf8_lossy(&received).into_owned()
     }
 
+    #[test]
+    fn cancelling_history_interrupts_only_the_active_read_on_a_reused_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let query = |seq| {
+            runtime.spawn(query_history(
+                base.clone(),
+                seq,
+                DEMO_HOLDER_ADDRESS.to_owned(),
+                30,
+                1_795_876_200_000,
+            ))
+        };
+        let first = query(1);
+        let (mut socket, _) = listener.accept().expect("first request");
+        drop(listener);
+        assert!(read_full_http_request(&mut socket).starts_with("POST /v1/analyze "));
+        let body = format!(r#"{{"address":"{DEMO_HOLDER_ADDRESS}"}}"#);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send first report");
+        let report = runtime
+            .block_on(first)
+            .expect("join first")
+            .expect("first report");
+        assert_eq!(report.payload.request_seq, 1);
+
+        // The successful future has been dropped. Its socket must still be usable.
+        let second = query(2);
+        assert!(read_full_http_request(&mut socket).starts_with("POST /v1/analyze "));
+        second.abort();
+        assert!(
+            runtime
+                .block_on(second)
+                .is_err_and(|err| err.is_cancelled())
+        );
+        // read_full_http_request set a bounded read timeout. The worker must
+        // close without waiting for any response from this server.
+        let closed = socket.read(&mut [0; 1]);
+        drop(socket);
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+    }
+
     fn spawn_one_shot_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, thread::JoinHandle<()>) {
@@ -3041,9 +3231,15 @@ mod tests {
         assert_eq!(unsigned.nonce, 77);
         assert!(unsigned.is_complete_and_valid());
 
-        let hist =
-            fetch_history_analytics(&base_url, 10, DEMO_HOLDER_ADDRESS, 90, 1_795_876_200_000)
-                .expect("analyze");
+        let hist = fetch_history_analytics(
+            &base_url,
+            10,
+            DEMO_HOLDER_ADDRESS,
+            90,
+            1_795_876_200_000,
+            &Mutex::default(),
+        )
+        .expect("analyze");
         assert_eq!(hist.payload.address, DEMO_HOLDER_ADDRESS);
         assert_eq!(hist.payload.twr_bps, 842);
         assert_eq!(hist.payload.points.len(), 1);
@@ -3180,13 +3376,16 @@ mod tests {
 
     #[test]
     fn sse_backoff_checks_cancellation_before_parking() {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(SseStop::default());
         drop(SseStreamStopHandle {
             stop: Arc::clone(&stop),
             worker: None,
         });
         let start = Instant::now();
-        assert!(sleep_interruptible(SSE_RECONNECT_MAX_BACKOFF_MS, &stop));
+        assert!(sleep_interruptible(
+            SSE_RECONNECT_MAX_BACKOFF_MS,
+            &stop.requested
+        ));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -3234,6 +3433,46 @@ mod tests {
             assert_eq!(next, None);
         });
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn stopping_an_open_sse_stream_does_not_flush_an_unterminated_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let _ = read_full_http_request(&mut sock);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                  id: 1\nevent: heartbeat\ndata: {}\n\n\
+                  id: 2\nevent: portfolio.updated\ndata: {}\n",
+            )
+            .expect("events");
+            let mut buf = [0_u8; 1];
+            let _ = sock.read(&mut buf);
+        });
+
+        let cursor = Arc::new(Mutex::new(None));
+        let (mut rx, stop) = spawn_sse_stream_channel(url, Arc::clone(&cursor), 250, 10_000);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            assert_eq!(rx.recv().await, Some(SseStreamSignal::Connected));
+            assert!(matches!(
+                rx.recv().await,
+                Some(SseStreamSignal::Event(SseParsedEvent { id: Some(id), .. })) if id == "1"
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(stop);
+            let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("worker must stop before the idle timeout");
+            assert_eq!(next, None);
+        });
+        assert_eq!(cursor.lock().as_deref(), Some("1"));
+        server.join().expect("server");
     }
 
     #[test]

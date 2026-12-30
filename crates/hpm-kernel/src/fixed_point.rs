@@ -884,6 +884,25 @@ fn checked_mul_div_u256_u128_fast(
         };
     }
 
+    // Single-limb divisor fast path (e.g. WAD = 1e18): dispatches directly to 5x1 limb division
+    // instead of multi-limb Knuth Algorithm D whenever `hi != 0`.
+    let (d0, d1) = split_u128(d128);
+    if d1 == 0 && hi != 0 {
+        let (l0, l1) = split_u128(lo);
+        let (h0, h1) = split_u128(hi);
+        let (quot, rem) = div_u512_by_u64(0, [l0, l1, h0, h1], d0);
+        return match rounding {
+            Rounding::Down => Ok(quot),
+            Rounding::Up => {
+                if rem == 0 {
+                    Ok(quot)
+                } else {
+                    checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
+                }
+            }
+        };
+    }
+
     if hi < d128 {
         let (quot, rem) = div_u256_by_u128_unchecked_bounds(hi, lo, d128);
         return match rounding {
@@ -1047,6 +1066,23 @@ pub fn mul_div_ceil_u256(
     checked_mul_div_u256(a, b, d, Rounding::Up)
 }
 
+/// Modular inverse `625^-1 mod 2^64` and `2^(64k) mod 625` constants for exact division-free
+/// `/ 10_000 = (/ 16) / 625` via Hensel lifting (`625 * INV_625 ≡ 1 (mod 2^64)`).
+const INV_625_MOD_2_64: u64 = 0xd288_ce70_3afb_7e91;
+const POW2_64_MOD_625: u64 = 366;
+const POW2_128_MOD_625: u64 = 206;
+const POW2_192_MOD_625: u64 = 396;
+const POW2_256_MOD_625: u64 = 561;
+
+#[inline]
+const fn mod_625_from_u128_small_hi(s: u128) -> u64 {
+    let (s_lo, s_hi) = split_u128(s);
+    // Caller guarantees `s_hi < 1_024`, so `s_hi * 366 < 375_000`; one carry fold fits in `u64`.
+    let (s2, carry) = s_lo.overflowing_add(s_hi.wrapping_mul(POW2_64_MOD_625));
+    let s3 = s2.wrapping_add(if carry { POW2_64_MOD_625 } else { 0 });
+    s3 % 625
+}
+
 /// Scales a `u64` amount by `bps / 10_000` with explicit [`Rounding`].
 ///
 /// # Errors
@@ -1056,7 +1092,53 @@ pub fn apply_bps_u64(amount: u64, bps: u32, rounding: Rounding) -> Result<u64, K
     if bps > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
     }
-    checked_mul_div_u64(amount, u64::from(bps), u64::from(BPS_DENOMINATOR), rounding)
+    if bps == 0 || amount == 0 {
+        return Ok(0);
+    }
+    if bps == BPS_DENOMINATOR {
+        return Ok(amount);
+    }
+    let (p0, p1) = split_u128(u128::from(amount).wrapping_mul(u128::from(bps)));
+    let low4 = p0 & 15;
+    let x0 = (p0 >> 4) | (p1 << 60);
+    let x1 = p1 >> 4;
+    let (s2, carry) = x0.overflowing_add(x1.wrapping_mul(POW2_64_MOD_625));
+    let rem625 = s2.wrapping_add(u64::from(carry).wrapping_mul(POW2_64_MOD_625)) % 625;
+    // Since `0 <= q < 2^64` and `625 * q = X - rem625`, `q` is uniquely determined mod `2^64`.
+    let q = x0.wrapping_sub(rem625).wrapping_mul(INV_625_MOD_2_64);
+    Ok(match rounding {
+        Rounding::Down => q,
+        Rounding::Up => q.wrapping_add(u64::from((rem625 | low4) != 0)),
+    })
+}
+
+#[inline]
+fn apply_bps_u128_nonzero(amount: u128, bps: u32, rounding: Rounding) -> u128 {
+    let (a0, a1) = split_u128(amount);
+    let bps64 = u64::from(bps);
+    let (p0, c) = split_u128(u128::from(a0).wrapping_mul(u128::from(bps64)));
+    let (p1, p2) = mul_add_carry(0, a1, bps64, c);
+    let low4 = p0 & 15;
+    let x0 = (p0 >> 4) | (p1 << 60);
+    let x1 = (p1 >> 4) | (p2 << 60);
+    let x2 = p2 >> 4;
+
+    let folded = u128::from(x0)
+        .wrapping_add(u128::from(x1).wrapping_mul(u128::from(POW2_64_MOD_625)))
+        .wrapping_add(u128::from(x2).wrapping_mul(u128::from(POW2_128_MOD_625)));
+    let rem625 = mod_625_from_u128_small_hi(folded);
+
+    let (y0, b0) = x0.overflowing_sub(rem625);
+    let y1 = x1.wrapping_sub(u64::from(b0));
+    let q0 = y0.wrapping_mul(INV_625_MOD_2_64);
+    let (_, c1) = split_u128(u128::from(q0).wrapping_mul(625));
+    let q1 = y1.wrapping_sub(c1).wrapping_mul(INV_625_MOD_2_64);
+
+    let quot = u128_from_limbs(q0, q1);
+    match rounding {
+        Rounding::Down => quot,
+        Rounding::Up => quot.wrapping_add(u128::from((rem625 | low4) != 0)),
+    }
 }
 
 /// Scales a `u128` amount by `bps / 10_000` with explicit [`Rounding`].
@@ -1068,12 +1150,13 @@ pub fn apply_bps_u128(amount: u128, bps: u32, rounding: Rounding) -> Result<u128
     if bps > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
     }
-    checked_mul_div_u128(
-        amount,
-        u128::from(bps),
-        u128::from(BPS_DENOMINATOR),
-        rounding,
-    )
+    if bps == 0 || amount == 0 {
+        return Ok(0);
+    }
+    if bps == BPS_DENOMINATOR {
+        return Ok(amount);
+    }
+    Ok(apply_bps_u128_nonzero(amount, bps, rounding))
 }
 
 /// Scales a 4-limb 256-bit amount by `bps / 10_000` with explicit [`Rounding`].
@@ -1089,12 +1172,64 @@ pub fn apply_bps_u256(
     if bps > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
     }
-    checked_mul_div_u256(
-        amount,
-        [u64::from(bps), 0, 0, 0],
-        [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-        rounding,
-    )
+    if bps == 0 {
+        return Ok([0; 4]);
+    }
+    if bps == BPS_DENOMINATOR {
+        return Ok(amount);
+    }
+    if (amount[2] | amount[3]) == 0 {
+        let quot = apply_bps_u128_nonzero(u128_from_limbs(amount[0], amount[1]), bps, rounding);
+        let (q0, q1) = split_u128(quot);
+        return Ok([q0, q1, 0, 0]);
+    }
+
+    let ([p0, p1, p2, p3], p4) = mul_u256_by_u64_wide(amount, u64::from(bps));
+    let low4 = p0 & 15;
+    let x0 = (p0 >> 4) | (p1 << 60);
+    let x1 = (p1 >> 4) | (p2 << 60);
+    let x2 = (p2 >> 4) | (p3 << 60);
+    let x3 = (p3 >> 4) | (p4 << 60);
+    let x4 = p4 >> 4;
+
+    // Compute rem_hi = X_hi mod 625 and rem625 = X mod 625 independently in parallel,
+    // then run the high and low 2-limb Hensel lifts concurrently with zero inter-half carry.
+    let folded_hi = u128::from(x2)
+        .wrapping_add(u128::from(x3).wrapping_mul(u128::from(POW2_64_MOD_625)))
+        .wrapping_add(u128::from(x4).wrapping_mul(u128::from(POW2_128_MOD_625)));
+    let folded_all = u128::from(x0)
+        .wrapping_add(u128::from(x1).wrapping_mul(u128::from(POW2_64_MOD_625)))
+        .wrapping_add(u128::from(x2).wrapping_mul(u128::from(POW2_128_MOD_625)))
+        .wrapping_add(u128::from(x3).wrapping_mul(u128::from(POW2_192_MOD_625)))
+        .wrapping_add(u128::from(x4).wrapping_mul(u128::from(POW2_256_MOD_625)));
+    let rem_hi = mod_625_from_u128_small_hi(folded_hi);
+    let rem625 = mod_625_from_u128_small_hi(folded_all);
+
+    // Parallel 2-limb Hensel exact division on high half (X_hi - rem_hi) / 625.
+    let (y2, b2) = x2.overflowing_sub(rem_hi);
+    let y3 = x3.wrapping_sub(u64::from(b2));
+    let q2 = y2.wrapping_mul(INV_625_MOD_2_64);
+    let (_, c3) = split_u128(u128::from(q2).wrapping_mul(625));
+    let q3 = y3.wrapping_sub(c3).wrapping_mul(INV_625_MOD_2_64);
+
+    // Parallel 2-limb Hensel exact division on low half (rem_hi * 2^128 + X_lo - rem625) / 625.
+    let (y0, b0) = x0.overflowing_sub(rem625);
+    let y1 = x1.wrapping_sub(u64::from(b0));
+    let q0 = y0.wrapping_mul(INV_625_MOD_2_64);
+    let (_, c1) = split_u128(u128::from(q0).wrapping_mul(625));
+    let q1 = y1.wrapping_sub(c1).wrapping_mul(INV_625_MOD_2_64);
+
+    let quot = [q0, q1, q2, q3];
+    match rounding {
+        Rounding::Down => Ok(quot),
+        Rounding::Up => {
+            if (rem625 | low4) == 0 {
+                Ok(quot)
+            } else {
+                checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
+            }
+        }
+    }
 }
 
 /// Branchless binary GCD over `u64` using `abs_diff`, `min`, and `trailing_zeros`.
@@ -2382,6 +2517,184 @@ mod tests {
                     "iter {i}: gcd(a/g, b/g) == 1"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hensel_bps_edges_match_checked_mul_div() {
+        assert_eq!(
+            apply_bps_u64(1, BPS_DENOMINATOR + 1, Rounding::Down),
+            Err(KernelMathError::InvalidBps)
+        );
+        assert_eq!(
+            apply_bps_u128(1, BPS_DENOMINATOR + 1, Rounding::Up),
+            Err(KernelMathError::InvalidBps)
+        );
+        assert_eq!(
+            apply_bps_u256([1, 0, 0, 0], BPS_DENOMINATOR + 1, Rounding::Up),
+            Err(KernelMathError::InvalidBps)
+        );
+
+        let edge_bps = [0u32, 1, 2, 15, 16, 17, 624, 625, 626, 5_000, 9_999, 10_000];
+        let edge_u64 = [
+            0u64,
+            1,
+            15,
+            16,
+            625,
+            9_999,
+            10_000,
+            10_001,
+            u64::MAX - 10_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &a in &edge_u64 {
+            for &bps in &edge_bps {
+                for r in [Rounding::Down, Rounding::Up] {
+                    assert_eq!(
+                        apply_bps_u64(a, bps, r),
+                        checked_mul_div_u64(a, u64::from(bps), u64::from(BPS_DENOMINATOR), r),
+                        "u64 edge a={a} bps={bps} r={r:?}"
+                    );
+                }
+            }
+        }
+
+        let edge_u128 = [
+            0u128,
+            1,
+            10_000,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            u128::MAX / 10_000,
+            u128::MAX / 10_000 + 1,
+            u128::MAX - 10_000,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for &a in &edge_u128 {
+            let (lo, hi) = super::split_u128(a);
+            for &bps in &edge_bps {
+                for r in [Rounding::Down, Rounding::Up] {
+                    assert_eq!(
+                        apply_bps_u128(a, bps, r),
+                        checked_mul_div_u128(a, u128::from(bps), u128::from(BPS_DENOMINATOR), r),
+                        "u128 edge a={a} bps={bps} r={r:?}"
+                    );
+                    assert_eq!(
+                        apply_bps_u256([lo, hi, 0, 0], bps, r),
+                        checked_mul_div_u256(
+                            [lo, hi, 0, 0],
+                            [u64::from(bps), 0, 0, 0],
+                            [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+                            r,
+                        ),
+                        "u256-2l edge a={a} bps={bps} r={r:?}"
+                    );
+                }
+            }
+        }
+
+        let edge_u256 = [
+            [0u64, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+            [u64::MAX, u64::MAX, 0, 0],
+            [0, 0, u64::MAX, u64::MAX],
+            [u64::MAX, 0, u64::MAX, 0],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            [u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX],
+        ];
+        for &a in &edge_u256 {
+            for &bps in &edge_bps {
+                for r in [Rounding::Down, Rounding::Up] {
+                    assert_eq!(
+                        apply_bps_u256(a, bps, r),
+                        checked_mul_div_u256(
+                            a,
+                            [u64::from(bps), 0, 0, 0],
+                            [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+                            r,
+                        ),
+                        "u256 edge a={a:?} bps={bps} r={r:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hensel_bps_and_u128_single_limb_div_random_parity() {
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for i in 0..4_000u32 {
+            let bps = u32::try_from(next() % 10_001).unwrap_or(0);
+            let r = if i.is_multiple_of(2) {
+                Rounding::Down
+            } else {
+                Rounding::Up
+            };
+            let a64 = next();
+            assert_eq!(
+                apply_bps_u64(a64, bps, r),
+                checked_mul_div_u64(a64, u64::from(bps), u64::from(BPS_DENOMINATOR), r),
+                "rand u64 iter {i}"
+            );
+            let a128 = super::u128_from_limbs(next(), next());
+            assert_eq!(
+                apply_bps_u128(a128, bps, r),
+                checked_mul_div_u128(a128, u128::from(bps), u128::from(BPS_DENOMINATOR), r),
+                "rand u128 iter {i}"
+            );
+            let a256 = match i % 3 {
+                0 => [next(), next(), 0, 0],
+                1 => [next(), next(), next(), 0],
+                _ => [next(), next(), next(), next()],
+            };
+            assert_eq!(
+                apply_bps_u256(a256, bps, r),
+                checked_mul_div_u256(
+                    a256,
+                    [u64::from(bps), 0, 0, 0],
+                    [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+                    r,
+                ),
+                "rand u256 iter {i}"
+            );
+
+            let x = [next(), next() | (1u64 << 60), 0, 0];
+            let y = [next(), next() | (1u64 << 40), 0, 0];
+            let d0 = next().max(1);
+            let prod = mul_u256_wide(x, y);
+            let (ref_q, ref_r) = div_u512_by_u256_restoring_ref(
+                [prod[4], prod[5], prod[6], prod[7]],
+                [prod[0], prod[1], prod[2], prod[3]],
+                [d0, 0, 0, 0],
+            );
+            let expected = match r {
+                Rounding::Down => Ok(ref_q),
+                Rounding::Up => {
+                    if is_zero_u256(ref_r) {
+                        Ok(ref_q)
+                    } else {
+                        checked_inc_u256_strict(ref_q).ok_or(KernelMathError::Overflow)
+                    }
+                }
+            };
+            assert_eq!(
+                checked_mul_div_u256(x, y, [d0, 0, 0, 0], r),
+                expected,
+                "rand u128*u128/u64 iter {i}"
+            );
         }
     }
 }

@@ -111,6 +111,83 @@ function withMockBrowserWorker(
   });
 }
 
+test("uncached literal suggestions use a line prefix and return absolute UTF-16 offsets", async () => {
+  const before = "# € 🏔\r\n".repeat(800);
+  const items = [{ label: "base", replace_span: null }];
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { source } = payload as { source: string };
+      return { id, ok: true, data: { items, replace_from_utf16: source.length - 1 } };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      for (const line of ['  chain = "b', '\tsource = "protocols/w', "  amount = 1"]) {
+        const cursor = before.length + line.length;
+        const reply = await client.complete({ source: before + line + 'ase"\n}', cursor_utf16: cursor });
+        assert.deepEqual(sent.at(-1)?.payload, { source: line, cursor_utf16: line.length });
+        assert.deepEqual(reply, { items, replace_from_utf16: cursor - 1 });
+      }
+      client.dispose();
+    },
+  );
+});
+
+test("context-sensitive, cached and potentially oversized completions retain the full request", async () => {
+  const before = "# notes\n".repeat(1024);
+  const cached = before + '  chain = "a';
+  await withMockBrowserWorker(
+    ({ id, type }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      if (type === "analyze") return { id, ok: true, data: makeFullResponse(1, null) };
+      return { id, ok: true, data: { items: [], replace_from_utf16: 0 } };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      await client.analyze({ version: 1, source: cached });
+      for (const source of [
+        cached,
+        '  chain = "b',
+        before + '  template = "a',
+        before + '  registry_ref = "a',
+        before + '  chain = "token::ap',
+        before + '  source = "escaped\\"',
+        before + "  position = asset.a",
+        before + "  amount = token::balance",
+        before + "  amount = var.b2",
+        before + '\ud800\n  chain = "b',
+        "€".repeat(700_000) + '\n  chain = "b',
+        " ".repeat(2 * 1024 * 1024) + '\n  chain = "b',
+      ]) {
+        const req = { source, cursor_utf16: source.length };
+        assert.equal((await client.complete(req)).replace_from_utf16, 0);
+        assert.equal(sent.at(-1)?.payload, req);
+      }
+      client.dispose();
+    },
+  );
+});
+
+test("a short completion failure retries the original document in fallback mode", async () => {
+  const before = "# notes\n".repeat(1024);
+  const line = '  chain = "b';
+  const source = before + line + 'ase"';
+  await withMockBrowserWorker(
+    ({ id, type }) => type === "init"
+      ? { id, ok: true, data: { ok: true } }
+      : { id, ok: false, error: "worker unavailable" },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      const reply = await client.complete({ source, cursor_utf16: before.length + line.length });
+      assert.equal(client.getMode(), "fallback");
+      assert.deepEqual(sent.at(-1)?.payload, { source: line, cursor_utf16: line.length });
+      assert.equal(reply.replace_from_utf16, before.length + line.length - 1);
+      assert.ok(reply.items.some(({ label }) => label === "base"));
+      client.dispose();
+    },
+  );
+});
+
 test("HclLspWorkerClient uses compact cursor RPC on DOC_CACHE hit and preserves graph/diagnostics object identity", async () => {
   let activeDocVersion = 1;
   let lastSource = "";

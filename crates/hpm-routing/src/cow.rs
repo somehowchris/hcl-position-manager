@@ -1741,6 +1741,325 @@ enum DirectPoolSpot {
     NeedsProbe(U256),
 }
 
+/// Minimum degree on BOTH sides before [`reference_clearing_ratio`] switches from scanning the
+/// shorter adjacency list directly to intersecting both sorted CSR adjacency slices.
+const SORTED_INTERSECT_MIN_DEGREE: usize = 16;
+
+/// Lookahead distance for exponential galloping past non-overlapping clustered runs.
+const GALLOP_LOOKAHEAD: usize = 16;
+
+/// Advances `idx` in a sorted slice `slice` to the first position `>= target` using exponential
+/// galloping followed by binary search (`O(log(distance))`, zero panics).
+#[inline]
+fn gallop_lower_bound(slice: &[PoolId], idx: usize, target: PoolId) -> usize {
+    let len = slice.len();
+    if idx >= len || slice.get(idx).is_none_or(|&v| v >= target) {
+        return idx;
+    }
+    let mut step = 1usize;
+    let mut lo = idx;
+    loop {
+        let probe = lo.saturating_add(step);
+        if probe >= len {
+            let hi = len;
+            let rel = slice
+                .get(lo..hi)
+                .map_or(0, |sub| sub.partition_point(|&v| v < target));
+            return lo.saturating_add(rel);
+        }
+        if slice.get(probe).is_some_and(|&v| v < target) {
+            lo = probe;
+            step = step.saturating_mul(2);
+        } else {
+            let rel = slice
+                .get(lo..probe)
+                .map_or(0, |sub| sub.partition_point(|&v| v < target));
+            return lo.saturating_add(rel);
+        }
+    }
+}
+
+/// Outcome of intersecting two CSR per-token `PoolId` adjacency slices.
+enum PoolIntersection {
+    /// Sorted intersection completed cleanly; `shared` holds every common `PoolId` in strictly
+    /// ascending order.
+    Sorted(SmallVec<[PoolId; 16]>),
+    /// An out-of-order `PoolId` was observed in a hand-mutated CSR slice; fall back to linear scan.
+    Unsorted,
+}
+
+fn intersect_skewed_sorted(small: &[PoolId], large: &[PoolId]) -> PoolIntersection {
+    let mut shared: SmallVec<[PoolId; 16]> = SmallVec::new();
+    let mut l_idx = 0usize;
+    let mut prev_s: Option<PoolId> = None;
+    for &s in small {
+        if let Some(prev) = prev_s {
+            if s < prev {
+                return PoolIntersection::Unsorted;
+            }
+            if s == prev {
+                continue;
+            }
+        }
+        prev_s = Some(s);
+        l_idx = gallop_lower_bound(large, l_idx, s);
+        let Some(&lv) = large.get(l_idx) else {
+            break;
+        };
+        if lv == s {
+            shared.push(s);
+            l_idx = l_idx.saturating_add(1);
+        }
+    }
+    PoolIntersection::Sorted(shared)
+}
+
+#[inline]
+fn extract_block_matches(a_blk: [u32; 4], b_blk: [u32; 4], shared: &mut SmallVec<[PoolId; 16]>) {
+    for &av in &a_blk {
+        if av == b_blk[0] || av == b_blk[1] || av == b_blk[2] || av == b_blk[3] {
+            let pid = PoolId(av);
+            if shared.last().copied() != Some(pid) {
+                shared.push(pid);
+            }
+        }
+    }
+}
+
+#[inline]
+fn any_4x4_eq(a: [u32; 4], b: [u32; 4]) -> bool {
+    let mut mask = 0u8;
+    for &av in &a {
+        mask |= u8::from(av == b[0])
+            | u8::from(av == b[1])
+            | u8::from(av == b[2])
+            | u8::from(av == b[3]);
+    }
+    mask != 0
+}
+
+fn intersect_balanced_sorted(sub_a: &[PoolId], sub_b: &[PoolId]) -> PoolIntersection {
+    let mut shared: SmallVec<[PoolId; 16]> = SmallVec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut prev_a = 0u32;
+    let mut prev_b = 0u32;
+
+    // 4x4 branchless SIMD-vectorizable block intersection with galloping for clustered runs.
+    while let (Some(&[pa0, pa1, pa2, pa3]), Some(&[pb0, pb1, pb2, pb3])) = (
+        sub_a.get(i..i.saturating_add(4)),
+        sub_b.get(j..j.saturating_add(4)),
+    ) {
+        let (a0, a1, a2, a3) = (pa0.0, pa1.0, pa2.0, pa3.0);
+        let (b0, b1, b2, b3) = (pb0.0, pb1.0, pb2.0, pb3.0);
+
+        let ordered_mask = u8::from(prev_a <= a0)
+            & u8::from(a0 <= a1)
+            & u8::from(a1 <= a2)
+            & u8::from(a2 <= a3)
+            & u8::from(prev_b <= b0)
+            & u8::from(b0 <= b1)
+            & u8::from(b1 <= b2)
+            & u8::from(b2 <= b3);
+        if ordered_mask == 0 {
+            return PoolIntersection::Unsorted;
+        }
+
+        if a3 < b0 {
+            if let Some(&a_far) = sub_a.get(i.saturating_add(GALLOP_LOOKAHEAD))
+                && a_far.0 < b0
+            {
+                if a_far.0 < a3 {
+                    return PoolIntersection::Unsorted;
+                }
+                i = gallop_lower_bound(sub_a, i.saturating_add(GALLOP_LOOKAHEAD), pb0);
+                if let Some(&last) = i.checked_sub(1).and_then(|idx| sub_a.get(idx)) {
+                    prev_a = last.0;
+                }
+            } else {
+                prev_a = a3;
+                i = i.saturating_add(4);
+            }
+            continue;
+        }
+        if b3 < a0 {
+            if let Some(&b_far) = sub_b.get(j.saturating_add(GALLOP_LOOKAHEAD))
+                && b_far.0 < a0
+            {
+                if b_far.0 < b3 {
+                    return PoolIntersection::Unsorted;
+                }
+                j = gallop_lower_bound(sub_b, j.saturating_add(GALLOP_LOOKAHEAD), pa0);
+                if let Some(&last) = j.checked_sub(1).and_then(|idx| sub_b.get(idx)) {
+                    prev_b = last.0;
+                }
+            } else {
+                prev_b = b3;
+                j = j.saturating_add(4);
+            }
+            continue;
+        }
+
+        let a_blk = [a0, a1, a2, a3];
+        let b_blk = [b0, b1, b2, b3];
+        if any_4x4_eq(a_blk, b_blk) {
+            extract_block_matches(a_blk, b_blk, &mut shared);
+        }
+
+        let adv_a = a3 <= b3;
+        let adv_b = b3 <= a3;
+        prev_a = if adv_a { a3 } else { prev_a };
+        prev_b = if adv_b { b3 } else { prev_b };
+        i = i.saturating_add(if adv_a { 4 } else { 0 });
+        j = j.saturating_add(if adv_b { 4 } else { 0 });
+    }
+
+    // Scalar tail (< 4 elements remaining on at least one side).
+    while let (Some(&av), Some(&bv)) = (sub_a.get(i), sub_b.get(j)) {
+        if av.0 < prev_a || bv.0 < prev_b {
+            return PoolIntersection::Unsorted;
+        }
+        if av == bv && shared.last().copied() != Some(av) {
+            shared.push(av);
+        }
+        let adv_a = av <= bv;
+        let adv_b = bv <= av;
+        if adv_a {
+            prev_a = av.0;
+            i = i.saturating_add(1);
+        }
+        if adv_b {
+            prev_b = bv.0;
+            j = j.saturating_add(1);
+        }
+    }
+    PoolIntersection::Sorted(shared)
+}
+
+/// Intersects two non-decreasing CSR `PoolId` adjacency slices into a deduplicated ascending list
+/// without touching `RoaringBitmap::contains` or `tokens_for_pool` on non-matching pools.
+///
+/// Uses boundary range clipping (`[max(a[0], b[0]) ..= min(a[last], b[last])]`), exponential
+/// galloping for skewed degrees or clustered factory runs, and a tight linear two-pointer scan
+/// for interleaved hub slices. Falls back cleanly to [`PoolIntersection::Unsorted`] if an
+/// inversion is observed.
+fn intersect_sorted_pools(pools_a: &[PoolId], pools_b: &[PoolId]) -> PoolIntersection {
+    let (Some(&a_first), Some(&a_last), Some(&b_first), Some(&b_last)) = (
+        pools_a.first(),
+        pools_a.last(),
+        pools_b.first(),
+        pools_b.last(),
+    ) else {
+        return PoolIntersection::Sorted(SmallVec::new());
+    };
+    if a_first > a_last || b_first > b_last {
+        return PoolIntersection::Unsorted;
+    }
+
+    let lo = if a_first >= b_first { a_first } else { b_first };
+    let hi = if a_last <= b_last { a_last } else { b_last };
+    if lo > hi {
+        return PoolIntersection::Sorted(SmallVec::new());
+    }
+
+    let a_start = if a_first < lo {
+        pools_a.partition_point(|&p| p < lo)
+    } else {
+        0
+    };
+    let b_start = if b_first < lo {
+        pools_b.partition_point(|&p| p < lo)
+    } else {
+        0
+    };
+    let a_end = if a_last > hi {
+        pools_a.partition_point(|&p| p <= hi)
+    } else {
+        pools_a.len()
+    };
+    let b_end = if b_last > hi {
+        pools_b.partition_point(|&p| p <= hi)
+    } else {
+        pools_b.len()
+    };
+
+    let Some(sub_a) = pools_a.get(a_start..a_end) else {
+        return PoolIntersection::Sorted(SmallVec::new());
+    };
+    let Some(sub_b) = pools_b.get(b_start..b_end) else {
+        return PoolIntersection::Sorted(SmallVec::new());
+    };
+    if sub_a.is_empty() || sub_b.is_empty() {
+        return PoolIntersection::Sorted(SmallVec::new());
+    }
+
+    let (small, large) = if sub_a.len() <= sub_b.len() {
+        (sub_a, sub_b)
+    } else {
+        (sub_b, sub_a)
+    };
+    if small.len().saturating_mul(8) <= large.len() {
+        intersect_skewed_sorted(small, large)
+    } else {
+        intersect_balanced_sorted(sub_a, sub_b)
+    }
+}
+
+/// Evaluates candidate direct pools in canonical ascending order to determine the deepest active
+/// direct spot ratio between `(tok_a, tok_b)`.
+fn best_direct_spot_from_pools(
+    snapshot: &PoolSnapshot,
+    pools: &[PoolId],
+    tok_a: TokenId,
+    tok_b: TokenId,
+    side: AdjacencySide,
+) -> Option<(U256, U256)> {
+    let mut best_instant: Option<(U256, usize, U256, U256)> = None;
+    let mut probed_candidates: SmallVec<[(U256, usize, PoolId); 16]> = SmallVec::new();
+
+    for (scan_idx, &pid) in pools.iter().enumerate() {
+        if !snapshot.bitmaps.active_pools.contains(pid.0) {
+            continue;
+        }
+        let min_instant = best_instant.map_or(U256::ZERO, |(d, _, _, _)| d);
+        match inspect_direct_pool_spot(snapshot, pid, tok_a, tok_b, side, min_instant) {
+            Some(DirectPoolSpot::Immediate(depth_a, num_b, den_a))
+                if !depth_a.is_zero()
+                    && !num_b.is_zero()
+                    && !den_a.is_zero()
+                    && depth_a > min_instant =>
+            {
+                best_instant = Some((depth_a, scan_idx, num_b, den_a));
+            }
+            Some(DirectPoolSpot::NeedsProbe(depth_a)) if depth_a > min_instant => {
+                probed_candidates.push((depth_a, scan_idx, pid));
+            }
+            _ => {}
+        }
+    }
+
+    if probed_candidates.len() > 1 {
+        probed_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    for (depth_a, scan_idx, pid) in probed_candidates {
+        if let Some((best_depth, best_idx, _, _)) = best_instant
+            && (depth_a < best_depth || (depth_a == best_depth && scan_idx >= best_idx))
+        {
+            break;
+        }
+        if let Some((_, num_b, den_a)) =
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, depth_a)
+            && !num_b.is_zero()
+            && !den_a.is_zero()
+        {
+            return Some((num_b, den_a));
+        }
+    }
+
+    best_instant.map(|(_, _, num_b, den_a)| (num_b, den_a))
+}
+
 /// Computes an exact integer reference clearing ratio `(num_b, den_a)` (units of `tok_b` per unit
 /// of `tok_a`) from active snapshot pool reserves or `TokenMeta::base_price_hint_e18` (ZERO floats).
 fn reference_clearing_ratio(
@@ -1749,61 +2068,44 @@ fn reference_clearing_ratio(
     tok_b: TokenId,
 ) -> Option<(U256, U256)> {
     // Prefer deepest active direct pool between tok_a and tok_b for fair marginal spot price.
-    // Both CSR adjacency slices enumerate incident pools in ascending PoolId order, so scanning
-    // `min(deg(tok_a), deg(tok_b))` visits every shared direct pool in the exact same order.
-    // Non-CP pools defer their two-way AMM probe until candidates are ordered deepest-first
-    // (earliest scan index on ties), preserving exact strict `>` tie-breaking across all pools
-    // while avoiding probes on strictly shallower pools.
-    if let Some(pools_a) = snapshot.pools_for_token(tok_a) {
-        let (pools, side) = match snapshot.pools_for_token(tok_b) {
-            Some(pools_b) if pools_b.len() < pools_a.len() => (pools_b, AdjacencySide::TokenB),
-            _ => (pools_a, AdjacencySide::TokenA),
+    // Both CSR adjacency slices enumerate incident pools in ascending PoolId order; when both
+    // tokens are high-degree hubs, intersecting the two flat sorted `PoolId` slices isolates the
+    // shared direct pools without touching `active_pools` or `tokens_for_pool` on thousands of
+    // unrelated hub pools.
+    if let (Some(pools_a), Some(pools_b)) = (
+        snapshot.pools_for_token(tok_a),
+        snapshot.pools_for_token(tok_b),
+    ) {
+        let direct = if pools_a.len() >= SORTED_INTERSECT_MIN_DEGREE
+            && pools_b.len() >= SORTED_INTERSECT_MIN_DEGREE
+        {
+            match intersect_sorted_pools(pools_a, pools_b) {
+                PoolIntersection::Sorted(shared) => best_direct_spot_from_pools(
+                    snapshot,
+                    &shared,
+                    tok_a,
+                    tok_b,
+                    AdjacencySide::TokenA,
+                ),
+                PoolIntersection::Unsorted => {
+                    let (pools, side) = if pools_b.len() < pools_a.len() {
+                        (pools_b, AdjacencySide::TokenB)
+                    } else {
+                        (pools_a, AdjacencySide::TokenA)
+                    };
+                    best_direct_spot_from_pools(snapshot, pools, tok_a, tok_b, side)
+                }
+            }
+        } else {
+            let (pools, side) = if pools_b.len() < pools_a.len() {
+                (pools_b, AdjacencySide::TokenB)
+            } else {
+                (pools_a, AdjacencySide::TokenA)
+            };
+            best_direct_spot_from_pools(snapshot, pools, tok_a, tok_b, side)
         };
-        let mut best_instant: Option<(U256, usize, U256, U256)> = None;
-        let mut probed_candidates: SmallVec<[(U256, usize, PoolId); 16]> = SmallVec::new();
-
-        for (scan_idx, &pid) in pools.iter().enumerate() {
-            if !snapshot.bitmaps.active_pools.contains(pid.0) {
-                continue;
-            }
-            let min_instant = best_instant.map_or(U256::ZERO, |(d, _, _, _)| d);
-            match inspect_direct_pool_spot(snapshot, pid, tok_a, tok_b, side, min_instant) {
-                Some(DirectPoolSpot::Immediate(depth_a, num_b, den_a))
-                    if !depth_a.is_zero()
-                        && !num_b.is_zero()
-                        && !den_a.is_zero()
-                        && depth_a > min_instant =>
-                {
-                    best_instant = Some((depth_a, scan_idx, num_b, den_a));
-                }
-                Some(DirectPoolSpot::NeedsProbe(depth_a)) if depth_a > min_instant => {
-                    probed_candidates.push((depth_a, scan_idx, pid));
-                }
-                _ => {}
-            }
-        }
-
-        if probed_candidates.len() > 1 {
-            probed_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        }
-
-        for (depth_a, scan_idx, pid) in probed_candidates {
-            if let Some((best_depth, best_idx, _, _)) = best_instant
-                && (depth_a < best_depth || (depth_a == best_depth && scan_idx >= best_idx))
-            {
-                break;
-            }
-            if let Some((_, num_b, den_a)) =
-                probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, depth_a)
-                && !num_b.is_zero()
-                && !den_a.is_zero()
-            {
-                return Some((num_b, den_a));
-            }
-        }
-
-        if let Some((_, _, num_b, den_a)) = best_instant {
-            return Some((num_b, den_a));
+        if direct.is_some() {
+            return direct;
         }
     }
 
@@ -3332,6 +3634,65 @@ mod tests {
         );
     }
 
+    const MAX_TEST_WORKERS: usize = 16;
+
+    fn run_indexed_parallel<T: Sync>(
+        items: &[T],
+        check: impl Fn(usize, &T) -> Result<(), String> + Sync,
+    ) {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::num::NonZeroUsize;
+        use std::thread;
+
+        let workers = thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_TEST_WORKERS)
+            .min(items.len().max(1));
+        if workers <= 1 {
+            for (idx, item) in items.iter().enumerate() {
+                let res = check(idx, item);
+                assert!(res.is_ok(), "{res:?}");
+            }
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let check_ref = &check;
+        let failures: Vec<String> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next;
+                handles.push(scope.spawn(move || {
+                    let mut local_err = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Err(msg) = check_ref(idx, item) {
+                            local_err.push(msg);
+                            break;
+                        }
+                    }
+                    local_err
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| vec!["worker panicked".to_owned()])
+                })
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{}",
+            failures
+                .first()
+                .map_or("parallel check failed", String::as_str)
+        );
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -3339,6 +3700,14 @@ mod tests {
     )]
     fn randomized_differential_parity_against_naive_reference() {
         use hpm_pool_state::{CustodyKind, SolidlyCurveKind};
+
+        struct DiffTrial {
+            num_tokens: usize,
+            tokens: Vec<hpm_pool_state::TokenMeta>,
+            specs: Vec<PoolSpec>,
+            first_asset: AssetId,
+            demands: Vec<TokenDemand>,
+        }
 
         let mut rng = SplitMix64::new(0xC0DE_5EED_2026_0001);
         let domains = [[0u8; 32], [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
@@ -3356,6 +3725,7 @@ mod tests {
             CheckpointAttestation::Unpreserved,
         ];
 
+        let mut trials = Vec::with_capacity(40);
         for trial in 0usize..40 {
             let num_tokens = 4usize.saturating_add(rng.next_usize(10)); // 4..13 tokens
             let mut tokens = Vec::with_capacity(num_tokens);
@@ -3475,24 +3845,6 @@ mod tests {
                 }
             }
 
-            let snap = build_test_snapshot(tokens, &specs);
-
-            // 1. Exact clearing-ratio parity across all ordered token pairs.
-            for a in 0..num_tokens {
-                for b in 0..num_tokens {
-                    if a == b {
-                        continue;
-                    }
-                    let ta = TokenId(u32::try_from(a).unwrap_or(0));
-                    let tb = TokenId(u32::try_from(b).unwrap_or(0));
-                    assert_eq!(
-                        reference_clearing_ratio(&snap, ta, tb),
-                        naive_reference_clearing_ratio(&snap, ta, tb),
-                        "trial {trial}: clearing ratio mismatch on ({a}, {b})"
-                    );
-                }
-            }
-
             // 2. Alternate small (1..=32) and large (33..=128) demand batches across thresholds.
             let num_demands = if trial.checked_rem(2) == Some(0) {
                 1usize.saturating_add(rng.next_usize(32))
@@ -3571,41 +3923,77 @@ mod tests {
                 });
             }
 
-            let opt_cow =
-                run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("opt RouterCow");
-            let ref_cow = naive_run_cow_netting(&snap, &demands, NettingMode::RouterCow)
-                .expect("naive RouterCow");
-            assert_eq!(
-                opt_cow, ref_cow,
-                "trial {trial} (n={num_demands}): RouterCow mismatch against naive reference"
-            );
+            trials.push(DiffTrial {
+                num_tokens,
+                tokens,
+                specs,
+                first_asset: *assets.first().expect("asset 0"),
+                demands,
+            });
+        }
 
-            let opt_flow =
-                run_cow_netting(&snap, &demands, NettingMode::FlowOnly).expect("opt FlowOnly");
-            let ref_flow = naive_run_cow_netting(&snap, &demands, NettingMode::FlowOnly)
-                .expect("naive FlowOnly");
-            assert_eq!(
-                opt_flow, ref_flow,
-                "trial {trial} (n={num_demands}): FlowOnly mismatch against naive reference"
-            );
+        run_indexed_parallel(&trials, |trial, t| {
+            let snap = build_test_snapshot(t.tokens.clone(), &t.specs);
+
+            // 1. Exact clearing-ratio parity across all ordered token pairs.
+            for a in 0..t.num_tokens {
+                for b in 0..t.num_tokens {
+                    if a == b {
+                        continue;
+                    }
+                    let ta = TokenId(u32::try_from(a).unwrap_or(0));
+                    let tb = TokenId(u32::try_from(b).unwrap_or(0));
+                    let opt = reference_clearing_ratio(&snap, ta, tb);
+                    let expected = naive_reference_clearing_ratio(&snap, ta, tb);
+                    if opt != expected {
+                        return Err(format!(
+                            "trial {trial}: clearing ratio mismatch on ({a}, {b}): opt={opt:?} expected={expected:?}"
+                        ));
+                    }
+                }
+            }
+
+            let num_demands = t.demands.len();
+            let opt_cow = run_cow_netting(&snap, &t.demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: opt RouterCow err {e}"))?;
+            let ref_cow = naive_run_cow_netting(&snap, &t.demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: naive RouterCow err {e}"))?;
+            if opt_cow != ref_cow {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): RouterCow mismatch against naive reference"
+                ));
+            }
+
+            let opt_flow = run_cow_netting(&snap, &t.demands, NettingMode::FlowOnly)
+                .map_err(|e| format!("trial {trial}: opt FlowOnly err {e}"))?;
+            let ref_flow = naive_run_cow_netting(&snap, &t.demands, NettingMode::FlowOnly)
+                .map_err(|e| format!("trial {trial}: naive FlowOnly err {e}"))?;
+            if opt_flow != ref_flow {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): FlowOnly mismatch against naive reference"
+                ));
+            }
 
             // Inject an absent token demand and check flow_only_residuals parity too.
             let missing = AssetId::erc20(Chain::Base, test_addr(999_999));
-            let mut demands_absent = demands;
+            let mut demands_absent = t.demands.clone();
             demands_absent.push(TokenDemand::simple(
-                *assets.first().expect("asset 0"),
+                t.first_asset,
                 missing,
                 U256::from(123u64),
                 U256::from(1u64),
             ));
-            let opt_res = flow_only_residuals(&snap, &demands_absent).expect("opt residuals");
-            let ref_res =
-                naive_flow_only_residuals(&snap, &demands_absent).expect("naive residuals");
-            assert_eq!(
-                opt_res, ref_res,
-                "trial {trial} (n={num_demands}): flow_only_residuals mismatch against naive reference"
-            );
-        }
+            let opt_res = flow_only_residuals(&snap, &demands_absent)
+                .map_err(|e| format!("trial {trial}: opt residuals err {e}"))?;
+            let ref_res = naive_flow_only_residuals(&snap, &demands_absent)
+                .map_err(|e| format!("trial {trial}: naive residuals err {e}"))?;
+            if opt_res != ref_res {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): flow_only_residuals mismatch against naive reference"
+                ));
+            }
+            Ok(())
+        });
     }
 
     fn build_weth_usdc_test_fixture() -> (PoolSnapshot, AssetId, AssetId) {
@@ -3747,7 +4135,8 @@ mod tests {
         let (snap, weth, usdc) = build_weth_usdc_test_fixture();
         let domain = [0x42u8; 32];
         let mut rng = SplitMix64::new(0xC077_BEEF_1010_2026);
-        for trial in 0..160usize {
+        let mut trials: Vec<Vec<TokenDemand>> = Vec::with_capacity(160);
+        for _ in 0..160usize {
             let num_demands = 34usize.saturating_add(rng.next_usize(96));
             let mut demands = Vec::with_capacity(num_demands);
             for _ in 0..num_demands {
@@ -3813,13 +4202,154 @@ mod tests {
                     kind: SwapDemandKind::SpendBucket,
                 });
             }
-            let opt = run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("opt fuzz");
-            let expected =
-                naive_run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("ref fuzz");
-            assert_eq!(
-                opt, expected,
-                "bucket pruning differential fuzz mismatch on trial {trial} (n={num_demands})"
-            );
+            trials.push(demands);
+        }
+
+        let snap_ref = &snap;
+        run_indexed_parallel(&trials, |trial, demands| {
+            let opt = run_cow_netting(snap_ref, demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: opt fuzz err {e}"))?;
+            let expected = naive_run_cow_netting(snap_ref, demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: ref fuzz err {e}"))?;
+            if opt != expected {
+                return Err(format!(
+                    "bucket pruning differential fuzz mismatch on trial {trial} (n={})",
+                    demands.len()
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn intersect_sorted_pools_covers_skewed_clustered_interleaved_duplicates_and_unsorted() {
+        let to_pids = |vals: &[u32]| vals.iter().copied().map(PoolId).collect::<Vec<_>>();
+
+        let unwrap_sorted = |res: PoolIntersection| match res {
+            PoolIntersection::Sorted(v) => Some(v),
+            PoolIntersection::Unsorted => None,
+        };
+
+        // 1. Disjoint ranges -> empty without scanning.
+        let lo = to_pids(&(0..30).collect::<Vec<_>>());
+        let hi = to_pids(&(40..70).collect::<Vec<_>>());
+        assert_eq!(
+            unwrap_sorted(intersect_sorted_pools(&lo, &hi))
+                .expect("disjoint sorted")
+                .len(),
+            0
+        );
+
+        // 2. Skewed degrees (20 vs 500) with duplicates on the small side.
+        let small = to_pids(&[
+            1, 5, 5, 19, 44, 99, 100, 100, 150, 200, 250, 300, 350, 400, 410, 420, 430, 440, 450,
+            499,
+        ]);
+        let large = to_pids(&(0..500).filter(|x| x % 5 == 0).collect::<Vec<_>>());
+        let expected_skewed = to_pids(&[
+            5, 100, 150, 200, 250, 300, 350, 400, 410, 420, 430, 440, 450,
+        ]);
+        assert_eq!(
+            unwrap_sorted(intersect_sorted_pools(&small, &large))
+                .expect("skewed sorted")
+                .as_slice(),
+            expected_skewed.as_slice()
+        );
+
+        // 3. Clustered hub-to-hub runs exercising galloping trigger + duplicate dedup.
+        let mut a_vals: Vec<u32> = (0..120).collect();
+        a_vals.extend([120, 120, 500]);
+        a_vals.extend(600..720);
+        let mut b_vals: Vec<u32> = (200..499).collect();
+        b_vals.extend([500, 500, 605, 650, 719]);
+        b_vals.extend(800..900);
+        assert_eq!(
+            unwrap_sorted(intersect_sorted_pools(&to_pids(&a_vals), &to_pids(&b_vals)))
+                .expect("clustered sorted")
+                .as_slice(),
+            to_pids(&[500, 605, 650, 719]).as_slice()
+        );
+
+        // 4. Unsorted slices trigger clean fallback.
+        let unsorted = to_pids(&[
+            50, 10, 20, 30, 40, 5, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+        ]);
+        let sorted = to_pids(&(0..200).collect::<Vec<_>>());
+        assert!(matches!(
+            intersect_sorted_pools(&unsorted, &sorted),
+            PoolIntersection::Unsorted
+        ));
+    }
+
+    #[test]
+    fn reference_clearing_ratio_hub_to_hub_matches_naive_across_high_degree_snapshot() {
+        let num_tokens = 64u32;
+        let tokens: Vec<hpm_pool_state::TokenMeta> = (0..num_tokens)
+            .map(|i| {
+                let mut bytes = [0u8; 20];
+                let be = i.saturating_add(1).to_be_bytes();
+                bytes[16] = be[0];
+                bytes[17] = be[1];
+                bytes[18] = be[2];
+                bytes[19] = be[3];
+                hpm_pool_state::TokenMeta {
+                    address: hpm_pool_state::AddressBytes::from(alloy_primitives::Address::from(
+                        bytes,
+                    )),
+                    decimals: if i == 1 || i == 2 { 6 } else { 18 },
+                    flags: hpm_pool_state::TokenFlags::NONE,
+                    custody_kind: hpm_pool_state::CustodyKind::FungibleErc20,
+                    base_price_hint_e18: if i == 1 || i == 2 {
+                        1_000_000_000_000_000_000u128
+                    } else {
+                        3_000_000_000_000_000_000_000u128
+                    },
+                }
+            })
+            .collect();
+        let mut specs = Vec::new();
+        for i in 0..240u32 {
+            let hub = TokenId(i % 3);
+            let tail = TokenId(3 + (i % (num_tokens - 3)));
+            specs.push(PoolSpec::UniV2 {
+                t0: hub,
+                t1: tail,
+                r0: 1_000_000_000_000_000_000u128,
+                r1: 2_000_000_000_000_000_000u128,
+                active: i % 7 != 0,
+            });
+            if i == 50 || i == 150 || i == 210 {
+                specs.push(PoolSpec::UniV2 {
+                    t0: TokenId(0),
+                    t1: TokenId(1),
+                    r0: 5_000_000_000_000_000_000u128.saturating_add(u128::from(i)),
+                    r1: 15_000_000_000u128,
+                    active: true,
+                });
+                specs.push(PoolSpec::AeroV2 {
+                    t0: TokenId(1),
+                    t1: TokenId(2),
+                    r0: U256::from(9_000_000_000_000u128),
+                    r1: U256::from(9_000_000_000_000u128),
+                    kind: hpm_pool_state::SolidlyCurveKind::Stable,
+                    dec0: 6,
+                    dec1: 6,
+                    active: true,
+                });
+            }
+        }
+        let snap = build_test_snapshot(tokens, &specs);
+        for a in 0..5u32 {
+            for b in 0..5u32 {
+                if a == b {
+                    continue;
+                }
+                assert_eq!(
+                    reference_clearing_ratio(&snap, TokenId(a), TokenId(b)),
+                    naive_reference_clearing_ratio(&snap, TokenId(a), TokenId(b)),
+                    "high-degree hub pair ({a}, {b}) mismatch"
+                );
+            }
         }
     }
 }

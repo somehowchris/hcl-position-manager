@@ -1611,15 +1611,51 @@ fn state_store_reservations_of_one_run_are_released_without_touching_another() {
         .reserve_earmarks(second.run, &[(second_key, 70)])
         .expect("reserved");
 
+    // On Unix the file can be read while redb holds its exclusive lock. Compare while
+    // the store is open, since closing it can itself change the file.
+    #[cfg(unix)]
+    let before = std::fs::read(&fixture.path).expect("read store before cleanup");
     store.release_reservations(first.run).expect("released");
     store
         .release_reservations(first.run)
         .expect("releasing again is a no-op");
+    #[cfg(unix)]
+    assert!(
+        before == std::fs::read(&fixture.path).expect("read store after cleanup"),
+        "cleanup after abort must not commit an empty transaction"
+    );
     assert_eq!(earmark_of(&store, &first_key).reserved, None);
     assert_eq!(
         earmark_of(&store, &second_key).reserved,
         Some((second.run, 70))
     );
+
+    store
+        .release_reservations(second.run)
+        .expect("the second run still has work");
+    drop(store);
+    assert_eq!(earmark_of(&fixture.open(), &second_key).reserved, None);
+}
+
+#[test]
+fn state_store_empty_release_still_reports_an_incompatible_earmark_table() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    txn.delete_table(RAW_ACTIVE_EARMARKS).expect("delete index");
+    let wrong: TableDefinition<'_, u64, ()> = TableDefinition::new("idx_active_earmarks");
+    txn.open_table(wrong)
+        .expect("replace index with wrong key type");
+    txn.commit().expect("commit");
+    drop(db);
+
+    let store = fixture.open();
+    assert!(matches!(
+        store.release_reservations(run_id(0xa1)),
+        Err(StateError::Storage(redb::Error::TableTypeMismatch(error)))
+            if error.table() == RAW_ACTIVE_EARMARKS.name()
+    ));
 }
 
 #[test]
@@ -2379,6 +2415,30 @@ fn state_store_release_batch_reports_errors_in_op_order() {
 }
 
 #[test]
+fn state_store_release_batch_stops_at_the_first_policy_refusal() {
+    let (fixture, run) = release_fixture(6, 1);
+    // A later target would fail conservation if the scan planned past the refusal.
+    let mut later = earmark_of(&fixture.open(), &earmark_key_of(run_id(1), 0, 5, 0));
+    later.spent.push(spend(run, 0, PLAN_BLOCK + 2, 1_001));
+    overwrite_earmark(&fixture, &later.key, &later);
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let mut policy = policy(policy_id(1), &[10_000]);
+    policy.sources = vec![vault(4)];
+    let desired = BTreeMap::from([("compound".to_owned(), policy)]);
+    let ops = [0, 1, 2, 3, 4, 5].map(detach);
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SourceStillAttached,
+            ..
+        })
+    ));
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), before);
+}
+
+#[test]
 fn state_store_release_batch_ignores_stale_active_index_entries() {
     let (fixture, run) = release_fixture(4, 1);
     let store = fixture.open();
@@ -2625,6 +2685,205 @@ fn state_store_forget_keeps_a_binding_an_executable_in_flight_may_settle() {
         .forget(Chain::Base, HOLDER, &position("vault"))
         .expect("forgotten once settled");
     assert!(snapshot(&store).bindings.is_empty());
+}
+
+fn forget_op(name: &str) -> StateOp {
+    StateOp::Forget {
+        resource: position(name),
+    }
+}
+
+#[test]
+fn state_store_forget_batch_removes_bindings_and_unsettled_sources_on_pinned_chains() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut run = apply_run(run_id(0xa1), HOLDER, 1);
+    let mainnet = Chain::EthereumMainnet;
+    run.artifact.blocks.insert(
+        mainnet,
+        BlockRef {
+            chain: mainnet,
+            ..block(PLAN_BLOCK)
+        },
+    );
+    for &chain in run.artifact.blocks.keys() {
+        for name in ["old", "vault"] {
+            let imported = BindingOrigin::Imported { block: PLAN_BLOCK };
+            store
+                .import_binding(&BindingRecord {
+                    chain,
+                    ..binding(name, HOLDER, imported, settled_at(PLAN_BLOCK))
+                })
+                .expect("imported");
+        }
+    }
+    store.begin_run(&run).expect("run begins");
+    let approval = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    store.write_pending(&approval).expect("unrelated approval");
+    let ops = [forget_op("old"), forget_op("old"), forget_op("vault")];
+    store
+        .apply_state_ops(run.run, &ops, &BTreeMap::new())
+        .expect("duplicate removal is harmless");
+    drop(store);
+
+    let reopened = fixture.open();
+    assert!(snapshot(&reopened).bindings.is_empty());
+    assert!(
+        reopened
+            .snapshot(mainnet, HOLDER)
+            .expect("mainnet")
+            .bindings
+            .is_empty()
+    );
+    assert_eq!(reopened.unsettled_sources().expect("sources"), Vec::new());
+    assert_eq!(snapshot(&reopened).pending, [approval]);
+}
+
+#[test]
+fn state_store_forget_batch_reports_the_first_blocked_op_and_rolls_back() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    for (name, number) in [
+        ("old", PLAN_BLOCK),
+        ("spare", PLAN_BLOCK + 1),
+        ("left", PLAN_BLOCK + 2),
+        ("right", PLAN_BLOCK + 2),
+        ("both", PLAN_BLOCK + 2),
+    ] {
+        let imported = BindingOrigin::Imported { block: number };
+        store
+            .import_binding(&binding(name, HOLDER, imported, settled_at(number)))
+            .expect("imported");
+    }
+    let run = apply_run(run_id(0xa1), HOLDER, 2);
+    store.begin_run(&run).expect("run begins");
+    for (step, name) in [(0, "left"), (1, "right")] {
+        let kind = PendingKind::Harvest {
+            resources: vec![position(name), position("both")],
+        };
+        let record = pending(&run, step, kind, written(run.run, step));
+        store.write_pending(&record).expect("written");
+        store
+            .mark_pending(record.executable, broadcast(run.run, step))
+            .expect("broadcast");
+        let landed = included(run.run, step, step_number(step));
+        store
+            .mark_pending(record.executable, landed)
+            .expect("included");
+        store
+            .advance_run(run.run, step + 1, RunState::Active)
+            .expect("advance without settling");
+    }
+    let before = snapshot(&store);
+    let sources = store.unsettled_sources().expect("sources");
+    let left = executable_id(run.run, 0);
+    let right = executable_id(run.run, 1);
+    // Both op orders must win over index order. A shared target breaks the tie by executable ID.
+    for (first, last, expected) in [
+        ("left", "right", left),
+        ("right", "left", right),
+        ("both", "right", left.min(right)),
+    ] {
+        let ops = [
+            forget_op("old"),
+            forget_op("spare"),
+            forget_op(first),
+            forget_op(last),
+        ];
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &BTreeMap::new()),
+            Err(StateError::BindingInFlight { chain: Chain::Base, holder: HOLDER, address, executable })
+                if address == position(first).to_string() && executable == expected
+        ));
+    }
+    let mixed = [
+        forget_op("old"),
+        forget_op("spare"),
+        StateOp::Unmanage {
+            resource: position("spare"),
+            ends_at: None,
+        },
+        forget_op("left"),
+        forget_op("right"),
+    ];
+    assert!(matches!(
+        store.apply_state_ops(run.run, &mixed, &BTreeMap::new()),
+        Err(StateError::BindingNotFound { address, .. }) if address == position("spare").to_string()
+    ));
+    drop(store);
+
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(reopened.unsettled_sources().expect("sources"), sources);
+    reopened.verify_invariants().expect("no partial writes");
+}
+
+#[test]
+fn state_store_forget_batches_preserve_errors_and_roll_back_intervening_earmark_edits() {
+    let (fixture, store, run) = state_ops_store();
+    let kind = PendingKind::Update {
+        resource: position("vault"),
+    };
+    let blocker = pending(&run, 0, kind, written(run.run, 0));
+    store.write_pending(&blocker).expect("pending update");
+    let mut desired = compound_v2();
+    desired
+        .get_mut("compound")
+        .expect("desired policy")
+        .sources
+        .clear();
+    let release = StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::SourceRemoved {
+            source: position("vault"),
+        },
+    };
+    let invalid = StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    };
+
+    // Both earmark batches must run between the removals. The release sees the new children.
+    let mut ops = vec![forget_op("old"), forget_op("missing")];
+    ops.extend(vec![resplit_op(); 4]);
+    ops.extend([detach(0), detach(1), detach(2), release]);
+    let prefix = ops.len();
+    ops.extend([forget_op("missing"), forget_op("vault"), invalid]);
+    let before = snapshot(&store);
+    let sources = store.unsettled_sources().expect("sources");
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &desired),
+        Err(StateError::BindingInFlight { chain: Chain::Base, holder: HOLDER, address, executable })
+            if address == position("vault").to_string() && executable == blocker.executable
+    ));
+    assert_eq!(snapshot(&store), before);
+    ops.get_mut(prefix..).expect("tail").rotate_right(1);
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::StillDesired,
+            ..
+        })
+    ));
+    drop(store);
+
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy after rollback");
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(reopened.unsettled_sources().expect("sources"), sources);
+    ops.truncate(prefix);
+    let individual = reference.open();
+    for op in &ops {
+        individual
+            .apply_state_ops(run.run, std::slice::from_ref(op), &desired)
+            .expect("single op");
+    }
+    reopened
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("valid prefix");
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    reopened.verify_invariants().expect("conserved after retry");
 }
 
 #[test]
@@ -3154,6 +3413,56 @@ fn state_store_drop_reorged_restores_a_destroyed_binding() {
         Some(&imported)
     );
     store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_repeated_block_sources_keep_forks_and_chain_boundaries() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = run_id(0xa1);
+    let number = PLAN_BLOCK + 1;
+    let marks = (0..128)
+        .map(|i| earmark(earmark_key_of(run, 0, i, 0), "compound", number, 100))
+        .collect();
+    harvest(&store, run, HOLDER, number, marks);
+    let hash = block_hash(number);
+    let fork = B256::repeat_byte(0xaa);
+    for (name, chain, block_hash) in [
+        ("first", Chain::Base, hash),
+        ("second", Chain::Base, hash),
+        ("fork", Chain::Base, fork),
+        ("other", Chain::Optimism, hash),
+    ] {
+        let mut rec = binding(
+            name,
+            HOLDER,
+            BindingOrigin::Imported { block: number },
+            Finality::Settled {
+                block: number,
+                block_hash,
+            },
+        );
+        rec.chain = chain;
+        store.import_binding(&rec).expect("imported");
+    }
+    let sources = store.unsettled_sources().expect("sources");
+    assert_eq!(
+        sources,
+        vec![
+            (Chain::Optimism, hash, number),
+            (Chain::Base, hash.min(fork), number),
+            (Chain::Base, hash.max(fork), number)
+        ]
+    );
+    assert!(
+        sources.capacity() < 128,
+        "repeated earmarks should not expand the output per row"
+    );
+    store.mark_final(Chain::Base, number).expect("safe");
+    assert_eq!(
+        store.unsettled_sources().expect("unsettled"),
+        vec![(Chain::Optimism, hash, number)]
+    );
 }
 
 #[test]

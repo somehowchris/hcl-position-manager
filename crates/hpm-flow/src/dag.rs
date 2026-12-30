@@ -2997,18 +2997,9 @@ fn lift_ir_node(
         _ => None,
     };
     let batch_id = ir.batch_id.or(ir.provenance.in_tx_batch).or(in_tx_avail);
-    let mut required_boundaries: SmallVec<[BoundaryId; 2]> = SmallVec::new();
-    for &boundary_id in ir.provenance.required_boundaries() {
-        if !required_boundaries.contains(&boundary_id) {
-            required_boundaries.push(boundary_id);
-        }
-    }
-    if let Availability::AfterReceipt(boundary_id) = ir.availability
-        && !required_boundaries.contains(&boundary_id)
-    {
-        required_boundaries.push(boundary_id);
-    }
-    required_boundaries.sort_unstable();
+    // ActionGraph::push_node merges the primary availability into provenance
+    // and normalizes it. Its read-only nodes already carry the full sorted union.
+    let required_boundaries = SmallVec::from_slice(ir.provenance.required_boundaries());
 
     let produced_boundary = ir.produced_boundary.or_else(|| {
         if matches!(ir.op, IrOp::Bridge { .. }) {
@@ -3075,6 +3066,54 @@ fn lift_ir_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifting_preserves_normalized_receipt_union_and_primary_boundary() {
+        let mut graph = ActionGraph::new();
+        let mut provenance = hpm_domain::AvailabilityProvenance::default();
+        provenance
+            .boundary_ids
+            .extend((0..70).rev().map(BoundaryId));
+        provenance.boundary_ids.push(BoundaryId(2));
+        let node = IrNode {
+            id: hpm_execution_ir::NodeId(0),
+            label: "join".to_owned(),
+            chain: Chain::Base,
+            op: IrOp::Assert {
+                label: "joined".to_owned(),
+            },
+            inputs: SmallVec::new(),
+            outputs: SmallVec::new(),
+            stage: Stage::Transaction,
+            availability: Availability::AfterReceipt(BoundaryId(70)),
+            provenance,
+            execution_target: None,
+            batch_id: None,
+            produced_boundary: None,
+            effects: hpm_domain::EffectSet::from_bits(hpm_domain::EffectSet::ASSERT),
+            custody: None,
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            source_span: None,
+        };
+        assert!(graph.push_node(node).is_ok());
+        let arena = FlowDagArena::from_action_graph(
+            &graph,
+            ExecutionTarget::Weiroll,
+            Address::ZERO,
+            Address::ZERO,
+        )
+        .expect("lift");
+        let expected: Vec<_> = (0..=70).map(BoundaryId).collect();
+        assert_eq!(
+            arena
+                .get(GraphIdx(0))
+                .expect("join")
+                .required_boundaries
+                .as_slice(),
+            expected.as_slice()
+        );
+    }
 
     #[test]
     fn flow_vertex_inline_footprint_is_compact() {
@@ -3545,6 +3584,51 @@ mod tests {
                 (1, 2, DependencyKind::SnapshotGuard, None, None),
             ]
         );
+    }
+
+    #[test]
+    fn pass4_overlapping_completed_lanes_match_unranked_reference() {
+        use hpm_execution_ir::{AccessMode, ResourceKey};
+
+        let mut arena = FlowDagArena::new();
+        // Lanes 0 and 1 are complete chains with no path between them.
+        // Lane 2 reuses a transitive path in each and must connect the two.
+        // Lane 3 needs paths involving both tagged and untagged vertices.
+        let lanes: &[&[u8]] = &[
+            &[0, 2, 2],
+            &[0],
+            &[0, 2],
+            &[1, 2],
+            &[1],
+            &[1, 2, 3],
+            &[3],
+            &[3],
+        ];
+        for keys in lanes {
+            let resources = keys
+                .iter()
+                .map(|&id| ResourceAccess {
+                    key: ResourceKey::NonceDomain {
+                        chain: Chain::Base,
+                        sender: Address::with_last_byte(id),
+                    },
+                    mode: AccessMode::Write,
+                })
+                .collect();
+            arena
+                .push_vertex(test_vertex("update", Address::ZERO, resources))
+                .expect("vertex");
+        }
+
+        let mut expected = arena.clone();
+        let expected_topo = unranked_pass4d_reference(&mut expected);
+        let config = crate::passes::FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut acc = crate::passes::OptimizationAccumulator::default();
+        let actual_topo =
+            crate::passes::serialization::run_pass4_serialization(&mut arena, &config, &mut acc)
+                .expect("pass4");
+        assert_eq!(actual_topo, expected_topo);
+        assert_eq!(arena.edges(), expected.edges());
     }
 
     #[test]

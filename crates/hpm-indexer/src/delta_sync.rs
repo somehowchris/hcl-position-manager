@@ -22,10 +22,10 @@ use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta,
-    ClmmSoA, JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId,
-    TokenMeta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
+    AddressBytes, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta, ClmmSoA,
+    JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+    PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId, TokenMeta, U256Bytes,
+    UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
@@ -491,10 +491,12 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
         }
 
-        let mut working = PoolSnapshot::clone(active.as_ref());
+        // Header and log reads can stall or fail. Keep the reconciled snapshot
+        // shared until a rollback or forward application needs a private copy.
+        let mut working = Arc::clone(&active);
         let mut reorg_recovery = if diverged {
             Some(
-                self.rollback_to_common_ancestor(chain, &mut working)
+                self.rollback_to_common_ancestor(chain, Arc::make_mut(&mut working))
                     .await?,
             )
         } else {
@@ -502,7 +504,9 @@ impl<'a> DeltaSyncEngine<'a> {
         };
         if target_block <= working.header.block_number {
             // Publish the rollback or restore the reconciled baseline if a writer replaced it.
-            let published = self.store.set_active_snapshot_in_memory(chain, working)?;
+            let published = self
+                .store
+                .set_active_snapshot_in_memory(chain, Arc::unwrap_or_clone(working))?;
             return Ok(DeltaSyncReport::without_forward_blocks(
                 chain,
                 published,
@@ -537,6 +541,7 @@ impl<'a> DeltaSyncEngine<'a> {
             )?;
         }
 
+        let mut working = Arc::unwrap_or_clone(working);
         if self.non_log_refresh_mode == NonLogRefreshMode::PublishedBlockOnly {
             return Box::pin(self.sync_published_windows(
                 chain,
@@ -571,6 +576,10 @@ impl<'a> DeltaSyncEngine<'a> {
         };
 
         let mut pending_batch = PendingSyncBatch::default();
+        // Log updates never change which pool families require pinned reads. Recheck
+        // after a factory admission. A single-block sync already checks each family
+        // during its inline refresh, so avoid a separate scan there.
+        let mut needs_refresh = headers.len() == 1 || has_any_pinned_refresh_pools(&working);
         let mut win_start: usize = 0;
         while win_start < headers.len() {
             let win_end = win_start
@@ -581,7 +590,7 @@ impl<'a> DeltaSyncEngine<'a> {
             // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
             // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
             // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
-            let did_prefetch = window_headers.len() > 1 && has_any_pinned_refresh_pools(&working);
+            let did_prefetch = window_headers.len() > 1 && needs_refresh;
             let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
                 if did_prefetch {
                     self.prefetch_block_window(
@@ -621,7 +630,6 @@ impl<'a> DeltaSyncEngine<'a> {
                 let block_logs = logs_by_block
                     .get(&hdr.block_number)
                     .map_or(&[][..], Vec::as_slice);
-                let block_log_count = block_logs.len();
                 let blocks_since_disk = last_disk_checkpoint_block
                     .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
                 let checkpoint_mode = if cadence <= 1
@@ -643,6 +651,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         );
                         return Err(err);
                     }
+                    // None triggers inline refresh. When the snapshot has only log-driven
+                    // pools, the four refreshes would all return empty results.
+                    None if !needs_refresh => Some(PrefetchedBlockRefresh::default()),
                     None => None,
                 };
                 let (counts, block_creations, new_watch_addrs, snap_path) =
@@ -672,7 +683,9 @@ impl<'a> DeltaSyncEngine<'a> {
                         }
                     };
                 blocks_applied = blocks_applied.saturating_add(1);
-                logs_processed = logs_processed.saturating_add(block_log_count);
+                if let Some(logs) = logs_by_block.remove(&hdr.block_number) {
+                    logs_processed = logs_processed.saturating_add(logs.len());
+                }
                 uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
                 clmm_updates = clmm_updates.saturating_add(counts.clmm);
                 auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
@@ -709,6 +722,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         )
                         .await?;
                     }
+                    needs_refresh = has_any_pinned_refresh_pools(&working);
                     next_win_start = idx.saturating_add(1);
                     break;
                 }
@@ -786,7 +800,7 @@ impl<'a> DeltaSyncEngine<'a> {
     async fn fetch_verified_headers_and_logs(
         &self,
         chain: Chain,
-        working: &mut PoolSnapshot,
+        working: &mut Arc<PoolSnapshot>,
         lookup: &PoolAddressLookup,
         target_block: u64,
         reorg_recovery: &mut Option<ReorgRecoveryReport>,
@@ -814,7 +828,9 @@ impl<'a> DeltaSyncEngine<'a> {
 
             if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
                 if attempt == 0 {
-                    let recovery = self.rollback_to_common_ancestor(chain, working).await?;
+                    let recovery = self
+                        .rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                        .await?;
                     *reorg_recovery = Some(recovery);
                     continue;
                 }
@@ -902,8 +918,10 @@ impl<'a> DeltaSyncEngine<'a> {
             if let Some((expected, observed)) = post_scan_reorg {
                 if attempt == 0 {
                     if self.tip_diverged(chain, working).await? {
-                        *reorg_recovery =
-                            Some(self.rollback_to_common_ancestor(chain, working).await?);
+                        *reorg_recovery = Some(
+                            self.rollback_to_common_ancestor(chain, Arc::make_mut(working))
+                                .await?,
+                        );
                     }
                     continue;
                 }
@@ -1094,17 +1112,16 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let ancestor_bytes = B256Bytes::from(ancestor_hash);
         // Validate unwind plan (primary + mandatory atomic aux rows) non-destructively first (`R2-M3`).
-        let planned = self.store.journal().plan_rollback_to_block_with_aux(
+        let unwound_blocks = self.store.journal().validate_rollback_to_block_with_aux(
             chain,
             ancestor_block,
             ancestor_bytes,
-            AuxDeltaPresencePolicy::RequirePresent,
         )?;
         tracing::warn!(
             %chain,
             rolled_back_from = local_tip,
             common_ancestor = ancestor_block,
-            unwound_blocks = planned.len(),
+            unwound_blocks,
             "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
@@ -1246,12 +1263,7 @@ impl<'a> DeltaSyncEngine<'a> {
         working.header.parent_hash = B256Bytes::from(header.parent_hash);
         working.header.state_root = B256Bytes::from(header.state_root);
         working.header.timestamp = header.timestamp;
-        if aux_delta.clmm_tick_net_deltas.is_empty() && aux_delta.extended_pool_deltas.is_empty() {
-            let touched = collect_touched_pool_ids(working, &delta, &aux_delta);
-            working.validate_incremental_reserve_mutation(&touched)?;
-        } else {
-            working.validate_invariants()?;
-        }
+        validate_block_mutations(working, &delta, &aux_delta)?;
 
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
@@ -2301,6 +2313,49 @@ fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
         || crate::hydration::refresh::has_extended_pools(working)
         || crate::hydration::refresh::has_v4_fee_pools(working)
         || crate::hydration::refresh::has_solidly_fee_pools(working)
+}
+
+/// An applied update between positive gross amounts changes only tick liquidity.
+/// The atomic tick writer checked the old values and bounds. Tick positions, page
+/// ranges and column lengths are unchanged, and every updated gross stays nonzero.
+/// Keep full validation for mixed, structural and large tick batches.
+fn validate_block_mutations(
+    working: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    let ticks = &aux.clmm_tick_net_deltas;
+    if aux.structural_swap.is_some()
+        || !aux.extended_pool_deltas.is_empty()
+        || (!ticks.is_empty()
+            && (ticks.len() > INLINE_ATOMIC_UPDATES_CAP
+                || aux.total_updates() != ticks.len()
+                || ticks
+                    .iter()
+                    .any(|d| d.prev_liquidity_gross == 0 || d.next_liquidity_gross == 0)))
+    {
+        working.validate_invariants()?;
+        return Ok(());
+    }
+
+    let mut touched = collect_touched_pool_ids(working, delta, aux);
+    // An out-of-range change need not have changed the pool's active liquidity.
+    for d in ticks {
+        let table = clmm_table_ref(working, d.protocol)?;
+        let row = usize::try_from(d.pool_row_index)
+            .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+        let pool = table
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick pool row out of bounds",
+            )))?;
+        if touched.last() != Some(pool) {
+            touched.push(*pool);
+        }
+    }
+    working.validate_incremental_reserve_mutation(&touched)?;
+    Ok(())
 }
 
 fn collect_touched_pool_ids(
@@ -11372,6 +11427,48 @@ mod pipeline_batch_tests {
     }
 
     #[tokio::test]
+    async fn fetching_forward_headers_and_logs_keeps_the_snapshot_shared() {
+        let tip = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"tip"),
+            parent_hash: keccak256(b"parent"),
+            timestamp: 1_750_000_000,
+        };
+        let (snapshot, _) = build_five_family_snapshot(&tip);
+        let lookup = PoolAddressLookup::from_snapshot(&snapshot, &HashMap::new(), &[]).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(TestBlock {
+            number: 1_001,
+            hash: keccak256(b"next"),
+            parent_hash: tip.hash,
+            timestamp: tip.timestamp + 2,
+        });
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let snapshot = Arc::new(snapshot);
+        let mut working = Arc::clone(&snapshot);
+        let mut recovery = None;
+
+        // The first range is valid. The second requests an unavailable header.
+        for target in [1_001, 1_002] {
+            let fetched = engine
+                .fetch_verified_headers_and_logs(
+                    Chain::Base,
+                    &mut working,
+                    &lookup,
+                    target,
+                    &mut recovery,
+                )
+                .await;
+            assert_eq!(fetched.is_ok(), target == 1_001);
+            assert!(recovery.is_none());
+            assert!(Arc::ptr_eq(&working, &snapshot));
+        }
+    }
+
+    #[tokio::test]
     async fn multi_block_pipelined_matches_sequential_bit_exact_parity() {
         let blk0 = TestBlock {
             number: 1_000,
@@ -11840,6 +11937,8 @@ mod pipeline_batch_tests {
 
         let rep = engine.sync_to_block(Chain::Base, 1_005).await.unwrap();
         assert_eq!(rep.blocks_applied, 5);
+        // Five original Sync logs, one creation and two later Sync logs from the new pair.
+        assert_eq!(rep.logs_processed, 8);
         assert_eq!(rep.factory_pool_creations.len(), 1);
         assert_eq!(rep.snapshot.uni_v2.addresses.len(), 2);
         assert_eq!(rep.snapshot.uni_v2.addresses[1].to_address(), new_pair);
@@ -11944,7 +12043,7 @@ mod pipeline_batch_tests {
         );
         assert!(corrupt.validate_invariants().is_err());
 
-        // Guard condition check: non-empty tick-net or extended deltas force full validation.
+        // Adding a tick changes the page shape, so this block needs full validation.
         let aux_with_tick = ReversibleAuxiliaryDelta {
             clmm_tick_net_deltas: vec![ClmmTickNetAuxDelta {
                 protocol: PoolKindTag::AeroCl,
@@ -11957,10 +12056,30 @@ mod pipeline_batch_tests {
             }],
             ..aux_pure
         };
+        apply_forward_auxiliary_delta(&mut snap, &aux_with_tick).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        let mut corrupt = snap.clone();
+        corrupt.aero_cl.tick_spacing.clear();
+        assert!(validate_block_mutations(&corrupt, &delta, &aux_with_tick).is_err());
+
+        // A tick-only update outside the active range still checks the pool's
+        // locator. The reserve mutation above only touches the V2 pool.
+        let mut existing = aux_with_tick;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_gross = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_gross = 2_000;
+        existing.clmm_tick_net_deltas[0].prev_liquidity_net = 1_000;
+        existing.clmm_tick_net_deltas[0].next_liquidity_net = 2_000;
+        apply_forward_auxiliary_delta(&mut snap, &existing).unwrap();
+        assert!(snap.validate_invariants().is_ok());
+        assert!(validate_block_mutations(&snap, &delta, &existing).is_ok());
+        let mut corrupt = snap;
+        corrupt.csr.pool_locator[2].row_index = u32::MAX;
         assert!(
-            !(aux_with_tick.clmm_tick_net_deltas.is_empty()
-                && aux_with_tick.extended_pool_deltas.is_empty())
+            corrupt
+                .validate_incremental_reserve_mutation(&touched)
+                .is_ok()
         );
+        assert!(validate_block_mutations(&corrupt, &delta, &existing).is_err());
     }
 }
 

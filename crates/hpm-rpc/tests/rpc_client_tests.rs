@@ -24,6 +24,7 @@ use hpm_rpc::{
     decode_aggregate3_output, encode_aggregate3_call, estimated_aggregate3_calldata_bytes,
     partition_multicall_batches, redact_url_for_debug, validate_erpc_url,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -2294,8 +2295,10 @@ fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
         assert_send(client.get_codes_pinned_batch(header, addrs, 8));
         assert_send(client.get_code_pinned_assumed_canonical(header, Address::ZERO));
         assert_send(client.get_account_state_pinned(header, Address::ZERO));
+        assert_send(client.prefetch_accounts_and_storage_pinned(header, addrs, &[]));
         assert_send(client.get_receipts_canonical_batch(Chain::Base, &[]));
         assert_send(client.fetch_headers_by_number_batch(Chain::Base, &[]));
+        assert_send(client.verify_headers_canonical(std::slice::from_ref(header)));
         assert_send(client.get_transaction_counts_pinned_batch(header, addrs));
         assert_send(client.fetch_snapshot_headers_batch(Chain::Base, &[1, 2, 3]));
         assert_send(client.multicall3_pinned(header, calls));
@@ -3546,6 +3549,12 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
                 };
                 posts.fetch_add(1, Ordering::SeqCst);
 
+                if req.as_array().is_some_and(|items| items.len() > 50) {
+                    let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 15\r\nConnection: close\r\n\r\nbatch too large";
+                    let _ = stream.write_all(response).await;
+                    return;
+                }
+
                 let mk_receipt = |h: B256, blk_h: B256, blk_n: u64, status: &str| {
                     json!({
                         "transactionHash": h,
@@ -3713,6 +3722,37 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
     assert!(!rev_rec.receipt.status());
     assert_eq!(rev_rec.header.block_number, second_blk_num);
     assert!(batch.get(&tx_pending).unwrap().is_none());
+
+    // An oversized array retries in two smaller POSTs and still checks both blocks.
+    let mut large = vec![tx_ok, tx_rev, tx_pending, tx_ok];
+    large.extend((0x80..0xc6).map(B256::repeat_byte));
+    http_posts.store(0, Ordering::SeqCst);
+    let split = client
+        .get_receipts_canonical_batch(chain, &large)
+        .await
+        .unwrap();
+    assert_eq!(http_posts.load(Ordering::SeqCst), 4);
+    assert_eq!(split.len(), 73);
+    for hash in [tx_ok, tx_rev] {
+        let found = split.get(&hash).unwrap().as_ref().unwrap();
+        let expected = batch.get(&hash).unwrap().as_ref().unwrap();
+        assert_eq!(found.header, expected.header);
+        assert_eq!(found.receipt, expected.receipt);
+    }
+    assert!(split.get(&tx_pending).unwrap().is_none());
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    reorg_blk_b.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    reorg_blk_b.store(false, Ordering::SeqCst);
+    large.push(tx_bad_hash);
+    assert!(matches!(
+        client.get_receipts_canonical_batch(chain, &large).await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
 
     // 4. Mismatched transaction_hash and mismatched block_number fail closed with InvalidReceipt.
     assert!(matches!(
@@ -4024,6 +4064,42 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
 }
 
 #[tokio::test]
+async fn nonce_http_413_splits_once_without_disabling_smaller_batches() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // Both halves fit, one half fits, neither fits, then a normal smaller batch.
+    for (len, limit, posts) in [(100, 50, 3), (99, 49, 53), (4, 1, 7), (48, 50, 1)] {
+        state.reset_counters();
+        state.max_batch_items.store(limit, Ordering::SeqCst);
+        let addresses: Vec<_> = (1..=len).map(numbered_address).collect();
+        let got = client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), addresses.len());
+        assert!(addresses.iter().all(|addr| got.get(addr) == Some(&42)));
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), addresses.len());
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let addresses: Vec<_> = (1..=100).map(numbered_address).collect();
+    assert!(matches!(
+        client
+            .get_transaction_counts_pinned_batch(&header, &addresses)
+            .await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+}
+
+#[tokio::test]
 async fn prefetch_http_413_keeps_later_nonce_reads_batched() {
     let chain = Chain::EthereumMainnet;
     let state = Arc::new(BatchFaultServerState::new());
@@ -4068,6 +4144,232 @@ async fn prefetch_http_413_keeps_later_nonce_reads_batched() {
     assert_eq!(state.nonce_items.load(Ordering::SeqCst), 48);
     assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
     assert!(client.is_json_rpc_batch_supported(chain));
+}
+
+#[tokio::test]
+async fn prefetch_reduces_large_storage_arrays_once_preserving_pins_keys_and_order() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let mut storage: Vec<_> = (1_u16..=2)
+        .flat_map(|a| (0_u64..256).map(move |s| (numbered_address(a), U256::from(s))))
+        .collect();
+    storage.reverse();
+    storage.push((numbered_address(1), U256::ZERO));
+    for (cap, posts) in [
+        (256, 2), // Clean path stays at full width.
+        (50, 18), // Two HTTP 413s and sixteen 32-call arrays.
+        (32, 18),
+        (16, 522), // Stop after the first wave of eight rejections, then 512 singles.
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(cap),
+            storage_errors: Some(BTreeMap::new()),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+            .await
+            .unwrap();
+        assert_eq!(batch.storage.len(), 512);
+        for &(addr, slot) in &storage {
+            assert_eq!(
+                batch.storage.get(&(addr, slot)),
+                Some(&(addr.into_word() ^ B256::from(slot)))
+            );
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts, "cap {cap}");
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_reduces_mixed_arrays_without_replaying_accepted_reads() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let accounts = [
+        numbered_address(1),
+        numbered_address(2),
+        numbered_address(1),
+    ];
+    let slots: Vec<_> = (0_u64..514)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+
+    for (cap, posts) in [
+        (256, 3),  // Two full arrays and one tail.
+        (50, 19),  // Only the mixed and storage arrays need smaller requests.
+        (16, 523), // The tail succeeds. Eight refusals, then 512 singles.
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(cap),
+            storage_errors: Some(BTreeMap::new()),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &accounts, &slots)
+            .await
+            .unwrap();
+
+        assert_eq!(batch.accounts.len(), 2);
+        for i in [1_u8, 2] {
+            assert_eq!(
+                batch.accounts.get(&numbered_address(u16::from(i))),
+                Some(&(U256::from(0x1234), Bytes::from(vec![0x60, 0x80, 0, i]), 42))
+            );
+        }
+        assert_eq!(batch.storage.len(), slots.len());
+        for &(addr, slot) in &slots {
+            assert_eq!(
+                batch.storage.get(&(addr, slot)),
+                Some(&(addr.into_word() ^ B256::from(slot)))
+            );
+        }
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), 2);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts, "cap {cap}");
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_reduced_arrays_keep_first_terminal_error_unless_a_reorg_wins() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let storage: Vec<_> = (1_u64..=64)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+    for (last, reorg) in [
+        ("right failed", false),
+        ("batch rejected: block is not canonical", true),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(50),
+            storage_errors: Some(BTreeMap::from([
+                (U256::from(1), "batch unsupported"),
+                (U256::from(2), "execution reverted: payload too large"),
+                (U256::from(3), "left failed"),
+                (U256::from(64), last),
+            ])),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let err = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+            .await
+            .unwrap_err();
+        if reorg {
+            assert!(
+                matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+            );
+        } else {
+            assert!(
+                matches!(err, RpcError::RpcCallFailed { method: "eth_getStorageAt", detail, .. }
+                if detail.contains("execution reverted: payload too large"))
+            );
+        }
+        assert!(client.is_json_rpc_batch_supported(chain));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn prefetch_reduced_arrays_share_the_original_lag_budget() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let storage: Vec<_> = (1_u64..=64)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+    for (hint, posts) in [
+        (None, 5), // One rejection, two children, two retries for the lagging slot.
+        (Some((-32005, "payload too large")), 7), // Two failed items per child need singles.
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(50),
+            prefetch_item_limit: hint,
+            storage_errors: hint
+                .is_none()
+                .then(|| BTreeMap::from([(U256::from(1), "header not found")])),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+            .await;
+        if hint.is_some() {
+            assert_eq!(result.unwrap().storage.len(), storage.len());
+        } else {
+            assert!(
+                matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("header not found"))
+            );
+        }
+        assert!(client.is_json_rpc_batch_supported(chain));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+    }
+}
+
+#[tokio::test]
+async fn prefetch_cancellation_drops_queued_storage_and_a_lost_reply_fails_closed() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let storage: Vec<_> = (1_u64..=512)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+    let state = Arc::new(BatchFaultServerState::gated_code(50));
+    let gate = state.code_gate.as_ref().unwrap();
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut prefetch =
+            Box::pin(client.prefetch_accounts_and_storage_pinned(&header, &[], &storage));
+        let blocked = tokio::select! {
+            _ = &mut prefetch => false,
+            arrived = gate.arrived.acquire_many(8) => arrived.is_ok(),
+        };
+        assert!(blocked);
+        drop(prefetch);
+        assert_eq!(gate.peak.load(Ordering::SeqCst), 8);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 10);
+        gate.resume.add_permits(8);
+        while gate.active.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+        gate.drop_once.store(true, Ordering::SeqCst);
+        let short = storage.get(..64).unwrap();
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], short)
+            .await;
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 13);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        assert_eq!(
+            client
+                .prefetch_accounts_and_storage_pinned(&header, &[], short)
+                .await
+                .unwrap()
+                .storage
+                .len(),
+            64
+        );
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 16);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -4425,6 +4727,21 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
+mod live_headers;
+
+#[derive(Default)]
+struct LiveWire {
+    edit: Option<fn(&mut Value)>,
+    drop_when: Option<fn(&Value, usize) -> bool>,
+    throttle_singles: AtomicUsize,
+    dropped: AtomicUsize,
+    status: Option<&'static str>,
+    delay: std::time::Duration,
+    items: AtomicUsize,
+    batches: AtomicUsize,
+    invalid: AtomicUsize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultScript {
     None,
@@ -4435,7 +4752,7 @@ enum FaultScript {
     Http429Once,
 }
 
-// Hold accepted code requests open so split concurrency and cancellation can be
+// Hold accepted code or storage requests open so concurrency and cancellation can be
 // tested without depending on how quickly the loopback server responds.
 struct CodeReplyGate {
     hold_first: Option<Address>,
@@ -4453,15 +4770,16 @@ impl CodeReplyGate {
             .as_array()
             .and_then(|items| items.first())
             .unwrap_or(req);
-        if first.get("method").and_then(Value::as_str) != Some("eth_getCode")
-            || self.hold_first.is_some_and(|target| {
-                first
-                    .pointer("/params/0")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse().ok())
-                    != Some(target)
-            })
-        {
+        if !matches!(
+            first.get("method").and_then(Value::as_str),
+            Some("eth_getCode" | "eth_getStorageAt")
+        ) || self.hold_first.is_some_and(|target| {
+            first
+                .pointer("/params/0")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                != Some(target)
+        }) {
             return false;
         }
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4483,9 +4801,11 @@ impl CodeReplyGate {
 }
 
 struct BatchFaultServerState {
+    live: LiveWire,
     batch_supported: AtomicBool,
     max_batch_items: AtomicUsize,
     prefetch_item_limit: Option<(i64, &'static str)>,
+    storage_errors: Option<BTreeMap<U256, &'static str>>,
     http_posts: AtomicUsize,
     nonce_items: AtomicUsize,
     code_items: AtomicUsize,
@@ -4502,11 +4822,13 @@ struct BatchFaultServerState {
 }
 
 impl BatchFaultServerState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
+            live: LiveWire::default(),
             batch_supported: AtomicBool::new(true),
             max_batch_items: AtomicUsize::new(usize::MAX),
             prefetch_item_limit: None,
+            storage_errors: None,
             http_posts: AtomicUsize::new(0),
             nonce_items: AtomicUsize::new(0),
             code_items: AtomicUsize::new(0),
@@ -4553,6 +4875,43 @@ impl BatchFaultServerState {
         );
         self.nonce_items.fetch_add(1, Ordering::SeqCst);
         rpc_result(id, json!("0x2a"))
+    }
+
+    // Exercise response-ID matching only in the storage fixture.
+    fn reply_order(&self, mut req: Value) -> Value {
+        if self.storage_errors.is_some()
+            && let Some(items) = req.as_array_mut()
+        {
+            items.reverse();
+        }
+        req
+    }
+
+    fn reply_pinned_storage(&self, id: &Value, params: &[Value]) -> Value {
+        let [address, slot, pin] = params else {
+            return rpc_error(id, -32602, "invalid storage request");
+        };
+        assert_eq!(
+            pin.get("requireCanonical").and_then(Value::as_bool),
+            Some(true),
+            "eth_getStorageAt must preserve the EIP-1898 canonical pin"
+        );
+        let Some(errors) = &self.storage_errors else {
+            return rpc_result(id, json!(B256::repeat_byte(0x5a)));
+        };
+        assert_eq!(
+            pin.get("blockHash"),
+            Some(&json!(B256::repeat_byte(0x11))),
+            "wrong storage block"
+        );
+        let (Ok(address), Ok(slot)) = (Address::deserialize(address), U256::deserialize(slot))
+        else {
+            return rpc_error(id, -32602, "invalid storage key");
+        };
+        if let Some(message) = errors.get(&slot) {
+            return rpc_error(id, -32000, message);
+        }
+        rpc_result(id, json!(address.into_word() ^ B256::from(slot)))
     }
 
     fn set_fault(&self, kind: FaultScript, count: usize) {
@@ -4665,18 +5024,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             rpc_result(&id, json!("0x1234"))
         }
         "eth_getTransactionCount" => state.reply_pinned_nonce(&id, params),
-        "eth_getStorageAt" => {
-            let pin_ok = params
-                .get(2)
-                .and_then(|v| v.get("requireCanonical"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            assert!(
-                pin_ok,
-                "eth_getStorageAt MUST preserve EIP-1898 canonical blockHash pin"
-            );
-            rpc_result(&id, json!(B256::repeat_byte(0x5a)))
-        }
+        "eth_getStorageAt" => state.reply_pinned_storage(&id, params),
         "eth_call" => {
             assert!(
                 has_eip1898_canonical_pin(params),
@@ -4722,6 +5070,7 @@ async fn handle_batch_fault_connection(
     loop {
         let mut line = String::new();
         let mut content_length = None;
+        let mut bypass = None;
         loop {
             line.clear();
             match reader.read_line(&mut line).await {
@@ -4730,10 +5079,12 @@ async fn handle_batch_fault_connection(
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((name, val)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = val.trim().parse::<usize>().ok();
+                    if let Some((name, val)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = val.trim().parse::<usize>().ok();
+                        } else if name.eq_ignore_ascii_case("x-erpc-skip-cache-read") {
+                            bypass = Some(val.trim().to_owned());
+                        }
                     }
                 }
             }
@@ -4747,6 +5098,15 @@ async fn handle_batch_fault_connection(
         }
         state.http_posts.fetch_add(1, Ordering::SeqCst);
 
+        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+            return;
+        };
+        if state.live.edit.is_some() {
+            state.live.record(&req, bypass.as_deref()).await;
+            if state.live.should_drop(&req) {
+                return;
+            }
+        }
         let fault = state.take_fault();
         if fault == FaultScript::DropSocketOnce {
             drop(reader);
@@ -4759,9 +5119,6 @@ async fn handle_batch_fault_connection(
             continue;
         }
 
-        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-            return;
-        };
         if let Some(arr) = req.as_array()
             && state.batch_supported.load(Ordering::SeqCst)
             && arr.len() > state.max_batch_items.load(Ordering::SeqCst)
@@ -4777,6 +5134,7 @@ async fn handle_batch_fault_connection(
         {
             return;
         }
+        let req = state.reply_order(req);
         let resp_json = req.as_array().map_or_else(
             || reply_batch_fault_item(&state, &req),
             |arr| {
@@ -4799,11 +5157,7 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
-        let payload = resp_json.to_string();
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
-            payload.len()
-        );
+        let http = state.live.http_response(&req, resp_json);
         if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
             return;
         }
@@ -4828,6 +5182,42 @@ async fn spawn_batch_fault_server(
         chain.chain_id().0
     ))
     .map_err(|err| err.to_string())
+}
+
+#[tokio::test]
+async fn speculative_header_http_413_retries_only_oversized_chunks_once() {
+    let chain = Chain::EthereumMainnet;
+    // The final short chunk fits already. A 63-item limit rejects all four
+    // smaller arrays too, leaving only the first 256 heights to fetch singly.
+    for (cap, posts) in [(256, 2), (64, 6), (63, 262)] {
+        let state = Arc::new(BatchFaultServerState {
+            missing_block: 100,
+            ..BatchFaultServerState::new()
+        });
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let headers = client
+            .fetch_headers_by_range_batch(chain, 1..=270)
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 269);
+        assert!(!headers.contains_key(&100));
+        for (number, header) in headers {
+            assert_eq!(header.block_number, number);
+            assert_eq!(header.block_hash, hash_for_block(number));
+        }
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 270);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        client
+            .fetch_headers_by_range_batch(chain, 1..=8)
+            .await
+            .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+    }
 }
 
 #[tokio::test]

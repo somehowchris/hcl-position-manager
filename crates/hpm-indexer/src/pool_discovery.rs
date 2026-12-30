@@ -1453,7 +1453,7 @@ async fn discover_pair(
             let addresses = matched_cached
                 .iter()
                 .map(|rec| reconstruct_seed_ref(&rec.seed).fee_cap_address());
-            let cached_metas = st.load_pair_venue_meta(chain, addresses)?;
+            let cached_metas = st.load_route_venue_meta(chain, addresses, scan)?;
             for (mut rec, cached_meta) in matched_cached.into_iter().zip(cached_metas) {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {

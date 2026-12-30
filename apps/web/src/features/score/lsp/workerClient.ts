@@ -57,6 +57,43 @@ function canonicalBindingsKey(bindings?: Readonly<Record<string, string>>): stri
   return JSON.stringify(keys.map((k) => [k, bindings[k] ?? ""]));
 }
 
+// intel.rs resolves these literal assignments from the current line and the
+// catalog. Template, registry, member and namespace queries need the full file.
+const STATIC_VALUE = /^[ \t]*(?:chain|source_chain|dest_chain|backend|default_backend|async_strategy|receipt_standard|layer_kind|schema_version|mode|source|protocol)[ \t]*=[ \t]*"[a-zA-Z0-9_./-]*$/;
+const INTEGER_VALUE = /^[ \t]*[a-zA-Z_][a-zA-Z0-9_]*[ \t]*=[ \t]*[0-9]+$/;
+
+function completionPrefix(req: HclCursorRequest): HclCursorRequest {
+  // Match MAX_WASM_SOURCE_BYTES in hpm-wasm/src/analyzer.rs.
+  const maxBytes = 2 * 1024 * 1024;
+  const { source, cursor_utf16: cursor } = req;
+  if (
+    source.length < 4096 ||
+    source.length > maxBytes ||
+    req.path !== undefined ||
+    !Number.isSafeInteger(cursor) ||
+    cursor <= 0 ||
+    cursor > source.length
+  ) return req;
+  const start = source.lastIndexOf("\n", cursor - 1) + 1;
+  if (start === 0 || cursor - start > 512) return req;
+  const line = source.slice(start, cursor);
+  if (!STATIC_VALUE.test(line) && !INTEGER_VALUE.test(line)) return req;
+
+  // Preserve the JSON decoder and WASM byte limit for malformed or large inputs.
+  if (!source.isWellFormed?.()) return req;
+  // Each non-ASCII UTF-16 unit adds at most two bytes. Bound the scan on
+  // Unicode-heavy files and send the full source when the size is uncertain.
+  if (source.length * 3 > maxBytes) {
+    const nonAscii = /[\u0080-\uffff]/g;
+    let remaining = Math.min(512, (maxBytes - source.length) / 2);
+    while (nonAscii.test(source)) {
+      remaining -= 1;
+      if (remaining < 0) return req;
+    }
+  }
+  return { source: line, cursor_utf16: line.length };
+}
+
 function isDeltaHit(
   res: HclWorkerAnalyzeWireResponse | HclWorkerCursorWireResponse,
 ): res is {
@@ -299,6 +336,11 @@ export class HclLspWorkerClient {
     return merged;
   }
 
+  /** A replacement editor may share this worker with its predecessor. */
+  public nextAnalyzeVersion(): number {
+    return this.latestAnalyzeVersion + 1;
+  }
+
   public async analyze(req: HclAnalyzeRequest): Promise<HclAnalyzeResponse | null> {
     if (req.version < this.latestAnalyzeVersion) {
       return null;
@@ -404,6 +446,8 @@ export class HclLspWorkerClient {
   public async complete(req: HclCursorRequest): Promise<HclCompletionsResponse> {
     const activeMode = await this.ensureReady();
     if (activeMode === "wasm") {
+      const query = req.source === this.lastAnalyzeSource ? req : completionPrefix(req);
+      if (query !== req) return this.completeLiteral(query, req);
       try {
         return await this.sendRaw<HclCompletionsResponse>("complete", req, RPC_TIMEOUT_MS);
       } catch {
@@ -412,6 +456,23 @@ export class HclLspWorkerClient {
     }
     const { completeFallback } = await loadFallbackAnalyzer();
     return completeFallback(req, this.catalogModules);
+  }
+
+  private async completeLiteral(
+    query: HclCursorRequest,
+    full: HclCursorRequest,
+  ): Promise<HclCompletionsResponse> {
+    try {
+      const result = await this.sendRaw<HclCompletionsResponse>("complete", query, RPC_TIMEOUT_MS);
+      return {
+        items: result.items,
+        replace_from_utf16: full.cursor_utf16 - query.cursor_utf16 + result.replace_from_utf16,
+      };
+    } catch {
+      this.failToFallback("WASM complete call failed");
+      const { completeFallback } = await loadFallbackAnalyzer();
+      return completeFallback(full, this.catalogModules);
+    }
   }
 
   public async hover(req: HclCursorRequest): Promise<HclHoverResponse> {

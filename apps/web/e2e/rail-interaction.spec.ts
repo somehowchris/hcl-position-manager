@@ -6,11 +6,6 @@ async function keepPlanStationary(page: Page) {
   await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
 }
 
-async function keepPlanStationary(page: Page) {
-  // Keep the plan stationary. Reconnecting the finite fixture stream can refit it mid-gesture.
-  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
-}
-
 async function openRails(page: Page) {
   await installFixtureRoutes(page, { reviewKind: "clean" });
   await page.goto("/rails", { waitUntil: "domcontentloaded" });
@@ -349,4 +344,52 @@ test.describe("touch Rails", () => {
     await expect.poll(transform).toBe(canceledTransform);
     await cdp.detach();
   });
+});
+
+test("Steps follows fresh evidence and the new neighbor of an unchanged focused row", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      onopen?: () => void;
+      constructor() {
+        super();
+        window.addEventListener("advance-steps", () => {
+          this.dispatchEvent(new MessageEvent("review.updated", { data: "{}" }));
+        });
+        queueMicrotask(() => this.onopen?.());
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+  });
+  let changed = false;
+  await page.route("**/api/hpm/v1/review/latest", async (route) => {
+    const review = buildReviewLatestFixture("clean");
+    const nodes = (changed ? [0, 2, 1] : [0, 1, 2]).map((idx) => ({
+      idx, label: `Deposit ${idx}`, chain: "base", kind: "deposit",
+      state: changed && idx === 1 ? "confirmed" : "ready",
+      token_in: [{ display: changed ? "Current input" : "Initial input" }],
+    }));
+    (review.plan as Record<string, unknown>).dag = { nodes, edges: [] };
+    await route.fulfill({ json: review });
+  });
+  await page.goto("/rails");
+  const grid = page.getByRole("grid", { name: /execution steps/i });
+  const first = grid.getByRole("button", { name: /Deposit 0/ });
+  const last = grid.getByRole("row").filter({ hasText: "Deposit 1" });
+  const inspector = page.getByTestId("rail-node-inspector");
+  await first.focus();
+  await expect(inspector).toContainText("Initial input");
+  changed = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("advance-steps")));
+  await expect(last.getByRole("img")).toHaveAttribute("data-state", "succeeded");
+  await expect(inspector).toContainText("Current input");
+  await expect(first).toBeFocused();
+  await first.press("ArrowDown");
+  await expect(grid.getByRole("button", { name: /Deposit 2/ })).toBeFocused();
+  await expect(page.locator("#rail-detail-heading")).toHaveText("Deposit 2");
+  await last.getByRole("button").click();
+  await expect(page.locator("#rail-detail-heading")).toHaveText("Deposit 1");
+  await expect(grid.locator('button[tabindex="0"]')).toHaveCount(1);
 });

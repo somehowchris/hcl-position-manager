@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import type { ApiResult, DataSourceKind } from "./types";
 import { createInvalidationRefresh } from "./useInvalidationRefresh";
 
-function setup(t: TestContext, owner: "view" | "cache" = "view") {
+function setup(t: TestContext, owner: "view" | "cache" = "view", quietMs?: number) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -32,7 +32,7 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
       });
       if (canDisplay(result)) applied.push(result.ok ? result.data : String(result.status));
     },
-    owner === "cache" ? { invalidate: () => { version++; } } : owner,
+    owner === "cache" ? { invalidate: () => { version++; }, quietMs } : owner,
   );
   return {
     ...scheduler,
@@ -63,6 +63,29 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
     },
   };
 }
+
+test("a longer portfolio quiet period applies to bursts after the first event", async (t) => {
+  const s = setup(t, "cache", 220);
+  s.mount(true);
+  await s.reads[0]!.finish("initial");
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  assert.equal(s.reads.length, 2);
+
+  s.tick(100);
+  s.event();
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  s.tick(100);
+  s.event();
+  s.tick(219);
+  assert.equal(s.reads.length, 2);
+  s.tick(1);
+  assert.equal(s.reads.length, 3);
+  await s.reads[2]!.finish("latest");
+  await s.reads[1]!.finish("superseded");
+  assert.deepEqual(s.applied, ["initial", "latest"]);
+});
 
 test("paired topics across 24 frames supersede a stalled read with one fresh trailing read", async (t) => {
   const s = setup(t);

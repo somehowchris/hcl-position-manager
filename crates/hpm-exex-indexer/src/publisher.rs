@@ -374,11 +374,18 @@ impl SnapshotPublisher {
             .retain(|slot| slot.id != subscriber_id);
     }
 
+    // Bulk events use a shared queue with no closed-send signal. Check the paired priority
+    // channel before building IPC payloads and before enqueuing a direct bulk broadcast.
+    fn live_subscribers(&self) -> parking_lot::MutexGuard<'_, Vec<SubscriberSlot>> {
+        let mut subscribers = self.subscribers.lock();
+        subscribers.retain(|slot| !slot.sender.is_closed());
+        subscribers
+    }
+
     /// Returns the number of currently attached event subscribers (in-process + UDS).
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers
-            .lock()
+        self.live_subscribers()
             .len()
             .saturating_add(self.uds_subscribers.lock().len())
     }
@@ -386,7 +393,7 @@ impl SnapshotPublisher {
     /// Returns `true` iff at least one in-process or UDS subscriber is currently attached.
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
-        !self.subscribers.lock().is_empty() || !self.uds_subscribers.lock().is_empty()
+        !self.live_subscribers().is_empty() || !self.uds_subscribers.lock().is_empty()
     }
 
     /// Returns the most recently assigned monotonic publication generation.
@@ -627,7 +634,7 @@ impl SnapshotPublisher {
 
         // 1. In-process subscribers (zero serialization).
         {
-            let mut subs = self.subscribers.lock();
+            let mut subs = self.live_subscribers();
             if !subs.is_empty() {
                 let mut dead_ids = Vec::new();
                 for slot in subs.iter() {
@@ -1026,9 +1033,13 @@ impl IndexerUdsServer {
         let (sub_id, receiver) = self.publisher.subscribe_uds_frames();
         let (read_half, write_half) = stream.into_split();
 
-        let publisher_out = Arc::clone(&self.publisher);
+        let subscription = UdsSubscription {
+            id: sub_id,
+            publisher: Arc::downgrade(&self.publisher),
+        };
         tokio::spawn(async move {
-            run_outbound_peer_loop(sub_id, receiver, write_half, publisher_out).await;
+            let _subscription = subscription;
+            run_outbound_peer_loop_with_writer(sub_id, receiver, write_half).await;
         });
 
         let watchlist_tx = self.watchlist_tx.clone();
@@ -1301,6 +1312,9 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
     let mut bulk_backlog: VecDeque<Arc<PreencodedHpmxFrame>> = VecDeque::new();
 
     'peer: loop {
+        // Unsent frames are back in bulk_backlog. Release completed frames before waiting.
+        batch.clear();
+
         // D1-08: If priority overflow saturated while this remote peer was wedged, close the UDS
         // stream immediately so the peer detects EOF and performs a full snapshot resync instead
         // of silently missing a risk signal or reorg.
@@ -1335,7 +1349,6 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
             }
         };
 
-        batch.clear();
         let mut is_priority = match first_item {
             DualLaneItem::Priority(f) => {
                 batch.push(f);
@@ -1465,14 +1478,19 @@ async fn run_outbound_peer_loop_with_writer<W: AsyncWrite + Unpin + Send>(
     }
 }
 
-async fn run_outbound_peer_loop(
-    subscriber_id: u64,
-    receiver: UdsFrameReceiver,
-    writer: tokio::net::unix::OwnedWriteHalf,
-    publisher: Arc<SnapshotPublisher>,
-) {
-    run_outbound_peer_loop_with_writer(subscriber_id, receiver, writer).await;
-    publisher.unsubscribe_events(subscriber_id);
+// Own the registration even if the writer is cancelled before its first poll. The writer
+// must not keep its own sender alive. Once the last publisher drops, both lanes can drain.
+struct UdsSubscription {
+    id: u64,
+    publisher: Weak<SnapshotPublisher>,
+}
+
+impl Drop for UdsSubscription {
+    fn drop(&mut self) {
+        if let Some(publisher) = self.publisher.upgrade() {
+            publisher.unsubscribe_events(self.id);
+        }
+    }
 }
 
 async fn run_inbound_peer_loop(
@@ -1549,6 +1567,59 @@ mod tests {
         });
         let csr = PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr");
         PoolSnapshot::new(header, Vec::new(), csr, PoolBitmaps::default())
+    }
+
+    #[test]
+    fn bulk_broadcast_prunes_dropped_readers_but_keeps_lagging_readers() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path());
+        cfg.bulk_lane_capacity = 1;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+        let (_, mut live) = publisher.subscribe_events();
+        let (_, disconnected) = publisher.subscribe_events();
+        let (_, mut lagging) = publisher.subscribe_events();
+        let discovery = |block_number| {
+            Arc::new(IndexerIpcEvent::EntityDiscovered(
+                hpm_exex_core::DiscoveredEntityEvent {
+                    chain_id: Chain::Base.chain_id().0,
+                    block_number,
+                    block_hash: B256Bytes([1; 32]),
+                    entity_key: B256Bytes([2; 32]),
+                    address: AddressBytes([3; 20]),
+                    kind_tag: 1,
+                    trust_tier: hpm_exex_core::DiscoveryTrustTier::ManifestPinned,
+                },
+            ))
+        };
+
+        let first = discovery(1);
+        assert_eq!(
+            publisher.broadcast_event(&first),
+            Vec::<ExExIndexerWarning>::new()
+        );
+        assert_eq!(live.try_recv(), Some(DualLaneItem::Bulk(first)));
+        drop(disconnected);
+
+        // Broadcast directly before any subscriber query can clean up the dropped reader.
+        let next = discovery(2);
+        let retained = Arc::downgrade(&next);
+        assert_eq!(
+            publisher.broadcast_event(&next),
+            [ExExIndexerWarning::SlowIpcSubscriberCoalesced { total_coalesced: 1 }]
+        );
+        assert_eq!(live.coalesced_bulk_count(), 0);
+        assert_eq!(lagging.coalesced_bulk_count(), 1);
+        assert_eq!(live.try_recv(), Some(DualLaneItem::Bulk(Arc::clone(&next))));
+        assert_eq!(lagging.try_recv(), Some(DualLaneItem::Bulk(next)));
+        assert!(
+            retained.upgrade().is_none(),
+            "dropped reader retained a bulk event"
+        );
+
+        drop(lagging);
+        assert_eq!(publisher.subscriber_count(), 1);
+        drop(live);
+        assert!(!publisher.has_subscribers());
     }
 
     #[test]
@@ -1760,6 +1831,79 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn uds_writer_drains_queued_ack_without_keeping_publisher_alive() {
+        let dir = tempdir().expect("tempdir");
+        let config = SnapshotPublisherConfig::new(dir.path().join("snapshots"));
+        let publisher = Arc::new(SnapshotPublisher::new(config).expect("publisher"));
+        let owner = Arc::downgrade(&publisher);
+        let (server, _watchlist_rx) = IndexerUdsServer::bind(
+            dir.path().join("indexer.sock"),
+            PeerUidAllowlist::same_effective_uid().expect("allowlist"),
+            Arc::clone(&publisher),
+        )
+        .expect("bind");
+        let mut client = UnixStream::connect(server.socket_path())
+            .await
+            .expect("connect");
+        server.accept_and_spawn_one().await.expect("accept");
+        drop(server);
+
+        // A live publisher still owns its subscription even after the listener goes away.
+        let ack = Arc::new(IndexerIpcEvent::WatchlistAck {
+            chain_id: Chain::Base.chain_id().0,
+            revision: 1,
+        });
+        assert_eq!(publisher.broadcast_event(&ack), []);
+        drop(publisher);
+        assert!(owner.upgrade().is_none());
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let frame = read_hpmx_frame(&mut client, DEFAULT_MAX_HPMX_FRAME_BYTES)
+                .await
+                .expect("queued frame");
+            assert_eq!(
+                frame.deserialize_payload::<IndexerIpcEvent>().expect("ack"),
+                *ack
+            );
+            assert!(matches!(
+                read_hpmx_frame(&mut client, DEFAULT_MAX_HPMX_FRAME_BYTES).await,
+                Err(ExExCoreError::PeerClosed)
+            ));
+        })
+        .await
+        .expect("drain then EOF");
+    }
+
+    #[test]
+    fn dropping_peer_runtime_unregisters_uds_receiver() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let client = runtime.block_on(async {
+            let socket = dir.path().join("peer.sock");
+            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+            let (server, _watchlist) =
+                IndexerUdsServer::bind(&socket, allowlist, Arc::clone(&publisher)).expect("bind");
+            let client = UnixStream::connect(&socket).await.expect("connect");
+            server.accept_and_spawn_one().await.expect("accept");
+            tokio::task::yield_now().await;
+            assert_eq!(publisher.subscriber_count(), 1);
+            client
+        });
+
+        // Cancel the writer while its peer and the publisher remain live.
+        drop(runtime);
+        assert_eq!(publisher.subscriber_count(), 0);
+        assert!(!publisher.has_subscribers());
+        drop(client);
     }
 
     #[test]
@@ -2842,6 +2986,51 @@ mod tests {
             },
         });
         encode_shared_hpmx_frame(&ev, DEFAULT_MAX_HPMX_FRAME_BYTES).expect("encode priority")
+    }
+
+    #[test]
+    fn idle_outbound_peer_releases_completed_frames() {
+        let (tx, rx) = DualLaneChannel::with_capacities(2, 2);
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let writer = PreemptionInjectWriter {
+            first_call_cap: usize::MAX,
+            out: Arc::clone(&wire),
+            vectored_calls: 0,
+            on_first_write: None,
+        };
+        let mut peer = std::pin::pin!(run_outbound_peer_loop_with_writer(1, rx, writer));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let bulk = [make_bulk_entity_frame(1), make_bulk_entity_frame(2)];
+        let refs = bulk.each_ref().map(Arc::downgrade);
+        let mut expected = Vec::new();
+        for frame in bulk {
+            expected.extend_from_slice(&frame.header_bytes);
+            expected.extend_from_slice(&frame.payload);
+            assert_eq!(tx.send_bulk(frame), BulkSendOutcome::Enqueued);
+        }
+
+        // The writer is always ready, so the peer can only park waiting for more frames.
+        assert!(peer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*wire.lock(), expected);
+        for frame in refs {
+            assert!(frame.upgrade().is_none(), "idle peer retained a bulk frame");
+        }
+
+        let priority = make_priority_risk_frame(3);
+        let sent = Arc::downgrade(&priority);
+        expected.extend_from_slice(&priority.header_bytes);
+        expected.extend_from_slice(&priority.payload);
+        assert_eq!(
+            tx.send_priority_or_buffer(priority),
+            PrioritySendOutcome::Enqueued
+        );
+        assert!(peer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*wire.lock(), expected);
+        assert!(
+            sent.upgrade().is_none(),
+            "idle peer retained a priority frame"
+        );
     }
 
     #[tokio::test]

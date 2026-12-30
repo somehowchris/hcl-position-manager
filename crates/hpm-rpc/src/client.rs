@@ -3,6 +3,8 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
+mod canonical;
+
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
@@ -169,6 +171,10 @@ pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
 /// Maximum JSON-RPC sub-calls packed into one chunked state-prefetch array batch.
 const PREFETCH_JSON_RPC_BATCH_MAX_CALLS: usize = 256;
 
+/// One full rejected state array fits in a single wave of smaller requests.
+const PREFETCH_REDUCED_WIDTH: usize =
+    PREFETCH_JSON_RPC_BATCH_MAX_CALLS / PREFETCH_MAX_CONCURRENT_BATCHES;
+
 /// Maximum JSON-RPC sub-calls packed into one advisory `eth_createAccessList` array batch.
 const ACCESS_LIST_BATCH_MAX_CALLS: usize = 64;
 
@@ -310,16 +316,14 @@ impl ClientTelemetryCounters {
 /// a newer leader's cell.
 struct CoalesceCleanupGuard<'a> {
     map: &'a scc::HashMap<CoalesceReadKey, CallFlight>,
-    key: Option<CoalesceReadKey>,
+    key: Option<&'a CoalesceReadKey>,
     cell: CallFlight,
 }
 
 impl Drop for CoalesceCleanupGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self
-                .map
-                .remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.cell));
+            let _ = self.map.remove_if_sync(key, |v| Arc::ptr_eq(v, &self.cell));
         }
     }
 }
@@ -380,6 +384,8 @@ enum CodeRead {
 enum PermitTier {
     Standard,
     LogScan,
+    /// An uncached single read, carrying the number of attempts already spent in arrays.
+    LiveBatchRecovery(u32),
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -398,6 +404,9 @@ impl Drop for AtomicFlagGuard<'_> {
 }
 
 const MAX_FOREIGN_RUNTIME_CLIENTS: usize = 16;
+
+mod probes;
+pub use probes::HeaderProbes;
 
 enum ResolvedRpcClient<'a> {
     Primary(&'a RpcClient),
@@ -697,7 +706,10 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
-        let mut attempt = 0_u32;
+        let mut attempt = match tier {
+            PermitTier::LiveBatchRecovery(attempts) => attempts,
+            PermitTier::Standard | PermitTier::LogScan => 0,
+        };
         loop {
             let result =
                 {
@@ -765,7 +777,10 @@ impl ErpcClient {
         params: P,
         tier: PermitTier,
     ) -> Result<R, RpcError> {
-        let client = self.client_for(chain)?;
+        let client = match tier {
+            PermitTier::LiveBatchRecovery(_) => self.uncached_client_for(chain)?,
+            PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
+        };
         self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
             .map_err(|failure| failure.error)
@@ -870,7 +885,13 @@ impl ErpcClient {
         Ok(ordered)
     }
 
-    async fn fetch_snapshot_header_uncached(
+    /// Like [`Self::fetch_snapshot_header`], but never answered from the gateway's cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::RpcCallFailed`], or
+    /// [`RpcError::BlockNotFound`].
+    pub async fn fetch_snapshot_header_uncached(
         &self,
         chain: Chain,
         block: BlockNumberOrTag,
@@ -1579,8 +1600,8 @@ impl ErpcClient {
     }
 
     /// Looks up canonical receipts for every unique transaction hash in `tx_hashes` in at most
-    /// two batched RPC roundtrips when JSON-RPC array batching is supported (transparently falling
-    /// back to bounded-concurrent single calls if the upstream rejects array batches):
+    /// two batched RPC roundtrips when the upstream accepts the arrays. An HTTP 413 batch
+    /// rejection tries smaller receipt arrays once before the existing single-read fallback.
     ///
     /// 1. **RTT 1:** Batched `eth_getTransactionReceipt` across all unique `tx_hashes`. Returns
     ///    immediately with `None` entries if every requested transaction is still pending.
@@ -1747,6 +1768,31 @@ impl ErpcClient {
         chain: Chain,
         chunk: &[B256],
     ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
+        if let Some(receipts) = self.try_receipt_batch(chain, chunk).await? {
+            return Ok(receipts);
+        }
+        // Keep one POST in flight per chunk. On another batch rejection the caller
+        // still owns the single-read fallback and its shared concurrency bound.
+        if chunk.len() < 4 {
+            return Err(BatchCallError::BatchUnsupported);
+        }
+        let mut receipts = Vec::with_capacity(chunk.len());
+        for half in chunk.chunks(chunk.len().div_ceil(2)) {
+            let part = self
+                .try_receipt_batch(chain, half)
+                .await?
+                .ok_or(BatchCallError::BatchUnsupported)?;
+            receipts.extend(part);
+        }
+        Ok(receipts)
+    }
+
+    // Only an HTTP 413 already eligible for single-read fallback can return None.
+    async fn try_receipt_batch(
+        &self,
+        chain: Chain,
+        chunk: &[B256],
+    ) -> Result<Option<Vec<(B256, Option<TransactionReceipt>)>>, BatchCallError> {
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let mut batch = client.new_batch();
         let mut waiters = Vec::with_capacity(chunk.len());
@@ -1776,6 +1822,21 @@ impl ErpcClient {
         if let Err(err) = send_res {
             let detail = err.to_string();
             if is_json_rpc_batch_unsupported_error(&detail) {
+                if err
+                    .as_transport_err()
+                    .and_then(|transport| transport.as_http_error())
+                    .is_some_and(|http| http.status == 413)
+                    && !detail.to_ascii_lowercase().contains("revert")
+                {
+                    let error = RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionReceipt",
+                        detail,
+                    };
+                    if error.is_payload_limit() {
+                        return Ok(None);
+                    }
+                }
                 return Err(BatchCallError::BatchUnsupported);
             }
             return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
@@ -1809,7 +1870,7 @@ impl ErpcClient {
                 }
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     async fn fetch_receipts_raw_single_concurrent(
@@ -2040,6 +2101,37 @@ impl ErpcClient {
         live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
         retry_hashes: &mut Vec<B256>,
     ) -> Result<(), BatchCallError> {
+        if self
+            .try_header_lookup_chunk(chain, chunk, headers_by_hash, live_by_number, retry_hashes)
+            .await?
+        {
+            return Ok(());
+        }
+        // One smaller pass per rejected array, keeping one POST in flight per
+        // original chunk. Further rejections use the existing single-read fallback.
+        if chunk.len() < 4 {
+            return Err(BatchCallError::BatchUnsupported);
+        }
+        for half in chunk.chunks(chunk.len().div_ceil(2)) {
+            if !self
+                .try_header_lookup_chunk(chain, half, headers_by_hash, live_by_number, retry_hashes)
+                .await?
+            {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+        }
+        Ok(())
+    }
+
+    // Only an HTTP 413 already eligible for single-read fallback returns false.
+    async fn try_header_lookup_chunk(
+        &self,
+        chain: Chain,
+        chunk: &[HeaderLookupKey],
+        headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
+        live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+        retry_hashes: &mut Vec<B256>,
+    ) -> Result<bool, BatchCallError> {
         let client = self
             .uncached_client_for(chain)
             .map_err(BatchCallError::Rpc)?;
@@ -2085,6 +2177,21 @@ impl ErpcClient {
         if let Err(err) = send_res {
             let detail = err.to_string();
             if is_json_rpc_batch_unsupported_error(&detail) {
+                if err
+                    .as_transport_err()
+                    .and_then(|transport| transport.as_http_error())
+                    .is_some_and(|http| http.status == 413)
+                    && !detail.to_ascii_lowercase().contains("revert")
+                {
+                    let error = RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBlockByHash+eth_getBlockByNumber",
+                        detail,
+                    };
+                    if error.is_payload_limit() {
+                        return Ok(false);
+                    }
+                }
                 return Err(BatchCallError::BatchUnsupported);
             }
             return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
@@ -2115,7 +2222,7 @@ impl ErpcClient {
                 retry_hashes,
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Fetches canonical [`SnapshotHeader`]s for every unique block height in `block_numbers`
@@ -2359,48 +2466,6 @@ impl ErpcClient {
         ordered
     }
 
-    async fn fetch_full_blocks_concurrent(
-        &self,
-        chain: Chain,
-        heights: &[u64],
-    ) -> Vec<Result<Option<BlockWithTransactions>, RpcError>> {
-        if heights.is_empty() {
-            return Vec::new();
-        }
-        if let [only] = heights {
-            let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
-                .request(
-                    chain,
-                    "eth_getBlockByNumber",
-                    (BlockNumberOrTag::Number(*only), true),
-                )
-                .await;
-            return vec![outcome];
-        }
-
-        let mut ordered: Vec<Result<Option<BlockWithTransactions>, RpcError>> =
-            (0..heights.len()).map(|_| Ok(None)).collect();
-        let mut fetches = stream::iter(heights.iter().copied().enumerate())
-            .map(|(idx, height)| async move {
-                let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
-                    .request(
-                        chain,
-                        "eth_getBlockByNumber",
-                        (BlockNumberOrTag::Number(height), true),
-                    )
-                    .await;
-                (idx, outcome)
-            })
-            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
-
-        while let Some((idx, outcome)) = fetches.next().await {
-            if let Some(slot) = ordered.get_mut(idx) {
-                *slot = outcome;
-            }
-        }
-        ordered
-    }
-
     async fn binary_search_nonce_block(
         &self,
         chain: Chain,
@@ -2494,12 +2559,22 @@ impl ErpcClient {
         while chunk_hi >= start {
             let span_from_start = chunk_hi.saturating_sub(start);
             let chunk_lo = chunk_hi.saturating_sub(span_from_start.min(max_step));
-            let heights: Vec<u64> = (chunk_lo..=chunk_hi).rev().collect();
-            let blocks = self.fetch_full_blocks_concurrent(chain, &heights).await;
+            // Preserve descending error and match precedence. Dropping the stream at a
+            // match cancels only older reads, including retries still in backoff.
+            let mut blocks = stream::iter((chunk_lo..=chunk_hi).rev())
+                .map(|height| async move {
+                    let result: Result<Option<BlockWithTransactions>, RpcError> = self
+                        .request(
+                            chain,
+                            "eth_getBlockByNumber",
+                            (BlockNumberOrTag::Number(height), true),
+                        )
+                        .await;
+                    (height, result)
+                })
+                .buffered(LINEAR_BATCH_WIDTH);
 
-            // Process strictly in descending block order so a match or canonicality failure at
-            // block `h` returns immediately without being clobbered by errors on older blocks `< h`.
-            for (height, block_res) in heights.into_iter().zip(blocks) {
+            while let Some((height, block_res)) = blocks.next().await {
                 let block = block_res?.ok_or_else(|| RpcError::BlockNotFound {
                     chain,
                     selector: height.to_string(),
@@ -3453,7 +3528,8 @@ impl ErpcClient {
 
     /// Reads EIP-1898-pinned account transaction counts (nonces) for every unique address in
     /// `addresses` at `header` in a single JSON-RPC array batch when supported, falling back to
-    /// bounded-concurrent single calls if batching is rejected.
+    /// bounded-concurrent single calls if batching is rejected. An HTTP 413 splits the
+    /// affected chunk once and leaves array support enabled for smaller requests.
     ///
     /// # Errors
     ///
@@ -3519,6 +3595,32 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &[Address],
     ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
+        if let Some(result) = self.try_nonce_batch(header, chunk).await? {
+            return Ok(result);
+        }
+        // Keep one in-flight request per chunk. A second 413 sends only that half
+        // through the existing bounded single-read retry path.
+        let mut counts = Vec::with_capacity(chunk.len());
+        let mut retries = Vec::new();
+        for half in chunk.chunks(chunk.len().div_ceil(2).max(1)) {
+            if half.len() > 1
+                && let Some((values, failed)) = self.try_nonce_batch(header, half).await?
+            {
+                counts.extend(values);
+                retries.extend(failed);
+            } else {
+                retries.extend_from_slice(half);
+            }
+        }
+        Ok((counts, retries))
+    }
+
+    // None means the HTTP gateway rejected this array as too large.
+    async fn try_nonce_batch(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &[Address],
+    ) -> Result<Option<(Vec<(Address, u64)>, Vec<Address>)>, BatchCallError> {
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let block_id = header.eip1898_block_id();
@@ -3547,18 +3649,25 @@ impl ErpcClient {
             batch.send().await
         };
         if let Err(err) = send_res {
+            let oversized = err
+                .as_transport_err()
+                .and_then(|transport| transport.as_http_error())
+                .is_some_and(|http| http.status == 413);
             let detail = err.to_string();
-            if is_json_rpc_batch_unsupported_error(&detail) {
+            if !oversized && is_json_rpc_batch_unsupported_error(&detail) {
                 return Err(BatchCallError::BatchUnsupported);
             }
-            return Err(BatchCallError::Rpc(
-                RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getTransactionCount",
-                    detail,
-                }
-                .map_pinned_canonicality(chain, header.block_hash),
-            ));
+            let can_split = oversized && !detail.to_ascii_lowercase().contains("revert");
+            let error = RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getTransactionCount",
+                detail,
+            }
+            .map_pinned_canonicality(chain, header.block_hash);
+            if can_split && error.is_payload_limit() {
+                return Ok(None);
+            }
+            return Err(BatchCallError::Rpc(error));
         }
         let mut responses = Vec::with_capacity(waiters.len());
         for (addr, waiter) in waiters {
@@ -3591,7 +3700,7 @@ impl ErpcClient {
                 }
             }
         }
-        Ok((counts, retry_addrs))
+        Ok(Some((counts, retry_addrs)))
     }
 
     async fn get_transaction_counts_pinned_batched(
@@ -3984,20 +4093,24 @@ impl ErpcClient {
         chain: Chain,
         method: &'static str,
         batch: alloy_rpc_client::BatchRequest<'_>,
-    ) -> Result<(), RpcError> {
-        let _permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: format!("rpc concurrency semaphore closed: {e}"),
-            })?;
-        batch.send().await.map_err(|err| RpcError::RpcCallFailed {
+    ) -> Result<(), (RpcError, Option<u16>)> {
+        let failed = |detail| RpcError::RpcCallFailed {
             chain,
             method,
-            detail: err.to_string(),
+            detail,
+        };
+        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+            (
+                failed(format!("rpc concurrency semaphore closed: {e}")),
+                None,
+            )
+        })?;
+        batch.send().await.map_err(|err| {
+            let status = err
+                .as_transport_err()
+                .and_then(|e| e.as_http_error())
+                .map(|e| e.status);
+            (failed(err.to_string()), status)
         })
     }
 
@@ -4035,7 +4148,7 @@ impl ErpcClient {
                 break;
             }
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, _)) = self
                 .send_batch_with_permit(chain, "eth_createAccessList", batch)
                 .await
             {
@@ -4113,8 +4226,9 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
-    /// Oversized batches fall back to bounded concurrent single pinned reads for unresolved
-    /// items. Only an upstream rejection of array batching disables it for `header.chain`.
+    /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
+    /// within the same attempt budget. Remaining size or compatibility failures fall back to
+    /// bounded single reads. Only an array rejection disables batching for `header.chain`.
     ///
     /// # Errors
     ///
@@ -4150,46 +4264,9 @@ impl ErpcClient {
         }
 
         let mut acc = PrefetchChunkResults::default();
-        let mut fallback_items: Vec<PrefetchRpcItem> = Vec::new();
-
-        if self.is_json_rpc_batch_supported(header.chain) {
-            let chunk_count = items.len().div_ceil(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
-            let items_ref = items.as_slice();
-            let mut stream = stream::iter(0..chunk_count)
-                .map(|idx| async move {
-                    let start = idx.saturating_mul(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
-                    let end = start
-                        .saturating_add(PREFETCH_JSON_RPC_BATCH_MAX_CALLS)
-                        .min(items_ref.len());
-                    let chunk = items_ref.get(start..end).unwrap_or_default();
-                    self.execute_prefetch_batch_chunk(header, chunk).await
-                })
-                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
-
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
-                    Ok(PrefetchChunkOutcome::SingleFallback {
-                        reason,
-                        partial,
-                        remaining,
-                    }) => {
-                        if matches!(reason, PrefetchFallback::BatchUnsupported) {
-                            self.disable_json_rpc_batch(header.chain);
-                        }
-                        acc.merge(partial);
-                        fallback_items.extend(remaining);
-                    }
-                    Err(err) => {
-                        drop(stream);
-                        return Err(err);
-                    }
-                }
-            }
-        } else {
-            fallback_items = items;
-        }
-
+        let fallback_items = self
+            .execute_prefetch_batches(header, items, &mut acc)
+            .await?;
         if !fallback_items.is_empty() {
             let single_part = self
                 .execute_prefetch_single_fallback(header, fallback_items)
@@ -4216,6 +4293,88 @@ impl ErpcClient {
             batch.accounts.insert(addr, (bal, code, nonce));
         }
         Ok(batch)
+    }
+
+    async fn execute_prefetch_batches(
+        &self,
+        header: &SnapshotHeader,
+        mut items: Vec<PrefetchRpcItem>,
+        acc: &mut PrefetchChunkResults,
+    ) -> Result<Vec<PrefetchRpcItem>, RpcError> {
+        for (width, first_attempt) in [
+            (PREFETCH_JSON_RPC_BATCH_MAX_CALLS, 1),
+            (PREFETCH_REDUCED_WIDTH, 2),
+        ] {
+            if !self.is_json_rpc_batch_supported(header.chain) {
+                break;
+            }
+            let mut chunks = items.chunks(width).enumerate();
+            let stopped = AtomicBool::new(false);
+            let mut active = FuturesUnordered::new();
+            let mut fallback = Vec::new();
+            let mut failure = None;
+            let mut unsupported = false;
+            let mut reduce = true;
+            loop {
+                // A rejected smaller array sends the rest directly to singles. Stop
+                // admitting work on failure, but check dispatched replies for reorgs.
+                while failure.is_none()
+                    && !unsupported
+                    && (first_attempt == 1 || reduce)
+                    && active.len() < PREFETCH_MAX_CONCURRENT_BATCHES
+                    && let Some((idx, chunk)) = chunks.next()
+                {
+                    let work =
+                        self.execute_prefetch_batch_chunk(header, chunk, first_attempt, &stopped);
+                    active.push(async move { (idx, work.await) });
+                }
+                let Some((idx, result)) = active.next().await else {
+                    break;
+                };
+                match result {
+                    Ok(PrefetchChunkOutcome::Stopped) => {}
+                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
+                    Ok(PrefetchChunkOutcome::Fallback {
+                        reason,
+                        partial,
+                        remaining,
+                    }) => {
+                        unsupported |= matches!(reason, PrefetchFallback::BatchUnsupported);
+                        reduce &= matches!(reason, PrefetchFallback::ReduceWidth);
+                        acc.merge(partial);
+                        fallback.push((idx, remaining));
+                    }
+                    Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
+                    Err(err) => {
+                        stopped.store(true, Ordering::Relaxed);
+                        if failure.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                            failure = Some((idx, err));
+                        }
+                    }
+                }
+            }
+            if let Some((_, err)) = failure {
+                return Err(err);
+            }
+            if unsupported {
+                self.disable_json_rpc_batch(header.chain);
+            }
+            drop(active);
+            // Preserve request order across out-of-order POST completions.
+            fallback.sort_unstable_by_key(|(idx, _)| *idx);
+            let mut remaining = Vec::new();
+            for (_, chunk) in fallback {
+                remaining.extend(chunk);
+            }
+            for (_, chunk) in chunks {
+                remaining.extend_from_slice(chunk);
+            }
+            items = remaining;
+            if !reduce || items.is_empty() {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn enqueue_prefetch_waiters(
@@ -4345,72 +4504,90 @@ impl ErpcClient {
         &self,
         header: &SnapshotHeader,
         initial: &[PrefetchRpcItem],
+        first_attempt: u64,
+        stopped: &AtomicBool,
     ) -> Result<PrefetchChunkOutcome, RpcError> {
         let chain = header.chain;
-        let client = self.client_for(chain)?;
+        // A reduced array replaces single reads, which bypass the gateway
+        // cache for bytecode. The directive applies to the entire HTTP request.
+        let reads_code = |item: &PrefetchRpcItem| matches!(item, PrefetchRpcItem::Code(_));
+        let client = if first_attempt > 1 && initial.iter().any(reads_code) {
+            self.uncached_client_for(chain)?
+        } else {
+            self.client_for(chain)?
+        };
         let block_id = header.eip1898_block_id();
         let mut pending: Vec<PrefetchRpcItem> = initial.to_vec();
         let mut collected = PrefetchChunkResults::default();
 
-        for attempt in 1_u64..=4 {
-            if pending.is_empty() {
-                break;
+        for attempt in first_attempt..=4 {
+            if attempt > first_attempt && stopped.load(Ordering::Relaxed) {
+                return Ok(PrefetchChunkOutcome::Stopped);
             }
             let mut batch = client.new_batch();
             let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
 
-            if let Err(rpc_err) = self
+            if let Err((err, status)) = self
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
-                if let Some(reason) = prefetch_fallback(&rpc_err) {
-                    return Ok(PrefetchChunkOutcome::SingleFallback {
+                let mapped = err.map_pinned_canonicality(chain, header.block_hash);
+                let oversized = status == Some(413) && attempt == 1 && mapped.is_payload_limit();
+                if let Some(mut reason) = prefetch_fallback(mapped, attempt)? {
+                    // Never repack a partial response, a retry or an item-level size hint.
+                    if oversized && pending.len() >= 2 * PREFETCH_REDUCED_WIDTH {
+                        reason = PrefetchFallback::ReduceWidth;
+                    }
+                    return Ok(PrefetchChunkOutcome::Fallback {
                         reason,
                         partial: collected,
                         remaining: pending,
                     });
                 }
-                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
-                }
-                if attempt <= 3 && mapped.can_retry_pinned_read() {
-                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
-                    continue;
-                }
-                return Err(mapped);
+                tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                continue;
             }
 
-            let mut retry_next: Vec<PrefetchRpcItem> = Vec::new();
-            for (pos, waiter) in waiters.into_iter().enumerate() {
-                let Some((failed_item, rpc_err)) = self
+            // Recovery is provisional until every reply has been checked. A later
+            // reorg wins over the first terminal error in request order.
+            let mut retry_next = Vec::new();
+            let mut fallback = None;
+            let mut terminal = None;
+            for (waiter, &item) in waiters.into_iter().zip(&pending) {
+                let Some((_, err)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
+                    // Ordinary batches historically retry the entire suffix after
+                    // a hint. Reduced batches only recover unresolved items.
+                    if first_attempt == 1 && fallback.is_some() {
+                        retry_next.push(item);
+                    }
                     continue;
                 };
-                if let Some(reason) = prefetch_fallback(&rpc_err) {
-                    let mut remaining = retry_next;
-                    if let Some(rest) = pending.get(pos..) {
-                        remaining.extend_from_slice(rest);
+                let mapped = err.map_pinned_canonicality(chain, header.block_hash);
+                match prefetch_fallback(mapped, attempt) {
+                    Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
+                    Err(err) => {
+                        terminal.get_or_insert(err);
                     }
-                    return Ok(PrefetchChunkOutcome::SingleFallback {
-                        reason,
-                        partial: collected,
-                        remaining,
-                    });
+                    Ok(Some(reason)) => {
+                        fallback.get_or_insert(reason);
+                    }
+                    Ok(None) => {}
                 }
-                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
-                }
-                if attempt <= 3 && mapped.can_retry_pinned_read() {
-                    retry_next.push(failed_item);
-                } else {
-                    return Err(mapped);
-                }
+                retry_next.push(item);
             }
-
+            if let Some(err) = terminal {
+                return Err(err);
+            }
+            if let Some(reason) = fallback {
+                return Ok(PrefetchChunkOutcome::Fallback {
+                    reason,
+                    partial: collected,
+                    remaining: retry_next,
+                });
+            }
             if retry_next.is_empty() {
                 return Ok(PrefetchChunkOutcome::Completed(collected));
             }
@@ -4489,7 +4666,8 @@ impl ErpcClient {
     /// Speculatively batch-fetches block headers for every height in `numbers` via
     /// `eth_getBlockByNumber(n, false)` using JSON-RPC array batches chunked at 256 calls (up to
     /// 8 concurrent batches). Transient send failures and per-item lagging-replica errors share
-    /// one retry budget. Unsupported batches fall back to bounded concurrent single reads.
+    /// one retry budget. An initial HTTP 413 retries the rejected chunk once in smaller
+    /// batches. Unsupported batches fall back to bounded concurrent single reads.
     ///
     /// Missing blocks are omitted from the returned map. Callers requiring `FC-08` reorg immunity
     /// MUST verify the returned headers cryptographically along an unbroken `parent_hash` chain
@@ -4512,36 +4690,44 @@ impl ErpcClient {
         let mut headers = BTreeMap::new();
         let mut fallback_heights: Vec<u64> = Vec::new();
 
-        if self.is_json_rpc_batch_supported(chain) {
-            let chunk_count = heights.len().div_ceil(BLOCK_HEADER_BATCH_MAX_CALLS);
-            let heights_ref = heights.as_slice();
-            let mut stream = stream::iter(0..chunk_count)
+        let mut chunks: Vec<_> = heights.chunks(BLOCK_HEADER_BATCH_MAX_CALLS).collect();
+        // One extra wave after a size rejection. Both waves share the same concurrency
+        // bound, including when several original chunks are rejected together.
+        for wave in 0..2 {
+            if !self.is_json_rpc_batch_supported(chain) {
+                fallback_heights.extend(chunks.into_iter().flatten().copied());
+                break;
+            }
+            let mut smaller = Vec::new();
+            let chunks_ref = chunks.as_slice();
+            let mut stream = stream::iter(0..chunks_ref.len())
                 .map(|idx| async move {
-                    let start = idx.saturating_mul(BLOCK_HEADER_BATCH_MAX_CALLS);
-                    let end = start
-                        .saturating_add(BLOCK_HEADER_BATCH_MAX_CALLS)
-                        .min(heights_ref.len());
-                    let chunk = heights_ref.get(start..end).unwrap_or_default();
-                    self.execute_header_batch_chunk(chain, chunk).await
+                    let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
+                    let result = self.execute_header_batch_chunk(chain, chunk).await;
+                    (chunk, result)
                 })
                 .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
 
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(HeaderChunkOutcome::Completed(part)) => headers.extend(part),
-                    Ok(HeaderChunkOutcome::BatchUnsupported { partial, remaining }) => {
+            while let Some((chunk, result)) = stream.next().await {
+                match result? {
+                    HeaderChunkOutcome::Completed(part) => headers.extend(part),
+                    HeaderChunkOutcome::Oversized if wave == 0 && chunk.len() > 2 => {
+                        // Up to four requests. Even full chunks fit in 8 KiB at 64 calls.
+                        smaller.extend(chunk.chunks(chunk.len().div_ceil(4).max(2)));
+                    }
+                    HeaderChunkOutcome::Oversized => fallback_heights.extend_from_slice(chunk),
+                    HeaderChunkOutcome::BatchUnsupported { partial, remaining } => {
                         self.disable_json_rpc_batch(chain);
                         headers.extend(partial);
                         fallback_heights.extend(remaining);
                     }
-                    Err(err) => {
-                        drop(stream);
-                        return Err(err);
-                    }
                 }
             }
-        } else {
-            fallback_heights = heights;
+            if smaller.is_empty() {
+                break;
+            }
+            drop(stream);
+            chunks = smaller;
         }
 
         if !fallback_heights.is_empty() {
@@ -4595,9 +4781,6 @@ impl ErpcClient {
         let mut collected: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
 
         for attempt in 0..=MAX_TRANSIENT_READ_RETRIES {
-            if pending.is_empty() {
-                break;
-            }
             let lag_delay = Duration::from_millis(50 * (u64::from(attempt) + 1));
             let mut batch = client.new_batch();
             let mut waiters: Vec<(u64, Waiter<Option<Block>>)> = Vec::with_capacity(pending.len());
@@ -4620,6 +4803,17 @@ impl ErpcClient {
             };
             if let Err(err) = sent {
                 let rpc_err = failed(err.to_string());
+                // Only split a rejected first POST, before collecting any replies or
+                // spending the shared transient retry budget for this chunk.
+                if attempt == 0
+                    && err
+                        .as_transport_err()
+                        .and_then(|transport| transport.as_http_error())
+                        .is_some_and(|http| http.status == 413)
+                    && rpc_err.is_payload_limit()
+                {
+                    return Ok(HeaderChunkOutcome::Oversized);
+                }
                 if is_batch_fallback_error(&rpc_err) {
                     return Ok(HeaderChunkOutcome::BatchUnsupported {
                         partial: collected,
@@ -4656,9 +4850,7 @@ impl ErpcClient {
                         let rpc_err = failed(err.to_string());
                         if is_batch_fallback_error(&rpc_err) {
                             let mut remaining = retry_next;
-                            if let Some(rest) = pending.get(pos..) {
-                                remaining.extend_from_slice(rest);
-                            }
+                            remaining.extend_from_slice(pending.get(pos..).unwrap_or_default());
                             return Ok(HeaderChunkOutcome::BatchUnsupported {
                                 partial: collected,
                                 remaining,
@@ -4680,14 +4872,10 @@ impl ErpcClient {
             tokio::time::sleep(lag_delay).await;
         }
 
-        if pending.is_empty() {
-            Ok(HeaderChunkOutcome::Completed(collected))
-        } else {
-            Err(failed(format!(
-                "exhausted retries for {} block-header batch items",
-                pending.len()
-            )))
-        }
+        Err(failed(format!(
+            "exhausted retries for {} block-header batch items",
+            pending.len()
+        )))
     }
 
     async fn dispatch_account_state_batch(
@@ -4782,7 +4970,7 @@ impl ErpcClient {
             {
                 let guard = CoalesceCleanupGuard {
                     map: &self.read_coalescer,
-                    key: Some(key.clone()),
+                    key: Some(&key),
                     cell: Arc::clone(&fresh),
                 };
                 (fresh, Some(guard))
@@ -5454,7 +5642,7 @@ impl ErpcClient {
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
                     let mut reduced = cursor;
-                    reduced.on_limit_exceeded(detail.clone())?;
+                    let detail = reduced.reduce_after_limit(detail)?;
                     pipeline = cursor.needs_pipeline_at(reduced.current_chunk_size());
                     if pipeline && !is_block_range_hard_cap_error(&detail) {
                         initial_limit = Some(detail);
@@ -5486,6 +5674,7 @@ impl ErpcClient {
         let mut in_flight = FuturesUnordered::new();
         let mut backoff_until: Option<tokio::time::Instant> = None;
 
+        let mut replayed = false;
         while !scheduler.is_done() {
             if let Some(deadline) = backoff_until {
                 if tokio::time::Instant::now() >= deadline {
@@ -5510,6 +5699,17 @@ impl ErpcClient {
             let Some(outcome) = in_flight.next().await else {
                 break;
             };
+            // A lost reply is not evidence that the chain rejects arrays. Replay one
+            // idempotent POST per scan, keeping the same in-flight scheduler slot.
+            if !replayed
+                && backoff_until.is_none()
+                && self.is_json_rpc_batch_supported(chain)
+                && let LogUnitOutcome::BatchDisconnected { windows } = outcome
+            {
+                replayed = true;
+                in_flight.push(self.execute_log_work_unit(chain, filter, LogWorkUnit { windows }));
+                continue;
+            }
             let backoff_ms =
                 self.apply_log_unit_outcome(chain, &mut scheduler, &mut completed_pages, outcome)?;
             if backoff_ms > 0 {
@@ -5606,18 +5806,61 @@ impl ErpcClient {
         };
 
         if let Err(err) = send_res {
+            if let alloy_json_rpc::RpcError::Transport(transport) = &err
+                && !transport.is_http_error()
+                && !transport.is_non_retryable()
+                && matches!(
+                    classify_transient_transport_detail(
+                        RpcFailureLayer::Transport,
+                        &format_error_chain(&err),
+                    ),
+                    Some(TransientRetryKind::ImmediateFirstEof)
+                )
+            {
+                return LogUnitOutcome::BatchDisconnected {
+                    windows: unit.windows,
+                };
+            }
             let detail = err.to_string();
             return classify_log_batch_send_error(chain, unit.windows, detail);
         }
 
+        Self::collect_log_batch_waiters(chain, unit.windows, waiters).await
+    }
+
+    async fn collect_log_batch_waiters(
+        chain: Chain,
+        windows: Vec<BlockWindow>,
+        waiters: Vec<(BlockWindow, Waiter<Vec<Log>>)>,
+    ) -> LogUnitOutcome {
+        let mut missing_id = false;
         let mut results = Vec::with_capacity(waiters.len());
         for (w, waiter) in waiters {
-            let item_res = waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getLogs",
-                detail: err.to_string(),
+            let item_res = waiter.await.map_err(|err| {
+                // Only a missing waiter qualifies. A node can return the same
+                // text in an ordinary JSON-RPC error.
+                let detail = err.to_string();
+                if let Some(transport) = err.as_transport_err()
+                    && transport.recoverable()
+                    && detail.starts_with("missing response for request with ID ")
+                {
+                    missing_id = true;
+                }
+                RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getLogs",
+                    detail,
+                }
             });
             results.push((w, item_res));
+        }
+        // Require two matched IDs to rule out a single-object reply. Mixed errors
+        // keep the existing batch rejection and item error precedence.
+        if missing_id
+            && results.len() >= 3
+            && results.iter().filter(|(_, res)| res.is_err()).count() == 1
+        {
+            return LogUnitOutcome::BatchIncomplete { windows };
         }
         LogUnitOutcome::Items {
             was_batch: LogUnitBatchKind::Batch,
@@ -5637,7 +5880,8 @@ impl ErpcClient {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 Err(err)
             }
-            LogUnitOutcome::BatchUnsupported { windows } => {
+            LogUnitOutcome::BatchDisconnected { windows }
+            | LogUnitOutcome::BatchUnsupported { windows } => {
                 self.disable_json_rpc_batch(chain);
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 scheduler.on_batch_unsupported(windows);
@@ -5655,6 +5899,14 @@ impl ErpcClient {
             LogUnitOutcome::BatchTransientTimeout { windows, detail } => {
                 scheduler.on_unit_finished(UnitErrorFlag::HadError);
                 scheduler.on_transient_timeout(chain, windows, detail)
+            }
+            LogUnitOutcome::BatchIncomplete { windows } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                if !scheduler.retry_incomplete_batch(&windows) {
+                    self.disable_json_rpc_batch(chain);
+                    scheduler.on_batch_unsupported(windows);
+                }
+                Ok(0)
             }
             LogUnitOutcome::Items { was_batch, results } => {
                 self.apply_log_item_results(chain, scheduler, completed_pages, was_batch, results)
@@ -5764,26 +6016,17 @@ impl ErpcClient {
             )));
         }
 
-        if low_block == high_block {
-            let best = self
+        let (mut best, hi_hdr) = if low_block == high_block {
+            let single = self
                 .fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block))
                 .await?;
-            if best.timestamp > target_unix_secs {
-                return Err(RpcError::BlockNotFound {
-                    chain,
-                    selector: format!(
-                        "no block in [{low_block}, {high_block}] has timestamp <= {target_unix_secs} (block {low_block} has timestamp {})",
-                        best.timestamp
-                    ),
-                });
-            }
-            return Ok(best);
-        }
-
-        let (mut best, hi_hdr) = tokio::try_join!(
-            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
-            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
-        )?;
+            (single, single)
+        } else {
+            tokio::try_join!(
+                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
+                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
+            )?
+        };
         if best.timestamp > target_unix_secs {
             return Err(RpcError::BlockNotFound {
                 chain,
@@ -5803,6 +6046,7 @@ impl ErpcClient {
 
         while high_block - low_block > 1 {
             let old_span = high_block - low_block;
+            let old_low_ts = low_ts;
             if matches!(strategy, TimestampProbeStrategy::Midpoint) && old_span >= 4 {
                 let probe_count = if old_span > TIMESTAMP_WIDE_SPAN_THRESHOLD {
                     TIMESTAMP_WIDE_MIDPOINT_PROBES
@@ -5849,6 +6093,15 @@ impl ErpcClient {
                     high_ts = hdr.timestamp;
                     high_block = probe;
                 }
+            }
+            // A first exact secant hit may leave most of the interval above it.
+            // Keep secant for one more step to check its successor. If the timestamp
+            // repeats, the ordinary midpoint fallback still handles the plateau.
+            if strategy == TimestampProbeStrategy::Secant
+                && old_low_ts < target_unix_secs
+                && low_ts == target_unix_secs
+            {
+                continue;
             }
             let new_span = high_block - low_block;
             // Fall back to midpoint whenever a probe shrinks the interval by less than 25%, and
@@ -6119,6 +6372,9 @@ enum LogUnitOutcome {
         was_batch: LogUnitBatchKind,
         results: Vec<(BlockWindow, Result<Vec<Log>, RpcError>)>,
     },
+    BatchDisconnected {
+        windows: Vec<BlockWindow>,
+    },
     BatchUnsupported {
         windows: Vec<BlockWindow>,
     },
@@ -6132,6 +6388,9 @@ enum LogUnitOutcome {
     BatchTransientTimeout {
         windows: Vec<BlockWindow>,
         detail: String,
+    },
+    BatchIncomplete {
+        windows: Vec<BlockWindow>,
     },
     Fatal(RpcError),
 }
@@ -6390,8 +6649,9 @@ impl PrefetchChunkResults {
 }
 
 enum PrefetchChunkOutcome {
+    Stopped,
     Completed(PrefetchChunkResults),
-    SingleFallback {
+    Fallback {
         reason: PrefetchFallback,
         partial: PrefetchChunkResults,
         remaining: Vec<PrefetchRpcItem>,
@@ -6399,22 +6659,34 @@ enum PrefetchChunkOutcome {
 }
 
 enum PrefetchFallback {
+    ReduceWidth,
     PayloadLimit,
     BatchUnsupported,
 }
 
-fn prefetch_fallback(err: &RpcError) -> Option<PrefetchFallback> {
-    if !is_batch_fallback_error(err) {
-        return None;
+// Only replica lag can retry within the current batch (Ok(None)). Check for terminal
+// failures before interpreting the broad batch and size markers in an error message.
+fn prefetch_fallback(err: RpcError, attempt: u64) -> Result<Option<PrefetchFallback>, RpcError> {
+    let RpcError::RpcCallFailed { ref detail, .. } = err else {
+        return Err(err);
+    };
+    if detail.to_ascii_lowercase().contains("revert") {
+        return Err(err);
     }
-    // The unsupported-array heuristic also matches "batch too large" and "max batch size".
-    if err.is_payload_limit()
-        || matches!(err, RpcError::RpcCallFailed { detail, .. } if is_batch_payload_limit(detail))
-    {
-        Some(PrefetchFallback::PayloadLimit)
-    } else {
-        Some(PrefetchFallback::BatchUnsupported)
+    if is_batch_fallback_error(&err) {
+        // The unsupported-array heuristic also matches "batch too large" and "max batch size".
+        return Ok(Some(
+            if err.is_payload_limit() || is_batch_payload_limit(detail) {
+                PrefetchFallback::PayloadLimit
+            } else {
+                PrefetchFallback::BatchUnsupported
+            },
+        ));
     }
+    if attempt < 4 && err.can_retry_pinned_read() {
+        return Ok(None);
+    }
+    Err(err)
 }
 
 enum PrefetchSingleValue {
@@ -6433,6 +6705,7 @@ enum AccessListChunkOutcome {
 }
 
 enum HeaderChunkOutcome {
+    Oversized,
     Completed(BTreeMap<u64, SnapshotHeader>),
     BatchUnsupported {
         partial: BTreeMap<u64, SnapshotHeader>,
@@ -7293,6 +7566,7 @@ mod tests {
     enum PostResponse {
         Json(Value),
         DropSocket,
+        BatchTooLarge,
         TooManyRequests,
     }
 
@@ -7341,6 +7615,9 @@ mod tests {
                     let (status, response) = match respond(request).await {
                         PostResponse::Json(value) => ("200 OK", value.to_string()),
                         PostResponse::DropSocket => return,
+                        PostResponse::BatchTooLarge => {
+                            ("413 Payload Too Large", String::from("batch too large"))
+                        }
                         PostResponse::TooManyRequests => ("429 Too Many Requests", String::new()),
                     };
                     let http_response = format!(
@@ -7475,6 +7752,54 @@ mod tests {
                 assert_eq!(lo, target);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn find_tx_by_nonce_rechecks_the_anchor_without_waiting_for_older_blocks() {
+        let chain = Chain::Base;
+        let from = Address::repeat_byte(0x42);
+        let hash = B256::repeat_byte(0xc1);
+        let (url, requests) = spawn_unit_erpc(chain, {
+            let older_started = Arc::new(tokio::sync::Notify::new());
+            move |id, method, params| {
+                let older_started = Arc::clone(&older_started);
+                async move {
+                    assert_eq!(method, "eth_getBlockByNumber");
+                    let height = parse_hex_block(params.first()).unwrap();
+                    let full = params.get(1).and_then(Value::as_bool).unwrap();
+                    let transactions = match (height, full) {
+                        (138, true) => {
+                            older_started.notify_one();
+                            std::future::pending().await
+                        }
+                        (139, true) => {
+                            older_started.notified().await;
+                            json!([{"hash": hash, "type": "0x2", "from": from, "nonce": "0x5"}])
+                        }
+                        (139, false) => json!([]),
+                        _ => return unit_rpc_error(&id, -32000, "unexpected block request"),
+                    };
+                    unit_block_result(
+                        &id,
+                        height,
+                        1_700_000_000 + height * 2,
+                        unit_hash(height),
+                        unit_hash(height - 1),
+                        &transactions,
+                    )
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.find_tx_by_nonce(chain, from, 5, 138..=139),
+        )
+        .await
+        .expect("the older block cannot change the outcome");
+        assert_eq!(result.unwrap(), Some(hash));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -7842,6 +8167,15 @@ mod tests {
                         1_700_000_000 + (num - 712_345) * 60
                     }
                 }
+                // Mode 4: exact early hit followed by 100 more matching blocks.
+                4 => {
+                    1_700_000_000
+                        + if (123_456..=123_556).contains(&num) {
+                            123_456
+                        } else {
+                            num
+                        } * 12
+                }
                 // Mode 3: non-linear piecewise curve with flat step + steep jump.
                 _ => {
                     if num < 10_000 {
@@ -7905,6 +8239,24 @@ mod tests {
             "steady 1M curve exceeded 5 calls: {}",
             requests.load(Ordering::SeqCst)
         );
+
+        // An exact hit in the first quarter still needs only its immediate successor.
+        requests.store(0, Ordering::SeqCst);
+        let early = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000 + 123_456 * 12, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(early.block_number, 123_456);
+        assert!(requests.load(Ordering::SeqCst) <= 5);
+
+        mode.store(4, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let tied = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000 + 123_456 * 12, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(tied.block_number, 123_556);
+        assert!(requests.load(Ordering::SeqCst) <= 48);
 
         // 2. 50K equal-timestamp plateau resolves exact last plateau block in <= 36 calls with K=3 concurrency.
         mode.store(1, Ordering::SeqCst);
@@ -8576,6 +8928,7 @@ mod tests {
         recorded: RecordedRequests,
         reject_batches: Arc<AtomicBool>,
         blk_val: Value,
+        drop_after: usize,
     ) {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8634,7 +8987,13 @@ mod tests {
                 MockBatchMode::Accept
             };
             let (method_summary, resp_json) = build_mock_rpc_reply(&payload, &blk_val, batch_mode);
-            recorded.lock().await.push((method_summary, skip_hdr));
+            {
+                let mut log = recorded.lock().await;
+                log.push((method_summary, skip_hdr));
+                if log.len() > drop_after {
+                    return;
+                }
+            }
 
             let out = serde_json::to_vec(&resp_json).unwrap();
             let resp_head = format!(
@@ -8651,6 +9010,7 @@ mod tests {
 
     async fn spawn_header_recording_mock(
         header: &crate::types::SnapshotHeader,
+        drop_after: usize,
     ) -> (
         ErpcClient,
         RecordedRequests,
@@ -8677,6 +9037,7 @@ mod tests {
                     Arc::clone(&recorded_srv),
                     Arc::clone(&reject_batches_srv),
                     block_json.clone(),
+                    drop_after,
                 ));
             }
         });
@@ -8703,21 +9064,10 @@ mod tests {
         use alloy_primitives::U256;
 
         use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
-        use crate::types::SnapshotHeader;
 
-        let header = SnapshotHeader {
-            chain: Chain::EthereumMainnet,
-            block_number: 21_600_000_u64,
-            block_hash: B256::repeat_byte(0xAB),
-            parent_hash: B256::repeat_byte(0xCD),
-            state_root: B256::repeat_byte(0x11),
-            timestamp: 1_735_000_000_u64,
-            base_fee_per_gas: 1_000_000_000_u128,
-            excess_blob_gas: None,
-            prevrandao: Some(B256::repeat_byte(0x44)),
-        };
+        let header = live_test_header();
         let (client, recorded, reject_batches, srv_handle) =
-            spawn_header_recording_mock(&header).await;
+            spawn_header_recording_mock(&header, usize::MAX).await;
         let target = Address::repeat_byte(0x22);
         let cached_target = Address::repeat_byte(0x33);
 
@@ -8803,14 +9153,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn skip_cache_read_directive_wired_for_batched_canonical_header_checks() {
-        use std::sync::atomic::Ordering;
-
-        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
-        use crate::types::SnapshotHeader;
-
-        let header = SnapshotHeader {
+    fn live_test_header() -> crate::types::SnapshotHeader {
+        crate::types::SnapshotHeader {
             chain: Chain::EthereumMainnet,
             block_number: 21_600_000_u64,
             block_hash: B256::repeat_byte(0xAB),
@@ -8820,9 +9164,57 @@ mod tests {
             base_fee_per_gas: 1_000_000_000_u128,
             excess_blob_gas: None,
             prevrandao: Some(B256::repeat_byte(0x44)),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn late_wave_disconnect_stops_after_one_slot_and_releases_rpc_permits() {
+        let header = live_test_header();
+        // Serve the initial probe and four full batches, then drop every request.
+        let (client, recorded, _, server) = spawn_header_recording_mock(&header, 5).await;
+        let capacity = client.rpc_semaphore.available_permits();
+        let schedule = vec![header; 512];
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.verify_headers_canonical(&schedule),
+        )
+        .await
+        .expect("a failed recovery must terminate");
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity);
+        assert!(client.is_json_rpc_batch_supported(header.chain));
+        assert_eq!(client.telemetry().canonical_checks, 416);
+        let log = recorded.lock().await;
+        assert_eq!(
+            log.len(),
+            12,
+            "five successes, four drops and three single attempts"
+        );
+        assert!(
+            log.iter()
+                .all(|(_, bypass)| bypass.as_deref() == Some("true"))
+        );
+
+        drop(log);
+
+        // Cancelling a subsequent in-flight read must also free the shared permit.
+        let mut pending = Box::pin(client.verify_headers_canonical(&schedule));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity - 1);
+        drop(pending);
+        assert_eq!(client.rpc_semaphore.available_permits(), capacity);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn skip_cache_read_directive_wired_for_batched_canonical_header_checks() {
+        use std::sync::atomic::Ordering;
+
+        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
+
+        let header = live_test_header();
         let (client, recorded, reject_batches, srv_handle) =
-            spawn_header_recording_mock(&header).await;
+            spawn_header_recording_mock(&header, usize::MAX).await;
 
         // Single-height, batched multi-height, and non-batch fallback canonicality checks must
         // all send `X-ERPC-Skip-Cache-Read: true`.
@@ -9053,6 +9445,58 @@ mod tests {
             "status": "0x1",
             "type": "0x2"
         })
+    }
+
+    #[tokio::test]
+    async fn canonical_header_lookup_splits_once_and_preserves_live_reorg_detection() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+            let batch = request.as_array().unwrap();
+            if batch.len() > 3 {
+                return PostResponse::BatchTooLarge;
+            }
+            let replies = batch.iter().rev().map(|item| {
+                let id = item.get("id").unwrap();
+                let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                match item.get("method").and_then(Value::as_str) {
+                    Some("eth_getTransactionReceipt") => {
+                        unit_rpc_result(id, &mock_receipt_json(hash(n), hash(1000 + n), 1000 + n))
+                    }
+                    Some("eth_getBlockByNumber") if n == 1004 => {
+                        unit_rpc_result(id, &mock_receipt_block_json(n, hash(9999)))
+                    }
+                    Some("eth_getBlockByHash" | "eth_getBlockByNumber") => {
+                        unit_rpc_result(id, &mock_receipt_block_json(n, hash(n)))
+                    }
+                    _ => unit_rpc_error(id, -32601, "method not found"),
+                }
+            });
+            PostResponse::Json(Value::Array(replies.collect()))
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = client
+            .fetch_headers_by_number_batch(chain, &[3, 1, 4, 1, 5, 2])
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 5);
+        for (n, header) in headers {
+            assert_eq!(header.block_hash, hash(n));
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        let receipts = client
+            .get_receipts_canonical_batch(chain, &[hash(1), hash(2), hash(3)])
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(posts.load(Ordering::SeqCst), 7);
+        let result = client
+            .get_receipts_canonical_batch(chain, &[hash(4), hash(2), hash(3)])
+            .await;
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        assert_eq!(posts.load(Ordering::SeqCst), 11);
+        assert!(client.is_json_rpc_batch_supported(chain));
     }
 
     #[tokio::test]

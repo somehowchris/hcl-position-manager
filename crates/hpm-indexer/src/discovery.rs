@@ -2614,6 +2614,22 @@ fn build_counterparty_batch_from_members(
     CounterpartySwapBatch { request, members }
 }
 
+/// A batch can contain at most one gap wider than half the public scan limit.
+/// Splitting there avoids downloading every intervening swap from a busy emitter.
+/// Keep both reads multi-block so logs without block numbers remain ineligible.
+fn counterparty_gap_split(members: &[(u64, Address)]) -> Option<(usize, u64)> {
+    let first = members.first()?.0;
+    let last = members.last()?.0;
+    let half = MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2;
+    if last.saturating_sub(first) <= half {
+        return None;
+    }
+    let cut = members.partition_point(|&(block, _)| block.saturating_sub(first) <= half);
+    let left = members.get(cut.checked_sub(1)?)?.0;
+    let right = members.get(cut)?.0;
+    (left > first && right < last && right.saturating_sub(left) > half).then_some((cut, left))
+}
+
 /// Coalesces `(block, counterparty)` DEX swap corroboration lookups into disjoint, compact
 /// `(block_range, address_subset)` batches while retaining exact `members` for lossless
 /// single-block fallback on [`RpcError::ChunkLimitExhausted`].
@@ -2621,8 +2637,9 @@ fn build_counterparty_batch_from_members(
 /// Consecutive sorted lookup blocks are grouped into spans of at most `max_span_blocks` (capped
 /// at [`MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS`]), never bridging wide gaps. Within each span, distinct
 /// counterparty addresses are chunked to at most [`MAX_COUNTERPARTY_ADDRESSES_PER_BATCH`] and
-/// trimmed to the tightest `[min_block, max_block]` where those addresses appear. Because spans
-/// have disjoint block ranges and intra-span chunks have disjoint address sets, every requested
+/// trimmed to the tightest `[min_block, max_block]` where those addresses appear. Only one extra
+/// request may be planned per scan. Other gaps can be skipped if the preceding batch can absorb
+/// the prefix. The resulting block ranges or address sets remain disjoint, so every requested
 /// `(block, counterparty)` pair is covered by exactly one batch.
 fn build_counterparty_swap_scan_batches(
     chain: Chain,
@@ -2639,8 +2656,9 @@ fn build_counterparty_swap_scan_batches(
     let mut span_addr_blocks: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
     let mut batches: Vec<CounterpartySwapBatch> = Vec::new();
 
-    let flush_span = |addr_blocks: &mut BTreeMap<Address, Vec<u64>>,
-                      out: &mut Vec<CounterpartySwapBatch>| {
+    let mut used_extra_batch = false;
+    let mut flush_span = |addr_blocks: &mut BTreeMap<Address, Vec<u64>>,
+                          out: &mut Vec<CounterpartySwapBatch>| {
         if addr_blocks.is_empty() {
             return;
         }
@@ -2670,6 +2688,34 @@ fn build_counterparty_swap_scan_batches(
                 break;
             }
             members.sort_unstable();
+            if let Some((cut, prefix_end)) = counterparty_gap_split(&members) {
+                // Only join adjacent ranges for the same emitter so we never query
+                // a new height. Keep single-block reads separate for missing block numbers.
+                if count == 1
+                    && let Some(&(start, addr)) = members.first()
+                    && let Some(prev) = out.last_mut()
+                    && prev.request.addresses == [addr]
+                    && prev.request.from_block < prev.request.to_block
+                    && prev.request.to_block.checked_add(1) == Some(start)
+                    && prefix_end.saturating_sub(prev.request.from_block)
+                        < MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2
+                {
+                    let suffix = members.split_off(cut);
+                    prev.members.extend(members);
+                    prev.request.to_block = prefix_end;
+                    prev.request.initial_chunk_size = prefix_end
+                        .saturating_sub(prev.request.from_block)
+                        .saturating_add(1);
+                    members = suffix;
+                } else if !used_extra_batch {
+                    used_extra_batch = true;
+                    let suffix = members.split_off(cut);
+                    out.push(build_counterparty_batch_from_members(
+                        chain, span_cap, members,
+                    ));
+                    members = suffix;
+                }
+            }
             out.push(build_counterparty_batch_from_members(
                 chain, span_cap, members,
             ));
@@ -2704,15 +2750,20 @@ async fn execute_counterparty_swap_batch(
     chain: Chain,
     span_cap: u64,
     initial: CounterpartySwapBatch,
-) -> Result<Vec<(Option<u64>, Vec<Log>)>, IndexerError> {
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
-    let mut out: Vec<(Option<u64>, Vec<Log>)> = Vec::new();
+    let mut out = Vec::new();
 
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
         match client.get_logs_adaptive(&batch.request).await {
-            Ok(logs) => out.push((single_block, logs)),
+            Ok(logs) => {
+                // Keep only possible matches while other batches are in flight. Deduplicate
+                // later in input order, so completion order never chooses the winning log.
+                append_counterparty_matches(&mut out, logs, single_block, lookups);
+            }
             Err(RpcError::ChunkLimitExhausted { block, detail }) => {
                 let req_addr_count = batch.request.addresses.len();
                 if batch.members.len() <= 1 {
@@ -2793,13 +2844,84 @@ struct MatchedCounterpartyLog {
     log: Log,
 }
 
+fn append_counterparty_matches(
+    out: &mut Vec<MatchedCounterpartyLog>,
+    logs: Vec<Log>,
+    single_block: Option<u64>,
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) {
+    for log in logs {
+        if log.removed {
+            continue;
+        }
+        let Some(log_blk) = log.block_number.or(single_block) else {
+            continue;
+        };
+        let emitter = log.address();
+        let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
+            continue;
+        };
+        let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
+        let tx_idx = log.transaction_index.unwrap_or(0);
+        let tx_key: TxLogKey = if tx_hash == B256::ZERO {
+            (log_blk, B256::ZERO, tx_idx)
+        } else {
+            (log_blk, tx_hash, 0)
+        };
+        if !wanted_txs.contains(&tx_key) {
+            continue;
+        }
+        let log_idx = log.log_index.unwrap_or(0);
+        out.push(MatchedCounterpartyLog {
+            sort_key: (log_blk, emitter, tx_idx, log_idx),
+            tx_key,
+            log,
+        });
+    }
+}
+
 fn collect_counterparty_swap_lookups(
     footprint: &WalletLogFootprint,
+) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
+    // Opposing transfers require at least two interactions in the same block.
+    // The scanner visits blocks in order. Unsorted inputs still take the full path.
+    let logs = &footprint.interactions;
+    if logs
+        .windows(2)
+        .take(16)
+        .filter(|pair| matches!(pair, [a, b] if a.block_number == b.block_number))
+        .count()
+        <= 4
+        && logs.is_sorted_by_key(|inter| inter.block_number)
+    {
+        let blocks = logs.chunk_by(|a, b| a.block_number == b.block_number);
+        return collect_from_transfers(
+            footprint,
+            blocks
+                .filter(|block| {
+                    block.len() > 1
+                        && [InteractionDirection::Inflow, InteractionDirection::Outflow]
+                            .iter()
+                            .all(|dir| {
+                                block.iter().any(|i| {
+                                    i.event_name == "ERC20.Transfer" && i.direction == *dir
+                                })
+                            })
+                })
+                .flatten(),
+        );
+    }
+    collect_from_transfers(footprint, logs)
+}
+
+fn collect_from_transfers<'a>(
+    footprint: &WalletLogFootprint,
+    logs: impl IntoIterator<Item = &'a DiscoveredInteraction>,
 ) -> BTreeMap<(u64, Address), BTreeSet<TxLogKey>> {
     // Group non-zero wallet ERC-20 transfers by tx to find opposing-token same-counterparty pairs
     // that do not yet have a wallet-indexed Swap log (e.g. Balancer V2/V3 Vault.Swap).
     let mut tx_pairs: BTreeMap<TxLogKey, TxTransferEndpoints> = BTreeMap::new();
-    for inter in &footprint.interactions {
+    for inter in logs {
         if inter.event_name != "ERC20.Transfer"
             || inter.amount.is_zero()
             || inter.direction == InteractionDirection::Neutral
@@ -2861,46 +2983,19 @@ async fn fetch_corroborating_counterparty_swaps(
         8,
         scan_batches
             .into_iter()
-            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch)),
+            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
     )
     .await?;
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
-    for (single_block, logs) in batch_results.into_iter().flatten() {
-        for log in logs {
-            if log.removed {
-                continue;
-            }
-            let Some(log_blk) = log.block_number.or(single_block) else {
-                continue;
-            };
-            let emitter = log.address();
-            let Some(wanted_txs) = lookups.get(&(log_blk, emitter)) else {
-                continue;
-            };
-            let tx_hash = log.transaction_hash.unwrap_or(B256::ZERO);
-            let tx_idx = log.transaction_index.unwrap_or(0);
-            let tx_key: TxLogKey = if tx_hash == B256::ZERO {
-                (log_blk, B256::ZERO, tx_idx)
-            } else {
-                (log_blk, tx_hash, 0)
-            };
-            if !wanted_txs.contains(&tx_key) {
-                continue;
-            }
-            if let (Some(ti), Some(li)) = (log.transaction_index, log.log_index)
-                && !seen_log_ids.insert((log_blk, ti, li))
-            {
-                continue;
-            }
-            let log_idx = log.log_index.unwrap_or(0);
-            matched_logs.push(MatchedCounterpartyLog {
-                sort_key: (log_blk, emitter, tx_idx, log_idx),
-                tx_key,
-                log,
-            });
+    for matched in batch_results.into_iter().flatten() {
+        if let (Some(ti), Some(li)) = (matched.log.transaction_index, matched.log.log_index)
+            && !seen_log_ids.insert((matched.tx_key.0, ti, li))
+        {
+            continue;
         }
+        matched_logs.push(matched);
     }
     if matched_logs.is_empty() {
         return Ok(());
@@ -4120,6 +4215,84 @@ mod tests {
     }
 
     #[test]
+    fn counterparty_batches_omit_wide_gaps_between_multi_block_groups() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let ranges = |pairs: &[(u64, Address)]| {
+            let lookups = pairs.iter().map(|&pair| (pair, BTreeSet::new())).collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            let members: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| &batch.members)
+                .copied()
+                .collect();
+            assert_eq!(members, pairs);
+            batches
+                .into_iter()
+                .map(|batch| {
+                    let request = batch.request;
+                    (request.from_block, request.to_block, request.addresses)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (956, b), (959, b)]),
+            [(10, 13, vec![a, b]), (956, 959, vec![b])]
+        );
+        let two_spans = |end, emitter| {
+            ranges(&[
+                (0, a),
+                (3, a),
+                (996, a),
+                (end, a),
+                (1_000, emitter),
+                (1_003, emitter),
+                (1_996, emitter),
+                (1_999, emitter),
+            ])
+        };
+        assert_eq!(
+            two_spans(999, a),
+            [
+                (0, 3, vec![a]),
+                (996, 1_003, vec![a]),
+                (1_996, 1_999, vec![a])
+            ]
+        );
+        // Leave an unqueried block out of the scan and respect the one extra batch budget.
+        assert_eq!(
+            two_spans(998, a),
+            [
+                (0, 3, vec![a]),
+                (996, 998, vec![a]),
+                (1_000, 1_999, vec![a])
+            ]
+        );
+        assert_eq!(
+            two_spans(999, b),
+            [
+                (0, 3, vec![a]),
+                (996, 999, vec![a]),
+                (1_000, 1_999, vec![b])
+            ]
+        );
+        // Multiple counterparties at a single height still make a single-block read.
+        assert_eq!(
+            ranges(&[(10, a), (10, b), (956, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
+        assert_eq!(
+            ranges(&[(10, a), (13, b), (513, b), (959, b)]),
+            [(10, 959, vec![a, b])]
+        );
+    }
+
+    #[test]
     fn swap_counterparties_match_the_pair_scan() {
         let addr = Address::repeat_byte;
         let a = addr(10);
@@ -4166,6 +4339,54 @@ mod tests {
             });
             assert_eq!(actual, expected, "transfer count {n}");
         }
+    }
+
+    #[test]
+    fn sparse_counterparty_lookups_preserve_hashless_pairs_in_unordered_logs() {
+        use InteractionDirection::{Inflow, Outflow};
+
+        let cp = Address::repeat_byte(1);
+        let a = Address::repeat_byte(2);
+        let b = Address::repeat_byte(3);
+        let mut footprint = WalletLogFootprint::default();
+        let singletons = (1..=18).map(|block| (block, 7, 0, Outflow, a));
+        for (block_number, tx_index, log_index, direction, asset) in singletons.chain([
+            (19, 7, 0, Outflow, a),
+            (19, 7, 1, Inflow, b),
+            (20, 7, 0, Outflow, a),
+            (20, 8, 1, Inflow, b), // Different transactions.
+            (21, 7, 0, Outflow, a),
+            (21, 7, 1, Inflow, a), // Same asset.
+            (22, 7, 0, Inflow, a),
+            (22, 7, 1, Inflow, b), // Same direction.
+        ]) {
+            footprint.interactions.push(DiscoveredInteraction {
+                block_number,
+                tx_hash: B256::ZERO,
+                tx_index,
+                log_index,
+                emitter: asset,
+                protocol: ProtocolId::Weth,
+                event_name: "ERC20.Transfer",
+                direction,
+                asset,
+                amount: U256::from(1),
+                token_id: None,
+            });
+            footprint.erc20_transfer_meta.insert(
+                (block_number, tx_index, log_index),
+                TransferCounterpartyMeta {
+                    from: (direction == Inflow).then_some(cp),
+                    to: (direction == Outflow).then_some(cp),
+                },
+            );
+        }
+        let expected = BTreeMap::from([((19, cp), BTreeSet::from([(19, B256::ZERO, 7)]))]);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
+
+        // Separate the two legs of block 19 while keeping the sparse prefix ordered.
+        footprint.interactions.sort_by_key(|row| row.log_index);
+        assert_eq!(collect_counterparty_swap_lookups(&footprint), expected);
     }
 
     #[test]
