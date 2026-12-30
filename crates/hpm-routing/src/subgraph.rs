@@ -4282,6 +4282,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
         arena,
         dst_gen,
         best_to_dst,
+        shared_overlay,
         ..
     } = scratch;
 
@@ -4366,15 +4367,23 @@ fn enumerate_paths_with_prefix_cache<'s>(
         return;
     }
 
-    // Collect live scores only for pools actually overridden in this prefix's overlay.
-    let mut live_mutated: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
-    if let Some(overlay) = view.overlay() {
-        overlay.for_each_touched_pool(|pid| {
-            if !live_mutated.iter().any(|&(existing, _)| existing == pid) {
-                live_mutated.push((pid, normalized_pool_score_in_view(view, pid)));
-            }
-        });
-    }
+    // Portfolio search already installed this branch's complete live scores.
+    // Direct cache callers without them still derive them from the overlay.
+    let mut fallback: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
+    let live_mutated = if let Some(shared) = shared_overlay
+        && shared.depth_fp == DepthIndexFingerprint::compute(snapshot)
+    {
+        shared.mutated_pools.as_slice()
+    } else {
+        if let Some(overlay) = view.overlay() {
+            overlay.for_each_touched_pool(|pid| {
+                if !fallback.iter().any(|&(existing, _)| existing == pid) {
+                    fallback.push((pid, normalized_pool_score_in_view(view, pid)));
+                }
+            });
+        }
+        fallback.as_slice()
+    };
 
     // 2. Restore clean backward (mid -> dst) Top-3 entries and update ONLY dirty mids.
     let mut dst_reachability_changed = false;
@@ -4502,7 +4511,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
             collect_best_outgoing_neighbors_indexed(
                 view,
                 index,
-                &live_mutated,
+                live_mutated,
                 eligible,
                 src,
                 dst,
@@ -4527,7 +4536,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
         if !dst_table.resolve(
             view,
             index,
-            &live_mutated,
+            live_mutated,
             eligible,
             mid1,
             screen,
@@ -4602,7 +4611,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                     collect_best_outgoing_neighbors_indexed(
                         view,
                         index,
-                        &live_mutated,
+                        live_mutated,
                         eligible,
                         mid1,
                         src,
@@ -4638,7 +4647,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                 if dst_table.resolve(
                     view,
                     index,
-                    &live_mutated,
+                    live_mutated,
                     eligible,
                     mid2,
                     screen,
@@ -4689,7 +4698,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                         collect_best_outgoing_neighbors_indexed(
                             view,
                             index,
-                            &live_mutated,
+                            live_mutated,
                             eligible,
                             mid2,
                             src,
@@ -4728,7 +4737,7 @@ fn enumerate_paths_with_prefix_cache<'s>(
                         if dst_table.resolve(
                             view,
                             index,
-                            &live_mutated,
+                            live_mutated,
                             eligible,
                             mid3,
                             screen,
