@@ -1345,6 +1345,8 @@ export function analyzeFallback(
   const declaredPositions = new Set<string>();
   const declaredModules = new Set<string>();
   const catalogByPath = new Map<string, ProtocolModuleEntry>();
+  let checkedTo = 0;
+  let inLineComment = false;
   for (const mod of catalogModules) {
     catalogByPath.set(mod.path, mod);
   }
@@ -1355,6 +1357,9 @@ export function analyzeFallback(
     if (b.kind === "module" && b.label) declaredModules.add(b.label);
   }
 
+  // Declarations are complete for this analysis. Renaming one shared asset
+  // can leave thousands of references with the same suggestion (or no match).
+  let lastSuggestion: { ns: string; name: string; closest: string | null } | undefined;
   let schemaGen: "v1" | "v2" = "v1";
 
   for (const b of blocks) {
@@ -1496,16 +1501,24 @@ export function analyzeFallback(
       const ns = m[1] ?? "";
       const refName = m[2] ?? "";
       const refStart = b.bodyStart + m.index;
-      // Ignore comments on the same line before refStart
-      const lineStartIdx = source.lastIndexOf("\n", refStart) + 1;
-      const beforeOnLine = source.slice(lineStartIdx, refStart);
-      if (!beforeOnLine.includes("#") && !beforeOnLine.includes("//")) {
+      // References arrive in source order. Check only the new part of the line
+      // since the previous reference, which always starts with "a" or "p" and
+      // therefore cannot split a "//" marker. Keep the raw-text comment rules.
+      const prefix = source.slice(checkedTo, refStart);
+      checkedTo = refStart;
+      const lineStart = prefix.lastIndexOf("\n") + 1;
+      if (lineStart > 0) inLineComment = false;
+      inLineComment ||= prefix.includes("#", lineStart) || prefix.includes("//", lineStart);
+      if (!inLineComment) {
         const table = ns === "asset" ? declaredAssets : declaredPositions;
         if (table.size > 0 && !table.has(refName)) {
           const nameStart = refStart + ns.length + 1;
           const nameEnd = nameStart + refName.length;
           const span = spanFromUtf16(source, nameStart, nameEnd);
-          const closest = findClosest(refName, Array.from(table), 3);
+          if (!lastSuggestion || lastSuggestion.name !== refName || lastSuggestion.ns !== ns) {
+            lastSuggestion = { ns, name: refName, closest: findClosest(refName, Array.from(table), 3) };
+          }
+          const closest = lastSuggestion.closest;
           diagnostics.push({
             id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
             code: "E2001",

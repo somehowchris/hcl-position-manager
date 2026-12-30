@@ -898,11 +898,14 @@ struct StepOutcome {
     fee_amount: U256,
 }
 
-/// Exact single-segment `SwapMath.computeSwapStep` for exact-input swaps.
-fn compute_swap_step_exact_in(
+/// Exact single-segment `SwapMath.computeSwapStep` for exact-input swaps given precomputed
+/// `max_amount_in` (exact input required to move from `sqrt_current` to `sqrt_target`, excluding
+/// fee).
+fn compute_swap_step_exact_in_with_max(
     sqrt_current: U256,
     sqrt_target: U256,
     liquidity: u128,
+    max_amount_in: U256,
     amount_remaining: U256,
     fee_ppm: u32,
     direction: SwapDirection,
@@ -914,15 +917,6 @@ fn compute_swap_step_exact_in(
         1_000_000u32,
         Rounding::Down,
     )?;
-
-    let max_amount_in = match direction {
-        SwapDirection::ZeroForOne => {
-            get_amount0_delta(sqrt_target, sqrt_current, liquidity, Rounding::Up)?
-        }
-        SwapDirection::OneForZero => {
-            get_amount1_delta(sqrt_current, sqrt_target, liquidity, Rounding::Up)?
-        }
-    };
 
     let (sqrt_next, reached_target) = if amount_remaining_less_fee >= max_amount_in {
         (sqrt_target, true)
@@ -980,6 +974,34 @@ fn compute_swap_step_exact_in(
         amount_out,
         fee_amount,
     })
+}
+
+/// Exact single-segment `SwapMath.computeSwapStep` for exact-input swaps.
+fn compute_swap_step_exact_in(
+    sqrt_current: U256,
+    sqrt_target: U256,
+    liquidity: u128,
+    amount_remaining: U256,
+    fee_ppm: u32,
+    direction: SwapDirection,
+) -> Result<StepOutcome, ProtocolError> {
+    let max_amount_in = match direction {
+        SwapDirection::ZeroForOne => {
+            get_amount0_delta(sqrt_target, sqrt_current, liquidity, Rounding::Up)?
+        }
+        SwapDirection::OneForZero => {
+            get_amount1_delta(sqrt_current, sqrt_target, liquidity, Rounding::Up)?
+        }
+    };
+    compute_swap_step_exact_in_with_max(
+        sqrt_current,
+        sqrt_target,
+        liquidity,
+        max_amount_in,
+        amount_remaining,
+        fee_ppm,
+        direction,
+    )
 }
 
 /// Computes the next Uniswap v3 tick-bitmap word boundary tick from `current_tick`.
@@ -1121,17 +1143,110 @@ impl TickRatioLookup<'_> {
     }
 }
 
-/// Prepared immutable Q64.96 CLMM quote context caching initial tick cursor and lazily caching
-/// directional `get_sqrt_ratio_at_tick(target_tick)` values across probes.
+#[derive(Clone, Copy, Debug)]
+enum ClmmFrontierError {
+    TickWindowExhausted {
+        current_tick: i32,
+        boundary_tick: i32,
+    },
+    InvalidParameters(&'static str),
+    Math(KernelMathError),
+}
+
+impl ClmmFrontierError {
+    const fn into_protocol_error(self) -> ProtocolError {
+        match self {
+            Self::TickWindowExhausted {
+                current_tick,
+                boundary_tick,
+            } => ProtocolError::TickWindowExhausted {
+                current_tick,
+                boundary_tick,
+            },
+            Self::InvalidParameters(msg) => ProtocolError::InvalidParameters(msg),
+            Self::Math(err) => ProtocolError::Math(err),
+        }
+    }
+
+    const fn from_protocol_error(err: &ProtocolError) -> Self {
+        match *err {
+            ProtocolError::TickWindowExhausted {
+                current_tick,
+                boundary_tick,
+            } => Self::TickWindowExhausted {
+                current_tick,
+                boundary_tick,
+            },
+            ProtocolError::InvalidParameters(msg) => Self::InvalidParameters(msg),
+            ProtocolError::Math(m) => Self::Math(m),
+            _ => Self::InvalidParameters("unexpected CLMM frontier error"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClmmFrontierStop {
+    Open,
+    Exhausted(ClmmFrontierError),
+    DeferredCrossError,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClmmFullCross {
+    cum_in_after: U256,
+    cum_out_after: U256,
+    cum_fee_after: U256,
+    cum_proto_fee_after: U256,
+    post_tick: i32,
+    post_liquidity: u128,
+    post_crossed_ticks: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClmmStepTarget {
+    Initialized(usize),
+    WordBoundary(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClmmPrefixStep {
+    sqrt_start: U256,
+    sqrt_target: U256,
+    max_amount_in: U256,
+    liquidity: u128,
+    pre_tick: i32,
+    target_tick: i32,
+    pre_crossed_ticks: u16,
+    target: ClmmStepTarget,
+    full_cross: Option<ClmmFullCross>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClmmFrontier {
+    sqrt_price: U256,
+    tick: i32,
+    liquidity: u128,
+    next_idx: Option<usize>,
+    crossed_ticks: u16,
+    cum_in: U256,
+    cum_out: U256,
+    cum_fee: U256,
+    cum_proto_fee: U256,
+    stop: ClmmFrontierStop,
+}
+
+/// Prepared immutable Q64.96 CLMM quote context caching a lazily extended monotonic prefix-sum
+/// table across crossed tick / word-boundary segments so multi-probe split sweeps run in
+/// `O(K + Q log K)` with bit-exact 0-wei parity against [`quote_clmm_with_fee_split`].
 #[derive(Debug)]
 pub(crate) struct PreparedClmmQ96<'a> {
     pool: ClmmPoolView<'a>,
     direction: SwapDirection,
     fee_split: ClmmFeeSplit,
-    initial_next_idx: Option<usize>,
     ambient_liq: u128,
     gas_base_override: Option<u64>,
-    ratio_cache: DirectionalTickRatioCache,
+    steps: SmallVec<[ClmmPrefixStep; 8]>,
+    frontier: ClmmFrontier,
 }
 
 impl<'a> PreparedClmmQ96<'a> {
@@ -1173,15 +1288,487 @@ impl<'a> PreparedClmmQ96<'a> {
             SwapDirection::ZeroForOne => pos.checked_sub(1),
             SwapDirection::OneForZero => (pos < pool.ticks.len()).then_some(pos),
         };
+        let frontier = ClmmFrontier {
+            sqrt_price: pool.sqrt_price_x96,
+            tick: pool.tick,
+            liquidity: pool.liquidity,
+            next_idx: initial_next_idx,
+            crossed_ticks: 0,
+            cum_in: U256::ZERO,
+            cum_out: U256::ZERO,
+            cum_fee: U256::ZERO,
+            cum_proto_fee: U256::ZERO,
+            stop: ClmmFrontierStop::Open,
+        };
         Ok(Self {
             pool,
             direction,
             fee_split,
-            initial_next_idx,
             ambient_liq,
             gas_base_override,
-            ratio_cache: DirectionalTickRatioCache::default(),
+            steps: SmallVec::new(),
+            frontier,
         })
+    }
+
+    fn resolve_next_target(&self, idx: usize) -> Result<(i32, ClmmStepTarget), ProtocolError> {
+        let next_init_tick = self
+            .pool
+            .ticks
+            .get(idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("tick index out of bounds"))?;
+        if !(MIN_TICK..=MAX_TICK).contains(&next_init_tick) {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM initialized tick out of [MIN_TICK, MAX_TICK]",
+            ));
+        }
+        if self.frontier.liquidity == 0
+            && match self.direction {
+                SwapDirection::ZeroForOne => next_init_tick <= self.frontier.tick,
+                SwapDirection::OneForZero => next_init_tick > self.frontier.tick,
+            }
+        {
+            return Ok((next_init_tick, ClmmStepTarget::Initialized(idx)));
+        }
+        let word_boundary =
+            next_word_boundary_tick(self.frontier.tick, self.pool.tick_spacing, self.direction);
+        Ok(match self.direction {
+            SwapDirection::ZeroForOne => {
+                if next_init_tick >= word_boundary {
+                    (next_init_tick, ClmmStepTarget::Initialized(idx))
+                } else {
+                    (word_boundary, ClmmStepTarget::WordBoundary(idx))
+                }
+            }
+            SwapDirection::OneForZero => {
+                if next_init_tick <= word_boundary {
+                    (next_init_tick, ClmmStepTarget::Initialized(idx))
+                } else {
+                    (word_boundary, ClmmStepTarget::WordBoundary(idx))
+                }
+            }
+        })
+    }
+
+    fn compute_crossing_state(
+        &self,
+        liquidity: u128,
+        crossed_ticks: u16,
+        target_tick: i32,
+        target: ClmmStepTarget,
+    ) -> Result<(u128, u16, i32, Option<usize>), ProtocolError> {
+        let (post_liq, post_crossed, next_idx) = match target {
+            ClmmStepTarget::Initialized(idx) => {
+                let liq_net = self.pool.liquidity_net.get(idx).copied().ok_or(
+                    ProtocolError::InvalidParameters("liquidity_net index out of bounds"),
+                )?;
+                let signed_delta = match self.direction {
+                    SwapDirection::ZeroForOne => liq_net
+                        .checked_neg()
+                        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+                    SwapDirection::OneForZero => liq_net,
+                };
+                let post_liq = apply_liquidity_delta(liquidity, signed_delta)?;
+                let post_crossed = crossed_ticks
+                    .checked_add(1)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                let next_idx = match self.direction {
+                    SwapDirection::ZeroForOne => idx.checked_sub(1),
+                    SwapDirection::OneForZero => {
+                        let next = idx.saturating_add(1);
+                        (next < self.pool.ticks.len()).then_some(next)
+                    }
+                };
+                (post_liq, post_crossed, next_idx)
+            }
+            ClmmStepTarget::WordBoundary(idx) => (liquidity, crossed_ticks, Some(idx)),
+        };
+        let post_tick = match self.direction {
+            SwapDirection::ZeroForOne => target_tick.saturating_sub(1),
+            SwapDirection::OneForZero => target_tick,
+        };
+        Ok((post_liq, post_crossed, post_tick, next_idx))
+    }
+
+    fn compute_full_cross(
+        &self,
+        sqrt_start: U256,
+        sqrt_target: U256,
+        max_amount_in: U256,
+        target_tick: i32,
+        target: ClmmStepTarget,
+    ) -> Result<(ClmmFullCross, Option<usize>), ProtocolError> {
+        let fee_complement = 1_000_000u32.saturating_sub(self.pool.fee_ppm);
+        let full_fee = mul_div_u32_fast(
+            max_amount_in,
+            self.pool.fee_ppm,
+            fee_complement,
+            Rounding::Up,
+        )?;
+        let full_consumed = max_amount_in
+            .checked_add(full_fee)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let full_out = match self.direction {
+            SwapDirection::ZeroForOne => get_amount1_delta(
+                sqrt_target,
+                sqrt_start,
+                self.frontier.liquidity,
+                Rounding::Down,
+            )?,
+            SwapDirection::OneForZero => get_amount0_delta(
+                sqrt_start,
+                sqrt_target,
+                self.frontier.liquidity,
+                Rounding::Down,
+            )?,
+        };
+        let full_step = StepOutcome {
+            sqrt_next: sqrt_target,
+            amount_in: max_amount_in,
+            amount_out: full_out,
+            fee_amount: full_fee,
+        };
+        let cum_in_after = self
+            .frontier
+            .cum_in
+            .checked_add(full_consumed)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cum_out_after = self
+            .frontier
+            .cum_out
+            .checked_add(full_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cum_fee_after = self
+            .frontier
+            .cum_fee
+            .checked_add(full_fee)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cum_proto_fee_after = self
+            .frontier
+            .cum_proto_fee
+            .checked_add(self.fee_split.protocol_fee(&full_step)?)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let (post_liquidity, post_crossed_ticks, post_tick, next_idx) = self
+            .compute_crossing_state(
+                self.frontier.liquidity,
+                self.frontier.crossed_ticks,
+                target_tick,
+                target,
+            )?;
+        Ok((
+            ClmmFullCross {
+                cum_in_after,
+                cum_out_after,
+                cum_fee_after,
+                cum_proto_fee_after,
+                post_tick,
+                post_liquidity,
+                post_crossed_ticks,
+            },
+            next_idx,
+        ))
+    }
+
+    fn record_positive_step(
+        &mut self,
+        target_tick: i32,
+        target: ClmmStepTarget,
+        sqrt_target: U256,
+        max_amount_in: U256,
+    ) -> bool {
+        let pre = self.frontier;
+        let full_cross = self.compute_full_cross(
+            pre.sqrt_price,
+            sqrt_target,
+            max_amount_in,
+            target_tick,
+            target,
+        );
+        let (cross_opt, next_idx_opt) = match full_cross {
+            Ok((cross, next_idx)) => (Some(cross), Some(next_idx)),
+            Err(_) => (None, None),
+        };
+        if self.steps.len() == 8 {
+            // Spill directly to a 32-step buffer so multi-tick routing sweeps (9..=40 ticks)
+            // avoid repeated 8 -> 16 -> 32 reallocations.
+            self.steps.reserve(32);
+        }
+        self.steps.push(ClmmPrefixStep {
+            sqrt_start: pre.sqrt_price,
+            sqrt_target,
+            max_amount_in,
+            liquidity: pre.liquidity,
+            pre_tick: pre.tick,
+            target_tick,
+            pre_crossed_ticks: pre.crossed_ticks,
+            target,
+            full_cross: cross_opt,
+        });
+        if let (Some(cross), Some(next_idx)) = (cross_opt, next_idx_opt) {
+            self.frontier.sqrt_price = sqrt_target;
+            self.frontier.tick = cross.post_tick;
+            self.frontier.liquidity = cross.post_liquidity;
+            self.frontier.crossed_ticks = cross.post_crossed_ticks;
+            self.frontier.next_idx = next_idx;
+            self.frontier.cum_in = cross.cum_in_after;
+            self.frontier.cum_out = cross.cum_out_after;
+            self.frontier.cum_fee = cross.cum_fee_after;
+            self.frontier.cum_proto_fee = cross.cum_proto_fee_after;
+            true
+        } else {
+            self.frontier.stop = ClmmFrontierStop::DeferredCrossError;
+            false
+        }
+    }
+
+    fn advance_one_step(&mut self) -> bool {
+        loop {
+            let Some(idx) = self.frontier.next_idx else {
+                let boundary = match self.direction {
+                    SwapDirection::ZeroForOne => self
+                        .pool
+                        .ticks
+                        .first()
+                        .copied()
+                        .unwrap_or(self.frontier.tick),
+                    SwapDirection::OneForZero => self
+                        .pool
+                        .ticks
+                        .last()
+                        .copied()
+                        .unwrap_or(self.frontier.tick),
+                };
+                self.frontier.stop =
+                    ClmmFrontierStop::Exhausted(ClmmFrontierError::TickWindowExhausted {
+                        current_tick: self.frontier.tick,
+                        boundary_tick: boundary,
+                    });
+                return false;
+            };
+
+            let (target_tick, target) = match self.resolve_next_target(idx) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.frontier.stop =
+                        ClmmFrontierStop::Exhausted(ClmmFrontierError::from_protocol_error(&err));
+                    return false;
+                }
+            };
+            let sqrt_target = match get_sqrt_ratio_at_tick(target_tick) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.frontier.stop =
+                        ClmmFrontierStop::Exhausted(ClmmFrontierError::from_protocol_error(&err));
+                    return false;
+                }
+            };
+
+            if self.frontier.liquidity == 0 {
+                // Fold zero-liquidity gaps directly into the frontier cursor before constructing
+                // the next positive-liquidity segment.
+                match self.compute_crossing_state(
+                    0,
+                    self.frontier.crossed_ticks,
+                    target_tick,
+                    target,
+                ) {
+                    Ok((post_liq, post_crossed, post_tick, next_idx)) => {
+                        self.frontier.sqrt_price = sqrt_target;
+                        self.frontier.liquidity = post_liq;
+                        self.frontier.crossed_ticks = post_crossed;
+                        self.frontier.tick = post_tick;
+                        self.frontier.next_idx = next_idx;
+                        continue;
+                    }
+                    Err(err) => {
+                        self.frontier.stop = ClmmFrontierStop::Exhausted(
+                            ClmmFrontierError::from_protocol_error(&err),
+                        );
+                        return false;
+                    }
+                }
+            }
+
+            let max_amount_in = match self.direction {
+                SwapDirection::ZeroForOne => get_amount0_delta(
+                    sqrt_target,
+                    self.frontier.sqrt_price,
+                    self.frontier.liquidity,
+                    Rounding::Up,
+                ),
+                SwapDirection::OneForZero => get_amount1_delta(
+                    self.frontier.sqrt_price,
+                    sqrt_target,
+                    self.frontier.liquidity,
+                    Rounding::Up,
+                ),
+            };
+            let max_amount_in = match max_amount_in {
+                Ok(m) => m,
+                Err(err) => {
+                    self.frontier.stop =
+                        ClmmFrontierStop::Exhausted(ClmmFrontierError::from_protocol_error(&err));
+                    return false;
+                }
+            };
+            return self.record_positive_step(target_tick, target, sqrt_target, max_amount_in);
+        }
+    }
+
+    fn finalize_quote(
+        &self,
+        amount_in: U256,
+        amount_out: U256,
+        fee_paid: U256,
+        protocol_fee_paid: U256,
+        crossed_ticks: u16,
+        post_state: ClmmPostState,
+    ) -> ClmmSwapQuote {
+        let liquidity = if self.ambient_liq > 0 {
+            post_state.liquidity.saturating_sub(self.ambient_liq)
+        } else {
+            post_state.liquidity
+        };
+        let base_gas = self.gas_base_override.unwrap_or(CLMM_BASE_SWAP_GAS);
+        let estimated_gas =
+            base_gas.saturating_add(u64::from(crossed_ticks).saturating_mul(CLMM_PER_TICK_GAS));
+        ClmmSwapQuote {
+            amount_in,
+            amount_out,
+            fee_paid,
+            protocol_fee_paid,
+            crossed_ticks,
+            estimated_gas,
+            post_state: ClmmPostState {
+                sqrt_price_x96: post_state.sqrt_price_x96,
+                tick: post_state.tick,
+                liquidity,
+            },
+        }
+    }
+
+    fn quote_from_full_cross(
+        &self,
+        amount_in: U256,
+        sqrt_target: U256,
+        cross: ClmmFullCross,
+    ) -> ClmmSwapQuote {
+        self.finalize_quote(
+            amount_in,
+            cross.cum_out_after,
+            cross.cum_fee_after,
+            cross.cum_proto_fee_after,
+            cross.post_crossed_ticks,
+            ClmmPostState {
+                sqrt_price_x96: sqrt_target,
+                tick: cross.post_tick,
+                liquidity: cross.post_liquidity,
+            },
+        )
+    }
+
+    #[inline]
+    fn quote_on_step(
+        &self,
+        step_pos: usize,
+        step: &ClmmPrefixStep,
+        amount_in: U256,
+        post_tick: ComputePostTick,
+    ) -> Result<ClmmSwapQuote, ProtocolError> {
+        // Exact full-fill (`O(log K)` zero-math fast path): unconditional integer bijection
+        // `floor(rem * (1e6 - f) / 1e6) >= M <=> rem >= M + ceil(M * f / (1e6 - f))`.
+        if let Some(cross) = step.full_cross
+            && amount_in == cross.cum_in_after
+        {
+            return Ok(self.quote_from_full_cross(amount_in, step.sqrt_target, cross));
+        }
+
+        let (cum_in_before, cum_out_before, cum_fee_before, cum_proto_fee_before) = step_pos
+            .checked_sub(1)
+            .and_then(|prev_idx| self.steps.get(prev_idx))
+            .and_then(|prev| prev.full_cross)
+            .map_or((U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO), |prev| {
+                (
+                    prev.cum_in_after,
+                    prev.cum_out_after,
+                    prev.cum_fee_after,
+                    prev.cum_proto_fee_after,
+                )
+            });
+
+        let rem = amount_in.saturating_sub(cum_in_before);
+        let out = compute_swap_step_exact_in_with_max(
+            step.sqrt_start,
+            step.sqrt_target,
+            step.liquidity,
+            step.max_amount_in,
+            rem,
+            self.pool.fee_ppm,
+            self.direction,
+        )?;
+
+        if out.sqrt_next == step.sqrt_target
+            && let Some(cross) = step.full_cross
+        {
+            // 1-wei clamp corner case: `consumed >= rem`, so `amount_remaining` drops to 0 and
+            // the swap halts immediately after crossing this segment.
+            return Ok(self.quote_from_full_cross(amount_in, step.sqrt_target, cross));
+        }
+
+        let _consumed = out
+            .amount_in
+            .checked_add(out.fee_amount)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let total_out = cum_out_before
+            .checked_add(out.amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let total_fee = cum_fee_before
+            .checked_add(out.fee_amount)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let total_proto = cum_proto_fee_before
+            .checked_add(self.fee_split.protocol_fee(&out)?)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+        if out.sqrt_next == step.sqrt_target {
+            let (post_liq, post_crossed, post_tick_val, _) = self.compute_crossing_state(
+                step.liquidity,
+                step.pre_crossed_ticks,
+                step.target_tick,
+                step.target,
+            )?;
+            return Ok(self.finalize_quote(
+                amount_in,
+                total_out,
+                total_fee,
+                total_proto,
+                post_crossed,
+                ClmmPostState {
+                    sqrt_price_x96: step.sqrt_target,
+                    tick: post_tick_val,
+                    liquidity: post_liq,
+                },
+            ));
+        }
+
+        let final_tick =
+            if matches!(post_tick, ComputePostTick::Compute) && out.sqrt_next != step.sqrt_start {
+                get_tick_at_sqrt_ratio(out.sqrt_next)?
+            } else {
+                step.pre_tick
+            };
+        Ok(self.finalize_quote(
+            amount_in,
+            total_out,
+            total_fee,
+            total_proto,
+            step.pre_crossed_ticks,
+            ClmmPostState {
+                sqrt_price_x96: out.sqrt_next,
+                tick: final_tick,
+                liquidity: step.liquidity,
+            },
+        ))
     }
 
     pub(crate) fn quote(
@@ -1189,23 +1776,32 @@ impl<'a> PreparedClmmQ96<'a> {
         amount_in: U256,
         post_tick: ComputePostTick,
     ) -> Result<ClmmSwapQuote, ProtocolError> {
-        let mut q = quote_clmm_with_fee_split_inner(
-            &self.pool,
-            self.direction,
-            amount_in,
-            self.fee_split,
-            post_tick,
-            TickRatioLookup::Cached(&mut self.ratio_cache),
-            StartTickIdx::Precomputed(self.initial_next_idx),
-        )?;
-        if self.ambient_liq > 0 {
-            q.post_state.liquidity = q.post_state.liquidity.saturating_sub(self.ambient_liq);
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
         }
-        if let Some(base_gas) = self.gas_base_override {
-            q.estimated_gas = base_gas
-                .saturating_add(u64::from(q.crossed_ticks).saturating_mul(CLMM_PER_TICK_GAS));
+
+        while matches!(self.frontier.stop, ClmmFrontierStop::Open)
+            && (self.steps.is_empty() || self.frontier.cum_in < amount_in)
+        {
+            if !self.advance_one_step() {
+                break;
+            }
         }
-        Ok(q)
+
+        let step_pos = self
+            .steps
+            .partition_point(|s| s.full_cross.is_some_and(|c| c.cum_in_after < amount_in));
+
+        if let Some(step) = self.steps.get(step_pos) {
+            self.quote_on_step(step_pos, step, amount_in, post_tick)
+        } else if let ClmmFrontierStop::Exhausted(err) = self.frontier.stop {
+            Err(err.into_protocol_error())
+        } else {
+            Err(ProtocolError::TickWindowExhausted {
+                current_tick: self.frontier.tick,
+                boundary_tick: self.frontier.tick,
+            })
+        }
     }
 }
 
@@ -2929,9 +3525,9 @@ mod tests {
         assert_eq!(direct_up.crossed_ticks, 1);
         assert!(direct_up.amount_out > U256::ZERO);
         assert!(
-            prep_up.ratio_cache.steps.len() <= 2,
-            "zero-liq jump must keep ratio_cache inline instead of spilling 3,125+ empty words (got {})",
-            prep_up.ratio_cache.steps.len()
+            prep_up.steps.len() <= 2,
+            "zero-liq jump must keep prefix step table compact instead of spilling 3,125+ empty words (got {})",
+            prep_up.steps.len()
         );
         // Repeated probe hits cache with identical result.
         assert_eq!(
@@ -2968,9 +3564,9 @@ mod tests {
         assert_eq!(direct_dn.crossed_ticks, 2);
         assert!(direct_dn.amount_out > U256::ZERO);
         assert!(
-            prep_dn.ratio_cache.steps.len() <= 3,
-            "zero-liq jump must keep ZeroForOne ratio_cache inline (got {})",
-            prep_dn.ratio_cache.steps.len()
+            prep_dn.steps.len() <= 3,
+            "zero-liq jump must keep ZeroForOne prefix step table compact (got {})",
+            prep_dn.steps.len()
         );
     }
 
@@ -3580,6 +4176,130 @@ mod tests {
         for pair in super::LOG2_VAL_LUT.windows(2) {
             if let [prev, next] = *pair {
                 assert!(next > prev);
+            }
+        }
+    }
+
+    fn assert_clmm_result_parity(
+        expected: Result<super::ClmmSwapQuote, ProtocolError>,
+        actual: Result<super::ClmmSwapQuote, ProtocolError>,
+        dir: SwapDirection,
+        amt: U256,
+    ) {
+        match (expected, actual) {
+            (Ok(exp), Ok(act)) => {
+                assert_eq!(act, exp, "0-wei parity mismatch for dir={dir:?} amt={amt}");
+            }
+            (
+                Err(ProtocolError::TickWindowExhausted {
+                    current_tick: ec,
+                    boundary_tick: eb,
+                }),
+                Err(ProtocolError::TickWindowExhausted {
+                    current_tick: ac,
+                    boundary_tick: ab,
+                }),
+            ) => {
+                assert_eq!(
+                    (ac, ab),
+                    (ec, eb),
+                    "TickWindowExhausted mismatch for dir={dir:?} amt={amt}"
+                );
+            }
+            (exp, act) => {
+                assert_eq!(
+                    format!("{act:?}"),
+                    format!("{exp:?}"),
+                    "error parity mismatch for dir={dir:?} amt={amt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_clmm_q96_prefix_cache_exact_parity_across_boundaries_gaps_and_orders() {
+        let ticks: Vec<i32> = vec![
+            -20_000, -15_000, -10_000, -4_800, -2_400, -1_200, -600, -180, -60, 0, 60, 180, 600,
+            1_200, 2_400, 4_800, 10_000, 15_000, 20_000,
+        ];
+        // Includes empty word boundaries and a zero-liquidity hole on both sides.
+        let liq_net: Vec<i128> = vec![
+            5_000_000_000_000_000_000,
+            2_000_000_000_000_000_000,
+            3_000_000_000_000_000_000,
+            1_000_000_000_000_000_000,
+            1_500_000_000_000_000_000,
+            -12_500_000_000_000_000_000,
+            12_500_000_000_000_000_000,
+            2_000_000_000_000_000_000,
+            1_000_000_000_000_000_000,
+            500_000_000_000_000_000,
+            -500_000_000_000_000_000,
+            -1_000_000_000_000_000_000,
+            -14_500_000_000_000_000_000,
+            14_500_000_000_000_000_000,
+            -1_500_000_000_000_000_000,
+            -1_000_000_000_000_000_000,
+            -3_000_000_000_000_000_000,
+            -2_000_000_000_000_000_000,
+            -7_000_000_000_000_000_000,
+        ];
+        let start_tick = 12;
+        let pool = ClmmPoolView {
+            sqrt_price_x96: get_sqrt_ratio_at_tick(start_tick).expect("start sqrt"),
+            tick: start_tick,
+            liquidity: 16_000_000_000_000_000_000,
+            fee_ppm: 3_000,
+            tick_spacing: 60,
+            ticks: &ticks,
+            liquidity_net: &liq_net,
+        };
+
+        let fee_splits = [
+            ClmmFeeSplit::None,
+            ClmmFeeSplit::Ambient(32),
+            ClmmFeeSplit::Singleton {
+                protocol_ppm: 500,
+                swap_ppm: 3_000,
+            },
+        ];
+
+        for dir in [SwapDirection::ZeroForOne, SwapDirection::OneForZero] {
+            for split in fee_splits {
+                let mut prep =
+                    PreparedClmmQ96::prepare(pool, dir, split, 0, None).expect("prepare clmm q96");
+                let mut probe_amounts: Vec<U256> = vec![
+                    U256::from(1u64),
+                    U256::from(1_000_000_000_000_000_000u128),
+                    U256::from(500_000_000_000_000_000u128),
+                    U256::from(50_000_000_000_000_000_000u128),
+                    U256::from(10_000_000_000_000_000u128),
+                    U256::from(200_000_000_000_000_000_000u128),
+                ];
+                let _ = prep.quote(
+                    U256::from(200_000_000_000_000_000_000u128),
+                    ComputePostTick::Compute,
+                );
+                for s in &prep.steps {
+                    if let Some(c) = s.full_cross {
+                        if c.cum_in_after > U256::ONE {
+                            probe_amounts.push(c.cum_in_after - U256::ONE);
+                        }
+                        if !c.cum_in_after.is_zero() {
+                            probe_amounts.push(c.cum_in_after);
+                        }
+                        probe_amounts.push(c.cum_in_after.saturating_add(U256::ONE));
+                    }
+                }
+                probe_amounts.push(U256::from(10u128).pow(U256::from(32u64)));
+
+                for post_tick in [ComputePostTick::Compute, ComputePostTick::Skip] {
+                    for &amt in &probe_amounts {
+                        let expected = quote_clmm_with_fee_split(&pool, dir, amt, split, post_tick);
+                        let actual = prep.quote(amt, post_tick);
+                        assert_clmm_result_parity(expected, actual, dir, amt);
+                    }
+                }
             }
         }
     }

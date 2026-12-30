@@ -1354,6 +1354,7 @@
         "ErpcClient",
         "ErpcConfig",
         "ErpcTelemetry",
+        "HeaderProbes",
         "LogScanRequest",
         "MulticallRequest",
         "MulticallResult",
@@ -1366,7 +1367,7 @@
         "consts": 15,
         "enums": 6,
         "functions": 10,
-        "structs": 11,
+        "structs": 12,
         "traits": 0,
         "type_aliases": 0
       },

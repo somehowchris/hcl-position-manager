@@ -2,11 +2,15 @@
 //! checksums, and the SHA-256 hash and `JsonAbi` parse of every ABI on disk, with computed counts
 //! held to floors; and holds every guard pin to the one guard artifact offline (design §5.11).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use alloy_primitives::keccak256;
+use alloy_json_abi::AbiItem;
+use alloy_primitives::{B256, keccak256};
 use hpm_domain::{Chain, ChainId, ProtocolArchetype};
 use hpm_execution_ir::guard_artifact::{
     CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH,
@@ -20,12 +24,16 @@ use hpm_execution_ir::guard_artifact::{
 use hpm_registry::manifest::DeploymentStatus;
 use hpm_registry::registry::Create2Deployment;
 use hpm_registry::{ContractRegistry, ManifestFile};
+use serde::de::{Deserializer as _, SeqAccess, Visitor};
+use sha2::{Digest as _, Sha256};
 
 /// Floors on the manifest's size: the counts before the desired-state change (design §5.11).
 /// Pins are added, never dropped silently, so a count below its floor is a lost entry.
 const MIN_CONTRACTS: usize = 118;
 const MIN_STANDARDS: usize = 3;
 const MIN_DISK_ABIS: usize = 80;
+const MAX_ABI_VERIFY_WORKERS: usize = 12;
+const MAX_ABI_ITEMS: usize = 16_384;
 
 /// What `contracts/manifest.toml` pins, counted, so the docs quote these numbers instead of
 /// literals that go stale with every new pin.
@@ -91,6 +99,305 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_json_manifest(path: &Path) -> Result<ManifestFile, String> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    ManifestFile::from_json_str(&raw).map_err(|e| format!("failed parsing manifest.json: {e}"))
+}
+
+fn metadata_matches_lstat(lstat: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        lstat.dev() == opened.dev() && lstat.ino() == opened.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (lstat, opened);
+        true
+    }
+}
+
+fn parse_expected_sha256(hex_str: &str) -> Option<B256> {
+    let trimmed = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(trimmed, &mut out).ok()?;
+    Some(B256::from(out))
+}
+
+fn read_confined_abi_into(
+    contracts_dir: &Path,
+    rel_path: &str,
+    cursor: &mut PathBuf,
+    buf: &mut Vec<u8>,
+) -> Option<()> {
+    if rel_path.is_empty() || rel_path.contains('\\') || rel_path.as_bytes().contains(&0) {
+        return None;
+    }
+    let rel = Path::new(rel_path);
+    let mut components = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        components.push(seg);
+    }
+    let (leaf, parents) = components.split_last()?;
+
+    cursor.clear();
+    cursor.push(contracts_dir);
+    for parent in parents {
+        cursor.push(parent);
+        let meta = fs::symlink_metadata(&*cursor).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+
+    cursor.push(leaf);
+    let leaf_meta = fs::symlink_metadata(&*cursor).ok()?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut file = fs::File::open(&*cursor).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.file_type().is_file() || !metadata_matches_lstat(&leaf_meta, &fd_meta) {
+        return None;
+    }
+
+    buf.clear();
+    let expected_len = usize::try_from(fd_meta.len()).unwrap_or(0);
+    if buf.capacity() < expected_len {
+        buf.reserve(expected_len.saturating_sub(buf.len()));
+    }
+    file.read_to_end(buf).ok()?;
+    Some(())
+}
+
+/// Zero-retention single-pass JSON ABI validator matching `hpm_registry`'s `CountingAbiVisitor`
+/// fail-closed semantics (strict `AbiItem` schema, `<= MAX_ABI_ITEMS`, unique
+/// `constructor`/`fallback`/`receive`, and exact item count) without building or retaining
+/// per-ABI `JsonAbi` hash tables.
+struct StreamingAbiValidator;
+
+impl<'de> Visitor<'de> for StreamingAbiValidator {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a valid JSON ABI sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut count = 0usize;
+        let mut has_constructor = false;
+        let mut has_fallback = false;
+        let mut has_receive = false;
+        while let Some(item) = seq.next_element::<AbiItem<'de>>()? {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| serde::de::Error::custom("JSON ABI item count overflow"))?;
+            if count > MAX_ABI_ITEMS {
+                return Err(serde::de::Error::custom(format!(
+                    "JSON ABI exceeds maximum allowed item count ({MAX_ABI_ITEMS})"
+                )));
+            }
+            match item {
+                AbiItem::Constructor(_) => {
+                    if has_constructor {
+                        return Err(serde::de::Error::duplicate_field("constructor"));
+                    }
+                    has_constructor = true;
+                }
+                AbiItem::Fallback(_) => {
+                    if has_fallback {
+                        return Err(serde::de::Error::duplicate_field("fallback"));
+                    }
+                    has_fallback = true;
+                }
+                AbiItem::Receive(_) => {
+                    if has_receive {
+                        return Err(serde::de::Error::duplicate_field("receive"));
+                    }
+                    has_receive = true;
+                }
+                AbiItem::Function(_) | AbiItem::Event(_) | AbiItem::Error(_) => {}
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn verify_abi_bytes_streaming(
+    raw_bytes: &[u8],
+    expected_sha: B256,
+    expected_entries: usize,
+) -> bool {
+    let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
+    if actual_sha != expected_sha {
+        return false;
+    }
+    let mut de = serde_json::Deserializer::from_slice(raw_bytes);
+    let Ok(actual_count) = de.deserialize_seq(StreamingAbiValidator) else {
+        return false;
+    };
+    de.end().is_ok() && actual_count == expected_entries
+}
+
+fn collect_unique_abi_specs(manifest: &ManifestFile) -> Option<Vec<(&str, B256, usize)>> {
+    let mut unique: BTreeMap<&str, (B256, usize)> = BTreeMap::new();
+    for s in &manifest.standards {
+        let sha = parse_expected_sha256(&s.abi_sha256)?;
+        if let Some(&prev) = unique.get(s.abi_path.as_str()) {
+            if prev != (sha, s.abi_entries) {
+                return None;
+            }
+        } else {
+            unique.insert(s.abi_path.as_str(), (sha, s.abi_entries));
+        }
+    }
+    for c in &manifest.contracts {
+        let sha = parse_expected_sha256(&c.abi_sha256)?;
+        if let Some(&prev) = unique.get(c.abi_path.as_str()) {
+            if prev != (sha, c.abi_entries) {
+                return None;
+            }
+        } else {
+            unique.insert(c.abi_path.as_str(), (sha, c.abi_entries));
+        }
+    }
+    let mut work: Vec<(&str, B256, usize)> = unique
+        .into_iter()
+        .map(|(path, (sha, entries))| (path, sha, entries))
+        .collect();
+    // Schedule ABIs with the most entries first (LPT) to minimize parallel tail latency
+    // without extra stat syscalls.
+    work.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    Some(work)
+}
+
+/// Parallel LPT zero-retention verification of every unique ABI referenced by `manifest`.
+///
+/// Returns `true` only when every ABI passes confinement, SHA-256, strict `AbiItem` schema,
+/// uniqueness, and entry-count checks; on `false`, the caller falls back to
+/// `registry.verify_all()` to surface the exact deterministic `RegistryError`.
+fn verify_manifest_abis_streaming(contracts_dir: &Path, manifest: &ManifestFile) -> bool {
+    let Some(work) = collect_unique_abi_specs(manifest) else {
+        return false;
+    };
+    if work.is_empty() {
+        return true;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_ABI_VERIFY_WORKERS)
+        .min(work.len());
+    let next_idx = AtomicUsize::new(0);
+    let all_ok = AtomicBool::new(true);
+    let work_ref = work.as_slice();
+
+    let drain = || {
+        let mut cursor = PathBuf::with_capacity(contracts_dir.as_os_str().len().saturating_add(64));
+        let mut buf = Vec::with_capacity(32 * 1024);
+        loop {
+            if !all_ok.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(&(abi_path, expected_sha, expected_entries)) = work_ref.get(idx) else {
+                break;
+            };
+            if read_confined_abi_into(contracts_dir, abi_path, &mut cursor, &mut buf).is_none()
+                || !verify_abi_bytes_streaming(&buf, expected_sha, expected_entries)
+            {
+                all_ok.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+
+    if workers <= 1 {
+        drain();
+        return all_ok.load(Ordering::Relaxed);
+    }
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, drain) {
+                handles.push(handle);
+            }
+        }
+        drain();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+    all_ok.load(Ordering::Relaxed)
+}
+
+fn join_or_run<T>(
+    handle: Option<std::thread::ScopedJoinHandle<'_, T>>,
+    fallback: impl FnOnce() -> T,
+) -> T {
+    handle.map_or_else(fallback, |h| match h.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    })
+}
+
+type Phase1Outputs = (
+    Result<ManifestFile, String>,
+    Result<(ManifestFile, bool), String>,
+    Result<BTreeSet<String>, String>,
+    Result<ContractRegistry, String>,
+);
+
+fn load_and_verify_phase1(
+    contracts_dir: &Path,
+    toml_path: &Path,
+    json_path: &Path,
+    abis_dir: &Path,
+) -> Phase1Outputs {
+    // Overlap TOML manifest parsing, JSON manifest parsing + streaming parallel ABI verification,
+    // disk ABI walk, and lazy ContractRegistry validation (graceful sequential fallback if thread
+    // creation is refused). Exact original error precedence is enforced by the caller.
+    let read_and_stream_json = || {
+        let json_manifest = read_json_manifest(json_path)?;
+        let abis_ok = verify_manifest_abis_streaming(contracts_dir, &json_manifest);
+        Ok((json_manifest, abis_ok))
+    };
+    let walk_disk_abis = || {
+        let mut disk_abis = BTreeSet::new();
+        collect_json_files(abis_dir, contracts_dir, &mut disk_abis).map(|()| disk_abis)
+    };
+    let load_registry = || {
+        ContractRegistry::load_from_dir(contracts_dir)
+            .map_err(|e| format!("ContractRegistry verification failed: {e}"))
+    };
+
+    std::thread::scope(|scope| {
+        let json_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, read_and_stream_json)
+            .ok();
+        let disk_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, walk_disk_abis)
+            .ok();
+        let registry_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, load_registry)
+            .ok();
+
+        let toml_res = read_manifest(toml_path);
+        let json_res = join_or_run(json_handle, read_and_stream_json);
+        let disk_res = join_or_run(disk_handle, walk_disk_abis);
+        let registry_res = join_or_run(registry_handle, load_registry);
+        (toml_res, json_res, disk_res, registry_res)
+    })
+}
+
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary-crate private module cannot use pub without triggering unreachable_pub"
@@ -104,11 +411,11 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         reject_symlink(p)?;
     }
 
-    let toml_manifest = read_manifest(&toml_path)?;
-    let raw_json = fs::read_to_string(&json_path)
-        .map_err(|e| format!("failed reading {}: {e}", json_path.display()))?;
-    let json_manifest = ManifestFile::from_json_str(&raw_json)
-        .map_err(|e| format!("failed parsing manifest.json: {e}"))?;
+    let (toml_res, json_res, disk_res, registry_res) =
+        load_and_verify_phase1(&contracts_dir, &toml_path, &json_path, &abis_dir);
+
+    let toml_manifest = toml_res?;
+    let (json_manifest, abis_verified_ok) = json_res?;
 
     if toml_manifest != json_manifest {
         return Err("manifest.toml and manifest.json diverge (parity check failed!)".to_owned());
@@ -125,21 +432,30 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         MIN_STANDARDS,
     )?;
 
-    // Load full ContractRegistry (verifies EIP-55 addresses, all referenced ABI SHA-256s,
-    // JsonAbi parsing, entry counts, archetypes, and zero duplicate IDs/addresses).
-    let registry = ContractRegistry::from_manifest(&contracts_dir, &toml_manifest)
-        .map_err(|e| format!("ContractRegistry verification failed: {e}"))?;
+    // Confirm lazy ContractRegistry manifest invariants (EIP-55 addresses, CREATE2 recipes,
+    // archetypes, zero duplicate IDs/addresses). All ABI SHA-256s, strict JsonAbi schemas,
+    // and entry counts were verified in parallel above; on any failure, replay `verify_all()`
+    // to emit the exact deterministic `RegistryError`.
+    let registry = registry_res?;
+    if !abis_verified_ok {
+        registry
+            .verify_all()
+            .map_err(|e| format!("ContractRegistry verification failed: {e}"))?;
+        return Err(
+            "ContractRegistry verification failed: streaming ABI verification rejected an ABI"
+                .to_owned(),
+        );
+    }
 
     // Collect every `.json` file on disk beneath `contracts/abis/`: the manifest references each.
-    let mut disk_abis = BTreeSet::new();
-    collect_json_files(&abis_dir, &contracts_dir, &mut disk_abis)?;
+    let disk_abis = disk_res?;
 
-    let mut manifest_abis = BTreeSet::new();
+    let mut manifest_abis: BTreeSet<&str> = BTreeSet::new();
     for s in &toml_manifest.standards {
-        manifest_abis.insert(s.abi_path.clone());
+        manifest_abis.insert(s.abi_path.as_str());
     }
     for c in &toml_manifest.contracts {
-        manifest_abis.insert(c.abi_path.clone());
+        manifest_abis.insert(c.abi_path.as_str());
     }
 
     check_floor(
@@ -147,21 +463,40 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         disk_abis.len(),
         MIN_DISK_ABIS,
     )?;
-    if disk_abis != manifest_abis {
-        let extra_on_disk: Vec<&String> = disk_abis.difference(&manifest_abis).collect();
-        let missing_on_disk: Vec<&String> = manifest_abis.difference(&disk_abis).collect();
+    if disk_abis.len() != manifest_abis.len()
+        || !disk_abis.iter().all(|k| manifest_abis.contains(k.as_str()))
+    {
+        let extra_on_disk: Vec<&str> = disk_abis
+            .iter()
+            .map(String::as_str)
+            .filter(|k| !manifest_abis.contains(k))
+            .collect();
+        let missing_on_disk: Vec<&str> = manifest_abis
+            .iter()
+            .copied()
+            .filter(|k| !disk_abis.contains(*k))
+            .collect();
         return Err(format!(
             "ABI set mismatch between manifest and disk: unreferenced_on_disk={extra_on_disk:?}, missing_on_disk={missing_on_disk:?}"
         ));
     }
 
-    // Every disk ABI matches `manifest_abis` and was already SHA-256 + `JsonAbi` verified
-    // when building `ContractRegistry::from_manifest`; assert each is indexed in the registry.
-    for rel in &disk_abis {
-        if registry.abi_ref(rel).is_none() {
-            return Err(format!(
-                "ABI {rel} was not indexed by ContractRegistry::from_manifest"
-            ));
+    // Every disk ABI matches `manifest_abis` and was already SHA-256 + `JsonAbi` verified above;
+    // `registry.abi_count()` counts distinct keys in `abis_by_id` (unique relative ABI paths plus
+    // distinct standard IDs), confirming every ABI is indexed without re-parsing each file.
+    let extra_standard_ids: BTreeSet<&str> = toml_manifest
+        .standards
+        .iter()
+        .map(|s| s.id.as_str())
+        .filter(|id| !manifest_abis.contains(id))
+        .collect();
+    if registry.abi_count() != disk_abis.len().saturating_add(extra_standard_ids.len()) {
+        for rel in &disk_abis {
+            if registry.abi_ref(rel).is_none() {
+                return Err(format!(
+                    "ABI {rel} was not indexed by ContractRegistry::from_manifest"
+                ));
+            }
         }
     }
 
@@ -417,7 +752,7 @@ fn collect_json_files(
                 .map_err(|e| format!("strip_prefix failed: {e}"))?;
             let mut parts = Vec::new();
             for comp in rel_path.components() {
-                let std::path::Component::Normal(os) = comp else {
+                let Component::Normal(os) = comp else {
                     return Err(format!(
                         "unexpected non-normal path component in {}",
                         path.display()
@@ -438,11 +773,12 @@ fn collect_json_files(
                 parts.push(seg);
             }
             let rel = parts.join("/");
-            if !out.insert(rel.clone()) {
+            if out.contains(&rel) {
                 return Err(format!(
                     "duplicate normalized ABI path under contracts/abis: {rel}"
                 ));
             }
+            out.insert(rel);
         }
     }
     Ok(())
@@ -730,8 +1066,80 @@ status = "predicted"
     #[test]
     fn verify_contracts_passes_on_the_workspace_manifest() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let summary = run(&root).unwrap();
-        assert!(summary.starts_with("verify-contracts PASS"), "{summary}");
+        let summary_a = run(&root).unwrap();
+        let summary_b = run(&root).unwrap();
+        assert!(
+            summary_a.starts_with("verify-contracts PASS"),
+            "{summary_a}"
+        );
+        assert_eq!(
+            summary_a, summary_b,
+            "parallel verify-contracts summary must be byte-identical across runs"
+        );
+    }
+
+    #[test]
+    fn verify_contracts_reports_manifest_divergence_before_registry_errors() {
+        let scratch = crate::scratch::Scratch::new("verify-contracts-diverge");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let toml_raw = std::fs::read_to_string(root.join("contracts/manifest.toml")).unwrap();
+        let mut json_manifest = ManifestFile::from_toml_str(&toml_raw).unwrap();
+        json_manifest.standards.clear();
+        let json_raw = serde_json::to_string_pretty(&json_manifest).unwrap();
+        scratch.write("contracts/manifest.toml", &toml_raw);
+        scratch.write("contracts/manifest.json", &json_raw);
+        std::fs::create_dir_all(scratch.root().join("contracts/abis")).unwrap();
+
+        let err = run(scratch.root()).unwrap_err();
+        assert_eq!(
+            err,
+            "manifest.toml and manifest.json diverge (parity check failed!)"
+        );
+    }
+
+    #[test]
+    fn verify_contracts_reports_abi_hash_tamper_through_parallel_prewarm() {
+        let scratch = crate::scratch::Scratch::new("verify-contracts-abi-tamper");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let toml_raw = std::fs::read_to_string(root.join("contracts/manifest.toml")).unwrap();
+        let json_raw = std::fs::read_to_string(root.join("contracts/manifest.json")).unwrap();
+        scratch.write("contracts/manifest.toml", &toml_raw);
+        scratch.write("contracts/manifest.json", &json_raw);
+        let manifest = ManifestFile::from_toml_str(&toml_raw).unwrap();
+        let first_abi = &manifest.standards.first().unwrap().abi_path;
+        scratch.write(&format!("contracts/{first_abi}"), "[]");
+
+        let err = run(scratch.root()).unwrap_err();
+        assert!(
+            err.starts_with("ContractRegistry verification failed:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn streaming_abi_validator_rejects_duplicate_constructor_bad_count_and_trailing_bytes() {
+        use alloy_primitives::B256;
+        use sha2::{Digest as _, Sha256};
+
+        let sha = |b: &[u8]| B256::from_slice(&Sha256::digest(b));
+        let valid = br#"[{"type":"constructor","inputs":[],"stateMutability":"nonpayable"},{"type":"function","name":"foo","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
+        assert!(super::verify_abi_bytes_streaming(valid, sha(valid), 2));
+        assert!(!super::verify_abi_bytes_streaming(valid, sha(valid), 1));
+        assert!(!super::verify_abi_bytes_streaming(valid, B256::ZERO, 2));
+
+        let dup_ctor = br#"[{"type":"constructor","inputs":[],"stateMutability":"nonpayable"},{"type":"constructor","inputs":[],"stateMutability":"nonpayable"}]"#;
+        assert!(!super::verify_abi_bytes_streaming(
+            dup_ctor,
+            sha(dup_ctor),
+            2
+        ));
+
+        let trailing = br#"[{"type":"receive","stateMutability":"payable"}] trailing"#;
+        assert!(!super::verify_abi_bytes_streaming(
+            trailing,
+            sha(trailing),
+            1
+        ));
     }
 
     #[test]

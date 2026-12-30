@@ -2765,6 +2765,31 @@ impl IndexerStore {
         })
     }
 
+    /// Check for any persisted anchor, even when its timestamp is stale after a reorg.
+    pub(crate) fn has_cached_header_in_range(
+        &self,
+        chain: Chain,
+        low: u64,
+        high: u64,
+    ) -> Result<bool, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin header read: {e}"))))?;
+        let table = read
+            .open_table(BLOCK_HEADER_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
+        let mut range = table
+            .range((cid, low)..=(cid, high))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range header cache: {e}"))))?;
+        range
+            .next()
+            .transpose()
+            .map(|entry| entry.is_some())
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter header cache: {e}"))))
+    }
+
     /// Looks up a cached archive [`SnapshotHeader`] by exact `(chain, block_number)`.
     ///
     /// # Errors
@@ -3594,12 +3619,10 @@ impl IndexerStore {
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
-        let mut records = refresh_meta_records(seeds);
+        let records = refresh_meta_records(seeds);
         if records.is_empty() {
             return Ok(());
         }
-        // Many UniV4 pools share a manager and StateView. Keep differing writes in seed order.
-        records.dedup();
 
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin refresh meta write: {e}")))
@@ -6486,7 +6509,7 @@ fn decode_aux_delta(raw: &[u8]) -> Result<ReversibleAuxiliaryDelta, IndexerError
 fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRecord)> {
     let mut records: Vec<([u8; 20], PoolRefreshMetaRecord)> = Vec::new();
     for seed in seeds {
-        match seed {
+        let record = match seed {
             PoolSeed::Balancer {
                 address,
                 vault_binding,
@@ -6508,27 +6531,30 @@ fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRec
                         vault: vault.into_array(),
                     },
                 };
-                records.push((address.into_array(), rec));
+                (address.into_array(), rec)
             }
             PoolSeed::UniV4 {
                 pool_manager,
                 state_view,
                 ..
-            } => records.push((
+            } => (
                 pool_manager.into_array(),
                 PoolRefreshMetaRecord::UniV4StateView {
                     address: state_view.into_array(),
                 },
-            )),
-            PoolSeed::Pendle { market, router, .. } => {
-                records.push((
-                    market.into_array(),
-                    PoolRefreshMetaRecord::PendleRouter {
-                        router: router.into_array(),
-                    },
-                ));
-            }
-            _ => {}
+            ),
+            PoolSeed::Pendle { market, router, .. } => (
+                market.into_array(),
+                PoolRefreshMetaRecord::PendleRouter {
+                    router: router.into_array(),
+                },
+            ),
+            _ => continue,
+        };
+        // Many UniV4 pools share one manager and StateView. Collapse adjacent identical
+        // writes before growing the buffer, keeping every change in seed order.
+        if records.last() != Some(&record) {
+            records.push(record);
         }
     }
     records
@@ -7640,6 +7666,19 @@ mod cursor_tests {
             pool(8, updated_manager, view_b),
             pool(9, manager, view_a),
         ];
+        let view = PoolRefreshMeta::UniV4StateView;
+        assert_eq!(
+            super::refresh_meta_from_seeds(&seeds).collect::<Vec<_>>(),
+            [
+                (manager, view(view_a)),
+                (manager, view(view_b)),
+                (manager, view(view_a)),
+                (same_view_manager, view(view_a)),
+                (updated_manager, view(view_a)),
+                (updated_manager, view(view_b)),
+                (manager, view(view_a)),
+            ]
+        );
         store
             .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
             .unwrap();

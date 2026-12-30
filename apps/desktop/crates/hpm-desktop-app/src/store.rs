@@ -1526,11 +1526,11 @@ impl HpmDesktopApp {
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
-        // Only a current, nonempty live projection can benefit. Keep frozen,
-        // hidden and stale projections on the ordinary replacement path.
+        // While the freeze still borrows the live rows, the first edit must
+        // retain them. Once retained, only the separate live list is edited.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
-            && !self.fleet_still_water_frozen
-            && !self.visible_fleet_rows().is_empty()
+            && !matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+            && !self.live_fleet_rows().is_empty()
             && self.cached_fleet_gap_projection().is_some()
         {
             self.sync_live_fleet_filter(cmd)
@@ -1565,7 +1565,8 @@ impl HpmDesktopApp {
             if fleet.chain_filter.is_none() && fleet.search_query.trim().is_empty() {
                 self.all_known_chains = extract_sorted_chains(&fleet.rows);
             }
-            self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+            // The chart follows the displayed rows, which may still be frozen.
+            self.fleet_gap_cached_rev = self.visible_fleet_rev();
             self.sync_live_accesskit();
             return Task::none();
         }
@@ -1824,23 +1825,7 @@ impl HpmDesktopApp {
                     let base = self.api_base_url.clone();
                     let now_ms = self.snapshot.shell.now_unix_ms;
                     let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::fetch_history_analytics(
-                                    &base,
-                                    request_seq,
-                                    &address,
-                                    window_days,
-                                    now_ms,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(bundle)) => Ok(bundle),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("history query failed: {join_err}")),
-                            }
-                        },
+                        backend::query_history(base, request_seq, address, window_days, now_ms),
                         move |result| DesktopMessage::HistoryLoaded {
                             request_seq,
                             result,
@@ -3465,7 +3450,8 @@ impl HpmDesktopApp {
                 let max_start = total.saturating_sub(DEFAULT_FLEET_WINDOW_ROWS);
                 let step = delta.unsigned_abs();
                 if delta < 0 {
-                    self.fleet_window_start = self.fleet_window_start.saturating_sub(step);
+                    self.fleet_window_start =
+                        self.fleet_table_window(total).start.saturating_sub(step);
                 } else {
                     self.fleet_window_start =
                         self.fleet_window_start.saturating_add(step).min(max_start);
@@ -3949,12 +3935,37 @@ impl HpmDesktopApp {
         }
     }
 
+    /// The table can end on a partial page after selection or a shorter live snapshot.
+    /// Rendering, page navigation and AccessKit must agree on the first displayed row.
+    pub(crate) fn fleet_table_window(&self, len: usize) -> std::ops::Range<usize> {
+        let last_page =
+            len.saturating_sub(1) / DEFAULT_FLEET_WINDOW_ROWS * DEFAULT_FLEET_WINDOW_ROWS;
+        let start = self.fleet_window_start.min(last_page);
+        start..start.saturating_add(DEFAULT_FLEET_WINDOW_ROWS).min(len)
+    }
+
     fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
         if self.fleet_awaiting_snapshot() {
             return Task::none();
         }
         // Both thaw and a repeated freeze switch back to the latest snapshot.
         let rows_changed = matches!(self.fleet_row_source, FleetRowSource::Retained { .. });
+        let sync_fleet = rows_changed
+            && self.snapshot.shell.route == Route::Fleet
+            && (frozen || self.fleet_pending_sort.is_none());
+        if sync_fleet {
+            // The summary already follows the live snapshot. Only the row count and
+            // the clamped table window come from the retained rows. Still Water
+            // itself has no node. Keep all other sync checks, including focus.
+            let live = &self.snapshot.fleet.rows;
+            let retained = self.visible_fleet_rows();
+            let window = self.fleet_table_window(live.len());
+            if retained.len() != live.len() || retained.get(window.clone()) != live.get(window) {
+                self.last_a11y_sync_key = None;
+            } else if let Some(key) = &mut self.last_a11y_sync_key {
+                key.fleet_still_water_frozen = frozen;
+            }
+        }
         self.fleet_still_water_frozen = frozen;
         self.fleet_row_source = self.snapshot_row_source();
         if !frozen {
@@ -3971,10 +3982,7 @@ impl HpmDesktopApp {
         if rows_changed || self.cached_fleet_gap_projection().is_none() {
             self.refresh_fleet_gap_dots_cache();
         }
-        if rows_changed && self.snapshot.shell.route == Route::Fleet {
-            // Refreezing can replace every visible value without changing the live
-            // revision, row count, selection or freeze flag in the sync key.
-            self.last_a11y_sync_key = None;
+        if sync_fleet {
             self.sync_live_accesskit();
         }
         Task::none()
@@ -5198,11 +5206,8 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                let start = self
-                    .fleet_window_start
-                    .min(rows.len().saturating_sub(DEFAULT_FLEET_WINDOW_ROWS));
-                let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(rows.len());
-                for (offset, r) in rows.get(start..end).unwrap_or(&[]).iter().enumerate() {
+                let window = self.fleet_table_window(rows.len());
+                for (offset, r) in rows.get(window).unwrap_or(&[]).iter().enumerate() {
                     let slug = sanitize_id_segment(&r.id);
                     b.push(
                         tbl,
@@ -6522,6 +6527,72 @@ mod fleet_freeze_tests {
                 expected.selected_idx
             ))
         );
+    }
+
+    fn numbered_snapshot(count: u32) -> LiveSnapshotPayload {
+        let mut next = snapshot("Original", 30);
+        let template = next.fleet_rows.pop().expect("one row");
+        next.fleet_rows = (0..count)
+            .map(|i| {
+                let mut row = template.clone();
+                row.id = format!("row{i}");
+                row.ice_realizable_raw -= i128::from(i) * 1_000_000;
+                row
+            })
+            .collect();
+        next
+    }
+
+    #[test]
+    fn thaw_and_refreeze_publish_the_partial_page_and_step_back_from_it() {
+        for frozen in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), numbered_snapshot(101));
+            let _ = app.update(DesktopMessage::SelectFleetRow("row100".into()));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            complete(&mut app, 3, Some([1; 20]), numbered_snapshot(21));
+            assert!(accessible_value(&app, "hpm.fleet.row.row100").is_some());
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert!(accessible_value(&app, "hpm.fleet.row.row100").is_none());
+            assert!(accessible_value(&app, "hpm.fleet.row.row20").is_some());
+            assert!(accessible_value(&app, "hpm.fleet.row.row19").is_none());
+            let _ = app.update(DesktopMessage::FleetWindowStep(-20));
+            assert_eq!(app.fleet_window_start, 0);
+            assert!(accessible_value(&app, "hpm.fleet.row.row0").is_some());
+            assert!(accessible_value(&app, "hpm.fleet.row.row20").is_none());
+            assert_projection(&app);
+        }
+    }
+
+    #[test]
+    fn reuse_the_published_window_only_for_offscreen_changes() {
+        for frozen in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), numbered_snapshot(21));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            let mut next = numbered_snapshot(21);
+            next.fleet_rows.last_mut().expect("last row").exit_gap_bps = 300;
+            complete(&mut app, 3, Some([1; 20]), next.clone());
+            let rev = app.accesskit_bridge.revision();
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            app.sync_live_accesskit();
+            assert_eq!(app.accesskit_bridge.revision(), rev);
+            assert_eq!(app.fleet_gap_counts.critical, 1);
+            assert_projection(&app);
+
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            next.fleet_rows.first_mut().expect("first row").exit_gap_bps = 310;
+            complete(&mut app, 4, Some([1; 20]), next);
+            let rev = app.accesskit_bridge.revision();
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert_eq!(app.accesskit_bridge.revision(), rev + 1);
+            assert!(
+                accessible_value(&app, "hpm.fleet.row.row0")
+                    .expect("updated row")
+                    .ends_with("310 bps")
+            );
+            assert_projection(&app);
+        }
     }
 
     #[test]

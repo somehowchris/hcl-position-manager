@@ -1738,6 +1738,135 @@ async fn resolve_block_by_timestamp_with_cache(
     })
 }
 
+/// Project the *last* block before the next second, including on chains with repeated
+/// timestamps. The result is only a probe. The normal resolver still needs adjacent headers.
+fn projected_probes(
+    cache: &RunHeaderCache,
+    targets: &[u64],
+    mut low: u64,
+    high: u64,
+) -> BTreeMap<u64, u64> {
+    let mut probes = BTreeMap::new();
+    for &ts in targets {
+        let (Some(lower), Some(upper)) = cache.tightest_bracket(ts, low, high) else {
+            continue;
+        };
+        // Targets are sorted. Resume at this anchor rather than rescanning earlier headers.
+        low = lower.header.block_number;
+        let right = upper.header.block_number;
+        let width = right - low;
+        if width <= 1 {
+            continue;
+        }
+        // lower.ts <= ts < upper.ts, so 1 <= delta <= duration. The product fits u128,
+        // even at u64::MAX, and the projected pair lies inside the closed bracket.
+        let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
+        let delta = u128::from(ts - lower.header.timestamp) + 1;
+        // With pre-resolved edges, the left anchor can be the first block
+        // in its second (the proving successor) while the right anchor is
+        // the last. Estimate the rate over the inclusive interval in that
+        // case. This changes only the guess, never the proof of adjacency.
+        let inclusive = u128::from(
+            lower.origin == CacheOrigin::RedbCache && upper.origin == CacheOrigin::RedbCache,
+        );
+        let offset = (delta * (u128::from(width) + inclusive)).div_ceil(duration + inclusive) - 1;
+        let Ok(offset) = u64::try_from(offset) else {
+            continue;
+        };
+        let candidate = low + offset;
+        for block in [candidate, candidate + 1] {
+            if block > low && block < right {
+                // Charge shared reads once, to the first target requesting the height.
+                probes.entry(block).or_insert(ts);
+            }
+        }
+    }
+    probes
+}
+
+/// Seed an empty range with bounded archive probes. Never replace a persisted anchor
+/// (including one whose successor is missing) without the usual live verification.
+async fn prefetch_cold_probes(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    targets: &[u64],
+    low: u64,
+    high: u64,
+    cache: &RunHeaderCache,
+) -> Result<BTreeMap<u64, usize>, IndexerError> {
+    let mut calls = BTreeMap::new();
+    let (Some(lo), Some(hi)) = (cache.get(low), cache.get(high)) else {
+        return Ok(calls);
+    };
+    if lo.timestamp >= hi.timestamp
+        || targets.first().is_none_or(|&ts| ts < lo.timestamp)
+        || targets.last().is_none_or(|&ts| ts > hi.timestamp)
+    {
+        return Ok(calls);
+    }
+
+    // Sample two pairs before widening. Keep the density estimate local to
+    // this schedule and carry it across interpolation rounds.
+    let reader = client.header_probes(chain)?;
+    let mut width = 4;
+    let mut budget = targets.len() * 4;
+    for _ in 0..4 {
+        let probes = projected_probes(cache, targets, low, high);
+        if probes.len() < HISTORY_RPC_CONCURRENCY || probes.len() > budget {
+            break;
+        }
+        budget -= probes.len();
+        let heights = probes.keys().copied().collect::<Vec<_>>();
+        let mut pending = heights.as_slice();
+        while !pending.is_empty() {
+            if !client.is_json_rpc_batch_supported(chain) {
+                return Ok(calls);
+            }
+            // Keep a final pair together instead of introducing a singleton POST.
+            let take = if pending.len() == width + 1 {
+                width - 1
+            } else {
+                width.min(pending.len())
+            };
+            let (chunk, rest) = pending.split_at(take);
+            let mut crossed_target = false;
+            let progress = reader
+                .visit(chunk, |header| {
+                    let block = header.block_number;
+                    if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
+                        store
+                            .invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    cache.record_pending_header(header);
+                    if let Some(&ts) = probes.get(&block) {
+                        *calls.entry(ts).or_default() += 1;
+                        // A clock jump can put many targets in the same gap. Stop speculating
+                        // if a prediction crosses another target, but check the whole reply first.
+                        let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
+                        crossed_target |= targets
+                            .get(next)
+                            .is_some_and(|&t| t < ts.max(header.timestamp));
+                    }
+                    Ok(())
+                })
+                .await?;
+            let core::ops::ControlFlow::Continue(next_width) = progress else {
+                return Ok(calls);
+            };
+            if crossed_target {
+                return Ok(calls);
+            }
+            // Shrink immediately, but don't jump from a small sparse sample
+            // straight to a full array of potentially dense blocks.
+            width = next_width.min(width * 2).min(HISTORY_RPC_CONCURRENCY);
+            pending = rest;
+        }
+    }
+    Ok(calls)
+}
+
 /// Resolves a deterministic checkpoint schedule across `[from_ts, to_ts]` into ascending unique
 /// canonical block headers, backed by `redb` caching and concurrent secant interpolation.
 ///
@@ -1834,7 +1963,22 @@ async fn resolve_checkpoint_schedule_with_cache(
 
     // The read-only tables pin their redb snapshot. Release it before live revalidation.
     drop(preflight);
+    // Amortize the extra planning only on long cold schedules.
+    let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
+        && cached_to_verify.is_empty()
+        && low_block < high_block
+        && client.is_json_rpc_batch_supported(chain)
+        && !store.has_cached_header_in_range(chain, low_block, high_block)?;
     if !cached_to_verify.is_empty() {
+        if cached_to_verify.len() > 2 * HISTORY_RPC_CONCURRENCY
+            && client.is_json_rpc_batch_supported(chain)
+        {
+            if verify_cached_anchors(client, store, chain, &cached_to_verify, run_cache).await? {
+                cached_to_verify.clear();
+            } else {
+                any_cold_target = true;
+            }
+        }
         let verify_outcomes = run_bounded_indexed(
             HISTORY_RPC_CONCURRENCY,
             cached_to_verify.into_values().map(|hdr| {
@@ -1885,9 +2029,46 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
+    let projected_calls = if project_cold {
+        prefetch_cold_probes(
+            client, store, chain, &targets, low_block, high_block, run_cache,
+        )
+        .await?
+    } else if any_cold_target
+        && targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
+        && client.is_json_rpc_batch_supported(chain)
+        && let [_, inner @ .., _] = targets.as_slice()
+        && let [first, .., last] = inner
+        && let (Some(lo), Some(hi)) = (
+            run_cache.tightest_bracket(*first, low_block, high_block).0.map(|e| e.header),
+            run_cache.tightest_bracket(*last, low_block, high_block).1.map(|e| e.header),
+        )
+        // More blocks than elapsed seconds guarantees repeated timestamps.
+        // These take extra probes to prove the last block of each second.
+        && hi.block_number.saturating_sub(lo.block_number)
+            > hi.timestamp.saturating_sub(lo.timestamp).max(1)
+        && !store.has_cached_header_in_range(chain, lo.block_number + 1, hi.block_number - 1)?
+    {
+        // CLI and API pre-resolve the two boundary timestamps. Their verified
+        // anchors can bound an otherwise empty interval. Never speculate over
+        // an unverified persisted header, even one without a timestamp entry.
+        prefetch_cold_probes(
+            client,
+            store,
+            chain,
+            inner,
+            lo.block_number,
+            hi.block_number,
+            run_cache,
+        )
+        .await?
+    } else {
+        BTreeMap::new()
+    };
+
     // 3. Resolve all target timestamps concurrently (warm targets hit `run_cache` with 0 RPCs;
     //    cold targets converge via hybrid secant+bisection sharing verified anchors in `run_cache`).
-    let all_resolutions = run_bounded_indexed(
+    let mut all_resolutions = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         targets.into_iter().map(|ts| {
             let rc = run_cache.share();
@@ -1900,6 +2081,28 @@ async fn resolve_checkpoint_schedule_with_cache(
         }),
     )
     .await?;
+
+    // Several timestamps can land in the same gap. Attribute their reads to the
+    // retained checkpoint before deduplication, excluding the usual shared preflight.
+    if !projected_calls.is_empty() {
+        for group in
+            all_resolutions.chunk_by_mut(|a, b| a.header.block_number == b.header.block_number)
+        {
+            let calls = group
+                .iter()
+                .map(|res| {
+                    res.rpc_calls_used
+                        + projected_calls
+                            .get(&res.target_unix_secs)
+                            .copied()
+                            .unwrap_or_default()
+                })
+                .sum();
+            if let Some(first) = group.first_mut() {
+                first.rpc_calls_used = calls;
+            }
+        }
+    }
 
     let mut resolved = Vec::with_capacity(all_resolutions.len());
     let mut last_block: Option<u64> = None;
@@ -2293,17 +2496,12 @@ async fn reconstruct_wallet_history_core(
             }
         }
         if !missing_cf_blocks.is_empty() {
-            let cf_headers = match run_bounded_indexed(
-                HISTORY_RPC_CONCURRENCY,
-                missing_cf_blocks.into_iter().map(|blk| {
-                    let rc = run_cache.share();
-                    async move {
-                        let (hdr, _, _) =
-                            fetch_or_cached_header_with_cache(client, store, req.chain, blk, rc)
-                                .await?;
-                        Ok(hdr)
-                    }
-                }),
+            let cf_headers = match fetch_cashflow_headers(
+                client,
+                store,
+                req.chain,
+                missing_cf_blocks,
+                &run_cache,
             )
             .await
             {
@@ -2651,26 +2849,10 @@ async fn verify_headers_canonical_live(
     client: &ErpcClient,
     headers: &[SnapshotHeader],
 ) -> Result<(), IndexerError> {
-    if headers.is_empty() {
-        return Ok(());
-    }
-    if let [single] = headers {
-        return client
-            .verify_header_canonical(single)
-            .await
-            .map_err(IndexerError::Rpc);
-    }
-    let _ = run_bounded_indexed(
-        HISTORY_RPC_CONCURRENCY,
-        headers.iter().copied().map(|hdr| async move {
-            client
-                .verify_header_canonical(&hdr)
-                .await
-                .map_err(IndexerError::Rpc)
-        }),
-    )
-    .await?;
-    Ok(())
+    client
+        .verify_headers_canonical(headers)
+        .await
+        .map_err(IndexerError::Rpc)
 }
 
 /// Candidate non-zero wallet `ERC20.Transfer` leg evaluated for exact 1:1 internal-leg matching.
@@ -3408,6 +3590,57 @@ async fn run_optional_shared_discovery_probes(
     Ok(Some(res))
 }
 
+/// Live-check sorted schedule anchors, proving successors or cashflow headers. No
+/// member enters the run cache until every response passes the batch barrier.
+async fn verify_cached_anchors(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    cached: &BTreeMap<u64, SnapshotHeader>,
+    run_cache: &RunHeaderCache,
+) -> Result<bool, IndexerError> {
+    let headers: Vec<_> = cached.values().copied().collect();
+    match client.verify_headers_canonical(&headers).await {
+        Ok(()) => {
+            for header in headers {
+                insert_verified_anchor(store, chain, header, run_cache)?;
+            }
+            Ok(true)
+        }
+        Err(err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. })) => {
+            // Preserve the invalidation even if the provider changes branch again
+            // during recovery. Recheck the original candidates individually, since
+            // other cached anchors can still be good on the new canonical branch.
+            run_cache.clear();
+            let failed = headers.iter().find(|h| match &err {
+                RpcError::ReorgDetected { expected, .. } => h.block_hash == *expected,
+                RpcError::BlockNotFound { selector, .. } => {
+                    selector == &format!("{:?}", BlockNumberOrTag::Number(h.block_number))
+                }
+                _ => false,
+            });
+            if let Some(header) = failed.or_else(|| headers.first()) {
+                store.invalidate_history_caches_from_block(chain, header.block_number)?;
+            }
+            Ok(false)
+        }
+        Err(err) => Err(IndexerError::Rpc(err)),
+    }
+}
+
+fn insert_verified_anchor(
+    store: &IndexerStore,
+    chain: Chain,
+    header: SnapshotHeader,
+    run_cache: &RunHeaderCache,
+) -> Result<(), IndexerError> {
+    if let Err(err) = run_cache.insert_checked(header, CacheOrigin::RedbCache) {
+        store.invalidate_history_caches_from_block(chain, header.block_number.saturating_sub(1))?;
+        return Err(IndexerError::Rpc(err));
+    }
+    Ok(())
+}
+
 async fn verify_cached_header_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3420,13 +3653,7 @@ async fn verify_cached_header_with_cache(
     }
     match client.verify_header_canonical(&header).await {
         Ok(()) => {
-            if let Err(reorg_err) = run_cache.insert_checked(header, CacheOrigin::RedbCache) {
-                store.invalidate_history_caches_from_block(
-                    chain,
-                    header.block_number.saturating_sub(1),
-                )?;
-                return Err(IndexerError::Rpc(reorg_err));
-            }
+            insert_verified_anchor(store, chain, header, &run_cache)?;
             Ok((true, 1))
         }
         Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
@@ -3439,6 +3666,56 @@ async fn verify_cached_header_with_cache(
         }
         Err(err) => Err(IndexerError::Rpc(err)),
     }
+}
+
+async fn fetch_cashflow_headers(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: BTreeSet<u64>,
+    run_cache: &RunHeaderCache,
+) -> Result<Vec<SnapshotHeader>, IndexerError> {
+    // Repeated and rolling histories can begin with a long cached run.
+    // Stop at the first miss so a cold scan does just one extra lookup.
+    // Keep staging bounded independently of the number of transfers.
+    if blocks.len() > 2 * HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
+        let mut cached = BTreeMap::new();
+        for &block in &blocks {
+            if run_cache.get(block).is_some() {
+                continue;
+            }
+            let Some(header) = store.get_cached_block_header(chain, block)? else {
+                break;
+            };
+            cached.insert(block, header);
+            if cached.len() == 1024 {
+                let verified =
+                    verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+                cached.clear();
+                if !verified || !client.is_json_rpc_batch_supported(chain) {
+                    break;
+                }
+            }
+        }
+        if cached.len() > 2 * HISTORY_RPC_CONCURRENCY {
+            verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+        }
+    }
+
+    // Revisit every height. Verified headers are now run-cache hits. On a
+    // mismatch, the cleared cache and invalidated suffix force fresh reads.
+    run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        blocks.into_iter().map(|blk| {
+            let rc = run_cache.share();
+            async move {
+                let (hdr, _, _) =
+                    fetch_or_cached_header_with_cache(client, store, chain, blk, rc).await?;
+                Ok(hdr)
+            }
+        }),
+    )
+    .await
 }
 
 async fn fetch_or_cached_header_with_cache(
@@ -5533,6 +5810,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
+        let live_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batches = Arc::clone(&live_batches);
 
         let srv = thread::spawn(move || {
             let block_json = |num: u64| -> serde_json::Value {
@@ -5627,6 +5906,13 @@ mod tests {
                 let body = &buf[he..];
                 let req_v: serde_json::Value =
                     serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                if req_v.is_array()
+                    && String::from_utf8_lossy(&buf[..he])
+                        .to_ascii_lowercase()
+                        .contains("x-erpc-skip-cache-read: true")
+                {
+                    batches.fetch_add(1, Ordering::SeqCst);
+                }
                 let resp_v = match req_v {
                     serde_json::Value::Array(items) => {
                         serde_json::Value::Array(items.iter().map(handle_one).collect())
@@ -5722,6 +6008,105 @@ mod tests {
         assert!(
             mem_warm.iter().all(|r| r.origin == CacheOrigin::RedbCache),
             "warm batched schedule must hit redb cache for every checkpoint: {mem_warm:?}"
+        );
+
+        // Request twenty cached anchor/successor pairs. Short schedules above
+        // keep the original single reads. Larger ones must still bypass eRPC's cache.
+        assert_eq!(live_batches.load(Ordering::SeqCst), 0);
+        let store = IndexerStore::open_in_memory().unwrap();
+        let longer = from_ts + 19 * 120;
+        let resolve = || {
+            resolve_checkpoint_schedule(
+                &erpc,
+                &store,
+                Chain::Base,
+                from_ts,
+                longer,
+                &cadence,
+                95,
+                295,
+            )
+        };
+        let expected = resolve().await.unwrap();
+        let warm = resolve().await.unwrap();
+        assert!(live_batches.load(Ordering::SeqCst) > 0);
+        assert_eq!(warm.len(), 20);
+        assert!(
+            warm.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.header.to_block_ref() == b.header.to_block_ref()
+                    && a.header.state_root == b.header.state_root
+                    && a.origin == CacheOrigin::RedbCache
+                    && a.rpc_calls_used == 0)
+        );
+
+        // A stale header with the same hash must still invalidate the suffix.
+        let target = warm[17];
+        let stale = SnapshotHeader {
+            state_root: B256::ZERO,
+            ..target.header
+        };
+        store
+            .cache_ts_resolution(Chain::Base, target.target_unix_secs, &stale)
+            .unwrap();
+        let recovered = resolve().await.unwrap();
+        assert_eq!(recovered.len(), warm.len());
+        assert!(
+            recovered
+                .iter()
+                .zip(&warm)
+                .all(|(a, b)| a.header.to_block_ref() == b.header.to_block_ref()
+                    && a.header.state_root == b.header.state_root)
+        );
+        assert_eq!(recovered[17].origin, CacheOrigin::RpcArchive);
+        let saved = store
+            .get_cached_ts_resolution(Chain::Base, target.target_unix_secs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.state_root, target.header.state_root);
+        assert_eq!(saved.to_block_ref(), target.header.to_block_ref());
+
+        // Warm cashflow blocks between checkpoints must also bypass eRPC's cache.
+        // Use a separate store so no schedule lookup can satisfy this check.
+        let cash_store = IndexerStore::open_in_memory().unwrap();
+        let blocks: BTreeSet<_> = (100..141).collect();
+        let read = || async {
+            fetch_cashflow_headers(
+                &erpc,
+                &cash_store,
+                Chain::Base,
+                blocks.clone(),
+                &RunHeaderCache::default(),
+            )
+            .await
+            .unwrap()
+        };
+        let cold = read().await;
+        cash_store.cache_block_headers_batch(&cold).unwrap();
+        let before = live_batches.load(Ordering::SeqCst);
+        let warm = read().await;
+        assert!(live_batches.load(Ordering::SeqCst) > before);
+        let records = |headers: &[SnapshotHeader]| {
+            headers
+                .iter()
+                .map(crate::store::CachedHeaderRecord::from_snapshot_header)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records(&warm), records(&cold));
+
+        // Even with the right hash a changed state root must trigger a
+        // fresh read. Do not leave the rejected cache suffix on disk.
+        let stale = SnapshotHeader {
+            state_root: B256::ZERO,
+            ..cold[37]
+        };
+        cash_store.cache_block_header(&stale).unwrap();
+        assert_eq!(records(&read().await), records(&cold));
+        assert!(
+            cash_store
+                .get_cached_block_header(Chain::Base, 140)
+                .unwrap()
+                .is_none()
         );
 
         stop.store(true, Ordering::SeqCst);

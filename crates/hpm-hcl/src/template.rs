@@ -66,6 +66,20 @@ struct TemplateEntry {
     module_namespace: Option<Arc<str>>,
 }
 
+/// Keep one edge per successful import. A diamond can have exponentially many
+/// qualified template names even when only a handful of modules are loaded.
+#[derive(Default)]
+struct TemplateScope {
+    local: BTreeMap<String, TemplateEntry>,
+    imports: BTreeMap<String, Vec<TemplateImport>>,
+}
+
+struct TemplateImport {
+    /// Alias text after the first dot, including the final separator, or empty.
+    suffix: String,
+    child: usize,
+}
+
 /// Cached unique loaded module for diamond-dependency deduplication (`R2-M8`).
 #[derive(Clone, Debug)]
 struct LoadedModule {
@@ -99,7 +113,7 @@ pub(crate) struct ModuleLoadState {
     pub arena_identities: Vec<String>,
     pub module_singleton_blocks: Vec<ScheduledBlock>,
     pub module_digests: BTreeMap<String, B256>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
 }
@@ -166,11 +180,12 @@ pub(crate) fn load_modules_pass(
         arena_identities: vec![String::from("<root>")],
         module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
-        arena_templates: vec![BTreeMap::new()],
+        arena_templates: vec![TemplateScope::default()],
         loaded_modules: BTreeMap::new(),
         pending_module_uses: Vec::new(),
         expanded_nodes: 0,
         next_module_file_id: 1,
+        rejected_virtual_digests: BTreeMap::new(),
         modules_map,
         shared_modules_map,
         contracts_dir,
@@ -289,11 +304,14 @@ struct LoaderState<'a> {
     arena_identities: Vec<String>,
     module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     loaded_modules: BTreeMap<String, LoadedModule>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
     next_module_file_id: u32,
+    // Both virtual maps and their lookup precedence are fixed for this load pass.
+    // A rejected pin must never register a module or affect its eventual bindings.
+    rejected_virtual_digests: BTreeMap<&'a str, B256>,
     modules_map: &'a BTreeMap<String, String>,
     shared_modules_map: Option<&'a BTreeMap<String, String>>,
     contracts_dir: Option<&'a Path>,
@@ -304,7 +322,7 @@ struct UseExpanderState {
     arenas: Vec<AstArena>,
     arena_identities: Vec<String>,
     blocks: Vec<ScheduledBlock>,
-    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
+    arena_templates: Vec<TemplateScope>,
     expanded_nodes: usize,
 }
 
@@ -350,7 +368,7 @@ impl LoaderState<'_> {
             let prev_span = self
                 .arena_templates
                 .get(arena_idx)
-                .and_then(|map| map.get(name.as_str()))
+                .and_then(|scope| scope.local.get(name.as_str()))
                 .map(|prev| prev.span);
             if let Some(prev_span) = prev_span {
                 diagnostics.push(
@@ -370,9 +388,9 @@ impl LoaderState<'_> {
                         is_primary: false,
                     }),
                 );
-            } else if let Some(map) = self.arena_templates.get_mut(arena_idx) {
+            } else if let Some(scope) = self.arena_templates.get_mut(arena_idx) {
                 let raw_name: Arc<str> = Arc::from(name.as_str());
-                map.insert(
+                scope.local.insert(
                     name,
                     TemplateEntry {
                         arena_idx,
@@ -392,31 +410,23 @@ impl LoaderState<'_> {
         child_arena_idx: usize,
         mod_alias: &str,
     ) {
-        let Some(child_map) = self.arena_templates.get(child_arena_idx) else {
+        let Some(scope) = self.arena_templates.get_mut(parent_arena_idx) else {
             return;
         };
-        if child_map.is_empty() {
-            return;
-        }
-        let mut to_export: Vec<(String, TemplateEntry)> = Vec::with_capacity(child_map.len());
-        for (tpl_name, entry) in child_map {
-            let exported_key = format!("{mod_alias}.{tpl_name}");
-            to_export.push((
-                exported_key,
-                TemplateEntry {
-                    arena_idx: entry.arena_idx,
-                    block_id: entry.block_id,
-                    raw_name: Arc::clone(&entry.raw_name),
-                    span: entry.span,
-                    module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
-                },
-            ));
-        }
-        if let Some(parent_map) = self.arena_templates.get_mut(parent_arena_idx) {
-            for (exported_name, entry) in to_export {
-                parent_map.entry(exported_name).or_insert(entry);
-            }
-        }
+        // A quoted alias can itself contain dots. Keep matching prefixes in
+        // declaration order to preserve first-export-wins for colliding names.
+        let (head, suffix) = mod_alias.split_once('.').map_or_else(
+            || (mod_alias, String::new()),
+            |(head, rest)| (head, format!("{rest}.")),
+        );
+        scope
+            .imports
+            .entry(String::from(head))
+            .or_default()
+            .push(TemplateImport {
+                suffix,
+                child: child_arena_idx,
+            });
     }
 
     fn bump_expanded_nodes(
@@ -462,14 +472,9 @@ impl LoaderState<'_> {
             return depth;
         }
 
-        let Some(module_text) = self.load_module_source(&hdr, diagnostics) else {
+        let Some((module_text, actual_sha)) = self.load_pinned_module(&hdr, diagnostics) else {
             return 0;
         };
-        let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
-        if actual_sha != hdr.pinned_sha {
-            emit_sha_mismatch(&hdr, actual_sha, diagnostics);
-            return 0;
-        }
 
         let file_id = FileId(self.next_module_file_id);
         self.next_module_file_id = self.next_module_file_id.saturating_add(1);
@@ -484,7 +489,7 @@ impl LoaderState<'_> {
         let new_arena_idx = self.arenas.len();
         let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
-        self.arena_templates.push(BTreeMap::new());
+        self.arena_templates.push(TemplateScope::default());
         self.arena_identities
             .push(String::from(hdr.src_key.as_str()));
 
@@ -661,16 +666,27 @@ impl LoaderState<'_> {
         }
     }
 
-    fn load_module_source(
-        &self,
+    fn load_pinned_module(
+        &mut self,
         hdr: &ModuleHeader,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<String> {
-        if let Some(in_mem) = self.modules_map.get(&hdr.src_key).or_else(|| {
+    ) -> Option<(String, B256)> {
+        if let Some((path, text)) = self.modules_map.get_key_value(&hdr.src_key).or_else(|| {
             self.shared_modules_map
-                .and_then(|shared| shared.get(&hdr.src_key))
+                .and_then(|shared| shared.get_key_value(&hdr.src_key))
         }) {
-            return Some(String::from(in_mem.as_str()));
+            let actual_sha = self
+                .rejected_virtual_digests
+                .get(path.as_str())
+                .copied()
+                .unwrap_or_else(|| B256::from_slice(&Sha256::digest(text.as_bytes())));
+            if actual_sha != hdr.pinned_sha {
+                self.rejected_virtual_digests
+                    .insert(path.as_str(), actual_sha);
+                emit_sha_mismatch(hdr, actual_sha, diagnostics);
+                return None;
+            }
+            return Some((String::from(text.as_str()), actual_sha));
         }
         if self.module_resolution == ModuleResolutionPolicy::RegistryOnly {
             diagnostics.push(
@@ -688,7 +704,15 @@ impl LoaderState<'_> {
             );
             return None;
         }
-        read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)
+        // Files can change between reads, so always verify the bytes just read.
+        let text =
+            read_safe_module_file(&hdr.src_key, hdr.src_span, self.contracts_dir, diagnostics)?;
+        let actual_sha = B256::from_slice(&Sha256::digest(text.as_bytes()));
+        if actual_sha != hdr.pinned_sha {
+            emit_sha_mismatch(hdr, actual_sha, diagnostics);
+            return None;
+        }
+        Some((text, actual_sha))
     }
 
     fn read_module_header(
@@ -789,14 +813,36 @@ impl LoaderState<'_> {
 
 impl UseExpanderState {
     fn lookup_template(&self, arena_idx: usize, name: &str) -> Option<&TemplateEntry> {
-        self.arena_templates
-            .get(arena_idx)
-            .and_then(|map| map.get(name))
+        let mut visited = std::collections::BTreeSet::new();
+        self.lookup_qualified(arena_idx, name, &mut visited)
             .or_else(|| {
                 (arena_idx != 0)
-                    .then(|| self.arena_templates.first().and_then(|map| map.get(name)))
+                    .then(|| self.lookup_qualified(0, name, &mut visited))
                     .flatten()
             })
+    }
+
+    fn lookup_qualified(
+        &self,
+        arena_idx: usize,
+        name: &str,
+        visited: &mut std::collections::BTreeSet<(usize, usize)>,
+    ) -> Option<&TemplateEntry> {
+        let scope = self.arena_templates.get(arena_idx)?;
+        if let Some(entry) = scope.local.get(name) {
+            return Some(entry);
+        }
+        let (head, tail) = name.split_once('.')?;
+        let imports = scope.imports.get(head)?;
+        // Every recursive call examines a suffix of the same name. At ambiguous
+        // prefixes visit each (arena, suffix) once, even on repeated misses.
+        if imports.len() > 1 && !visited.insert((arena_idx, name.len())) {
+            return None;
+        }
+        imports.iter().find_map(|import| {
+            let rest = tail.strip_prefix(import.suffix.as_str())?;
+            self.lookup_qualified(import.child, rest, visited)
+        })
     }
 
     #[expect(
@@ -969,6 +1015,65 @@ impl UseExpanderState {
         }
         true
     }
+}
+
+#[test]
+fn rejected_virtual_pins_do_not_commit_bindings_or_suppress_later_imports() -> Result<(), String> {
+    let path = "desks.hcl";
+    let body = "deposit \"desk\" {}\n";
+    let actual = B256::from_slice(&Sha256::digest(body.as_bytes()));
+    let stale = B256::from_slice(&Sha256::digest(b"# older module"));
+    let import = |alias: &str, pin: B256, value: u8| {
+        format!(
+            "module \"{alias}\" {{\n source = \"{path}\"\n sha256 = \"{pin}\"\n amount = {value}\n}}\n"
+        )
+    };
+    let modules = BTreeMap::from([(String::from(path), String::from(body))]);
+    let shadowed = BTreeMap::from([(String::from(path), String::from("# older module"))]);
+    let empty = BTreeMap::new();
+    for (local, shared) in [(&modules, &shadowed), (&empty, &modules)] {
+        let root = [
+            import("first", stale, 1),
+            import("second", B256::ZERO, 2),
+            import("current", actual, 3),
+            import("alias", actual, 3),
+            import("last", stale, 4),
+        ]
+        .concat();
+        let source = SourceFile::new(FileId(0), "root.hcl", root).map_err(|e| e.to_string())?;
+        let parsed = parse_source(&source);
+        let mut diagnostics = parsed.diagnostics;
+        let loaded = load_modules_pass(
+            parsed.arena,
+            local,
+            Some(shared),
+            None,
+            ModuleResolutionPolicy::RegistryOnly,
+            &EvalEnv::default(),
+            &mut diagnostics,
+        );
+        if loaded.module_digests.get(path) != Some(&actual)
+            || loaded.module_singleton_blocks.len() != 1
+            || diagnostics.diagnostics.len() != 3
+        {
+            return Err(format!(
+                "expected one admitted module and three errors: {diagnostics:?}"
+            ));
+        }
+        for (diag, alias) in diagnostics
+            .diagnostics
+            .iter()
+            .zip(["first", "second", "last"])
+        {
+            if diag.code != DiagCode::E2011
+                || !diag.message.contains(alias)
+                || !diag.message.ends_with(&format!("actual {actual}"))
+            {
+                return Err(format!("unexpected mismatch for {alias}: {diag:?}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_sha_mismatch(hdr: &ModuleHeader, actual_sha: B256, diagnostics: &mut DiagnosticEnvelope) {
@@ -1552,5 +1657,87 @@ fn read_safe_module_file(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diamond_exports_resolve_in_declaration_order_without_copying_templates() -> Result<(), String>
+    {
+        fn import(alias: &str, path: &str, body: &str) -> String {
+            let sha = hex::encode(Sha256::digest(body.as_bytes()));
+            format!("module \"{alias}\" {{\n source = \"{path}\"\n sha256 = \"sha256:{sha}\"\n}}\n")
+        }
+
+        let leaf = "template \"stake\" {\n deposit \"leaf\" {}\n}\n";
+        let direct = "template \"stake\" {\n deposit \"direct\" {}\n}\n";
+        let branch = import("inner", "leaf.hcl", leaf);
+        let modules = BTreeMap::from([
+            (String::from("leaf.hcl"), String::from(leaf)),
+            (String::from("direct.hcl"), String::from(direct)),
+            (String::from("branch.hcl"), String::from(branch.as_str())),
+        ]);
+        let left = import("left", "branch.hcl", &branch);
+        let right = import("right", "branch.hcl", &branch);
+        let dotted = import("left.inner", "direct.hcl", direct);
+        let local = "template \"left.inner.stake\" {\n deposit \"local\" {}\n}\n";
+        let env = EvalEnv::default();
+        for (imports, winner, locals) in [
+            (format!("{left}{dotted}"), "leaf.hcl", 2),
+            (format!("{dotted}{left}"), "direct.hcl", 2),
+            (format!("{dotted}{left}{local}"), "<root>", 3),
+        ] {
+            let root = format!(
+                "{imports}{right}use \"a\" {{ template = \"left.inner.stake\" }}\nuse \"b\" {{ template = \"right.inner.stake\" }}\n"
+            );
+            let source = SourceFile::new(FileId(0), "root.hcl", root).map_err(|e| e.to_string())?;
+            let parsed = parse_source(&source);
+            let mut diagnostics = parsed.diagnostics;
+            let loaded = load_modules_pass(
+                parsed.arena,
+                &modules,
+                None,
+                None,
+                ModuleResolutionPolicy::RegistryOnly,
+                &env,
+                &mut diagnostics,
+            );
+            let count: usize = loaded
+                .arena_templates
+                .iter()
+                .map(|scope| scope.local.len())
+                .sum();
+            if count != locals {
+                return Err(format!(
+                    "expected {locals} local declarations, found {count}"
+                ));
+            }
+            let owner = |name: &str| {
+                loaded
+                    .arena_identities
+                    .iter()
+                    .position(|s| s == name)
+                    .ok_or_else(|| format!("missing module {name}"))
+            };
+            let expected = [owner(winner)?, owner("leaf.hcl")?];
+            let expanded = expand_uses_pass(loaded, &env, &mut diagnostics);
+            if diagnostics.has_errors() {
+                return Err(format!("unexpected errors: {diagnostics:?}"));
+            }
+            let owners: Vec<_> = expanded
+                .blocks
+                .iter()
+                .map(|block| block.arena_idx)
+                .collect();
+            if owners != expected {
+                return Err(format!(
+                    "expected template arenas {expected:?}, found {owners:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 }

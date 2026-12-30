@@ -145,8 +145,9 @@ fun FleetScreen(
         stillWater.syncPendingMoveCount(resolvedDisplay.pendingMoveCount)
     }
 
-    val needsYou = remember(slice.rows) { slice.rows.filter { it.needsAttentionReason != null } }
-    val distinctChainCount = remember(slice.rows) { slice.rows.map { it.chainLabel }.distinct().size }
+    val summary = remember(slice.rows) { FleetSummary(slice.rows) }
+    val needsYou = summary.needsYou
+    val distinctChainCount = summary.distinctChainCount
     val scatterPoints = remember(slice.rows, logExitGapPositionBps) {
         var maxMinor = 1_000_000L
         for (row in slice.rows) {

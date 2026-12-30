@@ -770,6 +770,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
             {reviewHref && (
               <Link
                 href={reviewHref}
+                prefetch={true}
                 data-testid="score-open-review-link"
                 data-variant="primary"
                 className="score-action operate-poppy-btn"

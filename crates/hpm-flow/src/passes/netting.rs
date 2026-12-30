@@ -1136,6 +1136,13 @@ fn try_net_pair(
         return Ok(None);
     }
 
+    // A rewrite realizes each child's original raw amount (residual plus netted).
+    // The kernel rejects any smaller-than-minimum child or overflowing output sum.
+    // Preserve the FC-06 diagnostics above even when no witness can pass.
+    if s_amt < s_min || c_amt < c_min || s_amt.checked_add(c_amt).is_none() {
+        return Ok(None);
+    }
+
     let net_res = net_opposing_flows(s_amt, c_amt);
     if net_res.netted == 0 {
         return Ok(None);
@@ -2475,6 +2482,49 @@ mod pass2_reachability_tests {
         assert_eq!(arena, reference);
         assert_eq!(acc, expected);
         acc
+    }
+
+    #[test]
+    fn rejected_child_bounds_keep_later_nettings_and_checkpoint_notes() {
+        let asset = AssetId::native(Chain::Base);
+        let cfg = FlowPlannerConfig::new(asset);
+        let mut arena = FlowDagArena::new();
+        let mut add = |label: &str, direction, amount, floor, checkpoint| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    asset,
+                    direction,
+                    amount,
+                    floor,
+                    EntitlementClass::FungibleWallet,
+                    checkpoint,
+                ))
+                .expect("obligation")
+        };
+        let plain = CheckpointSensitivity::Insensitive;
+        let supply = add("supply", FlowDirection::Supply, 10, 10, plain);
+        let demand = FlowDirection::Demand;
+        add("floor", demand, 10, 11, plain);
+        add("overflow", demand, u128::MAX - 9, 0, plain);
+        add(
+            "checkpoint",
+            demand,
+            10,
+            11,
+            CheckpointSensitivity::RequiresOnchainCheckpoint {
+                checkpoint_tag: alloy_primitives::B256::repeat_byte(1),
+            },
+        );
+        let exact = add("exact", demand, u128::MAX - 10, 0, plain);
+
+        let acc = assert_pass2_parity(arena, &cfg);
+        assert_eq!(acc.diagnostics.len(), 1);
+        assert_eq!(acc.rewrite_witnesses.len(), 1);
+        let witness = acc.rewrite_witnesses.first().expect("inclusive sum limit");
+        assert_eq!(witness.supplier_node, supply);
+        assert_eq!(witness.consumer_node, exact);
+        assert_eq!(witness.netted_amount, 10);
     }
 
     #[test]

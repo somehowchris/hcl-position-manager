@@ -1,7 +1,7 @@
 //! [`StateStore`]: the seam over `state.redb` (design §5.3.4), with the pending state machine
 //! (§8.2), bindings (§8.3), runs (DD-38) and earmarks (§8.4).
 //!
-//! Every method is one redb transaction, so a method either happens completely or not at all;
+//! Every mutation commits atomically in a single redb write transaction.
 //! [`StateStore::settle`] in particular writes the pending state, the binding, the basis, the
 //! new earmarks and the spends of one receipt together. Every write repeats safely: writing the
 //! same record or state again changes nothing, which makes recovery idempotent (§8.1).
@@ -9,6 +9,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{Chain, EarmarkKey, ExecutableId, PolicyId, ResourceAddress, RunId};
@@ -79,6 +80,7 @@ pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 #[derive(Debug)]
 pub struct StateStore {
     db: Database,
+    earmark_types_checked: AtomicBool,
 }
 
 impl StateStore {
@@ -101,7 +103,10 @@ impl StateStore {
             },
             other => other.into(),
         })?;
-        let store = Self { db };
+        let store = Self {
+            db,
+            earmark_types_checked: AtomicBool::new(false),
+        };
         let fast_open_ready = store.read(|txn| {
             let existing_tables: BTreeSet<String> = txn
                 .list_tables()?
@@ -607,6 +612,31 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn release_reservations(&self, run: RunId) -> Result<(), StateError> {
+        let empty = self.read(|txn| {
+            // Fast open checks only the names of the earmark tables. Preserve the type
+            // checks in EarmarkTables::open order. The store owns the file exclusively
+            // and never changes table types, so racing callers can repeat the checks.
+            let index = if self.earmark_types_checked.load(Ordering::Relaxed) {
+                txn.open_table(IDX_RESERVED_EARMARKS)?
+            } else {
+                txn.open_table(EARMARKS)?;
+                txn.open_table(IDX_HOLDER_EARMARKS)?;
+                txn.open_table(IDX_ACTIVE_EARMARKS)?;
+                let index = txn.open_table(IDX_RESERVED_EARMARKS)?;
+                txn.open_table(IDX_EARMARKS_BY_BLOCK)?;
+                txn.open_table(IDX_EARMARKS_BY_SPEND_TX)?;
+                txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?;
+                self.earmark_types_checked.store(true, Ordering::Relaxed);
+                index
+            };
+            let (first, last) = reserved_earmark_bounds(run);
+            Ok(index.range(&first..=&last)?.next().transpose()?.is_none())
+        })?;
+        // An empty release takes effect at the snapshot. On a hit, release_held must
+        // scan again under the writer lock, since reservations may have changed.
+        if empty {
+            return Ok(());
+        }
         self.write(|txn| {
             let mut earmarks = EarmarkTables::open(txn)?;
             release_held(&mut earmarks, run)
@@ -2233,8 +2263,9 @@ fn released_sources<'a>(
 /// a source removal cannot overlap: the latter requires the policy to still be desired.
 /// The first release drains the unreserved remainder, so duplicates have no work left.
 ///
-/// `false` means nothing was written. Replay in operation order on invalid input or
-/// inconsistent rows so a later failure cannot mask an earlier one.
+/// On a policy refusal, batch only the preceding valid releases. Any earlier
+/// storage or conservation error takes precedence. Returning `false` still means
+/// nothing was written and the caller should replay in operation order.
 fn try_release_batch(
     txn: &WriteTransaction,
     scope: &OpScope<'_>,
@@ -2243,12 +2274,18 @@ fn try_release_batch(
 ) -> Result<bool, StateError> {
     let mut targets = BTreeMap::new();
     let mut ordered = Vec::new();
+    let mut result = Ok(true);
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
         };
-        let Ok(released) = released_sources(policy, reason, policies) else {
-            return Ok(false);
+        let released = match released_sources(policy, reason, policies) {
+            Ok(released) => released,
+            Err(_) if targets.len() < 4 => return Ok(false),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
         };
         targets
             .entry((policy.as_str(), released))
@@ -2303,7 +2340,7 @@ fn try_release_batch(
         let left = remaining(&row.record)?;
         release_row(&mut earmarks, scope, row, left)?;
     }
-    Ok(true)
+    result
 }
 
 /// Releases the unspent earmarks of `policy` that `released` covers to free inventory
