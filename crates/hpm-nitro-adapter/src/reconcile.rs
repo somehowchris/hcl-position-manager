@@ -727,22 +727,12 @@ impl NitroRpcClient {
                     ),
                 });
             }
-            let BatchRpcOutcome::Responses(results) = self
-                .rpc_batch_raw("eth_getBlockByNumber", &entries)
+            let body = self
+                .rpc_batch_body("eth_getBlockByNumber", &entries)
                 .await
-                .ok()?
-            else {
-                return None;
-            };
-            for res in results {
-                let val = res.ok()?;
-                if val.is_null() {
-                    out.push(None);
-                } else {
-                    let header: NitroRpcBlockHeader = serde_json::from_value(val).ok()?;
-                    out.push(Some(header));
-                }
-            }
+                .ok()??;
+            let headers = self.decode_header_batch_body(&entries, &body).ok()??;
+            out.extend(headers);
         }
         Some(out)
     }
@@ -911,16 +901,16 @@ impl NitroRpcClient {
         )
     }
 
-    async fn rpc_batch_raw(
+    async fn rpc_batch_body(
         &self,
         method_label: &'static str,
         requests: &[JsonRpcBatchEntry<'_>],
-    ) -> Result<BatchRpcOutcome, NitroAdapterError> {
+    ) -> Result<Option<Bytes>, NitroAdapterError> {
         if !self.inner.batch_supported.load(Ordering::Relaxed) {
-            return Ok(BatchRpcOutcome::Unsupported);
+            return Ok(None);
         }
         if requests.is_empty() {
-            return Ok(BatchRpcOutcome::Responses(Vec::new()));
+            return Ok(Some(Bytes::from_static(b"[]")));
         }
         let resp = self
             .inner
@@ -937,10 +927,10 @@ impl NitroRpcClient {
         let status_code = status.as_u16();
         if matches!(status_code, 400 | 405 | 415 | 422 | 501) {
             self.inner.batch_supported.store(false, Ordering::Relaxed);
-            return Ok(BatchRpcOutcome::Unsupported);
+            return Ok(None);
         }
         if status_code == 413 {
-            return Ok(BatchRpcOutcome::Unsupported);
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(NitroAdapterError::RpcTransport {
@@ -955,12 +945,139 @@ impl NitroRpcClient {
                 method: method_label,
                 detail: format!("failed to read JSON-RPC batch response body: {err}"),
             })?;
+        Ok(Some(Bytes::from(body)))
+    }
+
+    fn decode_batch_response_bytes(
+        &self,
+        method_label: &'static str,
+        requests: &[JsonRpcBatchEntry<'_>],
+        body: &[u8],
+    ) -> Result<BatchRpcOutcome, NitroAdapterError> {
         let parsed: BatchResponseWire =
-            serde_json::from_slice(&body).map_err(|err| NitroAdapterError::RpcTransport {
+            serde_json::from_slice(body).map_err(|err| NitroAdapterError::RpcTransport {
                 method: method_label,
                 detail: format!("failed to parse JSON-RPC batch response: {err}"),
             })?;
         self.decode_batch_response_wire(method_label, requests, parsed)
+    }
+
+    fn decode_header_batch_body(
+        &self,
+        requests: &[JsonRpcBatchEntry<'_>],
+        body: &[u8],
+    ) -> Result<Option<Vec<Option<NitroRpcBlockHeader>>>, NitroAdapterError> {
+        if let Some(headers) = try_decode_header_batch_fast(body, requests) {
+            return Ok(Some(headers));
+        }
+        match self.decode_batch_response_bytes("eth_getBlockByNumber", requests, body)? {
+            BatchRpcOutcome::Responses(results) => {
+                let mut out = Vec::with_capacity(results.len());
+                for res in results {
+                    let val = res?;
+                    if val.is_null() {
+                        out.push(None);
+                    } else {
+                        let header: NitroRpcBlockHeader =
+                            serde_json::from_value(val).map_err(|err| {
+                                NitroAdapterError::RpcTransport {
+                                    method: "eth_getBlockByNumber",
+                                    detail: format!(
+                                        "failed to parse eth_getBlockByNumber header: {err}"
+                                    ),
+                                }
+                            })?;
+                        out.push(Some(header));
+                    }
+                }
+                Ok(Some(out))
+            }
+            BatchRpcOutcome::Unsupported => Ok(None),
+        }
+    }
+
+    fn decode_prefetch_batch_body(
+        &self,
+        requests: &[JsonRpcBatchEntry<'_>],
+        chunk: &[PrefetchOp],
+        unique_slots: &[(Address, U256)],
+        body: &[u8],
+        parts: &mut PrefetchPartialParts,
+    ) -> Result<bool, NitroAdapterError> {
+        if let Some(res) =
+            try_decode_prefetch_batch_fast(body, requests, chunk, unique_slots, parts)
+        {
+            res?;
+            return Ok(true);
+        }
+        match self.decode_batch_response_bytes("eth_prefetchBatch", requests, body)? {
+            BatchRpcOutcome::Responses(results) => {
+                apply_prefetch_batch_results(chunk, results, unique_slots, parts)?;
+                Ok(true)
+            }
+            BatchRpcOutcome::Unsupported => Ok(false),
+        }
+    }
+
+    fn decode_raw_tx_batch_body(
+        &self,
+        requests: &[JsonRpcBatchEntry<'_>],
+        chunk: &[B256],
+        body: &[u8],
+        out: &mut Vec<Bytes>,
+    ) -> Result<bool, NitroAdapterError> {
+        if let Some(res) = try_decode_raw_tx_batch_fast(body, requests, chunk, out) {
+            res?;
+            return Ok(true);
+        }
+        match self.decode_batch_response_bytes("eth_getRawTransactionByHash", requests, body)? {
+            BatchRpcOutcome::Responses(results) => {
+                decode_raw_tx_batch_chunk(chunk, results, out)?;
+                Ok(true)
+            }
+            BatchRpcOutcome::Unsupported => Ok(false),
+        }
+    }
+
+    fn decode_basic_account_batch_body(
+        &self,
+        requests: &[JsonRpcBatchEntry<'_>],
+        body: &[u8],
+    ) -> Result<BasicAccountBatchOutcome, NitroAdapterError> {
+        if let Some(res) = try_decode_basic_account_batch_fast(body, requests) {
+            return Ok(BasicAccountBatchOutcome::Supported(res?));
+        }
+        match self.decode_batch_response_bytes("eth_getAccountBatch", requests, body)? {
+            BatchRpcOutcome::Responses(results) => {
+                let mut iter = results.into_iter();
+                let bal_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getBalance",
+                        detail: "missing eth_getBalance item in account batch response".to_owned(),
+                    })??;
+                let nonce_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getTransactionCount",
+                        detail: "missing eth_getTransactionCount item in account batch response"
+                            .to_owned(),
+                    })??;
+                let code_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getCode",
+                        detail: "missing eth_getCode item in account batch response".to_owned(),
+                    })??;
+                let balance = decode_batch_u256("eth_getBalance", bal_val)?;
+                let nonce = decode_batch_u64("eth_getTransactionCount", nonce_val)?;
+                let code = decode_batch_bytes("eth_getCode", code_val)?;
+                Ok(BasicAccountBatchOutcome::Supported(
+                    build_sim_account_from_parts(balance, nonce, code),
+                ))
+            }
+            BatchRpcOutcome::Unsupported => Ok(BasicAccountBatchOutcome::Unsupported),
+        }
     }
 
     fn decode_batch_response_wire(
@@ -1094,38 +1211,14 @@ impl NitroRpcClient {
             },
         ];
 
-        match self.rpc_batch_raw("eth_getAccountBatch", &entries).await? {
-            BatchRpcOutcome::Responses(results) => {
-                let mut iter = results.into_iter();
-                let bal_val = iter
-                    .next()
-                    .ok_or_else(|| NitroAdapterError::RpcTransport {
-                        method: "eth_getBalance",
-                        detail: "missing eth_getBalance item in account batch response".to_owned(),
-                    })??;
-                let nonce_val = iter
-                    .next()
-                    .ok_or_else(|| NitroAdapterError::RpcTransport {
-                        method: "eth_getTransactionCount",
-                        detail: "missing eth_getTransactionCount item in account batch response"
-                            .to_owned(),
-                    })??;
-                let code_val = iter
-                    .next()
-                    .ok_or_else(|| NitroAdapterError::RpcTransport {
-                        method: "eth_getCode",
-                        detail: "missing eth_getCode item in account batch response".to_owned(),
-                    })??;
-                let balance = decode_batch_u256("eth_getBalance", bal_val)?;
-                let nonce = decode_batch_u64("eth_getTransactionCount", nonce_val)?;
-                let code = decode_batch_bytes("eth_getCode", code_val)?;
-                Ok(build_sim_account_from_parts(balance, nonce, code))
-            }
-            BatchRpcOutcome::Unsupported => {
-                self.get_basic_account_pinned_unbatched(address, block_hash)
-                    .await
-            }
+        if let Some(body) = self.rpc_batch_body("eth_getAccountBatch", &entries).await?
+            && let BasicAccountBatchOutcome::Supported(account) =
+                self.decode_basic_account_batch_body(&entries, &body)?
+        {
+            return Ok(account);
         }
+        self.get_basic_account_pinned_unbatched(address, block_hash)
+            .await
     }
 
     async fn get_basic_account_pinned_unbatched(
@@ -1234,13 +1327,18 @@ impl NitroRpcClient {
         if let [only_chunk] = chunks.as_slice() {
             let entries =
                 self.build_prefetch_batch_entries(only_chunk, unique_accounts, unique_slots, pin)?;
-            match self.rpc_batch_raw("eth_prefetchBatch", &entries).await? {
-                BatchRpcOutcome::Responses(results) => {
-                    apply_prefetch_batch_results(only_chunk, results, unique_slots, parts)?;
-                }
-                BatchRpcOutcome::Unsupported => {
+            if let Some(body) = self.rpc_batch_body("eth_prefetchBatch", &entries).await? {
+                if !self.decode_prefetch_batch_body(
+                    &entries,
+                    only_chunk,
+                    unique_slots,
+                    &body,
+                    parts,
+                )? {
                     fallback_ops.extend_from_slice(only_chunk);
                 }
+            } else {
+                fallback_ops.extend_from_slice(only_chunk);
             }
             return Ok(());
         }
@@ -1258,23 +1356,22 @@ impl NitroRpcClient {
                             detail: "batch concurrency semaphore closed".to_owned(),
                         })?;
                 if !self.inner.batch_supported.load(Ordering::Relaxed) {
-                    return Ok((chunk, BatchRpcOutcome::Unsupported));
+                    return Ok((chunk, Vec::new(), None));
                 }
                 let entries =
                     self.build_prefetch_batch_entries(chunk, unique_accounts, unique_slots, pin)?;
-                let outcome = self.rpc_batch_raw("eth_prefetchBatch", &entries).await?;
-                Ok::<_, NitroAdapterError>((chunk, outcome))
+                let body = self.rpc_batch_body("eth_prefetchBatch", &entries).await?;
+                Ok::<_, NitroAdapterError>((chunk, entries, body))
             }
         });
         let outcomes = try_join_all(chunk_futs).await?;
-        for (chunk, outcome) in outcomes {
-            match outcome {
-                BatchRpcOutcome::Responses(results) => {
-                    apply_prefetch_batch_results(chunk, results, unique_slots, parts)?;
-                }
-                BatchRpcOutcome::Unsupported => {
+        for (chunk, entries, body_opt) in outcomes {
+            if let Some(body) = body_opt {
+                if !self.decode_prefetch_batch_body(&entries, chunk, unique_slots, &body, parts)? {
                     fallback_ops.extend_from_slice(chunk);
                 }
+            } else {
+                fallback_ops.extend_from_slice(chunk);
             }
         }
         Ok(())
@@ -1578,17 +1675,17 @@ impl NitroRpcClient {
                         params: JsonRpcBatchParams::SingleHash([tx_hash]),
                     });
                 }
-                match self
-                    .rpc_batch_raw("eth_getRawTransactionByHash", &entries)
+                if let Some(body) = self
+                    .rpc_batch_body("eth_getRawTransactionByHash", &entries)
                     .await?
                 {
-                    BatchRpcOutcome::Responses(results) => {
-                        decode_raw_tx_batch_chunk(only_chunk, results, &mut out)?;
-                    }
-                    BatchRpcOutcome::Unsupported => {
+                    if !self.decode_raw_tx_batch_body(&entries, only_chunk, &body, &mut out)? {
                         let rest = self.get_raw_transactions_fallback(only_chunk).await?;
                         out.extend(rest);
                     }
+                } else {
+                    let rest = self.get_raw_transactions_fallback(only_chunk).await?;
+                    out.extend(rest);
                 }
             } else {
                 let sem = tokio::sync::Semaphore::new(NITRO_RPC_BATCH_MAX_CONCURRENCY);
@@ -1602,7 +1699,7 @@ impl NitroRpcClient {
                             }
                         })?;
                         if !self.inner.batch_supported.load(Ordering::Relaxed) {
-                            return Ok((chunk, BatchRpcOutcome::Unsupported));
+                            return Ok((chunk, Vec::new(), None));
                         }
                         let mut entries = Vec::with_capacity(chunk.len());
                         for &tx_hash in chunk {
@@ -1614,26 +1711,26 @@ impl NitroRpcClient {
                                 params: JsonRpcBatchParams::SingleHash([tx_hash]),
                             });
                         }
-                        let outcome = self
-                            .rpc_batch_raw("eth_getRawTransactionByHash", &entries)
+                        let body = self
+                            .rpc_batch_body("eth_getRawTransactionByHash", &entries)
                             .await?;
-                        Ok::<_, NitroAdapterError>((chunk, outcome))
+                        Ok::<_, NitroAdapterError>((chunk, entries, body))
                     }
                 });
                 let outcomes = try_join_all(chunk_futs).await?;
                 let mut fallback_hashes: Vec<B256> = Vec::new();
                 let mut fallback_positions: Vec<usize> = Vec::new();
-                for (chunk, outcome) in outcomes {
-                    match outcome {
-                        BatchRpcOutcome::Responses(results) => {
-                            decode_raw_tx_batch_chunk(chunk, results, &mut out)?;
-                        }
-                        BatchRpcOutcome::Unsupported => {
-                            for &tx_hash in chunk {
-                                fallback_positions.push(out.len());
-                                fallback_hashes.push(tx_hash);
-                                out.push(Bytes::new());
-                            }
+                for (chunk, entries, body_opt) in outcomes {
+                    let handled = if let Some(body) = body_opt {
+                        self.decode_raw_tx_batch_body(&entries, chunk, &body, &mut out)?
+                    } else {
+                        false
+                    };
+                    if !handled {
+                        for &tx_hash in chunk {
+                            fallback_positions.push(out.len());
+                            fallback_hashes.push(tx_hash);
+                            out.push(Bytes::new());
                         }
                     }
                 }
@@ -1751,6 +1848,11 @@ pub struct PrefetchedNitroState {
 
 enum BatchRpcOutcome {
     Responses(Vec<Result<serde_json::Value, NitroAdapterError>>),
+    Unsupported,
+}
+
+enum BasicAccountBatchOutcome {
+    Supported(Option<SimAccountInfo>),
     Unsupported,
 }
 
@@ -1965,6 +2067,530 @@ fn decode_batch_bytes(
         method,
         detail: format!("failed to parse {method} bytes result: {err}"),
     })
+}
+
+/// Scans `bytes` for the first byte `< 0x20`, `>= 0x80`, `b'"'`, or `b'\\'` via an 8-byte SWAR
+/// loop. Rejecting `>= 0x80` guarantees every matched slice is valid ASCII UTF-8 without a
+/// separate UTF-8 pass while falling back to `serde_json` on non-ASCII or escaped strings.
+#[inline]
+fn find_plain_ascii_json_str_stop(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const QUOTE_SPLAT: u64 = 0x2222_2222_2222_2222;
+    const BS_SPLAT: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut idx = 0_usize;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let has_ctrl_or_non_ascii = (w.wrapping_sub(0x20 * LO) | w) & HI;
+        let xq = w ^ QUOTE_SPLAT;
+        let has_quote = xq.wrapping_sub(LO) & !xq & HI;
+        let xb = w ^ BS_SPLAT;
+        let has_bs = xb.wrapping_sub(LO) & !xb & HI;
+        if (has_ctrl_or_non_ascii | has_quote | has_bs) != 0 {
+            break;
+        }
+        idx = idx.saturating_add(8);
+    }
+    for (off, &b) in bytes.get(idx..)?.iter().enumerate() {
+        if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+            return Some(idx.saturating_add(off));
+        }
+    }
+    None
+}
+
+#[inline]
+fn parse_b256_hex_bytes_fast(bytes: &[u8]) -> Option<B256> {
+    let hex_digits = bytes.strip_prefix(b"0x")?;
+    if hex_digits.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    alloy_primitives::hex::decode_to_slice(hex_digits, &mut out).ok()?;
+    Some(B256::from(out))
+}
+
+#[derive(Clone, Copy)]
+enum FastScalar<'a> {
+    Str(&'a [u8]),
+    U64(u64),
+    Null,
+}
+
+struct SwarJsonBatchCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SwarJsonBatchCursor<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos = self.pos.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn eat(&mut self, expected: u8) -> Option<()> {
+        (self.peek() == Some(expected)).then(|| self.pos = self.pos.saturating_add(1))
+    }
+
+    #[inline]
+    fn eat_literal(&mut self, lit: &[u8]) -> Option<()> {
+        self.bytes
+            .get(self.pos..)?
+            .starts_with(lit)
+            .then(|| self.pos = self.pos.saturating_add(lit.len()))
+    }
+
+    #[inline]
+    fn next_delim(&mut self, close: u8) -> Option<bool> {
+        self.skip_ws();
+        match self.peek()? {
+            b',' => {
+                self.pos = self.pos.saturating_add(1);
+                self.skip_ws();
+                Some(true)
+            }
+            b if b == close => {
+                self.pos = self.pos.saturating_add(1);
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_plain_ascii_bytes(&mut self) -> Option<&'a [u8]> {
+        self.eat(b'"')?;
+        let start = self.pos;
+        let rest = self.bytes.get(start..)?;
+        let off = find_plain_ascii_json_str_stop(rest)?;
+        if rest.get(off) != Some(&b'"') {
+            return None;
+        }
+        let end = start.saturating_add(off);
+        self.pos = end.saturating_add(1);
+        self.bytes.get(start..end)
+    }
+
+    #[inline]
+    fn parse_u64_digits(&mut self) -> Option<u64> {
+        let first = self.peek()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val = u64::from(first.saturating_sub(b'0'));
+        self.pos = self.pos.saturating_add(1);
+        if first == b'0' {
+            return self
+                .peek()
+                .is_none_or(|b| !b.is_ascii_digit() && !matches!(b, b'.' | b'e' | b'E'))
+                .then_some(0);
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                val = val
+                    .checked_mul(10)?
+                    .checked_add(u64::from(b.saturating_sub(b'0')))?;
+                self.pos = self.pos.saturating_add(1);
+            } else if matches!(b, b'.' | b'e' | b'E') {
+                return None;
+            } else {
+                break;
+            }
+        }
+        Some(val)
+    }
+
+    #[inline]
+    fn parse_object<F: FnMut(&mut Self, &'a [u8]) -> Option<()>>(
+        &mut self,
+        mut f: F,
+    ) -> Option<()> {
+        self.skip_ws();
+        self.eat(b'{')?;
+        self.skip_ws();
+        if self.eat(b'}').is_some() {
+            return Some(());
+        }
+        loop {
+            let key = self.parse_plain_ascii_bytes()?;
+            self.skip_ws();
+            self.eat(b':')?;
+            f(self, key)?;
+            if !self.next_delim(b'}')? {
+                return Some(());
+            }
+        }
+    }
+
+    #[inline]
+    fn parse_array<F: FnMut(&mut Self) -> Option<()>>(&mut self, mut f: F) -> Option<()> {
+        self.skip_ws();
+        self.eat(b'[')?;
+        self.skip_ws();
+        if self.eat(b']').is_some() {
+            return Some(());
+        }
+        loop {
+            f(self)?;
+            if !self.next_delim(b']')? {
+                return Some(());
+            }
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => self.parse_plain_ascii_bytes().map(|_| ()),
+            b'{' => self.parse_object(|c, _| c.skip_value(depth.saturating_add(1))),
+            b'[' => self.parse_array(|c| c.skip_value(depth.saturating_add(1))),
+            b't' => self.eat_literal(b"true"),
+            b'f' => self.eat_literal(b"false"),
+            b'n' => self.eat_literal(b"null"),
+            b'-' => {
+                self.pos = self.pos.saturating_add(1);
+                self.parse_u64_digits().map(|_| ())
+            }
+            b'0'..=b'9' => self.parse_u64_digits().map(|_| ()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_hex_or_dec_u64_value(&mut self) -> Option<u64> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let raw = self.parse_plain_ascii_bytes()?;
+                raw.strip_prefix(b"0x").map_or_else(
+                    || core::str::from_utf8(raw).ok()?.trim().parse::<u64>().ok(),
+                    decode_hex_u64_fast,
+                )
+            }
+            b'0'..=b'9' => self.parse_u64_digits(),
+            _ => None,
+        }
+    }
+
+    fn parse_header_object(&mut self) -> Option<NitroRpcBlockHeader> {
+        let mut seen = 0_u8;
+        let (mut number, mut timestamp) = (0_u64, 0_u64);
+        let (mut hash, mut parent_hash, mut state_root) = (B256::ZERO, B256::ZERO, B256::ZERO);
+        self.parse_object(|c, key| match key {
+            b"number" if (seen & 1) == 0 => {
+                seen |= 1;
+                number = c.parse_hex_or_dec_u64_value()?;
+                Some(())
+            }
+            b"hash" if (seen & 2) == 0 => {
+                seen |= 2;
+                c.skip_ws();
+                hash = parse_b256_hex_bytes_fast(c.parse_plain_ascii_bytes()?)?;
+                Some(())
+            }
+            b"parentHash" if (seen & 4) == 0 => {
+                seen |= 4;
+                c.skip_ws();
+                parent_hash = parse_b256_hex_bytes_fast(c.parse_plain_ascii_bytes()?)?;
+                Some(())
+            }
+            b"stateRoot" if (seen & 8) == 0 => {
+                seen |= 8;
+                c.skip_ws();
+                state_root = parse_b256_hex_bytes_fast(c.parse_plain_ascii_bytes()?)?;
+                Some(())
+            }
+            b"timestamp" if (seen & 16) == 0 => {
+                seen |= 16;
+                timestamp = c.parse_hex_or_dec_u64_value()?;
+                Some(())
+            }
+            b"number" | b"hash" | b"parentHash" | b"stateRoot" | b"timestamp" => None,
+            _ => c.skip_value(0),
+        })?;
+        (seen == 0b1_1111).then_some(NitroRpcBlockHeader {
+            number,
+            hash,
+            parent_hash,
+            state_root,
+            timestamp,
+        })
+    }
+
+    #[inline]
+    fn parse_scalar_value(&mut self) -> Option<FastScalar<'a>> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => Some(FastScalar::Str(self.parse_plain_ascii_bytes()?)),
+            b'n' => {
+                self.eat_literal(b"null")?;
+                Some(FastScalar::Null)
+            }
+            b'0'..=b'9' => Some(FastScalar::U64(self.parse_u64_digits()?)),
+            _ => None,
+        }
+    }
+
+    fn parse_batch_ordered<T, F: FnMut(&mut Self) -> Option<T>>(
+        &mut self,
+        requests: &[JsonRpcBatchEntry<'_>],
+        mut parse_result: F,
+    ) -> Option<Vec<T>> {
+        let mut in_order: Vec<T> = Vec::with_capacity(requests.len());
+        let mut out_of_order: Option<Vec<Option<T>>> = None;
+        let mut id_map: Option<FxHashMap<u64, usize>> = None;
+        let mut seen_count = 0_usize;
+        self.parse_array(|c| {
+            let mut id: Option<u64> = None;
+            let mut result: Option<T> = None;
+            c.parse_object(|obj, key| match key {
+                b"id" if id.is_none() => {
+                    obj.skip_ws();
+                    id = Some(obj.parse_u64_digits()?);
+                    Some(())
+                }
+                b"result" if result.is_none() => {
+                    result = Some(parse_result(obj)?);
+                    Some(())
+                }
+                b"error" | b"id" | b"result" => None,
+                _ => obj.skip_value(0),
+            })?;
+            let (item_id, val) = (id?, result?);
+            if out_of_order.is_none() && requests.get(seen_count).is_some_and(|r| r.id == item_id) {
+                in_order.push(val);
+            } else {
+                let slots = out_of_order.get_or_insert_with(|| {
+                    let mut buf: Vec<Option<T>> = (0..requests.len()).map(|_| None).collect();
+                    for (idx, prev) in core::mem::take(&mut in_order).into_iter().enumerate() {
+                        if let Some(slot) = buf.get_mut(idx) {
+                            *slot = Some(prev);
+                        }
+                    }
+                    buf
+                });
+                let map = id_map.get_or_insert_with(|| {
+                    let mut m = FxHashMap::with_capacity_and_hasher(
+                        requests.len(),
+                        FxBuildHasher::default(),
+                    );
+                    for (pos, req) in requests.iter().enumerate() {
+                        m.insert(req.id, pos);
+                    }
+                    m
+                });
+                let pos = *map.get(&item_id)?;
+                if slots.get_mut(pos)?.replace(val).is_some() {
+                    return None;
+                }
+            }
+            seen_count = seen_count.saturating_add(1);
+            Some(())
+        })?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() || seen_count != requests.len() {
+            return None;
+        }
+        if let Some(slots) = out_of_order {
+            let mut out = Vec::with_capacity(slots.len());
+            for slot in slots {
+                out.push(slot?);
+            }
+            Some(out)
+        } else {
+            Some(in_order)
+        }
+    }
+}
+
+fn try_decode_header_batch_fast(
+    body: &[u8],
+    requests: &[JsonRpcBatchEntry<'_>],
+) -> Option<Vec<Option<NitroRpcBlockHeader>>> {
+    let mut cur = SwarJsonBatchCursor {
+        bytes: body,
+        pos: 0,
+    };
+    cur.parse_batch_ordered(requests, |inner| {
+        inner.skip_ws();
+        if inner.peek() == Some(b'n') {
+            inner.eat_literal(b"null")?;
+            Some(None)
+        } else {
+            inner.parse_header_object().map(Some)
+        }
+    })
+}
+
+#[inline]
+fn decode_fast_scalar_u256(val: FastScalar<'_>) -> Option<U256> {
+    match val {
+        FastScalar::Str(raw) => raw.strip_prefix(b"0x").map_or_else(
+            || {
+                core::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|s| parse_u256_str(s).ok())
+            },
+            decode_hex_u256_fast,
+        ),
+        FastScalar::U64(n) => Some(U256::from(n)),
+        FastScalar::Null => None,
+    }
+}
+
+#[inline]
+fn decode_fast_scalar_u64(val: FastScalar<'_>) -> Option<u64> {
+    match val {
+        FastScalar::Str(raw) => raw.strip_prefix(b"0x").map_or_else(
+            || {
+                core::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|s| parse_u64_hex_or_dec(s).ok())
+            },
+            decode_hex_u64_fast,
+        ),
+        FastScalar::U64(n) => Some(n),
+        FastScalar::Null => None,
+    }
+}
+
+#[inline]
+fn decode_fast_scalar_bytes(val: FastScalar<'_>) -> Option<Bytes> {
+    let FastScalar::Str(raw) = val else {
+        return None;
+    };
+    let hex_body = raw.strip_prefix(b"0x")?;
+    if hex_body.is_empty() {
+        return Some(Bytes::new());
+    }
+    alloy_primitives::hex::decode(hex_body)
+        .ok()
+        .map(Bytes::from)
+}
+
+enum DecodedPrefetchItem {
+    Balance(usize, U256),
+    Nonce(usize, u64),
+    Code(usize, Bytes),
+    Storage((Address, U256), U256),
+}
+
+fn try_decode_prefetch_batch_fast(
+    body: &[u8],
+    requests: &[JsonRpcBatchEntry<'_>],
+    chunk: &[PrefetchOp],
+    unique_slots: &[(Address, U256)],
+    parts: &mut PrefetchPartialParts,
+) -> Option<Result<(), NitroAdapterError>> {
+    if chunk.len() != requests.len() {
+        return None;
+    }
+    let mut cur = SwarJsonBatchCursor {
+        bytes: body,
+        pos: 0,
+    };
+    let scalars = cur.parse_batch_ordered(requests, SwarJsonBatchCursor::parse_scalar_value)?;
+    let mut decoded: Vec<DecodedPrefetchItem> = Vec::with_capacity(chunk.len());
+    for (&op, val) in chunk.iter().zip(scalars) {
+        decoded.push(match op {
+            PrefetchOp::Balance(idx) => {
+                DecodedPrefetchItem::Balance(idx, decode_fast_scalar_u256(val)?)
+            }
+            PrefetchOp::Nonce(idx) => DecodedPrefetchItem::Nonce(idx, decode_fast_scalar_u64(val)?),
+            PrefetchOp::Code(idx) => DecodedPrefetchItem::Code(idx, decode_fast_scalar_bytes(val)?),
+            PrefetchOp::Storage(idx) => {
+                DecodedPrefetchItem::Storage(*unique_slots.get(idx)?, decode_fast_scalar_u256(val)?)
+            }
+        });
+    }
+    for item in decoded {
+        match item {
+            DecodedPrefetchItem::Balance(idx, bal) => {
+                if let Some(slot) = parts.balances.get_mut(idx) {
+                    *slot = Some(bal);
+                }
+            }
+            DecodedPrefetchItem::Nonce(idx, nonce) => {
+                if let Some(slot) = parts.nonces.get_mut(idx) {
+                    *slot = Some(nonce);
+                }
+            }
+            DecodedPrefetchItem::Code(idx, code) => {
+                if let Some(slot) = parts.codes.get_mut(idx) {
+                    *slot = Some(code);
+                }
+            }
+            DecodedPrefetchItem::Storage(key, slot_val) => {
+                parts.storage.insert(key, slot_val);
+            }
+        }
+    }
+    Some(Ok(()))
+}
+
+fn try_decode_raw_tx_batch_fast(
+    body: &[u8],
+    requests: &[JsonRpcBatchEntry<'_>],
+    chunk: &[B256],
+    out: &mut Vec<Bytes>,
+) -> Option<Result<(), NitroAdapterError>> {
+    if chunk.len() != requests.len() {
+        return None;
+    }
+    let mut cur = SwarJsonBatchCursor {
+        bytes: body,
+        pos: 0,
+    };
+    let scalars = cur.parse_batch_ordered(requests, SwarJsonBatchCursor::parse_scalar_value)?;
+    let mut decoded: Vec<Bytes> = Vec::with_capacity(chunk.len());
+    for (&tx_hash, val) in chunk.iter().zip(scalars) {
+        let raw_opt = match val {
+            FastScalar::Null => None,
+            FastScalar::Str(_) => Some(decode_fast_scalar_bytes(val)?),
+            FastScalar::U64(_) => return None,
+        };
+        match verify_raw_transaction_bytes(tx_hash, raw_opt) {
+            Ok(bytes) => decoded.push(bytes),
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    out.extend(decoded);
+    Some(Ok(()))
+}
+
+fn try_decode_basic_account_batch_fast(
+    body: &[u8],
+    requests: &[JsonRpcBatchEntry<'_>],
+) -> Option<Result<Option<SimAccountInfo>, NitroAdapterError>> {
+    if requests.len() != 3 {
+        return None;
+    }
+    let mut cur = SwarJsonBatchCursor {
+        bytes: body,
+        pos: 0,
+    };
+    let scalars = cur.parse_batch_ordered(requests, SwarJsonBatchCursor::parse_scalar_value)?;
+    let [bal_s, nonce_s, code_s] = scalars.as_slice() else {
+        return None;
+    };
+    Some(Ok(build_sim_account_from_parts(
+        decode_fast_scalar_u256(*bal_s)?,
+        decode_fast_scalar_u64(*nonce_s)?,
+        decode_fast_scalar_bytes(*code_s)?,
+    )))
 }
 
 fn verify_raw_transaction_bytes(
@@ -7795,5 +8421,162 @@ mod tests {
             "expected descending-first error for block 114, got: {msg}"
         );
         srv4.abort();
+    }
+
+    #[test]
+    fn swar_batch_decoders_match_serde_fallback_for_in_order_and_out_of_order() {
+        let client =
+            NitroRpcClient::new(NitroRpcConfig::local("http://127.0.0.1:8547").expect("cfg"))
+                .expect("rpc");
+        let pin = Eip1898BlockHashParam::canonical(B256::repeat_byte(0x42));
+
+        let h1 = make_chain_hash(0x11, 500);
+        let p1 = make_chain_hash(0x11, 499);
+        let sr1 = make_chain_hash(0x22, 500);
+        let reqs = [
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 10,
+                method: "eth_getBlockByNumber",
+                params: JsonRpcBatchParams::BlockHeaderByNumber(HexBlockNumberParam(500), false),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 11,
+                method: "eth_getBlockByNumber",
+                params: JsonRpcBatchParams::BlockHeaderByNumber(HexBlockNumberParam(501), false),
+            },
+        ];
+        let ooo_headers_json = format!(
+            r#"[{{"jsonrpc":"2.0","id":11,"result":null}},{{"jsonrpc":"2.0","id":10,"result":{{"extra":[true,false,null,-7,{{"k":0}}],"number":"0x1f4","hash":"{h1:#x}","parentHash":"{p1:#x}","stateRoot":"{sr1:#x}","timestamp":1750000500,"logsBloom":"0x{}"}}}}]"#,
+            "00".repeat(256)
+        );
+        let fast_hdrs = try_decode_header_batch_fast(ooo_headers_json.as_bytes(), &reqs)
+            .expect("out-of-order header batch hits SWAR fast path");
+        assert_eq!(fast_hdrs.len(), 2);
+        assert_eq!(
+            fast_hdrs.first().and_then(Option::as_ref).map(|h| h.number),
+            Some(500)
+        );
+        assert!(fast_hdrs.get(1).is_some_and(Option::is_none));
+
+        let addr = Address::repeat_byte(0xAA);
+        let acct_reqs = [
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 20,
+                method: "eth_getBalance",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 21,
+                method: "eth_getTransactionCount",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 22,
+                method: "eth_getCode",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+        ];
+        let acct_body = br#"[{"jsonrpc":"2.0","id":22,"result":"0x6000"},{"jsonrpc":"2.0","id":20,"result":"0x10"},{"jsonrpc":"2.0","id":21,"result":7}]"#;
+        let acct_fast = try_decode_basic_account_batch_fast(acct_body, &acct_reqs)
+            .expect("acct hits fast path")
+            .expect("acct ok")
+            .expect("non-empty acct");
+        assert_eq!(acct_fast.balance, U256::from(16u64));
+        assert_eq!(acct_fast.nonce, 7);
+
+        let raw_payload = [0x02_u8, 0xc0, 0x01, 0x02];
+        let raw_hash = keccak256(raw_payload);
+        let raw_reqs = [JsonRpcBatchEntry {
+            jsonrpc: "2.0",
+            id: 30,
+            method: "eth_getRawTransactionByHash",
+            params: JsonRpcBatchParams::SingleHash([raw_hash]),
+        }];
+        let raw_body = format!(
+            r#"[{{"jsonrpc":"2.0","id":30,"result":"0x{}"}}]"#,
+            hex::encode(raw_payload)
+        );
+        let mut raw_out = Vec::new();
+        assert!(
+            client
+                .decode_raw_tx_batch_body(&raw_reqs, &[raw_hash], raw_body.as_bytes(), &mut raw_out)
+                .expect("raw ok")
+        );
+        assert_eq!(
+            raw_out.first().map(AsRef::as_ref),
+            Some(raw_payload.as_slice())
+        );
+    }
+
+    #[test]
+    fn swar_batch_decoders_fail_closed_to_serde_and_preserve_batch_downgrade() {
+        let client =
+            NitroRpcClient::new(NitroRpcConfig::local("http://127.0.0.1:8547").expect("cfg"))
+                .expect("rpc");
+        let pin = Eip1898BlockHashParam::canonical(B256::repeat_byte(0x42));
+        let reqs = [JsonRpcBatchEntry {
+            jsonrpc: "2.0",
+            id: 10,
+            method: "eth_getBlockByNumber",
+            params: JsonRpcBatchParams::BlockHeaderByNumber(HexBlockNumberParam(500), false),
+        }];
+        let addr = Address::repeat_byte(0xAA);
+        let acct_reqs = [
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 20,
+                method: "eth_getBalance",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 21,
+                method: "eth_getTransactionCount",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: 22,
+                method: "eth_getCode",
+                params: JsonRpcBatchParams::AccountPinned(addr, &pin),
+            },
+        ];
+
+        let mut invalid_utf8 = br#"[{"id":10,"result":"X"}]"#.to_vec();
+        if let Some(slot) = invalid_utf8.get_mut(20) {
+            *slot = 0xFF;
+        }
+        for bad in [
+            br#"[{"id":10,"result":null,"bad":- 5}]"#.as_slice(),
+            br#"[{"id":10,"result":null,}]"#.as_slice(),
+            br#"[{"id":010,"result":null}]"#.as_slice(),
+            br#"[{"id":10,"result":null}] trailing"#.as_slice(),
+            br#"[{"id":10,"error":{"code":-32600,"message":"no batch"}}]"#.as_slice(),
+            invalid_utf8.as_slice(),
+        ] {
+            assert!(try_decode_header_batch_fast(bad, &reqs).is_none());
+            assert!(try_decode_basic_account_batch_fast(bad, &acct_reqs).is_none());
+        }
+
+        let item_err_body =
+            br#"[{"jsonrpc":"2.0","id":10,"error":{"code":-32600,"message":"item err"}}]"#;
+        assert!(
+            client
+                .decode_header_batch_body(&reqs, item_err_body)
+                .is_err()
+        );
+
+        let downgrade_body =
+            br#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch disabled"}}"#;
+        let downgrade_res = client
+            .decode_header_batch_body(&reqs, downgrade_body)
+            .expect("single-object downgrade returns Ok(None)");
+        assert!(downgrade_res.is_none());
+        assert!(!client.inner.batch_supported.load(Ordering::Relaxed));
     }
 }
