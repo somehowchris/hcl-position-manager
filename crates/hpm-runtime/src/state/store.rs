@@ -77,6 +77,9 @@ const CURRENT_INDEX_SCHEMA_VERSION: u16 = INDEX_SCHEMA_VERSION + 1;
 /// Length of a `(chain_id, hash)` prefix (`chain_id[8] ‖ hash[32]`).
 pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 
+/// Encoded row size limit, also the threshold for trimming spare intent slots.
+const MAX_CACHED_RUN_BYTES: usize = 1_048_576;
+
 /// Only redb writers use this slot. Keep one strictly decoded plan
 /// and its complete row bytes. Never log either the plan or its encoded form.
 #[derive(Default)]
@@ -88,6 +91,24 @@ struct DecodedRun {
     contender: Option<RunId>,
 }
 
+/// The two open states carry no payload. Store either one inline when
+/// retaining a refused write, without an allocation for a shared state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenState {
+    Active,
+    AwaitingSignatures,
+}
+
+impl OpenState {
+    const fn of(state: &RunState) -> Option<Self> {
+        match state {
+            RunState::Active => Some(Self::Active),
+            RunState::AwaitingSignatures => Some(Self::AwaitingSignatures),
+            RunState::Finished | RunState::Aborted { .. } => None,
+        }
+    }
+}
+
 /// A rejected pending write need not pin a decoded plan. Retain only what
 /// the open run requires of this executable. A missing id stays missing for
 /// every retry against the exact same row, regardless of the other fields.
@@ -95,6 +116,8 @@ struct DecodedRun {
 struct PendingCheck {
     executable: ExecutableId,
     holder: Address,
+    next_step: u16,
+    state: OpenState,
     expected: Option<PendingFields>,
 }
 
@@ -107,7 +130,10 @@ struct PendingFields {
 
 impl PendingCheck {
     fn of(executable: ExecutableId, run: &ApplyRun) -> Result<Self, StateError> {
-        check_open(run)?;
+        let state = OpenState::of(&run.state).ok_or(StateError::RunTransition {
+            run: run.run,
+            reason: RunRefusal::Ended,
+        })?;
         let sealed = run
             .artifact
             .executables
@@ -122,6 +148,8 @@ impl PendingCheck {
         Ok(Self {
             executable,
             holder: run_holder(run),
+            next_step: run.next_step,
+            state,
             expected: sealed.map(|sealed| PendingFields {
                 intent: run.intent,
                 step: sealed.step,
@@ -163,8 +191,6 @@ enum CachedRun {
     /// The original refusal keeps a partial entry from being used as a full plan.
     Refused {
         id: RunId,
-        next_step: u16,
-        state: Arc<RunState>,
         check: PendingCheck,
         reason: RecordRefusal,
     },
@@ -183,16 +209,8 @@ impl CachedRun {
                 next_step: *next_step,
                 state: Arc::clone(state),
             },
-            Self::Refused {
-                id,
-                next_step,
-                state,
-                check,
-                reason,
-            } => Self::Refused {
+            Self::Refused { id, check, reason } => Self::Refused {
                 id: *id,
-                next_step: *next_step,
-                state: Arc::clone(state),
                 check: *check,
                 reason: *reason,
             },
@@ -213,13 +231,24 @@ impl CachedRun {
         {
             return Self::Refused {
                 id: run.run,
-                next_step: run.next_step,
-                state: Arc::new(run.state),
                 check,
                 reason,
             };
         }
         Self::Open(Arc::new(run))
+    }
+
+    /// Release unusually large unused intent buffers on a cursor retry.
+    /// A real advance consumes the plan, so trimming it then would waste work.
+    fn trim_intents(&mut self) {
+        if let Self::Open(run) = self
+            && let Some(run) = Arc::get_mut(run)
+        {
+            let intents = &mut run.artifact.intent_set.intents;
+            if size_of_val(intents.spare_capacity_mut()) > MAX_CACHED_RUN_BYTES {
+                intents.shrink_to_fit();
+            }
+        }
     }
 
     fn id(&self) -> RunId {
@@ -275,12 +304,10 @@ impl CachedRun {
                 next_step,
                 state: s,
                 ..
-            }
-            | Self::Refused {
-                next_step,
-                state: s,
-                ..
             } => *next_step == step && **s == *state,
+            Self::Refused { check, .. } => {
+                check.next_step == step && Some(check.state) == OpenState::of(state)
+            }
         }
     }
 }
@@ -313,6 +340,10 @@ impl RunCache {
                 // Promote once so alternating inputs cannot thrash the cache.
                 if !cached.run.matches(access) {
                     cached.run = CachedRun::of(decode_row(bytes)?, None);
+                } else if let RunAccess::Advance(step, state) = access
+                    && cached.run.at(step, state)
+                {
+                    cached.run.trim_intents();
                 }
                 return Ok(cached.run.share());
             }
@@ -324,7 +355,7 @@ impl RunCache {
                 return decode_row(bytes).map(|run| CachedRun::of(run, None));
             }
         }
-        if !(16_384..=1_048_576).contains(&bytes.len()) {
+        if !(16_384..=MAX_CACHED_RUN_BYTES).contains(&bytes.len()) {
             *slot = None;
             return decode_row(bytes).map(|run| CachedRun::of(run, None));
         }
@@ -1805,19 +1836,7 @@ pub(super) const fn run_holder(run: &ApplyRun) -> Address {
 /// `AwaitingSignatures`, holds its holder's one open-run slot and keeps its `ActiveRun` holds.
 #[must_use]
 pub const fn is_open(state: &RunState) -> bool {
-    matches!(state, RunState::Active | RunState::AwaitingSignatures)
-}
-
-/// Refuses a run that has finished or aborted.
-const fn check_open(run: &ApplyRun) -> Result<(), StateError> {
-    if is_open(&run.state) {
-        Ok(())
-    } else {
-        Err(StateError::RunTransition {
-            run: run.run,
-            reason: RunRefusal::Ended,
-        })
-    }
+    OpenState::of(state).is_some()
 }
 
 /// A run [`StateStore::begin_run`] accepts: this version, keyed by its approval digest, open,
@@ -2744,6 +2763,48 @@ fn resplit_child(
         state,
         ..parent.clone()
     })
+}
+
+#[test]
+fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
+    use hpm_execution_ir::model::{Intent, IntentIndex, IntentKind, IntentStatus};
+
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(20)));
+    // Just beyond a power of two, serde grows this vector to 8,192 slots.
+    run.artifact.intent_set.intents = (0..4_097)
+        .map(|index| Intent {
+            index: IntentIndex(index),
+            kind: IntentKind::StateOnly(StateOp::Forget {
+                resource: format!("position.p{index}").parse().expect("resource"),
+            }),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        })
+        .collect();
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("retry");
+    let cached = store
+        .run_cache
+        .0
+        .lock()
+        .as_ref()
+        .expect("cached")
+        .run
+        .share()
+        .open()
+        .expect("open run");
+    assert_eq!(*cached, run);
+    assert!(cached.artifact.intent_set.intents.capacity() < 8_192);
+    drop(cached);
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("advance");
+    store.verify_invariants().expect("valid store");
 }
 
 #[test]
