@@ -111,7 +111,6 @@ impl PendingCheck {
     }
 }
 
-#[derive(Clone)]
 enum CachedRun {
     Open(Arc<ApplyRun>),
     Ended {
@@ -127,6 +126,26 @@ enum CachedRun {
 }
 
 impl CachedRun {
+    fn share(&self) -> Self {
+        match self {
+            Self::Open(run) => Self::Open(Arc::clone(run)),
+            Self::Ended {
+                id,
+                next_step,
+                state,
+            } => Self::Ended {
+                id: *id,
+                next_step: *next_step,
+                state: Arc::clone(state),
+            },
+            Self::Refused { id, check, reason } => Self::Refused {
+                id: *id,
+                check: *check,
+                reason: *reason,
+            },
+        }
+    }
+
     fn of(run: ApplyRun, pending: Option<&PendingCheck>) -> Self {
         if !is_open(&run.state) {
             return Self::Ended {
@@ -214,7 +233,7 @@ impl RunCache {
                 if !cached.run.matches(pending) {
                     cached.run = CachedRun::of(decode_row(bytes)?, None);
                 }
-                return Ok(cached.run.clone());
+                return Ok(cached.run.share());
             }
             // A terminal retry may repeat, but drop its plan on the first
             // different row. Only an open run gets a second chance.
@@ -239,7 +258,7 @@ impl RunCache {
         }
         *slot = Some(DecodedRun {
             bytes: encoded,
-            run: run.clone(),
+            run: run.share(),
             contender: None,
         });
         Ok(run)
