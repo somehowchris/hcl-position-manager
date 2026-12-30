@@ -728,6 +728,15 @@ fn cancel_bidirectional_bridges(
     let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
 
     for (fwd_nodes, rev_nodes) in matched_groups {
+        // If the smaller transfers would leave no positive residual floor
+        // on the larger ones, no pair can start a cancellation (in either order).
+        if fwd_nodes.len() > 1
+            && rev_nodes.len() > 1
+            && (all_residuals_blocked(arena, &fwd_nodes, &rev_nodes)
+                || all_residuals_blocked(arena, &rev_nodes, &fwd_nodes))
+        {
+            continue;
+        }
         cancel_bidirectional_group(
             arena,
             &fwd_nodes,
@@ -741,6 +750,30 @@ fn cancel_bidirectional_bridges(
     }
     clear_boundaries_batch(arena, &mut cleared_boundaries);
     Ok(())
+}
+
+/// A larger leg L cannot be partially cancelled by S when
+/// `L.min_dest_amount <= S.amount < L.amount`. Its residual would be no
+/// larger than L's fixed fee, which `bridge_residual_floor` refuses.
+/// Strictly separate the amounts so equal, fully cancellable legs never
+/// use this shortcut. Any unknown amount goes through the normal checks.
+fn all_residuals_blocked(arena: &FlowDagArena, larger: &[GraphIdx], smaller: &[GraphIdx]) -> bool {
+    let mut min_amount = u128::MAX;
+    let mut max_floor = 0;
+    for &idx in larger {
+        let Some(info) = extract_bridge_info(arena, idx) else {
+            return false;
+        };
+        min_amount = min_amount.min(info.amount);
+        max_floor = max_floor.max(info.min_dest_amount);
+        if max_floor >= min_amount {
+            return false;
+        }
+    }
+    smaller.iter().all(|&idx| {
+        extract_bridge_info(arena, idx)
+            .is_some_and(|leg| leg.amount >= max_floor && leg.amount < min_amount)
+    })
 }
 
 /// Amortized per-forward-bridge reachability cache over static `out_adj`/`in_adj` during Pass
@@ -5356,6 +5389,58 @@ mod tests {
             opt_arena, ref_arena,
             "{label}: final arena vertex & edge state must match reference verbatim"
         );
+    }
+
+    #[test]
+    fn bidirectional_residual_floor_extremes_match_pairwise_proofs() {
+        let eth = AssetId::erc20(Chain::EthereumMainnet, test_token(1));
+        let base = AssetId::erc20(Chain::Base, test_token(2));
+        let owner = test_token(3);
+        let cfg = FlowPlannerConfig::new(base);
+        for (input, output) in [(eth, base), (base, eth)] {
+            // 990 leaves exactly the fee. 989 permits a positive residual,
+            // and 1000 can cancel an entire leg even with a nonzero fee.
+            for last in [990, 989, 999, 1000] {
+                let mut arena = FlowDagArena::new();
+                let mut larger = Vec::new();
+                let mut smaller = Vec::new();
+                for (from, to, amount, floor) in [
+                    (input, output, 1001, 987),
+                    (input, output, 1000, 990),
+                    (output, input, 992, 980),
+                    (output, input, last, 980),
+                ] {
+                    let idx = arena
+                        .push_vertex(make_test_bridge_vertex(
+                            format!("bridge_{}", arena.node_count()),
+                            None,
+                            owner,
+                            "vault",
+                            owner,
+                            owner,
+                            from.chain,
+                            to.chain,
+                            from,
+                            to,
+                            amount,
+                            floor,
+                            AmountResolution::Resolved,
+                            IntermediateYieldRequirement::None,
+                        ))
+                        .expect("bridge");
+                    if from == input {
+                        larger.push(idx);
+                    } else {
+                        smaller.push(idx);
+                    }
+                }
+                assert_eq!(
+                    all_residuals_blocked(&arena, &larger, &smaller),
+                    (990..1000).contains(&last)
+                );
+                assert_pass5_matches_reference("fixed residual fee", &arena, &cfg);
+            }
+        }
     }
 
     #[test]
