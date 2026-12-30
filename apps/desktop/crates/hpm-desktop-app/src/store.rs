@@ -201,6 +201,19 @@ enum FleetRowSource {
     },
 }
 
+/// Borrow the same row fields for thaw comparisons and AccessKit publication.
+/// Hidden precision and masked amounts must not trigger duplicate announcements.
+#[derive(PartialEq, Eq)]
+struct FleetA11yRow<'a> {
+    id: &'a str,
+    label: &'a str,
+    chain: &'a str,
+    protocol: &'a str,
+    realizable: &'a str,
+    exit_gap_bps: u32,
+    attention_reason: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct A11ySyncKey {
     route: Route,
@@ -3631,7 +3644,9 @@ impl HpmDesktopApp {
                 if delta < 0 {
                     self.fleet_window_start =
                         self.fleet_table_window(total).start.saturating_sub(step);
-                } else {
+                } else if self.fleet_window_start < max_start {
+                    // Selection or thaw can already show a partial final page.
+                    // A forward step must never backfill it with earlier rows.
                     self.fleet_window_start =
                         self.fleet_window_start.saturating_add(step).min(max_start);
                 }
@@ -4258,6 +4273,24 @@ impl HpmDesktopApp {
         start..start.saturating_add(DEFAULT_FLEET_WINDOW_ROWS).min(len)
     }
 
+    fn fleet_a11y_rows<'a>(
+        &self,
+        rows: &'a [FleetRowView],
+    ) -> impl Iterator<Item = FleetA11yRow<'a>> {
+        rows.get(self.fleet_table_window(rows.len()))
+            .unwrap_or(&[])
+            .iter()
+            .map(|row| FleetA11yRow {
+                id: &row.id,
+                label: &row.label,
+                chain: &row.chain,
+                protocol: &row.protocol,
+                realizable: &row.ice_realizable.display,
+                exit_gap_bps: row.exit_gap_bps,
+                attention_reason: row.attention_reason.as_deref(),
+            })
+    }
+
     fn set_fleet_still_water(&mut self, frozen: bool) -> Task<DesktopMessage> {
         if self.fleet_awaiting_snapshot() {
             return Task::none();
@@ -4273,8 +4306,11 @@ impl HpmDesktopApp {
             // itself has no node. Keep all other sync checks, including focus.
             let live = &self.snapshot.fleet.rows;
             let retained = self.visible_fleet_rows();
-            let window = self.fleet_table_window(live.len());
-            if retained.len() != live.len() || retained.get(window.clone()) != live.get(window) {
+            if retained.len() != live.len()
+                || !self
+                    .fleet_a11y_rows(retained)
+                    .eq(self.fleet_a11y_rows(live))
+            {
                 self.last_a11y_sync_key = None;
             } else if let Some(key) = &mut self.last_a11y_sync_key {
                 key.fleet_still_water_frozen = frozen;
@@ -5520,20 +5556,16 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                let window = self.fleet_table_window(rows.len());
-                for (offset, r) in rows.get(window).unwrap_or(&[]).iter().enumerate() {
-                    let slug = sanitize_id_segment(&r.id);
+                for (offset, r) in self.fleet_a11y_rows(rows).enumerate() {
+                    let slug = sanitize_id_segment(r.id);
                     b.push(
                         tbl,
                         A11yNodeSpec {
                             identifier: format!("hpm.fleet.row.{slug}"),
                             role: "row",
                             label: format!("{} ({} · {})", r.label, r.chain, r.protocol),
-                            value: Some(format!(
-                                "{} · {} bps",
-                                r.ice_realizable.display, r.exit_gap_bps
-                            )),
-                            description: r.attention_reason.clone(),
+                            value: Some(format!("{} · {} bps", r.realizable, r.exit_gap_bps)),
+                            description: r.attention_reason.map(str::to_owned),
                             bounds: A11yRect::new(
                                 main_x,
                                 main_y
@@ -5543,7 +5575,7 @@ impl HpmDesktopApp {
                                 32.0,
                             ),
                             enabled: true,
-                            focused: self.fleet_selected_row_id.as_deref() == Some(r.id.as_str()),
+                            focused: self.fleet_selected_row_id.as_deref() == Some(r.id),
                             interactive: true,
                             contrast: None,
                             live: LiveRegion::Off,
@@ -6956,6 +6988,12 @@ mod fleet_freeze_tests {
             assert!(accessible_value(&app, "hpm.fleet.row.row100").is_none());
             assert!(accessible_value(&app, "hpm.fleet.row.row20").is_some());
             assert!(accessible_value(&app, "hpm.fleet.row.row19").is_none());
+            let rev = app.accesskit_bridge.revision();
+            for step in [20, isize::MAX] {
+                let _ = app.update(DesktopMessage::A11yWindowStep(step));
+                assert_eq!(app.fleet_table_window(21), 20..21);
+                assert_eq!(app.accesskit_bridge.revision(), rev);
+            }
             let _ = app.update(DesktopMessage::FleetWindowStep(-20));
             assert_eq!(app.fleet_window_start, 0);
             assert!(accessible_value(&app, "hpm.fleet.row.row0").is_some());
@@ -6965,7 +7003,47 @@ mod fleet_freeze_tests {
     }
 
     #[test]
-    fn reuse_the_published_window_only_for_offscreen_changes() {
+    fn thaw_and_refreeze_skip_only_unannounced_amount_changes() {
+        for frozen in [false, true] {
+            for masked in [false, true] {
+                let mut app = live();
+                if masked {
+                    let _ = app.update(DesktopMessage::TogglePrivacy);
+                }
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+                let mut next = snapshot("Original", 30);
+                let row = next.fleet_rows.first_mut().expect("position");
+                row.ice_realizable_raw += if masked { 1_000_000 } else { 1 };
+                let raw = row.ice_realizable_raw;
+                complete(&mut app, 2, Some([1; 20]), next);
+                let rev = app.accesskit_bridge.revision();
+                let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+                assert_eq!(
+                    app.visible_fleet_rows()
+                        .first()
+                        .expect("live row")
+                        .realizable_raw,
+                    raw
+                );
+                assert_eq!(app.accesskit_bridge.revision(), rev);
+                assert_projection(&app);
+
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+                complete(&mut app, 3, Some([1; 20]), snapshot("Original", 310));
+                let rev = app.accesskit_bridge.revision();
+                let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+                assert_eq!(app.accesskit_bridge.revision(), rev + 1);
+                assert!(
+                    accessible_value(&app, "hpm.fleet.row.position")
+                        .expect("visible gap")
+                        .ends_with("310 bps")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reuse_the_published_window_for_offscreen_changes() {
         for frozen in [false, true] {
             let mut app = live();
             complete(&mut app, 2, Some([1; 20]), numbered_snapshot(21));
