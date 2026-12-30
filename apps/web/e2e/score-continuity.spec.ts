@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { installCatalogFixture, installFixtureRoutes } from "./fixtures/scenarios";
+import { buildReviewLatestFixture, installCatalogFixture, installFixtureRoutes } from "./fixtures/scenarios";
 
 const PLAN_ID = `0x${"a".repeat(64)}`;
 const EXECUTION_ID = `0x${"b".repeat(64)}`;
@@ -124,6 +124,79 @@ test("a blocked simulation identifies its exact review and a superseded request 
   await expect(sourceEditor(page)).toContainText("# revise before retrying");
   await expect(review).toHaveCount(0);
   await expect(page.getByTestId("revm-trace-waterfall")).toHaveCount(0);
+});
+
+async function simulateAndWaitForReviewRoute(page: Page, kind: "hazard" | "clean") {
+  // Keep the fixture stream from reconnecting and invalidating the catalog or review.
+  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
+  await installCatalogFixture(page);
+  const latest = buildReviewLatestFixture(kind);
+  const simulation = latest.simulation as {
+    plan_id: string;
+    execution_id: string;
+    report: { risk_alerts: { step_id: string }[] };
+  };
+  if (kind === "hazard") simulation.report.risk_alerts[0]!.step_id = "restored_step";
+  await page.route("**/api/hpm/v1/simulate", route =>
+    route.fulfill({ json: { ...simulation, passed: latest.passed } }),
+  );
+  await page.route("**/api/hpm/v1/review/latest", route => route.fulfill({ json: latest }));
+  await openScore(page);
+  await replaceSource(page, DRAFT);
+
+  const calls: string[] = [];
+  const routes: string[] = [];
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/api/hpm/")) calls.push(`${request.method()} ${pathname}`);
+  });
+  page.on("requestfinished", request => {
+    // A partial App Router prefetch still needs a round trip on click.
+    const headers = request.headers();
+    if (headers.rsc !== "1" || headers["next-router-prefetch"]) return;
+    const url = new URL(request.url());
+    url.searchParams.delete("_rsc");
+    if (url.search && (url.pathname === "/" || url.pathname === "/score")) {
+      routes.push(url.pathname + url.search);
+    }
+  });
+
+  await page.getByTestId("score-simulate-btn").click();
+  const review = page.getByTestId("score-open-review-link");
+  const target = `/?plan=${simulation.plan_id}&execution=${simulation.execution_id}`;
+  await expect(review).toHaveAttribute("href", target);
+  await expect.poll(() => routes).toEqual([target]);
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate"]);
+  return { review, target, latest, routes, calls };
+}
+
+test("a blocked simulation prefetches the exact review and correction routes without extra API calls", async ({ page }) => {
+  const { review, target, routes, calls } = await simulateAndWaitForReviewRoute(page, "hazard");
+  await review.click();
+  await expect(page).toHaveURL(target);
+  const correction = page.getByTestId("hazard-open-step-link");
+  const step = "/score?step=restored_step";
+  await expect(correction).toHaveAttribute("href", step);
+  await expect(page.getByTestId("rail-open-step-link")).toHaveAttribute("href", step);
+  await expect(page.getByTestId("mobile-sign-bar").locator("a")).toHaveAttribute("href", step);
+  await correction.scrollIntoViewIfNeeded();
+  await expect.poll(() => routes).toEqual([target, step]);
+  await correction.click();
+  await expect(page).toHaveURL(step);
+  await expect(sourceEditor(page).locator(".cm-focus-target")).toHaveText('action "restored_step" {');
+  expect(routes).toEqual([target, step]);
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate", "GET /api/hpm/v1/review/latest"]);
+});
+
+test("a prefetched review honors certificate expiry between simulation and navigation", async ({ page }) => {
+  const { review, latest, calls } = await simulateAndWaitForReviewRoute(page, "clean");
+  const { certificate } = latest.simulation as { certificate: { expires_at_unix_secs: number } };
+  latest.server_unix_secs = certificate.expires_at_unix_secs;
+  await review.click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
+  expect(calls).toEqual(["POST /api/hpm/v1/simulate", "GET /api/hpm/v1/review/latest"]);
 });
 
 test("result tabs support arrow navigation with one tab stop", async ({ page }) => {
