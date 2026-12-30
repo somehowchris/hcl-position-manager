@@ -981,7 +981,10 @@ export interface HistoryQuery {
   readonly costBasisMethod: CostBasisMethod;
 }
 
-export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiResult<HistoryResponse>> {
+export async function analyzeWalletHistory(
+  params: HistoryQuery,
+  signal?: AbortSignal,
+): Promise<ApiResult<HistoryResponse>> {
   const fromUnix = historyDateUnix(params.fromDate, "start");
   const toUnix = historyDateUnix(params.toDate, "end");
   if (fromUnix === null || toUnix === null || fromUnix > toUnix) {
@@ -1000,6 +1003,7 @@ export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiRes
   try {
     const res = await fetch("/api/hpm/v1/analyze", {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         address: params.address,

@@ -255,3 +255,47 @@ test("Populated History keeps responsive plot axes and working checkpoint detail
   await expect.poll(async () => await page.evaluate(() => document.documentElement.scrollWidth))
     .toBe(320);
 });
+
+test("Leaving History cancels only the pending analysis and allows a new one on return", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = (...args) => {
+      if (args[0] === "/api/hpm/v1/analyze") {
+        args[1]?.signal?.addEventListener("abort", () => performance.mark("history-abort"), { once: true });
+      }
+      return original(...args);
+    };
+  });
+  await openHistory(page);
+  await runAnalysis(page);
+
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(ANALYZE, async (route) => {
+    await held;
+    await route.fulfill({ json: buildHistoricalAnalyzeFixture(route.request().postDataJSON()) });
+  }, { times: 1 });
+
+  try {
+    await page.getByTestId("history-edit-query-btn").click();
+    const started = page.waitForRequest(ANALYZE);
+    await page.getByTestId("history-run-btn").click();
+    await started;
+    await expect(page.getByTestId("history-export-json")).toBeDisabled();
+    const aborts = () => page.evaluate(() => performance.getEntriesByName("history-abort").length);
+    expect(await aborts()).toBe(0);
+    const nav = page.locator('nav[aria-label="Primary workstation views"]');
+    await nav.locator('a[href="/positions"]').first().click();
+    await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+    await expect.poll(aborts).toBe(1);
+    await nav.locator('a[href="/analytics/history"]').first().click();
+    await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+    await fillHistoryFixtureDates(page);
+    await runAnalysis(page);
+    await expect(page.getByTestId("history-export-json")).toBeEnabled();
+    expect(await aborts()).toBe(1);
+  } finally {
+    release();
+  }
+});
