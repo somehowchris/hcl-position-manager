@@ -980,6 +980,7 @@ async fn fetch_oracle_quotes(
         // A proxy can accept the probe and reject later arrays. Preserve
         // already running work and leave unstarted requests to the shared
         // single-call fallback. A lone tail call cannot test array support.
+        let window = &hpm_rpc::client::PinnedBatchWindow::default();
         let rejected = &std::sync::atomic::AtomicBool::new(false);
         let groups = run_bounded_indexed(
             HISTORY_RPC_CONCURRENCY,
@@ -995,7 +996,10 @@ async fn fetch_oracle_quotes(
                     return prices(client.multicall3_pinned(header, calls).await)
                         .map(|slot| Some(vec![slot]));
                 }
-                let Some(batch) = client.try_multicall3_pinned_batch(chunk, calls).await else {
+                let Some(batch) = client
+                    .try_multicall3_pinned_batch_in(chunk, calls, Some(window))
+                    .await
+                else {
                     rejected.store(true, Ordering::Relaxed);
                     return Ok(None);
                 };
