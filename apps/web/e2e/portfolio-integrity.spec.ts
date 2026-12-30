@@ -157,6 +157,64 @@ test("Fleet shares coincident circles without losing pixels or individual positi
   await expect(grid.getByRole("row", { selected: true })).toHaveAttribute("aria-rowindex", "4097");
 });
 
+test.describe("Fleet at standard pixel density", () => {
+  test.use({ deviceScaleFactor: 1 });
+
+  test("coincident circles share the fill and keep every thin outline", async ({ page }) => {
+    await installFixtureRoutes(page);
+    await page.addInitScript(() => {
+      const proto = CanvasRenderingContext2D.prototype;
+      const begin = proto.beginPath;
+      const arc = proto.arc;
+      let circles = 0;
+      proto.beginPath = function () {
+        if (this.canvas.classList.contains("fleet-gap-canvas")) {
+          this.canvas.dataset.previousPath = String(circles);
+          circles = 0;
+        }
+        begin.call(this);
+      };
+      proto.arc = function (...args) {
+        if (this.canvas.classList.contains("fleet-gap-canvas")) {
+          this.canvas.dataset.circles = String(++circles);
+        }
+        arc.apply(this, args);
+      };
+    });
+    await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+      json: {
+        base_currency: "USDC",
+        positions: Array.from({ length: 4096 }, (_, i) => ({
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: String((1000 + i % 64) * 10000),
+            swap_realizable_base: String((1000 + i % 64) * 9997),
+            inefficiency_gap_bps: 3,
+          },
+        })),
+      },
+    }));
+    await openPortfolio(page, "/fleet");
+    const chart = page.locator("canvas.fleet-gap-canvas");
+    await expect(chart).toHaveAttribute("data-circles", "4096");
+    expect(await chart.getAttribute("data-previous-path")).toBe("64");
+    // The entire plot is one nominal band. The last path contains all original
+    // circles, so refilling and stroking it reproduces an unoptimized draw.
+    const same = await chart.evaluate((canvas: HTMLCanvasElement) => {
+      const ctx = canvas.getContext("2d")!;
+      const actual = canvas.toDataURL();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fill();
+      ctx.stroke();
+      return canvas.toDataURL() === actual;
+    });
+    expect(same).toBe(true);
+  });
+});
+
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await openPortfolio(page, "/fleet");

@@ -587,18 +587,36 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
         const tau = Math.PI * 2;
         // Each band is filled and stroked as a single path. Coincident circles
         // trace the same contour, but submitting thousands of copies can stall
-        // the rasterizer. Thin strokes and tiny paths can blend differently.
-        // Preserve those paths and keep all rows for selection and hit testing.
-        const seen = len >= 2048 && ctx.getTransform().a >= 2 ? new Set<string>() : null;
+        // the rasterizer. Keep the first 32 contours to avoid tiny paths.
+        // Keep all rows for selection and hit testing.
+        const scale = ctx.getTransform().a;
+        const thin = scale >= 1 && scale <= 1.25;
+        const seen = len >= 2048 && (thin || scale >= 2) ? new Set<string>() : null;
+        let skipped = false;
         for (let i = 0; i < len; i += 1) {
           const { cx, cy } = bucket[i]!;
           if (seen) {
             const key = `${cx}:${cy}`;
-            if (i >= 32 && seen.has(key)) continue;
+            if (i >= 32 && seen.has(key)) {
+              skipped = true;
+              continue;
+            }
             if (seen.size < 32_768) seen.add(key);
           }
           ctx.moveTo(cx + 3, cy);
           ctx.arc(cx, cy, 3, 0, tau);
+        }
+        // Repeated subpixel strokes blend at the edges. Only the nonzero
+        // fill can share contours, so trace every original outline in order.
+        if (thin && skipped) {
+          ctx.fill();
+          ctx.beginPath();
+          for (const { cx, cy } of bucket) {
+            ctx.moveTo(cx + 3, cy);
+            ctx.arc(cx, cy, 3, 0, tau);
+          }
+          ctx.stroke();
+          continue;
         }
       }
       ctx.fill();
