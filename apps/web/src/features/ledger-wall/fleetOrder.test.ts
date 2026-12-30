@@ -94,3 +94,35 @@ test("Fleet matches stable filter-then-sort across growth, replacement, ties and
     }
   }
 });
+
+test("Fleet narrows plain text in display order, restoring rows on expansion and command changes", () => {
+  const indexed = entries(["ETH", "wETH", "wBTC", "wETH", "wET", "USDC"]);
+  const select = createFleetOrder(indexed, "exitBase", "desc", null);
+  let reads = 0;
+  function search(text: string) {
+    reads = 0;
+    return select((entry) => {
+      reads++;
+      return entry.hay.includes(text);
+    }, text);
+  }
+  const full = search("");
+  const ids = (rows: typeof full) => rows.map((row) => row.positionId);
+  const prefix = search("w");
+  assert.deepEqual(ids(prefix), ["2", "1", "3", "4"]);
+  const two = search("we");
+  assert.equal(reads, 4);
+  assert.deepEqual(ids(two), ["1", "3", "4"]);
+  assert.equal(search("wet"), two);
+  assert.equal(reads, 3);
+  assert.deepEqual(ids(search("weth")), ["1", "3"]);
+  assert.deepEqual(ids(search("weths")), []);
+  assert.deepEqual(ids(search("wethst")), []);
+  assert.equal(reads, 0);
+  assert.deepEqual(ids(search("wet")), ["1", "3", "4"]);
+  assert.equal(reads, 6);
+  assert.deepEqual(ids(prefix), ["2", "1", "3", "4"]);
+  assert.deepEqual(ids(search("protocol")), []);
+  assert.deepEqual(select((entry) => entry.protocolLower === "aave_v3"), full);
+  assert.deepEqual(ids(search("weth")), ["1", "3"]);
+});

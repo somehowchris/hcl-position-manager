@@ -342,8 +342,12 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           (protocolFilter === "all" || entry.row.protocol === protocolFilter) &&
           (riskFilter === "all" || entry.row.riskBand === riskFilter) &&
           (parsedSearch.length === 0 || matchesIndexedRow(entry, parsedSearch)),
+        chainFilter === "all" && protocolFilter === "all" && riskFilter === "all" &&
+          parsedSearch.every((matcher) => matcher.kind === "text")
+          ? search.trim().toLowerCase()
+          : "",
       ),
-    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch],
+    [selectRows, chainFilter, protocolFilter, riskFilter, parsedSearch, search],
   );
 
   const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(
