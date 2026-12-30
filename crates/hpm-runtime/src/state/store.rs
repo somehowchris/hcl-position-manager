@@ -2512,9 +2512,9 @@ fn independent_resplit<'a, 'b>(
     (target.name == *policy).then_some((target, from))
 }
 
-/// When the first scan finds no possible parent for any desired policy,
-/// a retry needs no more scans. Validate the remaining edits first, since
-/// even an empty selection must report errors and aliases can still match.
+/// If the first scan rules out parents for every desired policy, skip
+/// validated independent edits up to the first alias or refusal. An alias
+/// can select a current version and create new parents for later edits.
 fn resplit_batches(
     txn: &WriteTransaction,
     scope: &OpScope<'_>,
@@ -2522,9 +2522,21 @@ fn resplit_batches(
     policies: &BTreeMap<String, CompiledPolicy>,
     width: usize,
 ) -> Result<(), StateError> {
-    let mut no_parents = group.len() > width;
-    for chunk in group.chunks(width) {
+    let mut no_parents = false;
+    for (index, mut chunk) in group.chunks(width).enumerate() {
+        if no_parents {
+            while let Some((op, rest)) = chunk.split_first()
+                && independent_resplit(op, policies).is_some()
+            {
+                chunk = rest;
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+        }
+        no_parents = index == 0 && group.len() > width;
         if !try_resplit_batch(txn, scope, chunk, policies, &mut no_parents)? {
+            no_parents = false;
             // An alias or refusal must run in order, but need not force
             // every other edit to scan and retain its parents individually.
             // Run aliases alone and plan each side against its current rows.
@@ -2541,15 +2553,7 @@ fn resplit_batches(
                     apply_op(txn, scope, op, policies)?;
                 }
             }
-        } else if no_parents
-            && group
-                .iter()
-                .skip(width)
-                .all(|op| independent_resplit(op, policies).is_some())
-        {
-            break;
         }
-        no_parents = false;
     }
     Ok(())
 }

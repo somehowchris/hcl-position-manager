@@ -2613,6 +2613,32 @@ fn state_store_resplit_retry_checks_edits_after_the_first_window() {
     store.verify_invariants().expect("conservation");
 }
 
+#[test]
+fn state_store_resplit_empty_retry_stops_skipping_at_a_late_alias() {
+    let (fixture, run) = single_log_fixture(3);
+    let mut desired = compound_v2();
+    let mut edits = vec![resplit_op(); 767];
+    fixture
+        .open()
+        .apply_state_ops(run, &[resplit_op()], &desired)
+        .expect("all active parents now have version 2");
+
+    // Two whole windows and most of a third have no work. The alias
+    // produces version 3 in the last slot, so the next window must read it.
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let tail = [edit_policy("alias", 2, 3), edit_policy("compound", 3, 2)];
+    edits.extend_from_slice(&tail);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &tail, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &edits, &desired)
+        .expect("alias and later re-split");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();
