@@ -1399,6 +1399,15 @@ pub(crate) struct FactoryResumeState {
     pub(crate) cursor: Option<(u64, u64)>,
 }
 
+/// Factory floors and the creations still above their own floor, from one read transaction.
+#[derive(Debug, Default)]
+pub(crate) struct FactoryWatermarkScan {
+    pub(crate) watermarks: HashMap<Address, u64>,
+    pub(crate) creations: Vec<PersistedFactoryCreation>,
+    /// Preserve the unfiltered query hint. It determines whether a `UniV4` lookup checks every key.
+    pub(crate) scanned_rows: usize,
+}
+
 /// Durable `rkyv` record of a factory pool-creation log observed during incremental
 /// `DeltaSyncEngine` sync (automatically pruned on reorg rollback).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -4791,7 +4800,7 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        read_factory_creations_from_block(&read_txn, cid, 0)
+        read_factory_creations_from_block(&read_txn, cid, 0, |_| true)
     }
 
     /// Loads persisted factory pool-creation events for `chain` strictly after `after_block`
@@ -4812,19 +4821,18 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        read_factory_creations_from_block(&read_txn, cid, start_block)
+        read_factory_creations_from_block(&read_txn, cid, start_block, |_| true)
     }
 
-    /// Reads current watermarks for `factories` and all factory creation events strictly above
-    /// their minimum watermark (`block_number > min_watermark`) inside a single `redb` read
-    /// transaction.
-    pub(crate) fn load_watermarks_and_creations_after_min(
+    /// Validates the entire range above the minimum watermark, retaining only creations
+    /// for requested factories above their respective watermarks.
+    pub(crate) fn load_factory_watermark_scan(
         &self,
         chain: Chain,
         factories: &[Address],
-    ) -> Result<(HashMap<Address, u64>, Vec<PersistedFactoryCreation>), IndexerError> {
+    ) -> Result<FactoryWatermarkScan, IndexerError> {
         if factories.is_empty() {
-            return Ok((HashMap::new(), Vec::new()));
+            return Ok(FactoryWatermarkScan::default());
         }
         let cid = chain.chain_id().0;
         let read_txn = self.meta_db.begin_read().map_err(|e| {
@@ -4845,11 +4853,23 @@ impl IndexerStore {
             min_watermark = min_watermark.min(wm);
             watermarks.insert(factory, wm);
         }
+        let mut scanned_rows = 0_usize;
         let creations = match min_watermark.checked_add(1) {
-            Some(start_block) => read_factory_creations_from_block(&read_txn, cid, start_block)?,
+            Some(start_block) => {
+                read_factory_creations_from_block(&read_txn, cid, start_block, |row| {
+                    scanned_rows = scanned_rows.saturating_add(1);
+                    watermarks
+                        .get(&Address::new(row.factory.0))
+                        .is_some_and(|&floor| row.block_number.to_native() > floor)
+                })?
+            }
             None => Vec::new(),
         };
-        Ok((watermarks, creations))
+        Ok(FactoryWatermarkScan {
+            watermarks,
+            creations,
+            scanned_rows,
+        })
     }
 
     /// Purges cached block headers, `ts_to_block` entries, historical wallet checkpoints, factory
@@ -6308,6 +6328,7 @@ fn read_factory_creations_from_block(
     read_txn: &redb::ReadTransaction,
     cid: u64,
     start_block: u64,
+    mut keep: impl FnMut(&ArchivedPersistedFactoryCreation) -> bool,
 ) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
     let table = read_txn
         .open_table(FACTORY_CREATION_EVENTS_TABLE)
@@ -6324,11 +6345,17 @@ fn read_factory_creations_from_block(
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}"))))?;
         aligned.clear();
         aligned.extend_from_slice(v.value());
-        let creation = rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
-            .map_err(|e| {
-                IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")))
-            })?;
-        out.push(creation);
+        let decode_error =
+            |e| IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")));
+        let archived =
+            rkyv::access::<ArchivedPersistedFactoryCreation, RkyvError>(aligned.as_slice())
+                .map_err(decode_error)?;
+        if keep(archived) {
+            out.push(
+                rkyv::deserialize::<PersistedFactoryCreation, RkyvError>(archived)
+                    .map_err(decode_error)?,
+            );
+        }
     }
     Ok(out)
 }
@@ -7605,6 +7632,29 @@ mod cursor_tests {
         }
     }
 
+    fn make_creation(
+        block_number: u64,
+        log_index: u64,
+        factory: Address,
+    ) -> super::PersistedFactoryCreation {
+        super::PersistedFactoryCreation {
+            block_number,
+            log_index,
+            block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
+            factory: super::AddressBytes::from(factory),
+            pool_kind: super::PoolKindTag::UniV2,
+            pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
+            pool_id: None,
+            tokens: vec![
+                super::AddressBytes::from(Address::repeat_byte(0x01)),
+                super::AddressBytes::from(Address::repeat_byte(0x02)),
+            ],
+            fee_param: Some(3_000),
+            tick_spacing: None,
+            hooks: None,
+        }
+    }
+
     #[test]
     fn advance_factory_watermarks_batch_and_range_creations_after_block() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -7625,23 +7675,6 @@ mod cursor_tests {
         assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), Some(105));
         assert_eq!(store.get_factory_watermark(chain, f3).unwrap(), Some(110));
 
-        let make_creation =
-            |block_number: u64, log_index: u64, factory: Address| super::PersistedFactoryCreation {
-                block_number,
-                log_index,
-                block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
-                factory: super::AddressBytes::from(factory),
-                pool_kind: super::PoolKindTag::UniV2,
-                pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
-                pool_id: None,
-                tokens: vec![
-                    super::AddressBytes::from(Address::repeat_byte(0x01)),
-                    super::AddressBytes::from(Address::repeat_byte(0x02)),
-                ],
-                fee_param: Some(3_000),
-                tick_spacing: None,
-                hooks: None,
-            };
         store
             .record_factory_creations(
                 chain,
@@ -7665,13 +7698,81 @@ mod cursor_tests {
             .unwrap();
         assert_eq!(after_max.len(), 0);
 
-        let (wms, pending) = store
-            .load_watermarks_and_creations_after_min(chain, &[f2, f3])
+        let scan = store.load_factory_watermark_scan(chain, &[f2, f3]).unwrap();
+        assert_eq!(scan.watermarks.get(&f2), Some(&105));
+        assert_eq!(scan.watermarks.get(&f3), Some(&110));
+        assert_eq!(scan.scanned_rows, 1);
+        assert!(
+            scan.creations.is_empty(),
+            "the event at f3's floor is covered"
+        );
+
+        // Duplicate watches, a missing floor, and an unwatched factory in the scanned range.
+        let missing = Address::repeat_byte(0xA4);
+        let watches = [f1, f2, missing, f1];
+        let newer = [make_creation(110, 4, f2), make_creation(110, 5, missing)];
+        store.record_factory_creations(chain, &newer).unwrap();
+        let scan = store.load_factory_watermark_scan(chain, &watches).unwrap();
+        assert_eq!(scan.watermarks.get(&missing), Some(&0));
+        assert_eq!(scan.scanned_rows, 6);
+        assert_eq!(scan.creations, newer);
+
+        store
+            .invalidate_history_caches_from_block(chain, 110)
             .unwrap();
-        assert_eq!(wms.get(&f2), Some(&105));
-        assert_eq!(wms.get(&f3), Some(&110));
-        let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
-        assert_eq!(pending_blocks, vec![110]);
+        let rewound = store.load_factory_watermark_scan(chain, &watches).unwrap();
+        assert_eq!(rewound.scanned_rows, 3);
+        assert!(rewound.creations.is_empty(), "reorg removed both new logs");
+        assert_eq!(scan.creations, newer, "prior batches own their events");
+    }
+
+    #[test]
+    fn watermark_scan_uses_archived_heights_and_validates_filtered_rows_in_order() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let ahead = Address::repeat_byte(1);
+        let behind = Address::repeat_byte(2);
+        store.set_factory_watermark(chain, ahead, 10).unwrap();
+        let insert = |height, bytes: &[u8]| {
+            let tx = store.meta_db.begin_write().unwrap();
+            tx.open_table(super::FACTORY_CREATION_EVENTS_TABLE)
+                .unwrap()
+                .insert((chain.chain_id().0, height, 0), bytes)
+                .unwrap();
+            tx.commit().unwrap();
+        };
+        let pending = make_creation(11, 0, ahead);
+        let covered = make_creation(10, 0, ahead);
+        let encoded = rkyv::to_bytes::<super::RkyvError>(&covered).unwrap();
+        // The range uses the key, but the original pending check used the decoded value.
+        insert(9, &rkyv::to_bytes::<super::RkyvError>(&pending).unwrap());
+        insert(12, &encoded);
+        let scan = store
+            .load_factory_watermark_scan(chain, &[ahead, behind])
+            .unwrap();
+        assert_eq!(scan.scanned_rows, 2);
+        assert_eq!(scan.creations, [pending]);
+        assert_eq!(
+            store.load_factory_creations_after_block(chain, 10).unwrap(),
+            [covered]
+        );
+
+        // Truncate the token array of the covered row, leaving its archived root in place.
+        insert(12, encoded.get(16..).unwrap());
+        let first_error = store.load_factory_creations(chain).unwrap_err();
+        assert!(matches!(first_error, super::IndexerError::Archive(_)));
+        insert(13, &[]);
+        for factories in [&[ahead, behind][..], &[behind][..]] {
+            let error = store
+                .load_factory_watermark_scan(chain, factories)
+                .unwrap_err();
+            assert_eq!(error.to_string(), first_error.to_string());
+        }
+        store.set_factory_watermark(chain, ahead, u64::MAX).unwrap();
+        for factories in [&[ahead][..], &[]] {
+            let empty = store.load_factory_watermark_scan(chain, factories).unwrap();
+            assert_eq!(empty.scanned_rows, 0);
+        }
     }
 
     #[test]
