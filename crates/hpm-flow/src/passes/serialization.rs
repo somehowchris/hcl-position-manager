@@ -580,6 +580,45 @@ fn wire_bucket_pairwise(
     lhs_nodes: &[GraphIdx],
     rhs_nodes: &[GraphIdx],
     policy: InversionPolicy,
+    acc: Option<&mut OptimizationAccumulator>,
+) -> Result<TopologyChange, FlowGraphError> {
+    if let &[rhs] = rhs_nodes
+        && lhs_nodes.len() > 1
+        && let Ok(rhs_i) = usize::try_from(rhs.0)
+        && g.out_adj.get(rhs_i).is_some_and(SmallVec::is_empty)
+        // Bound initial work by the bucket size. A small bucket can otherwise walk a large,
+        // unrelated ancestor graph just to seed the marks.
+        && let Some(preds) = g.in_adj.get(rhs_i)
+        && preds.len() <= lhs_nodes.len()
+        && preds.iter().all(|&p| g.in_adj.get(p).is_some_and(SmallVec::is_empty))
+    {
+        // A sink cannot reach a distinct source, even after adding incoming edges, so no
+        // inversion is possible. Mark the sink itself (self-pairs) and all its ancestors.
+        g.scratch.mark_reachable(g.in_adj, rhs_i);
+        let mut mutated = TopologyChange::Unchanged;
+        for (pos, &lhs) in lhs_nodes.iter().enumerate() {
+            if let Ok(lhs_i) = usize::try_from(lhs.0)
+                && !g.scratch.is_marked(lhs_i)
+            {
+                g.push_resource_order_edge(lhs, lhs_i, rhs, rhs_i)?;
+                // Only this source and its ancestors can now reach the sink for the first
+                // time. Extend in insertion order, visiting each ancestor at most once.
+                if pos + 1 < lhs_nodes.len() {
+                    g.scratch.extend_reachable(g.in_adj, lhs_i);
+                }
+                mutated = TopologyChange::Mutated;
+            }
+        }
+        return Ok(mutated);
+    }
+    wire_bucket_by_source(g, lhs_nodes, rhs_nodes, policy, acc)
+}
+
+fn wire_bucket_by_source(
+    g: &mut GraphMut<'_>,
+    lhs_nodes: &[GraphIdx],
+    rhs_nodes: &[GraphIdx],
+    policy: InversionPolicy,
     mut acc: Option<&mut OptimizationAccumulator>,
 ) -> Result<TopologyChange, FlowGraphError> {
     let mut mutated = TopologyChange::Unchanged;
@@ -1549,7 +1588,7 @@ mod tests {
             imp_nodes.dedup();
             red_nodes.sort_unstable();
             red_nodes.dedup();
-            let _ = wire_bucket_pairwise(
+            let _ = wire_bucket_by_source(
                 &mut g,
                 &imp_nodes,
                 &red_nodes,
@@ -1567,7 +1606,7 @@ mod tests {
             app_list.dedup();
             cons_list.sort_unstable();
             cons_list.dedup();
-            let _ = wire_bucket_pairwise(
+            let _ = wire_bucket_by_source(
                 &mut g,
                 &app_list,
                 &cons_list,
@@ -2000,6 +2039,113 @@ mod tests {
             ),
             "only the inverted dependency should emit E5001"
         );
+    }
+
+    #[test]
+    fn pass4_single_sink_preserves_insertion_order_before_deduplication() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4, 5, 6].map(GraphIdx);
+        let [first, later, ancestor, middle, existing, separate, sink] = nodes;
+        for idx in nodes {
+            let v = make_test_vertex(
+                format!("n_{}", idx.0),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(v), Ok(idx), "expected dense vertex IDs");
+        }
+        for (from, to) in [
+            (first, later),
+            (ancestor, middle),
+            (middle, first),
+            (existing, sink),
+        ] {
+            push_edge_ok(&mut arena, from, to, DependencyKind::TokenFlow);
+        }
+
+        // The first edge must stay even though a later insertion makes it redundant.
+        // Conversely, the ancestor already reaches the sink by the time it is considered.
+        let mut expected = arena.clone();
+        for from in [first, later, separate] {
+            push_edge_ok(&mut expected, from, sink, DependencyKind::ResourceOrder);
+        }
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let mut acc = OptimizationAccumulator::default();
+        let change = wire_bucket_pairwise(
+            &mut g,
+            &[first, later, ancestor, existing, separate, sink, first],
+            &[sink],
+            InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3),
+            Some(&mut acc),
+        );
+        assert_eq!(change, Ok(TopologyChange::Mutated), "must report new edges");
+        assert_eq!(g.arena.edges(), expected.edges(), "exact edge order");
+        assert_eq!(g.out_adj, expected.build_out_adjacency(), "outgoing edges");
+        assert_eq!(g.in_adj, expected.build_in_adjacency(), "incoming edges");
+        assert!(acc.diagnostics.is_empty(), "self-pairs are not inversions");
+    }
+
+    #[test]
+    fn pass4_single_sink_and_fallback_match_per_source_traversal() {
+        let cfg = FlowPlannerConfig::new(test_usdc());
+        let mut input = FlowDagArena::new();
+        // Two waves, each with 256 independent deposits and its own borrow.
+        for i in 0..514 {
+            let kind = if i == 256 || i == 513 {
+                FlowNodeKind::Borrow
+            } else {
+                FlowNodeKind::Deposit
+            };
+            let mut vertex = make_test_vertex(
+                format!("loan_{i}"),
+                kind,
+                FlowNodePayload::LendingAction {
+                    protocol: ProtocolId::AaveV3,
+                    market: B256::ZERO,
+                    asset: test_usdc(),
+                    amount: 100,
+                },
+            );
+            vertex.wave = u16::from(i > 256);
+            assert_eq!(input.push_vertex(vertex), Ok(GraphIdx(i)), "vertex {i}");
+        }
+        for (case, edges) in [
+            ("disconnected", &[][..]),
+            (
+                "both directions",
+                &[(0, 1), (1, 2), (4, 3), (3, 2), (5, 256)],
+            ),
+            ("deep predecessor", &[(0, 1), (1, 256)]),
+            ("outgoing borrow", &[(256, 0), (0, 1)]),
+            ("cyclic sources", &[(0, 1), (1, 0)]),
+            // The first bucket adds 0 -> 256. The second must see 257 -> 0 -> 256 -> 513.
+            ("across waves", &[(257, 0), (256, 513)]),
+        ] {
+            let mut actual = input.clone();
+            for &(from, to) in edges {
+                push_edge_ok(
+                    &mut actual,
+                    GraphIdx(from),
+                    GraphIdx(to),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            let mut expected = actual.clone();
+            let mut acc = OptimizationAccumulator::default();
+            let mut reference = OptimizationAccumulator::default();
+            assert_eq!(
+                run_pass4_serialization(&mut actual, &cfg, &mut acc),
+                run_pass4_naive_reference(&mut expected, &cfg, &mut reference),
+                "{case}: topology or error"
+            );
+            assert_eq!(actual, expected, "{case}: complete arena");
+            assert_eq!(acc, reference, "{case}: diagnostics and accumulator");
+        }
     }
 
     #[test]
@@ -2805,7 +2951,7 @@ mod tests {
             imp_nodes.dedup();
             red_nodes.sort_unstable();
             red_nodes.dedup();
-            let _ = wire_bucket_pairwise(
+            let _ = wire_bucket_by_source(
                 &mut g,
                 &imp_nodes,
                 &red_nodes,
@@ -2823,7 +2969,7 @@ mod tests {
             app_list.dedup();
             cons_list.sort_unstable();
             cons_list.dedup();
-            let _ = wire_bucket_pairwise(
+            let _ = wire_bucket_by_source(
                 &mut g,
                 &app_list,
                 &cons_list,
