@@ -2222,50 +2222,51 @@ async fn reconstruct_wallet_history_core(
             None
         };
 
-        let scan_res =
-            if let Some((dreq, disc_header, union_from, union_to, union_pin)) = shared_disc_ctx {
-                match scan_wallet_log_footprint(
-                    client,
-                    registry,
-                    Some(store),
-                    &spec,
-                    WalletLogScanBounds {
-                        pin_header: union_pin,
-                        from_block: union_from,
-                        to_block: union_to,
-                        initial_chunk_size: effective_log_chunk_size,
-                    },
-                )
-                .await
-                {
-                    Ok(mut union_fp) => {
-                        if dreq.snapshot_header.is_some() && disc_header != union_pin {
-                            client.verify_header_canonical(&disc_header).await?;
-                        }
-                        let disc_fp = union_fp.for_discovery_range(dreq.from_block, dreq.to_block);
-                        if union_from != scan_from || union_to != scan_to {
-                            union_fp.retain_block_range(scan_from, scan_to);
-                        }
-                        Ok((union_fp, Some((dreq, disc_header, disc_fp))))
+        let mut shared_ledger = false;
+        let scan_res = if let Some((dreq, disc_header, union_from, union_to, union_pin)) =
+            shared_disc_ctx
+        {
+            match scan_wallet_log_footprint(
+                client,
+                registry,
+                Some(store),
+                &spec,
+                WalletLogScanBounds {
+                    pin_header: union_pin,
+                    from_block: union_from,
+                    to_block: union_to,
+                    initial_chunk_size: effective_log_chunk_size,
+                },
+            )
+            .await
+            {
+                Ok(mut union_fp) => {
+                    if dreq.snapshot_header.is_some() && disc_header != union_pin {
+                        client.verify_header_canonical(&disc_header).await?;
                     }
-                    Err(err) => Err(err),
+                    let (disc_fp, shared) = union_fp
+                        .split_for_history(dreq.from_block..=dreq.to_block, scan_from..=scan_to);
+                    shared_ledger = shared;
+                    Ok((union_fp, Some((dreq, disc_header, disc_fp))))
                 }
-            } else {
-                scan_wallet_log_footprint(
-                    client,
-                    registry,
-                    Some(store),
-                    &spec,
-                    WalletLogScanBounds {
-                        pin_header: last_res.header,
-                        from_block: scan_from,
-                        to_block: scan_to,
-                        initial_chunk_size: effective_log_chunk_size,
-                    },
-                )
-                .await
-                .map(|fp| (fp, None))
-            };
+                Err(err) => Err(err),
+            }
+        } else {
+            scan_wallet_log_footprint(
+                client,
+                registry,
+                Some(store),
+                &spec,
+                WalletLogScanBounds {
+                    pin_header: last_res.header,
+                    from_block: scan_from,
+                    to_block: scan_to,
+                    initial_chunk_size: effective_log_chunk_size,
+                },
+            )
+            .await
+            .map(|fp| (fp, None))
+        };
         let (footprint, mut disc_state) = match scan_res {
             Ok(pair) => pair,
             Err(IndexerError::Rpc(
@@ -2287,13 +2288,23 @@ async fn reconstruct_wallet_history_core(
         for s in &schedule {
             let _ = block_hdr_map.insert(s.header.block_number, s.header);
         }
-        let external_indices = select_external_cashflow_indices(&footprint);
+        let shared = disc_state
+            .as_ref()
+            .filter(|_| shared_ledger)
+            .map(|(_, _, report)| report.checkpoint_ledger().window(scan_from, scan_to));
+        let external_indices = select_external_cashflow_indices_in(
+            &footprint,
+            shared
+                .unwrap_or_else(|| footprint.checkpoint_ledger())
+                .interactions,
+        );
         let footprint = footprint.into_checkpoint_ledger();
+        let ledger = shared.unwrap_or_else(|| footprint.checkpoint_ledger());
 
         // Collect all distinct missing cashflow blocks and fetch/verify them CONCURRENTLY!
         let mut missing_cf_blocks: BTreeSet<u64> = BTreeSet::new();
         for &idx in &external_indices {
-            if let Some(inter) = footprint.interactions.get(idx)
+            if let Some(inter) = ledger.interactions.get(idx)
                 && !block_hdr_map.contains_key(&inter.block_number)
             {
                 let _ = missing_cf_blocks.insert(inter.block_number);
@@ -2337,7 +2348,7 @@ async fn reconstruct_wallet_history_core(
         //    and optional shared discovery probes execute concurrently via `tokio::try_join!`!
         let mut prepared: Vec<PreparedCheckpoint> = Vec::with_capacity(schedule.len());
         let mut cold_plan = None;
-        let mut cache_sweep = footprint.checkpoint_footprints();
+        let mut cache_sweep = ledger.checkpoint_footprints();
 
         for res in &schedule {
             let hdr = res.header;
@@ -2448,10 +2459,13 @@ async fn reconstruct_wallet_history_core(
         };
 
         drop(oracle_headers);
+        let interactions = shared.map_or(footprint.interactions.as_slice(), |ledger| {
+            ledger.interactions
+        });
         drop(footprint.nft_transfers);
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
-            let Some(inter) = footprint.interactions.get(idx) else {
+            let Some(inter) = interactions.get(idx) else {
                 continue;
             };
             let direction = match inter.direction {
@@ -2721,7 +2735,12 @@ fn transfer_counterparty(
     }
 }
 
-/// Returns the sorted indices into `footprint.interactions` of genuine external ERC-20 cashflows,
+#[cfg(test)]
+fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
+    select_external_cashflow_indices_in(footprint, &footprint.interactions)
+}
+
+/// Returns the sorted indices into the supplied history slice of genuine external ERC-20 cashflows,
 /// applying exact 1:1 matching against:
 /// 1. Decoded protocol lifecycle legs (`(direction, token, counterparty, amount)`), including
 ///    explicit `WETH9.Deposit`/`WETH9.Withdrawal` wrap/unwrap logs and concrete on-chain resolved
@@ -2732,10 +2751,13 @@ fn transfer_counterparty(
 ///
 /// Genuine external transfers sharing a multi-action, batch, or NFT transaction are preserved
 /// (`R2-M6` / `R3-M6` / `M13`)!
-fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize> {
+fn select_external_cashflow_indices_in(
+    footprint: &WalletLogFootprint,
+    interactions: &[DiscoveredInteraction],
+) -> Vec<usize> {
     let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
 
-    for (idx, inter) in footprint.interactions.iter().enumerate() {
+    for (idx, inter) in interactions.iter().enumerate() {
         if inter.event_name != "ERC20.Transfer"
             || inter.amount.is_zero()
             || inter.direction == InteractionDirection::Neutral
@@ -4497,6 +4519,101 @@ mod tests {
         }
         fp.interactions.sort_by_key(|i| i.block_number);
         fp
+    }
+
+    #[test]
+    fn shared_discovery_lends_only_the_history_window_to_checkpoints_and_cashflows() {
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let manager = test_addr(2);
+        let mut fp = WalletLogFootprint::default();
+        for block in [0, 1, 2, 2, 4, 6, 7, u64::MAX] {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                token,
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+            for held_after in [true, false] {
+                fp.nft_transfers.push(NftTransferRecord {
+                    block_number: block,
+                    nfpm: manager,
+                    protocol: ProtocolId::UniswapV3,
+                    token_id: U256::from(block % 3),
+                    held_after,
+                });
+            }
+        }
+        fp.protocol_legs.insert(
+            (4, B256::ZERO, 0),
+            vec![ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: Some(token),
+                counterparty: None,
+                alt_counterparty: None,
+                amount: U256::from(1),
+            }],
+        );
+        let pointers = (fp.interactions.as_ptr(), fp.nft_transfers.as_ptr());
+        let expected = fp.for_discovery_range(2, 6);
+        let original = fp.for_discovery_range(0, u64::MAX);
+        let (report, shared) = fp.split_for_history(0..=u64::MAX, 2..=6);
+        assert!(shared, "ordered discovery owns the union");
+        assert_eq!(
+            pointers,
+            (report.interactions.as_ptr(), report.nft_transfers.as_ptr())
+        );
+        assert_eq!(report.interactions, original.interactions);
+        assert_eq!(report.nft_transfers, original.nft_transfers);
+        assert_eq!(report.touched_contracts, original.touched_contracts);
+        assert_eq!(report.nft_holdings, original.nft_holdings);
+        assert_eq!(
+            report.at_block(1).nft_holdings,
+            original.at_block(1).nft_holdings
+        );
+        let ledger = report.checkpoint_ledger().window(2, 6);
+        assert_eq!(ledger.interactions, expected.interactions);
+        assert_eq!(
+            select_external_cashflow_indices_in(&fp, ledger.interactions),
+            vec![0, 1, 3],
+            "only the transfer at block four has a matching protocol leg"
+        );
+        let mut sweep = ledger.checkpoint_footprints();
+        let mut cold = sweep.fork();
+        for block in [0, 2, 4, 6, 1, 2, u64::MAX] {
+            let reference = expected.at_block(block);
+            let probe = cold.at_block(block);
+            assert_eq!(probe.touched_contracts, reference.touched_contracts);
+            assert_eq!(probe.nft_holdings, reference.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([7; 32], 2, &sweep.for_fingerprint(block)),
+                compute_checkpoint_probe_fingerprint([7; 32], 2, &reference)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_discovery_falls_back_for_partial_unordered_or_out_of_range_rows() {
+        for (blocks, end) in [([0, 1, 2, 3], 1), ([0, 2, 1, 3], 3), ([0, 1, 2, 4], 3)] {
+            let mut fp = WalletLogFootprint::default();
+            for block in blocks {
+                fp.interactions.push(checkpoint_interaction(
+                    block,
+                    test_addr(1),
+                    ProtocolId::Weth,
+                    "ERC20.Transfer",
+                    None,
+                ));
+            }
+            let expected = fp.for_discovery_range(1, 2);
+            let discovery = fp.for_discovery_range(0, end);
+            let (report, shared) = fp.split_for_history(0..=end, 1..=2);
+            assert!(!shared, "these rows need independent ranges");
+            assert_eq!(report.interactions, discovery.interactions);
+            assert_eq!(fp.interactions, expected.interactions);
+        }
     }
 
     #[test]

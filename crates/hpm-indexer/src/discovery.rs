@@ -466,10 +466,71 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) dex_swaps: BTreeMap<TxLogKey, Vec<DexSwapEvidence>>,
 }
 
+/// The cursor and its backwards-query fallback must see the same history window.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointLedger<'a> {
+    pub(crate) interactions: &'a [DiscoveredInteraction],
+    transfers: &'a [NftTransferRecord],
+    checkpoint_contract_count: Option<usize>,
+}
+
+impl<'a> CheckpointLedger<'a> {
+    fn ordered(self) -> bool {
+        self.interactions.is_sorted_by_key(|i| i.block_number)
+            && self.transfers.is_sorted_by_key(|ev| ev.block_number)
+    }
+
+    /// Only for the ordered report returned by `split_for_history`.
+    pub(crate) fn window(self, from: u64, to: u64) -> Self {
+        fn cut<T>(rows: &[T], from: u64, to: u64, block: impl Fn(&T) -> u64) -> &[T] {
+            let start = rows.partition_point(|row| block(row) < from);
+            let end = rows.partition_point(|row| block(row) <= to);
+            rows.get(start..end).unwrap_or_default()
+        }
+        let interactions = cut(self.interactions, from, to, |i| i.block_number);
+        let transfers = cut(self.transfers, from, to, |ev| ev.block_number);
+        let mut ledger = Self {
+            interactions,
+            transfers,
+            ..self
+        };
+        if interactions.len() != self.interactions.len() {
+            ledger.checkpoint_contract_count = Some(ledger.at_block(to).touched_contracts.len());
+        }
+        ledger
+    }
+
+    pub(crate) fn checkpoint_footprints(self) -> CheckpointFootprints<'a> {
+        CheckpointFootprints {
+            source: self,
+            ordered: self.ordered(),
+            interactions: self.interactions,
+            transfers: self.transfers,
+            through: 0,
+            current: Arc::default(),
+        }
+    }
+
+    fn at_block(self, max_block: u64) -> WalletLogFootprint {
+        let mut result = WalletLogFootprint::default();
+        for inter in self.interactions {
+            if inter.block_number <= max_block && inter.is_contract_touch() {
+                result.observe_contract(inter);
+            }
+        }
+        for ev in self.transfers {
+            if ev.block_number <= max_block {
+                result.observe_transfer(ev);
+            }
+        }
+        result
+    }
+}
+
 /// One history attempt's causal probe maps. Both ledgers keep their original order
 /// within a block, so the last NFT transfer determines ownership at that height.
 pub(crate) struct CheckpointFootprints<'a> {
-    source: &'a WalletLogFootprint,
+    source: CheckpointLedger<'a>,
     ordered: bool,
     interactions: &'a [DiscoveredInteraction],
     transfers: &'a [NftTransferRecord],
@@ -563,16 +624,58 @@ impl WalletLogFootprint {
         }
     }
 
-    pub(crate) fn checkpoint_footprints(&self) -> CheckpointFootprints<'_> {
-        CheckpointFootprints {
-            source: self,
-            ordered: self.interactions.is_sorted_by_key(|i| i.block_number)
-                && self.nft_transfers.is_sorted_by_key(|ev| ev.block_number),
+    pub(crate) fn checkpoint_ledger(&self) -> CheckpointLedger<'_> {
+        CheckpointLedger {
             interactions: &self.interactions,
             transfers: &self.nft_transfers,
-            through: 0,
-            current: Arc::default(),
+            checkpoint_contract_count: self.checkpoint_contract_count,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_footprints(&self) -> CheckpointFootprints<'_> {
+        self.checkpoint_ledger().checkpoint_footprints()
+    }
+
+    /// A discovery report covering the union can own both ledgers while history
+    /// reads a subrange. Keep cashflow evidence on the history side. Its keys
+    /// include the block, so rows outside that subrange cannot match.
+    pub(crate) fn split_for_history(
+        &mut self,
+        discovery: std::ops::RangeInclusive<u64>,
+        history: std::ops::RangeInclusive<u64>,
+    ) -> (Self, bool) {
+        let covers = discovery.contains(history.start()) && discovery.contains(history.end());
+        if covers
+            && self.checkpoint_ledger().ordered()
+            && self
+                .interactions
+                .first()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .interactions
+                .last()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .nft_transfers
+                .first()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+            && self
+                .nft_transfers
+                .last()
+                .is_none_or(|i| discovery.contains(&i.block_number))
+        {
+            let mut report = self.at_block(*discovery.end());
+            report.interactions = std::mem::take(&mut self.interactions);
+            report.nft_transfers = std::mem::take(&mut self.nft_transfers);
+            report.checkpoint_contract_count = Some(report.touched_contracts.len());
+            return (report, true);
+        }
+        let report = self.for_discovery_range(*discovery.start(), *discovery.end());
+        if discovery.start() < history.start() || discovery.end() > history.end() {
+            self.retain_block_range(*history.start(), *history.end());
+        }
+        (report, false)
     }
 
     fn observe_contract(&mut self, inter: &DiscoveredInteraction) {
@@ -599,18 +702,7 @@ impl WalletLogFootprint {
     /// Returns a causal point-in-time slice of `touched_contracts` and `nft_holdings` containing
     /// strictly log evidence observed at or before `max_block`.
     pub(crate) fn at_block(&self, max_block: u64) -> Self {
-        let mut result = Self::default();
-        for inter in &self.interactions {
-            if inter.block_number <= max_block && inter.is_contract_touch() {
-                result.observe_contract(inter);
-            }
-        }
-        for ev in &self.nft_transfers {
-            if ev.block_number <= max_block {
-                result.observe_transfer(ev);
-            }
-        }
-        result
+        self.checkpoint_ledger().at_block(max_block)
     }
 
     /// Filters this footprint in place to retain only events observed within the inclusive block
