@@ -573,6 +573,70 @@ fn rollback_one(store: &IndexerStore, tip: u64) -> Result<JournalGeneration, Poo
 }
 
 #[test]
+fn reconciliation_and_replay_bound_both_snapshot_histories() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let snapshots = store.snapshot_dir().to_owned();
+    let count = |prefix: &str| {
+        std::fs::read_dir(&snapshots)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix)
+            })
+            .count()
+    };
+    // Public paths remain available, including when internal recovery later
+    // crosses the same blocks and the normal checkpoint budget is exceeded.
+    let mut published = Vec::new();
+    for block in tip - 7..=tip {
+        let snapshot = snapshot_at(block).unwrap();
+        let bytes = snapshot.to_rkyv_bytes().unwrap();
+        let (_, path) = store.publish_snapshot(CHAIN, snapshot).unwrap();
+        published.push((path, bytes));
+    }
+    let versioned = count("chain-8453-block-");
+    assert_eq!(versioned, 9);
+    for n in 0..12 {
+        let pin = rollback_one(&store, tip - n).unwrap();
+        let active = store
+            .reconcile_snapshot_with_journal(CHAIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.header.block_number, tip - n - 1);
+        assert!(snapshots.join(pin.snapshot_file).is_file());
+    }
+    assert_eq!(
+        count("snapshot-chain-8453-gen-"),
+        if cfg!(unix) { 5 } else { 12 }
+    );
+    assert_eq!(count("chain-8453-block-"), versioned);
+    drop(store);
+
+    // Each open store commits one more block. The next open replays it onto latest.
+    for block in (tip - 11)..=tip {
+        let store = open(dir.path()).unwrap();
+        let active = store.active_snapshot(CHAIN).unwrap();
+        assert_eq!(active.header.block_number, block - 1);
+        assert_eq!(active.uni_v2.reserve0, [u128::from(block - 1)]);
+        append(&store, block, block).unwrap();
+    }
+    let reopened = open(dir.path()).unwrap();
+    let active = reopened.active_snapshot(CHAIN).unwrap();
+    assert_eq!(active.header.block_number, tip);
+    assert_eq!(active.uni_v2.reserve0, [u128::from(tip)]);
+    assert_eq!(count("chain-8453-block-"), versioned);
+    for (path, bytes) in published {
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_slice());
+    }
+}
+
+#[test]
 fn snapshot_temp_collisions_preserve_unowned_files() {
     // An isolated process makes both writers' process-local filename sequences deterministic.
     const CHILD: &str = "HPM_TEST_SNAPSHOT_COLLISIONS";

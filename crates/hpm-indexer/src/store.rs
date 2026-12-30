@@ -2086,7 +2086,7 @@ impl IndexerStore {
         &self,
         chain: Chain,
         snapshot: &PoolSnapshot,
-        versioned_path: &Path,
+        versioned_path: Option<&Path>,
         latest_path: &Path,
         bytes: &[u8],
     ) -> Result<(), IndexerError> {
@@ -2224,32 +2224,29 @@ impl IndexerStore {
         let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, snapshot)?;
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, &bytes)?;
-        self.prune_unpinned_versioned_snapshots(
-            chain,
-            &versioned_path,
-            DEFAULT_RETAINED_SNAPSHOT_GENERATIONS,
-        );
+        self.replace_snapshot_files(chain, snapshot, Some(&versioned_path), &latest_path, &bytes)?;
+        self.prune_unpinned_versioned_snapshots(chain, Some(&versioned_path));
         Ok(versioned_path)
     }
 
     /// Under the chain publish lock, keep independent histories for block and rollback files.
     /// Only the journal can establish that rollback filenames are still safe to unlink.
-    fn prune_unpinned_versioned_snapshots(
-        &self,
-        chain: Chain,
-        newly_written_path: &Path,
-        max_unpinned: usize,
-    ) {
+    fn prune_unpinned_versioned_snapshots(&self, chain: Chain, newly_written_path: Option<&Path>) {
         let cid = chain.chain_id().0;
         let prefix = format!("chain-{cid}-block-");
         let gen_prefix = format!("snapshot-chain-{cid}-gen-");
         let Ok(mut cleanup) = self.journal.snapshot_cleanup(chain, &self.snapshot_dir) else {
             return;
         };
+        if newly_written_path.is_none() && cleanup.is_none() {
+            return;
+        }
         let mut pinned_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
+        if let Some(name) = newly_written_path
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+        {
             pinned_names.insert(name.to_owned());
         }
         if let Some(scan) = &cleanup {
@@ -2293,7 +2290,8 @@ impl IndexerStore {
                 && let Some(n) = snapshot_number(digits)
             {
                 scan.consider(n);
-            } else if let Some(rest) = stem.strip_prefix(&prefix)
+            } else if newly_written_path.is_some()
+                && let Some(rest) = stem.strip_prefix(&prefix)
                 && let Some((digits, hash)) = rest.split_once('-')
                 && let Some(block) = snapshot_number(digits)
                 && hash.len() == 16
@@ -2309,13 +2307,16 @@ impl IndexerStore {
             scan.prune();
         }
 
-        if candidates.len() <= max_unpinned
+        if candidates.len() <= DEFAULT_RETAINED_SNAPSHOT_GENERATIONS
             || !self.journal.can_prune_snapshots_in(&self.snapshot_dir)
         {
             return;
         }
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, _, path) in candidates.into_iter().skip(max_unpinned) {
+        for (_, _, path) in candidates
+            .into_iter()
+            .skip(DEFAULT_RETAINED_SNAPSHOT_GENERATIONS)
+        {
             let _ = remove_file_if_exists(&path);
         }
     }
@@ -2656,9 +2657,26 @@ impl IndexerStore {
         // never diverge between in-memory `active_snapshot(chain)` and on-disk `latest-chain-*`.
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &bytes)?;
+        self.replace_snapshot_files(chain, &arc, Some(&versioned_path), &latest_path, &bytes)?;
         let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
         Ok((arc, versioned_path))
+    }
+
+    // Reconciliation and replay return no block path. Repair latest, as on recovery
+    // from a committed rollback, without creating or retiring block-versioned files.
+    fn publish_recovered_snapshot(
+        &self,
+        chain: Chain,
+        snapshot: PoolSnapshot,
+    ) -> Result<Arc<PoolSnapshot>, IndexerError> {
+        let (_, latest_path, bytes) = self.prepare_snapshot_write(chain, &snapshot)?;
+        let arc = Arc::new(snapshot);
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        self.replace_snapshot_files(chain, &arc, None, &latest_path, &bytes)?;
+        self.prune_unpinned_versioned_snapshots(chain, None);
+        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Loads and validates a [`PoolSnapshot`] directly from an `.rkyv` file on disk.
@@ -5176,7 +5194,7 @@ impl IndexerStore {
                     if recovered.header.block_number == tip.block_number
                         && recovered.header.block_hash == tip.block_hash
                     {
-                        let (arc, _) = self.publish_snapshot(chain, recovered)?;
+                        let arc = self.publish_recovered_snapshot(chain, recovered)?;
                         return Ok(Some(arc));
                     }
                 }
@@ -5217,7 +5235,7 @@ impl IndexerStore {
             PoolSnapshot::clone(active.as_ref())
         };
         let caught_up = self.replay_ahead_of_snapshot_journal(chain, working, tip.block_number)?;
-        let (arc, _) = self.publish_snapshot(chain, caught_up)?;
+        let arc = self.publish_recovered_snapshot(chain, caught_up)?;
         Ok(Some(arc))
     }
 
@@ -5634,7 +5652,7 @@ impl IndexerStore {
                                 snap,
                                 tip.block_number,
                             )?;
-                            let _ = self.publish_snapshot(chain, caught_up)?;
+                            let _ = self.publish_recovered_snapshot(chain, caught_up)?;
                         }
                     } else {
                         return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
@@ -6236,16 +6254,17 @@ fn read_factory_creations_from_block(
 }
 
 fn write_versioned_and_latest_files(
-    versioned_path: &Path,
+    versioned_path: Option<&Path>,
     latest_path: &Path,
     preencoded_bytes: &[u8],
 ) -> Result<(), IndexerError> {
     static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = versioned_path
+    let destination = versioned_path.unwrap_or(latest_path);
+    let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let versioned_name = versioned_path
+    let versioned_name = destination
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("snapshot.rkyv");
@@ -6277,8 +6296,8 @@ fn write_versioned_and_latest_files(
 
     // 2. Hard-link `tmp_latest` directly from the writer's unique `tmp_versioned` inode before
     //    renaming both into place so both paths publish the exact same writer-owned inode.
-    let linked = fs::hard_link(&tmp_versioned, &tmp_latest).is_ok();
-    if let Err(err) = fs::rename(&tmp_versioned, versioned_path) {
+    let linked = versioned_path.is_some() && fs::hard_link(&tmp_versioned, &tmp_latest).is_ok();
+    if let Err(err) = fs::rename(&tmp_versioned, destination) {
         let _ = fs::remove_file(&tmp_versioned);
         if linked {
             let _ = fs::remove_file(&tmp_latest);
@@ -6297,7 +6316,9 @@ fn write_versioned_and_latest_files(
         return Ok(());
     }
     sync_directory(parent)?;
-    PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
+    if versioned_path.is_some() {
+        PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
+    }
     Ok(())
 }
 
