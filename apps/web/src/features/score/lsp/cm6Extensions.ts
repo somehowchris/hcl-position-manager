@@ -597,16 +597,53 @@ export interface HclLspExtensionOptions {
   readonly onDefinitionResolved?: (def: DefinitionLocationDto) => void;
 }
 
-export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
-  const {
-    client,
-    getServerDiagnostics,
-    onAnalysisResult,
-    onCursorOffsetChange,
-    onDefinitionResolved,
-  } = options;
-
+/** Keep at most one analysis in flight for this editor, leaving the worker free for cursor queries. */
+export function createHclLiveLinter(options: HclLspExtensionOptions) {
+  const { client, getServerDiagnostics, onAnalysisResult } = options;
   let docVersion = 0;
+  let running: ReturnType<typeof client.analyze> | undefined;
+  let disposed = false;
+
+  async function lint(view: Pick<EditorView, "state">) {
+    if (disposed) return [];
+    docVersion += 1;
+    const version = docVersion;
+    const { doc, selection } = view.state;
+    // A server refresh can replace a request for the same doc. An edit can also
+    // invalidate it before CodeMirror starts the next debounced lint.
+    const stale = () => disposed || version !== docVersion || view.state.doc !== doc;
+
+    if (running) {
+      // The original caller handles its error. Only the newest waiter flattens its doc.
+      await running.catch(() => null);
+      if (stale()) return [];
+    }
+    running = client.analyze({
+      version,
+      source: getCachedDocText(doc),
+      cursor_utf16: selection.main.head,
+    });
+    try {
+      const result = await running;
+      if (stale()) return [];
+      if (result) onAnalysisResult?.(result);
+      return toCmDiagnostics(doc, result?.diagnostics ?? [], getServerDiagnostics());
+    } finally {
+      running = undefined;
+    }
+  }
+
+  return {
+    lint,
+    dispose() {
+      disposed = true;
+    },
+  };
+}
+
+export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
+  const { client, onCursorOffsetChange, onDefinitionResolved } = options;
+  const analysis = createHclLiveLinter(options);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -641,29 +678,14 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   };
 
   // 1. Live Linter (150ms debounce, autoPanel: false)
-  const liveLinter = linter(
-    async (view) => {
-      docVersion += 1;
-      const version = docVersion;
-      // Keep the line index paired with the analyzed source across asynchronous edits.
-      const { doc, selection } = view.state;
-      const res = await client.analyze({
-        version,
-        source: getCachedDocText(doc),
-        cursor_utf16: selection.main.head,
-      });
-      if (res) onAnalysisResult?.(res);
-      return toCmDiagnostics(doc, res?.diagnostics ?? [], getServerDiagnostics());
-    },
-    {
-      delay: 150,
-      autoPanel: false,
-      needsRefresh: (update) =>
-        update.transactions.some((tr) =>
-          tr.effects.some((eff) => eff.is(refreshServerDiagnosticsEffect)),
-        ),
-    },
-  );
+  const liveLinter = linter(analysis.lint, {
+    delay: 150,
+    autoPanel: false,
+    needsRefresh: (update) =>
+      update.transactions.some((tr) =>
+        tr.effects.some((eff) => eff.is(refreshServerDiagnosticsEffect)),
+      ),
+  });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
@@ -865,6 +887,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
       destroy() {
+        analysis.dispose();
         if (flashTimer) {
           clearTimeout(flashTimer);
           flashTimer = null;
