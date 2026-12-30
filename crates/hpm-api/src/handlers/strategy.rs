@@ -120,8 +120,8 @@ fn json_bytes_ok_response(bytes: Bytes) -> Response {
     resp
 }
 
-/// A successful compiler result already carries the complete sorted diagnostic envelope.
-/// A failed compile or an entry without its program still needs the ordinary compile path.
+/// Use the compiler's original diagnostic envelope or a verified, lossless copy from a
+/// failed compile. Other entries still need the ordinary compile path.
 fn render_cached_compile(
     state: &ApiState,
     key: &CompileCacheKey,
@@ -132,12 +132,18 @@ fn render_cached_compile(
     if let Some(bytes) = cached.miette_json_bytes() {
         return Some(bytes);
     }
-    let program = cached.program.as_deref()?;
+    let program = cached.program.as_deref();
+    let failure;
+    let diagnostics = if let Some(program) = program {
+        &program.diagnostics
+    } else {
+        failure = cached.failure_envelope()?;
+        &failure
+    };
     let rendered = SourceFile::new(FileId(0), path, source)
         .ok()
-        .map(|sf| render_envelope(&program.diagnostics, &sf, RenderTheme::UnicodeNoColor));
-    let response =
-        CompileResponse::from_compile_parts(Some(program), &program.diagnostics, source, rendered);
+        .map(|sf| render_envelope(diagnostics, &sf, RenderTheme::UnicodeNoColor));
+    let response = CompileResponse::from_compile_parts(program, diagnostics, source, rendered);
     Some(state.attach_compile_miette_json(key, CachedCompileArtifact::miette_bytes(&response)))
 }
 
@@ -6790,6 +6796,42 @@ withdraw "w{i}" {{
             let saved = state.get_plan(&session_key, &plan.plan_id).expect("plan");
             assert_eq!(saved.sender, sender);
             assert!(saved.program.is_none());
+        }
+    }
+
+    #[test]
+    fn render_cached_failure_matches_cold_compile_and_skips_unverified_errors() {
+        let state = build_compile_cache_test_state(
+            "unit-cache-render-token-0123456789abcdef0123456789abcdef",
+        );
+        let path = "edit.hcl";
+        let mode = CompileMode::Check;
+        for (source, reusable) in [
+            ("posiiton \"café\" {}\r\n", true),
+            ("posiiton \"café\" {}\r\n# module", false),
+        ] {
+            let key = state.compile_cache_key("unscoped", path, source, &BTreeMap::new(), mode);
+            let request = |render_miette| CompileRequest {
+                path: Some(String::from(path)),
+                source: String::from(source),
+                mode: None,
+                input_bindings: BTreeMap::new(),
+                render_miette,
+            };
+            let plain = compile_and_cache_json(&state, Some(key), request(false), mode);
+            let cached = state.get_cached_compile(&key).expect("plain compile");
+            assert!(cached.program.is_none() && cached.miette_json_bytes().is_none());
+
+            let rendered = render_cached_compile(&state, &key, path, source);
+            assert_eq!(rendered.is_some(), reusable);
+            assert_eq!(cached.miette_json_bytes(), rendered);
+            assert_eq!(cached.response_no_miette_json, plain);
+
+            let cold = compile_and_cache_json(&state, None, request(true), mode);
+            let actual = compile_and_cache_json(&state, Some(key), request(true), mode);
+            assert_eq!(actual, cold);
+            let report: CompileResponse = serde_json::from_slice(&actual).expect("report");
+            assert!(!report.success && report.rendered_diagnostics.is_some());
         }
     }
 

@@ -1059,11 +1059,15 @@ impl CachedCompileArtifact {
             .map(|reply| reply.diagnostics)
     }
 
-    pub(crate) fn failure_diagnostics(&self) -> Option<Vec<Diagnostic>> {
+    pub(crate) fn failure_envelope(&self) -> Option<hpm_domain::DiagnosticEnvelope> {
         if !self.replayable_failure {
             return None;
         }
-        Some(Self::decode_diagnostics(&self.response_no_miette_json)?.diagnostics)
+        Self::decode_diagnostics(&self.response_no_miette_json)
+    }
+
+    pub(crate) fn failure_diagnostics(&self) -> Option<Vec<Diagnostic>> {
+        Some(self.failure_envelope()?.diagnostics)
     }
 
     /// Rendered responses have a separate budget charge, also based on buffer length.
