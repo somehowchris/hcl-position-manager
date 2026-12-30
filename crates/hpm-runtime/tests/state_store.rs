@@ -1804,6 +1804,279 @@ fn state_store_a_receipt_spends_only_settled_earmarks_towards_a_bucket() {
         .expect("a bucket spend of a spendable earmark");
 }
 
+fn bucket_key(row: u32) -> EarmarkKey {
+    earmark_key_of(run_id(0xb0), 0, row, 0)
+}
+
+/// A swap included after reserving the same amount on each harvest row.
+fn bucket_spend_fixture(rows: u32, received: u128, held: u128) -> (Fixture, RunId) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let keys = (0..rows).map(bucket_key);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        at,
+        keys.clone()
+            .map(|k| earmark(k, "compound", at, received))
+            .collect(),
+    );
+    let run = apply_run(run_id(0xcd), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &keys.map(|k| (k, held)).collect::<Vec<_>>())
+        .expect("reserve");
+    let record = pending(&run, 0, swap(), written(run.run, 0));
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(record.executable, included(run.run, 0, step_number(0)))
+        .expect("included");
+    (fixture, run.run)
+}
+
+fn bucket_spend(run: RunId, row: u32, bucket: u32, amount: u128) -> (EarmarkKey, EarmarkSpend) {
+    use hpm_execution_ir::model::BucketDestination;
+    let mut part = spend(run, 0, step_number(0), amount);
+    part.destination = SpendDestination::Bucket(BucketDestination::Position(vault(bucket)));
+    (bucket_key(row), part)
+}
+
+// verify_invariants checks primary records. Compare the stored bytes and every
+// earmark index directly, before a subsequent operation can repair stale entries.
+fn assert_earmark_tables_match(left: &Fixture, right: &Fixture) {
+    fn keys<const N: usize>(txn: &redb::ReadTransaction, name: &str) -> Vec<[u8; N]> {
+        txn.open_table(TableDefinition::<&[u8; N], ()>::new(name))
+            .expect("index")
+            .iter()
+            .expect("index entries")
+            .map(|entry| *entry.expect("index key").0.value())
+            .collect()
+    }
+    let read = |fixture: &Fixture| {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_read().expect("read");
+        let primary = txn
+            .open_table(RAW_EARMARKS)
+            .expect("earmarks")
+            .iter()
+            .expect("rows")
+            .map(|entry| {
+                let (key, value) = entry.expect("row");
+                (*key.value(), value.value().to_vec())
+            })
+            .collect::<Vec<_>>();
+        (
+            primary,
+            keys::<76>(&txn, "idx_holder_earmarks"),
+            keys::<76>(&txn, "idx_active_earmarks"),
+            keys::<80>(&txn, "idx_reserved_earmarks"),
+            keys::<88>(&txn, "idx_earmarks_by_block"),
+            keys::<88>(&txn, "idx_earmarks_by_spend_tx"),
+            keys::<96>(&txn, "idx_active_earmark_blocks"),
+        )
+    };
+    assert_eq!(
+        read(left),
+        read(right),
+        "earmark rows and indexes must match"
+    );
+}
+
+#[test]
+fn state_store_adjacent_spends_match_interleaved_writes_and_reorg() {
+    let (fixture, run) = bucket_spend_fixture(2, 100, 40);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("identical starting stores");
+    let exec = executable_id(run, 0);
+    let a = |bucket, amount| bucket_spend(run, 0, bucket, amount);
+    let b = |bucket, amount| bucket_spend(run, 1, bucket, amount);
+    let settle = |fixture: &Fixture, spends| {
+        let receipt = SettleOutcome {
+            spends,
+            ..outcome(step_number(0))
+        };
+        let store = fixture.open();
+        store.settle(exec, &receipt).expect("settle");
+        let after = snapshot(&store);
+        store.settle(exec, &receipt).expect("retry");
+        drop(store);
+        let reopened = fixture.open();
+        reopened.verify_invariants().expect("valid after reopen");
+        assert_eq!(snapshot(&reopened), after);
+        after
+    };
+
+    // A consumes its reservation before its first group ends. B keeps a partial
+    // reservation. Returning to A must see both earlier spends in order.
+    let grouped = settle(
+        &fixture,
+        vec![a(0, 40), a(1, 10), b(2, 10), b(3, 5), a(4, 50)],
+    );
+    let individual = settle(
+        &reference,
+        vec![a(0, 40), b(2, 10), a(1, 10), b(3, 5), a(4, 50)],
+    );
+    assert_eq!(grouped, individual);
+    assert_earmark_tables_match(&fixture, &reference);
+    let [first, second] = grouped.earmarks.as_slice() else {
+        panic!("expected both harvested rows");
+    };
+    assert_eq!(first.state, EarmarkState::Exhausted);
+    assert_eq!(first.reserved, None);
+    assert_eq!(first.spent, [a(0, 40).1, a(1, 10).1, a(4, 50).1]);
+    assert_eq!(second.reserved, Some((run, 25)));
+
+    for trial in [&fixture, &reference] {
+        trial
+            .open()
+            .drop_reorged(Chain::Base, block_hash(step_number(0)))
+            .expect("undo");
+        let reopened = trial.open();
+        reopened.verify_invariants().expect("valid after reorg");
+        assert_eq!(pending_state(&reopened, exec), broadcast(run, 0));
+        for (key, held) in [(first.key, 100), (second.key, 40)] {
+            let restored = earmark_of(&reopened, &key);
+            assert_eq!(restored.spent, Vec::new());
+            assert_eq!(restored.reserved, Some((run, held)));
+        }
+    }
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    assert_earmark_tables_match(&fixture, &reference);
+}
+
+#[test]
+fn state_store_adjacent_spends_refuse_the_first_error_and_roll_back() {
+    let (fixture, run) = bucket_spend_fixture(2, 100, 40);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("original store");
+    let too_much = bucket_spend(run, 0, 4, 61);
+    let foreign = bucket_spend(run_id(0xff), 0, 5, 1);
+    let attempt = |second, third| {
+        let receipt = SettleOutcome {
+            // The receipt has already created a row and exhausted one key.
+            // The next key has two staged debits when the first error occurs.
+            earmarks: vec![earmark(
+                earmark_key_of(run, 0, 6, 0),
+                "compound",
+                step_number(0),
+                1,
+            )],
+            spends: vec![
+                bucket_spend(run, 1, 0, 40),
+                bucket_spend(run, 1, 1, 60),
+                bucket_spend(run, 0, 2, 15),
+                bucket_spend(run, 0, 3, 25),
+                second,
+                third,
+            ],
+            ..outcome(step_number(0))
+        };
+        let result = fixture.open().settle(executable_id(run, 0), &receipt);
+        assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+        assert_earmark_tables_match(&fixture, &reference);
+        result
+    };
+    assert!(matches!(
+        attempt(too_much.clone(), foreign.clone()),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 61, available: 60 }) if key == bucket_key(0)
+    ));
+    // Ownership wins before even a missing-key lookup.
+    for invalid in [foreign, bucket_spend(run_id(0xff), 9, 5, 1)] {
+        assert!(matches!(
+            attempt(invalid, too_much.clone()),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::SpendNotOwned
+            })
+        ));
+    }
+}
+
+#[test]
+fn state_store_adjacent_spends_reload_a_misfiled_earmark() {
+    let (fixture, run) = bucket_spend_fixture(2, 100, 40);
+    let first = bucket_spend(run, 0, 0, 40);
+    let other = earmark_of(&fixture.open(), &bucket_key(1));
+    overwrite_earmark(&fixture, &first.0, &other);
+    // Writing the first debit targets the embedded key, leaving the misfiled
+    // source unchanged. The second debit must see the original 100 available.
+    let receipt = SettleOutcome {
+        spends: vec![first, bucket_spend(run, 0, 1, 101)],
+        ..outcome(step_number(0))
+    };
+    assert!(matches!(
+        fixture.open().settle(executable_id(run, 0), &receipt),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 101, available: 100 }) if key == other.key
+    ));
+}
+
+#[test]
+#[ignore = "empirical settlement benchmark"]
+fn bench_state_store_settle_bucket_spends() {
+    for (count, group) in [
+        (1, 1),
+        (2, 1),
+        (2, 2),
+        (16, 1),
+        (64, 1),
+        (16, 4),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (128, 128),
+    ] {
+        let amount = u128::from(group) * 10;
+        let (seed, run) = bucket_spend_fixture(count / group, amount, amount);
+        let exec = executable_id(run, 0);
+        let receipt = SettleOutcome {
+            spends: (0..count)
+                .map(|i| bucket_spend(run, i / group, i, 10))
+                .collect(),
+            ..outcome(step_number(0))
+        };
+        for trial in 0..=15 {
+            let fixture = Fixture::new();
+            std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
+            let store = fixture.open();
+            let start = std::time::Instant::now();
+            store.settle(exec, &receipt).expect("settled");
+            let elapsed = start.elapsed().as_nanos();
+            drop(store);
+            let reopened = fixture.open();
+            reopened.verify_invariants().expect("conserved");
+            let settled = snapshot(&reopened);
+            assert_eq!(
+                settled.earmarks.len(),
+                usize::try_from(count / group).expect("row count")
+            );
+            assert!(
+                settled
+                    .earmarks
+                    .iter()
+                    .all(|r| r.state == EarmarkState::Exhausted)
+            );
+            reopened
+                .drop_reorged(Chain::Base, receipt.block_hash)
+                .expect("undo");
+            reopened.verify_invariants().expect("restored");
+            assert!(
+                snapshot(&reopened)
+                    .earmarks
+                    .iter()
+                    .all(|r| r.reserved == Some((run, amount)))
+            );
+            if trial > 0 {
+                println!("{count} {group} {trial} {elapsed}");
+            }
+        }
+    }
+}
+
 fn state_ops_store() -> (Fixture, StateStore, ApplyRun) {
     let fixture = Fixture::new();
     let store = fixture.open();

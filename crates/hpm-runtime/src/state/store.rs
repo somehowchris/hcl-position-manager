@@ -1929,13 +1929,36 @@ fn settle_earmarks(
         }
         earmarks.put_row(&EarmarkRow::new(holder, None, created), None)?;
     }
-    for (key, spend) in &receipt.outcome.spends {
-        if !receipt.owns(spend) {
+    let mut spends = receipt.outcome.spends.iter().peekable();
+    while let Some((key, first)) = spends.next() {
+        if !receipt.owns(first) {
             return Err(invalid(RecordRefusal::SpendNotOwned));
         }
         let mut row = holder_earmark(&earmarks.primary, holder, key)?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
-        row.record = spent(row.record, spend.clone())?;
+        let mut spend = first;
+        let mut staged = false;
+        loop {
+            if let Err(error) = debit(&mut row.record, spend) {
+                // A failed debit leaves the valid prefix intact. Its write can
+                // fail first, even though the transaction will roll back.
+                if staged {
+                    earmarks.put_row(&row, prev_reserved)?;
+                }
+                return Err(error);
+            }
+            row.record = normalized(row.record)?;
+            // Flush before a foreign spend or a different lookup. A misfiled
+            // row writes to its embedded key, so it must also be reloaded.
+            let Some((_, next)) = spends.next_if(|(other, next)| {
+                other == key && row.record.key == *key && receipt.owns(next)
+            }) else {
+                break;
+            };
+            check_earmark(&row.record)?;
+            staged = true;
+            spend = next;
+        }
         earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
@@ -2089,10 +2112,9 @@ fn reserve(
     normalized(record)
 }
 
-/// `record` after `spend`, taken first from the spending run's reservation, then from what
-/// remains. An unsettled earmark is not spent: its receipt is not yet `settle_confirmations`
-/// deep (§8.4).
-fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord, StateError> {
+/// Debit the run's reservation first, then the remainder (§8.4). Validate before
+/// mutating so a refused debit leaves any earlier spends available to write.
+fn debit(record: &mut EarmarkRecord, spend: &EarmarkSpend) -> Result<(), StateError> {
     if record.state == EarmarkState::Unsettled {
         return Err(StateError::EarmarkUnsettled(record.key));
     }
@@ -2102,7 +2124,7 @@ fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord
         _ => 0,
     };
     let from_reservation = own.min(wanted);
-    let available = own.saturating_add(remaining(&record)?);
+    let available = own.saturating_add(remaining(record)?);
     if wanted > available {
         return Err(StateError::EarmarkOvercommitted {
             key: record.key,
@@ -2115,8 +2137,8 @@ fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord
     {
         *held = held.saturating_sub(from_reservation);
     }
-    record.spent.push(spend);
-    normalized(record)
+    record.spent.push(spend.clone());
+    Ok(())
 }
 
 /// `record` after a state-only `spend` of what remains, leaving every reservation as it is: a
