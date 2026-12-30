@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EditorState } from "@codemirror/state";
+import { EditorState, type TransactionSpec } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import { createHclLiveLinter } from "./cm6Extensions";
 import { analyzeFallback } from "./fallbackAnalyzer";
 import type { HclAnalyzeRequest } from "./types";
@@ -153,4 +154,38 @@ test("a failed analysis releases the newest queued server refresh", async () => 
   assert.ok((await latest).some((item) => item.message.includes("E0001")));
   assert.equal(calls.length, 2);
   assert.deepEqual(published, [calls[1]?.version]);
+});
+
+test("Quick Fix checks small drafts immediately on a live worker without server diagnostics", async () => {
+  for (const scenario of ["worker", "fallback", "server", "disposed", "large"]) {
+    const padding = scenario === "large" ? "\n#" + "x".repeat(32_768) : "";
+    const source = 'asset "a" {\n  chian = "base"\n}' + padding;
+    const corrected = source.replace("chian", "chain");
+    const client = new HclLspWorkerClient();
+    client.getMode = () => scenario === "fallback" ? "fallback" : "wasm";
+    client.analyze = async (request) => analyzeFallback(request);
+    const checked: string[] = [];
+    const view = {
+      state: EditorState.create({ doc: source }),
+      dispatch(spec: TransactionSpec) {
+        this.state = this.state.update(spec).state;
+      },
+      focus() {},
+      plugin: () => ({ force: () => checked.push(view.state.doc.toString()) }),
+    };
+    const linter = createHclLiveLinter({
+      client,
+      getServerDiagnostics: () => scenario === "server"
+        ? [{ id: "s", code: "E1001", severity: "error", line: 1, col: 1, length: 1, message: "server", help: "" }]
+        : [],
+    });
+    const [diagnostic] = await linter.lint(view);
+    const action = diagnostic?.actions?.[0];
+    assert.ok(diagnostic && action);
+    if (scenario === "disposed") linter.dispose();
+    action.apply(view as unknown as EditorView, diagnostic.from, diagnostic.to);
+    assert.equal(view.state.doc.toString(), corrected);
+    assert.deepEqual(checked, scenario === "worker" ? [corrected] : []);
+    linter.dispose();
+  }
 });
