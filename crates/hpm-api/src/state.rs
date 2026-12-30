@@ -1396,7 +1396,7 @@ struct CachedSagaDetails {
     records: VecDeque<SagaRecord>,
 }
 
-/// Write-epoch-keyed pre-serialized JSON response for `GET /v1/sagas`.
+/// Pre-serialized JSON response keyed by the active list epoch for `GET /v1/sagas`.
 #[derive(Debug)]
 struct CachedSagasList {
     epoch: u64,
@@ -1649,7 +1649,7 @@ struct ApiStateInner {
     saga_readiness_cache: RwLock<Option<CachedSagaReadiness>>,
     /// Single-flight lock coalescing cold/post-write `GET /readyz` invariant verifications.
     saga_readiness_flight: Arc<AsyncMutex<()>>,
-    /// Write-epoch-keyed pre-serialized JSON cache for `GET /v1/sagas`.
+    /// Pre-serialized JSON cache keyed by the active list epoch for `GET /v1/sagas`.
     sagas_list_cache: RwLock<Option<CachedSagasList>>,
     saga_details: RwLock<CachedSagaDetails>,
     /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.

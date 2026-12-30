@@ -629,13 +629,13 @@ async fn list_active_sagas_single_flight<F>(
 where
     F: FnOnce(&CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
 {
-    let epoch = store.write_epoch();
+    let epoch = store.active_list_epoch();
     if let Some(cached) = state.cached_sagas_list(epoch) {
         return Ok(cached);
     }
 
     let flight = state.lock_sagas_list_flight().await;
-    let recheck_epoch = store.write_epoch();
+    let recheck_epoch = store.active_list_epoch();
     if let Some(cached) = state.cached_sagas_list(recheck_epoch) {
         return Ok(cached);
     }
@@ -648,9 +648,9 @@ where
             drop(flight);
             return Ok(Bytes::clone(&UNCONFIGURED_SAGAS_LIST_JSON));
         };
-        let pre_epoch = store.write_epoch();
+        let pre_epoch = store.active_list_epoch();
         let encoded = list_fn(store)?;
-        let post_epoch = store.write_epoch();
+        let post_epoch = store.active_list_epoch();
         if pre_epoch == post_epoch {
             worker_state.store_sagas_list(pre_epoch, Bytes::clone(&encoded));
         }
@@ -2140,7 +2140,7 @@ mod view_tests {
         let epoch = state
             .runtime()
             .saga_store()
-            .map_or(0, CrossChainSagaStore::write_epoch);
+            .map_or(0, CrossChainSagaStore::active_list_epoch);
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
