@@ -1762,7 +1762,14 @@ fn projected_probes(
         // even at u64::MAX, and the projected pair lies inside the closed bracket.
         let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
         let delta = u128::from(ts - lower.header.timestamp) + 1;
-        let offset = (delta * u128::from(width)).div_ceil(duration) - 1;
+        // With pre-resolved edges, the left anchor can be the first block
+        // in its second (the proving successor) while the right anchor is
+        // the last. Estimate the rate over the inclusive interval in that
+        // case. This changes only the guess, never the proof of adjacency.
+        let inclusive = u128::from(
+            lower.origin == CacheOrigin::RedbCache && upper.origin == CacheOrigin::RedbCache,
+        );
+        let offset = (delta * (u128::from(width) + inclusive)).div_ceil(duration + inclusive) - 1;
         let Ok(offset) = u64::try_from(offset) else {
             continue;
         };
@@ -1954,7 +1961,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
-    // Amortize the extra planning only on long, entirely cold schedules.
+    // Amortize the extra planning only on long cold schedules.
     let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
         && cached_to_verify.is_empty()
         && low_block < high_block
@@ -2023,6 +2030,34 @@ async fn resolve_checkpoint_schedule_with_cache(
     let projected_calls = if project_cold {
         prefetch_cold_probes(
             client, store, chain, &targets, low_block, high_block, run_cache,
+        )
+        .await?
+    } else if any_cold_target
+        && targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
+        && client.is_json_rpc_batch_supported(chain)
+        && let [_, inner @ .., _] = targets.as_slice()
+        && let [first, .., last] = inner
+        && let (Some(lo), Some(hi)) = (
+            run_cache.tightest_bracket(*first, low_block, high_block).0.map(|e| e.header),
+            run_cache.tightest_bracket(*last, low_block, high_block).1.map(|e| e.header),
+        )
+        // More blocks than elapsed seconds guarantees repeated timestamps.
+        // These take extra probes to prove the last block of each second.
+        && hi.block_number.saturating_sub(lo.block_number)
+            > hi.timestamp.saturating_sub(lo.timestamp).max(1)
+        && !store.has_cached_header_in_range(chain, lo.block_number + 1, hi.block_number - 1)?
+    {
+        // CLI and API pre-resolve the two boundary timestamps. Their verified
+        // anchors can bound an otherwise empty interval. Never speculate over
+        // an unverified persisted header, even one without a timestamp entry.
+        prefetch_cold_probes(
+            client,
+            store,
+            chain,
+            inner,
+            lo.block_number,
+            hi.block_number,
+            run_cache,
         )
         .await?
     } else {

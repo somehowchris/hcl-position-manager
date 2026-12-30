@@ -534,6 +534,76 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
 }
 
 #[tokio::test]
+async fn resolved_window_projects_only_the_empty_interior() {
+    for (interior, repeated) in [(false, true), (true, true), (false, false)] {
+        let archive = Archive {
+            timestamp: if repeated {
+                |n| 1_700_000_000 + n / 4
+            } else {
+                |n| 1_700_000_000 + 2 * n
+            },
+            ..Archive::default()
+        };
+        let (client, log) = archive.start().await;
+        let low = LOW + 3;
+        let stride = if repeated { 4 * STEP } else { STEP / 2 };
+        let high = low + (COUNT - 1) * stride;
+        let times: Vec<_> = (0..COUNT)
+            .map(|i| (archive.timestamp)(low) + i * STEP)
+            .collect();
+        let store = IndexerStore::open_in_memory().unwrap();
+        for ts in [times[0], times[times.len() - 1]] {
+            hpm_indexer::resolve_block_by_timestamp_cached(&client, &store, CHAIN, ts, low, high)
+                .await
+                .unwrap();
+        }
+        if interior {
+            let anchor = client
+                .fetch_snapshot_header(CHAIN, alloy_eips::BlockNumberOrTag::Number(low + 8 * STEP))
+                .await
+                .unwrap();
+            store.cache_block_header(&anchor).unwrap();
+        }
+        *log.lock() = Trace::default();
+        let schedule = resolve_checkpoint_schedule(
+            &client,
+            &store,
+            CHAIN,
+            times[0],
+            times[times.len() - 1],
+            &CheckpointCadence::Hourly,
+            low,
+            high,
+        )
+        .await
+        .unwrap();
+        assert_eq!(schedule.len(), times.len());
+        for (i, item) in schedule.iter().enumerate() {
+            let height = low + u64::try_from(i).unwrap() * stride;
+            assert_eq!(item.header.block_number, height);
+            assert_eq!(item.header.block_hash, hash(height));
+            assert_eq!(item.target_unix_secs, times[i]);
+        }
+        let trace = log.lock();
+        for edge in [low, low + 1, high] {
+            assert_eq!(
+                trace.requests[&edge], 1,
+                "every bound must be verified live"
+            );
+        }
+        if interior || !repeated {
+            assert!(trace.sizes.iter().all(|&n| n == 1));
+        } else {
+            assert!(trace.sizes.iter().any(|&n| n > 1));
+            assert!(trace.sizes.len() < times.len());
+            // Each interior target and its proving successor cost one read each.
+            assert_eq!(trace.requests.len(), 3 + 2 * (times.len() - 2));
+            assert!(trace.requests.values().all(|&calls| calls == 1));
+        }
+    }
+}
+
+#[tokio::test]
 async fn partial_batch_must_not_hide_errors_or_commit_on_failure() {
     for fault in [
         Fault::Null,
