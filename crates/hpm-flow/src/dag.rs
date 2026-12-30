@@ -3548,6 +3548,51 @@ mod tests {
     }
 
     #[test]
+    fn pass4_overlapping_completed_lanes_match_unranked_reference() {
+        use hpm_execution_ir::{AccessMode, ResourceKey};
+
+        let mut arena = FlowDagArena::new();
+        // Lanes 0 and 1 are complete chains with no path between them.
+        // Lane 2 reuses a transitive path in each and must connect the two.
+        // Lane 3 needs paths involving both tagged and untagged vertices.
+        let lanes: &[&[u8]] = &[
+            &[0, 2, 2],
+            &[0],
+            &[0, 2],
+            &[1, 2],
+            &[1],
+            &[1, 2, 3],
+            &[3],
+            &[3],
+        ];
+        for keys in lanes {
+            let resources = keys
+                .iter()
+                .map(|&id| ResourceAccess {
+                    key: ResourceKey::NonceDomain {
+                        chain: Chain::Base,
+                        sender: Address::with_last_byte(id),
+                    },
+                    mode: AccessMode::Write,
+                })
+                .collect();
+            arena
+                .push_vertex(test_vertex("update", Address::ZERO, resources))
+                .expect("vertex");
+        }
+
+        let mut expected = arena.clone();
+        let expected_topo = unranked_pass4d_reference(&mut expected);
+        let config = crate::passes::FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut acc = crate::passes::OptimizationAccumulator::default();
+        let actual_topo =
+            crate::passes::serialization::run_pass4_serialization(&mut arena, &config, &mut acc)
+                .expect("pass4");
+        assert_eq!(actual_topo, expected_topo);
+        assert_eq!(arena.edges(), expected.edges());
+    }
+
+    #[test]
     fn pass4_multilane_diamond_with_overlapping_lanes_matches_unranked_reference() {
         use hpm_execution_ir::{AccessMode, ResourceKey};
 
