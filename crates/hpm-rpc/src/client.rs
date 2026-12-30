@@ -447,6 +447,7 @@ pub struct PinnedBatchWindow {
     reported: AtomicBool,
     reduced: OnceLock<tokio::time::Instant>,
     recovery: Semaphore,
+    stopped: Notify,
 }
 
 impl Default for PinnedBatchWindow {
@@ -457,6 +458,7 @@ impl Default for PinnedBatchWindow {
             reported: AtomicBool::new(false),
             reduced: OnceLock::new(),
             recovery: Semaphore::new(4),
+            stopped: Notify::new(),
         }
     }
 }
@@ -496,11 +498,27 @@ impl PinnedBatchWindow {
         // later arrivals behind this read. Retain only the slot we use.
         let slot = if (repeated && attempt > 0) || shared {
             let needed = u32::try_from(DEFAULT_MAX_IN_FLIGHT_RPCS - RECOVERY_WIDTH + 1).ok()?;
-            slots.acquire_many(needed).await.ok()?.split(1)?
+            // A waiting retry can reserve every free slot. If a sibling
+            // confirms rejection, give that capacity back to healthy peers
+            // without waiting for unrelated in-flight arrays to finish.
+            let stopped = self.stopped.notified();
+            if self.recovery.is_closed() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return None,
+                permits = slots.acquire_many(needed) => permits.ok()?.split(1)?,
+            }
         } else {
             slots.acquire().await.ok()?
         };
         (!self.recovery.is_closed()).then_some((slot, local))
+    }
+
+    fn close(&self) {
+        self.recovery.close();
+        self.stopped.notify_waiters();
     }
 
     fn reduce(&self, delay: Duration) {
@@ -5154,7 +5172,7 @@ impl ErpcClient {
                     }
                     Err(_) => {
                         if let Some(w) = window {
-                            w.recovery.close();
+                            w.close();
                         }
                         return None;
                     }
@@ -5186,7 +5204,7 @@ impl ErpcClient {
             };
             let Some(delay) = self.read_retry_delay(chain, METHOD, attempt, layer, detail) else {
                 if let Some(w) = window {
-                    w.recovery.close();
+                    w.close();
                 }
                 return None;
             };
@@ -8330,6 +8348,46 @@ mod tests {
         assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rejected_pinned_history_releases_queued_retries_before_healthy_reads_finish() {
+        let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let healthy = super::PinnedBatchWindow::default();
+        let busy = super::PinnedBatchWindow::default();
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push(healthy.acquire(&reports, &slots, 0).await.unwrap());
+        }
+        let sibling = busy.acquire(&reports, &slots, 0).await.unwrap();
+        busy.reduce(Duration::ZERO);
+        busy.reduce(Duration::ZERO);
+
+        // The retry is first in the FIFO and needs more than the free slots.
+        // A sibling then confirms rejection while all 16 healthy reads remain active.
+        let reject = async {
+            assert_eq!(slots.available_permits(), 0);
+            drop(sibling);
+            busy.close();
+        };
+        let waits = async {
+            tokio::join!(
+                biased;
+                busy.acquire(&reports, &slots, 1),
+                healthy.acquire(&reports, &slots, 0),
+                reject,
+            )
+        };
+        let (retry, peer, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
+            .await
+            .expect("a refused retry must not block the healthy history");
+        assert!(retry.is_none());
+        let peer = peer.unwrap();
+        assert!(peer.1.is_none());
+        assert_eq!(busy.recovery.available_permits(), 4);
+        drop((active, peer));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
     #[tokio::test]
     async fn two_throttled_histories_narrow_peers_only_when_resuming() {
         use futures_util::FutureExt as _;
@@ -8355,7 +8413,7 @@ mod tests {
         }
         assert_eq!(busy.recovery.available_permits(), 4);
         assert!(read().now_or_never().unwrap().unwrap().1.is_none());
-        busy.recovery.close();
+        busy.close();
 
         assert!(second.acquire(&reports, &slots, 1).now_or_never().is_none());
         assert!(read().now_or_never().is_none());
