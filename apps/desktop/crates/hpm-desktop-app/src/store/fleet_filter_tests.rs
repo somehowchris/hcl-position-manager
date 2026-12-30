@@ -200,3 +200,52 @@ fn stale_mirrors_live_values_privacy_and_frozen_rows_keep_their_fallbacks() {
     );
     search(&mut app, "wet");
 }
+
+#[test]
+fn frozen_search_reuses_the_live_list_without_rebinding_the_chart() {
+    let mut app = fleet_app();
+    let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+    let frozen = app.visible_fleet_rows().to_vec();
+    let dots = app.fleet_gap_dots.as_ptr();
+    let _ = app.dispatch_core(hydrate(11));
+    search(&mut app, "w");
+    let live = app.live_fleet_rows().as_ptr();
+    for query in ["we", "wet", "weth", "w"] {
+        search(&mut app, query);
+        assert_eq!(app.live_fleet_rows().as_ptr(), live);
+        assert_eq!(app.visible_fleet_rows(), frozen);
+        assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+    }
+    // A different result with the same row count still replaces the live list.
+    search(&mut app, "usdc");
+    assert_eq!(app.visible_fleet_rows(), frozen);
+    let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+    assert_synced(&app);
+    assert!(
+        app.visible_fleet_rows()
+            .iter()
+            .map(|row| row.id.as_str())
+            .eq(["b", "c"])
+    );
+    assert!(
+        app.visible_fleet_rows()
+            .iter()
+            .all(|row| row.label == "USDC" && row.realizable_raw == 11_000_000)
+    );
+}
+
+#[test]
+fn clearing_frozen_search_keeps_chain_choices_after_an_empty_refresh() {
+    let mut app = fleet_app();
+    let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+    let mut empty = hydrate(11);
+    if let AppCommand::HydrateLiveSnapshot(payload) = &mut empty {
+        payload.fleet_rows.clear();
+    }
+    let _ = app.dispatch_core(empty);
+    assert_eq!(app.live_fleet_rows(), []);
+    assert_eq!(app.visible_fleet_rows().len(), 4);
+    search(&mut app, "w");
+    search(&mut app, "");
+    assert_eq!(app.all_known_chains, ["arb", "base"]);
+}

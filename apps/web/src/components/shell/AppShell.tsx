@@ -10,7 +10,15 @@ import { AlpineBrandMark } from "@/components/glacier/BrandArt";
 import { QuietToggleGroup, ToggleDivider } from "@/components/glacier/Surfaces";
 import { allowWorkbenchSseRelease, useSseStore } from "@/lib/api/sse-store";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
-import type { MessageKey } from "@/lib/i18n/messages";
+import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
+
+// Let the catalog load while the native picker is open. Tabbing past it,
+// hovering and rendering an English page still incur no catalog request.
+function prepareLocalePicker(): void {
+  void loadDeChCatalog().catch(() => {
+    // Selection can retry if the speculative request failed.
+  });
+}
 
 /**
  * Pages that only display data, and may therefore give up their event stream while the tab is
@@ -257,6 +265,8 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     };
   }, [mobileNavOpen]);
 
+  // The default partial prefetch returns no page content on these dynamic
+  // routes. A click would wait for it and then fetch the route again.
   const renderNavigation = (compact: boolean) => (
     <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "workbench-nav-groups"}>
       {NAV_GROUPS.map((group) => (
@@ -272,6 +282,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
+                  prefetch={false}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
@@ -348,6 +359,13 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         data-testid={isMobileDrawer ? undefined : "locale-select"}
         aria-label={t("topbar.localeLabel")}
         value={locale}
+        onPointerDown={(ev) => {
+          if (ev.button === 0) prepareLocalePicker();
+        }}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter" || ev.key === " " || ev.key === "F4" ||
+              (ev.altKey && ev.key === "ArrowDown")) prepareLocalePicker();
+        }}
         onChange={(ev) =>
           setLocale(ev.target.value as AppLocale, {
             reason: "user-select",
@@ -408,6 +426,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
                 <Link
                   href="/"
+                  prefetch={false}
                   aria-label={t("app.brandFull")}
                   className="flex items-center gap-2.5 rounded-lg py-1 text-ink shrink-0"
                 >

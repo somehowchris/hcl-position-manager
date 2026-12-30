@@ -8,10 +8,12 @@
 //!   structs rejecting `den == 0`.
 
 use core::cmp::Ordering;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use alloy_primitives::U256;
-use hpm_kernel::{BPS_DENOMINATOR, Rounding, checked_mul_div_u256, gcd_u256, health_ratio_ge_bps};
+use hpm_kernel::{
+    BPS_DENOMINATOR, Rounding, apply_bps_u256, checked_mul_div_u256, gcd_u256, health_ratio_ge_bps,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::DomainError;
@@ -158,7 +160,26 @@ impl<A: Copy + Eq + fmt::Display> Quantity<A> {
     ///
     /// Returns [`DomainError::Math`] on overflow.
     pub fn apply_bps(self, bps: Bps, rounding: Rounding) -> Result<Self, DomainError> {
-        self.mul_div(U256::from(bps.raw()), U256::from(BPS_DENOMINATOR), rounding)
+        let limbs = *self.raw.as_limbs();
+        if let [lo, 0, 0, 0] = limbs {
+            let b = bps.raw();
+            let raw = if b == 0 {
+                0
+            } else if b == BPS_DENOMINATOR {
+                lo
+            } else {
+                apply_bps_u64_nonzero(lo, b, rounding)
+            };
+            return Ok(Self {
+                asset: self.asset,
+                raw: U256::from(raw),
+            });
+        }
+        let scaled = apply_bps_u256(limbs, bps.raw(), rounding)?;
+        Ok(Self {
+            asset: self.asset,
+            raw: U256::from_limbs(scaled),
+        })
     }
 }
 
@@ -211,31 +232,112 @@ pub struct SignedBaseValue {
     pub magnitude: U256,
 }
 
-/// Two-digit ASCII decimal lookup table (`"00"`, `"01"`, ..., `"99"`).
-const DEC_DIGITS_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+/// Two-digit ASCII decimal lookup table (`["00", "01", ..., "99"]`).
+const DEC_DIGITS_PAIRS: [[u8; 2]; 100] = [
+    *b"00", *b"01", *b"02", *b"03", *b"04", *b"05", *b"06", *b"07", *b"08", *b"09", *b"10", *b"11",
+    *b"12", *b"13", *b"14", *b"15", *b"16", *b"17", *b"18", *b"19", *b"20", *b"21", *b"22", *b"23",
+    *b"24", *b"25", *b"26", *b"27", *b"28", *b"29", *b"30", *b"31", *b"32", *b"33", *b"34", *b"35",
+    *b"36", *b"37", *b"38", *b"39", *b"40", *b"41", *b"42", *b"43", *b"44", *b"45", *b"46", *b"47",
+    *b"48", *b"49", *b"50", *b"51", *b"52", *b"53", *b"54", *b"55", *b"56", *b"57", *b"58", *b"59",
+    *b"60", *b"61", *b"62", *b"63", *b"64", *b"65", *b"66", *b"67", *b"68", *b"69", *b"70", *b"71",
+    *b"72", *b"73", *b"74", *b"75", *b"76", *b"77", *b"78", *b"79", *b"80", *b"81", *b"82", *b"83",
+    *b"84", *b"85", *b"86", *b"87", *b"88", *b"89", *b"90", *b"91", *b"92", *b"93", *b"94", *b"95",
+    *b"96", *b"97", *b"98", *b"99",
+];
+
+/// Multiplicative inverse of `625` modulo `2^64`.
+const INV_625_MOD_2_64: u64 = 0xd288_ce70_3afb_7e91;
+
+/// `2^64 mod 625`.
+const POW2_64_MOD_625: u64 = 366;
+
+/// Single-limb Hensel basis-point scaling `lo * bps / 10_000` for `0 < bps < 10_000`.
+#[inline]
+fn apply_bps_u64_nonzero(lo: u64, bps: u32, rounding: Rounding) -> u64 {
+    let prod = u128::from(lo).wrapping_mul(u128::from(bps));
+    let low4 = split_u128(prod).0 & 15;
+    let (x_lo, x_hi) = split_u128(prod >> 4);
+    let rem625 = x_lo
+        .checked_rem(625)
+        .unwrap_or(0)
+        .wrapping_add(x_hi.wrapping_mul(POW2_64_MOD_625))
+        .checked_rem(625)
+        .unwrap_or(0);
+    let q = x_lo.wrapping_sub(rem625).wrapping_mul(INV_625_MOD_2_64);
+    match rounding {
+        Rounding::Down => q,
+        Rounding::Up => {
+            if (rem625 | low4) == 0 {
+                q
+            } else {
+                q.wrapping_add(1)
+            }
+        }
+    }
+}
+
+/// Base-`10^19` chunk divisor (`0x8ac7_2304_89e8_0000 >= 2^63`, already normalized).
+const TEN_19: u64 = 10_000_000_000_000_000_000;
+
+/// Möller–Granlund 2-by-1 reciprocal `floor((2^128 - 1) / 10^19) - 2^64`.
+const RECIP_TEN_19: u64 = 0xd83c_94fb_6d2a_c34a;
+
+/// Exact division-free Möller–Granlund 2-by-1 division of `(u1 * 2^64 + u0)` by `10^19`.
+///
+/// Precondition: `u1 < TEN_19`.
+#[inline]
+fn div_rem_2by1_ten19(u1: u64, u0: u64) -> (u64, u64) {
+    let (lo, hi) = split_u128(u128::from(RECIP_TEN_19).wrapping_mul(u128::from(u1)));
+    let (q0, carry0) = lo.overflowing_add(u0);
+    let mut q1 = hi
+        .wrapping_add(u1)
+        .wrapping_add(u64::from(carry0))
+        .wrapping_add(1);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(TEN_19));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(TEN_19);
+    }
+    if r >= TEN_19 {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(TEN_19);
+    }
+    (q1, r)
+}
 
 #[inline]
-fn write_u64_digits_backwards(mut val: u64, buf: &mut [u8; 40], mut pos: usize) -> usize {
+fn digits_pair(val: u32) -> [u8; 2] {
+    let idx = usize::try_from(val).unwrap_or(0);
+    DEC_DIGITS_PAIRS.get(idx).copied().unwrap_or(*b"00")
+}
+
+#[inline]
+fn write_u32_8digits(val: u32) -> [u8; 8] {
+    let hi4 = val.checked_div(10_000).unwrap_or(0);
+    let lo4 = val.checked_rem(10_000).unwrap_or(0);
+    let [a0, a1] = digits_pair(hi4.checked_div(100).unwrap_or(0));
+    let [a2, a3] = digits_pair(hi4.checked_rem(100).unwrap_or(0));
+    let [a4, a5] = digits_pair(lo4.checked_div(100).unwrap_or(0));
+    let [a6, a7] = digits_pair(lo4.checked_rem(100).unwrap_or(0));
+    [a0, a1, a2, a3, a4, a5, a6, a7]
+}
+
+#[inline]
+fn write_u64_digits_backwards(mut val: u64, buf: &mut [u8; 80], mut pos: usize) -> usize {
     while val >= 100 {
-        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        let rem = u32::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
         val = val.checked_div(100).unwrap_or(0);
-        let lut_idx = rem.saturating_mul(2);
+        let pair = digits_pair(rem);
         pos = pos.saturating_sub(2);
-        if let (Some(dst), Some(src)) = (
-            buf.get_mut(pos..pos.saturating_add(2)),
-            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
-        ) {
-            dst.copy_from_slice(src);
+        if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+            dst.copy_from_slice(&pair);
         }
     }
     if val >= 10 {
-        let lut_idx = usize::try_from(val).unwrap_or(0).saturating_mul(2);
+        let pair = digits_pair(u32::try_from(val).unwrap_or(0));
         pos = pos.saturating_sub(2);
-        if let (Some(dst), Some(src)) = (
-            buf.get_mut(pos..pos.saturating_add(2)),
-            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
-        ) {
-            dst.copy_from_slice(src);
+        if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+            dst.copy_from_slice(&pair);
         }
     } else {
         let d = u8::try_from(val).unwrap_or(0);
@@ -248,41 +350,101 @@ fn write_u64_digits_backwards(mut val: u64, buf: &mut [u8; 40], mut pos: usize) 
 }
 
 #[inline]
-fn write_u64_fixed_19_backwards(mut val: u64, buf: &mut [u8; 40], mut pos: usize) -> usize {
-    for _ in 0..9 {
-        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
-        val = val.checked_div(100).unwrap_or(0);
-        let lut_idx = rem.saturating_mul(2);
-        pos = pos.saturating_sub(2);
-        if let (Some(dst), Some(src)) = (
-            buf.get_mut(pos..pos.saturating_add(2)),
-            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
-        ) {
-            dst.copy_from_slice(src);
-        }
+fn write_u64_fixed_19_backwards(val: u64, buf: &mut [u8; 80], pos: usize) -> usize {
+    let q_hi = val.checked_div(100_000_000).unwrap_or(0);
+    let lo8 = u32::try_from(val.checked_rem(100_000_000).unwrap_or(0)).unwrap_or(0);
+    let top3 = u32::try_from(q_hi.checked_div(100_000_000).unwrap_or(0)).unwrap_or(0);
+    let mid8 = u32::try_from(q_hi.checked_rem(100_000_000).unwrap_or(0)).unwrap_or(0);
+    let start = pos.saturating_sub(19);
+    if let Some(dst) = buf.get_mut(start..pos)
+        && let Ok(chunk) = <&mut [u8; 19]>::try_from(dst)
+    {
+        let top_d = u8::try_from(top3.checked_div(100).unwrap_or(0)).unwrap_or(0);
+        let [t1, t2] = digits_pair(top3.checked_rem(100).unwrap_or(0));
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = write_u32_8digits(mid8);
+        let [l0, l1, l2, l3, l4, l5, l6, l7] = write_u32_8digits(lo8);
+        *chunk = [
+            b'0'.wrapping_add(top_d),
+            t1,
+            t2,
+            m0,
+            m1,
+            m2,
+            m3,
+            m4,
+            m5,
+            m6,
+            m7,
+            l0,
+            l1,
+            l2,
+            l3,
+            l4,
+            l5,
+            l6,
+            l7,
+        ];
     }
-    let d = u8::try_from(val).unwrap_or(0);
-    pos = pos.saturating_sub(1);
-    if let Some(slot) = buf.get_mut(pos) {
-        *slot = b'0'.saturating_add(d);
-    }
-    pos
+    start
 }
 
-/// Formats a `u128` magnitude with explicit [`Sign`] into a single allocated `String` via a
-/// 40-byte stack buffer (max 39 decimal digits + optional `'-'`).
+/// Formats a 2-limb `(lo, hi)` `u128` magnitude backwards into `buf[..pos]`.
 #[inline]
-fn format_signed_u128_stack(sign: Sign, mut val: u128) -> String {
-    const CHUNK_U128: u128 = 10_000_000_000_000_000_000; // 10^19
-    let mut buf = [0u8; 40];
-    let mut pos: usize = 40;
-    while val >= CHUNK_U128 {
-        let chunk = u64::try_from(val.checked_rem(CHUNK_U128).unwrap_or(0)).unwrap_or(0);
-        val = val.checked_div(CHUNK_U128).unwrap_or(0);
-        pos = write_u64_fixed_19_backwards(chunk, &mut buf, pos);
+fn write_u128_limbs_backwards(lo: u64, hi: u64, buf: &mut [u8; 80], mut pos: usize) -> usize {
+    if hi == 0 {
+        return write_u64_digits_backwards(lo, buf, pos);
     }
-    let lo = u64::try_from(val).unwrap_or(0);
-    pos = write_u64_digits_backwards(lo, &mut buf, pos);
+    if hi < TEN_19 {
+        let (q0, rem0) = div_rem_2by1_ten19(hi, lo);
+        pos = write_u64_fixed_19_backwards(rem0, buf, pos);
+        return write_u64_digits_backwards(q0, buf, pos);
+    }
+    let (q0, rem0) = div_rem_2by1_ten19(hi.wrapping_sub(TEN_19), lo);
+    pos = write_u64_fixed_19_backwards(rem0, buf, pos);
+    let (q1, rem1) = div_rem_2by1_ten19(1, q0);
+    pos = write_u64_fixed_19_backwards(rem1, buf, pos);
+    write_u64_digits_backwards(q1, buf, pos)
+}
+
+/// Formats any 4-limb `U256` magnitude with explicit [`Sign`] into a single allocated `String`
+/// via an 80-byte stack buffer (max 78 decimal digits + optional `'-'`), using division-free
+/// Möller–Granlund `10^19` limb reduction and zero `core::fmt` overhead.
+#[inline]
+fn format_signed_u256_stack(sign: Sign, limbs: [u64; 4]) -> String {
+    let [mut q0, mut q1, mut q2, mut q3] = limbs;
+    let mut buf = [0u8; 80];
+    let mut pos: usize = 80;
+    if (q2 | q3) != 0 {
+        let (nq3, r3) = if q3 >= TEN_19 {
+            (1u64, q3.wrapping_sub(TEN_19))
+        } else {
+            (0u64, q3)
+        };
+        let (nq2, r2) = if (r3 | q2) == 0 {
+            (0, 0)
+        } else {
+            div_rem_2by1_ten19(r3, q2)
+        };
+        let (nq1, r1) = div_rem_2by1_ten19(r2, q1);
+        let (nq0, c0) = div_rem_2by1_ten19(r1, q0);
+        pos = write_u64_fixed_19_backwards(c0, &mut buf, pos);
+        q3 = nq3;
+        q2 = nq2;
+        q1 = nq1;
+        q0 = nq0;
+        while (q2 | q3) != 0 {
+            // `q3 <= 1 < TEN_19` after the first pass.
+            let (mq2, mr2) = div_rem_2by1_ten19(q3, q2);
+            let (mq1, mr1) = div_rem_2by1_ten19(mr2, q1);
+            let (mq0, mc) = div_rem_2by1_ten19(mr1, q0);
+            pos = write_u64_fixed_19_backwards(mc, &mut buf, pos);
+            q3 = 0;
+            q2 = mq2;
+            q1 = mq1;
+            q0 = mq0;
+        }
+    }
+    pos = write_u128_limbs_backwards(q0, q1, &mut buf, pos);
     if matches!(sign, Sign::Negative) {
         pos = pos.saturating_sub(1);
         if let Some(slot) = buf.get_mut(pos) {
@@ -404,19 +566,7 @@ impl SignedBaseValue {
     /// Formats the exact signed decimal integer string (e.g. `"-125000"` or `"420000"`).
     #[must_use]
     pub fn to_raw_signed_string(&self) -> String {
-        if let [lo, hi, 0, 0] = *self.magnitude.as_limbs() {
-            let val = u128::from(lo) | u128::from(hi).wrapping_shl(64);
-            return format_signed_u128_stack(self.sign, val);
-        }
-        match self.sign {
-            Sign::Positive => self.magnitude.to_string(),
-            Sign::Negative => {
-                let mut out = String::with_capacity(79);
-                out.push('-');
-                let _ = write!(out, "{}", self.magnitude);
-                out
-            }
-        }
+        format_signed_u256_stack(self.sign, *self.magnitude.as_limbs())
     }
 }
 
@@ -838,6 +988,105 @@ mod tests {
                     normalized.to_raw_signed_string(),
                     expected_norm,
                     "normalized SignedBaseValue({sign:?}, {mag}) formatting mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_base_value_to_raw_signed_string_pow10_and_prng() {
+        let denom = AssetId::native(Chain::Base);
+        let ten = U256::from(10u64);
+        let mut pow10 = U256::from(1u64);
+        for _ in 0..=77 {
+            for delta in [0u64, 1, 2] {
+                if let Some(m) = pow10.checked_sub(U256::from(delta)) {
+                    let s = SignedBaseValue::new(denom, Sign::Negative, m);
+                    let expected = if m.is_zero() {
+                        String::from("0")
+                    } else {
+                        format!("-{m}")
+                    };
+                    assert_eq!(s.to_raw_signed_string(), expected, "pow10 sub mismatch");
+                }
+                if let Some(m) = pow10.checked_add(U256::from(delta)) {
+                    let s = SignedBaseValue::new(denom, Sign::Positive, m);
+                    assert_eq!(
+                        s.to_raw_signed_string(),
+                        m.to_string(),
+                        "pow10 add mismatch"
+                    );
+                }
+            }
+            pow10 = pow10.saturating_mul(ten);
+        }
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state ^ (state >> 30)
+        };
+        for limbs_count in 1..=4 {
+            for _ in 0..512 {
+                let l0 = next_u64();
+                let l1 = if limbs_count >= 2 { next_u64() } else { 0 };
+                let l2 = if limbs_count >= 3 { next_u64() } else { 0 };
+                let l3 = if limbs_count >= 4 { next_u64() } else { 0 };
+                let mag = U256::from_limbs([l0, l1, l2, l3]);
+                let sign = if (l0 & 1) == 0 {
+                    Sign::Positive
+                } else {
+                    Sign::Negative
+                };
+                let v = SignedBaseValue::new(denom, sign, mag);
+                let expected = match v.sign {
+                    Sign::Positive => mag.to_string(),
+                    Sign::Negative => format!("-{mag}"),
+                };
+                assert_eq!(
+                    v.to_raw_signed_string(),
+                    expected,
+                    "prng SignedBaseValue formatting mismatch for {mag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quantity_apply_bps_prng_parity() {
+        let asset = AssetId::native(Chain::Base);
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state ^ (state >> 29)
+        };
+        let edge_bps = [0u32, 1, 5, 30, 500, 9_999, 10_000];
+        for i in 0..1_024usize {
+            let mag = match i % 5 {
+                0 => U256::from(next_u64()),
+                1 => U256::from_limbs([next_u64(), next_u64(), 0, 0]),
+                2 => U256::from_limbs([next_u64(), next_u64(), next_u64(), 0]),
+                3 => U256::from_limbs([next_u64(), next_u64(), next_u64(), next_u64()]),
+                _ => U256::MAX.saturating_sub(U256::from(u64::try_from(i).unwrap_or(0))),
+            };
+            let bps_raw = if i < edge_bps.len() {
+                edge_bps.get(i).copied().unwrap_or(0)
+            } else {
+                u32::try_from(next_u64() % 10_001).unwrap_or(0)
+            };
+            let bps = Bps::new(bps_raw).expect("valid bps");
+            let qty = Quantity::new(asset, mag);
+            for rounding in [Rounding::Down, Rounding::Up] {
+                let got = qty.apply_bps(bps, rounding).expect("apply_bps ok");
+                let expected = qty
+                    .mul_div(U256::from(bps_raw), U256::from(BPS_DENOMINATOR), rounding)
+                    .expect("mul_div ok");
+                assert_eq!(
+                    got, expected,
+                    "apply_bps mismatch for ({mag}, {bps_raw}, {rounding:?})"
                 );
             }
         }

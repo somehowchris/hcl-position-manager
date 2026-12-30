@@ -3634,6 +3634,65 @@ mod tests {
         );
     }
 
+    const MAX_TEST_WORKERS: usize = 16;
+
+    fn run_indexed_parallel<T: Sync>(
+        items: &[T],
+        check: impl Fn(usize, &T) -> Result<(), String> + Sync,
+    ) {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::num::NonZeroUsize;
+        use std::thread;
+
+        let workers = thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_TEST_WORKERS)
+            .min(items.len().max(1));
+        if workers <= 1 {
+            for (idx, item) in items.iter().enumerate() {
+                let res = check(idx, item);
+                assert!(res.is_ok(), "{res:?}");
+            }
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let check_ref = &check;
+        let failures: Vec<String> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next;
+                handles.push(scope.spawn(move || {
+                    let mut local_err = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Err(msg) = check_ref(idx, item) {
+                            local_err.push(msg);
+                            break;
+                        }
+                    }
+                    local_err
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| vec!["worker panicked".to_owned()])
+                })
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{}",
+            failures
+                .first()
+                .map_or("parallel check failed", String::as_str)
+        );
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -3641,6 +3700,14 @@ mod tests {
     )]
     fn randomized_differential_parity_against_naive_reference() {
         use hpm_pool_state::{CustodyKind, SolidlyCurveKind};
+
+        struct DiffTrial {
+            num_tokens: usize,
+            tokens: Vec<hpm_pool_state::TokenMeta>,
+            specs: Vec<PoolSpec>,
+            first_asset: AssetId,
+            demands: Vec<TokenDemand>,
+        }
 
         let mut rng = SplitMix64::new(0xC0DE_5EED_2026_0001);
         let domains = [[0u8; 32], [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
@@ -3658,6 +3725,7 @@ mod tests {
             CheckpointAttestation::Unpreserved,
         ];
 
+        let mut trials = Vec::with_capacity(40);
         for trial in 0usize..40 {
             let num_tokens = 4usize.saturating_add(rng.next_usize(10)); // 4..13 tokens
             let mut tokens = Vec::with_capacity(num_tokens);
@@ -3777,24 +3845,6 @@ mod tests {
                 }
             }
 
-            let snap = build_test_snapshot(tokens, &specs);
-
-            // 1. Exact clearing-ratio parity across all ordered token pairs.
-            for a in 0..num_tokens {
-                for b in 0..num_tokens {
-                    if a == b {
-                        continue;
-                    }
-                    let ta = TokenId(u32::try_from(a).unwrap_or(0));
-                    let tb = TokenId(u32::try_from(b).unwrap_or(0));
-                    assert_eq!(
-                        reference_clearing_ratio(&snap, ta, tb),
-                        naive_reference_clearing_ratio(&snap, ta, tb),
-                        "trial {trial}: clearing ratio mismatch on ({a}, {b})"
-                    );
-                }
-            }
-
             // 2. Alternate small (1..=32) and large (33..=128) demand batches across thresholds.
             let num_demands = if trial.checked_rem(2) == Some(0) {
                 1usize.saturating_add(rng.next_usize(32))
@@ -3873,41 +3923,77 @@ mod tests {
                 });
             }
 
-            let opt_cow =
-                run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("opt RouterCow");
-            let ref_cow = naive_run_cow_netting(&snap, &demands, NettingMode::RouterCow)
-                .expect("naive RouterCow");
-            assert_eq!(
-                opt_cow, ref_cow,
-                "trial {trial} (n={num_demands}): RouterCow mismatch against naive reference"
-            );
+            trials.push(DiffTrial {
+                num_tokens,
+                tokens,
+                specs,
+                first_asset: *assets.first().expect("asset 0"),
+                demands,
+            });
+        }
 
-            let opt_flow =
-                run_cow_netting(&snap, &demands, NettingMode::FlowOnly).expect("opt FlowOnly");
-            let ref_flow = naive_run_cow_netting(&snap, &demands, NettingMode::FlowOnly)
-                .expect("naive FlowOnly");
-            assert_eq!(
-                opt_flow, ref_flow,
-                "trial {trial} (n={num_demands}): FlowOnly mismatch against naive reference"
-            );
+        run_indexed_parallel(&trials, |trial, t| {
+            let snap = build_test_snapshot(t.tokens.clone(), &t.specs);
+
+            // 1. Exact clearing-ratio parity across all ordered token pairs.
+            for a in 0..t.num_tokens {
+                for b in 0..t.num_tokens {
+                    if a == b {
+                        continue;
+                    }
+                    let ta = TokenId(u32::try_from(a).unwrap_or(0));
+                    let tb = TokenId(u32::try_from(b).unwrap_or(0));
+                    let opt = reference_clearing_ratio(&snap, ta, tb);
+                    let expected = naive_reference_clearing_ratio(&snap, ta, tb);
+                    if opt != expected {
+                        return Err(format!(
+                            "trial {trial}: clearing ratio mismatch on ({a}, {b}): opt={opt:?} expected={expected:?}"
+                        ));
+                    }
+                }
+            }
+
+            let num_demands = t.demands.len();
+            let opt_cow = run_cow_netting(&snap, &t.demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: opt RouterCow err {e}"))?;
+            let ref_cow = naive_run_cow_netting(&snap, &t.demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: naive RouterCow err {e}"))?;
+            if opt_cow != ref_cow {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): RouterCow mismatch against naive reference"
+                ));
+            }
+
+            let opt_flow = run_cow_netting(&snap, &t.demands, NettingMode::FlowOnly)
+                .map_err(|e| format!("trial {trial}: opt FlowOnly err {e}"))?;
+            let ref_flow = naive_run_cow_netting(&snap, &t.demands, NettingMode::FlowOnly)
+                .map_err(|e| format!("trial {trial}: naive FlowOnly err {e}"))?;
+            if opt_flow != ref_flow {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): FlowOnly mismatch against naive reference"
+                ));
+            }
 
             // Inject an absent token demand and check flow_only_residuals parity too.
             let missing = AssetId::erc20(Chain::Base, test_addr(999_999));
-            let mut demands_absent = demands;
+            let mut demands_absent = t.demands.clone();
             demands_absent.push(TokenDemand::simple(
-                *assets.first().expect("asset 0"),
+                t.first_asset,
                 missing,
                 U256::from(123u64),
                 U256::from(1u64),
             ));
-            let opt_res = flow_only_residuals(&snap, &demands_absent).expect("opt residuals");
-            let ref_res =
-                naive_flow_only_residuals(&snap, &demands_absent).expect("naive residuals");
-            assert_eq!(
-                opt_res, ref_res,
-                "trial {trial} (n={num_demands}): flow_only_residuals mismatch against naive reference"
-            );
-        }
+            let opt_res = flow_only_residuals(&snap, &demands_absent)
+                .map_err(|e| format!("trial {trial}: opt residuals err {e}"))?;
+            let ref_res = naive_flow_only_residuals(&snap, &demands_absent)
+                .map_err(|e| format!("trial {trial}: naive residuals err {e}"))?;
+            if opt_res != ref_res {
+                return Err(format!(
+                    "trial {trial} (n={num_demands}): flow_only_residuals mismatch against naive reference"
+                ));
+            }
+            Ok(())
+        });
     }
 
     fn build_weth_usdc_test_fixture() -> (PoolSnapshot, AssetId, AssetId) {
@@ -4049,7 +4135,8 @@ mod tests {
         let (snap, weth, usdc) = build_weth_usdc_test_fixture();
         let domain = [0x42u8; 32];
         let mut rng = SplitMix64::new(0xC077_BEEF_1010_2026);
-        for trial in 0..160usize {
+        let mut trials: Vec<Vec<TokenDemand>> = Vec::with_capacity(160);
+        for _ in 0..160usize {
             let num_demands = 34usize.saturating_add(rng.next_usize(96));
             let mut demands = Vec::with_capacity(num_demands);
             for _ in 0..num_demands {
@@ -4115,14 +4202,23 @@ mod tests {
                     kind: SwapDemandKind::SpendBucket,
                 });
             }
-            let opt = run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("opt fuzz");
-            let expected =
-                naive_run_cow_netting(&snap, &demands, NettingMode::RouterCow).expect("ref fuzz");
-            assert_eq!(
-                opt, expected,
-                "bucket pruning differential fuzz mismatch on trial {trial} (n={num_demands})"
-            );
+            trials.push(demands);
         }
+
+        let snap_ref = &snap;
+        run_indexed_parallel(&trials, |trial, demands| {
+            let opt = run_cow_netting(snap_ref, demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: opt fuzz err {e}"))?;
+            let expected = naive_run_cow_netting(snap_ref, demands, NettingMode::RouterCow)
+                .map_err(|e| format!("trial {trial}: ref fuzz err {e}"))?;
+            if opt != expected {
+                return Err(format!(
+                    "bucket pruning differential fuzz mismatch on trial {trial} (n={})",
+                    demands.len()
+                ));
+            }
+            Ok(())
+        });
     }
 
     #[test]

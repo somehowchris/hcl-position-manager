@@ -9,8 +9,10 @@
 //! reuse).
 
 use std::fmt;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hpm_domain::Chain;
@@ -126,17 +128,18 @@ impl MdbxStateBridge {
 
     /// Serves requests until all [`MdbxSnapshotHandle`] clones drop, releasing the MDBX RO txn.
     pub fn run_until_closed(self, rx: &mpsc::Receiver<StateReadRequest>) {
-        while let Ok(req) = rx.recv() {
+        while let Ok(req) = recv_responsive(rx) {
             self.serve_request(req);
         }
     }
 
-    /// Spawns a dedicated named worker thread owning `provider` and returns a concrete zero-`dyn`
+    /// Dispatches `provider` onto a reusable lock-free MDBX worker thread (falling back to a
+    /// dedicated thread if all pool slots are concurrently busy) and returns a concrete zero-`dyn`
     /// [`MdbxSnapshotHandle`].
     ///
     /// # Errors
     ///
-    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn the worker thread.
+    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn a worker thread.
     pub fn spawn(
         chain: Chain,
         block_number: u64,
@@ -144,17 +147,254 @@ impl MdbxStateBridge {
         provider: StateProviderBox,
         capacity: usize,
     ) -> Result<MdbxSnapshotHandle, MdbxBridgeError> {
-        let (handle, rx) =
-            MdbxSnapshotHandle::channel_pair(chain, block_number, block_hash, capacity.max(1));
+        let effective_capacity = capacity.clamp(1, EPHEMERAL_CHANNEL_MAX_CAPACITY);
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair_with_code_cache(
+            chain,
+            block_number,
+            block_hash,
+            effective_capacity,
+            SharedCodeCache::new(EPHEMERAL_CODE_CACHE_CAPACITY),
+        );
         let bridge = Self::new(chain, block_number, block_hash, provider);
-        thread::Builder::new()
-            .name(format!("hpm-mdbx-op-{block_number}"))
-            .spawn(move || bridge.run_until_closed(&rx))
-            .map_err(|source| MdbxBridgeError::ThreadSpawn {
-                block_number,
-                source,
-            })?;
+        dispatch_pooled_bridge(bridge, rx)?;
         Ok(handle)
+    }
+}
+
+const WORKER_POOL_SIZE: usize = 16;
+const EPHEMERAL_CHANNEL_MAX_CAPACITY: usize = 16;
+const EPHEMERAL_CODE_CACHE_CAPACITY: usize = 255;
+const ADAPTIVE_SPIN_BATCH: u32 = 64;
+const ADAPTIVE_SPIN_BUDGET: Duration = Duration::from_micros(150);
+const OVERFLOW_RETRY_SPINS: u32 = 32;
+
+const SLOT_UNINIT: u8 = 0;
+const SLOT_IDLE: u8 = 1;
+const SLOT_BUSY: u8 = 2;
+const SLOT_DEAD: u8 = 3;
+
+const WORKER_POOL_NAMES: [&str; WORKER_POOL_SIZE] = [
+    "hpm-mdbx-op-0",
+    "hpm-mdbx-op-1",
+    "hpm-mdbx-op-2",
+    "hpm-mdbx-op-3",
+    "hpm-mdbx-op-4",
+    "hpm-mdbx-op-5",
+    "hpm-mdbx-op-6",
+    "hpm-mdbx-op-7",
+    "hpm-mdbx-op-8",
+    "hpm-mdbx-op-9",
+    "hpm-mdbx-op-10",
+    "hpm-mdbx-op-11",
+    "hpm-mdbx-op-12",
+    "hpm-mdbx-op-13",
+    "hpm-mdbx-op-14",
+    "hpm-mdbx-op-15",
+];
+
+struct PooledBridgeJob {
+    bridge: MdbxStateBridge,
+    rx: mpsc::Receiver<StateReadRequest>,
+}
+
+#[repr(align(64))]
+struct WorkerSlot {
+    state: AtomicU8,
+    job_tx: OnceLock<mpsc::SyncSender<PooledBridgeJob>>,
+}
+
+impl WorkerSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_UNINIT),
+            job_tx: OnceLock::new(),
+        }
+    }
+}
+
+struct MdbxWorkerPool {
+    slots: [WorkerSlot; WORKER_POOL_SIZE],
+}
+
+static OP_MDBX_WORKER_POOL: MdbxWorkerPool = MdbxWorkerPool {
+    slots: [
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+        WorkerSlot::new(),
+    ],
+};
+
+struct SlotPanicGuard {
+    slot: &'static WorkerSlot,
+    armed: bool,
+}
+
+impl Drop for SlotPanicGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.state.store(SLOT_DEAD, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn recv_responsive<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
+    // Tier 1: zero-clock hot spin catching back-to-back reads without kernel futex wakeups.
+    for _ in 0..ADAPTIVE_SPIN_BATCH {
+        match rx.try_recv() {
+            Ok(msg) => return Ok(msg),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+        }
+    }
+    // Tier 2: short CPU-frequency-independent time-bounded spin covering per-snapshot allocation
+    // latency, then clean blocking kernel sleep (`0%` idle CPU).
+    let start = Instant::now();
+    while start.elapsed() < ADAPTIVE_SPIN_BUDGET {
+        for _ in 0..ADAPTIVE_SPIN_BATCH {
+            match rx.try_recv() {
+                Ok(msg) => return Ok(msg),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+                Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+    }
+    rx.recv()
+}
+
+fn run_pooled_worker(slot: &'static WorkerSlot, job_rx: &mpsc::Receiver<PooledBridgeJob>) {
+    let mut panic_guard = SlotPanicGuard { slot, armed: true };
+    while let Ok(job) = recv_responsive(job_rx) {
+        let PooledBridgeJob { bridge, rx } = job;
+        // `run_until_closed` takes `bridge` by value and drops its `StateProviderBox` (releasing
+        // the MDBX RO transaction) strictly BEFORE the slot returns to `SLOT_IDLE`.
+        bridge.run_until_closed(&rx);
+        drop(rx);
+        slot.state.store(SLOT_IDLE, Ordering::Release);
+    }
+    panic_guard.armed = false;
+    slot.state.store(SLOT_DEAD, Ordering::Release);
+}
+
+fn spawn_ephemeral_bridge(
+    bridge: MdbxStateBridge,
+    rx: mpsc::Receiver<StateReadRequest>,
+) -> Result<(), MdbxBridgeError> {
+    let block_number = bridge.block_number;
+    thread::Builder::new()
+        .name(format!("hpm-mdbx-op-{block_number}"))
+        .spawn(move || bridge.run_until_closed(&rx))
+        .map(|_| ())
+        .map_err(|source| MdbxBridgeError::ThreadSpawn {
+            block_number,
+            source,
+        })
+}
+
+fn try_claim_idle_slot(mut job: PooledBridgeJob) -> Result<(), PooledBridgeJob> {
+    for slot in &OP_MDBX_WORKER_POOL.slots {
+        if slot.state.load(Ordering::Relaxed) != SLOT_IDLE {
+            continue;
+        }
+        if slot
+            .state
+            .compare_exchange(SLOT_IDLE, SLOT_BUSY, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            if let Some(tx) = slot.job_tx.get() {
+                match tx.send(job) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::SendError(returned)) => {
+                        slot.state.store(SLOT_DEAD, Ordering::Release);
+                        job = returned;
+                    }
+                }
+            } else {
+                slot.state.store(SLOT_DEAD, Ordering::Release);
+            }
+        }
+    }
+    Err(job)
+}
+
+fn dispatch_pooled_bridge(
+    bridge: MdbxStateBridge,
+    rx: mpsc::Receiver<StateReadRequest>,
+) -> Result<(), MdbxBridgeError> {
+    // Pass 1: claim the lowest-index warm idle slot first (keeping CPU & cache affinity on hot
+    // spinning workers instead of waking cold sleeping threads).
+    let mut job = match try_claim_idle_slot(PooledBridgeJob { bridge, rx }) {
+        Ok(()) => return Ok(()),
+        Err(returned) => returned,
+    };
+
+    // Pass 2: lazily spawn a single new persistent pool worker in an uninitialized slot.
+    for (idx, slot) in OP_MDBX_WORKER_POOL.slots.iter().enumerate() {
+        if slot.state.load(Ordering::Relaxed) != SLOT_UNINIT {
+            continue;
+        }
+        if slot
+            .state
+            .compare_exchange(SLOT_UNINIT, SLOT_BUSY, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let (job_tx, job_rx) = mpsc::sync_channel::<PooledBridgeJob>(1);
+            let name = WORKER_POOL_NAMES
+                .get(idx)
+                .copied()
+                .unwrap_or("hpm-mdbx-op-pool");
+            let block_number = job.bridge.block_number;
+            if let Err(source) = thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || run_pooled_worker(slot, &job_rx))
+            {
+                slot.state.store(SLOT_UNINIT, Ordering::Release);
+                return Err(MdbxBridgeError::ThreadSpawn {
+                    block_number,
+                    source,
+                });
+            }
+            // Publish `job_tx` strictly before dispatching `job` so any future caller observing
+            // `SLOT_IDLE` is guaranteed to read `Some(tx)`.
+            let _ = slot.job_tx.set(job_tx);
+            if let Some(tx) = slot.job_tx.get() {
+                match tx.send(job) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::SendError(returned)) => {
+                        slot.state.store(SLOT_DEAD, Ordering::Release);
+                        job = returned;
+                    }
+                }
+            } else {
+                slot.state.store(SLOT_DEAD, Ordering::Release);
+            }
+        }
+    }
+
+    // Brief retry in case a worker just finished dropping its previous `StateProviderBox`.
+    for _ in 0..OVERFLOW_RETRY_SPINS {
+        std::hint::spin_loop();
+    }
+    match try_claim_idle_slot(job) {
+        Ok(()) => Ok(()),
+        Err(returned) => {
+            // Fallback when all pool slots are concurrently active: spawn a dedicated thread so
+            // callers never block or hit an artificial concurrency cap.
+            spawn_ephemeral_bridge(returned.bridge, returned.rx)
+        }
     }
 }
 
@@ -188,6 +428,8 @@ pub struct PersistentMdbxBridge {
     chain: Chain,
     tx: mpsc::SyncSender<PersistentBridgeMessage>,
     control_tx: mpsc::SyncSender<PendingHeadUpdate>,
+    ack_tx: mpsc::SyncSender<()>,
+    ack_rx: mpsc::Receiver<()>,
     head_pin: PersistentHeadPin,
     code_cache: SharedCodeCache,
     current_handle: Option<MdbxSnapshotHandle>,
@@ -228,6 +470,7 @@ impl PersistentMdbxBridge {
     ) -> Result<Self, MdbxBridgeError> {
         let (tx, rx) = mpsc::sync_channel::<PersistentBridgeMessage>(capacity.max(1));
         let (control_tx, control_rx) = mpsc::sync_channel::<PendingHeadUpdate>(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         let head_pin = PersistentHeadPin::new(0, B256::ZERO);
 
         let worker = thread::Builder::new()
@@ -254,6 +497,8 @@ impl PersistentMdbxBridge {
             chain,
             tx,
             control_tx,
+            ack_tx,
+            ack_rx,
             head_pin,
             code_cache,
             current_handle: None,
@@ -382,12 +627,13 @@ impl PersistentMdbxBridge {
             })
             .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
 
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        while self.ack_rx.try_recv().is_ok() {}
         self.tx
-            .send(PersistentBridgeMessage::SwitchHead { ack: ack_tx })
+            .send(PersistentBridgeMessage::SwitchHead {
+                ack: self.ack_tx.clone(),
+            })
             .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
-        ack_rx
-            .recv()
+        recv_responsive(&self.ack_rx)
             .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
 
         let handle = MdbxSnapshotHandle::from_persistent(
@@ -438,13 +684,15 @@ impl PersistentMdbxBridge {
         {
             return;
         }
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        while self.ack_rx.try_recv().is_ok() {}
         if self
             .tx
-            .send(PersistentBridgeMessage::SwitchHead { ack: ack_tx })
+            .send(PersistentBridgeMessage::SwitchHead {
+                ack: self.ack_tx.clone(),
+            })
             .is_ok()
         {
-            let _ = ack_rx.recv();
+            let _ = recv_responsive(&self.ack_rx);
         }
     }
 
@@ -509,7 +757,7 @@ fn run_persistent_worker_loop(
     rx: &mpsc::Receiver<PersistentBridgeMessage>,
     control_rx: &mpsc::Receiver<PendingHeadUpdate>,
 ) {
-    while let Ok(msg) = rx.recv() {
+    while let Ok(msg) = recv_responsive(rx) {
         match msg {
             PersistentBridgeMessage::SwitchHead { ack } => {
                 let update = control_rx.try_recv().ok();
@@ -799,4 +1047,229 @@ where
         DEFAULT_STATE_CHANNEL_CAPACITY,
     )?;
     Ok(CanonicalStateReader::MdbxLocal(handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+    use hpm_sim::SimStateRead;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+    use super::*;
+
+    fn wait_until_provider_released(provider: &MockEthProvider) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if Arc::strong_count(&provider.accounts) == 1 {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Arc::strong_count(&provider.accounts) == 1
+    }
+
+    #[test]
+    fn pooled_bridge_releases_provider_promptly_and_isolates_witness_caches() -> eyre::Result<()> {
+        let contract = Address::repeat_byte(0x61);
+        let empty = Address::repeat_byte(0x62);
+        let code = Bytes::from_static(&[0x60, 0x07, 0x60, 0x00, 0x52, 0x00]);
+        let code_hash = keccak256(&code);
+        let slot = U256::from(5u64);
+
+        let provider_with_code = MockEthProvider::default();
+        let hash_a = B256::repeat_byte(0xA1);
+        provider_with_code.add_header(
+            hash_a,
+            Header {
+                number: 100,
+                ..Default::default()
+            },
+        );
+        provider_with_code.add_account(
+            contract,
+            ExtendedAccount::new(3, U256::from(999u64))
+                .with_bytecode(Bytes::clone(&code))
+                .extend_storage([(B256::from(slot), U256::from(42u64))]),
+        );
+        provider_with_code.add_account(empty, ExtendedAccount::new(0, U256::ZERO));
+
+        for seq in 0u64..32 {
+            let reader = pin_canonical_mdbx_reader(
+                &provider_with_code,
+                Chain::Optimism,
+                100u64.saturating_add(seq),
+                hash_a,
+            )?;
+            let acct = reader
+                .basic_account(contract)?
+                .ok_or_else(|| eyre::eyre!("contract missing at seq {seq}"))?;
+            assert_eq!(acct.nonce, 3);
+            assert!(acct.code.is_none());
+            assert_eq!(reader.basic_account(empty)?, None);
+            assert_eq!(reader.storage_at(contract, slot)?, U256::from(42u64));
+            assert_eq!(
+                reader.code_by_hash(code_hash)?.original_byte_slice(),
+                code.as_ref()
+            );
+            assert_eq!(reader.block_hash(100)?, hash_a);
+            drop(reader);
+        }
+        assert!(
+            wait_until_provider_released(&provider_with_code),
+            "pooled worker must drop StateProviderBox promptly after handle drop"
+        );
+
+        // Verify a subsequent snapshot on a provider WITHOUT `code_hash` still fails closed with
+        // `SimError::MissingWitness` (no cross-snapshot bytecode leakage across `spawn()` calls).
+        let provider_without_code = MockEthProvider::default();
+        let hash_b = B256::repeat_byte(0xB2);
+        provider_without_code.add_header(
+            hash_b,
+            Header {
+                number: 101,
+                ..Default::default()
+            },
+        );
+        let reader_b =
+            pin_canonical_mdbx_reader(&provider_without_code, Chain::Optimism, 101, hash_b)?;
+        assert!(matches!(
+            reader_b.code_by_hash(code_hash),
+            Err(SimError::MissingWitness { .. })
+        ));
+        drop(reader_b);
+        assert!(wait_until_provider_released(&provider_without_code));
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_bridge_handles_overflow_concurrency_and_multithreaded_stress() -> eyre::Result<()> {
+        let addr = Address::repeat_byte(0x77);
+        let slot = U256::from(9u64);
+        let provider = MockEthProvider::default();
+        let block_hash = B256::repeat_byte(0xC3);
+        provider.add_header(
+            block_hash,
+            Header {
+                number: 500,
+                ..Default::default()
+            },
+        );
+        provider.add_account(
+            addr,
+            ExtendedAccount::new(8, U256::from(1234u64))
+                .extend_storage([(B256::from(slot), U256::from(888u64))]),
+        );
+
+        // Hold more live handles concurrently than `WORKER_POOL_SIZE` to exercise ephemeral
+        // overflow fallback without blocking or deadlocking.
+        let overflow_count = WORKER_POOL_SIZE.saturating_add(6);
+        let mut live_handles = Vec::with_capacity(overflow_count);
+        for i in 0..overflow_count {
+            let state_box = provider.state_by_block_hash(block_hash)?;
+            let handle = MdbxStateBridge::spawn(
+                Chain::Optimism,
+                500u64.saturating_add(u64::try_from(i).unwrap_or(0)),
+                block_hash,
+                state_box,
+                DEFAULT_STATE_CHANNEL_CAPACITY,
+            )?;
+            live_handles.push(handle);
+        }
+        for handle in &live_handles {
+            assert_eq!(handle.storage_at(addr, slot)?, U256::from(888u64));
+        }
+        drop(live_handles);
+        assert!(wait_until_provider_released(&provider));
+
+        // Multi-threaded concurrent stress.
+        let mut joins = Vec::with_capacity(8);
+        for tid in 0u64..8 {
+            let p_clone = provider.clone();
+            joins.push(thread::spawn(move || -> eyre::Result<()> {
+                for iter in 0u64..20 {
+                    let reader = pin_canonical_mdbx_reader(
+                        &p_clone,
+                        Chain::Optimism,
+                        1_000u64
+                            .saturating_add(tid.saturating_mul(100))
+                            .saturating_add(iter),
+                        block_hash,
+                    )?;
+                    assert_eq!(reader.storage_at(addr, slot)?, U256::from(888u64));
+                }
+                Ok(())
+            }));
+        }
+        for j in joins {
+            j.join()
+                .map_err(|_| eyre::eyre!("stress worker thread panicked"))??;
+        }
+        assert!(wait_until_provider_released(&provider));
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_bridge_reuses_ack_channel_and_releases_old_providers_synchronously()
+    -> eyre::Result<()> {
+        let addr = Address::repeat_byte(0x88);
+        let slot = U256::from(2u64);
+        let code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]);
+        let code_hash = keccak256(&code);
+
+        let p1 = MockEthProvider::default();
+        p1.add_account(
+            addr,
+            ExtendedAccount::new(1, U256::from(10u64))
+                .with_bytecode(Bytes::clone(&code))
+                .extend_storage([(B256::from(slot), U256::from(101u64))]),
+        );
+        let p2 = MockEthProvider::default();
+        p2.add_account(
+            addr,
+            ExtendedAccount::new(2, U256::from(20u64))
+                .extend_storage([(B256::from(slot), U256::from(202u64))]),
+        );
+
+        let mut bridge = PersistentMdbxBridge::spawn_idle(Chain::Optimism, 16)?;
+        let h1 = bridge.switch_head(10, B256::repeat_byte(0x10), p1.latest()?)?;
+        assert_eq!(h1.storage_at(addr, slot)?, U256::from(101u64));
+        assert_eq!(
+            h1.code_by_hash(code_hash)?.original_byte_slice(),
+            code.as_ref()
+        );
+        assert_eq!(Arc::strong_count(&p1.accounts), 2);
+
+        let h2 = bridge.switch_head(11, B256::repeat_byte(0x11), p2.latest()?)?;
+        // Prior provider must be dropped synchronously BEFORE `switch_head` returns.
+        assert_eq!(Arc::strong_count(&p1.accounts), 1);
+        assert_eq!(Arc::strong_count(&p2.accounts), 2);
+        assert!(matches!(
+            h1.storage_at(addr, slot),
+            Err(SimError::ReorgDetected { .. })
+        ));
+        assert_eq!(h2.storage_at(addr, slot)?, U256::from(202u64));
+        // Warm SharedCodeCache still serves `code_hash` even though `p2` omits it.
+        assert_eq!(
+            h2.code_by_hash(code_hash)?.original_byte_slice(),
+            code.as_ref()
+        );
+
+        bridge.release_head();
+        assert_eq!(Arc::strong_count(&p2.accounts), 1);
+        assert!(matches!(
+            h2.storage_at(addr, slot),
+            Err(SimError::ReorgDetected { .. })
+        ));
+
+        let h3 = bridge.switch_head(12, B256::repeat_byte(0x12), p1.latest()?)?;
+        assert_eq!(h3.storage_at(addr, slot)?, U256::from(101u64));
+        bridge.shutdown();
+        assert_eq!(Arc::strong_count(&p1.accounts), 1);
+        Ok(())
+    }
 }

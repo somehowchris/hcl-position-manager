@@ -33,6 +33,7 @@
  *   `source: "demo", signable: false`.
  */
 
+import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
@@ -47,6 +48,9 @@ import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
 
+// Only this process can revalidate its own tags. A restart or another
+// replica causes a full response. No session or portfolio is stored here.
+const POSITIONS_TAG_KEY = randomBytes(32);
 const PROBLEM_JSON = "application/problem+json; charset=utf-8";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 /** Hard cap on proxied request bodies (2 MiB). */
@@ -546,6 +550,17 @@ async function handleProxy(
     }
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+    // Only the workbench uses this hint. A restarted daemon may have an
+    // earlier head than the last cursor observed by the browser.
+    if (
+      method === "GET" &&
+      joinedPath === "/v1/events" &&
+      session.kind === "cookie" &&
+      !lastEventId &&
+      req.nextUrl.searchParams.has("last_event_id")
+    ) {
+      headers["X-HPM-Resync-If-Ahead"] = "1";
+    }
     const traceparent = req.headers.get("traceparent");
     if (traceparent) headers["traceparent"] = traceparent;
     const requestId = req.headers.get("x-request-id");
@@ -553,13 +568,23 @@ async function handleProxy(
     // Caller header verbatim, or this browser's own scoped session — never the shared root token.
     if (session.kind !== "anonymous") headers["X-HPM-Session"] = session.value;
 
+    // Stop buffering abandoned reports, even after upstream headers arrive.
+    // History uses POST for a read. Keep writes on their existing deadlines.
+    // A hidden tab can drop its event stream before the upstream has answered.
+    // Without `req.signal` that stream stays open until garbage collection.
+    const cancelOnDisconnect =
+      (method === "GET" && isSse) ||
+      (method === "GET" &&
+        (joinedPath === "/v1/review/latest" ||
+          joinedPath === "/v1/positions" ||
+          joinedPath === "/v1/protocols")) ||
+      (method === "POST" && joinedPath === "/v1/analyze");
     const fetchInit: RequestInit = {
       method,
       headers,
-      // Hidden tabs drop their stream and large reads, often before the upstream has answered.
-      // Without `req.signal` such a stream stays open at the API until garbage collection. Only
-      // for GET: a simulation must finish even if the user moves on to Review meanwhile.
-      signal: method === "GET" ? AbortSignal.any([controller.signal, req.signal]) : controller.signal,
+      signal: cancelOnDisconnect
+        ? AbortSignal.any([controller.signal, req.signal])
+        : controller.signal,
       cache: "no-store",
     };
     if (bodyBytes !== undefined) fetchInit.body = bodyBytes;
@@ -600,6 +625,31 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    // Revalidate only opted-in workbench reads after the complete live
+    // body arrives. Bind the tag to the verified session and upstream. Use a
+    // weak tag because the same decoded bytes can also be sent with gzip.
+    if (
+      joinedPath === "/v1/positions" &&
+      method === "GET" &&
+      !req.nextUrl.search &&
+      req.headers.get("x-hpm-positions-validator") === "1" &&
+      session.kind === "cookie" &&
+      !isDemoMode() &&
+      mayCompress &&
+      upstream.status === 200 &&
+      responseSource === "live"
+    ) {
+      const digest = createHmac("sha256", POSITIONS_TAG_KEY)
+        .update(JSON.stringify([session.value, upstreamUrl, contentType]))
+        .update(new Uint8Array(rawBody))
+        .digest("base64url");
+      const tag = `W/"hpm-positions-${digest}"`;
+      responseHeaders.set("ETag", tag);
+      responseHeaders.append("Vary", "X-HPM-Positions-Validator");
+      if (req.headers.get("if-none-match") === tag) {
+        return new Response(null, { status: 304, headers: responseHeaders });
+      }
+    }
     const init = { status: upstream.status, headers: responseHeaders };
     const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
     return gzipped ?? new Response(rawBody, init);

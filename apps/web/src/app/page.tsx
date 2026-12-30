@@ -10,7 +10,9 @@ export default async function ReviewDeskPage({
 }) {
   const [{ plan, execution }, initialResult] = await Promise.all([
     searchParams,
-    loadInitialLatestReview(),
+    // The desk needs an immediate preview. Its fresh clock read fills the
+    // shared cache with the complete graph after hydration.
+    loadInitialLatestReview("desk-preview"),
   ]);
   const expectedReview = plan === undefined && execution === undefined ? undefined : {
     planId: typeof plan === "string" ? plan : "",

@@ -101,11 +101,6 @@ class GlacierSseStore {
 
   public getSnapshot = (): SseStoreSnapshot => this.snapshot;
 
-  public isConnected = (): boolean => this.snapshot.connected;
-
-  /** Tells a disconnect listener that the stream was given up, and not lost. */
-  public isReleased = (): boolean => this.released;
-
   public getServerSnapshot = (): SseStoreSnapshot => INITIAL_SNAPSHOT;
 
   public hasDisconnected = (): boolean => this.hadDisconnect;
@@ -135,11 +130,20 @@ class GlacierSseStore {
     };
   };
 
+  private readonly retryOnOnline = (): void => {
+    if (this.reconnectTimer !== null && !this.eventSource) this.connect();
+  };
+
   private clearTimers(): void {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+      window.removeEventListener?.("online", this.retryOnOnline);
     }
+    this.clearStableTimer();
+  }
+
+  private clearStableTimer(): void {
     if (this.stableOpenTimer !== null) {
       clearTimeout(this.stableOpenTimer);
       this.stableOpenTimer = null;
@@ -228,8 +232,7 @@ class GlacierSseStore {
     if (typeof EventSource === "undefined") return;
     this.closeStream();
     this.released = true;
-    // The reconnect refetches everything. Replaying missed events on top would only repeat that,
-    // and after a server restart an old cursor makes the server withhold new ones.
+    // The reconnect refetches everything. Replaying missed events on top would only repeat that.
     this.pendingEvents = [];
     this.snapshot = { ...this.snapshot, lastEventId: null };
     this.markDisconnected();
@@ -265,9 +268,14 @@ class GlacierSseStore {
     }
     const delay = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(SSE_MAX_RECONNECT_MS, this.reconnectDelayMs * 2);
+    // Going online is a hint, not proof the API is back. Try once while
+    // preserving the scheduled retry in case the hint arrives too early.
+    if (window.navigator?.onLine === false) {
+      window.addEventListener("online", this.retryOnOnline, { once: true });
+    }
     this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.listeners.size === 0) return;
+      this.clearTimers();
+      if (this.listeners.size === 0 || this.eventSource) return;
       this.connect();
     }, delay);
   }
@@ -282,7 +290,7 @@ class GlacierSseStore {
   }
 
   private handleDisconnect(): void {
-    this.clearTimers();
+    this.clearStableTimer();
     this.markDisconnected();
     this.scheduleReconnect();
   }
@@ -319,7 +327,17 @@ class GlacierSseStore {
 
   private handleIncoming(ev: MessageEvent<string>, explicitTopic?: string): void {
     try {
-      const parsed = JSON.parse(ev.data) as Partial<SseTelemetryEvent> & {
+      const message = JSON.parse(ev.data) as { data?: { reason?: string } };
+      // The daemon reset the cursor and will stream from the new head.
+      // Retire any queued or displayed telemetry from the old session.
+      if (
+        explicitTopic === "stream.resync_required" &&
+        message?.data?.reason === "last_event_id_ahead_of_head"
+      ) {
+        this.pendingEvents = [];
+        this.snapshot = INITIAL_SNAPSHOT;
+      }
+      const parsed = message as Partial<SseTelemetryEvent> & {
         event?: string;
         event_type?: string;
         message?: string;
@@ -353,7 +371,6 @@ class GlacierSseStore {
   }
 
   private connect(): void {
-    this.clearTimers();
     if (typeof EventSource === "undefined") return;
 
     try {
@@ -365,6 +382,7 @@ class GlacierSseStore {
 
       es.onopen = () => {
         if (this.eventSource !== es) return;
+        this.clearTimers();
         const reconnected = this.hadDisconnect;
         this.hadDisconnect = false;
         this.openedAt = clockSample();
@@ -415,8 +433,6 @@ export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
 export const onWorkbenchReconnect = singletonStore.onReconnect;
 export const allowWorkbenchSseRelease = singletonStore.allowRelease;
-export const isWorkbenchSseConnected = singletonStore.isConnected;
-export const isWorkbenchSseReleased = singletonStore.isReleased;
 export const hasWorkbenchSseDisconnected = singletonStore.hasDisconnected;
 export const resetWorkbenchSseForTest = singletonStore.resetForTest;
 

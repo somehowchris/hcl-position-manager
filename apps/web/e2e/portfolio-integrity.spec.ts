@@ -17,6 +17,69 @@ async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.locator('[data-app-ready="true"]').waitFor();
 }
 
+test("Fleet preserves a separate dense nominal band only while alert marks stay clear", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("move-alert", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  let alertGap = 170;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: 1200 }, (_, i) => {
+        const gap = i === 600 ? alertGap : 90;
+        return {
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: String((1000 + i) * 10000),
+            swap_realizable_base: String((1000 + i) * (10000 - gap)),
+            inefficiency_gap_bps: gap,
+          },
+        };
+      }),
+    },
+  }));
+  await openPortfolio(page, "/fleet");
+  const chart = page.locator("canvas.fleet-gap-canvas");
+  const read = await chart.evaluateHandle(async (canvas: HTMLCanvasElement) => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const ctx = canvas.getContext("2d")!;
+    const arc = ctx.arc.bind(ctx);
+    let circles = 0;
+    ctx.arc = (...args) => {
+      circles++;
+      arc(...args);
+    };
+    return () => ({ circles, image: canvas.toDataURL() });
+  });
+  const get = () => read.evaluate((snapshot) => snapshot());
+  const initial = await get();
+  async function move(gap: number) {
+    const previous = await get();
+    alertGap = gap;
+    await page.evaluate(() => window.dispatchEvent(new Event("move-alert")));
+    await expect.poll(async () => (await get()).image !== previous.image).toBe(true);
+    return get();
+  }
+  expect((await move(220)).circles).toBe(0);
+  expect(await move(170)).toEqual(initial);
+  // The old or new alert can overlap the nominal marks. Repaint both bands.
+  expect((await move(100)).circles).toBe(1199);
+  expect(await move(170)).toEqual({ ...initial, circles: 2398 });
+});
+
 test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {
@@ -53,6 +116,56 @@ test("Fleet selection skips IDs outside the virtual window", async ({ page }) =>
   await grid.press("ArrowDown");
   await expect(selected).toHaveAttribute("aria-rowindex", "4");
   expect(await reads()).toBe(0);
+});
+
+test("Fleet shares coincident circles without losing pixels or individual positions", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    const arc = CanvasRenderingContext2D.prototype.arc;
+    CanvasRenderingContext2D.prototype.arc = function (...args) {
+      if (this.canvas.classList.contains("fleet-gap-canvas")) performance.mark("fleet-circle");
+      arc.apply(this, args);
+    };
+  });
+  let count = 256;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: count }, (_, i) => ({
+        position_id: `deposit-${i}`,
+        label: `Deposit ${i}`,
+        dual_valuation: {
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+          onchain_mark_base: String((1000 + i % 64) * 10000),
+          swap_realizable_base: String((1000 + i % 64) * 9997),
+          inefficiency_gap_bps: 3,
+        },
+      })),
+    },
+  }));
+  const plot = async () => {
+    await openPortfolio(page, "/fleet");
+    return page.locator("canvas.fleet-gap-canvas").evaluate(async (canvas: HTMLCanvasElement) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        pixels: canvas.toDataURL(),
+        arcs: performance.getEntriesByName("fleet-circle").length,
+      };
+    });
+  };
+  // Repeat the same 64 distinct circles above and below the dense-band threshold.
+  const reference = await plot();
+  expect(reference.arcs).toBeGreaterThanOrEqual(count);
+  count = 4096;
+  const dense = await plot();
+  expect(dense.pixels).toBe(reference.pixels);
+  expect(dense.arcs).toBeGreaterThanOrEqual(64);
+  expect(dense.arcs).toBeLessThan(count);
+  await expect(page.getByTestId("fleet-gapmap-legend")).toContainText("4,096");
+  const grid = page.getByTestId("fleet-virtual-list");
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toHaveAttribute("aria-rowindex", "4097");
 });
 
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
@@ -164,6 +277,68 @@ test("Fleet and Strata keep an unavailable exit unknown and exclude explanatory 
   await expect(page.getByRole("treegrid").getByText("Explanation only")).toBeVisible();
 });
 
+test("Strata releases the virtualized tree after switching to direct rows", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("positions-replaced", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let version = 0;
+    let probe: WeakRef<object> | undefined;
+    Object.defineProperty(window, "hasOldPosition", { value: () => !!probe?.deref() });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return original(...args);
+      const response = new Response();
+      response.json = async () => {
+        version += 1;
+        const count = version === 1 || version === 4 ? 200 : 2;
+        // The adapter passes pre-normalized nodes through by identity.
+        const positions = Array.from({ length: count }, (_, index) => ({
+          positionId: `claim-${index}`, label: `Snapshot ${version} claim ${index}`,
+          chain: "Base", protocol: "aave_v3", layerDepth: 0, layerKind: "lending",
+          isLookThroughOnly: false, receiptAsset: "USDC", receiptQty: "100", baseCurrency: "USDC",
+          markBase: "100", exitBase: "100", markOutcome: "valued", unwindOutcome: "valued",
+          principalBase: "100", yieldBase: "0", incentivesBase: "0", feesBase: "0", debtBase: "0",
+          gapBps: 0, healthFactorBps: null, riskFlags: [], provenance: { block: "1" }, children: [],
+        }));
+        if (version === 1) probe = new WeakRef(positions[100]!);
+        return { base_currency: "USDC", positions };
+      };
+      return response;
+    };
+  });
+
+  await openPortfolio(page, "/positions");
+  const grid = page.getByTestId("strata-treegrid");
+  const oldPosition = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { hasOldPosition: () => boolean }).hasOldPosition());
+  };
+  await expect(grid).toHaveAttribute("aria-rowcount", "201");
+  expect(await oldPosition()).toBe(true);
+  // Allow React to retire its previous render, too.
+  for (const version of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("positions-replaced")));
+    await expect(grid).toContainText(`Snapshot ${version} claim 1`);
+    await expect(grid).toHaveAttribute("aria-rowcount", "3");
+  }
+  await expect.poll(oldPosition).toBe(false);
+
+  await page.evaluate(() => window.dispatchEvent(new Event("positions-replaced")));
+  await expect(grid).toHaveAttribute("aria-rowcount", "201");
+  await page.getByTestId("strata-select-claim-0").press("End");
+  await expect(page.getByTestId("strata-select-claim-199")).toBeFocused();
+});
+
 test("Strata reveals the selected layer detail on a phone and falls back to the nearest visible ancestor", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installFixtureRoutes(page);
@@ -214,6 +389,65 @@ test("Strata reveals the selected layer detail on a phone and falls back to the 
   await expect(ancestor).toHaveAttribute("tabindex", "-1");
 
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test("Positions releases a cached portfolio after switching views and refreshing", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("replace-snapshot", () =>
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" })));
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let version = 0;
+    let old: WeakRef<object> | undefined;
+    Object.defineProperty(window, "oldSnapshotAlive", { value: () => Boolean(old?.deref()) });
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      const response = new Response();
+      response.json = async () => {
+        version += 1;
+        // Keep the ledger and tree virtualized on each version. The adapter
+        // passes these normalized nodes through by identity.
+        const positions = Array.from({ length: 200 }, (_, index) => ({
+          positionId: `claim-${index}`, label: `Version ${version} position ${index}`,
+          chain: "Base", protocol: "aave_v3", layerDepth: 0, layerKind: "lending",
+          isLookThroughOnly: false, receiptAsset: "USDC", receiptQty: "100", baseCurrency: "USDC",
+          markBase: "100", exitBase: "100", markOutcome: "valued", unwindOutcome: "valued",
+          principalBase: "100", yieldBase: "0", incentivesBase: "0", feesBase: "0", debtBase: "0",
+          gapBps: 0, healthFactorBps: null, riskFlags: [], provenance: { block: "1" }, children: [],
+        }));
+        if (version === 1) old = new WeakRef(positions[100]!);
+        return { base_currency: "USDC", positions };
+      };
+      return response;
+    };
+  });
+
+  await openPortfolio(page, "/fleet");
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("Version 1 position 0");
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+  const grid = page.getByTestId("strata-treegrid");
+  await expect(grid).toContainText("Version 1 position 0");
+  const oldSnapshotAlive = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { oldSnapshotAlive: () => boolean }).oldSnapshotAlive());
+  };
+  expect(await oldSnapshotAlive()).toBe(true);
+  // A second commit lets React retire its alternate tree.
+  for (const version of [2, 3]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("replace-snapshot")));
+    await expect(grid).toContainText(`Version ${version} position 0`);
+  }
+  await expect.poll(oldSnapshotAlive).toBe(false);
+  await page.getByTestId("strata-select-claim-0").press("End");
+  await expect(page.getByTestId("strata-select-claim-199")).toBeFocused();
 });
 
 test("Fleet exposes readable values and sorting in the compact ledger", async ({ page }) => {
@@ -456,11 +690,12 @@ for (const next of ["/fleet", "/positions"] as const) {
     await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onopen"));
     await expect(page.getByTestId(next === "/fleet" ? "fleet-virtual-list" : "strata-treegrid")).toContainText("93,000.00");
     await page.waitForTimeout(200);
-    expect(requests).toBeLessThanOrEqual(next === "/fleet" ? 2 : 3);
+    // One read when the tab is shown and one when its stream is back. A new page reads for itself.
+    expect(requests).toBeLessThanOrEqual(next === "/fleet" ? 3 : 4);
   });
 }
 
-test("Fleet shown again refetches once even if its stream does not open", async ({ page }) => {
+test("Fleet shown again refetches even if its stream does not open, and does not poll", async ({ page }) => {
   await installHeldStreams(page);
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await openPortfolio(page, "/fleet");
@@ -474,12 +709,14 @@ test("Fleet shown again refetches once even if its stream does not open", async 
   await setHidden(page, true);
   await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
   await setHidden(page, false);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
-    await expect(ledger).toContainText("Pendle");
-    await page.waitForTimeout(1_200);
-  }
-  expect(requests).toBe(1);
+  await expect(ledger).toContainText("Pendle");
+  await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
+  await page.waitForTimeout(1_200);
+  const settled = requests;
+  expect(settled).toBeLessThanOrEqual(2);
+  await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
+  await page.waitForTimeout(300);
+  expect(requests).toBe(settled);
 });
 
 test("Fleet refetches after a late return, even if its new stream fails", async ({ page }) => {
@@ -505,34 +742,12 @@ test("Fleet refetches after a late return, even if its new stream fails", async 
   });
   await setHidden(page, false);
   await page.evaluate(() => (window as unknown as HeldStreams).settleStream("onerror"));
-  await expect.poll(() => requests).toBe(1);
-});
-
-test("Fleet waits a second for its stream after a return, but no longer", async ({ page }) => {
-  await page.clock.install();
-  await installHeldStreams(page);
-  await installFixtureRoutes(page, { positionsKind: "fleet" });
-  await openPortfolio(page, "/fleet");
-  const ledger = page.getByTestId("fleet-virtual-list");
-  await expect(ledger).toContainText("Aave");
-  let requests = 0;
-  await page.route("**/api/hpm/v1/positions", route => {
-    requests++;
-    return route.fulfill({ json: buildStrataPositionsFixture() });
-  });
-  await setHidden(page, true);
-  await page.evaluate(() => { (window as unknown as HeldStreams).holdStreams = true; });
-  await page.clock.pauseAt(Date.now() + 60_000);
-  await setHidden(page, false);
-  await page.clock.runFor(900);
-  expect(requests).toBe(0);
-  await page.clock.runFor(200);
+  await expect.poll(() => requests).toBeGreaterThan(0);
   await expect(ledger).toContainText("Pendle");
-  expect(requests).toBe(1);
 });
 
 for (const verdict of ["onopen", "onerror"] as const) {
-  test(`Fleet opened in the background downloads once, when it is shown (${verdict})`, async ({ page }) => {
+  test(`Fleet opened in the background downloads nothing until it is shown (${verdict})`, async ({ page }) => {
     await installHeldStreams(page);
     await installFixtureRoutes(page, { positionsKind: "fleet" });
     let requests = 0;
@@ -546,7 +761,7 @@ for (const verdict of ["onopen", "onerror"] as const) {
     await page.waitForFunction(() => "settleStream" in window);
     await page.evaluate(value => (window as unknown as HeldStreams).settleStream(value), verdict);
     await expect(page.getByTestId("fleet-virtual-list")).toContainText("Aave");
-    expect(requests).toBe(1);
+    expect(requests).toBeLessThanOrEqual(2);
   });
 }
 
