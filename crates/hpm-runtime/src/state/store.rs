@@ -573,7 +573,7 @@ impl StateStore {
         holder: Address,
         addr: &ResourceAddress,
     ) -> Result<(), StateError> {
-        self.write(|txn| drop_binding(txn, chain, holder, addr))
+        self.write(|txn| drop_binding(txn, chain, holder, addr, |_, _| {}))
     }
 
     /// Reserves the exact earmark amounts a run consumes, when it starts (§8.4).
@@ -685,7 +685,16 @@ impl StateStore {
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
             let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
-            for group in ops.chunk_by(|a, b| is_release(a) && is_release(b)) {
+            let is_forget = |op: &StateOp| matches!(op, StateOp::Forget { .. });
+            for group in ops
+                .chunk_by(|a, b| (is_release(a) && is_release(b)) || (is_forget(a) && is_forget(b)))
+            {
+                if let [StateOp::Forget { resource }, rest @ ..] = group
+                    && !rest.is_empty()
+                {
+                    forget_batch(txn, &scope, resource, rest)?;
+                    continue;
+                }
                 // Short runs avoid building a lookup and rereading the selected rows.
                 if group.len() >= 4 && try_release_batch(txn, &scope, group, policies)? {
                     continue;
@@ -1762,6 +1771,7 @@ fn drop_binding(
     chain: Chain,
     holder: Address,
     addr: &ResourceAddress,
+    mut visit: impl FnMut(&PendingKind, ExecutableId),
 ) -> Result<(), StateError> {
     {
         let pending = txn.open_table(PENDING)?;
@@ -1775,7 +1785,10 @@ fn drop_binding(
             let Some(row) = get_row::<_, PendingRow>(&pending, &pk)? else {
                 continue;
             };
-            if in_flight(&row.record.state) && may_touch(&row.record.kind, addr) {
+            if !in_flight(&row.record.state) {
+                continue;
+            }
+            if may_touch(&row.record.kind, addr) {
                 return Err(StateError::BindingInFlight {
                     chain,
                     holder,
@@ -1783,8 +1796,62 @@ fn drop_binding(
                     executable: row.record.executable,
                 });
             }
+            visit(&row.record.kind, row.record.executable);
         }
     }
+    remove_binding(txn, chain, holder, addr)
+}
+
+/// Forget only changes bindings and their secondary index. During the first
+/// scan remember the earliest later conflict, breaking ties by chain and
+/// pending index order. Defer reporting it until that exact removal so
+/// corrupt rows and earlier operations still fail in their original order.
+fn forget_batch(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    first: &ResourceAddress,
+    rest: &[StateOp],
+) -> Result<(), StateError> {
+    let mut blocked_at = rest.len();
+    let mut blocker = None;
+    for chain in scope.chains() {
+        drop_binding(txn, chain, scope.holder, first, |kind, executable| {
+            if let Some(index) = rest.iter().take(blocked_at).position(
+                |op| matches!(op, StateOp::Forget {resource} if may_touch(kind, resource)),
+            ) {
+                blocked_at = index;
+                blocker = Some((chain, executable));
+            }
+        })?;
+    }
+    for (index, op) in rest.iter().enumerate() {
+        let StateOp::Forget { resource } = op else {
+            continue;
+        };
+        for chain in scope.chains() {
+            if index == blocked_at
+                && let Some((blocked_chain, executable)) = blocker
+                && chain == blocked_chain
+            {
+                return Err(StateError::BindingInFlight {
+                    chain,
+                    holder: scope.holder,
+                    address: resource.to_string(),
+                    executable,
+                });
+            }
+            remove_binding(txn, chain, scope.holder, resource)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_binding(
+    txn: &WriteTransaction,
+    chain: Chain,
+    holder: Address,
+    addr: &ResourceAddress,
+) -> Result<(), StateError> {
     let key = binding_key(chain, holder, addr);
     if let Some(removed) = txn.open_table(BINDINGS)?.remove(key.as_slice())? {
         let binding: BindingRecord = decode_row(removed.value())?;
@@ -2131,7 +2198,7 @@ fn apply_op(
         StateOp::Unmanage { resource, .. } => unmanage(txn, scope, resource),
         StateOp::Forget { resource } => scope
             .chains()
-            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource)),
+            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource, |_, _| {})),
         StateOp::ResplitEarmarks { policy, from, to } => {
             let target = policies
                 .get(policy)
