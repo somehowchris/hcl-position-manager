@@ -4491,6 +4491,9 @@ enum CheckedLogScript {
 #[derive(Clone, Copy)]
 enum DenseReply {
     Valid,
+    Shuffled,
+    MissingId,
+    ProtocolError,
     ShortTransactionHash,
     WrongHeight,
 }
@@ -4537,7 +4540,11 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
         // Block 125 is in the second array, after a successful live probe.
         if item.pointer("/params/0").and_then(Value::as_str) == Some("0x7d") {
             match reply {
-                DenseReply::Valid => {}
+                DenseReply::Valid | DenseReply::Shuffled => {}
+                DenseReply::ProtocolError => {
+                    return rpc_error(id, -32003, "invalid block selector");
+                }
+                DenseReply::MissingId => return rpc_result(&Value::Null, Value::Null),
                 DenseReply::ShortTransactionHash => hashes.push(json!("0x00")),
                 DenseReply::WrongHeight => {
                     // The block hash still matches the log at the requested height.
@@ -4790,6 +4797,28 @@ const fn fault_http_response(fault: FaultScript) -> Option<&'static str> {
     }
 }
 
+fn checked_reply_status(state: &BatchFaultServerState, resp_json: &mut Value) -> &'static str {
+    let mut status = "200 OK";
+    if let (Some(CheckedLogScript::Dense(reply)), Some(items)) =
+        (state.checked_logs.as_ref(), resp_json.as_array_mut())
+    {
+        if matches!(reply, DenseReply::Shuffled)
+            && let Some(id) = items.first().and_then(|item| item.get("id")).cloned()
+        {
+            // The first reply for each ID wins, regardless of wire order.
+            items.reverse();
+            items.push(rpc_result(&id, Value::Null));
+            items.push(rpc_result(&json!("unknown"), Value::Null));
+        }
+        if matches!(reply, DenseReply::ProtocolError)
+            && items.iter().any(|item| item.get("error").is_some())
+        {
+            status = "429 Too Many Requests\r\nRetry-After: 1";
+        }
+    }
+    status
+}
+
 async fn handle_batch_fault_connection(
     stream: tokio::net::TcpStream,
     state: Arc<BatchFaultServerState>,
@@ -4866,7 +4895,7 @@ async fn handle_batch_fault_connection(
         {
             return;
         }
-        let resp_json = req.as_array().map_or_else(
+        let mut resp_json = req.as_array().map_or_else(
             || reply_batch_fault_item(&state, &req),
             |arr| {
                 if state.batch_supported.load(Ordering::SeqCst) {
@@ -4881,9 +4910,10 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
+        let status = checked_reply_status(&state, &mut resp_json);
         let payload = resp_json.to_string();
         let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
             payload.len()
         );
         if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
@@ -5390,6 +5420,9 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
     let chain = Chain::Base;
     for reply in [
         DenseReply::Valid,
+        DenseReply::Shuffled,
+        DenseReply::MissingId,
+        DenseReply::ProtocolError,
         DenseReply::ShortTransactionHash,
         DenseReply::WrongHeight,
     ] {
@@ -5416,8 +5449,21 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
             ));
             continue;
         }
-        // A malformed array item must be decoded and retried live as a singleton.
-        let retries = usize::from(matches!(reply, DenseReply::ShortTransactionHash));
+        if matches!(reply, DenseReply::ProtocolError) {
+            // The JSON-RPC error takes precedence over HTTP 429.
+            assert!(matches!(
+                result, Err(RpcError::RpcCallFailed {
+                    method: "eth_getBlockByNumber", detail, ..
+                }) if detail.contains("-32003") && detail.contains("invalid block selector")
+            ));
+            assert!(client.is_json_rpc_batch_supported(chain));
+            continue;
+        }
+        // A missing or malformed item must be retried live as a singleton.
+        let retries = usize::from(matches!(
+            reply,
+            DenseReply::ShortTransactionHash | DenseReply::MissingId
+        ));
         assert_eq!(result.unwrap().len(), 52);
         assert_eq!(state.header_items.load(Ordering::SeqCst), 50 + retries);
         assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + retries);
