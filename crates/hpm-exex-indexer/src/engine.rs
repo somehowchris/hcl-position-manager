@@ -2187,11 +2187,26 @@ fn activate_staged_with_ipc_events<'a>(
         aux_delta_rkyv,
     ) in deltas
     {
-        let block_delta_rkyv = rkyv::to_bytes::<RkyvError>(block_delta)
-            .map_err(|err| {
-                ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize block_delta: {err}"))
-            })?
-            .into_vec();
+        let capacity = size_of::<rkyv::Archived<ReversibleBlockDelta>>()
+            .saturating_add(
+                block_delta
+                    .uni_v2_deltas
+                    .len()
+                    .saturating_mul(size_of::<rkyv::Archived<hpm_pool_state::UniV2Delta>>()),
+            )
+            .saturating_add(
+                block_delta
+                    .clmm_deltas
+                    .len()
+                    .saturating_mul(size_of::<rkyv::Archived<hpm_pool_state::ClmmDelta>>()),
+            );
+        let block_delta_rkyv =
+            rkyv::api::high::to_bytes_in::<_, RkyvError>(block_delta, Vec::with_capacity(capacity))
+                .map_err(|err| {
+                    ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                        "serialize block_delta: {err}"
+                    ))
+                })?;
         touched_pool_ids.sort_unstable();
         touched_pool_ids.dedup();
         let mut delta_header = BlockStateDeltaHeader {
@@ -6013,6 +6028,94 @@ mod tests {
     }
 
     #[test]
+    fn active_readers_receive_canonical_empty_and_mixed_block_delta_archives() {
+        use hpm_pool_state::{ClmmDelta, U256Bytes, UniV2Delta};
+
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let publisher =
+            SnapshotPublisher::new(SnapshotPublisherConfig::new(dir.path())).expect("publisher");
+        let (_, mut first) = publisher.subscribe_events();
+        let (_, mut second) = publisher.subscribe_events();
+
+        for (block_number, rows) in [(1, 0), (2, 3), (3, 1_025)] {
+            let hash = B256::repeat_byte(u8::try_from(block_number).expect("block number"));
+            let delta = ReversibleBlockDelta {
+                block_number,
+                block_hash: hash.into(),
+                parent_hash: B256Bytes::default(),
+                uni_v2_deltas: (0..rows)
+                    .map(|row_index| UniV2Delta {
+                        row_index,
+                        prev_reserve0: u128::from(row_index),
+                        prev_reserve1: 2,
+                        next_reserve0: 3,
+                        next_reserve1: 4,
+                    })
+                    .collect(),
+                clmm_deltas: (0..rows)
+                    .map(|row_index| ClmmDelta {
+                        protocol: match row_index % 3 {
+                            0 => PoolKindTag::UniV3,
+                            1 => PoolKindTag::AeroCl,
+                            _ => PoolKindTag::UniV4,
+                        },
+                        row_index,
+                        prev_sqrt_price_x96: U256Bytes([3; 32]),
+                        prev_tick: -42,
+                        prev_liquidity: 0,
+                        next_sqrt_price_x96: U256Bytes([4; 32]),
+                        next_tick: 42,
+                        next_liquidity: u128::MAX,
+                    })
+                    .collect(),
+            };
+            let expected = rkyv::to_bytes::<RkyvError>(&delta).expect("canonical archive");
+            let staged = publisher
+                .stage_publication(
+                    chain,
+                    Arc::new(build_baseline_snapshot(chain, block_number, hash)),
+                    Arc::new(BridgeStateSnapshot::empty(chain, block_number, hash.into())),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        chain,
+                        block_number,
+                        hash.into(),
+                    )),
+                    SnapshotDiskPolicy::OnCadence,
+                )
+                .expect("stage");
+            let item = (
+                block_number,
+                hash.into(),
+                delta.parent_hash,
+                Vec::new(),
+                &delta,
+                vec![7; 111],
+            );
+            let result =
+                activate_staged_with_ipc_events(&publisher, chain, staged, &[], &[], [item])
+                    .expect("publish");
+            assert_eq!(result.warnings, Vec::<ExExIndexerWarning>::new());
+            for reader in [&mut first, &mut second] {
+                assert!(matches!(
+                    reader.try_recv(), Some(DualLaneItem::Bulk(event))
+                    if matches!(event.as_ref(), IndexerIpcEvent::BlockDelta(d)
+                        if d.block_number == block_number
+                            && d.block_delta_rkyv.as_slice() == expected.as_slice()
+                            && d.aux_delta_rkyv == [7; 111]
+                            && d.payload_blake3 == d.compute_payload_blake3())
+                ));
+                assert!(matches!(
+                    reader.try_recv(), Some(DualLaneItem::Bulk(event))
+                    if matches!(event.as_ref(), IndexerIpcEvent::SnapshotPublished(h)
+                        if h.block_number == block_number)
+                ));
+                assert!(reader.try_recv().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn d1_15_block_delta_is_delivered_strictly_before_snapshot_published() {
         let dir = tempdir().expect("tempdir");
         let chain = Chain::Base;
@@ -6067,6 +6170,15 @@ mod tests {
                 match ev.as_ref() {
                     IndexerIpcEvent::BlockDelta(d) => {
                         assert_eq!(d.block_number, 101);
+                        let entries = engine
+                            .wal()
+                            .load_forward_pool_deltas(chain, 100, 101)
+                            .expect("read committed delta");
+                        let (_, undo) = entries.first().expect("block 101");
+                        let expected = rkyv::to_bytes::<RkyvError>(&undo.block_delta)
+                            .expect("serialize WAL delta");
+                        assert_eq!(d.block_delta_rkyv.as_slice(), expected.as_slice());
+                        assert_eq!(d.payload_blake3, d.compute_payload_blake3());
                         bulk_order.push("BlockDelta");
                     }
                     IndexerIpcEvent::SnapshotPublished(h) => {
