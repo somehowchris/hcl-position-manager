@@ -1199,10 +1199,25 @@ impl CompileResponse {
         source: &str,
         rendered_diagnostics: Option<String>,
     ) -> Self {
-        let diagnostics = DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(source));
+        Self::from_compile_parts(
+            outcome.program.as_ref(),
+            &outcome.diagnostics,
+            source,
+            rendered_diagnostics,
+        )
+    }
+
+    /// Use the same serialization and redaction for fresh and cached diagnostics.
+    pub(crate) fn from_compile_parts(
+        program: Option<&CompiledProgram>,
+        diagnostics: &DiagnosticEnvelope,
+        source: &str,
+        rendered_diagnostics: Option<String>,
+    ) -> Self {
+        let diagnostics = DiagnosticEnvelopeDto::from_domain(diagnostics, Some(source));
         let rendered_diagnostics =
             rendered_diagnostics.map(|s| crate::error::redact_secrets(s.as_str()));
-        if let Some(program) = &outcome.program {
+        if let Some(program) = program {
             Self::from_program(program, diagnostics, rendered_diagnostics)
         } else {
             Self {
