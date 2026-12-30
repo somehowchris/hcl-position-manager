@@ -531,9 +531,11 @@ pub async fn post_plan(
                             diagnostics: outcome.diagnostics.diagnostics,
                         });
                     };
-                    if reusable && let Some(cached) = &cached {
-                        cached.remember_plan_program(&prog);
-                    }
+                    let prog = if reusable && let Some(cached) = &cached {
+                        cached.reuse_or_remember_plan_program(prog)
+                    } else {
+                        prog
+                    };
                     (prog, input_bindings, outcome.diagnostics.diagnostics)
                 }
             };
@@ -7238,6 +7240,52 @@ contract "oracle" {
     }
 
     #[tokio::test]
+    async fn concurrent_plans_share_a_compact_program_only_within_one_session() {
+        let token = "unit-read-cache-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let a = format!("{token}:1111111111111111");
+        let b = format!("{token}:2222222222222222");
+        let source = chained_read_source(TEST_CACHED_PLAN_WETH_HCL);
+        for session in [&a, &b] {
+            let reply: CompileResponse = post_authed_json(
+                app.clone(),
+                session,
+                "/v1/compile",
+                serde_json::json!({"source": source}),
+            )
+            .await;
+            assert!(reply.success);
+        }
+        let charge = state.compile_cache_stats();
+        assert_eq!(charge.0, 2);
+
+        let plan = async |session: &str, sender: Address| {
+            let reply: PlanApiResponse = post_authed_json(
+                app.clone(),
+                session,
+                "/v1/plan",
+                serde_json::json!({"source": source, "sender": sender}),
+            )
+            .await;
+            let key = AuthenticatedSession::from_token(session).session_key;
+            let saved = state.get_plan(&key, &reply.plan_id).expect("session plan");
+            assert_eq!(saved.sender, sender);
+            Arc::clone(saved.program.as_ref().expect("plan owns program"))
+        };
+        let sender = Address::repeat_byte(0x11);
+        let (first, second, foreign) = tokio::join!(
+            plan(&a, sender),
+            plan(&a, Address::repeat_byte(0x22)),
+            plan(&b, sender),
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.program_id, foreign.program_id);
+        assert!(!Arc::ptr_eq(&first, &foreign));
+        assert_eq!(state.compile_cache_stats(), charge);
+    }
+
+    #[tokio::test]
     async fn compile_cache_never_uses_a_publicly_replaced_plan_as_compiler_output() {
         let token = "unit-read-cache-token-0123456789abcdef0123456789abcdef";
         let state = build_compile_cache_test_state(token);
@@ -7257,6 +7305,19 @@ contract "oracle" {
         let plan: PlanApiResponse = serde_json::from_slice(&cold.1).expect("cold plan");
         let cached = state.get_cached_compile(&key).expect("compact entry");
         let first = cached.plan_program().expect("owned by first plan");
+        // A second worker missed before the first published its program. Finish
+        // that compile now to exercise publication without scheduling a race.
+        let competing = compile_str(
+            "strategy.hcl",
+            &source,
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        )
+        .program
+        .expect("second compiler output");
+        let shared = cached.reuse_or_remember_plan_program(Arc::new(competing));
+        assert!(Arc::ptr_eq(&first, &shared));
+        drop(shared);
         let warm = post_authed_raw(app.clone(), &session, "/v1/plan", payload.clone()).await;
         assert_eq!(warm, cold);
         let saved = state
@@ -7277,11 +7338,18 @@ contract "oracle" {
         .program
         .expect("other program");
         assert_ne!(other.program_id, first.program_id);
+        let other = Arc::new(other);
+        let distinct = cached.reuse_or_remember_plan_program(Arc::clone(&other));
+        assert!(Arc::ptr_eq(&other, &distinct));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached.plan_program().expect("still live")
+        ));
         state.cache_plan(
             &session_key,
             &plan.plan_id,
             CachedPlan {
-                program: Some(Arc::new(other)),
+                program: Some(other),
                 path: String::from("strategy.hcl"),
                 source,
                 input_bindings: BTreeMap::new(),
