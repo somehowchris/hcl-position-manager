@@ -66,6 +66,10 @@ pub const DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE: usize = 100;
 /// Maximum concurrent JSON-RPC batch array POSTs issued for multi-chunk prefetch or raw-tx backfill.
 const NITRO_RPC_BATCH_MAX_CONCURRENCY: usize = 16;
 
+/// Maximum concurrent full-block reconciliations issued during multi-block forward catch-up or
+/// deep reorg ancestry walks after cryptographic header-chain pre-discovery.
+const NITRO_RECONCILE_MAX_CONCURRENCY: usize = 16;
+
 /// Maximum concurrent individual JSON-RPC requests used when an endpoint rejects batch arrays
 /// or when isolating per-item errors after a failed mixed-state batch.
 const NITRO_RPC_FALLBACK_MAX_CONCURRENCY: usize = 16;
@@ -696,6 +700,51 @@ impl NitroRpcClient {
         let num_hex = format!("0x{block_number:x}");
         self.rpc_call("eth_getBlockByNumber", &(num_hex, false))
             .await
+    }
+
+    async fn get_block_headers_by_number_batch(
+        &self,
+        numbers: &[u64],
+    ) -> Option<Vec<Option<NitroRpcBlockHeader>>> {
+        if numbers.is_empty() {
+            return Some(Vec::new());
+        }
+        if !self.inner.batch_supported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(numbers.len());
+        for chunk in numbers.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
+            let mut entries = Vec::with_capacity(chunk.len());
+            for &num in chunk {
+                let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                entries.push(JsonRpcBatchEntry {
+                    jsonrpc: "2.0",
+                    id,
+                    method: "eth_getBlockByNumber",
+                    params: JsonRpcBatchParams::BlockHeaderByNumber(
+                        HexBlockNumberParam(num),
+                        false,
+                    ),
+                });
+            }
+            let BatchRpcOutcome::Responses(results) = self
+                .rpc_batch_raw("eth_getBlockByNumber", &entries)
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            for res in results {
+                let val = res.ok()?;
+                if val.is_null() {
+                    out.push(None);
+                } else {
+                    let header: NitroRpcBlockHeader = serde_json::from_value(val).ok()?;
+                    out.push(Some(header));
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Fetches all transaction receipts for `block_hash` via `eth_getBlockReceipts(block_hash)`.
@@ -1949,12 +1998,47 @@ struct JsonRpcBatchEntry<'a> {
     params: JsonRpcBatchParams<'a>,
 }
 
+struct HexBlockNumberParam(u64);
+
+impl Serialize for HexBlockNumberParam {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if self.0 == 0 {
+            return serializer.serialize_str("0x0");
+        }
+        let mut buf = [0u8; 18];
+        let mut pos = buf.len();
+        let mut n = self.0;
+        while n > 0 {
+            pos = pos.saturating_sub(1);
+            let nib = usize::try_from(n & 0x0f).unwrap_or(0);
+            if let (Some(slot), Some(&ch)) = (buf.get_mut(pos), HEX.get(nib)) {
+                *slot = ch;
+            }
+            n >>= 4;
+        }
+        pos = pos.saturating_sub(2);
+        if let Some(prefix) = buf.get_mut(pos..pos.saturating_add(2)) {
+            prefix.copy_from_slice(b"0x");
+        }
+        let hex_str = buf
+            .get(pos..)
+            .and_then(|slice| core::str::from_utf8(slice).ok())
+            .unwrap_or("0x0");
+        serializer.serialize_str(hex_str)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum JsonRpcBatchParams<'a> {
     AccountPinned(Address, &'a Eip1898BlockHashParam),
     StoragePinned(Address, B256, &'a Eip1898BlockHashParam),
     SingleHash([B256; 1]),
+    BlockHeaderByNumber(HexBlockNumberParam, bool),
 }
 
 enum BatchResponseWire {
@@ -4331,6 +4415,120 @@ impl NitroCanonicalReconciler {
         self.apply_ancestor_branch(ancestor_idx, &mut branch_reversed)
     }
 
+    async fn discover_ancestor_chain_hashes(
+        &self,
+        target_ref: BlockRef,
+        current_tip: BlockRef,
+        remaining_budget: usize,
+    ) -> Vec<B256> {
+        if remaining_budget <= 1
+            || target_ref.number == 0
+            || !self.rpc.inner.batch_supported.load(Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let mut verified = Vec::new();
+        let mut scan_parent = target_ref.parent_hash;
+        let mut scan_height = target_ref.number.saturating_sub(1);
+        let mut hit_ancestor = false;
+        let mut mismatched = false;
+
+        // Stage 1: forward multi-block catch-up above `current_tip.number`.
+        if target_ref.number > current_tip.number.saturating_add(1) {
+            let max_span = u64::try_from(remaining_budget).unwrap_or(u64::MAX);
+            let min_h = current_tip
+                .number
+                .saturating_add(1)
+                .max(scan_height.saturating_add(1).saturating_sub(max_span));
+            if min_h <= scan_height {
+                let numbers: Vec<u64> = (min_h..=scan_height).collect();
+                let Some(headers) = self.rpc.get_block_headers_by_number_batch(&numbers).await
+                else {
+                    return verified;
+                };
+                self.verify_header_segment(
+                    &numbers,
+                    &headers,
+                    remaining_budget,
+                    &mut verified,
+                    &mut scan_parent,
+                    &mut scan_height,
+                    &mut hit_ancestor,
+                    &mut mismatched,
+                );
+            }
+        }
+
+        // Stage 2: deep reorg ancestry walk down to `canonical_window`'s oldest block + 1.
+        if !hit_ancestor && !mismatched && verified.len() < remaining_budget && scan_height > 0 {
+            let left = remaining_budget.saturating_sub(verified.len());
+            let max_span = u64::try_from(left).unwrap_or(u64::MAX);
+            let window_oldest = self.canonical_window.front().map_or(0, |b| b.number);
+            let min_h = window_oldest
+                .saturating_add(1)
+                .max(scan_height.saturating_add(1).saturating_sub(max_span));
+            if min_h <= scan_height {
+                let numbers: Vec<u64> = (min_h..=scan_height).collect();
+                let Some(headers) = self.rpc.get_block_headers_by_number_batch(&numbers).await
+                else {
+                    return verified;
+                };
+                self.verify_header_segment(
+                    &numbers,
+                    &headers,
+                    remaining_budget,
+                    &mut verified,
+                    &mut scan_parent,
+                    &mut scan_height,
+                    &mut hit_ancestor,
+                    &mut mismatched,
+                );
+            }
+        }
+
+        verified
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "descending header-chain verifier threads explicit cursor and termination flags"
+    )]
+    fn verify_header_segment(
+        &self,
+        numbers: &[u64],
+        headers: &[Option<NitroRpcBlockHeader>],
+        budget: usize,
+        verified: &mut Vec<B256>,
+        scan_parent: &mut B256,
+        scan_height: &mut u64,
+        hit_ancestor: &mut bool,
+        mismatched: &mut bool,
+    ) {
+        for (&height, maybe_hdr) in numbers.iter().zip(headers.iter()).rev() {
+            if verified.len() >= budget {
+                break;
+            }
+            let Some(hdr) = maybe_hdr else {
+                *mismatched = true;
+                break;
+            };
+            if hdr.number != height || hdr.hash != *scan_parent {
+                *mismatched = true;
+                break;
+            }
+            verified.push(hdr.hash);
+            *scan_parent = hdr.parent_hash;
+            *scan_height = height.saturating_sub(1);
+            if self.canonical_window.iter().any(|b| b.hash == *scan_parent) {
+                *hit_ancestor = true;
+                break;
+            }
+            if height == 0 {
+                break;
+            }
+        }
+    }
+
     async fn walk_to_common_ancestor(
         &self,
         reconciled: ReconciledBlock,
@@ -4344,6 +4542,41 @@ impl NitroCanonicalReconciler {
             .canonical_window
             .iter()
             .position(|b| b.hash == cursor_parent);
+
+        if common_ancestor_pos.is_none() {
+            let remaining_budget = self.max_reorg_depth.saturating_sub(branch_reversed.len());
+            let verified_hashes = self
+                .discover_ancestor_chain_hashes(target_ref, current_tip, remaining_budget)
+                .await;
+            if !verified_hashes.is_empty() {
+                let sem = tokio::sync::Semaphore::new(NITRO_RECONCILE_MAX_CONCURRENCY);
+                let futs = verified_hashes.iter().map(|&block_hash| {
+                    let sem_ref = &sem;
+                    async move {
+                        let _permit = sem_ref.acquire().await.map_err(|_| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getBlockByHash",
+                                detail: "reconcile concurrency semaphore closed".to_owned(),
+                            }
+                        })?;
+                        self.reconcile_block(block_hash).await
+                    }
+                });
+                let results = join_all(futs).await;
+                for res in results {
+                    let parent_reconciled = res?;
+                    cursor_parent = parent_reconciled.frame.header.parent_hash;
+                    branch_reversed.push(parent_reconciled);
+                    common_ancestor_pos = self
+                        .canonical_window
+                        .iter()
+                        .position(|b| b.hash == cursor_parent);
+                    if common_ancestor_pos.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
 
         while common_ancestor_pos.is_none() && branch_reversed.len() < self.max_reorg_depth {
             let parent_reconciled = self.reconcile_block(cursor_parent).await?;
@@ -7199,5 +7432,368 @@ mod tests {
         )
         .expect("streamed convert 2");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn hex_block_number_param_serializes_canonical_minimal_hex() {
+        for num in [0u64, 1, 9, 10, 15, 16, 255, 256, 0x1234_abcd, u64::MAX] {
+            let encoded = serde_json::to_string(&HexBlockNumberParam(num)).expect("serialize");
+            assert_eq!(encoded, format!("\"0x{num:x}\""));
+        }
+    }
+
+    struct BatchMockChainState {
+        by_hash: HashMap<String, (u64, B256, B256)>,
+        by_num: HashMap<u64, (B256, B256)>,
+        fail_hashes: HashMap<String, u64>,
+    }
+
+    async fn spawn_batch_capable_mock_rpc(
+        state: Arc<BatchMockChainState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rpc");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state_ref = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let body_start = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(chunk) = tmp.get(..n) {
+                            buf.extend_from_slice(chunk);
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos.saturating_add(4);
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(buf.get(..body_start).unwrap_or(&[]));
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len().saturating_sub(body_start) < content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(chunk) = tmp.get(..n) {
+                            buf.extend_from_slice(chunk);
+                        }
+                    }
+                    let body = buf.get(body_start..).unwrap_or(&[]);
+                    let Ok(parsed): Result<serde_json::Value, _> = serde_json::from_slice(body)
+                    else {
+                        return;
+                    };
+                    let resp_val = match parsed {
+                        serde_json::Value::Array(items) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                out.push(eval_batch_mock_item(&state_ref, &item).await);
+                            }
+                            serde_json::Value::Array(out)
+                        }
+                        single => eval_batch_mock_item(&state_ref, &single).await,
+                    };
+                    let resp_body = resp_val.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    async fn eval_batch_mock_item(
+        state: &BatchMockChainState,
+        v: &serde_json::Value,
+    ) -> serde_json::Value {
+        let id = v.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+        let method = v
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let arg0 = v
+            .get("params")
+            .and_then(|p| p.get(0))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if method == "eth_getBlockByHash"
+            && let Some(&delay_ms) = state.fail_hashes.get(arg0)
+        {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": format!("mock fail for {arg0}") }
+            });
+        }
+        let result =
+            match method {
+                "eth_getBlockByNumber" => {
+                    let hex = arg0.strip_prefix("0x").unwrap_or(arg0);
+                    let num = u64::from_str_radix(hex, 16).unwrap_or(0);
+                    state.by_num.get(&num).map_or(serde_json::Value::Null, |&(h, parent)| {
+                    serde_json::json!({
+                        "number": format!("0x{num:x}"),
+                        "hash": format!("{h:#x}"),
+                        "parentHash": format!("{parent:#x}"),
+                        "stateRoot": format!("{:#x}", B256::repeat_byte(0xaa)),
+                        "timestamp": format!("0x{:x}", 1_800_000_000u64.saturating_add(num)),
+                    })
+                })
+                }
+                "eth_getBlockByHash" => state.by_hash.get(arg0).map_or(
+                    serde_json::Value::Null,
+                    |&(num, h, parent)| {
+                        serde_json::json!({
+                            "number": format!("0x{num:x}"),
+                            "hash": format!("{h:#x}"),
+                            "parentHash": format!("{parent:#x}"),
+                            "stateRoot": format!("{:#x}", B256::repeat_byte(0xaa)),
+                            "timestamp": format!("0x{:x}", 1_800_000_000u64.saturating_add(num)),
+                            "baseFeePerGas": "0x5f5e100",
+                            "transactions": []
+                        })
+                    },
+                ),
+                "eth_getBlockReceipts" | "debug_traceBlockByHash" => serde_json::json!([]),
+                _ => serde_json::Value::Null,
+            };
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    fn make_chain_hash(tag: u8, num: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = tag;
+        if let Some(tail) = bytes.get_mut(24..32) {
+            tail.copy_from_slice(&num.to_be_bytes());
+        }
+        B256::from(bytes)
+    }
+
+    fn make_seeded_ref(tag: u8, num: u64) -> BlockRef {
+        BlockRef {
+            chain: Chain::ArbitrumOne,
+            number: num,
+            hash: make_chain_hash(tag, num),
+            parent_hash: make_chain_hash(tag, num.saturating_sub(1)),
+            state_root: B256::repeat_byte(0xaa),
+            timestamp: 1_800_000_000u64.saturating_add(num),
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_concurrent_walk_matches_serial_for_catchup_and_reorg() {
+        let mut by_hash = HashMap::new();
+        let mut by_num = HashMap::new();
+
+        for n in 100u64..=116 {
+            let h = make_chain_hash(0x01, n);
+            let p = make_chain_hash(0x01, n.saturating_sub(1));
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num.insert(n, (h, p));
+        }
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+        }
+
+        // 1. 16-block forward catch-up parity (batched concurrent vs serial)
+        let state_catchup = Arc::new(BatchMockChainState {
+            by_hash: by_hash.clone(),
+            by_num: by_num.clone(),
+            fail_hashes: HashMap::new(),
+        });
+        let (addr1, srv1) = spawn_batch_capable_mock_rpc(state_catchup).await;
+        let fast_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr1}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr1}")).expect("cfg"))
+                .expect("rpc");
+        serial_client
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+
+        let mut fast_walk = NitroCanonicalReconciler::new(fast_client, 32);
+        let mut serial_walk = NitroCanonicalReconciler::new(serial_client, 32);
+        fast_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+        serial_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+
+        let fast_res = fast_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect("fast catchup");
+        let serial_res = serial_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect("serial catchup");
+        assert_eq!(fast_res, serial_res);
+        srv1.abort();
+
+        // 2. 16-block deep reorg parity (headers reflect new fork 0x02)
+        let mut by_num_fork = by_num;
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_num_fork.insert(n, (h, p));
+        }
+        let state_reorg = Arc::new(BatchMockChainState {
+            by_hash,
+            by_num: by_num_fork,
+            fail_hashes: HashMap::new(),
+        });
+        let (addr2, srv2) = spawn_batch_capable_mock_rpc(state_reorg).await;
+        let fast_client2 =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr2}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client2 =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr2}")).expect("cfg"))
+                .expect("rpc");
+        serial_client2
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+        let mut fast_walk2 = NitroCanonicalReconciler::new(fast_client2, 32);
+        let mut serial_walk2 = NitroCanonicalReconciler::new(serial_client2, 32);
+        for n in 100u64..=116 {
+            fast_walk2.push_canonical_ref(make_seeded_ref(0x01, n));
+            serial_walk2.push_canonical_ref(make_seeded_ref(0x01, n));
+        }
+        let fast_reorg = fast_walk2
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("fast reorg");
+        let serial_reorg = serial_walk2
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("serial reorg");
+        assert_eq!(fast_reorg, serial_reorg);
+        assert!(matches!(
+            fast_reorg,
+            Some((ChainFeedEvent::CanonicalReorged { .. }, _))
+        ));
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn batched_concurrent_walk_handles_midwalk_mismatch_and_descending_error_order() {
+        let mut by_hash = HashMap::new();
+        let mut by_num = HashMap::new();
+        for n in 100u64..=116 {
+            let h = make_chain_hash(0x01, n);
+            let p = make_chain_hash(0x01, n.saturating_sub(1));
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num.insert(n, (h, p));
+        }
+        let mut by_num_mismatch = by_num.clone();
+        for n in 101u64..=116 {
+            let h = make_chain_hash(0x02, n);
+            let p = if n == 101 {
+                make_chain_hash(0x01, 100)
+            } else {
+                make_chain_hash(0x02, n.saturating_sub(1))
+            };
+            by_hash.insert(format!("{h:#x}"), (n, h, p));
+            by_num_mismatch.insert(n, (h, p));
+        }
+        // Corrupt header at height 108 to force mid-walk fallback to serial parent-hash walk.
+        by_num_mismatch.insert(108, (B256::repeat_byte(0xff), B256::repeat_byte(0xfe)));
+
+        let state_mismatch = Arc::new(BatchMockChainState {
+            by_hash: by_hash.clone(),
+            by_num: by_num_mismatch,
+            fail_hashes: HashMap::new(),
+        });
+        let (addr3, srv3) = spawn_batch_capable_mock_rpc(state_mismatch).await;
+        let mismatch_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr3}")).expect("cfg"))
+                .expect("rpc");
+        let serial_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr3}")).expect("cfg"))
+                .expect("rpc");
+        serial_client
+            .inner
+            .batch_supported
+            .store(false, Ordering::Relaxed);
+        let mut mismatch_walk = NitroCanonicalReconciler::new(mismatch_client, 32);
+        let mut serial_walk = NitroCanonicalReconciler::new(serial_client, 32);
+        for n in 100u64..=116 {
+            mismatch_walk.push_canonical_ref(make_seeded_ref(0x01, n));
+            serial_walk.push_canonical_ref(make_seeded_ref(0x01, n));
+        }
+        let mm_res = mismatch_walk
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("mismatch fallback reorg");
+        let serial_res = serial_walk
+            .reconcile_and_build_event(make_chain_hash(0x02, 116))
+            .await
+            .expect("serial reorg");
+        assert_eq!(mm_res, serial_res);
+        srv3.abort();
+
+        // Deterministic descending error precedence: higher block 114 fails slower than 110,
+        // yet block 114's error must be returned matching serial descending walk.
+        let h114 = make_chain_hash(0x01, 114);
+        let h110 = make_chain_hash(0x01, 110);
+        let state_err = Arc::new(BatchMockChainState {
+            by_hash,
+            by_num,
+            fail_hashes: HashMap::from([(format!("{h114:#x}"), 40), (format!("{h110:#x}"), 0)]),
+        });
+        let (addr4, srv4) = spawn_batch_capable_mock_rpc(state_err).await;
+        let err_client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr4}")).expect("cfg"))
+                .expect("rpc");
+        let mut err_walk = NitroCanonicalReconciler::new(err_client, 32);
+        err_walk.seed_canonical_tip(make_seeded_ref(0x01, 100));
+        let err = err_walk
+            .reconcile_and_build_event(make_chain_hash(0x01, 116))
+            .await
+            .expect_err("expected error");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(&format!("{h114:#x}")),
+            "expected descending-first error for block 114, got: {msg}"
+        );
+        srv4.abort();
     }
 }
