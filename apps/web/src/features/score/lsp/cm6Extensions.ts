@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -196,6 +197,7 @@ export function toCmDiagnostics(
   doc: string | CmDocLike,
   liveDiags: readonly IntelDiagnosticDto[],
   serverDiags: readonly HclDiagnosticItem[],
+  afterQuickFix?: (view: EditorView) => void,
 ): CmDiagnostic[] {
   const docLength = doc.length;
   const result: CmDiagnostic[] = [];
@@ -226,6 +228,7 @@ export function toCmDiagnostics(
           });
           view.dispatch({ changes });
           view.focus();
+          afterQuickFix?.(view);
         },
       }));
 
@@ -613,6 +616,21 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
     });
   }
 
+  function afterQuickFix(view: EditorView) {
+    // A Quick Fix is a complete edit. Skip the typing delay for the worker,
+    // but let React clear any prior Compile diagnostics before merging again.
+    // Keep coalescing edits on large drafts where an immediate undo would
+    // otherwise pay for two expensive analyses.
+    if (
+      !disposed &&
+      view.state.doc.length <= 32_768 &&
+      client.getMode() === "wasm" &&
+      getServerDiagnostics().length === 0
+    ) {
+      forceLinting(view);
+    }
+  }
+
   async function analyze(view: Pick<EditorView, "state">) {
     if (disposed) return [];
     docVersion += 1;
@@ -636,7 +654,7 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
       const result = await running;
       if (stale()) return [];
       if (result) onAnalysisResult?.(result);
-      return toCmDiagnostics(doc, result?.diagnostics ?? [], getServerDiagnostics());
+      return toCmDiagnostics(doc, result?.diagnostics ?? [], getServerDiagnostics(), afterQuickFix);
     } finally {
       running = undefined;
     }
