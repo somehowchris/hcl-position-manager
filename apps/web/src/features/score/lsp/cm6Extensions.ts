@@ -712,7 +712,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       return null;
     }
 
-    const source = context.state.doc.toString();
+    const source = getCachedDocText(context.state.doc);
     const res = await client.complete({ source, cursor_utf16: pos });
     if (context.aborted || res.items.length === 0) return null;
 
