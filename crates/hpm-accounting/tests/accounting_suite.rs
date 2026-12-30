@@ -5144,8 +5144,20 @@ fn assert_portfolio_basis<'a>(
 }
 
 fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
-    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     let expected_lots = expected.open_lots_sorted();
+    if actual.method() == CostBasisMethod::WeightedAverage {
+        // Give every lot a turn as the first lookup after a change. Listing first or
+        // sharing one clone across lookups would populate the full spread too soon.
+        for lot in &expected_lots {
+            let probe = actual.clone();
+            assert_eq!(
+                probe.open_lot_of(&lot.position_id, lot.asset, lot.acquisition_seq),
+                Some(lot),
+                "{context}: first lookup diverged from eager reference"
+            );
+        }
+    }
+    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     assert_eq!(
         actual_lots, expected_lots,
         "{context}: open_lots() diverged from eager reference"
