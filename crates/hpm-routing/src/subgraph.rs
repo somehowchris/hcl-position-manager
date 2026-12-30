@@ -2637,6 +2637,15 @@ pub(crate) fn validate_path_endpoints(
     Ok(())
 }
 
+const fn validate_max_hops(max_hops: u8) -> Result<(), RoutingError> {
+    if max_hops == 0 || max_hops > 4 {
+        return Err(RoutingError::InvalidRequest(
+            "max_hops must be within 1..=4",
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Stage-1 subgraph dispatcher taking optional prebuilt GraphRoutingIndex and sparse mutated scores"
@@ -2657,11 +2666,7 @@ fn extract_candidate_subgraph_with_graph<'s>(
     let PathQuery {
         src, dst, max_hops, ..
     } = query;
-    if max_hops == 0 || max_hops > 4 {
-        return Err(RoutingError::InvalidRequest(
-            "max_hops must be within 1..=4",
-        ));
-    }
+    validate_max_hops(max_hops)?;
     validate_path_endpoints(snapshot, src, dst)?;
     scratch.reset();
 
