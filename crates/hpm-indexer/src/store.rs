@@ -6280,14 +6280,17 @@ fn write_snapshot_archive(snapshot: &PoolSnapshot, writer: impl Write) -> Result
         position: 0,
         failure: None,
     };
-    if let Err(err) = rkyv::api::high::to_bytes_in::<_, RkyvError>(&archive, &mut out) {
-        if let Some(error) = out.failure {
-            return Err(IndexerError::Io(error));
-        }
-        return Err(PoolStateError::Archive(err.to_string()).into());
-    }
-    out.writer.flush()?;
-    Ok(())
+    let result = match rkyv::api::high::to_bytes_in::<_, RkyvError>(&archive, &mut out) {
+        Ok(_) => out.writer.flush().map_err(IndexerError::Io),
+        Err(err) => Err(out.failure.map_or_else(
+            || PoolStateError::Archive(err.to_string()).into(),
+            IndexerError::Io,
+        )),
+    };
+    // A failed stage is discarded. Don't let BufWriter retry pending bytes
+    // on drop after either serialization or the explicit flush failed.
+    drop(out.writer.into_parts());
+    result
 }
 
 // Stage only a private inode before taking the publication lock. Its owner
@@ -7458,10 +7461,12 @@ mod cursor_tests {
 
         struct FailAt {
             remaining: usize,
+            failed_writes: usize,
         }
         impl Write for FailAt {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 if self.remaining == 0 {
+                    self.failed_writes += 1;
                     return Err(io::ErrorKind::StorageFull.into());
                 }
                 let written = self.remaining.min(buf.len());
@@ -7511,8 +7516,16 @@ mod cursor_tests {
             (actual.len() - 1, io::ErrorKind::StorageFull),
             (actual.len(), io::ErrorKind::PermissionDenied),
         ] {
-            let err = super::write_snapshot_archive(&snapshot, FailAt { remaining }).unwrap_err();
+            let mut writer = FailAt {
+                remaining,
+                failed_writes: 0,
+            };
+            let err = super::write_snapshot_archive(&snapshot, &mut writer).unwrap_err();
             assert!(matches!(err, super::IndexerError::Io(e) if e.kind() == kind));
+            assert_eq!(
+                writer.failed_writes,
+                usize::from(kind == io::ErrorKind::StorageFull)
+            );
         }
 
         let dir = tempfile::TempDir::new().unwrap();
