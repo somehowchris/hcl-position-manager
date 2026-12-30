@@ -2906,6 +2906,10 @@ mod tests {
                     .lot_id,
                 "fresh"
             );
+            // A tail read skips the index. Look up a retired lot to rebuild it before the split.
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            assert_lazy_index(&ledger);
             let other = PositionId::new("other").expect("position");
             let outward = TransferRequest {
                 transfer_id: "out".to_owned(),
