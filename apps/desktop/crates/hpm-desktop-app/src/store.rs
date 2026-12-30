@@ -727,7 +727,7 @@ pub enum DesktopMessage {
     },
 }
 
-/// One unpublished transfer list and the latest status that could contradict it.
+/// Unpublished list at the latest status, and the last status that could contradict it.
 struct PendingSagas {
     records: Vec<hpm_app_core::BridgeSagaRecord>,
     conflict_end: Instant,
@@ -3061,8 +3061,16 @@ impl HpmDesktopApp {
                             payload.sagas.clear();
                         } else if let Some(read) = saga_read {
                             self.apply_saga_read(read, &mut payload.sagas);
-                        } else {
-                            self.bridge_unavailable = self.snapshot.saga.sagas.is_empty();
+                        } else if self.snapshot.saga.sagas.is_empty() && !self.bridge_unavailable {
+                            // A partial reply must hide a confirmed empty list. All
+                            // conflicts predate the last complete request start, so
+                            // a later matching request can confirm it again.
+                            self.bridge_unavailable = true;
+                            self.pending_sagas =
+                                self.last_saga_read.as_ref().map(|last| PendingSagas {
+                                    records: Vec::new(),
+                                    conflict_end: last.start,
+                                });
                         }
                         let server_ms = payload.server_now_unix_ms;
                         let mono_ms =
@@ -4060,11 +4068,25 @@ impl HpmDesktopApp {
                     sagas.clear();
                     return;
                 }
+                // Only the list with the latest status can help a later overlap.
+                // A nested disagreement extends its conflict window. A tie rules
+                // out both lists until a read with a later status arrives.
+                let previous = self.pending_sagas.take();
                 self.reset_saga_source(false);
-                self.pending_sagas = Some(PendingSagas {
-                    records: std::mem::take(sagas),
-                    conflict_end: previous_end,
-                });
+                if read.end > previous_end {
+                    self.pending_sagas = Some(PendingSagas {
+                        records: std::mem::take(sagas),
+                        conflict_end: previous_end,
+                    });
+                } else {
+                    sagas.clear();
+                    if read.end < previous_end
+                        && let Some(mut pending) = previous
+                    {
+                        pending.conflict_end = pending.conflict_end.max(read.end);
+                        self.pending_sagas = Some(pending);
+                    }
+                }
                 return;
             }
         }
@@ -7295,6 +7317,84 @@ mod fleet_freeze_tests {
         let revision = app.snapshot.revision;
         let _ = app.update(receipt(&id, generation));
         assert_eq!(app.snapshot.revision, revision);
+    }
+
+    #[test]
+    fn nested_disagreement_cannot_replace_the_candidate_with_the_latest_status() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, id) = settled_bridge();
+        for conflict_end in [6, 10] {
+            let mut app = live();
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            let base = Instant::now();
+            let at = |offset| base + Duration::from_millis(offset);
+            let source_generation = app.fleet_source_generation;
+            let reply = |request_seq, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq,
+                result: Ok(FetchedLiveSnapshot {
+                    owner: Some([1; 20]),
+                    saga_read: Some(at(start)..at(end)),
+                    payload,
+                }),
+            };
+
+            let _ = app.update(reply(2, replacement(), 1, 5));
+            let generation = app.saga_source_generation;
+            let _ = app.update(reply(3, reserved.clone(), 3, 10));
+            assert_bridge_unavailable(&app);
+            // Delayed positions can deliver a transfer read out of status order.
+            let _ = app.update(reply(4, replacement(), 4, conflict_end));
+            assert_bridge_unavailable(&app);
+            let _ = app.update(reply(5, reserved.clone(), 6, 7));
+            assert_bridge_unavailable(&app);
+            let _ = app.update(reply(6, reserved.clone(), 7, 8));
+            assert!(app.pending_sagas.is_none());
+            if conflict_end == 10 {
+                // Both conflicting statuses tie. Only a later read can resolve it.
+                assert_bridge_unavailable(&app);
+                let _ = app.update(reply(7, reserved.clone(), 11, 12));
+            }
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            let revision = app.snapshot.revision;
+            let _ = app.update(receipt(&id, generation));
+            assert_eq!(app.snapshot.revision, revision);
+        }
+    }
+
+    #[test]
+    fn partial_refresh_hides_empty_until_a_later_matching_read() {
+        use std::time::{Duration, Instant};
+
+        let mut app = live();
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let base = Instant::now();
+        let at = |offset| base + Duration::from_millis(offset);
+        let owner = Some([1; 20]);
+        let source_generation = app.fleet_source_generation;
+        let empty = |request_seq, start, end| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                saga_read: Some(at(start)..at(end)),
+                payload: replacement(),
+            }),
+        };
+        let _ = app.update(empty(2, 3, 8));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+        complete(&mut app, 3, owner, replacement());
+        assert_bridge_unavailable(&app);
+        let _ = app.update(empty(4, 3, 9));
+        assert_bridge_unavailable(&app);
+        let _ = app.update(empty(5, 4, 10));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+
+        complete(&mut app, 6, owner, replacement());
+        complete(&mut app, 7, Some([2; 20]), replacement());
+        assert_bridge_unavailable(&app);
+        assert!(app.pending_sagas.is_none());
     }
 
     #[test]
