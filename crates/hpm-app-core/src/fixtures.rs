@@ -1262,7 +1262,7 @@ fn format_fleet_row_view(
 pub(crate) fn apply_fleet_filter_in_place(
     fleet: &mut FleetSlice,
     hidden_rows: &mut Vec<FleetRowView>,
-    hidden_prefix: &mut Option<(usize, usize)>,
+    hidden_prefixes: &mut Vec<(usize, usize)>,
     filter_only: &mut bool,
     search_query: String,
     chain_filter: Option<String>,
@@ -1277,28 +1277,36 @@ pub(crate) fn apply_fleet_filter_in_place(
 
     if filter_changed {
         let chain = chain_filter.as_deref();
-        // A match for a longer needle also matched its prefix in the same field.
-        // With the same chain filter, no previously hidden row can return.
-        let extends_query = !chain_changed
-            && needle
-                .get(..previous.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
-        let mut scan_start = 0;
-        let mut scan_end = hidden_rows.len();
-        if extends_query {
-            // Only new misses are appended. On a correction that retains this
-            // prefix, earlier misses can still be skipped without changing swap order.
-            *hidden_prefix = Some((previous.len(), scan_end));
-            scan_end = 0;
-        } else if let Some((bytes, count)) = hidden_prefix.take()
-            && !chain_changed
-            && previous
+        let shares_prefix = |bytes| {
+            previous
                 .get(..bytes)
                 .zip(needle.get(..bytes))
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            scan_start = count;
+        };
+        let mut scan_end = hidden_rows.len();
+        if chain_changed {
+            hidden_prefixes.clear();
+        } else if shares_prefix(previous.len()) {
+            // Extending the query cannot restore a hidden row. Save the shortest
+            // prefix that excludes each group so repeated deletions can skip it.
+            const MAX_PREFIXES: usize = 8;
+            if scan_end > hidden_prefixes.last().map_or(0, |&(_, count)| count) {
+                if hidden_prefixes.len() == MAX_PREFIXES {
+                    hidden_prefixes.remove(0);
+                }
+                hidden_prefixes.push((previous.len(), scan_end));
+            }
+        } else {
+            // The swaps below touch only the suffix after the last shared
+            // group. If its prefix was evicted, fall back to scanning from zero.
+            while hidden_prefixes
+                .last()
+                .is_some_and(|&(bytes, _)| !shares_prefix(bytes))
+            {
+                hidden_prefixes.pop();
+            }
         }
+        let scan_start = hidden_prefixes.last().map_or(0, |&(_, count)| count);
 
         let mut i = 0usize;
         while i < fleet.rows.len() {
