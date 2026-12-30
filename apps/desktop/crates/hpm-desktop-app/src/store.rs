@@ -1335,9 +1335,11 @@ impl HpmDesktopApp {
 
     /// Recompute cached Fleet `GapMapDot` projection & legend counts from active visible Fleet rows.
     pub fn refresh_fleet_gap_dots_cache(&mut self) {
-        let projected = project_fleet_gap_dots(
+        let dots = std::mem::take(&mut self.fleet_gap_dots);
+        let projected = project_fleet_gap_dots_into(
             self.visible_fleet_rows(),
             self.fleet_selected_row_id.as_deref(),
+            dots,
         );
         self.fleet_gap_dots = projected.dots;
         self.fleet_gap_counts = projected.counts;
@@ -6021,12 +6023,26 @@ pub fn project_fleet_gap_dots(
     rows: &[FleetRowView],
     selected_row_id: Option<&str>,
 ) -> OwnedFleetGapProjection {
+    project_fleet_gap_dots_into(rows, selected_row_id, Vec::new())
+}
+
+fn project_fleet_gap_dots_into(
+    rows: &[FleetRowView],
+    selected_row_id: Option<&str>,
+    mut dots: Vec<GapMapDot>,
+) -> OwnedFleetGapProjection {
     let sel_idx = selected_row_id
         .and_then(|id| rows.iter().position(|r| r.id == id))
         .or_else(|| (!rows.is_empty()).then_some(0));
 
     let mut counts = FleetGapCounts::default();
-    let mut dots = Vec::with_capacity(rows.len());
+    // Equal-sized snapshots can have different owners or filters. Reuse the
+    // allocation only, and release excess capacity when the row count drops.
+    if dots.capacity() == rows.len() {
+        dots.clear();
+    } else {
+        dots = Vec::with_capacity(rows.len());
+    }
 
     for (idx, r) in rows.iter().enumerate() {
         let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
@@ -8166,6 +8182,47 @@ mod fleet_freeze_tests {
         assert_eq!(row.label, "Fresh");
         assert_eq!(row.ice_realizable.display, "•••• USDC");
         assert_projection(&app);
+    }
+
+    #[test]
+    fn thaw_reuses_the_gap_buffer_and_filtering_releases_excess_capacity() {
+        for frozen in [false, true] {
+            let mut app = live();
+            let mut first = numbered_snapshot(21);
+            first.fleet_rows.first_mut().expect("position").exit_gap_bps = 310;
+            complete(&mut app, 2, Some([1; 20]), first);
+            let dots = app.fleet_gap_dots.as_ptr();
+            assert_eq!(app.fleet_gap_counts.critical, 1);
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            let mut next = numbered_snapshot(21);
+            let last = next.fleet_rows.last_mut().expect("last position");
+            last.exit_gap_bps = 400;
+            last.label = "New callout".into();
+            complete(&mut app, 3, Some([1; 20]), next);
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert_eq!(app.fleet_gap_dots.as_ptr(), dots);
+            assert_eq!(app.fleet_gap_dots.first().expect("first dot").label, "");
+            assert_eq!(
+                app.fleet_gap_dots.last().expect("last dot").label,
+                "New callout"
+            );
+            assert_projection(&app);
+
+            // Filtering brings the previously offscreen callout into the table.
+            let _ = app.update(DesktopMessage::FleetSearchChanged("New callout".into()));
+            let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+            assert_eq!(app.fleet_gap_dots.len(), 1);
+            assert!(app.fleet_gap_dots.capacity() < 21);
+            assert!(
+                accessible_value(&app, "hpm.fleet.row.row20")
+                    .expect("filtered position")
+                    .ends_with("400 bps")
+            );
+            assert_projection(&app);
+            let _ = app.update(DesktopMessage::FleetSearchChanged("missing".into()));
+            assert_eq!(app.fleet_gap_dots.capacity(), 0);
+            assert_projection(&app);
+        }
     }
 
     #[test]
