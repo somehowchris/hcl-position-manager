@@ -1262,6 +1262,7 @@ fn format_fleet_row_view(
 pub(crate) fn apply_fleet_filter_in_place(
     fleet: &mut FleetSlice,
     hidden_rows: &mut Vec<FleetRowView>,
+    hidden_prefix: &mut Option<(usize, usize)>,
     filter_only: &mut bool,
     search_query: String,
     chain_filter: Option<String>,
@@ -1282,7 +1283,22 @@ pub(crate) fn apply_fleet_filter_in_place(
             && needle
                 .get(..previous.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
-        let mut scan_end = if extends_query { 0 } else { hidden_rows.len() };
+        let mut scan_start = 0;
+        let mut scan_end = hidden_rows.len();
+        if extends_query {
+            // Only new misses are appended. On a correction that retains this
+            // prefix, earlier misses can still be skipped without changing swap order.
+            *hidden_prefix = Some((previous.len(), scan_end));
+            scan_end = 0;
+        } else if let Some((bytes, count)) = hidden_prefix.take()
+            && !chain_changed
+            && previous
+                .get(..bytes)
+                .zip(needle.get(..bytes))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            scan_start = count;
+        }
 
         let mut i = 0usize;
         while i < fleet.rows.len() {
@@ -1299,7 +1315,7 @@ pub(crate) fn apply_fleet_filter_in_place(
             }
         }
 
-        let mut j = 0usize;
+        let mut j = scan_start;
         while j < scan_end {
             let restore = hidden_rows
                 .get(j)

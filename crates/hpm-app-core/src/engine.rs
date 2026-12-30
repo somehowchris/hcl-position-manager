@@ -1170,6 +1170,8 @@ pub struct AppCore {
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
     hidden_fleet_rows: Vec<FleetRowView>,
+    // (query prefix bytes, rows already hidden before a prefix extension).
+    fleet_filter_prefix: Option<(usize, usize)>,
     // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
     live_fleet_projected: bool,
     raw_strata: Vec<RawStrataRow>,
@@ -1204,6 +1206,7 @@ impl AppCore {
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
             hidden_fleet_rows: Vec::new(),
+            fleet_filter_prefix: None,
             live_fleet_projected: false,
             raw_strata: Vec::new(),
             strata_index: HashMap::new(),
@@ -1270,6 +1273,7 @@ impl AppCore {
             raw_review,
             raw_fleet,
             hidden_fleet_rows: Vec::new(),
+            fleet_filter_prefix: None,
             live_fleet_projected: false,
             raw_strata,
             strata_index,
@@ -1659,6 +1663,7 @@ impl AppCore {
                 apply_fleet_filter_in_place(
                     &mut self.snapshot.fleet,
                     &mut self.hidden_fleet_rows,
+                    &mut self.fleet_filter_prefix,
                     filter_only,
                     search_query,
                     chain_filter,
@@ -2603,6 +2608,7 @@ impl AppCore {
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
         self.hidden_fleet_rows.clear();
+        self.fleet_filter_prefix = None;
         self.live_fleet_projected = false;
         self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
@@ -2660,6 +2666,7 @@ impl AppCore {
         // The next hydration builds fresh buffers. Don't retain the previous account's capacity.
         self.raw_fleet = Vec::new();
         self.hidden_fleet_rows.clear();
+        self.fleet_filter_prefix = None;
         self.live_fleet_projected = false;
         self.raw_strata.clear();
         self.hidden_fleet_rows.shrink_to_fit();
@@ -2775,6 +2782,7 @@ impl AppCore {
         );
         self.snapshot.fleet = fleet;
         self.hidden_fleet_rows = hidden_rows;
+        self.fleet_filter_prefix = None;
     }
 
     fn handle_set_watch_only_address(
@@ -5030,11 +5038,16 @@ mod fleet_filter_tests {
         let mut reference = AppCore::new(TestHarnessConfig::default());
         for (step, command) in commands.into_iter().enumerate() {
             if let AppCommand::UpdateFleetFilter { search_query, .. } = &command {
-                // Force a backspace (full scan) without disturbing either row partition.
+                // Force a full scan without disturbing either row partition.
+                reference.fleet_filter_prefix = None;
                 reference.snapshot.fleet.search_query = format!("{search_query}!");
             }
-            let expected = reference.dispatch(command.clone());
-            assert_eq!(core.dispatch(command), expected, "dispatch at {step}");
+            let expected = reference.dispatch_with_fleet_filter_delta(command.clone());
+            assert_eq!(
+                core.dispatch_with_fleet_filter_delta(command),
+                expected,
+                "dispatch at {step}"
+            );
             assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
             assert_eq!(
                 core.hidden_fleet_rows, reference.hidden_fleet_rows,
@@ -5063,6 +5076,64 @@ mod fleet_filter_tests {
             filter("éth!!", None, RealizableDesc),
             filter(" ", None, RealizableDesc),
         ]);
+    }
+
+    #[test]
+    fn editing_a_recent_suffix_matches_full_scan() {
+        compare_full_scan([
+            hydrate("WETH"),
+            filter("weth", None, RealizableDesc),
+            filter("wethx", None, RealizableDesc),
+            filter(" WETHX ", None, LabelAsc),
+            filter("WEtH", None, LabelAsc),
+            filter("we", None, RealizableDesc),
+            filter(" WEt ", None, RealizableDesc),
+            filter("we", None, RealizableDesc),
+            filter("wex", None, RealizableDesc),
+            filter("weth", None, ExitGapDesc),
+            filter("w", None, LabelAsc),
+            filter("we", None, LabelAsc),
+            // The previous prefix length would split the first Unicode scalar.
+            filter("É", None, LabelAsc),
+            filter("Éth", None, LabelAsc),
+            filter("É", None, LabelAsc),
+            filter("Éth", None, LabelAsc),
+            filter("éth", None, LabelAsc),
+            filter("we", Some("base"), HealthFactorAsc),
+            filter("wex", Some("base"), HealthFactorAsc),
+            filter("we", None, HealthFactorAsc),
+            filter("wex", None, RealizableDesc),
+            hydrate("WET"),
+            filter("we", None, RealizableDesc),
+            filter("wex", None, RealizableDesc),
+            AppCommand::TogglePrivacyMode,
+            filter("we", None, RealizableDesc),
+            filter("", None, RealizableDesc),
+        ]);
+    }
+
+    #[test]
+    fn replacing_fleet_partitions_discards_the_prefix() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(hydrate("USDC"));
+        for reset in [
+            hydrate("WETH"),
+            AppCommand::SetLocale {
+                locale: Locale::DeCh,
+            },
+            AppCommand::TogglePrivacyMode,
+            AppCommand::EnterDemoMode,
+            AppCommand::ExitDemoMode,
+        ] {
+            core.dispatch(filter("we", None, RealizableDesc));
+            core.dispatch(filter("wex", None, RealizableDesc));
+            assert!(
+                core.fleet_filter_prefix.is_some(),
+                "missing prefix before {reset:?}"
+            );
+            core.dispatch(reset);
+            assert_eq!(core.fleet_filter_prefix, None, "stale prefix after reset");
+        }
     }
 
     #[test]
