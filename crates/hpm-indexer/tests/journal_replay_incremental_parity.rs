@@ -677,3 +677,85 @@ fn in_place_journal_replay_fails_closed_on_pre_value_mismatch_and_oob_row() {
         "expected InvalidReference, got {err2:?}"
     );
 }
+
+#[test]
+fn replay_existing_ticks_checks_prior_liquidity_before_publishing() {
+    let chain = Chain::Base;
+    let mut base = build_multi_family_snapshot(chain, 1_000, 0, 1, 0, 0);
+    base.uni_v3
+        .tick_page_range
+        .first_mut()
+        .expect("tick range")
+        .len = 2;
+    *base
+        .uni_v3
+        .hydrated_word_bounds
+        .first_mut()
+        .expect("word bounds") = TickWordCoverage::InclusiveWords(-1, 1);
+    base.uni_v3.ticks.tick_idx = vec![120, 180];
+    base.uni_v3.ticks.liquidity_net = vec![100, -100];
+    base.uni_v3.ticks.liquidity_gross = vec![100, 100];
+    let (mut blocks, mut expected) = generate_reserve_journal_blocks(&base, 3);
+    // Mints above the current price append no primary pool delta.
+    for ((_, delta, aux), prev) in blocks.iter_mut().zip([100_u16, 110, 120]) {
+        delta.clmm_deltas.clear();
+        for (tick_idx, sign) in [(120, 1_i128), (180, -1)] {
+            aux.clmm_tick_net_deltas
+                .push(hpm_indexer::ClmmTickNetAuxDelta {
+                    protocol: PoolKindTag::UniV3,
+                    pool_row_index: 0,
+                    tick_idx,
+                    prev_liquidity_net: sign * i128::from(prev),
+                    prev_liquidity_gross: u128::from(prev),
+                    next_liquidity_net: sign * i128::from(prev + 10),
+                    next_liquidity_gross: u128::from(prev + 10),
+                });
+        }
+    }
+    expected.uni_v3.clone_from(&base.uni_v3);
+    expected.uni_v3.ticks.liquidity_net = vec![130, -130];
+    expected.uni_v3.ticks.liquidity_gross = vec![130, 130];
+    let dir = TempDir::new().expect("tempdir");
+    {
+        let store = IndexerStore::open(dir.path()).expect("open");
+        seed_store_with_base(&store, chain, &base);
+        store
+            .append_block_deltas_batch_atomic(chain, &blocks)
+            .expect("journal");
+    }
+    let store = IndexerStore::open(dir.path()).expect("recover");
+    let actual = store.active_snapshot(chain).expect("published snapshot");
+    assert_eq!(
+        actual.to_rkyv_bytes().expect("recovered").as_slice(),
+        expected.to_rkyv_bytes().expect("reference").as_slice(),
+        "all out-of-range mints must replay exactly"
+    );
+
+    blocks
+        .get_mut(1)
+        .expect("second block")
+        .2
+        .clmm_tick_net_deltas
+        .last_mut()
+        .expect("second tick")
+        .prev_liquidity_gross = 100;
+    let failed_dir = TempDir::new().expect("tempdir");
+    let failed = IndexerStore::open(failed_dir.path()).expect("open");
+    seed_store_with_base(&failed, chain, &base);
+    failed
+        .append_block_deltas_batch_atomic(chain, &blocks)
+        .expect("journal");
+    assert!(
+        matches!(
+            failed.reconcile_snapshot_with_journal(chain),
+            Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(message)))
+                if message.contains("pre-value mismatch applying block 1002")
+        ),
+        "stale tick must fail during replay"
+    );
+    assert_eq!(
+        failed.active_snapshot(chain).expect("base").header,
+        base.header,
+        "failed replay must preserve the original header"
+    );
+}

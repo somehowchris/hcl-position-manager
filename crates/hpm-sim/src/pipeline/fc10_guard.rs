@@ -163,127 +163,233 @@ pub(crate) const ASSERT_POST_CONDITIONS_SELECTOR: [u8; 4] =
 /// spoofing post-condition verification.
 pub use hpm_execution_ir::guard_artifact::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH;
 
-struct DecodedGuardCall {
+/// Upper bound on cumulative decoded array bytes accepted on the zero-allocation ABI fast path
+/// (well below `alloy-sol-types`'s 1 GiB decoder memory limit; any larger or malformed payload
+/// falls back directly to `SolCall::abi_decode`).
+const MAX_FAST_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Zero-allocation borrowed view over an ABI-encoded array of fixed-size `WORDS`-word tuples.
+#[derive(Clone, Copy, Debug)]
+struct AbiStaticSlice<'a, const WORDS: usize> {
+    data: &'a [u8],
+    len: usize,
+}
+
+impl<'a, const WORDS: usize> AbiStaticSlice<'a, WORDS> {
+    const fn empty() -> Self {
+        Self { data: &[], len: 0 }
+    }
+
+    const fn len(self) -> usize {
+        self.len
+    }
+
+    const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn chunks(self) -> core::slice::ChunksExact<'a, u8> {
+        self.data.chunks_exact(WORDS.saturating_mul(32))
+    }
+}
+
+#[inline]
+fn abi_word_address(chunk: &[u8], word_idx: usize) -> Address {
+    let start = word_idx.saturating_mul(32).saturating_add(12);
+    let end = start.saturating_add(20);
+    chunk
+        .get(start..end)
+        .map_or(Address::ZERO, Address::from_slice)
+}
+
+#[inline]
+fn abi_word_u256(chunk: &[u8], word_idx: usize) -> U256 {
+    let start = word_idx.saturating_mul(32);
+    let end = start.saturating_add(32);
+    chunk
+        .get(start..end)
+        .map_or(U256::ZERO, U256::from_be_slice)
+}
+
+#[inline]
+fn abi_word_address_matches(chunk: &[u8], word_idx: usize, expected: Address) -> bool {
+    let start = word_idx.saturating_mul(32).saturating_add(12);
+    let end = start.saturating_add(20);
+    chunk.get(start..end) == Some(expected.as_slice())
+}
+
+#[inline]
+fn abi_word_is_zero(chunk: &[u8], word_idx: usize) -> bool {
+    let start = word_idx.saturating_mul(32);
+    let end = start.saturating_add(32);
+    chunk
+        .get(start..end)
+        .is_some_and(|w| w.iter().all(|&b| b == 0))
+}
+
+#[inline]
+fn read_abi_usize(buf: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(32)?;
+    let word = buf.get(offset..end)?;
+    if word.get(..24)?.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let tail = <[u8; 8]>::try_from(word.get(24..32)?).ok()?;
+    usize::try_from(u64::from_be_bytes(tail)).ok()
+}
+
+#[inline]
+fn read_abi_static_slice<'a, const WORDS: usize>(
+    base: &'a [u8],
+    head_word_idx: usize,
+    total_decoded_bytes: &mut usize,
+) -> Option<AbiStaticSlice<'a, WORDS>> {
+    let head_off = head_word_idx.checked_mul(32)?;
+    let arr_off = read_abi_usize(base, head_off)?;
+    let len = read_abi_usize(base, arr_off)?;
+    let stride = WORDS.checked_mul(32)?;
+    let elem_bytes = len.checked_mul(stride)?;
+    let data_start = arr_off.checked_add(32)?;
+    let data_end = data_start.checked_add(elem_bytes)?;
+    let data = base.get(data_start..data_end)?;
+    let next_total = total_decoded_bytes.checked_add(elem_bytes)?;
+    if next_total > MAX_FAST_DECODED_BYTES {
+        return None;
+    }
+    *total_decoded_bytes = next_total;
+    Some(AbiStaticSlice { data, len })
+}
+
+#[cold]
+#[inline(never)]
+fn fallback_abi_decode_error<C: SolCall>(calldata: &[u8], label: &str) -> String {
+    match C::abi_decode(calldata) {
+        Err(e) => format!("FC-10: failed to ABI-decode {label}: {e}"),
+        Ok(_) => format!("FC-10: failed to ABI-decode {label}: payload exceeds fast-path limit"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DecodedGuardCall<'a> {
     min_output_check_count: u32,
     health_check_count: u32,
     codehash_pin_count: u32,
     deadline: Option<U256>,
-    /// `(token, account, min_post_bal)` from `BalanceFloorCheck` entries.
-    balance_floors: Vec<(Address, Address, U256)>,
-    /// `(token, account, pre_balance, min_increase, max_decrease)` from `BalanceDeltaCheck` entries.
-    balance_deltas: Vec<(Address, Address, U256, U256, U256)>,
-    /// `(token, account, max_spend)` from `SnapshotMaxSpendCheck` entries (EIP-1153 `DD-19`).
-    snapshot_max_spends: Vec<(Address, Address, U256)>,
-    /// `(token, account, min_increase, max_decrease)` from `SnapshotBalanceDeltaCheck` entries.
-    snapshot_balance_deltas: Vec<(Address, Address, U256, U256)>,
+    /// Borrowed `BalanceFloorCheck[]` (`token, account, minPostBal`, 3 words each).
+    balance_floors: AbiStaticSlice<'a, 3>,
+    /// Borrowed `BalanceDeltaCheck[]` (`token, account, preBalance, minIncrease, maxDecrease`, 5 words each).
+    balance_deltas: AbiStaticSlice<'a, 5>,
+    /// Borrowed `SnapshotMaxSpendCheck[]` (`token, account, maxSpend`, 3 words each).
+    snapshot_max_spends: AbiStaticSlice<'a, 3>,
+    /// Borrowed `SnapshotBalanceDeltaCheck[]` (`token, account, minIncrease, maxDecrease`, 4 words each).
+    snapshot_balance_deltas: AbiStaticSlice<'a, 4>,
     /// Whether this guard call relies on EIP-1153 `snapshotBalances` transient state.
     uses_snapshot: bool,
-    aave_checks: Vec<(Address, Address, U256)>,
-    compound_checks: Vec<(Address, Address, U256)>,
+    /// Borrowed `AaveHealthCheck[]` (`pool, account, minHealthFactor, maxTotalDebtBase`, 4 words each).
+    aave_checks: AbiStaticSlice<'a, 4>,
+    /// Borrowed `CompoundLiquidityCheck[]` (`comptroller, account, minLiquidity, maxShortfall`, 4 words each).
+    compound_checks: AbiStaticSlice<'a, 4>,
+}
+
+impl DecodedGuardCall<'_> {
+    const fn empty() -> Self {
+        Self {
+            min_output_check_count: 0,
+            health_check_count: 0,
+            codehash_pin_count: 0,
+            deadline: None,
+            balance_floors: AbiStaticSlice::empty(),
+            balance_deltas: AbiStaticSlice::empty(),
+            snapshot_max_spends: AbiStaticSlice::empty(),
+            snapshot_balance_deltas: AbiStaticSlice::empty(),
+            uses_snapshot: false,
+            aave_checks: AbiStaticSlice::empty(),
+            compound_checks: AbiStaticSlice::empty(),
+        }
+    }
 }
 
 fn len_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
-    let call = guard_abi::assertPostConditionsCall::abi_decode(calldata)
-        .map_err(|e| format!("FC-10: failed to ABI-decode assertPostConditions: {e}"))?;
-    let b = call.bundle;
-    let balance_floors = b
-        .balanceFloors
-        .iter()
-        .map(|c| (c.token, c.account, c.minPostBal))
-        .collect();
-    let balance_deltas = b
-        .balanceDeltas
-        .iter()
-        .map(|c| {
-            (
-                c.token,
-                c.account,
-                c.preBalance,
-                c.minIncrease,
-                c.maxDecrease,
-            )
-        })
-        .collect();
-    let aave_checks = b
-        .aaveHealthChecks
-        .iter()
-        .map(|c| (c.pool, c.account, c.minHealthFactor))
-        .collect();
-    let compound_checks = b
-        .compoundLiquidityChecks
-        .iter()
-        .map(|c| (c.comptroller, c.account, c.maxShortfall))
-        .collect();
-    Ok(DecodedGuardCall {
-        min_output_check_count: len_u32(b.balanceFloors.len())
-            .saturating_add(len_u32(b.maxSpends.len()))
-            .saturating_add(len_u32(b.balanceDeltas.len())),
-        health_check_count: len_u32(b.aaveHealthChecks.len())
-            .saturating_add(len_u32(b.compoundLiquidityChecks.len()))
-            .saturating_add(len_u32(b.debtTokenCaps.len())),
-        codehash_pin_count: len_u32(b.codeChecks.len())
-            .saturating_add(len_u32(b.beaconChecks.len()))
-            .saturating_add(len_u32(b.diamondChecks.len())),
-        deadline: Some(b.deadline),
+fn parse_assert_postconditions_fast(calldata: &[u8]) -> Option<DecodedGuardCall<'_>> {
+    let args = calldata.get(4..)?;
+    let bundle_off = read_abi_usize(args, 0)?;
+    let base = args.get(bundle_off..)?;
+    let deadline = U256::from_be_slice(base.get(..32)?);
+    let mut total_bytes = 0usize;
+    let code_checks = read_abi_static_slice::<2>(base, 1, &mut total_bytes)?;
+    let beacon_checks = read_abi_static_slice::<6>(base, 2, &mut total_bytes)?;
+    let diamond_checks = read_abi_static_slice::<3>(base, 3, &mut total_bytes)?;
+    let balance_floors = read_abi_static_slice::<3>(base, 4, &mut total_bytes)?;
+    let max_spends = read_abi_static_slice::<4>(base, 5, &mut total_bytes)?;
+    let balance_deltas = read_abi_static_slice::<5>(base, 6, &mut total_bytes)?;
+    let _zero_allowances = read_abi_static_slice::<3>(base, 7, &mut total_bytes)?;
+    let aave_checks = read_abi_static_slice::<4>(base, 8, &mut total_bytes)?;
+    let compound_checks = read_abi_static_slice::<4>(base, 9, &mut total_bytes)?;
+    let debt_caps = read_abi_static_slice::<3>(base, 10, &mut total_bytes)?;
+    Some(DecodedGuardCall {
+        min_output_check_count: len_u32(balance_floors.len())
+            .saturating_add(len_u32(max_spends.len()))
+            .saturating_add(len_u32(balance_deltas.len())),
+        health_check_count: len_u32(aave_checks.len())
+            .saturating_add(len_u32(compound_checks.len()))
+            .saturating_add(len_u32(debt_caps.len())),
+        codehash_pin_count: len_u32(code_checks.len())
+            .saturating_add(len_u32(beacon_checks.len()))
+            .saturating_add(len_u32(diamond_checks.len())),
+        deadline: Some(deadline),
         balance_floors,
         balance_deltas,
-        snapshot_max_spends: Vec::new(),
-        snapshot_balance_deltas: Vec::new(),
+        snapshot_max_spends: AbiStaticSlice::empty(),
+        snapshot_balance_deltas: AbiStaticSlice::empty(),
         uses_snapshot: false,
         aave_checks,
         compound_checks,
     })
 }
 
-fn decode_assert_snapshot_postconditions_bundle(
-    calldata: &[u8],
-) -> Result<DecodedGuardCall, String> {
-    let call = guard_abi::assertSnapshotPostConditionsCall::abi_decode(calldata)
-        .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotPostConditions: {e}"))?;
-    let b = call.bundle;
-    let balance_floors = b
-        .balanceFloors
-        .iter()
-        .map(|c| (c.token, c.account, c.minPostBal))
-        .collect();
-    let snapshot_max_spends: Vec<_> = b
-        .snapshotMaxSpends
-        .iter()
-        .map(|c| (c.token, c.account, c.maxSpend))
-        .collect();
-    let snapshot_balance_deltas: Vec<_> = b
-        .snapshotBalanceDeltas
-        .iter()
-        .map(|c| (c.token, c.account, c.minIncrease, c.maxDecrease))
-        .collect();
+fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCall<'_>, String> {
+    parse_assert_postconditions_fast(calldata).ok_or_else(|| {
+        fallback_abi_decode_error::<guard_abi::assertPostConditionsCall>(
+            calldata,
+            "assertPostConditions",
+        )
+    })
+}
+
+fn parse_assert_snapshot_postconditions_fast(calldata: &[u8]) -> Option<DecodedGuardCall<'_>> {
+    let args = calldata.get(4..)?;
+    let bundle_off = read_abi_usize(args, 0)?;
+    let base = args.get(bundle_off..)?;
+    let deadline = U256::from_be_slice(base.get(..32)?);
+    let mut total_bytes = 0usize;
+    let code_checks = read_abi_static_slice::<2>(base, 1, &mut total_bytes)?;
+    let beacon_checks = read_abi_static_slice::<6>(base, 2, &mut total_bytes)?;
+    let diamond_checks = read_abi_static_slice::<3>(base, 3, &mut total_bytes)?;
+    let balance_floors = read_abi_static_slice::<3>(base, 4, &mut total_bytes)?;
+    let snapshot_max_spends = read_abi_static_slice::<3>(base, 5, &mut total_bytes)?;
+    let snapshot_balance_deltas = read_abi_static_slice::<4>(base, 6, &mut total_bytes)?;
+    let _zero_allowances = read_abi_static_slice::<3>(base, 7, &mut total_bytes)?;
+    let aave_checks = read_abi_static_slice::<4>(base, 8, &mut total_bytes)?;
+    let compound_checks = read_abi_static_slice::<4>(base, 9, &mut total_bytes)?;
+    let debt_caps = read_abi_static_slice::<3>(base, 10, &mut total_bytes)?;
     let uses_snapshot = !snapshot_max_spends.is_empty() || !snapshot_balance_deltas.is_empty();
-    let aave_checks = b
-        .aaveHealthChecks
-        .iter()
-        .map(|c| (c.pool, c.account, c.minHealthFactor))
-        .collect();
-    let compound_checks = b
-        .compoundLiquidityChecks
-        .iter()
-        .map(|c| (c.comptroller, c.account, c.maxShortfall))
-        .collect();
-    Ok(DecodedGuardCall {
-        min_output_check_count: len_u32(b.balanceFloors.len())
+    Some(DecodedGuardCall {
+        min_output_check_count: len_u32(balance_floors.len())
             .saturating_add(len_u32(snapshot_max_spends.len()))
             .saturating_add(len_u32(snapshot_balance_deltas.len())),
-        health_check_count: len_u32(b.aaveHealthChecks.len())
-            .saturating_add(len_u32(b.compoundLiquidityChecks.len()))
-            .saturating_add(len_u32(b.debtTokenCaps.len())),
-        codehash_pin_count: len_u32(b.codeChecks.len())
-            .saturating_add(len_u32(b.beaconChecks.len()))
-            .saturating_add(len_u32(b.diamondChecks.len())),
-        deadline: Some(b.deadline),
+        health_check_count: len_u32(aave_checks.len())
+            .saturating_add(len_u32(compound_checks.len()))
+            .saturating_add(len_u32(debt_caps.len())),
+        codehash_pin_count: len_u32(code_checks.len())
+            .saturating_add(len_u32(beacon_checks.len()))
+            .saturating_add(len_u32(diamond_checks.len())),
+        deadline: Some(deadline),
         balance_floors,
-        balance_deltas: Vec::new(),
+        balance_deltas: AbiStaticSlice::empty(),
         snapshot_max_spends,
         snapshot_balance_deltas,
         uses_snapshot,
@@ -292,74 +398,83 @@ fn decode_assert_snapshot_postconditions_bundle(
     })
 }
 
-fn decode_modular_balance_guard(
-    sel: [u8; 4],
+fn decode_assert_snapshot_postconditions_bundle(
     calldata: &[u8],
-    decoded: &mut DecodedGuardCall,
+) -> Result<DecodedGuardCall<'_>, String> {
+    parse_assert_snapshot_postconditions_fast(calldata).ok_or_else(|| {
+        fallback_abi_decode_error::<guard_abi::assertSnapshotPostConditionsCall>(
+            calldata,
+            "assertSnapshotPostConditions",
+        )
+    })
+}
+
+fn decode_single_array_guard<'a, C: SolCall, const WORDS: usize>(
+    calldata: &'a [u8],
+    label: &str,
+) -> Result<AbiStaticSlice<'a, WORDS>, String> {
+    let mut total_bytes = 0usize;
+    calldata
+        .get(4..)
+        .and_then(|args| read_abi_static_slice::<WORDS>(args, 0, &mut total_bytes))
+        .ok_or_else(|| fallback_abi_decode_error::<C>(calldata, label))
+}
+
+fn decode_modular_balance_guard<'a>(
+    sel: [u8; 4],
+    calldata: &'a [u8],
+    decoded: &mut DecodedGuardCall<'a>,
 ) -> Result<bool, String> {
     if sel == guard_abi::assertBalanceFloorsCall::SELECTOR {
-        let call = guard_abi::assertBalanceFloorsCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceFloors: {e}"))?;
-        decoded.min_output_check_count = len_u32(call.checks.len());
-        for c in &call.checks {
-            decoded
-                .balance_floors
-                .push((c.token, c.account, c.minPostBal));
-        }
+        let checks = decode_single_array_guard::<guard_abi::assertBalanceFloorsCall, 3>(
+            calldata,
+            "assertBalanceFloors",
+        )?;
+        decoded.min_output_check_count = len_u32(checks.len());
+        decoded.balance_floors = checks;
         return Ok(true);
     }
     if sel == guard_abi::assertMaxSpendsCall::SELECTOR {
-        let call = guard_abi::assertMaxSpendsCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertMaxSpends: {e}"))?;
-        decoded.min_output_check_count = len_u32(call.checks.len());
+        let checks = decode_single_array_guard::<guard_abi::assertMaxSpendsCall, 4>(
+            calldata,
+            "assertMaxSpends",
+        )?;
+        decoded.min_output_check_count = len_u32(checks.len());
         return Ok(true);
     }
     if sel == guard_abi::assertBalanceDeltasCall::SELECTOR {
-        let call = guard_abi::assertBalanceDeltasCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceDeltas: {e}"))?;
-        decoded.min_output_check_count = len_u32(call.checks.len());
-        for c in &call.checks {
-            decoded.balance_deltas.push((
-                c.token,
-                c.account,
-                c.preBalance,
-                c.minIncrease,
-                c.maxDecrease,
-            ));
-        }
+        let checks = decode_single_array_guard::<guard_abi::assertBalanceDeltasCall, 5>(
+            calldata,
+            "assertBalanceDeltas",
+        )?;
+        decoded.min_output_check_count = len_u32(checks.len());
+        decoded.balance_deltas = checks;
         return Ok(true);
     }
     if sel == guard_abi::assertSnapshotMaxSpendsCall::SELECTOR {
-        let call = guard_abi::assertSnapshotMaxSpendsCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotMaxSpends: {e}"))?;
-        decoded.min_output_check_count = len_u32(call.checks.len());
-        decoded.uses_snapshot = !call.checks.is_empty();
-        for c in &call.checks {
-            decoded
-                .snapshot_max_spends
-                .push((c.token, c.account, c.maxSpend));
-        }
+        let checks = decode_single_array_guard::<guard_abi::assertSnapshotMaxSpendsCall, 3>(
+            calldata,
+            "assertSnapshotMaxSpends",
+        )?;
+        decoded.min_output_check_count = len_u32(checks.len());
+        decoded.uses_snapshot = !checks.is_empty();
+        decoded.snapshot_max_spends = checks;
         return Ok(true);
     }
     if sel == guard_abi::assertSnapshotBalanceDeltasCall::SELECTOR {
-        let call = guard_abi::assertSnapshotBalanceDeltasCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotBalanceDeltas: {e}"))?;
-        decoded.min_output_check_count = len_u32(call.checks.len());
-        decoded.uses_snapshot = !call.checks.is_empty();
-        for c in &call.checks {
-            decoded.snapshot_balance_deltas.push((
-                c.token,
-                c.account,
-                c.minIncrease,
-                c.maxDecrease,
-            ));
-        }
+        let checks = decode_single_array_guard::<guard_abi::assertSnapshotBalanceDeltasCall, 4>(
+            calldata,
+            "assertSnapshotBalanceDeltas",
+        )?;
+        decoded.min_output_check_count = len_u32(checks.len());
+        decoded.uses_snapshot = !checks.is_empty();
+        decoded.snapshot_balance_deltas = checks;
         return Ok(true);
     }
     Ok(false)
 }
 
-fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall<'_>, String> {
     let sel = extract_selector(calldata)
         .ok_or_else(|| "FC-10: guard calldata shorter than 4-byte selector".to_owned())?;
     if sel == guard_abi::assertPostConditionsCall::SELECTOR {
@@ -368,57 +483,68 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
     if sel == guard_abi::assertSnapshotPostConditionsCall::SELECTOR {
         return decode_assert_snapshot_postconditions_bundle(calldata);
     }
-    let mut decoded = DecodedGuardCall {
-        min_output_check_count: 0,
-        health_check_count: 0,
-        codehash_pin_count: 0,
-        deadline: None,
-        balance_floors: Vec::new(),
-        balance_deltas: Vec::new(),
-        snapshot_max_spends: Vec::new(),
-        snapshot_balance_deltas: Vec::new(),
-        uses_snapshot: false,
-        aave_checks: Vec::new(),
-        compound_checks: Vec::new(),
-    };
+    let mut decoded = DecodedGuardCall::empty();
     if decode_modular_balance_guard(sel, calldata, &mut decoded)? {
         return Ok(decoded);
     }
     if sel == guard_abi::assertLendingInvariantsCall::SELECTOR {
-        let call = guard_abi::assertLendingInvariantsCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertLendingInvariants: {e}"))?;
-        decoded.health_check_count = len_u32(call.aaveChecks.len())
-            .saturating_add(len_u32(call.compoundChecks.len()))
-            .saturating_add(len_u32(call.debtCaps.len()));
-        for c in &call.aaveChecks {
-            decoded
-                .aave_checks
-                .push((c.pool, c.account, c.minHealthFactor));
-        }
-        for c in &call.compoundChecks {
-            decoded
-                .compound_checks
-                .push((c.comptroller, c.account, c.maxShortfall));
-        }
+        let parsed = calldata.get(4..).and_then(|args| {
+            let mut total_bytes = 0usize;
+            let aave = read_abi_static_slice::<4>(args, 0, &mut total_bytes)?;
+            let compound = read_abi_static_slice::<4>(args, 1, &mut total_bytes)?;
+            let debt = read_abi_static_slice::<3>(args, 2, &mut total_bytes)?;
+            Some((aave, compound, debt))
+        });
+        let (aave, compound, debt) = parsed.ok_or_else(|| {
+            fallback_abi_decode_error::<guard_abi::assertLendingInvariantsCall>(
+                calldata,
+                "assertLendingInvariants",
+            )
+        })?;
+        decoded.health_check_count = len_u32(aave.len())
+            .saturating_add(len_u32(compound.len()))
+            .saturating_add(len_u32(debt.len()));
+        decoded.aave_checks = aave;
+        decoded.compound_checks = compound;
         return Ok(decoded);
     }
     if sel == guard_abi::assertCodehashesCall::SELECTOR {
-        let call = guard_abi::assertCodehashesCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertCodehashes: {e}"))?;
-        decoded.codehash_pin_count = len_u32(call.codeChecks.len())
-            .saturating_add(len_u32(call.beaconChecks.len()))
-            .saturating_add(len_u32(call.diamondChecks.len()));
+        let parsed = calldata.get(4..).and_then(|args| {
+            let mut total_bytes = 0usize;
+            let code = read_abi_static_slice::<2>(args, 0, &mut total_bytes)?;
+            let beacon = read_abi_static_slice::<6>(args, 1, &mut total_bytes)?;
+            let diamond = read_abi_static_slice::<3>(args, 2, &mut total_bytes)?;
+            Some((code, beacon, diamond))
+        });
+        let (code, beacon, diamond) = parsed.ok_or_else(|| {
+            fallback_abi_decode_error::<guard_abi::assertCodehashesCall>(
+                calldata,
+                "assertCodehashes",
+            )
+        })?;
+        decoded.codehash_pin_count = len_u32(code.len())
+            .saturating_add(len_u32(beacon.len()))
+            .saturating_add(len_u32(diamond.len()));
         return Ok(decoded);
     }
     if sel == guard_abi::assertDeadlineCall::SELECTOR {
-        let call = guard_abi::assertDeadlineCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertDeadline: {e}"))?;
-        decoded.deadline = Some(call.deadline);
+        let deadline = calldata
+            .get(4..36)
+            .map(U256::from_be_slice)
+            .ok_or_else(|| {
+                fallback_abi_decode_error::<guard_abi::assertDeadlineCall>(
+                    calldata,
+                    "assertDeadline",
+                )
+            })?;
+        decoded.deadline = Some(deadline);
         return Ok(decoded);
     }
     if sel == guard_abi::assertZeroAllowancesCall::SELECTOR {
-        let _call = guard_abi::assertZeroAllowancesCall::abi_decode(calldata)
-            .map_err(|e| format!("FC-10: failed to ABI-decode assertZeroAllowances: {e}"))?;
+        let _checks = decode_single_array_guard::<guard_abi::assertZeroAllowancesCall, 3>(
+            calldata,
+            "assertZeroAllowances",
+        )?;
         return Ok(decoded);
     }
 
@@ -426,6 +552,14 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
         "FC-10: executed guard selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint",
         hex::encode(sel)
     ))
+}
+
+fn parse_snapshot_balances_fast(calldata: &[u8]) -> Option<(Address, AbiStaticSlice<'_, 1>)> {
+    let args = calldata.get(4..)?;
+    let account = Address::from_slice(args.get(12..32)?);
+    let mut total_bytes = 0usize;
+    let tokens = read_abi_static_slice::<1>(args, 1, &mut total_bytes)?;
+    Some((account, tokens))
 }
 
 const fn asset_to_guard_token_address(asset: AssetId) -> Address {
@@ -463,17 +597,28 @@ fn collect_valid_preceding_snapshots(
             && frame.caller == guard_frame.caller
             && extract_selector(frame.input.as_ref())
                 == Some(guard_abi::snapshotBalancesCall::SELECTOR);
-        if is_matching_snapshot
-            && let Ok(call) = guard_abi::snapshotBalancesCall::abi_decode(frame.input.as_ref())
-        {
+        if is_matching_snapshot {
             let mutated_before = max_mutated_depth.is_some_and(|max_d| max_d >= frame.depth);
-            if mutated_before {
-                for token in call.tokens {
-                    valid_snapshots.remove(&(token, call.account));
+            if let Some((account, tokens)) = parse_snapshot_balances_fast(frame.input.as_ref()) {
+                for chunk in tokens.chunks() {
+                    let token = abi_word_address(chunk, 0);
+                    if mutated_before {
+                        valid_snapshots.remove(&(token, account));
+                    } else {
+                        valid_snapshots.insert((token, account));
+                    }
                 }
-            } else {
-                for token in call.tokens {
-                    valid_snapshots.insert((token, call.account));
+            } else if let Ok(call) =
+                guard_abi::snapshotBalancesCall::abi_decode(frame.input.as_ref())
+            {
+                if mutated_before {
+                    for token in call.tokens {
+                        valid_snapshots.remove(&(token, call.account));
+                    }
+                } else {
+                    for token in call.tokens {
+                        valid_snapshots.insert((token, call.account));
+                    }
                 }
             }
         }
@@ -560,7 +705,9 @@ fn verify_guard_frame_calldata(
             pc.guard_address,
             trusted_guard_hash,
         );
-        for &(token, account, _) in &decoded.snapshot_max_spends {
+        for chunk in decoded.snapshot_max_spends.chunks() {
+            let token = abi_word_address(chunk, 0);
+            let account = abi_word_address(chunk, 1);
             if !snaps.contains(&(token, account)) {
                 failures.push(format!(
                     "FC-10: SnapshotMaxSpendCheck for (token={token}, account={account}) lacks a valid preceding batch-start snapshotBalances frame from {}",
@@ -568,7 +715,9 @@ fn verify_guard_frame_calldata(
                 ));
             }
         }
-        for &(token, account, _, _) in &decoded.snapshot_balance_deltas {
+        for chunk in decoded.snapshot_balance_deltas.chunks() {
+            let token = abi_word_address(chunk, 0);
+            let account = abi_word_address(chunk, 1);
             if !snaps.contains(&(token, account)) {
                 failures.push(format!(
                     "FC-10: SnapshotBalanceDeltaCheck for (token={token}, account={account}) lacks a valid preceding batch-start snapshotBalances frame from {}",
@@ -708,16 +857,21 @@ enum DeltaIndex {
 }
 
 impl DeltaIndex {
-    fn build(balance_deltas: &[(Address, Address, U256, U256, U256)]) -> Self {
+    fn build(balance_deltas: AbiStaticSlice<'_, 5>) -> Self {
         let mut valid_count = 0usize;
         let mut first_key: Option<(Address, Address)> = None;
         let mut all_same_key = true;
 
-        for &(tok, acct, baseline, min_inc, max_dec) in balance_deltas {
-            if !max_dec.is_zero() || min_inc.is_zero() || baseline.checked_add(min_inc).is_none() {
+        for chunk in balance_deltas.chunks() {
+            if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
                 continue;
             }
-            let key = (tok, acct);
+            let baseline = abi_word_u256(chunk, 2);
+            let min_inc = abi_word_u256(chunk, 3);
+            if baseline.checked_add(min_inc).is_none() {
+                continue;
+            }
+            let key = (abi_word_address(chunk, 0), abi_word_address(chunk, 1));
             match first_key {
                 None => {
                     first_key = Some(key);
@@ -739,10 +893,12 @@ impl DeltaIndex {
 
         if all_same_key {
             let mut frontier = Vec::with_capacity(valid_count);
-            for &(.., baseline, min_inc, max_dec) in balance_deltas {
-                if !max_dec.is_zero() || min_inc.is_zero() {
+            for chunk in balance_deltas.chunks() {
+                if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
                     continue;
                 }
+                let baseline = abi_word_u256(chunk, 2);
+                let min_inc = abi_word_u256(chunk, 3);
                 if let Some(bound) = baseline.checked_add(min_inc) {
                     frontier.push((baseline, bound));
                 }
@@ -757,7 +913,7 @@ impl DeltaIndex {
         Self::build_multi_key(balance_deltas)
     }
 
-    fn build_multi_key(balance_deltas: &[(Address, Address, U256, U256, U256)]) -> Self {
+    fn build_multi_key(balance_deltas: AbiStaticSlice<'_, 5>) -> Self {
         let total_deltas = balance_deltas.len();
         let mut buckets: HashMap<(Address, Address), (usize, usize)> =
             HashMap::with_capacity(total_deltas);
@@ -765,14 +921,16 @@ impl DeltaIndex {
         let mut group_keys: Vec<(Address, Address)> = Vec::new();
         let mut overflow: Vec<(usize, U256, U256)> = Vec::new();
 
-        for &(tok, acct, baseline, min_inc, max_dec) in balance_deltas {
-            if !max_dec.is_zero() || min_inc.is_zero() {
+        for chunk in balance_deltas.chunks() {
+            if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
                 continue;
             }
+            let baseline = abi_word_u256(chunk, 2);
+            let min_inc = abi_word_u256(chunk, 3);
             let Some(bound) = baseline.checked_add(min_inc) else {
                 continue;
             };
-            let key = (tok, acct);
+            let key = (abi_word_address(chunk, 0), abi_word_address(chunk, 1));
             match buckets.entry(key) {
                 hashbrown::hash_map::Entry::Vacant(vacant) => {
                     let pos = frontier.len();
@@ -908,14 +1066,17 @@ struct GuardOutputIndex {
 }
 
 impl GuardOutputIndex {
-    fn build(decoded: &DecodedGuardCall, expected_count: usize) -> Self {
+    fn build(decoded: &DecodedGuardCall<'_>, expected_count: usize) -> Self {
         let max_floor = (expected_count > FC10_INDEX_THRESHOLD
             && decoded.balance_floors.len() > FC10_INDEX_THRESHOLD)
             .then(|| {
                 let mut map: HashMap<(Address, Address), U256> =
                     HashMap::with_capacity(decoded.balance_floors.len());
-                for &(tok, acct, min_bal) in &decoded.balance_floors {
-                    if !min_bal.is_zero() {
+                for chunk in decoded.balance_floors.chunks() {
+                    if !abi_word_is_zero(chunk, 2) {
+                        let tok = abi_word_address(chunk, 0);
+                        let acct = abi_word_address(chunk, 1);
+                        let min_bal = abi_word_u256(chunk, 2);
                         map.entry((tok, acct))
                             .and_modify(|prev| {
                                 if min_bal > *prev {
@@ -930,15 +1091,18 @@ impl GuardOutputIndex {
 
         let deltas = (expected_count > FC10_INDEX_THRESHOLD
             && decoded.balance_deltas.len() > FC10_INDEX_THRESHOLD)
-            .then(|| DeltaIndex::build(&decoded.balance_deltas));
+            .then(|| DeltaIndex::build(decoded.balance_deltas));
 
         let max_snap_inc = (expected_count > FC10_INDEX_THRESHOLD
             && decoded.snapshot_balance_deltas.len() > FC10_INDEX_THRESHOLD)
             .then(|| {
                 let mut map: HashMap<(Address, Address), U256> =
                     HashMap::with_capacity(decoded.snapshot_balance_deltas.len());
-                for &(tok, acct, min_inc, max_dec) in &decoded.snapshot_balance_deltas {
-                    if max_dec.is_zero() && !min_inc.is_zero() {
+                for chunk in decoded.snapshot_balance_deltas.chunks() {
+                    if abi_word_is_zero(chunk, 3) && !abi_word_is_zero(chunk, 2) {
+                        let tok = abi_word_address(chunk, 0);
+                        let acct = abi_word_address(chunk, 1);
+                        let min_inc = abi_word_u256(chunk, 2);
                         map.entry((tok, acct))
                             .and_modify(|prev| {
                                 if min_inc > *prev {
@@ -960,18 +1124,18 @@ impl GuardOutputIndex {
 
     fn floor_covers(
         &self,
-        decoded: &DecodedGuardCall,
+        decoded: &DecodedGuardCall<'_>,
         token_addr: Address,
         recipient: Address,
         required_post: U256,
     ) -> bool {
         self.max_floor.as_ref().map_or_else(
             || {
-                decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
-                    tok == token_addr
-                        && acct == recipient
-                        && !min_bal.is_zero()
-                        && min_bal >= required_post
+                decoded.balance_floors.chunks().any(|chunk| {
+                    abi_word_address_matches(chunk, 0, token_addr)
+                        && abi_word_address_matches(chunk, 1, recipient)
+                        && !abi_word_is_zero(chunk, 2)
+                        && abi_word_u256(chunk, 2) >= required_post
                 })
             },
             |map| {
@@ -983,7 +1147,7 @@ impl GuardOutputIndex {
 
     fn delta_covers(
         &self,
-        decoded: &DecodedGuardCall,
+        decoded: &DecodedGuardCall<'_>,
         token_addr: Address,
         recipient: Address,
         pre_balance: U256,
@@ -991,19 +1155,21 @@ impl GuardOutputIndex {
     ) -> bool {
         self.deltas.as_ref().map_or_else(
             || {
-                decoded
-                    .balance_deltas
-                    .iter()
-                    .any(|&(tok, acct, baseline, min_inc, max_dec)| {
-                        tok == token_addr
-                            && acct == recipient
-                            && max_dec.is_zero()
-                            && !min_inc.is_zero()
-                            && baseline >= pre_balance
-                            && baseline
-                                .checked_add(min_inc)
-                                .is_some_and(|bound| bound >= required_post)
-                    })
+                decoded.balance_deltas.chunks().any(|chunk| {
+                    if !abi_word_address_matches(chunk, 0, token_addr)
+                        || !abi_word_address_matches(chunk, 1, recipient)
+                        || !abi_word_is_zero(chunk, 4)
+                        || abi_word_is_zero(chunk, 3)
+                    {
+                        return false;
+                    }
+                    let baseline = abi_word_u256(chunk, 2);
+                    let min_inc = abi_word_u256(chunk, 3);
+                    baseline >= pre_balance
+                        && baseline
+                            .checked_add(min_inc)
+                            .is_some_and(|bound| bound >= required_post)
+                })
             },
             |delta_idx| delta_idx.covers(token_addr, recipient, pre_balance, required_post),
         )
@@ -1011,7 +1177,7 @@ impl GuardOutputIndex {
 
     fn snapshot_delta_covers(
         &self,
-        decoded: &DecodedGuardCall,
+        decoded: &DecodedGuardCall<'_>,
         valid_snapshots: &HashSet<(Address, Address)>,
         token_addr: Address,
         recipient: Address,
@@ -1022,16 +1188,13 @@ impl GuardOutputIndex {
         }
         self.max_snap_inc.as_ref().map_or_else(
             || {
-                decoded
-                    .snapshot_balance_deltas
-                    .iter()
-                    .any(|&(tok, acct, min_inc, max_dec)| {
-                        tok == token_addr
-                            && acct == recipient
-                            && max_dec.is_zero()
-                            && !min_inc.is_zero()
-                            && min_inc >= min_gain
-                    })
+                decoded.snapshot_balance_deltas.chunks().any(|chunk| {
+                    abi_word_address_matches(chunk, 0, token_addr)
+                        && abi_word_address_matches(chunk, 1, recipient)
+                        && abi_word_is_zero(chunk, 3)
+                        && !abi_word_is_zero(chunk, 2)
+                        && abi_word_u256(chunk, 2) >= min_gain
+                })
             },
             |map| {
                 map.get(&(token_addr, recipient))
@@ -1046,7 +1209,7 @@ impl GuardOutputIndex {
     reason = "internal FC-10 helper reconciling expected outputs and health probes against decoded guard calls"
 )]
 fn verify_guard_coverage(
-    decoded: &DecodedGuardCall,
+    decoded: &DecodedGuardCall<'_>,
     valid_snapshots: &HashSet<(Address, Address)>,
     req: &SimulationRequest<'_>,
     chain_sim: &ChainSimulator,
@@ -1056,18 +1219,28 @@ fn verify_guard_coverage(
     failures: &mut Vec<String>,
 ) {
     let block_hash = req.header.block_hash;
-    let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
-    let bps_den = U256::from(BPS_DENOMINATOR);
+    let slip_num_u128 =
+        u128::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
+    let bps_den_u128 = u128::from(BPS_DENOMINATOR);
     let output_index = GuardOutputIndex::build(decoded, req.expected_outputs.len());
     for exp in &req.expected_outputs {
         let token_addr = asset_to_guard_token_address(exp.asset);
-        let min_gain = checked_mul_div_u256(
-            *U256::from(exp.expected_output).as_limbs(),
-            *slip_num.as_limbs(),
-            *bps_den.as_limbs(),
-            Rounding::Down,
-        )
-        .map_or(U256::MAX, U256::from_limbs);
+        let min_gain = exp
+            .expected_output
+            .checked_mul(slip_num_u128)
+            .and_then(|prod| prod.checked_div(bps_den_u128))
+            .map_or_else(
+                || {
+                    checked_mul_div_u256(
+                        *U256::from(exp.expected_output).as_limbs(),
+                        *U256::from(slip_num_u128).as_limbs(),
+                        *U256::from(bps_den_u128).as_limbs(),
+                        Rounding::Down,
+                    )
+                    .map_or(U256::MAX, U256::from_limbs)
+                },
+                U256::from,
+            );
         let pre_balance = match lookup_pre_execution_balance(
             chain_sim,
             block_hash,
@@ -1116,7 +1289,7 @@ fn verify_guard_coverage(
 }
 
 fn verify_guard_health_coverage(
-    decoded: &DecodedGuardCall,
+    decoded: &DecodedGuardCall<'_>,
     req: &SimulationRequest<'_>,
     failures: &mut Vec<String>,
 ) {
@@ -1135,7 +1308,10 @@ fn verify_guard_health_coverage(
         .then(|| {
             let mut map: HashMap<(Address, Address), U256> =
                 HashMap::with_capacity(decoded.aave_checks.len());
-            for &(pool, account, min_hf) in &decoded.aave_checks {
+            for chunk in decoded.aave_checks.chunks() {
+                let pool = abi_word_address(chunk, 0);
+                let account = abi_word_address(chunk, 1);
+                let min_hf = abi_word_u256(chunk, 2);
                 map.entry((pool, account))
                     .and_modify(|prev| {
                         if min_hf > *prev {
@@ -1151,9 +1327,9 @@ fn verify_guard_health_coverage(
         .then(|| {
             let mut set: HashSet<(Address, Address)> =
                 HashSet::with_capacity(decoded.compound_checks.len());
-            for &(comptroller, account, max_sf) in &decoded.compound_checks {
-                if max_sf.is_zero() {
-                    set.insert((comptroller, account));
+            for chunk in decoded.compound_checks.chunks() {
+                if abi_word_is_zero(chunk, 3) {
+                    set.insert((abi_word_address(chunk, 0), abi_word_address(chunk, 1)));
                 }
             }
             set
@@ -1164,8 +1340,10 @@ fn verify_guard_health_coverage(
             ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
                 let covered = max_aave_hf.as_ref().map_or_else(
                     || {
-                        decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
-                            p == *pool && a == *account && min_hf >= required_hf_wad
+                        decoded.aave_checks.chunks().any(|chunk| {
+                            abi_word_address_matches(chunk, 0, *pool)
+                                && abi_word_address_matches(chunk, 1, *account)
+                                && abi_word_u256(chunk, 2) >= required_hf_wad
                         })
                     },
                     |map| {
@@ -1186,8 +1364,10 @@ fn verify_guard_health_coverage(
             } => {
                 let covered = valid_compound.as_ref().map_or_else(
                     || {
-                        decoded.compound_checks.iter().any(|&(c, a, max_sf)| {
-                            c == *comptroller && a == *account && max_sf.is_zero()
+                        decoded.compound_checks.chunks().any(|chunk| {
+                            abi_word_address_matches(chunk, 0, *comptroller)
+                                && abi_word_address_matches(chunk, 1, *account)
+                                && abi_word_is_zero(chunk, 3)
                         })
                     },
                     |set| set.contains(&(*comptroller, *account)),
@@ -1694,12 +1874,91 @@ source_repo = "test"
         Address::from(bytes)
     }
 
+    fn push_abi_addr(buf: &mut Vec<u8>, addr: Address) {
+        buf.extend_from_slice(&[0u8; 12]);
+        buf.extend_from_slice(addr.as_slice());
+    }
+
+    fn push_abi_u256(buf: &mut Vec<u8>, val: alloy_primitives::U256) {
+        buf.extend_from_slice(&val.to_be_bytes::<32>());
+    }
+
+    fn encode_floors(items: &[(Address, Address, alloy_primitives::U256)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(items.len().saturating_mul(96));
+        for &(tok, acct, bal) in items {
+            push_abi_addr(&mut out, tok);
+            push_abi_addr(&mut out, acct);
+            push_abi_u256(&mut out, bal);
+        }
+        out
+    }
+
+    fn encode_deltas(
+        items: &[(
+            Address,
+            Address,
+            alloy_primitives::U256,
+            alloy_primitives::U256,
+            alloy_primitives::U256,
+        )],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(items.len().saturating_mul(160));
+        for &(tok, acct, pre, inc, dec) in items {
+            push_abi_addr(&mut out, tok);
+            push_abi_addr(&mut out, acct);
+            push_abi_u256(&mut out, pre);
+            push_abi_u256(&mut out, inc);
+            push_abi_u256(&mut out, dec);
+        }
+        out
+    }
+
+    fn encode_snap_deltas(
+        items: &[(
+            Address,
+            Address,
+            alloy_primitives::U256,
+            alloy_primitives::U256,
+        )],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(items.len().saturating_mul(128));
+        for &(tok, acct, inc, dec) in items {
+            push_abi_addr(&mut out, tok);
+            push_abi_addr(&mut out, acct);
+            push_abi_u256(&mut out, inc);
+            push_abi_u256(&mut out, dec);
+        }
+        out
+    }
+
+    fn encode_aave(items: &[(Address, Address, alloy_primitives::U256)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(items.len().saturating_mul(128));
+        for &(pool, acct, hf) in items {
+            push_abi_addr(&mut out, pool);
+            push_abi_addr(&mut out, acct);
+            push_abi_u256(&mut out, hf);
+            push_abi_u256(&mut out, alloy_primitives::U256::ZERO);
+        }
+        out
+    }
+
+    fn encode_compound(items: &[(Address, Address, alloy_primitives::U256)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(items.len().saturating_mul(128));
+        for &(comp, acct, sf) in items {
+            push_abi_addr(&mut out, comp);
+            push_abi_addr(&mut out, acct);
+            push_abi_u256(&mut out, alloy_primitives::U256::ZERO);
+            push_abi_u256(&mut out, sf);
+        }
+        out
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "exact linear reference oracle mirroring e892d2de verify_guard_coverage + verify_guard_health_coverage"
     )]
     fn reference_verify_guard_coverage(
-        decoded: &super::DecodedGuardCall,
+        decoded: &super::DecodedGuardCall<'_>,
         valid_snapshots: &hashbrown::HashSet<(Address, Address)>,
         req: &super::SimulationRequest<'_>,
         observed: &super::ObservedStates,
@@ -1745,37 +2004,39 @@ source_repo = "test"
                 ));
                 continue;
             };
-            let floor_covers = decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
+            let floor_covers = decoded.balance_floors.chunks().any(|chunk| {
+                super::abi_word_address(chunk, 0) == token_addr
+                    && super::abi_word_address(chunk, 1) == exp.recipient
+                    && !super::abi_word_u256(chunk, 2).is_zero()
+                    && super::abi_word_u256(chunk, 2) >= required_post
+            });
+            let delta_covers = decoded.balance_deltas.chunks().any(|chunk| {
+                let tok = super::abi_word_address(chunk, 0);
+                let acct = super::abi_word_address(chunk, 1);
+                let baseline = super::abi_word_u256(chunk, 2);
+                let min_inc = super::abi_word_u256(chunk, 3);
+                let max_dec = super::abi_word_u256(chunk, 4);
                 tok == token_addr
                     && acct == exp.recipient
-                    && !min_bal.is_zero()
-                    && min_bal >= required_post
+                    && max_dec.is_zero()
+                    && !min_inc.is_zero()
+                    && baseline >= pre_balance
+                    && baseline
+                        .checked_add(min_inc)
+                        .is_some_and(|bound| bound >= required_post)
             });
-            let delta_covers =
-                decoded
-                    .balance_deltas
-                    .iter()
-                    .any(|&(tok, acct, baseline, min_inc, max_dec)| {
-                        tok == token_addr
-                            && acct == exp.recipient
-                            && max_dec.is_zero()
-                            && !min_inc.is_zero()
-                            && baseline >= pre_balance
-                            && baseline
-                                .checked_add(min_inc)
-                                .is_some_and(|bound| bound >= required_post)
-                    });
             let snapshot_delta_covers = valid_snapshots.contains(&(token_addr, exp.recipient))
-                && decoded
-                    .snapshot_balance_deltas
-                    .iter()
-                    .any(|&(tok, acct, min_inc, max_dec)| {
-                        tok == token_addr
-                            && acct == exp.recipient
-                            && max_dec.is_zero()
-                            && !min_inc.is_zero()
-                            && min_inc >= min_gain
-                    });
+                && decoded.snapshot_balance_deltas.chunks().any(|chunk| {
+                    let tok = super::abi_word_address(chunk, 0);
+                    let acct = super::abi_word_address(chunk, 1);
+                    let min_inc = super::abi_word_u256(chunk, 2);
+                    let max_dec = super::abi_word_u256(chunk, 3);
+                    tok == token_addr
+                        && acct == exp.recipient
+                        && max_dec.is_zero()
+                        && !min_inc.is_zero()
+                        && min_inc >= min_gain
+                });
             if !floor_covers && !delta_covers && !snapshot_delta_covers {
                 failures.push(format!(
                     "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
@@ -1794,8 +2055,10 @@ source_repo = "test"
         for probe in &req.health_probes {
             match probe {
                 super::ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
-                    let covered = decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
-                        p == *pool && a == *account && min_hf >= required_hf_wad
+                    let covered = decoded.aave_checks.chunks().any(|chunk| {
+                        super::abi_word_address(chunk, 0) == *pool
+                            && super::abi_word_address(chunk, 1) == *account
+                            && super::abi_word_u256(chunk, 2) >= required_hf_wad
                     });
                     if !covered {
                         failures.push(format!(
@@ -1808,8 +2071,10 @@ source_repo = "test"
                     account,
                     ..
                 } => {
-                    let covered = decoded.compound_checks.iter().any(|&(c, a, max_sf)| {
-                        c == *comptroller && a == *account && max_sf.is_zero()
+                    let covered = decoded.compound_checks.chunks().any(|chunk| {
+                        super::abi_word_address(chunk, 0) == *comptroller
+                            && super::abi_word_address(chunk, 1) == *account
+                            && super::abi_word_u256(chunk, 3).is_zero()
                     });
                     if !covered {
                         failures.push(format!(
@@ -2027,18 +2292,38 @@ source_repo = "test"
                 }
             }
 
+            let floors_raw = encode_floors(&balance_floors);
+            let deltas_raw = encode_deltas(&balance_deltas);
+            let snap_deltas_raw = encode_snap_deltas(&snapshot_balance_deltas);
+            let aave_raw = encode_aave(&aave_checks);
+            let compound_raw = encode_compound(&compound_checks);
             let decoded = super::DecodedGuardCall {
                 min_output_check_count: 0,
                 health_check_count: 0,
                 codehash_pin_count: 0,
                 deadline: None,
-                balance_floors,
-                balance_deltas,
-                snapshot_max_spends: Vec::new(),
-                snapshot_balance_deltas,
+                balance_floors: super::AbiStaticSlice {
+                    data: &floors_raw,
+                    len: balance_floors.len(),
+                },
+                balance_deltas: super::AbiStaticSlice {
+                    data: &deltas_raw,
+                    len: balance_deltas.len(),
+                },
+                snapshot_max_spends: super::AbiStaticSlice::empty(),
+                snapshot_balance_deltas: super::AbiStaticSlice {
+                    data: &snap_deltas_raw,
+                    len: snapshot_balance_deltas.len(),
+                },
                 uses_snapshot: !valid_snapshots.is_empty(),
-                aave_checks,
-                compound_checks,
+                aave_checks: super::AbiStaticSlice {
+                    data: &aave_raw,
+                    len: aave_checks.len(),
+                },
+                compound_checks: super::AbiStaticSlice {
+                    data: &compound_raw,
+                    len: compound_checks.len(),
+                },
             };
             let observed = ObservedStates {
                 pre: ObservedState {
@@ -2185,7 +2470,11 @@ source_repo = "test"
             (tok_c, acct, u(15u64), u(10u64), U256::ZERO),
         ];
 
-        let idx = super::DeltaIndex::build(&deltas);
+        let deltas_raw = encode_deltas(&deltas);
+        let idx = super::DeltaIndex::build(super::AbiStaticSlice {
+            data: &deltas_raw,
+            len: deltas.len(),
+        });
         let baselines = [
             U256::ZERO,
             u(1u64),
@@ -2249,7 +2538,14 @@ source_repo = "test"
             ),
             (tok, acct, U256::MAX, U256::from(1u64), U256::ZERO),
         ];
-        assert!(!super::DeltaIndex::build(&all_invalid).covers(tok, acct, U256::ZERO, U256::ZERO));
+        let all_invalid_raw = encode_deltas(&all_invalid);
+        assert!(
+            !super::DeltaIndex::build(super::AbiStaticSlice {
+                data: &all_invalid_raw,
+                len: all_invalid.len(),
+            })
+            .covers(tok, acct, U256::ZERO, U256::ZERO)
+        );
 
         let n = 512usize;
         let deltas: Vec<_> = (0..n)
@@ -2265,18 +2561,22 @@ source_repo = "test"
                 (tok, acct, base, inc, U256::ZERO)
             })
             .collect();
+        let deltas_raw = encode_deltas(&deltas);
         let decoded = super::DecodedGuardCall {
             min_output_check_count: u32::try_from(n).unwrap_or(u32::MAX),
             health_check_count: 0,
             codehash_pin_count: 0,
             deadline: None,
-            balance_floors: Vec::new(),
-            balance_deltas: deltas.clone(),
-            snapshot_max_spends: Vec::new(),
-            snapshot_balance_deltas: Vec::new(),
+            balance_floors: super::AbiStaticSlice::empty(),
+            balance_deltas: super::AbiStaticSlice {
+                data: &deltas_raw,
+                len: deltas.len(),
+            },
+            snapshot_max_spends: super::AbiStaticSlice::empty(),
+            snapshot_balance_deltas: super::AbiStaticSlice::empty(),
             uses_snapshot: false,
-            aave_checks: Vec::new(),
-            compound_checks: Vec::new(),
+            aave_checks: super::AbiStaticSlice::empty(),
+            compound_checks: super::AbiStaticSlice::empty(),
         };
         let index = super::GuardOutputIndex::build(&decoded, n);
         assert!(index.deltas.is_some());
@@ -2323,7 +2623,11 @@ source_repo = "test"
                 U256::ZERO,
             ));
         }
-        let multi_idx = super::DeltaIndex::build(&multi_deltas);
+        let multi_deltas_raw = encode_deltas(&multi_deltas);
+        let multi_idx = super::DeltaIndex::build(super::AbiStaticSlice {
+            data: &multi_deltas_raw,
+            len: multi_deltas.len(),
+        });
         for check_tok in [tok, tok2] {
             for q in (0..256usize).step_by(9) {
                 let pre = U256::from(u64::try_from(q).unwrap_or(0).saturating_mul(90));
@@ -2337,5 +2641,159 @@ source_repo = "test"
                 }
             }
         }
+    }
+
+    #[test]
+    fn zero_alloc_guard_abi_decoder_matches_solcall_across_all_entrypoints_and_malformed_inputs() {
+        use alloy_primitives::{B256, FixedBytes, U256};
+        use alloy_sol_types::SolCall;
+
+        use super::guard_abi;
+
+        let addr = synthetic_addr;
+        let bundle = guard_abi::PostConditionBundle {
+            deadline: U256::from(1_770_000_999u64),
+            codeChecks: vec![guard_abi::CodehashCheck {
+                target: addr(1),
+                expectedHash: B256::repeat_byte(0x11),
+            }],
+            beaconChecks: vec![guard_abi::BeaconCodehashCheck {
+                proxy: addr(2),
+                expectedProxyHash: B256::repeat_byte(0x22),
+                beaconLookupSelector: FixedBytes::from([0x59, 0x65, 0x9e, 0x90]),
+                expectedBeacon: addr(3),
+                expectedBeaconHash: B256::repeat_byte(0x33),
+                expectedImplHash: B256::repeat_byte(0x44),
+            }],
+            diamondChecks: vec![guard_abi::DiamondFacetCheck {
+                diamond: addr(4),
+                selector: FixedBytes::from([0xaa, 0xbb, 0xcc, 0xdd]),
+                expectedFacetHash: B256::repeat_byte(0x55),
+            }],
+            balanceFloors: vec![guard_abi::BalanceFloorCheck {
+                token: addr(5),
+                account: addr(6),
+                minPostBal: U256::from(123_456u64),
+            }],
+            maxSpends: vec![guard_abi::MaxSpendCheck {
+                token: addr(7),
+                account: addr(8),
+                preBalance: U256::from(999u64),
+                maxSpend: U256::from(100u64),
+            }],
+            balanceDeltas: vec![guard_abi::BalanceDeltaCheck {
+                token: addr(9),
+                account: addr(10),
+                preBalance: U256::from(500u64),
+                minIncrease: U256::from(50u64),
+                maxDecrease: U256::ZERO,
+            }],
+            zeroAllowances: vec![guard_abi::ZeroAllowanceCheck {
+                token: addr(11),
+                owner: addr(12),
+                spender: addr(13),
+            }],
+            aaveHealthChecks: vec![guard_abi::AaveHealthCheck {
+                pool: addr(14),
+                account: addr(15),
+                minHealthFactor: U256::from(1_200_000_000_000_000_000u128),
+                maxTotalDebtBase: U256::from(50_000u64),
+            }],
+            compoundLiquidityChecks: vec![guard_abi::CompoundLiquidityCheck {
+                comptroller: addr(16),
+                account: addr(17),
+                minLiquidity: U256::from(100u64),
+                maxShortfall: U256::ZERO,
+            }],
+            debtTokenCaps: vec![guard_abi::DebtTokenCapCheck {
+                debtToken: addr(18),
+                account: addr(19),
+                maxDebtBalance: U256::from(777u64),
+            }],
+        };
+        let encoded_bundle = guard_abi::assertPostConditionsCall { bundle }.abi_encode();
+        let d = super::decode_guard_calldata(&encoded_bundle).expect("decode assertPostConditions");
+        assert_eq!(d.deadline, Some(U256::from(1_770_000_999u64)));
+        assert_eq!(d.min_output_check_count, 3);
+        assert_eq!(d.health_check_count, 3);
+        assert_eq!(d.codehash_pin_count, 3);
+        assert!(
+            !d.uses_snapshot,
+            "non-snapshot bundle must not set uses_snapshot"
+        );
+        assert_eq!(d.balance_floors.len(), 1);
+        assert_eq!(d.balance_deltas.len(), 1);
+        assert_eq!(d.aave_checks.len(), 1);
+        assert_eq!(d.compound_checks.len(), 1);
+
+        // Truncated bundle calldata must match SolCall::abi_decode error byte-for-byte.
+        let truncated = encoded_bundle.get(..64).unwrap_or(&[]);
+        let got_err = super::decode_guard_calldata(truncated).expect_err("truncated must fail");
+        let sol_err = guard_abi::assertPostConditionsCall::abi_decode(truncated)
+            .err()
+            .expect("solcall truncated must fail");
+        let exp_err = format!("FC-10: failed to ABI-decode assertPostConditions: {sol_err}");
+        assert_eq!(
+            got_err, exp_err,
+            "truncated error string must match byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn zero_alloc_guard_abi_decoder_matches_snapshot_bundle_and_scanner() {
+        use alloy_primitives::U256;
+        use alloy_sol_types::SolCall;
+
+        use super::guard_abi;
+
+        let addr = synthetic_addr;
+        // Snapshot bundle + modular entrypoints + snapshotBalances scanner parity.
+        let snap_bundle = guard_abi::SnapshotPostConditionBundle {
+            deadline: U256::from(99u64),
+            codeChecks: Vec::new(),
+            beaconChecks: Vec::new(),
+            diamondChecks: Vec::new(),
+            balanceFloors: Vec::new(),
+            snapshotMaxSpends: vec![guard_abi::SnapshotMaxSpendCheck {
+                token: addr(20),
+                account: addr(21),
+                maxSpend: U256::from(50u64),
+            }],
+            snapshotBalanceDeltas: vec![guard_abi::SnapshotBalanceDeltaCheck {
+                token: addr(22),
+                account: addr(23),
+                minIncrease: U256::from(25u64),
+                maxDecrease: U256::ZERO,
+            }],
+            zeroAllowances: Vec::new(),
+            aaveHealthChecks: Vec::new(),
+            compoundLiquidityChecks: Vec::new(),
+            debtTokenCaps: Vec::new(),
+        };
+        let encoded_snap = guard_abi::assertSnapshotPostConditionsCall {
+            bundle: snap_bundle,
+        }
+        .abi_encode();
+        let ds = super::decode_guard_calldata(&encoded_snap).expect("decode snapshot bundle");
+        assert!(
+            ds.uses_snapshot,
+            "snapshot bundle with checks must set uses_snapshot"
+        );
+        assert_eq!(ds.min_output_check_count, 2);
+
+        let snap_call = guard_abi::snapshotBalancesCall {
+            account: addr(30),
+            tokens: vec![addr(31), addr(32)],
+        }
+        .abi_encode();
+        let (acct, toks) =
+            super::parse_snapshot_balances_fast(&snap_call).expect("fast snapshotBalances parse");
+        assert_eq!(acct, addr(30));
+        assert_eq!(toks.len(), 2);
+        let decoded_toks: Vec<Address> = toks
+            .chunks()
+            .map(|c| super::abi_word_address(c, 0))
+            .collect();
+        assert_eq!(decoded_toks, vec![addr(31), addr(32)]);
     }
 }

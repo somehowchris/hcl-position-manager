@@ -1726,15 +1726,30 @@ fn seed_curve_pool_calls(rpc: &mut MockRpc, block_hash: B256, pool: Address) {
 
 #[tokio::test]
 async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_five_advances() {
-    w7b_curve_ng_five_creations(NonLogRefreshMode::EveryBlock).await;
+    w7b_curve_ng_five_creations(NonLogRefreshMode::EveryBlock, SyncSchedule::OneBlockAtATime).await;
 }
 
 #[tokio::test]
 async fn w7b_curve_ng_five_creations_when_refreshing_only_published_blocks() {
-    w7b_curve_ng_five_creations(NonLogRefreshMode::PublishedBlockOnly).await;
+    w7b_curve_ng_five_creations(
+        NonLogRefreshMode::PublishedBlockOnly,
+        SyncSchedule::OneBlockAtATime,
+    )
+    .await;
 }
 
-async fn w7b_curve_ng_five_creations(mode: NonLogRefreshMode) {
+#[tokio::test]
+async fn catch_up_refreshes_the_first_pinned_pools_after_factory_admission() {
+    w7b_curve_ng_five_creations(NonLogRefreshMode::EveryBlock, SyncSchedule::CatchUp).await;
+}
+
+enum SyncSchedule {
+    OneBlockAtATime,
+    CatchUp,
+}
+
+async fn w7b_curve_ng_five_creations(mode: NonLogRefreshMode, schedule: SyncSchedule) {
+    let catch_up = matches!(schedule, SyncSchedule::CatchUp);
     let base_ts = 1_750_000_000u64;
     let one_e18 = 1_000_000_000_000_000_000u128;
     let h1000 = B256::repeat_byte(0x30);
@@ -1918,6 +1933,18 @@ async fn w7b_curve_ng_five_creations(mode: NonLogRefreshMode) {
         log_idx += 1;
     }
 
+    if catch_up {
+        // Only the pinned reads at 1002 can observe this change.
+        for pool in full_pools {
+            rpc.answer(
+                h1002,
+                pool,
+                curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+                U256::from(6_000_000u64).abi_encode(),
+            );
+        }
+    }
+
     let shared = Arc::new(RwLock::new(rpc));
     let client = serve_mock(Arc::clone(&shared)).await;
 
@@ -1993,6 +2020,22 @@ async fn w7b_curve_ng_five_creations(mode: NonLogRefreshMode) {
                 pool_kind: PoolKindTag::CurveNg,
             },
         ]);
+
+    if catch_up {
+        let report = engine.sync_to_block(Chain::Base, 1002).await.unwrap();
+        assert_eq!(report.blocks_applied, 2);
+        assert_eq!(
+            report
+                .snapshot
+                .curve_ng
+                .balances
+                .iter()
+                .filter(|balance| balance.to_u256() == U256::from(6_000_000u64))
+                .count(),
+            full_pools.len()
+        );
+        return;
+    }
 
     let rep_1001 = engine.sync_to_block(Chain::Base, 1001).await.unwrap();
     assert_eq!(rep_1001.factory_pool_creations.len(), 10);

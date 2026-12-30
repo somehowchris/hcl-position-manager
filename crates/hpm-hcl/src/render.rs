@@ -1,8 +1,9 @@
 //! Zero-`dyn` `miette` graphical diagnostic renderer for [`Diagnostic`] and
 //! [`DiagnosticEnvelope`] (`SPEC-01 §8.3`).
 //!
-//! A shared `LineTable` locates printable ASCII snippets in `O(log L)` and lets
+//! A shared `LineTable` locates snippets in `O(log L)` and lets
 //! single-label diagnostics scan only the lines they display, across all themes.
+//! Two labels share that path when miette would render independent snippets.
 //! Other layouts lazily share a `NamedSource` and a `GraphicalReportHandler` per pass.
 
 use core::fmt::Write as _;
@@ -495,7 +496,7 @@ fn help_is_fast_safe(diag: &Diagnostic) -> bool {
     true
 }
 
-fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: FastThemeGlyphs) {
+fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
     let mut emitted = false;
     let write_prefix = |buf: &mut String, first: &mut bool| {
         if *first {
@@ -553,12 +554,13 @@ enum FastHelpMode {
 }
 
 struct FastSnippetPlan<'a> {
-    glyphs: FastThemeGlyphs,
+    glyphs: &'a FastThemeGlyphs,
     help_mode: FastHelpMode,
     path: &'a str,
     line_no: usize,
     last_line_no: usize,
-    col0: usize,
+    byte_col0: usize,
+    underline_col0: usize,
     span_len: usize,
     highlighted: &'a str,
     before_line: Option<&'a str>,
@@ -566,22 +568,36 @@ struct FastSnippetPlan<'a> {
     lbl_msg: &'a str,
 }
 
+// Without an underline, miette copies even wide or combining characters verbatim.
+// Only an initial run of tabs can be expanded without tracking character widths.
+fn unmarked_line_safe(line: &str) -> bool {
+    let text = line.trim_start_matches('\t');
+    is_printable_ascii(text) || (!text.is_ascii() && !text.contains(char::is_control))
+}
+
+// The header counts source bytes. For the underline, each initial tab advances
+// a full tab stop and each printable ASCII byte through the span adds one cell.
+fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usize> {
+    let (prefix, rest) = line.split_at_checked(byte_col0)?;
+    let (span, suffix) = rest.split_at_checked(span_len)?;
+    let ascii = prefix.trim_start_matches('\t');
+    if !is_printable_ascii(ascii) || !is_printable_ascii(span) || suffix.contains(char::is_control)
+    {
+        return None;
+    }
+    let tabs = prefix.len().checked_sub(ascii.len())?;
+    tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
+}
+
 fn plan_fast_snippet<'a>(
     diag: &'a Diagnostic,
     source: &'a SourceFile,
     table: &LineTable,
-    theme: RenderTheme,
-) -> Option<FastSnippetPlan<'a>> {
-    let glyphs = fast_theme_glyphs(theme, diag.severity);
+    glyphs: &'a FastThemeGlyphs,
+) -> Option<(FastSnippetPlan<'a>, Option<FastSnippetPlan<'a>>)> {
     if table.has_bare_cr {
         return None;
     }
-    let text = source.text();
-    let total_lines = table.logical_line_count(text);
-    if total_lines == 0 {
-        return None;
-    }
-
     let path = source.path();
     // `miette` never wraps `[path:line:col]`, so allow real OS paths well past `PATH_MAX`
     // while keeping `FAST_MAX_PATH_LEN` anchored.
@@ -598,26 +614,53 @@ fn plan_fast_snippet<'a>(
         FastHelpMode::CachedMietteFooter
     };
 
-    // Match `build_miette_diagnostic` label selection exactly: either exactly 1 in-file label,
-    // or 0 in-file labels with an in-file `primary_span` ("here").
-    let mut in_file_label: Option<(SourceSpan, &'a str)> = None;
-    let mut in_file_count = 0usize;
-    for lbl in &diag.labels {
-        if lbl.span.file_id == source.id() {
-            in_file_count = in_file_count.saturating_add(1);
-            if in_file_count > 1 {
-                return None;
-            }
-            in_file_label = Some((lbl.span, lbl.message.as_str()));
-        }
+    // Match build_miette_diagnostic: only synthesize "here" without in-file labels.
+    let mut labels = diag
+        .labels
+        .iter()
+        .filter(|label| label.span.file_id == source.id())
+        .map(|label| (label.span, label.message.as_str()));
+    let first = labels.next().or_else(|| {
+        diag.primary_span
+            .filter(|span| span.file_id == source.id())
+            .map(|span| (span, "here"))
+    })?;
+    let second = labels.next();
+    if labels.next().is_some() {
+        return None;
     }
-    let (span, lbl_msg) = match in_file_label {
-        Some(pair) => pair,
-        None => match diag.primary_span {
-            Some(primary) if primary.file_id == source.id() => (primary, "here"),
-            _ => return None,
-        },
+    let plan = |(span, msg)| plan_fast_label(source, table, glyphs, help_mode, span, msg);
+    let mut left = plan(first)?;
+    let Some(second) = second else {
+        return Some((left, None));
     };
+    let mut right = plan(second)?;
+    // miette assigns colors in source order, independent of which label is primary.
+    if left.line_no > right.line_no {
+        core::mem::swap(&mut left, &mut right);
+    }
+    // In miette 7.6, render_snippets merges when left.line() + left.line_count()
+    // reaches right.line(). With one context line, line() is zero-based and
+    // line_count() counts newlines from the start of the file through the trailing
+    // context. Merely checking whether the displayed ranges overlap is insufficient.
+    let left_start = left.line_no.saturating_sub(2);
+    let left_count = left.last_line_no.checked_add(1)?;
+    if left_start.checked_add(left_count)? >= right.line_no.saturating_sub(2) {
+        return None;
+    }
+    Some((left, Some(right)))
+}
+
+fn plan_fast_label<'a>(
+    source: &'a SourceFile,
+    table: &LineTable,
+    glyphs: &'a FastThemeGlyphs,
+    help_mode: FastHelpMode,
+    span: SourceSpan,
+    lbl_msg: &'a str,
+) -> Option<FastSnippetPlan<'a>> {
+    let text = source.text();
+    let total_lines = table.logical_line_count(text);
     if lbl_msg.len() > FAST_MAX_LABEL_LEN || !is_printable_ascii(lbl_msg) {
         return None;
     }
@@ -636,54 +679,49 @@ fn plan_fast_snippet<'a>(
     }
     let line_start = table.line_start(li)?;
     let cur_line = table.line_slice(text, li)?;
-    let col0 = offset.checked_sub(line_start)?;
+    let byte_col0 = offset.checked_sub(line_start)?;
     let highlighted = if li == end_li {
         cur_line
     } else {
         table.line_range(text, li, end_li)?
     };
     // miette's context rules change when the first or last byte is a terminator.
-    if col0 >= cur_line.len() || col0.saturating_add(span_len) > highlighted.len() {
+    if byte_col0 >= cur_line.len() || byte_col0.saturating_add(span_len) > highlighted.len() {
         return None;
     }
 
     let before_line = li
         .checked_sub(1)
         .and_then(|prev| table.line_slice(text, prev));
-    let after_line = if end_li.saturating_add(1) < total_lines {
-        table.line_slice(text, end_li.saturating_add(1))
+    let after_line = end_li
+        .checked_add(1)
+        .filter(|&next| next < total_lines)
+        .and_then(|next| table.line_slice(text, next));
+
+    let mut context = before_line.into_iter().chain(after_line);
+    let underline_col0 = if li == end_li {
+        if !context.all(unmarked_line_safe) {
+            return None;
+        }
+        underline_column(cur_line, byte_col0, span_len)?
     } else {
-        None
+        if !is_printable_ascii(cur_line)
+            || !context.all(is_printable_ascii)
+            || !highlighted.lines().skip(1).all(unmarked_line_safe)
+        {
+            return None;
+        }
+        byte_col0
     };
-
-    // miette wraps messages and help, but prints source lines in full. For printable
-    // ASCII each byte occupies one column, even past the report width.
-    let line_safe = is_printable_ascii;
-    if !line_safe(cur_line)
-        || before_line.is_some_and(|s| !line_safe(s))
-        || after_line.is_some_and(|s| !line_safe(s))
-    {
-        return None;
-    }
-
-    // Later lines have only a gutter, so no underline or column depends on
-    // character width. After leading tabs, miette copies the rest verbatim
-    // unless another tab needs a visual column calculation.
-    let continuation_safe = |line: &str| {
-        let text = line.trim_start_matches('\t');
-        line_safe(text) || (!text.is_ascii() && !text.contains(char::is_control))
-    };
-    if li != end_li && !highlighted.lines().skip(1).all(continuation_safe) {
-        return None;
-    }
 
     Some(FastSnippetPlan {
         glyphs,
         help_mode,
-        path,
+        path: source.path(),
         line_no: li.saturating_add(1),
         last_line_no: end_li.saturating_add(1),
-        col0,
+        byte_col0,
+        underline_col0,
         span_len,
         highlighted,
         before_line,
@@ -744,7 +782,23 @@ fn write_cached_miette_footer(
     true
 }
 
-/// Render one printable ASCII highlight with the same layout as miette.
+fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
+    // Header: `<sev_prefix><code><sev_suffix>\n\n  <sev_prefix><sev_icon><sev_suffix> <message>\n`
+    let _ = writeln!(
+        out,
+        "{}{}{}\n",
+        glyphs.sev_prefix,
+        diag.code.as_str(),
+        glyphs.sev_suffix
+    );
+    let _ = writeln!(
+        out,
+        "  {}{}{} {}",
+        glyphs.sev_prefix, glyphs.sev_icon, glyphs.sev_suffix, diag.message
+    );
+}
+
+/// Render independent highlights with the same layout as miette.
 /// Returns `false` without changing `out` when the full handler is needed.
 fn try_render_fast_snippet(
     out: &mut String,
@@ -753,14 +807,24 @@ fn try_render_fast_snippet(
     table: &LineTable,
     theme: RenderTheme,
 ) -> bool {
-    let Some(plan) = plan_fast_snippet(diag, source, table, theme) else {
+    let glyphs = fast_theme_glyphs(theme, diag.severity);
+    let Some((plan, second)) = plan_fast_snippet(diag, source, table, &glyphs) else {
         return false;
     };
     let saved_len = out.len();
-    emit_fast_snippet_body(out, diag, &plan);
+    write_fast_header(out, diag, &glyphs);
+    emit_fast_snippet_body(out, &plan);
+    if let Some(mut other) = second {
+        let mut second_glyphs = glyphs;
+        if theme == RenderTheme::UnicodeColor {
+            second_glyphs.hl_prefix = "\x1b[33;1m";
+        }
+        other.glyphs = &second_glyphs;
+        emit_fast_snippet_body(out, &other);
+    }
     match plan.help_mode {
         FastHelpMode::InlineAscii => {
-            write_fast_help_lines(out, diag, plan.glyphs);
+            write_fast_help_lines(out, diag, &glyphs);
             true
         }
         FastHelpMode::CachedMietteFooter => {
@@ -811,38 +875,24 @@ fn write_numbered_source_line(
         } else {
             out.push_str("    ");
         }
-        // Each leading tab starts exactly on a tab stop.
-        while let Some(rest) = content.strip_prefix('\t') {
-            push_spaces(out, MIETTE_TAB_WIDTH);
-            content = rest;
-        }
+    }
+    // Each leading tab starts exactly on a tab stop.
+    while let Some(rest) = content.strip_prefix('\t') {
+        push_spaces(out, MIETTE_TAB_WIDTH);
+        content = rest;
     }
     out.push_str(content);
     out.push('\n');
 }
 
-fn emit_fast_snippet_body(out: &mut String, diag: &Diagnostic, plan: &FastSnippetPlan<'_>) {
+fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     let glyphs = plan.glyphs;
     let line_no = plan.line_no;
-    let col1 = plan.col0.saturating_add(1);
+    let col1 = plan.byte_col0.saturating_add(1);
     let max_shown_line = plan
         .last_line_no
         .saturating_add(usize::from(plan.after_line.is_some()));
     let lineno_w = decimal_digits(max_shown_line);
-
-    // Header: `<sev_prefix><code><sev_suffix>\n\n  <sev_prefix><sev_icon><sev_suffix> <message>\n`
-    let _ = writeln!(
-        out,
-        "{}{}{}\n",
-        glyphs.sev_prefix,
-        diag.code.as_str(),
-        glyphs.sev_suffix
-    );
-    let _ = writeln!(
-        out,
-        "  {}{}{} {}",
-        glyphs.sev_prefix, glyphs.sev_icon, glyphs.sev_suffix, diag.message
-    );
 
     // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
     push_spaces(out, lineno_w.saturating_add(2));
@@ -885,7 +935,7 @@ fn emit_fast_snippet_body(out: &mut String, diag: &Diagnostic, plan: &FastSnippe
 
 fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
     let glyphs = plan.glyphs;
-    let col0 = plan.col0;
+    let col0 = plan.underline_col0;
     let len = plan.span_len;
     // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
     let mid = len / 2;
@@ -1231,7 +1281,7 @@ mod tests {
         let wide = "x".repeat(128);
         for (text, message, label) in [
             (format!("{wide}\t\nhere"), "message", "label"),
-            (format!("here\n{wide}é"), "message", "label"),
+            (format!("here\n{wide}é\t"), "message", "label"),
             (format!("{wide}\there"), "message", "label"),
             (format!("{wide}界here"), "message", "label"),
             (format!("here{wide}\x1f"), "message", "label"),
@@ -1289,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_handles_multi_label_multi_line_tabs_and_unicode_identically() {
+    fn mixed_layouts_with_multiple_labels_tabs_and_unicode_match_miette() {
         let wide_line = format!("value = \"{}\"", "a".repeat(125));
         let text =
             format!("first = \"café € 🚀\"\n\tindented = 1\n{wide_line}\nalpha = 1\nbeta = 2\n");
@@ -1461,13 +1511,9 @@ mod tests {
         Fallback,
     }
 
-    fn assert_multiline_parity(src: &SourceFile, env: &DiagnosticEnvelope, expected: Layout) {
+    fn assert_layout_parity(src: &SourceFile, env: &DiagnosticEnvelope, expected: Layout) {
         let table = LineTable::new(src.text());
-        for theme in [
-            RenderTheme::UnicodeNoColor,
-            RenderTheme::AsciiNoColor,
-            RenderTheme::UnicodeColor,
-        ] {
+        for theme in THEMES {
             for diag in &env.diagnostics {
                 let mut out = String::from("prefix");
                 let hit = try_render_fast_snippet(&mut out, diag, src, &table, theme);
@@ -1485,6 +1531,75 @@ mod tests {
                 "{theme:?}, {:?}",
                 src.text()
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::unicode_not_nfc,
+        reason = "the fixture must exercise a combining accent separately from the preceding e"
+    )]
+    fn single_line_tabs_and_unmarked_utf8_match_miette() {
+        let wide_context = format!("\n{}é", "x".repeat(128));
+        for (before, marked, after) in [
+            ("\t", "x", ""),
+            ("\t\t", "here", "\n"),
+            ("\t   ", "abc", "東京"),
+            ("  decimals = ", "missing_0", " # 東京\n}"),
+            ("", "here", wide_context.as_str()),
+            ("\t# 🐱\r\n\t\t  decimals = ", "missing", " # é\r\n\t# π"),
+            ("\n\n\n\n\n\n\n\t\t\n\t", "x", "\n\t# €\n"),
+        ] {
+            let text = format!("{before}{marked}{after}");
+            let src = SourceFile::new(FileId(0), "tabs.hcl", text).expect("source");
+            let start = u32::try_from(before.len()).expect("start");
+            let end = start + u32::try_from(marked.len()).expect("length");
+            let span = SourceSpan::new(FileId(0), start, end);
+            let mut env = DiagnosticEnvelope::default();
+            env.push(Diagnostic::new(DiagCode::E2002, "unknown name").with_span(span));
+            env.push(
+                make_diag_with_severity(
+                    Severity::Warning,
+                    DiagCode::W2005,
+                    "warning",
+                    span,
+                    Some("check this"),
+                )
+                .with_help("long help that wraps across multiple lines ".repeat(4)),
+            );
+            if after.is_empty() {
+                let past_eof = SourceSpan::new(FileId(0), start, u32::MAX);
+                env.push(Diagnostic::new(DiagCode::E2002, "clamped").with_span(past_eof));
+            }
+            assert_layout_parity(&src, &env, Layout::Indexed);
+        }
+    }
+
+    #[test]
+    fn uncertain_single_line_layouts_decline_without_touching_output() {
+        for (text, start, end) in [
+            ("\tx", 0, 1),        // marked tab
+            ("\t\tx", 1, 3),      // starts inside indentation
+            (" \tx", 2, 3),       // tab after space
+            ("\tx\ty", 1, 4),     // tab inside span
+            ("\tx界\t", 1, 2),    // tab after wide text
+            ("\tπx", 3, 4),       // Unicode before span
+            ("\tx界", 1, 3),      // end rounds up into wide character
+            ("\t界x", 2, 5),      // start rounds down into wide character
+            ("\txé\u{85}", 1, 2), // C1 control in suffix
+            ("\tπ\x1b\nx", 5, 6), // escape in context
+            ("\tx\n\t# \x7f", 1, 2),
+            ("\tx\r\nnext", 1, 3),  // includes CR
+            ("\tx\r\nnext", 2, 4),  // starts on CR
+            ("\tx\n", 1, u32::MAX), // clamped end includes LF
+            ("\tx", 1, 1),          // empty
+            ("\tx", 9, u32::MAX),   // clamped to EOF
+        ] {
+            let src = SourceFile::new(FileId(0), "tabs.hcl", text).expect("source");
+            let span = SourceSpan::new(FileId(0), start, end);
+            let mut env = DiagnosticEnvelope::default();
+            env.push(Diagnostic::new(DiagCode::E2002, "unknown name").with_span(span));
+            assert_layout_parity(&src, &env, Layout::Fallback);
         }
     }
 
@@ -1543,7 +1658,7 @@ mod tests {
                 });
             note.severity = Severity::Note;
             env.push(attach_help_and_edits(note, span, 3));
-            assert_multiline_parity(&src, &env, Layout::Indexed);
+            assert_layout_parity(&src, &env, Layout::Indexed);
         }
     }
 
@@ -1569,7 +1684,7 @@ mod tests {
                 )),
             );
         }
-        assert_multiline_parity(&src, &env, Layout::Indexed);
+        assert_layout_parity(&src, &env, Layout::Indexed);
     }
 
     #[test]
@@ -1601,7 +1716,7 @@ mod tests {
                 SourceSpan::new(FileId(0), start, end),
                 Some(label),
             ));
-            assert_multiline_parity(&src, &env, Layout::Fallback);
+            assert_layout_parity(&src, &env, Layout::Fallback);
         }
     }
 
@@ -1646,6 +1761,94 @@ mod tests {
             let expected = reference_render_envelope(&env, &src, theme);
             assert_eq!(actual, expected, "500-diag parity mismatch on {theme:?}");
         }
+    }
+
+    #[test]
+    fn duplicate_declarations_respect_miettes_context_merge_boundary() {
+        let header = "workspace \"test\" {\n schema_version = \"1.0.0\"\n}\n";
+        let asset = "asset \"usdc\" {\n chain = \"base\"\n native = true\n decimals = 18\n}\n";
+        // The first block occupies lines 4..=8. Even line 13 merges with it
+        // (despite the gap), while line 14 starts an independent snippet.
+        for (padding, layout) in [
+            (0, Layout::Fallback),
+            (4, Layout::Fallback),
+            (5, Layout::Indexed),
+            (91, Layout::Indexed),
+        ] {
+            let text = format!("{header}{asset}{}{asset}", "# gap\n".repeat(padding));
+            for source in [text.replace('\n', "\r\n"), text] {
+                let src = SourceFile::new(FileId(0), "assets.hcl", source).expect("source");
+                let env = crate::compile_source(&src, None, &crate::CompileOptions::default())
+                    .diagnostics;
+                assert_eq!(env.diagnostics.len(), 1, "expected one diagnostic: {env:?}");
+                let diag = env.diagnostics.first().expect("diagnostic");
+                assert_eq!(diag.code, DiagCode::E2001, "duplicate asset");
+                assert_eq!(diag.labels.len(), 2, "declaration and redeclaration");
+                assert_layout_parity(&src, &env, layout);
+            }
+        }
+    }
+
+    #[test]
+    fn separated_labels_share_one_header_and_help_in_source_order() {
+        let text = "first\nend\ncontext\n\n\n\ncontext\nsecond\nend";
+        let src = SourceFile::new(FileId(0), "pairs.hcl", text).expect("source");
+        let right = u32::try_from(text.find("second").expect("second")).expect("offset");
+        let mut env = DiagnosticEnvelope::default();
+        for (left_len, right_len) in [(5, 6), (5, 10), (9, 6), (9, 10)] {
+            let first = SourceSpan::new(src.id(), 0, left_len);
+            let second = SourceSpan::new(src.id(), right, right + right_len);
+            let mut diag = make_diag_with_severity(
+                Severity::Warning,
+                DiagCode::W2005,
+                "two labels",
+                first,
+                Some("first"),
+            )
+            .with_label(DiagnosticLabel {
+                span: SourceSpan::new(FileId(1), 0, 1),
+                message: "ignored".to_owned(),
+                is_primary: false,
+            })
+            .with_label(DiagnosticLabel {
+                span: second,
+                message: "second".to_owned(),
+                is_primary: false,
+            });
+            env.push(attach_help_and_edits(diag.clone(), second, 3));
+            diag.labels.reverse();
+            env.push(diag.with_help("wrapped help with café ".repeat(8)));
+        }
+        assert_layout_parity(&src, &env, Layout::Indexed);
+    }
+
+    #[test]
+    fn unsupported_second_label_declines_the_whole_report() {
+        let src = SourceFile::new(FileId(0), "pairs.hcl", "one\n\n\n\n\ntwo\n\n\n\n\n\x1b")
+            .expect("source");
+        let span = |start, end| SourceSpan::new(src.id(), start, end);
+        let label = |span, msg: &str| DiagnosticLabel {
+            span,
+            message: msg.to_owned(),
+            is_primary: false,
+        };
+        let diag =
+            Diagnostic::new(DiagCode::E2001, "duplicate").with_label(label(span(0, 3), "first"));
+        let mut env = DiagnosticEnvelope::default();
+        for other in [
+            label(span(1, 2), "overlap"),
+            label(span(8, 8), "empty"),
+            label(span(8, 11), "two\nlines"),
+            label(span(8, 11), "café"),
+            label(span(16, 17), "control"),
+        ] {
+            env.push(diag.clone().with_label(other));
+        }
+        env.push(
+            diag.with_label(label(span(8, 9), "a"))
+                .with_label(label(span(9, 10), "b")),
+        );
+        assert_layout_parity(&src, &env, Layout::Fallback);
     }
 
     #[test]

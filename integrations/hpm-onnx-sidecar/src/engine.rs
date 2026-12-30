@@ -196,6 +196,10 @@ struct TractEngine {
     pre_exec: TractStatePool,
     pre_exec_buckets: [LazyTractBucket; 4],
     deep_trace: TractStatePool,
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    compiled_a: Option<compiled_plan::CompiledTierAPlan>,
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    compiled_b: Option<compiled_plan::CompiledTierBPlan>,
 }
 
 impl fmt::Debug for TractEngine {
@@ -205,13 +209,19 @@ impl fmt::Debug for TractEngine {
 }
 
 impl TractEngine {
-    fn load_tier_a_static_plan(
-        pre_exec_bytes: &[u8],
+    fn parse_proto(bytes: &[u8], label: &str) -> Result<tract_onnx::pb::ModelProto, SidecarError> {
+        let mut cursor = Cursor::new(bytes);
+        tract_onnx::onnx()
+            .proto_model_for_read(&mut cursor)
+            .map_err(|err| SidecarError::Engine(format!("tract proto {label} failed: {err}")))
+    }
+
+    fn build_tier_a_plan(
+        proto: &tract_onnx::pb::ModelProto,
         batch_size: usize,
     ) -> Result<TractRunnable, SidecarError> {
-        let mut cursor_pre = Cursor::new(pre_exec_bytes);
         tract_onnx::onnx()
-            .model_for_read(&mut cursor_pre)
+            .model_for_proto_model(proto)
             .map_err(|err| {
                 SidecarError::Engine(format!(
                     "tract load Tier A (batch={batch_size}) failed: {err}"
@@ -258,10 +268,19 @@ impl TractEngine {
             })
     }
 
-    fn load_tier_b_static_plan(deep_trace_bytes: &[u8]) -> Result<TractRunnable, SidecarError> {
-        let mut cursor_deep = Cursor::new(deep_trace_bytes);
+    fn load_tier_a_static_plan(
+        pre_exec_bytes: &[u8],
+        batch_size: usize,
+    ) -> Result<TractRunnable, SidecarError> {
+        let proto = Self::parse_proto(pre_exec_bytes, "Tier A")?;
+        Self::build_tier_a_plan(&proto, batch_size)
+    }
+
+    fn build_tier_b_plan(
+        proto: &tract_onnx::pb::ModelProto,
+    ) -> Result<TractRunnable, SidecarError> {
         tract_onnx::onnx()
-            .model_for_read(&mut cursor_deep)
+            .model_for_proto_model(proto)
             .map_err(|err| SidecarError::Engine(format!("tract load Tier B failed: {err}")))?
             .with_input_fact(
                 0,
@@ -291,18 +310,34 @@ impl TractEngine {
     }
 
     fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
+        let load_a = || {
+            let p = Self::parse_proto(pre_exec_bytes, "Tier A")?;
+            Ok::<_, SidecarError>((Self::build_tier_a_plan(&p, 1)?, p))
+        };
+        let load_b = || {
+            let p = Self::parse_proto(deep_trace_bytes, "Tier B")?;
+            Ok::<_, SidecarError>((Self::build_tier_b_plan(&p)?, p))
+        };
         let (pre_exec_res, deep_trace_res) = std::thread::scope(|scope| {
-            let deep_handle = scope.spawn(|| Self::load_tier_b_static_plan(deep_trace_bytes));
-            let pre_res = Self::load_tier_a_static_plan(pre_exec_bytes, 1);
-            let deep_res = deep_handle.join().unwrap_or_else(|_| {
-                Err(SidecarError::Engine(
-                    "tract Tier B loader thread panicked".to_owned(),
-                ))
-            });
-            (pre_res, deep_res)
+            let spawned = std::thread::Builder::new()
+                .name("hpm-tract-tier-b".to_owned())
+                .spawn_scoped(scope, load_b);
+            match spawned {
+                Ok(h) => (
+                    load_a(),
+                    h.join().unwrap_or_else(|_| {
+                        Err(SidecarError::Engine(
+                            "tract Tier B loader panicked".to_owned(),
+                        ))
+                    }),
+                ),
+                Err(_) => (load_a(), load_b()),
+            }
         });
-        let pre_exec_plan = pre_exec_res?;
-        let deep_trace_plan = deep_trace_res?;
+        let ((pre_exec_plan, proto_a), (deep_trace_plan, proto_b)) =
+            (pre_exec_res?, deep_trace_res?);
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        let (_, _) = (&proto_a, &proto_b);
 
         Ok(Self {
             pre_exec_bytes: Arc::from(pre_exec_bytes),
@@ -314,6 +349,10 @@ impl TractEngine {
                 LazyTractBucket::new(TIER_A_BATCH_BUCKETS[3]),
             ],
             deep_trace: TractStatePool::new(deep_trace_plan),
+            #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+            compiled_a: compiled_plan::CompiledTierAPlan::try_from_proto(&proto_a),
+            #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+            compiled_b: compiled_plan::CompiledTierBPlan::try_from_proto(&proto_b),
         })
     }
 
@@ -727,6 +766,9 @@ impl InferenceRuntime {
     /// Returns [`SidecarError::ManifestMismatch`] (`E9121`) if any golden vector or cross-engine
     /// parity check exceeds its tolerance ceiling, or [`SidecarError::Engine`] on model load errors.
     pub fn from_verified_manifest(bundle: &VerifiedManifestBundle) -> Result<Self, SidecarError> {
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        let mut tract = TractEngine::load(&bundle.tier_a.onnx_bytes, &bundle.tier_b.onnx_bytes)?;
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
         let tract = TractEngine::load(&bundle.tier_a.onnx_bytes, &bundle.tier_b.onnx_bytes)?;
 
         #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
@@ -748,7 +790,7 @@ impl InferenceRuntime {
         )?;
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         let max_golden_a = verify_tier_a_golden(
-            &tract,
+            &mut tract,
             &bundle.golden_vectors.tier_a,
             pre_exec_temp,
             pre_exec_max_drift,
@@ -764,7 +806,7 @@ impl InferenceRuntime {
         )?;
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         let max_golden_b = verify_tier_b_golden(
-            &tract,
+            &mut tract,
             &bundle.golden_vectors.tier_b,
             deep_trace_temp,
             deep_trace_max_drift,
@@ -861,124 +903,137 @@ impl InferenceRuntime {
         }
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         {
-            let t0 = Instant::now();
-            let mut t_cd = Tensor::zero::<u16>(&[1, TIER_A_CALLDATA_LEN]).map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A calldata tensor: {err}"))
-            })?;
-            {
-                let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A calldata view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A calldata slice: {err}"))
-                })?;
-                for (out, src) in dst.iter_mut().zip(req.calldata_tokens.iter()) {
-                    *out = src.to_native();
-                }
-            }
-            let mut t_tc = Tensor::zero::<u16>(&[1, TIER_A_CODE_LEN])
-                .map_err(|err| SidecarError::Engine(format!("tract Tier A code tensor: {err}")))?;
-            {
-                let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A code view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A code slice: {err}"))
-                })?;
-                for (out, src) in dst.iter_mut().zip(req.target_code_tokens.iter()) {
-                    *out = src.to_native();
-                }
-            }
-            let mut t_meta = Tensor::zero::<i32>(&[1, TIER_A_META_LEN])
-                .map_err(|err| SidecarError::Engine(format!("tract Tier A meta tensor: {err}")))?;
-            {
-                let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A meta view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A meta slice: {err}"))
-                })?;
-                for (out, src) in dst.iter_mut().zip(req.tier_a_meta.iter()) {
-                    *out = src.to_native();
-                }
-            }
-            let logits = self.tract.run_tier_a_tensors(t_cd, t_tc, t_meta)?;
-            self.finalize_tier_a_verdict(&logits, t0)
+            self.run_tier_a_tract(
+                &req.calldata_tokens,
+                &req.target_code_tokens,
+                &req.tier_a_meta,
+            )
         }
     }
 
     #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-    fn pack_tier_a_batch_archived_tensors(
-        req: &ArchivedTierABatchInferenceRequest,
-        bucket_size: usize,
-    ) -> Result<(Tensor, Tensor, Tensor), SidecarError> {
-        let mut t_cd = Tensor::zero::<u16>(&[bucket_size, TIER_A_CALLDATA_LEN]).map_err(|err| {
-            SidecarError::Engine(format!("tract Tier A batch calldata tensor: {err}"))
-        })?;
-        {
-            let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch calldata view: {err}"))
-            })?;
-            let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch calldata slice: {err}"))
-            })?;
-            for (row, item) in dst
-                .as_chunks_mut::<TIER_A_CALLDATA_LEN>()
-                .0
-                .iter_mut()
-                .zip(req.requests.iter())
-            {
-                for (out, src) in row.iter_mut().zip(item.calldata_tokens.iter()) {
-                    *out = src.to_native();
-                }
-            }
+    fn pack_rows<'a, D, T, const N: usize>(
+        shape: &[usize],
+        label: &str,
+        rows: impl IntoIterator<Item = &'a [T; N]>,
+    ) -> Result<Tensor, SidecarError>
+    where
+        D: tract_onnx::prelude::Datum,
+        T: compiled_plan::AsNative<D> + 'a,
+    {
+        let mut tensor = Tensor::zero_dt(D::datum_type(), shape)
+            .map_err(|err| SidecarError::Engine(format!("{label} tensor: {err}")))?;
+        let mut plain = tensor
+            .try_as_plain_ram_mut()
+            .map_err(|err| SidecarError::Engine(format!("{label} view: {err}")))?;
+        let dst = plain
+            .as_slice_mut::<D>()
+            .map_err(|err| SidecarError::Engine(format!("{label} slice: {err}")))?;
+        for (out_row, in_row) in dst.as_chunks_mut::<N>().0.iter_mut().zip(rows) {
+            compiled_plan::copy_native(out_row, in_row);
         }
+        Ok(tensor)
+    }
 
-        let mut t_tc = Tensor::zero::<u16>(&[bucket_size, TIER_A_CODE_LEN]).map_err(|err| {
-            SidecarError::Engine(format!("tract Tier A batch code tensor: {err}"))
-        })?;
-        {
-            let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch code view: {err}"))
-            })?;
-            let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch code slice: {err}"))
-            })?;
-            for (row, item) in dst
-                .as_chunks_mut::<TIER_A_CODE_LEN>()
-                .0
-                .iter_mut()
-                .zip(req.requests.iter())
-            {
-                for (out, src) in row.iter_mut().zip(item.target_code_tokens.iter()) {
-                    *out = src.to_native();
-                }
-            }
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn run_tier_a_tract<T: compiled_plan::AsNative<u16>, M: compiled_plan::AsNative<i32>>(
+        &self,
+        calldata: &[T; TIER_A_CALLDATA_LEN],
+        target_code: &[T; TIER_A_CODE_LEN],
+        meta: &[M; TIER_A_META_LEN],
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let t0 = Instant::now();
+        if let Some(ref plan) = self.tract.compiled_a {
+            return self.record_tier_a_verdict(&plan.run(calldata, target_code, meta), t0);
         }
+        let t_cd = Self::pack_rows::<u16, _, TIER_A_CALLDATA_LEN>(
+            &[1, TIER_A_CALLDATA_LEN],
+            "tract Tier A cd",
+            [calldata],
+        )?;
+        let t_tc = Self::pack_rows::<u16, _, TIER_A_CODE_LEN>(
+            &[1, TIER_A_CODE_LEN],
+            "tract Tier A code",
+            [target_code],
+        )?;
+        let t_meta = Self::pack_rows::<i32, _, TIER_A_META_LEN>(
+            &[1, TIER_A_META_LEN],
+            "tract Tier A meta",
+            [meta],
+        )?;
+        let logits = self.tract.run_tier_a_tensors(t_cd, t_tc, t_meta)?;
+        self.record_tier_a_verdict(&logits, t0)
+    }
 
-        let mut t_meta = Tensor::zero::<i32>(&[bucket_size, TIER_A_META_LEN]).map_err(|err| {
-            SidecarError::Engine(format!("tract Tier A batch meta tensor: {err}"))
-        })?;
-        {
-            let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch meta view: {err}"))
-            })?;
-            let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch meta slice: {err}"))
-            })?;
-            for (row, item) in dst
-                .as_chunks_mut::<TIER_A_META_LEN>()
-                .0
-                .iter_mut()
-                .zip(req.requests.iter())
-            {
-                for (out, src) in row.iter_mut().zip(item.tier_a_meta.iter()) {
-                    *out = src.to_native();
-                }
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn run_tier_a_batch_tract<'a, T, M, I>(
+        &self,
+        items: I,
+        batch_len: usize,
+    ) -> Result<TierABatchVerdictResponse, SidecarError>
+    where
+        T: compiled_plan::AsNative<u16> + 'a,
+        M: compiled_plan::AsNative<i32> + 'a,
+        I: Clone
+            + IntoIterator<
+                Item = (
+                    &'a [T; TIER_A_CALLDATA_LEN],
+                    &'a [T; TIER_A_CODE_LEN],
+                    &'a [M; TIER_A_META_LEN],
+                ),
+            >,
+    {
+        let t0 = Instant::now();
+        if let Some(ref plan) = self.tract.compiled_a {
+            let mut batch_logits = [[0.0f32; NUM_CLASSES]; MAX_TIER_A_BATCH_SIZE];
+            let Some(dst_slice) = batch_logits.get_mut(..batch_len) else {
+                return Err(SidecarError::Protocol(
+                    "invalid TierA batch length".to_owned(),
+                ));
+            };
+            for (dst, (cd, tc, meta)) in dst_slice.iter_mut().zip(items) {
+                *dst = plan.run(cd, tc, meta);
             }
+            return self.finalize_tier_a_batch_verdicts(dst_slice, t0);
         }
+        let bucket_idx = tier_a_batch_bucket_index(batch_len);
+        let bucket_size = TIER_A_BATCH_BUCKETS
+            .get(bucket_idx)
+            .copied()
+            .unwrap_or(MAX_TIER_A_BATCH_SIZE);
+        let t_cd = Self::pack_rows::<u16, _, TIER_A_CALLDATA_LEN>(
+            &[bucket_size, TIER_A_CALLDATA_LEN],
+            "tract Tier A batch cd",
+            items.clone().into_iter().map(|(cd, _, _)| cd),
+        )?;
+        let t_tc = Self::pack_rows::<u16, _, TIER_A_CODE_LEN>(
+            &[bucket_size, TIER_A_CODE_LEN],
+            "tract Tier A batch code",
+            items.clone().into_iter().map(|(_, tc, _)| tc),
+        )?;
+        let t_meta = Self::pack_rows::<i32, _, TIER_A_META_LEN>(
+            &[bucket_size, TIER_A_META_LEN],
+            "tract Tier A batch meta",
+            items.into_iter().map(|(_, _, m)| m),
+        )?;
+        let batch_logits = self.tract.run_tier_a_batch_tensors(
+            bucket_idx,
+            bucket_size,
+            batch_len,
+            t_cd,
+            t_tc,
+            t_meta,
+        )?;
+        self.finalize_tier_a_batch_verdicts(&batch_logits, t0)
+    }
 
-        Ok((t_cd, t_tc, t_meta))
+    fn check_tier_a_batch_len(batch_len: usize) -> Result<(), SidecarError> {
+        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+            return Err(SidecarError::Protocol(format!(
+                "TierA batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        Ok(())
     }
 
     /// Runs batched Tier A inference (`1..=32` requests in one ONNX forward pass) directly from a
@@ -993,47 +1048,31 @@ impl InferenceRuntime {
         req: &ArchivedTierABatchInferenceRequest,
     ) -> Result<TierABatchVerdictResponse, SidecarError> {
         let batch_len = req.requests.len();
-        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
-            return Err(SidecarError::Protocol(format!(
-                "TierA batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
-            )));
-        }
+        Self::check_tier_a_batch_len(batch_len)?;
         if batch_len == 1 {
-            let Some(single) = req.requests.first() else {
-                return Err(SidecarError::Protocol("empty TierA batch".to_owned()));
-            };
-            let verdict = self.infer_tier_a_archived(single)?;
+            let single = req
+                .requests
+                .first()
+                .ok_or_else(|| SidecarError::Protocol("empty TierA batch".to_owned()))?;
             return Ok(TierABatchVerdictResponse {
-                verdicts: vec![verdict],
+                verdicts: vec![self.infer_tier_a_archived(single)?],
             });
         }
-
         #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
         {
-            let mut verdicts = Vec::with_capacity(batch_len);
-            for item in req.requests.iter() {
-                verdicts.push(self.infer_tier_a_archived(item)?);
-            }
-            Ok(TierABatchVerdictResponse { verdicts })
+            req.requests
+                .iter()
+                .map(|i| self.infer_tier_a_archived(i))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|verdicts| TierABatchVerdictResponse { verdicts })
         }
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         {
-            let t0 = Instant::now();
-            let bucket_idx = tier_a_batch_bucket_index(batch_len);
-            let bucket_size = TIER_A_BATCH_BUCKETS
-                .get(bucket_idx)
-                .copied()
-                .unwrap_or(MAX_TIER_A_BATCH_SIZE);
-            let (t_cd, t_tc, t_meta) = Self::pack_tier_a_batch_archived_tensors(req, bucket_size)?;
-            let batch_logits = self.tract.run_tier_a_batch_tensors(
-                bucket_idx,
-                bucket_size,
-                batch_len,
-                t_cd,
-                t_tc,
-                t_meta,
-            )?;
-            self.finalize_tier_a_batch_verdicts(&batch_logits, t0)
+            let it = req
+                .requests
+                .iter()
+                .map(|i| (&i.calldata_tokens, &i.target_code_tokens, &i.tier_a_meta));
+            self.run_tier_a_batch_tract(it, batch_len)
         }
     }
 
@@ -1048,128 +1087,58 @@ impl InferenceRuntime {
         req: &TierABatchInferenceRequest,
     ) -> Result<TierABatchVerdictResponse, SidecarError> {
         let batch_len = req.requests.len();
-        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
-            return Err(SidecarError::Protocol(format!(
-                "TierA batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
-            )));
-        }
+        Self::check_tier_a_batch_len(batch_len)?;
         if batch_len == 1 {
-            let Some(single) = req.requests.first() else {
-                return Err(SidecarError::Protocol("empty TierA batch".to_owned()));
-            };
-            let verdict = self.infer_tier_a(single)?;
+            let single = req
+                .requests
+                .first()
+                .ok_or_else(|| SidecarError::Protocol("empty TierA batch".to_owned()))?;
             return Ok(TierABatchVerdictResponse {
-                verdicts: vec![verdict],
+                verdicts: vec![self.infer_tier_a(single)?],
             });
         }
-
         #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
         {
-            let mut verdicts = Vec::with_capacity(batch_len);
-            for item in &req.requests {
-                verdicts.push(self.infer_tier_a(item)?);
-            }
-            Ok(TierABatchVerdictResponse { verdicts })
+            req.requests
+                .iter()
+                .map(|i| self.infer_tier_a(i))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|verdicts| TierABatchVerdictResponse { verdicts })
         }
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         {
-            let t0 = Instant::now();
-            let bucket_idx = tier_a_batch_bucket_index(batch_len);
-            let bucket_size = TIER_A_BATCH_BUCKETS
-                .get(bucket_idx)
-                .copied()
-                .unwrap_or(MAX_TIER_A_BATCH_SIZE);
-            let mut t_cd =
-                Tensor::zero::<u16>(&[bucket_size, TIER_A_CALLDATA_LEN]).map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch calldata tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch calldata view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch calldata slice: {err}"))
-                })?;
-                for (row, item) in dst
-                    .as_chunks_mut::<TIER_A_CALLDATA_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.requests.iter())
-                {
-                    row.copy_from_slice(&item.calldata_tokens);
-                }
-            }
-
-            let mut t_tc = Tensor::zero::<u16>(&[bucket_size, TIER_A_CODE_LEN]).map_err(|err| {
-                SidecarError::Engine(format!("tract Tier A batch code tensor: {err}"))
-            })?;
-            {
-                let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch code view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch code slice: {err}"))
-                })?;
-                for (row, item) in dst
-                    .as_chunks_mut::<TIER_A_CODE_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.requests.iter())
-                {
-                    row.copy_from_slice(&item.target_code_tokens);
-                }
-            }
-
-            let mut t_meta =
-                Tensor::zero::<i32>(&[bucket_size, TIER_A_META_LEN]).map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch meta tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch meta view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier A batch meta slice: {err}"))
-                })?;
-                for (row, item) in dst
-                    .as_chunks_mut::<TIER_A_META_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.requests.iter())
-                {
-                    row.copy_from_slice(&item.tier_a_meta);
-                }
-            }
-
-            let batch_logits = self.tract.run_tier_a_batch_tensors(
-                bucket_idx,
-                bucket_size,
-                batch_len,
-                t_cd,
-                t_tc,
-                t_meta,
-            )?;
-            self.finalize_tier_a_batch_verdicts(&batch_logits, t0)
+            let it = req
+                .requests
+                .iter()
+                .map(|i| (&i.calldata_tokens, &i.target_code_tokens, &i.tier_a_meta));
+            self.run_tier_a_batch_tract(it, batch_len)
         }
     }
 
-    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-    fn finalize_tier_a_verdict(
+    fn build_tier_a_verdict(
         &self,
         logits: &[f32; NUM_CLASSES],
         t0: Instant,
     ) -> Result<OnnxVerdict, SidecarError> {
         let (class_probs_bps, uncertainty_bps) =
             logits_to_bps_and_uncertainty(logits, self.tier_a_temperature_q16)?;
-        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
         let verdict = OnnxVerdict {
             class_probs_bps,
             uncertainty_bps,
             top_frame_indices: [0, 0, 0, 0],
             model_sha256: self.tier_a_sha256,
-            inference_us,
+            inference_us: u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX),
         };
         verdict.validate()?;
+        Ok(verdict)
+    }
+
+    fn record_tier_a_verdict(
+        &self,
+        logits: &[f32; NUM_CLASSES],
+        t0: Instant,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let verdict = self.build_tier_a_verdict(logits, t0)?;
         self.tier_a_requests.fetch_add(1, Ordering::Relaxed);
         Ok(verdict)
     }
@@ -1215,18 +1184,7 @@ impl InferenceRuntime {
             &req.target_code_tokens,
             &req.tier_a_meta,
         )?;
-        let (class_probs_bps, uncertainty_bps) =
-            logits_to_bps_and_uncertainty(&logits, self.tier_a_temperature_q16)?;
-        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-        let verdict = OnnxVerdict {
-            class_probs_bps,
-            uncertainty_bps,
-            top_frame_indices: [0, 0, 0, 0],
-            model_sha256: self.tier_a_sha256,
-            inference_us,
-        };
-        verdict.validate()?;
-        Ok(verdict)
+        self.build_tier_a_verdict(&logits, t0)
     }
 
     /// Runs Tier B inference explicitly on the pure-Rust `tract-onnx` verifier backend.
@@ -1243,19 +1201,7 @@ impl InferenceRuntime {
         let (logits, frame_scores) =
             self.tract
                 .run_tier_b_slices(&fcd_flat, &fm_flat, &req.state_diff_features)?;
-        let (class_probs_bps, uncertainty_bps) =
-            logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
-        let top_frame_indices = top_4_frame_indices(&frame_scores)?;
-        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-        let verdict = OnnxVerdict {
-            class_probs_bps,
-            uncertainty_bps,
-            top_frame_indices,
-            model_sha256: self.tier_b_sha256,
-            inference_us,
-        };
-        verdict.validate()?;
-        Ok(verdict)
+        self.build_tier_b_verdict(&logits, &frame_scores, t0)
     }
 
     /// Runs Tier A inference from an owned [`TierAInferenceRequest`].
@@ -1264,13 +1210,25 @@ impl InferenceRuntime {
     ///
     /// Returns [`SidecarError::Engine`] or [`SidecarError::InvalidVerdict`] (`E9122`).
     pub fn infer_tier_a(&self, req: &TierAInferenceRequest) -> Result<OnnxVerdict, SidecarError> {
-        self.infer_tier_a_native(
-            &req.calldata_tokens,
-            &req.target_code_tokens,
-            &req.tier_a_meta,
-        )
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            self.infer_tier_a_native(
+                &req.calldata_tokens,
+                &req.target_code_tokens,
+                &req.tier_a_meta,
+            )
+        }
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            self.run_tier_a_tract(
+                &req.calldata_tokens,
+                &req.target_code_tokens,
+                &req.tier_a_meta,
+            )
+        }
     }
 
+    #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
     fn infer_tier_a_native(
         &self,
         calldata: &[u16; TIER_A_CALLDATA_LEN],
@@ -1278,26 +1236,8 @@ impl InferenceRuntime {
         meta: &[i32; TIER_A_META_LEN],
     ) -> Result<OnnxVerdict, SidecarError> {
         let t0 = Instant::now();
-
-        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
         let logits = self.ort.run_tier_a_slices(calldata, target_code, meta)?;
-        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-        let logits = self.tract.run_tier_a_slices(calldata, target_code, meta)?;
-
-        let (class_probs_bps, uncertainty_bps) =
-            logits_to_bps_and_uncertainty(&logits, self.tier_a_temperature_q16)?;
-        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-
-        let verdict = OnnxVerdict {
-            class_probs_bps,
-            uncertainty_bps,
-            top_frame_indices: [0, 0, 0, 0],
-            model_sha256: self.tier_a_sha256,
-            inference_us,
-        };
-        verdict.validate()?;
-        self.tier_a_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(verdict)
+        self.record_tier_a_verdict(&logits, t0)
     }
 
     /// Runs Tier B inference directly from a zero-copy `rkyv`-archived request.
@@ -1331,85 +1271,73 @@ impl InferenceRuntime {
         }
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         {
-            let t0 = Instant::now();
-            let mut t_fcd = Tensor::zero::<u16>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN])
-                .map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_fcd.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata slice: {err}"))
-                })?;
-                for (frame_dst, frame_src) in dst
-                    .as_chunks_mut::<TIER_B_FRAME_CALLDATA_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.frame_calldata_tokens.iter())
-                {
-                    for (out, tok) in frame_dst.iter_mut().zip(frame_src.iter()) {
-                        *out = tok.to_native();
-                    }
-                }
-            }
-
-            let mut t_fm = Tensor::zero::<i32>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN])
-                .map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_fm.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta slice: {err}"))
-                })?;
-                for (frame_dst, frame_src) in dst
-                    .as_chunks_mut::<TIER_B_FRAME_META_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.frame_meta.iter())
-                {
-                    for (out, feat) in frame_dst.iter_mut().zip(frame_src.iter()) {
-                        *out = feat.to_native();
-                    }
-                }
-            }
-
-            let mut t_sd = Tensor::zero::<i32>(&[1, TIER_B_STATE_DIFF_LEN]).map_err(|err| {
-                SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
-            })?;
-            {
-                let mut plain = t_sd.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B state_diff view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B state_diff slice: {err}"))
-                })?;
-                for (out, src) in dst.iter_mut().zip(req.state_diff_features.iter()) {
-                    *out = src.to_native();
-                }
-            }
-
-            let (logits, frame_scores) = self.tract.run_tier_b_tensors(t_fcd, t_fm, t_sd)?;
-            let (class_probs_bps, uncertainty_bps) =
-                logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
-            let top_frame_indices = top_4_frame_indices(&frame_scores)?;
-            let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-
-            let verdict = OnnxVerdict {
-                class_probs_bps,
-                uncertainty_bps,
-                top_frame_indices,
-                model_sha256: self.tier_b_sha256,
-                inference_us,
-            };
-            verdict.validate()?;
-            self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
-            Ok(verdict)
+            self.run_tier_b_tract(
+                &req.frame_calldata_tokens,
+                &req.frame_meta,
+                &req.state_diff_features,
+            )
         }
+    }
+
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn run_tier_b_tract<T: compiled_plan::AsNative<u16>, M: compiled_plan::AsNative<i32>>(
+        &self,
+        fcd: &[[T; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+        fm: &[[M; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
+        sd: &[M; TIER_B_STATE_DIFF_LEN],
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let t0 = Instant::now();
+        if let Some(ref plan) = self.tract.compiled_b {
+            let (logits, frame_scores) = plan.run(fcd, fm, sd);
+            return self.record_tier_b_verdict(&logits, &frame_scores, t0);
+        }
+        let t_fcd = Self::pack_rows::<u16, _, TIER_B_FRAME_CALLDATA_LEN>(
+            &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
+            "tract Tier B cd",
+            fcd,
+        )?;
+        let t_fm = Self::pack_rows::<i32, _, TIER_B_FRAME_META_LEN>(
+            &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN],
+            "tract Tier B fm",
+            fm,
+        )?;
+        let t_sd = Self::pack_rows::<i32, _, TIER_B_STATE_DIFF_LEN>(
+            &[1, TIER_B_STATE_DIFF_LEN],
+            "tract Tier B sd",
+            [sd],
+        )?;
+        let (logits, frame_scores) = self.tract.run_tier_b_tensors(t_fcd, t_fm, t_sd)?;
+        self.record_tier_b_verdict(&logits, &frame_scores, t0)
+    }
+
+    fn build_tier_b_verdict(
+        &self,
+        logits: &[f32; NUM_CLASSES],
+        frame_scores: &[f32; TIER_B_MAX_FRAMES],
+        t0: Instant,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let (class_probs_bps, uncertainty_bps) =
+            logits_to_bps_and_uncertainty(logits, self.tier_b_temperature_q16)?;
+        let verdict = OnnxVerdict {
+            class_probs_bps,
+            uncertainty_bps,
+            top_frame_indices: top_4_frame_indices(frame_scores)?,
+            model_sha256: self.tier_b_sha256,
+            inference_us: u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX),
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+
+    fn record_tier_b_verdict(
+        &self,
+        logits: &[f32; NUM_CLASSES],
+        frame_scores: &[f32; TIER_B_MAX_FRAMES],
+        t0: Instant,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let verdict = self.build_tier_b_verdict(logits, frame_scores, t0)?;
+        self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(verdict)
     }
 
     /// Runs Tier B inference from an owned [`TierBInferenceRequest`].
@@ -1425,70 +1353,11 @@ impl InferenceRuntime {
         }
         #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
         {
-            let t0 = Instant::now();
-            let mut t_fcd = Tensor::zero::<u16>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN])
-                .map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_fcd.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B calldata slice: {err}"))
-                })?;
-                for (frame_dst, frame_src) in dst
-                    .as_chunks_mut::<TIER_B_FRAME_CALLDATA_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.frame_calldata_tokens.iter())
-                {
-                    frame_dst.copy_from_slice(frame_src);
-                }
-            }
-
-            let mut t_fm = Tensor::zero::<i32>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN])
-                .map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
-                })?;
-            {
-                let mut plain = t_fm.try_as_plain_ram_mut().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta view: {err}"))
-                })?;
-                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B frame_meta slice: {err}"))
-                })?;
-                for (frame_dst, frame_src) in dst
-                    .as_chunks_mut::<TIER_B_FRAME_META_LEN>()
-                    .0
-                    .iter_mut()
-                    .zip(req.frame_meta.iter())
-                {
-                    frame_dst.copy_from_slice(frame_src);
-                }
-            }
-
-            let t_sd = Tensor::from_shape(&[1, TIER_B_STATE_DIFF_LEN], &req.state_diff_features)
-                .map_err(|err| {
-                    SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
-                })?;
-
-            let (logits, frame_scores) = self.tract.run_tier_b_tensors(t_fcd, t_fm, t_sd)?;
-            let (class_probs_bps, uncertainty_bps) =
-                logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
-            let top_frame_indices = top_4_frame_indices(&frame_scores)?;
-            let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-
-            let verdict = OnnxVerdict {
-                class_probs_bps,
-                uncertainty_bps,
-                top_frame_indices,
-                model_sha256: self.tier_b_sha256,
-                inference_us,
-            };
-            verdict.validate()?;
-            self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
-            Ok(verdict)
+            self.run_tier_b_tract(
+                &req.frame_calldata_tokens,
+                &req.frame_meta,
+                &req.state_diff_features,
+            )
         }
     }
 
@@ -1500,29 +1369,8 @@ impl InferenceRuntime {
         state_diff: &[i32; TIER_B_STATE_DIFF_LEN],
     ) -> Result<OnnxVerdict, SidecarError> {
         let t0 = Instant::now();
-
-        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
         let (logits, frame_scores) = self.ort.run_tier_b_slices(fcd_flat, fm_flat, state_diff)?;
-        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-        let (logits, frame_scores) = self
-            .tract
-            .run_tier_b_slices(fcd_flat, fm_flat, state_diff)?;
-
-        let (class_probs_bps, uncertainty_bps) =
-            logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
-        let top_frame_indices = top_4_frame_indices(&frame_scores)?;
-        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-
-        let verdict = OnnxVerdict {
-            class_probs_bps,
-            uncertainty_bps,
-            top_frame_indices,
-            model_sha256: self.tier_b_sha256,
-            inference_us,
-        };
-        verdict.validate()?;
-        self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(verdict)
+        self.record_tier_b_verdict(&logits, &frame_scores, t0)
     }
 }
 
@@ -1540,12 +1388,13 @@ fn flatten_tier_b_request(req: &TierBInferenceRequest) -> (Vec<u16>, Vec<i32>) {
 
 #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
 fn verify_tier_a_golden(
-    tract: &TractEngine,
+    tract: &mut TractEngine,
     vectors: &[crate::manifest::TierAGoldenVector],
     temp_q16: u32,
     max_drift_bps: u16,
 ) -> Result<u16, SidecarError> {
     let mut max_golden_drift = 0u16;
+    let mut compiled_exact = tract.compiled_a.is_some();
     for gv in vectors {
         let req = gv.to_request()?;
         let logits = tract.run_tier_a_slices(
@@ -1553,7 +1402,7 @@ fn verify_tier_a_golden(
             &req.target_code_tokens,
             &req.tier_a_meta,
         )?;
-        let (probs, _unc) = logits_to_bps_and_uncertainty(&logits, temp_q16)?;
+        let (probs, unc) = logits_to_bps_and_uncertainty(&logits, temp_q16)?;
         let tol = gv.max_tolerance_bps.min(max_drift_bps);
         let drift = max_abs_bps_drift(&probs, &gv.expected_class_probs_bps);
         if drift > tol {
@@ -1562,7 +1411,20 @@ fn verify_tier_a_golden(
                 gv.name, gv.expected_class_probs_bps
             )));
         }
+        if compiled_exact && let Some(ref plan) = tract.compiled_a {
+            let fl = plan.run(
+                &req.calldata_tokens,
+                &req.target_code_tokens,
+                &req.tier_a_meta,
+            );
+            if logits_to_bps_and_uncertainty(&fl, temp_q16)? != (probs, unc) {
+                compiled_exact = false;
+            }
+        }
         max_golden_drift = max_golden_drift.max(drift);
+    }
+    if !compiled_exact {
+        tract.compiled_a = None;
     }
     Ok(max_golden_drift)
 }
@@ -1622,18 +1484,19 @@ fn verify_tier_a_golden(
 
 #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
 fn verify_tier_b_golden(
-    tract: &TractEngine,
+    tract: &mut TractEngine,
     vectors: &[crate::manifest::TierBGoldenVector],
     temp_q16: u32,
     max_drift_bps: u16,
 ) -> Result<u16, SidecarError> {
     let mut max_golden_drift = 0u16;
+    let mut compiled_exact = tract.compiled_b.is_some();
     for gv in vectors {
         let req = gv.to_request()?;
         let (fcd_flat, fm_flat) = flatten_tier_b_request(&req);
         let (logits, scores) =
             tract.run_tier_b_slices(&fcd_flat, &fm_flat, &req.state_diff_features)?;
-        let (probs, _unc) = logits_to_bps_and_uncertainty(&logits, temp_q16)?;
+        let (probs, unc) = logits_to_bps_and_uncertainty(&logits, temp_q16)?;
         let top_frames = top_4_frame_indices(&scores)?;
         let tol = gv.max_tolerance_bps.min(max_drift_bps);
         let drift = max_abs_bps_drift(&probs, &gv.expected_class_probs_bps);
@@ -1649,7 +1512,22 @@ fn verify_tier_b_golden(
                 gv.name, gv.expected_top_frame_indices
             )));
         }
+        if compiled_exact && let Some(ref plan) = tract.compiled_b {
+            let (fl, fs) = plan.run(
+                &req.frame_calldata_tokens,
+                &req.frame_meta,
+                &req.state_diff_features,
+            );
+            if logits_to_bps_and_uncertainty(&fl, temp_q16)? != (probs, unc)
+                || top_4_frame_indices(&fs)? != top_frames
+            {
+                compiled_exact = false;
+            }
+        }
         max_golden_drift = max_golden_drift.max(drift);
+    }
+    if !compiled_exact {
+        tract.compiled_b = None;
     }
     Ok(max_golden_drift)
 }
@@ -1716,4 +1594,1083 @@ fn verify_tier_b_golden(
         max_parity_drift = max_parity_drift.max(parity_drift);
     }
     Ok((max_golden_drift, max_parity_drift))
+}
+
+#[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "ONNX Cast(to=FLOAT) and quantized linear projections map integer accumulators to IEEE-754 f32"
+)]
+mod compiled_plan {
+    use crate::wire::{
+        NUM_CLASSES, TIER_A_CALLDATA_LEN, TIER_A_CODE_LEN, TIER_A_META_LEN,
+        TIER_B_FRAME_CALLDATA_LEN, TIER_B_FRAME_META_LEN, TIER_B_MAX_FRAMES, TIER_B_STATE_DIFF_LEN,
+    };
+    use std::collections::HashMap;
+    use tract_onnx::data_resolver::FopenDataResolver;
+    use tract_onnx::pb::{GraphProto, ModelProto, NodeProto, ValueInfoProto};
+    use tract_onnx::prelude::{Datum, Tensor};
+    use tract_onnx::tensor::load_tensor;
+
+    const MAX_STACK: usize = 64;
+    const MAX_FUSED_A: usize = 2 + 2 * MAX_STACK + TIER_A_META_LEN;
+    const MAX_FRAME_IN: usize = 1 + MAX_STACK + TIER_B_FRAME_META_LEN;
+    const MAX_FUSED_B: usize = 2 * MAX_STACK + TIER_B_STATE_DIFF_LEN;
+
+    pub(super) trait AsNative<P>: Copy + Eq {
+        fn to_native(self) -> P;
+    }
+    impl AsNative<u16> for u16 {
+        fn to_native(self) -> u16 {
+            self
+        }
+    }
+    impl AsNative<u16> for rkyv::rend::u16_le {
+        fn to_native(self) -> u16 {
+            rkyv::rend::u16_le::to_native(self)
+        }
+    }
+    impl AsNative<i32> for i32 {
+        fn to_native(self) -> i32 {
+            self
+        }
+    }
+    impl AsNative<i32> for rkyv::rend::i32_le {
+        fn to_native(self) -> i32 {
+            rkyv::rend::i32_le::to_native(self)
+        }
+    }
+
+    pub(super) fn copy_native<P, T: AsNative<P>>(dst: &mut [P], src: &[T]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = s.to_native();
+        }
+    }
+
+    /// 0-ULP bit-exact IEEE-754 `f32::tanh` with fast exact shortcuts for `±0.0` and `|x| >= 9.5`.
+    #[inline]
+    pub(super) fn exact_tanh_f32(x: f32) -> f32 {
+        if x == 0.0 {
+            x
+        } else if x.abs() >= 9.5 {
+            x.signum()
+        } else {
+            x.tanh()
+        }
+    }
+
+    #[inline]
+    fn apply_tanh<M: AsNative<i32>>(src: &[M], scale: &[f32], dst: &mut [f32]) {
+        for ((d, &m), &sc) in dst.iter_mut().zip(src).zip(scale) {
+            *d = exact_tanh_f32((m.to_native() as f32) * sc);
+        }
+    }
+
+    #[inline]
+    fn tokens_eq<T: AsNative<u16>>(a: &[T], b: &[T]) -> bool {
+        let ((ac, ar), (bc, br)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+        ac.iter().zip(bc).all(|(x, y)| {
+            x.iter()
+                .zip(y)
+                .fold(0u16, |d, (&p, &q)| d | (p.to_native() ^ q.to_native()))
+                == 0
+        }) && ar == br
+    }
+
+    #[inline]
+    fn sum_tokens<T: AsNative<u16>>(tokens: &[T]) -> u32 {
+        tokens
+            .iter()
+            .fold(0u32, |a, &t| a.wrapping_add(u32::from(t.to_native())))
+    }
+
+    #[inline]
+    fn sum_lanes4<T: AsNative<u16>>(tokens: &[T]) -> [u32; 4] {
+        let mut s = [0u32; 4];
+        let (chunks, rem) = tokens.as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            s[0] = s[0].wrapping_add(u32::from(a.to_native()));
+            s[1] = s[1].wrapping_add(u32::from(b.to_native()));
+            s[2] = s[2].wrapping_add(u32::from(c.to_native()));
+            s[3] = s[3].wrapping_add(u32::from(d.to_native()));
+        }
+        for (slot, &t) in s.iter_mut().zip(rem) {
+            *slot = slot.wrapping_add(u32::from(t.to_native()));
+        }
+        s
+    }
+
+    /// Exact dot product for `u16` tokens and `|w| <= 255`: for `t < 0x8000`, 256-item `i32` blocks
+    /// satisfy `256 * 32_767 * 255 = 2_139_029_760 < i32::MAX` (no overflow, emits SSE2 `pmaddwd`).
+    #[inline]
+    fn dot_dense_i16<T: AsNative<u16>>(tokens: &[T], weights: &[i16]) -> i64 {
+        if tokens.iter().fold(0u16, |a, &t| a | t.to_native()) >= 0x8000 {
+            return tokens
+                .iter()
+                .zip(weights)
+                .map(|(&t, &w)| i64::from(t.to_native()) * i64::from(w))
+                .sum();
+        }
+        let ((tb, tr), (wb, wr)) = (tokens.as_chunks::<256>(), weights.as_chunks::<256>());
+        let dot_blk = |ts: &[T], ws: &[i16]| -> i64 {
+            let mut acc = 0i32;
+            for (&t, &w) in ts.iter().zip(ws) {
+                acc = acc.wrapping_add(i32::from(t.to_native().cast_signed()) * i32::from(w));
+            }
+            i64::from(acc)
+        };
+        tb.iter().zip(wb).map(|(t, w)| dot_blk(t, w)).sum::<i64>() + dot_blk(tr, wr)
+    }
+
+    pub(super) enum QuantizedColumn {
+        Runs(Vec<(usize, usize, f32)>),
+        Periodic4([i16; 4]),
+        Dense {
+            lo: usize,
+            hi: usize,
+            weights: Vec<i16>,
+        },
+    }
+
+    impl QuantizedColumn {
+        pub(super) fn compile(col: &[i16], w_scale: f32, inv_scale: f32) -> Self {
+            let (mut runs, mut pos) = (Vec::new(), 0usize);
+            for chunk in col.chunk_by(|a, b| a == b) {
+                let end = pos + chunk.len();
+                if let Some(&w) = chunk.first()
+                    && w != 0
+                {
+                    runs.push((pos, end, (f32::from(w) * w_scale) * inv_scale));
+                    if runs.len() > 8 {
+                        break;
+                    }
+                }
+                pos = end;
+            }
+            if runs.len() <= 8 {
+                return Self::Runs(runs);
+            }
+            if let Some(&pat) = col.first_chunk::<4>()
+                && col
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &w)| pat.get(i & 3) == Some(&w))
+            {
+                return Self::Periodic4(pat);
+            }
+            let lo = col.iter().position(|&v| v != 0).unwrap_or(col.len());
+            let hi = col.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            Self::Dense {
+                lo,
+                hi,
+                weights: col.get(lo..hi).unwrap_or_default().to_vec(),
+            }
+        }
+
+        #[inline]
+        pub(super) fn eval<T: AsNative<u16>>(
+            &self,
+            tokens: &[T],
+            lanes4: Option<[u32; 4]>,
+            feat_mul: f32,
+        ) -> f32 {
+            match self {
+                Self::Runs(runs) => runs.iter().fold(0.0f32, |a, &(s, e, sw)| {
+                    tokens
+                        .get(s..e)
+                        .map_or(a, |seg| a + (sum_tokens(seg) as f32) * sw)
+                }),
+                Self::Periodic4(pat) => {
+                    let l = lanes4.unwrap_or_else(|| sum_lanes4(tokens));
+                    (pat.iter()
+                        .zip(l)
+                        .map(|(&p, s)| i64::from(p) * i64::from(s))
+                        .sum::<i64>() as f32)
+                        * feat_mul
+                }
+                Self::Dense { lo, hi, weights } => tokens
+                    .get(*lo..*hi)
+                    .map_or(0.0, |seg| (dot_dense_i16(seg, weights) as f32) * feat_mul),
+            }
+        }
+    }
+
+    struct TokenBranch {
+        mean_mul: f32,
+        feat_mul: f32,
+        cols: Vec<QuantizedColumn>,
+        needs_lanes4: bool,
+    }
+
+    impl TokenBranch {
+        #[inline]
+        fn eval_into<T: AsNative<u16>>(&self, tokens: &[T], out: &mut [f32]) -> usize {
+            let (sum_u32, lanes4) = if self.needs_lanes4 {
+                let l = sum_lanes4(tokens);
+                (l.into_iter().fold(0u32, u32::wrapping_add), Some(l))
+            } else {
+                (sum_tokens(tokens), None)
+            };
+            if let Some(slot) = out.first_mut() {
+                *slot = (sum_u32 as f32) * self.mean_mul;
+            }
+            for (dst, col) in out.iter_mut().skip(1).zip(&self.cols) {
+                *dst = col.eval(tokens, lanes4, self.feat_mul);
+            }
+            1 + self.cols.len()
+        }
+    }
+
+    enum LinearLayer {
+        Sparse {
+            entries: Vec<(u16, f32)>,
+            offsets: Vec<usize>,
+            bias: Vec<f32>,
+        },
+        Dense {
+            weights: Vec<f32>,
+            bias: Vec<f32>,
+        },
+    }
+
+    impl LinearLayer {
+        fn compile(w_rm: &[f32], in_dim: usize, out_dim: usize, bias: Vec<f32>) -> Option<Self> {
+            if w_rm.len() != in_dim.checked_mul(out_dim)? || bias.len() != out_dim {
+                return None;
+            }
+            let nnz = w_rm.iter().filter(|&&w| w != 0.0).count();
+            if nnz.saturating_mul(10) > w_rm.len().saturating_mul(3)
+                || u16::try_from(in_dim).is_err()
+            {
+                return Some(Self::Dense {
+                    weights: w_rm.to_vec(),
+                    bias,
+                });
+            }
+            let (mut entries, mut offsets) =
+                (Vec::with_capacity(nnz), Vec::with_capacity(out_dim + 1));
+            offsets.push(0);
+            for o in 0..out_dim {
+                for i in 0..in_dim {
+                    if let Some(&w) = w_rm.get(i * out_dim + o)
+                        && w != 0.0
+                    {
+                        entries.push((u16::try_from(i).ok()?, w));
+                    }
+                }
+                offsets.push(entries.len());
+            }
+            Some(Self::Sparse {
+                entries,
+                offsets,
+                bias,
+            })
+        }
+
+        #[inline]
+        fn apply(&self, input: &[f32], out: &mut [f32]) {
+            match self {
+                Self::Sparse {
+                    entries,
+                    offsets,
+                    bias,
+                } => {
+                    for ((dst, &b), wnd) in out.iter_mut().zip(bias).zip(offsets.windows(2)) {
+                        let Some(&[s, e]) = wnd.get(0..2) else {
+                            continue;
+                        };
+                        let acc = entries.get(s..e).map_or(0.0, |sl| {
+                            sl.iter().fold(0.0f32, |a, &(i, w)| {
+                                input.get(usize::from(i)).map_or(a, |&x| a + x * w)
+                            })
+                        });
+                        *dst = acc + b;
+                    }
+                }
+                Self::Dense { weights, bias } => {
+                    out.fill(0.0);
+                    for (&x, row) in input.iter().zip(weights.chunks_exact(bias.len())) {
+                        for (dst, &w) in out.iter_mut().zip(row) {
+                            *dst += x * w;
+                        }
+                    }
+                    for (dst, &b) in out.iter_mut().zip(bias) {
+                        *dst += b;
+                    }
+                }
+            }
+        }
+    }
+
+    struct MlpHead(LinearLayer, LinearLayer, usize);
+
+    impl MlpHead {
+        #[inline]
+        fn eval(&self, input: &[f32]) -> [f32; NUM_CLASSES] {
+            let mut h_buf = [0.0f32; MAX_STACK];
+            let Some(h) = h_buf.get_mut(..self.2) else {
+                return [0.0; NUM_CLASSES];
+            };
+            self.0.apply(input, h);
+            for x in h.iter_mut() {
+                *x = x.max(0.0);
+            }
+            let mut logits = [0.0f32; NUM_CLASSES];
+            self.1.apply(h, &mut logits);
+            logits
+        }
+    }
+
+    fn nth(s: &[String], i: usize) -> Option<&str> {
+        s.get(i).map(String::as_str)
+    }
+    fn io(v: &[ValueInfoProto], i: usize) -> Option<&str> {
+        v.get(i).map(|x| x.name.as_str())
+    }
+    fn attr_i64(n: &NodeProto, key: &str) -> Option<i64> {
+        n.get_attr_opt::<i64>(key).ok().flatten()
+    }
+    fn slice_of<D: Datum>(t: &Tensor) -> Option<&[D]> {
+        t.try_as_plain_ram().ok()?.as_slice::<D>().ok()
+    }
+    fn finite_f32(t: &Tensor) -> Option<&[f32]> {
+        slice_of::<f32>(t).filter(|s| s.iter().all(|x| x.is_finite()))
+    }
+    fn scalar_f32(t: &Tensor) -> Option<f32> {
+        (t.len() == 1)
+            .then(|| finite_f32(t)?.first().copied())
+            .flatten()
+    }
+    fn tail_f32(t: &Tensor, n: usize) -> Option<Vec<f32>> {
+        let (&last, lead) = t.shape().split_last()?;
+        (last == n && lead.iter().all(|&d| d == 1)).then(|| finite_f32(t).map(<[f32]>::to_vec))?
+    }
+    fn tensor_q_i16(t: &Tensor) -> Option<Vec<i16>> {
+        slice_of::<i8>(t)
+            .map(|s| s.iter().map(|&v| i16::from(v)).collect())
+            .or_else(|| slice_of::<u8>(t).map(|s| s.iter().map(|&v| i16::from(v)).collect()))
+    }
+
+    struct GraphView<'a> {
+        graph: &'a GraphProto,
+        inits: HashMap<&'a str, Tensor>,
+        producers: HashMap<&'a str, usize>,
+        consumed: Vec<bool>,
+    }
+
+    impl<'a> GraphView<'a> {
+        fn new(graph: &'a GraphProto) -> Option<Self> {
+            if !graph.sparse_initializer.is_empty() {
+                return None;
+            }
+            let mut inits = HashMap::with_capacity(graph.initializer.len());
+            for init in &graph.initializer {
+                let t = load_tensor(&FopenDataResolver, init, None).ok()?;
+                if init.name.is_empty() || inits.insert(init.name.as_str(), t).is_some() {
+                    return None;
+                }
+            }
+            let mut producers = HashMap::with_capacity(graph.node.len());
+            for (idx, n) in graph.node.iter().enumerate() {
+                let out = (n.output.len() == 1).then(|| nth(&n.output, 0)).flatten()?;
+                if out.is_empty() || producers.insert(out, idx).is_some() {
+                    return None;
+                }
+            }
+            Some(Self {
+                graph,
+                inits,
+                producers,
+                consumed: vec![false; graph.node.len()],
+            })
+        }
+        fn node(&mut self, name: &str, op: &str) -> Option<&'a NodeProto> {
+            let &idx = self.producers.get(name)?;
+            let n = self.graph.node.get(idx).filter(|n| n.op_type == op)?;
+            if let Some(flag) = self.consumed.get_mut(idx) {
+                *flag = true;
+            }
+            Some(n)
+        }
+        fn unary(&mut self, name: &str, op: &str) -> Option<&'a str> {
+            let n = self.node(name, op)?;
+            (n.attribute.is_empty() && n.input.len() == 1).then(|| nth(&n.input, 0))?
+        }
+        fn binary(&mut self, name: &str, op: &str) -> Option<(&'a str, &'a str)> {
+            let n = self.node(name, op)?;
+            (n.attribute.is_empty() && n.input.len() == 2)
+                .then(|| Some((nth(&n.input, 0)?, nth(&n.input, 1)?)))?
+        }
+        fn binary_init(&mut self, name: &str, op: &str) -> Option<(&'a str, Tensor)> {
+            let (a, b) = self.binary(name, op)?;
+            self.inits
+                .get(a)
+                .map(|t| (b, t.clone()))
+                .or_else(|| self.inits.get(b).map(|t| (a, t.clone())))
+        }
+        fn resolve_q2d(&mut self, name: &str, rows: usize) -> Option<(usize, Vec<i16>, f32)> {
+            let deq = self.node(name, "DequantizeLinear")?;
+            if !deq.attribute.is_empty() || !(2..=3).contains(&deq.input.len()) {
+                return None;
+            }
+            let wt = self.inits.get(nth(&deq.input, 0)?)?;
+            let &[r, cols] = wt.shape() else { return None };
+            if r != rows || cols == 0 {
+                return None;
+            }
+            let scale = scalar_f32(self.inits.get(nth(&deq.input, 1)?)?)?;
+            let zp = if let Some(zn) = nth(&deq.input, 2).filter(|s| !s.is_empty()) {
+                let zt = self.inits.get(zn)?;
+                (zt.datum_type() == wt.datum_type() && zt.len() == 1)
+                    .then(|| tensor_q_i16(zt)?.first().copied())
+                    .flatten()?
+            } else {
+                0i16
+            };
+            Some((
+                cols,
+                tensor_q_i16(wt)?.into_iter().map(|v| v - zp).collect(),
+                scale,
+            ))
+        }
+        fn resolve_f32_2d(&mut self, name: &str, rows: usize) -> Option<(usize, Vec<f32>)> {
+            if let Some(t) = self.inits.get(name) {
+                let &[r, c] = t.shape() else { return None };
+                return (r == rows && c > 0).then(|| finite_f32(t).map(|s| (c, s.to_vec())))?;
+            }
+            let (cols, q, scale) = self.resolve_q2d(name, rows)?;
+            Some((cols, q.into_iter().map(|v| f32::from(v) * scale).collect()))
+        }
+        fn mul_cast_f32(&mut self, name: &str, input: &str) -> Option<Tensor> {
+            let (cast_name, scale_t) = self.binary_init(name, "Mul")?;
+            let c = self.node(cast_name, "Cast")?;
+            (c.input.len() == 1
+                && nth(&c.input, 0) == Some(input)
+                && c.attribute.len() == 1
+                && attr_i64(c, "to") == Some(1))
+            .then_some(scale_t)
+        }
+        fn tanh<const N: usize>(&mut self, name: &str, input: &str) -> Option<[f32; N]> {
+            let pre = self.unary(name, "Tanh")?;
+            let scale_t = self.mul_cast_f32(pre, input)?;
+            let mut scale = [0.0f32; N];
+            scale.copy_from_slice(&tail_f32(&scale_t, N)?);
+            Some(scale)
+        }
+        fn concat(&mut self, name: &str, axis: i64, len: usize) -> Option<&'a [String]> {
+            let c = self.node(name, "Concat")?;
+            (c.attribute.len() == 1 && attr_i64(c, "axis") == Some(axis) && c.input.len() == len)
+                .then_some(c.input.as_slice())
+        }
+        fn reduce(
+            &mut self,
+            name: &str,
+            op: &str,
+            want_axis: i64,
+            keepdims: i64,
+        ) -> Option<&'a str> {
+            const ATTRS: [&str; 3] = ["keepdims", "axes", "noop_with_empty_axes"];
+            let n = self.node(name, op)?;
+            if attr_i64(n, "keepdims").unwrap_or(1) != keepdims
+                || !n.attribute.iter().all(|a| ATTRS.contains(&a.name.as_str()))
+            {
+                return None;
+            }
+            let ok = (n.input.len() == 1
+                && n.get_attr_opt_slice::<i64>("axes").ok().flatten() == Some(&[want_axis]))
+                || (n.input.len() == 2
+                    && slice_of::<i64>(self.inits.get(nth(&n.input, 1)?)?) == Some(&[want_axis]));
+            ok.then(|| nth(&n.input, 0))?
+        }
+        fn add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, Tensor)> {
+            let (mm, bt) = self.binary_init(name, "Add")?;
+            let (lhs, rhs) = self.binary(mm, "MatMul")?;
+            Some((lhs, rhs, bt))
+        }
+        fn linear(
+            &mut self,
+            w_name: &str,
+            bt: &Tensor,
+            in_dim: usize,
+            max_out: usize,
+        ) -> Option<(usize, LinearLayer)> {
+            let (out_dim, w) = self.resolve_f32_2d(w_name, in_dim)?;
+            (out_dim > 0 && out_dim <= max_out).then(|| {
+                LinearLayer::compile(&w, in_dim, out_dim, tail_f32(bt, out_dim)?)
+                    .map(|l| (out_dim, l))
+            })?
+        }
+        fn relu_add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, Tensor)> {
+            let pre = self.unary(name, "Relu")?;
+            self.add_mm(pre)
+        }
+        fn mlp_spec(&mut self, out: &str) -> Option<(&'a str, [&'a str; 2], [Tensor; 2])> {
+            let (relu, w2, b2) = self.add_mm(out)?;
+            let (inp, w1, b1) = self.relu_add_mm(relu)?;
+            Some((inp, [w1, w2], [b1, b2]))
+        }
+        fn build_mlp(&mut self, w: [&str; 2], b: &[Tensor; 2], in_dim: usize) -> Option<MlpHead> {
+            let (hid, l1) = self.linear(w[0], &b[0], in_dim, MAX_STACK)?;
+            let (out_c, l2) = self.linear(w[1], &b[1], hid, NUM_CLASSES)?;
+            (out_c == NUM_CLASSES).then_some(MlpHead(l1, l2, hid))
+        }
+        fn token_branch(
+            &mut self,
+            mean: &str,
+            feat: &str,
+            input: &str,
+            seq: usize,
+            axis: i64,
+        ) -> Option<TokenBranch> {
+            let norm = self.reduce(mean, "ReduceMean", axis, 1)?;
+            let (mm_lhs, w_name) = self.binary(feat, "MatMul")?;
+            if mm_lhs != norm {
+                return None;
+            }
+            let inv_scale = scalar_f32(&self.mul_cast_f32(norm, input)?)?;
+            let (k_proj, q_i16, w_scale) = self.resolve_q2d(w_name, seq)?;
+            if k_proj == 0 || k_proj > MAX_STACK {
+                return None;
+            }
+            let cols: Vec<_> = (0..k_proj)
+                .map(|c| {
+                    let col: Vec<i16> = (0..seq)
+                        .filter_map(|r| q_i16.get(r * k_proj + c).copied())
+                        .collect();
+                    (col.len() == seq).then(|| QuantizedColumn::compile(&col, w_scale, inv_scale))
+                })
+                .collect::<Option<_>>()?;
+            let (mean_mul, feat_mul) = (inv_scale / (seq as f32), inv_scale * w_scale);
+            (mean_mul.is_finite() && feat_mul.is_finite()).then(|| TokenBranch {
+                mean_mul,
+                feat_mul,
+                needs_lanes4: cols
+                    .iter()
+                    .any(|c| matches!(c, QuantizedColumn::Periodic4(_))),
+                cols,
+            })
+        }
+    }
+
+    pub(super) struct CompiledTierAPlan {
+        cd: TokenBranch,
+        tc: TokenBranch,
+        meta_scale: [f32; TIER_A_META_LEN],
+        head: MlpHead,
+    }
+
+    impl CompiledTierAPlan {
+        pub(super) fn try_from_proto(proto: &ModelProto) -> Option<Self> {
+            let g = proto.graph.as_ref()?;
+            if g.input.len() != 3 || g.output.len() != 1 {
+                return None;
+            }
+            let mut v = GraphView::new(g)?;
+            let (cat_name, ws, bs) = v.mlp_spec(io(&g.output, 0)?)?;
+            let cat = v.concat(cat_name, 1, 5)?;
+            let cd = v.token_branch(
+                nth(cat, 0)?,
+                nth(cat, 1)?,
+                io(&g.input, 0)?,
+                TIER_A_CALLDATA_LEN,
+                1,
+            )?;
+            let tc = v.token_branch(
+                nth(cat, 2)?,
+                nth(cat, 3)?,
+                io(&g.input, 1)?,
+                TIER_A_CODE_LEN,
+                1,
+            )?;
+            let meta_scale = v.tanh::<TIER_A_META_LEN>(nth(cat, 4)?, io(&g.input, 2)?)?;
+            let fused_dim = 2 + cd.cols.len() + tc.cols.len() + TIER_A_META_LEN;
+            let head = (fused_dim <= MAX_FUSED_A).then(|| v.build_mlp(ws, &bs, fused_dim))??;
+            v.consumed.iter().all(|&c| c).then_some(Self {
+                cd,
+                tc,
+                meta_scale,
+                head,
+            })
+        }
+
+        pub(super) fn run<T: AsNative<u16>, M: AsNative<i32>>(
+            &self,
+            cd: &[T; TIER_A_CALLDATA_LEN],
+            tc: &[T; TIER_A_CODE_LEN],
+            meta: &[M; TIER_A_META_LEN],
+        ) -> [f32; NUM_CLASSES] {
+            let mut buf = [0.0f32; MAX_FUSED_A];
+            let Some(fused) =
+                buf.get_mut(..2 + self.cd.cols.len() + self.tc.cols.len() + TIER_A_META_LEN)
+            else {
+                return [0.0; NUM_CLASSES];
+            };
+            let n1 = self.cd.eval_into(cd, fused);
+            let n2 = fused.get_mut(n1..).map_or(0, |s| self.tc.eval_into(tc, s));
+            if let Some(dst) = fused.get_mut(n1 + n2..n1 + n2 + TIER_A_META_LEN) {
+                apply_tanh(meta, &self.meta_scale, dst);
+            }
+            self.head.eval(fused)
+        }
+    }
+
+    pub(super) struct CompiledTierBPlan {
+        fcd: TokenBranch,
+        fm_scale: [f32; TIER_B_FRAME_META_LEN],
+        frame_layer: LinearLayer,
+        w_score: Vec<f32>,
+        b_score: f32,
+        sd_scale: [f32; TIER_B_STATE_DIFF_LEN],
+        head: MlpHead,
+    }
+
+    impl CompiledTierBPlan {
+        pub(super) fn try_from_proto(proto: &ModelProto) -> Option<Self> {
+            let g = proto.graph.as_ref()?;
+            if g.input.len() != 3 || g.output.len() != 2 {
+                return None;
+            }
+            let mut v = GraphView::new(g)?;
+            let rs = v.node(io(&g.output, 1)?, "Reshape")?;
+            let want = [1i64, i64::try_from(TIER_B_MAX_FRAMES).ok()?];
+            if rs.input.len() != 2
+                || !rs
+                    .attribute
+                    .iter()
+                    .all(|a| a.name == "allowzero" && a.i == 0)
+                || slice_of::<i64>(v.inits.get(nth(&rs.input, 1)?)?) != Some(&want)
+            {
+                return None;
+            }
+            let pre_rs = nth(&rs.input, 0)?;
+            let (sc_mm, b_score) = v
+                .binary_init(pre_rs, "Add")
+                .map_or(Some((pre_rs, 0.0f32)), |(m, bt)| {
+                    Some((m, scalar_f32(&bt)?))
+                })?;
+            let (frame_h, w_score_name) = v.binary(sc_mm, "MatMul")?;
+            let (fcat_name, w_frame, b_frame) = v.relu_add_mm(frame_h)?;
+            let fcat = v.concat(fcat_name, 2, 3)?;
+            let fcd = v.token_branch(
+                nth(fcat, 0)?,
+                nth(fcat, 1)?,
+                io(&g.input, 0)?,
+                TIER_B_FRAME_CALLDATA_LEN,
+                2,
+            )?;
+            let fm_scale = v.tanh::<TIER_B_FRAME_META_LEN>(nth(fcat, 2)?, io(&g.input, 1)?)?;
+            let frame_in = 1 + fcd.cols.len() + TIER_B_FRAME_META_LEN;
+            let (h_frame, frame_layer) = (frame_in <= MAX_FRAME_IN)
+                .then(|| v.linear(w_frame, &b_frame, frame_in, MAX_STACK))??;
+            let (sc_cols, w_score) = v.resolve_f32_2d(w_score_name, h_frame)?;
+            if sc_cols != 1 || w_score.len() != h_frame {
+                return None;
+            }
+            let (pcat_name, ws, bs) = v.mlp_spec(io(&g.output, 0)?)?;
+            let fused_b = 2 * h_frame + TIER_B_STATE_DIFF_LEN;
+            let head = (fused_b <= MAX_FUSED_B).then(|| v.build_mlp(ws, &bs, fused_b))??;
+            let pcat = v.concat(pcat_name, 1, 3)?;
+            if v.reduce(nth(pcat, 0)?, "ReduceMax", 1, 0)? != frame_h
+                || v.reduce(nth(pcat, 1)?, "ReduceMean", 1, 0)? != frame_h
+            {
+                return None;
+            }
+            let sd_scale = v.tanh::<TIER_B_STATE_DIFF_LEN>(nth(pcat, 2)?, io(&g.input, 2)?)?;
+            v.consumed.iter().all(|&c| c).then_some(Self {
+                fcd,
+                fm_scale,
+                frame_layer,
+                w_score,
+                b_score,
+                sd_scale,
+                head,
+            })
+        }
+
+        pub(super) fn run<T: AsNative<u16>, M: AsNative<i32>>(
+            &self,
+            fcd: &[[T; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+            fm: &[[M; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
+            sd: &[M; TIER_B_STATE_DIFF_LEN],
+        ) -> ([f32; NUM_CLASSES], [f32; TIER_B_MAX_FRAMES]) {
+            let (h_frame, frame_in) = (
+                self.w_score.len(),
+                1 + self.fcd.cols.len() + TIER_B_FRAME_META_LEN,
+            );
+            let mut scores = [0.0f32; TIER_B_MAX_FRAMES];
+            let (mut f_max, mut f_sum, mut prev_h) = (
+                [f32::NEG_INFINITY; MAX_STACK],
+                [0.0f32; MAX_STACK],
+                [0.0f32; MAX_STACK],
+            );
+            let (mut prev_score, mut prev_frame) = (
+                0.0f32,
+                None::<(&[T; TIER_B_FRAME_CALLDATA_LEN], &[M; TIER_B_FRAME_META_LEN])>,
+            );
+            let (mut fin_buf, mut fh_buf) = ([0.0f32; MAX_FRAME_IN], [0.0f32; MAX_STACK]);
+
+            for ((score_dst, frame_cd), frame_meta) in scores.iter_mut().zip(fcd).zip(fm) {
+                if !prev_frame
+                    .is_some_and(|(pcd, pfm)| pfm == frame_meta && tokens_eq(pcd, frame_cd))
+                {
+                    prev_frame = Some((frame_cd, frame_meta));
+                    let (Some(fin), Some(fh)) =
+                        (fin_buf.get_mut(..frame_in), fh_buf.get_mut(..h_frame))
+                    else {
+                        break;
+                    };
+                    let off = self.fcd.eval_into(frame_cd, fin);
+                    if let Some(dst) = fin.get_mut(off..off + TIER_B_FRAME_META_LEN) {
+                        apply_tanh(frame_meta, &self.fm_scale, dst);
+                    }
+                    self.frame_layer.apply(fin, fh);
+                    let mut sc = 0.0f32;
+                    for ((&val, &ws), ph) in fh.iter().zip(&self.w_score).zip(&mut prev_h) {
+                        *ph = val.max(0.0);
+                        sc += *ph * ws;
+                    }
+                    prev_score = sc + self.b_score;
+                }
+                *score_dst = prev_score;
+                for ((mx, sm), &ph) in f_max.iter_mut().zip(&mut f_sum).zip(&prev_h).take(h_frame) {
+                    *mx = mx.max(ph);
+                    *sm += ph;
+                }
+            }
+
+            let mut fused_buf = [0.0f32; MAX_FUSED_B];
+            let Some(fused) = fused_buf.get_mut(..2 * h_frame + TIER_B_STATE_DIFF_LEN) else {
+                return ([0.0; NUM_CLASSES], scores);
+            };
+            let inv = 1.0f32 / (TIER_B_MAX_FRAMES as f32);
+            let (max_dst, rest) = fused.split_at_mut(h_frame);
+            let (mean_dst, sd_dst) = rest.split_at_mut(h_frame);
+            for ((md, av), (&mx, &sm)) in max_dst
+                .iter_mut()
+                .zip(mean_dst)
+                .zip(f_max.iter().zip(&f_sum))
+            {
+                *md = mx;
+                *av = sm * inv;
+            }
+            apply_tanh(sd, &self.sd_scale, sd_dst);
+            (self.head.eval(fused), scores)
+        }
+    }
+}
+
+#[cfg(all(test, not(any(feature = "ort-backend", feature = "ort-dynamic"))))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::compiled_plan::{
+        CompiledTierAPlan, CompiledTierBPlan, QuantizedColumn, exact_tanh_f32,
+    };
+    use super::*;
+    use crate::manifest::load_and_verify_manifest;
+    use crate::wire::{
+        access_tier_a_batch_request, access_tier_a_request, access_tier_b_request,
+        dual_window_encode_into,
+    };
+
+    fn repo_manifest_bundle() -> Result<VerifiedManifestBundle, Box<dyn std::error::Error>> {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .ok_or("repo root")?
+            .to_path_buf();
+        Ok(load_and_verify_manifest(
+            &repo_root.join("models/manifest.toml"),
+            &repo_root,
+        )?)
+    }
+
+    #[test]
+    fn exact_tanh_f32_matches_std_bit_for_bit_across_boundaries() {
+        let probes: [f32; 22] = [
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-6,
+            -1e-6,
+            0.5,
+            -0.5,
+            1.92,
+            -1.92,
+            8.9,
+            -8.9,
+            9.0,
+            -9.0,
+            9.4999,
+            -9.4999,
+            9.5,
+            -9.5,
+            100.0,
+            -100.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for x in probes {
+            assert_eq!(
+                exact_tanh_f32(x).to_bits(),
+                x.tanh().to_bits(),
+                "exact_tanh_f32 bit mismatch at {x}"
+            );
+        }
+        assert!(exact_tanh_f32(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn quantized_column_variants_match_exact_reference_including_u16_max() {
+        let inv = 1.0f32 / 256.0f32;
+        let w_scale = 0.003_921_569_f32;
+        let feat_mul = inv * w_scale;
+
+        let mut tokens_small = [0u16; 512];
+        let mut tokens_large = [0u16; 512];
+        for (i, (s, l)) in tokens_small
+            .iter_mut()
+            .zip(tokens_large.iter_mut())
+            .enumerate()
+        {
+            *s = u16::try_from((i * 17) % 258).unwrap_or(0);
+            *l = if i % 7 == 0 {
+                u16::MAX
+            } else {
+                u16::try_from((i * 131) % 60_000).unwrap_or(0)
+            };
+        }
+
+        let col_zero = vec![0i16; 512];
+        let mut col_runs = vec![0i16; 512];
+        for slot in col_runs.iter_mut().take(128) {
+            *slot = 127;
+        }
+        for slot in col_runs.iter_mut().skip(200).take(100) {
+            *slot = -63;
+        }
+        let col_periodic: Vec<i16> = (0..512)
+            .map(|i| match i & 3 {
+                0 => 63,
+                1 => -32,
+                2 => 15,
+                _ => -127,
+            })
+            .collect();
+        let col_dense: Vec<i16> = (0..512)
+            .map(|i| i16::try_from((i * 29) % 255).unwrap_or(0) - 127)
+            .collect();
+
+        for col in [&col_zero, &col_runs, &col_periodic, &col_dense] {
+            let compiled = QuantizedColumn::compile(col, w_scale, inv);
+            for tokens in [&tokens_small, &tokens_large] {
+                let got = compiled.eval(tokens, None, feat_mul);
+                let ref_f64: f64 = tokens
+                    .iter()
+                    .zip(col.iter())
+                    .map(|(&t, &w)| {
+                        (f64::from(t) * f64::from(inv)) * (f64::from(w) * f64::from(w_scale))
+                    })
+                    .sum();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test reference downcasts f64 to f32"
+                )]
+                let ref_exact = ref_f64 as f32;
+                let tol = ref_exact.abs().max(1.0) * 1e-5;
+                assert!(
+                    (got - ref_exact).abs() <= tol,
+                    "QuantizedColumn mismatch: got={got}, ref={ref_exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_tier_a_matches_tract_zero_bps_across_golden_extreme_and_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = repo_manifest_bundle()?;
+        let runtime = InferenceRuntime::from_verified_manifest(&bundle)?;
+        assert!(runtime.tract.compiled_a.is_some());
+
+        let mut reqs: Vec<TierAInferenceRequest> = bundle
+            .golden_vectors
+            .tier_a
+            .iter()
+            .map(|gv| Ok(*gv.to_request()?))
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+        for case in 0u8..16 {
+            let mut req = TierAInferenceRequest::boxed_empty();
+            let raw_cd: Vec<u8> = (0..1500usize)
+                .map(|i| u8::try_from((i.wrapping_mul(usize::from(case) + 3)) & 0xFF).unwrap_or(0))
+                .collect();
+            let raw_tc: Vec<u8> = (0..3000usize)
+                .map(|i| u8::try_from((i.wrapping_mul(usize::from(case) + 7)) & 0xFF).unwrap_or(0))
+                .collect();
+            dual_window_encode_into(&raw_cd, 768, &mut req.calldata_tokens);
+            dual_window_encode_into(&raw_tc, 1536, &mut req.target_code_tokens);
+            for (idx, slot) in req.tier_a_meta.iter_mut().enumerate() {
+                *slot = match (case % 4, idx % 3) {
+                    (0, _) => 0,
+                    (1, 0) => i32::MAX,
+                    (1, 1) => i32::MIN,
+                    (2, _) => 10_000,
+                    _ => i32::from(case) * 37 - 100,
+                };
+            }
+            reqs.push(*req);
+        }
+
+        let mut rng = 0xfeed_face_cafe_beef_u64;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+        for _ in 0..100 {
+            let mut req = TierAInferenceRequest::boxed_empty();
+            for t in &mut req.calldata_tokens {
+                *t = u16::try_from(next_u64() % 258).unwrap_or(0);
+            }
+            for t in &mut req.target_code_tokens {
+                *t = u16::try_from(next_u64() % 258).unwrap_or(0);
+            }
+            for m in &mut req.tier_a_meta {
+                *m = i32::try_from((next_u64() % 20_000).cast_signed() - 10_000).unwrap_or(0);
+            }
+            reqs.push(*req);
+        }
+
+        for req in &reqs {
+            let tract_v = runtime.infer_tier_a_tract(req)?;
+            let owned_v = runtime.infer_tier_a(req)?;
+            let rkyv_bytes = req.to_rkyv_bytes()?;
+            let arch_v = runtime.infer_tier_a_archived(access_tier_a_request(&rkyv_bytes)?)?;
+            assert_eq!(owned_v.class_probs_bps, tract_v.class_probs_bps);
+            assert_eq!(owned_v.uncertainty_bps, tract_v.uncertainty_bps);
+            assert_eq!(arch_v.class_probs_bps, tract_v.class_probs_bps);
+            assert_eq!(arch_v.uncertainty_bps, tract_v.uncertainty_bps);
+        }
+
+        for bs in [1usize, 3, 4, 7, 8, 16, 17, 32] {
+            let batch_req = TierABatchInferenceRequest {
+                requests: (0..bs)
+                    .filter_map(|i| reqs.get(i % reqs.len()).cloned())
+                    .collect(),
+            };
+            let owned_batch = runtime.infer_tier_a_batch(&batch_req)?;
+            let batch_bytes = batch_req.to_rkyv_bytes()?;
+            let arch_batch =
+                runtime.infer_tier_a_batch_archived(access_tier_a_batch_request(&batch_bytes)?)?;
+            assert_eq!(owned_batch.verdicts.len(), bs);
+            assert_eq!(arch_batch.verdicts.len(), bs);
+            for (idx, (ov, av)) in owned_batch
+                .verdicts
+                .iter()
+                .zip(arch_batch.verdicts.iter())
+                .enumerate()
+            {
+                let Some(src) = batch_req.requests.get(idx) else {
+                    return Err("missing batch src".into());
+                };
+                let tv = runtime.infer_tier_a_tract(src)?;
+                assert_eq!(ov.class_probs_bps, tv.class_probs_bps);
+                assert_eq!(av.class_probs_bps, tv.class_probs_bps);
+                assert_eq!(ov.uncertainty_bps, tv.uncertainty_bps);
+                assert_eq!(av.uncertainty_bps, tv.uncertainty_bps);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_tier_b_matches_tract_zero_bps_across_golden_dense_and_sparse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = repo_manifest_bundle()?;
+        let runtime = InferenceRuntime::from_verified_manifest(&bundle)?;
+        assert!(runtime.tract.compiled_b.is_some());
+
+        let mut reqs: Vec<TierBInferenceRequest> = bundle
+            .golden_vectors
+            .tier_b
+            .iter()
+            .map(|gv| Ok(*gv.to_request()?))
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+        for idx in 0..60usize {
+            let mut req = TierBInferenceRequest::boxed_empty();
+            let active_frames = if idx % 2 == 0 {
+                TIER_B_MAX_FRAMES
+            } else {
+                (idx % 7) + 1
+            };
+            for f in 0..active_frames {
+                if let Some(cd) = req.frame_calldata_tokens.get_mut(f) {
+                    for t in cd.iter_mut() {
+                        *t = u16::try_from(next_u64() % 258).unwrap_or(0);
+                    }
+                }
+                if let Some(fm) = req.frame_meta.get_mut(f) {
+                    for m in fm.iter_mut() {
+                        *m = i32::try_from((next_u64() % 20_000).cast_signed() - 10_000)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            for s in &mut req.state_diff_features {
+                *s = i32::try_from((next_u64() % 20_000).cast_signed() - 10_000).unwrap_or(0);
+            }
+            reqs.push(*req);
+        }
+
+        for req in &reqs {
+            let tract_v = runtime.infer_tier_b_tract(req)?;
+            let owned_v = runtime.infer_tier_b(req)?;
+            let rkyv_bytes = req.to_rkyv_bytes()?;
+            let arch_v = runtime.infer_tier_b_archived(access_tier_b_request(&rkyv_bytes)?)?;
+            assert_eq!(owned_v.class_probs_bps, tract_v.class_probs_bps);
+            assert_eq!(owned_v.uncertainty_bps, tract_v.uncertainty_bps);
+            assert_eq!(owned_v.top_frame_indices, tract_v.top_frame_indices);
+            assert_eq!(arch_v.class_probs_bps, tract_v.class_probs_bps);
+            assert_eq!(arch_v.uncertainty_bps, tract_v.uncertainty_bps);
+            assert_eq!(arch_v.top_frame_indices, tract_v.top_frame_indices);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_plan_extractor_fails_closed_on_extra_or_empty_graphs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let empty = tract_onnx::pb::ModelProto::default();
+        assert!(CompiledTierAPlan::try_from_proto(&empty).is_none());
+        assert!(CompiledTierBPlan::try_from_proto(&empty).is_none());
+
+        let bundle = repo_manifest_bundle()?;
+        let mut cur_a = Cursor::new(&bundle.tier_a.onnx_bytes);
+        let mut proto_a = tract_onnx::onnx().proto_model_for_read(&mut cur_a)?;
+        if let Some(ref mut g) = proto_a.graph {
+            g.node.push(tract_onnx::pb::NodeProto {
+                op_type: "Identity".to_owned(),
+                input: vec!["class_logits".to_owned()],
+                output: vec!["extra_unused".to_owned()],
+                ..tract_onnx::pb::NodeProto::default()
+            });
+        }
+        assert!(
+            CompiledTierAPlan::try_from_proto(&proto_a).is_none(),
+            "extra unconsumed ONNX node must fail closed to None fallback"
+        );
+        Ok(())
+    }
 }
