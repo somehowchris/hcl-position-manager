@@ -108,6 +108,7 @@ fn is_definite_call_failure(response: &alloy_json_rpc::ErrorPayload) -> bool {
 struct RequestFailure {
     error: RpcError,
     definite_call_failure: bool,
+    lost_advisory_reply: bool,
 }
 
 impl From<RpcError> for RequestFailure {
@@ -115,6 +116,7 @@ impl From<RpcError> for RequestFailure {
         Self {
             error,
             definite_call_failure: false,
+            lost_advisory_reply: false,
         }
     }
 }
@@ -740,6 +742,17 @@ impl ErpcClient {
                         delay
                     } else {
                         return Err(RequestFailure {
+                            // HTTP error bodies and RPC diagnostics cannot signal a lost connection.
+                            lost_advisory_reply: method == "eth_createAccessList"
+                                && matches!(
+                                    &error,
+                                    alloy_json_rpc::RpcError::Transport(transport)
+                                        if !transport.is_http_error() && !transport.is_non_retryable()
+                                )
+                                && classify_transient_transport_detail(
+                                    RpcFailureLayer::Transport,
+                                    &detail,
+                                ) == Some(TransientRetryKind::ImmediateFirstEof),
                             error: RpcError::RpcCallFailed {
                                 chain,
                                 method,
@@ -3852,29 +3865,49 @@ impl ErpcClient {
         header: &SnapshotHeader,
         request: &TransactionRequest,
     ) -> Result<Option<AccessList>, RpcError> {
-        let _ = self.client_for(header.chain)?;
+        let client = self.client_for(header.chain)?;
         if !self.is_access_list_supported(header.chain) {
             return Ok(None);
         }
         let params = (request, header.eip1898_block_id());
-        let res: Result<Option<AdvisoryAccessListResponse>, RpcError> =
-            retry_pinned_read(|| self.request(header.chain, "eth_createAccessList", &params)).await;
-        match res {
-            Ok(Some(resp)) => Ok(Some(resp.access_list)),
-            Ok(None) => Ok(None),
-            Err(err) => {
-                let mapped = err.map_pinned_canonicality(header.chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
-                }
-                if let RpcError::RpcCallFailed { ref detail, .. } = mapped
-                    && is_method_unsupported_detail(detail)
-                {
-                    self.disable_access_list(header.chain);
-                }
-                Ok(None)
+        let mut retries = pinned_read_delays().enumerate();
+        let err = loop {
+            let failure = match self
+                .request_with_client_and_permit::<_, Option<AdvisoryAccessListResponse>>(
+                    &client,
+                    header.chain,
+                    "eth_createAccessList",
+                    &params,
+                    PermitTier::Standard,
+                )
+                .await
+            {
+                Ok(response) => return Ok(response.map(|hint| hint.access_list)),
+                Err(failure) => failure,
+            };
+            let Some((attempt, delay)) = retries.next() else {
+                break failure.error;
+            };
+            // Losing the only hint can leave every storage read serial. Retry a disconnected
+            // first probe immediately within the existing four-attempt pinned read budget.
+            if attempt == 0 && failure.lost_advisory_reply {
+                continue;
             }
+            if !failure.error.can_retry_pinned_read() {
+                break failure.error;
+            }
+            tokio::time::sleep(delay).await;
+        };
+        let mapped = err.map_pinned_canonicality(header.chain, header.block_hash);
+        if matches!(mapped, RpcError::ReorgDetected { .. }) {
+            return Err(mapped);
         }
+        if let RpcError::RpcCallFailed { ref detail, .. } = mapped
+            && is_method_unsupported_detail(detail)
+        {
+            self.disable_access_list(header.chain);
+        }
+        Ok(None)
     }
 
     /// Executes best-effort advisory `eth_createAccessList` calls for `requests` pinned to

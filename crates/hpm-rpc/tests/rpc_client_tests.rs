@@ -4596,6 +4596,18 @@ impl BatchFaultServerState {
     }
 }
 
+fn reply_pinned_access_list(id: &Value, params: &[Value]) -> Value {
+    assert!(
+        has_eip1898_canonical_pin(params),
+        "eth_createAccessList must preserve the canonical block hash pin"
+    );
+    let to = params.first().and_then(|tx| tx.get("to"));
+    rpc_result(
+        id,
+        json!({"accessList": [{"address": to, "storageKeys": []}]}),
+    )
+}
+
 fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value {
     let id = item.get("id").cloned().unwrap_or(Value::Null);
     let method = item.get("method").and_then(Value::as_str).unwrap_or("");
@@ -4664,6 +4676,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             );
             rpc_result(&id, json!("0x1234"))
         }
+        "eth_createAccessList" => reply_pinned_access_list(&id, params),
         "eth_getTransactionCount" => state.reply_pinned_nonce(&id, params),
         "eth_getStorageAt" => {
             let pin_ok = params
@@ -4828,6 +4841,41 @@ async fn spawn_batch_fault_server(
         chain.chain_id().0
     ))
     .map_err(|err| err.to_string())
+}
+
+#[tokio::test]
+async fn advisory_single_retries_only_a_disconnected_first_attempt() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let target = Address::with_last_byte(42);
+    let request = TransactionRequest::default().to(target);
+    for (fault, losses, reorg, posts) in [
+        (FaultScript::None, 0, false, 1),
+        (FaultScript::DropSocketOnce, 1, false, 2),
+        (FaultScript::DropSocketOnce, 3, false, 2),
+        (FaultScript::DropSocketOnce, 1, true, 2),
+        (FaultScript::Http502Once, 1, false, 1),
+        (FaultScript::Http429Once, 1, false, 1),
+    ] {
+        let state = Arc::new(BatchFaultServerState::new());
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        state.set_fault(fault, losses);
+        state.force_non_canonical.store(reorg, Ordering::SeqCst);
+        let result = client.create_access_list_pinned(&header, &request).await;
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_access_list_supported(chain));
+        if reorg {
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        } else if losses >= posts {
+            assert!(result.unwrap().is_none());
+        } else {
+            let list = result.unwrap().unwrap();
+            assert_eq!(list.0.first().unwrap().address, target);
+        }
+    }
 }
 
 #[tokio::test]
