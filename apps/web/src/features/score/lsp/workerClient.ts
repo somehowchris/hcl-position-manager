@@ -12,6 +12,7 @@
  */
 
 import type { ProtocolModuleEntry } from "@/lib/api/types";
+import { sameGraphValue } from "./graphEquality";
 import type {
   HclAnalyzeIncrementalFullResponse,
   HclAnalyzeRequest,
@@ -145,31 +146,6 @@ function isDeltaHit(
   readonly active_node_id: string | null;
 } {
   return "unchanged" in res && res.unchanged === true;
-}
-
-// The worker sends plain JSON with bounded nesting. Compare all fields, including
-// source spans and diagnostic markers that can change without changing the plan ID.
-function sameGraphValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!sameGraphValue(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  let count = 0;
-  for (const key in left) {
-    if (!Object.hasOwn(left, key)) continue;
-    if (!Object.hasOwn(right, key) || !sameGraphValue(left[key], right[key])) return false;
-    count += 1;
-  }
-  return count === Object.keys(right).length;
 }
 
 function normalizeFullAnalyzeResponse(
