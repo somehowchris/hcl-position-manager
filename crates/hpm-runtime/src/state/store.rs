@@ -2263,8 +2263,9 @@ fn released_sources<'a>(
 /// a source removal cannot overlap: the latter requires the policy to still be desired.
 /// The first release drains the unreserved remainder, so duplicates have no work left.
 ///
-/// `false` means nothing was written. Replay in operation order on invalid input or
-/// inconsistent rows so a later failure cannot mask an earlier one.
+/// On a policy refusal, batch only the preceding valid releases. Any earlier
+/// storage or conservation error takes precedence. Returning `false` still means
+/// nothing was written and the caller should replay in operation order.
 fn try_release_batch(
     txn: &WriteTransaction,
     scope: &OpScope<'_>,
@@ -2273,12 +2274,18 @@ fn try_release_batch(
 ) -> Result<bool, StateError> {
     let mut targets = BTreeMap::new();
     let mut ordered = Vec::new();
+    let mut result = Ok(true);
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
         };
-        let Ok(released) = released_sources(policy, reason, policies) else {
-            return Ok(false);
+        let released = match released_sources(policy, reason, policies) {
+            Ok(released) => released,
+            Err(_) if targets.len() < 4 => return Ok(false),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
         };
         targets
             .entry((policy.as_str(), released))
@@ -2333,7 +2340,7 @@ fn try_release_batch(
         let left = remaining(&row.record)?;
         release_row(&mut earmarks, scope, row, left)?;
     }
-    Ok(true)
+    result
 }
 
 /// Releases the unspent earmarks of `policy` that `released` covers to free inventory
