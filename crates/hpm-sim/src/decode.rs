@@ -5,9 +5,9 @@
 use core::fmt::Write as _;
 use std::cell::RefCell;
 
-use alloy_dyn_abi::{DynSolType, DynSolValue, DynToken, EventExt, JsonAbiExt};
-use alloy_json_abi::Event;
-use alloy_primitives::{Address, B256, Log, U256, b256};
+use alloy_dyn_abi::{DynSolValue, EventExt, JsonAbiExt};
+use alloy_json_abi::{Error as AbiError, Event};
+use alloy_primitives::{Address, B256, I256, Log, U256, b256};
 use alloy_sol_types::{Panic, Revert, SolError, sol};
 use hpm_domain::{ChainId, DecodedEventDto, DecodedRevert, SourceSpan};
 use hpm_registry::ContractRegistry;
@@ -574,7 +574,7 @@ fn push_u256_decimal(out: &mut String, value: U256) {
 
 /// Appends base-10 ASCII digits of `value` using the fast stack `u128` path when within `i128`.
 #[inline]
-fn push_i256_decimal(out: &mut String, value: alloy_primitives::I256) {
+fn push_i256_decimal(out: &mut String, value: I256) {
     if let Ok(v) = i128::try_from(value) {
         if v < 0 {
             out.push('-');
@@ -884,24 +884,90 @@ pub fn decode_log_event(
     )
 }
 
-/// Single-word types and estimated summary lengths, including the separator.
-/// Decimal lengths are hints, never bounds on the decoded value.
-fn event_word_type(ty: &str) -> Option<(&'static DynSolType, usize)> {
-    Some(match ty {
-        "address" => (&DynSolType::Address, 44),
-        "bytes32" => (&DynSolType::FixedBytes(32), 68),
-        "uint8" => (&DynSolType::Uint(8), 10),
-        "uint16" => (&DynSolType::Uint(16), 10),
-        "uint24" => (&DynSolType::Uint(24), 10),
-        "uint112" => (&DynSolType::Uint(112), 22),
-        "uint128" => (&DynSolType::Uint(128), 22),
-        "uint160" => (&DynSolType::Uint(160), 22),
-        "uint256" => (&DynSolType::Uint(256), 22),
-        "int24" => (&DynSolType::Int(24), 23),
-        "int128" => (&DynSolType::Int(128), 23),
-        "int256" => (&DynSolType::Int(256), 23),
-        _ => return None,
-    })
+const MAX_WORD_PARAMS: usize = 16;
+
+#[derive(Clone, Copy)]
+enum SolWordKind {
+    Bool,
+    Address,
+    Uint,
+    Int,
+    FixedBytes(u8),
+}
+
+#[inline]
+fn parse_sol_decimal_u16(s: &str) -> Option<u16> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 || bytes.first() == Some(&b'0') {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .wrapping_mul(10)
+            .wrapping_add(u16::from(b.wrapping_sub(b'0')));
+    }
+    Some(val)
+}
+
+/// Single-word Solidity scalar types and estimated summary lengths (including `", "` separator).
+/// Covers all canonical single-word ABI types (`bool`, `address`, `function`, `bytes1..=bytes32`,
+/// `uint8..=uint256`, `int8..=int256`) while rejecting arrays, unsized `bytes`/`string`, and tuples.
+#[inline]
+fn sol_word_kind(ty: &str) -> Option<(SolWordKind, usize)> {
+    match ty {
+        "address" => Some((SolWordKind::Address, 44)),
+        "uint256" => Some((SolWordKind::Uint, 22)),
+        "bytes32" => Some((SolWordKind::FixedBytes(32), 68)),
+        "bool" => Some((SolWordKind::Bool, 7)),
+        "int256" => Some((SolWordKind::Int, 23)),
+        "function" => Some((SolWordKind::FixedBytes(24), 52)),
+        _ => {
+            if let Some(rest) = ty.strip_prefix("uint") {
+                let bits = parse_sol_decimal_u16(rest)?;
+                ((8..=256).contains(&bits) && bits.trailing_zeros() >= 3)
+                    .then_some((SolWordKind::Uint, if bits <= 24 { 10 } else { 22 }))
+            } else if let Some(rest) = ty.strip_prefix("int") {
+                let bits = parse_sol_decimal_u16(rest)?;
+                ((8..=256).contains(&bits) && bits.trailing_zeros() >= 3)
+                    .then_some((SolWordKind::Int, 23))
+            } else if let Some(rest) = ty.strip_prefix("bytes") {
+                let len = parse_sol_decimal_u16(rest)?;
+                if (1..=32).contains(&len) {
+                    let len_u8 = u8::try_from(len).ok()?;
+                    Some((
+                        SolWordKind::FixedBytes(len_u8),
+                        usize::from(len_u8).wrapping_mul(2).wrapping_add(4),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Formats a single 32-byte ABI word using Alloy's exact `detokenize` semantics (including
+/// noncanonical dirty padding) without constructing `DynSolType` or `DynSolValue`.
+#[inline]
+fn push_word_value(out: &mut String, kind: SolWordKind, word: [u8; 32]) {
+    match kind {
+        SolWordKind::Bool => out.push_str(if word == [0u8; 32] { "false" } else { "true" }),
+        SolWordKind::Address => {
+            push_eip55_address_cached(out, Address::from_word(B256::from(word)));
+        }
+        SolWordKind::Uint => push_u256_decimal(out, U256::from_be_bytes(word)),
+        SolWordKind::Int => push_i256_decimal(out, I256::from_be_bytes(word)),
+        SolWordKind::FixedBytes(len) => {
+            let slice = word.get(..usize::from(len)).unwrap_or(&word);
+            push_hex_prefixed(out, slice);
+        }
+    }
 }
 
 /// Only for candidates from `events_for_topic0`, which already matched the full selector.
@@ -909,43 +975,57 @@ fn event_word_type(ty: &str) -> Option<(&'static DynSolType, usize)> {
 fn word_event_summary(event: &Event, log: &Log) -> Option<String> {
     let (_, topics) = log.topics().split_first()?;
     let (body, tail) = log.data.data.as_chunks::<32>();
+    let n = event.inputs.len();
     if event.anonymous
         || topics.len() > 3
-        || event.num_topics() != log.topics().len()
+        || n > MAX_WORD_PARAMS
         || !tail.is_empty()
-        || topics.len().checked_add(body.len())? != event.inputs.len()
+        || topics.len().checked_add(body.len())? != n
     {
         return None;
     }
 
+    let mut parsed = [(SolWordKind::Bool, false); MAX_WORD_PARAMS];
     let mut capacity = 0usize;
-    for param in &event.inputs {
+    let mut indexed_count = 0usize;
+    for (slot, param) in parsed.iter_mut().zip(event.inputs.iter()) {
         if !param.components.is_empty() {
             return None;
         }
-        let (_, size) = event_word_type(&param.ty)?;
+        let (kind, size) = sol_word_kind(&param.ty)?;
+        *slot = (kind, param.indexed);
+        indexed_count = indexed_count.saturating_add(usize::from(param.indexed));
         capacity = capacity.saturating_add(size);
+    }
+    if indexed_count != topics.len() {
+        return None;
     }
 
     let mut summary = String::with_capacity(capacity.saturating_sub(2));
-    let words = topics
-        .iter()
-        .copied()
-        .chain(body.iter().copied().map(B256::from));
+    let active = parsed.get(..n)?;
     // Alloy emits indexed values first, then the body, each in declaration order.
-    let inputs = event
-        .inputs
+    let mut first = true;
+    for (&(kind, _), &topic) in active
         .iter()
-        .filter(|p| p.indexed)
-        .chain(event.inputs.iter().filter(|p| !p.indexed));
-    for (param, word) in inputs.zip(words) {
-        let (ty, _) = event_word_type(&param.ty)?;
-        // Use Alloy's word conversion for both locations, including noncanonical padding.
-        let value = ty.detokenize(DynToken::Word(word)).ok()?;
-        if !summary.is_empty() {
+        .filter(|(_, indexed)| *indexed)
+        .zip(topics.iter())
+    {
+        if !first {
             summary.push_str(", ");
         }
-        push_dyn_sol_value(&mut summary, &value);
+        first = false;
+        push_word_value(&mut summary, kind, topic.0);
+    }
+    for (&(kind, _), &word) in active
+        .iter()
+        .filter(|(_, indexed)| !*indexed)
+        .zip(body.iter())
+    {
+        if !first {
+            summary.push_str(", ");
+        }
+        first = false;
+        push_word_value(&mut summary, kind, word);
     }
     Some(summary)
 }
@@ -968,18 +1048,49 @@ fn dynamic_event_summary(event: &Event, log: &Log) -> Option<String> {
     Some(summary)
 }
 
-fn decode_registry_custom_error(
-    registry: &ContractRegistry,
-    chain_id: ChainId,
-    target: Address,
-    sel_bytes: [u8; 4],
-    raw_data: &[u8],
-) -> Option<String> {
-    let verified = registry.get_by_address(chain_id, target)?;
-    let err = verified.error_for_selector(sel_bytes)?;
-    let decoded = err
-        .abi_decode_input(raw_data.get(4..).unwrap_or_default())
-        .ok()?;
+/// Fast path for custom errors with 0..=16 single-word scalar inputs (no `winnow` parser or
+/// `Vec<DynSolValue>`). Leaves dynamic, tuple, array, trailing-byte, or truncated layouts to Alloy.
+fn word_error_summary(err: &AbiError, body: &[u8]) -> Option<String> {
+    let n = err.inputs.len();
+    if n == 0 {
+        let mut out = String::with_capacity(err.name.len().saturating_add(2));
+        out.push_str(&err.name);
+        out.push_str("()");
+        return Some(out);
+    }
+    let (words, tail) = body.as_chunks::<32>();
+    if n > MAX_WORD_PARAMS || !tail.is_empty() || words.len() != n {
+        return None;
+    }
+
+    let mut kinds = [SolWordKind::Bool; MAX_WORD_PARAMS];
+    let mut capacity = 0usize;
+    for (slot, param) in kinds.iter_mut().zip(err.inputs.iter()) {
+        if !param.components.is_empty() {
+            return None;
+        }
+        let (kind, size) = sol_word_kind(&param.ty)?;
+        *slot = kind;
+        capacity = capacity.saturating_add(size);
+    }
+
+    let mut out = String::with_capacity(err.name.len().saturating_add(capacity).saturating_add(2));
+    out.push_str(&err.name);
+    out.push('(');
+    for (idx, (&kind, &word)) in kinds.get(..n)?.iter().zip(words.iter()).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_word_value(&mut out, kind, word);
+    }
+    out.push(')');
+    Some(out)
+}
+
+#[cold]
+#[inline(never)]
+fn dynamic_error_summary(err: &AbiError, body: &[u8]) -> Option<String> {
+    let decoded = err.abi_decode_input(body).ok()?;
     let mut out = String::with_capacity(
         err.name
             .len()
@@ -996,6 +1107,19 @@ fn decode_registry_custom_error(
     }
     out.push(')');
     Some(out)
+}
+
+fn decode_registry_custom_error(
+    registry: &ContractRegistry,
+    chain_id: ChainId,
+    target: Address,
+    sel_bytes: [u8; 4],
+    raw_data: &[u8],
+) -> Option<String> {
+    let verified = registry.get_by_address(chain_id, target)?;
+    let err = verified.error_for_selector(sel_bytes)?;
+    let body = raw_data.get(4..).unwrap_or_default();
+    word_error_summary(err, body).or_else(|| dynamic_error_summary(err, body))
 }
 
 enum GuardFmtField<'a> {
@@ -2223,5 +2347,121 @@ mod tests {
         let mut actual = String::new();
         push_dyn_sol_value(&mut actual, &composite);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn word_event_and_error_summaries_match_alloy_across_all_scalar_types_and_edges() {
+        use alloy_json_abi::{Error as AbiError, Event};
+        use alloy_primitives::{B256, Log};
+
+        use super::{
+            dynamic_error_summary, dynamic_event_summary, sol_word_kind, word_error_summary,
+            word_event_summary,
+        };
+
+        // Every single canonical Solidity single-word type (bool, address, function, bytes1..=32,
+        // uint8..=256, int8..=256) must match Alloy's detokenize across clean & dirty padding.
+        let mut all_types: Vec<String> = vec![
+            "bool".to_owned(),
+            "address".to_owned(),
+            "function".to_owned(),
+        ];
+        for n in 1u8..=32u8 {
+            all_types.push(format!("bytes{n}"));
+        }
+        for bits in (8u16..=256u16).step_by(8) {
+            all_types.push(format!("uint{bits}"));
+            all_types.push(format!("int{bits}"));
+        }
+
+        for ty in &all_types {
+            assert!(
+                sol_word_kind(ty).is_some(),
+                "expected fast-path support for {ty}"
+            );
+            let event = Event::parse(&format!(
+                "Evt({ty} a, address indexed b, {ty} indexed c, bool d)"
+            ))
+            .expect("valid event");
+            let err =
+                AbiError::parse(&format!("Err({ty} a, address b, bool c)")).expect("valid error");
+
+            for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xff] {
+                let mut w0 = [fill; 32];
+                w0[31] = fill ^ 0x2a;
+                let mut w1 = [fill; 32];
+                w1[31] = fill;
+                let mut w2 = [0u8; 32];
+                w2[0] = fill; // dirty high-byte bool test!
+                let mut body = Vec::with_capacity(96);
+                body.extend_from_slice(&w0);
+                body.extend_from_slice(&w2);
+                let log = Log::new_unchecked(
+                    Address::ZERO,
+                    vec![event.selector(), B256::from(w1), B256::from(w0)],
+                    body.clone().into(),
+                );
+                assert_eq!(
+                    word_event_summary(&event, &log),
+                    dynamic_event_summary(&event, &log),
+                    "event mismatch for {ty} fill={fill:#x}"
+                );
+
+                let mut err_body = Vec::with_capacity(96);
+                err_body.extend_from_slice(&w0);
+                err_body.extend_from_slice(&w1);
+                err_body.extend_from_slice(&w2);
+                assert_eq!(
+                    word_error_summary(&err, &err_body),
+                    dynamic_error_summary(&err, &err_body),
+                    "error mismatch for {ty} fill={fill:#x}"
+                );
+            }
+        }
+
+        // Dynamic, tuple, array, malformed-width types must reject fast path cleanly.
+        for non_word in [
+            "bytes",
+            "string",
+            "bytes0",
+            "bytes33",
+            "bytes01",
+            "uint0",
+            "uint7",
+            "uint264",
+            "uint08",
+            "int0",
+            "int12",
+            "int264",
+            "uint256[]",
+            "uint256[2]",
+            "tuple",
+        ] {
+            assert!(
+                sol_word_kind(non_word).is_none(),
+                "must NOT match non-word type {non_word}"
+            );
+        }
+
+        // 0-arg error (empty and trailing bytes) matches Alloy.
+        let zero_err = AbiError::parse("EmptyErr()").expect("valid zero-arg error");
+        assert_eq!(
+            word_error_summary(&zero_err, &[]),
+            dynamic_error_summary(&zero_err, &[])
+        );
+        assert_eq!(
+            word_error_summary(&zero_err, &[0xde, 0xad]),
+            dynamic_error_summary(&zero_err, &[0xde, 0xad])
+        );
+
+        // Truncated and trailing-byte custom errors defer cleanly to dynamic_error_summary.
+        let one_err = AbiError::parse("OneErr(uint256 x)").expect("valid 1-arg error");
+        assert!(word_error_summary(&one_err, &[0u8; 31]).is_none());
+        assert!(word_error_summary(&one_err, &[0u8; 33]).is_none());
+        assert!(word_error_summary(&one_err, &[0u8; 64]).is_none());
+
+        // Dynamic-parameter custom error defers cleanly to dynamic_error_summary.
+        let dyn_err = AbiError::parse("MsgErr(string msg)").expect("valid dynamic error");
+        assert!(word_error_summary(&dyn_err, &[0u8; 64]).is_none());
     }
 }
