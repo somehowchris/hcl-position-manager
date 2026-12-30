@@ -33,7 +33,7 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::output::{
     JsonMode, OutputFormat, TerminalStyle, effective_output_format, format_scaled_signed_denom,
-    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_json, write_stdout_line,
+    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_line,
 };
 use crate::render_dag::short_hex;
 use crate::rpc_bridge::connect_chain_rpc;
@@ -399,10 +399,34 @@ pub async fn run(
     drop(managed);
 
     if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
-        return write_stdout_json(&report, fmt);
+        return write_analyze_json(&report, fmt, bundle.json);
     }
 
     render_human_analytics(&report, base, style)
+}
+
+/// Reuse the analytics buffer after writing any reconciliation artifacts.
+/// Finish serialization before writing to stdout, including for NDJSON.
+fn write_analyze_json(
+    report: &AnalyzeCliReport,
+    format: OutputFormat,
+    analytics_json: String,
+) -> Result<(), CliError> {
+    let mut bytes = analytics_json.into_bytes();
+    bytes.clear();
+    match format {
+        OutputFormat::Ndjson => serde_json::to_writer(&mut bytes, report),
+        OutputFormat::Human | OutputFormat::Json | OutputFormat::Compact => {
+            serde_json::to_writer_pretty(&mut bytes, report)
+        }
+    }
+    .map_err(|e| CliError::Codec {
+        detail: format!("failed serializing JSON output: {e}"),
+    })?;
+    let rendered = String::from_utf8(bytes).map_err(|e| CliError::Codec {
+        detail: format!("failed serializing JSON output: {e}"),
+    })?;
+    write_stdout_line(&rendered)
 }
 
 /// Resolves both `[from_unix_secs, to_unix_secs]` archive boundary headers concurrently via
