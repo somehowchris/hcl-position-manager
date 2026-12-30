@@ -3459,7 +3459,8 @@ impl ErpcClient {
 
     /// Reads EIP-1898-pinned account transaction counts (nonces) for every unique address in
     /// `addresses` at `header` in a single JSON-RPC array batch when supported, falling back to
-    /// bounded-concurrent single calls if batching is rejected.
+    /// bounded-concurrent single calls if batching is rejected. An HTTP 413 splits the
+    /// affected chunk once and leaves array support enabled for smaller requests.
     ///
     /// # Errors
     ///
@@ -3525,6 +3526,32 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &[Address],
     ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
+        if let Some(result) = self.try_nonce_batch(header, chunk).await? {
+            return Ok(result);
+        }
+        // Keep one in-flight request per chunk. A second 413 sends only that half
+        // through the existing bounded single-read retry path.
+        let mut counts = Vec::with_capacity(chunk.len());
+        let mut retries = Vec::new();
+        for half in chunk.chunks(chunk.len().div_ceil(2).max(1)) {
+            if half.len() > 1
+                && let Some((values, failed)) = self.try_nonce_batch(header, half).await?
+            {
+                counts.extend(values);
+                retries.extend(failed);
+            } else {
+                retries.extend_from_slice(half);
+            }
+        }
+        Ok((counts, retries))
+    }
+
+    // None means the HTTP gateway rejected this array as too large.
+    async fn try_nonce_batch(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &[Address],
+    ) -> Result<Option<(Vec<(Address, u64)>, Vec<Address>)>, BatchCallError> {
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let block_id = header.eip1898_block_id();
@@ -3553,18 +3580,25 @@ impl ErpcClient {
             batch.send().await
         };
         if let Err(err) = send_res {
+            let oversized = err
+                .as_transport_err()
+                .and_then(|transport| transport.as_http_error())
+                .is_some_and(|http| http.status == 413);
             let detail = err.to_string();
-            if is_json_rpc_batch_unsupported_error(&detail) {
+            if !oversized && is_json_rpc_batch_unsupported_error(&detail) {
                 return Err(BatchCallError::BatchUnsupported);
             }
-            return Err(BatchCallError::Rpc(
-                RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getTransactionCount",
-                    detail,
-                }
-                .map_pinned_canonicality(chain, header.block_hash),
-            ));
+            let can_split = oversized && !detail.to_ascii_lowercase().contains("revert");
+            let error = RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getTransactionCount",
+                detail,
+            }
+            .map_pinned_canonicality(chain, header.block_hash);
+            if can_split && error.is_payload_limit() {
+                return Ok(None);
+            }
+            return Err(BatchCallError::Rpc(error));
         }
         let mut responses = Vec::with_capacity(waiters.len());
         for (addr, waiter) in waiters {
@@ -3597,7 +3631,7 @@ impl ErpcClient {
                 }
             }
         }
-        Ok((counts, retry_addrs))
+        Ok(Some((counts, retry_addrs)))
     }
 
     async fn get_transaction_counts_pinned_batched(
