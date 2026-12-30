@@ -12,6 +12,7 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
+import { SCORE_PLAN_ACCEPT, SCORE_PLAN_TYPE, readScorePlan } from "@/lib/api/scorePlan";
 import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
@@ -283,6 +284,17 @@ export async function compileHclSource(
   }
 }
 
+function invalidPlanResult(): ApiResult<never> {
+  return {
+    ok: false,
+    offline: false,
+    status: 502,
+    code: "HPM-INVALID-PLAN",
+    title: "Invalid plan response",
+    detail: "The planner returned an unrecognized plan response.",
+  };
+}
+
 export async function planHclSource(
   hcl: string,
   signal?: AbortSignal,
@@ -290,25 +302,27 @@ export async function planHclSource(
   try {
     const res = await fetch("/api/hpm/v1/plan", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Accept: SCORE_PLAN_ACCEPT },
       body: JSON.stringify({ path: "strategy.hcl", source: hcl }),
       signal,
     });
     if (!res.ok) return parseErrorResult(res);
-    const data = (await res.json()) as {
-      source?: string;
-      plan_id?: string;
-      wave_count?: number;
-      dag?: { readonly atomic_bundles?: readonly unknown[] };
-    };
-    const source = sourceFromResponse(res, data as Record<string, unknown>);
-    const waves = typeof data.wave_count === "number" ? data.wave_count : 0;
-    const bundles = data.dag?.atomic_bundles?.length ?? 0;
-    const planId = data.plan_id ?? "—";
+    const data = (await res.json()) as Record<string, unknown>;
+    const mediaType = res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    const compact = mediaType === SCORE_PLAN_TYPE;
+    if (compact) {
+      if (res.status !== 200 || res.redirected || res.headers.get("x-hpm-source") !== "live") {
+        return invalidPlanResult();
+      }
+      if (data?.source !== undefined && data.source !== "live") return invalidPlanResult();
+    }
+    const plan = readScorePlan(data, compact ? "summary" : "full");
+    if (!plan) return invalidPlanResult();
+    const { plan_id: planId, wave_count: waves, atomic_bundle_count: bundles } = plan;
     invalidateLatestReviewCache();
     return {
       ok: true,
-      source,
+      source: sourceFromResponse(res, data),
       data: {
         planId,
         waves,
@@ -316,8 +330,8 @@ export async function planHclSource(
         summary: `Flow DAG planned across ${waves} ${waves === 1 ? "wave" : "waves"} and ${bundles} atomic ${bundles === 1 ? "bundle" : "bundles"}.`,
       },
     };
-  } catch {
-    return networkOfflineResult();
+  } catch (error) {
+    return error instanceof SyntaxError ? invalidPlanResult() : networkOfflineResult();
   }
 }
 
