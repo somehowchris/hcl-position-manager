@@ -80,7 +80,9 @@ async function expectVisibleFocus(target: Locator) {
 }
 
 async function populateHistory(page: Page) {
-  await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+  const address = page.getByTestId("history-address-input");
+  await expect(address).toHaveAttribute("data-hydrated", "true");
+  await address.fill(HISTORY_FIXTURE_ADDRESS);
   await fillHistoryFixtureDates(page);
   await page.getByTestId("history-cost-basis-select").selectOption("fifo");
   await page.getByTestId("history-run-btn").click();

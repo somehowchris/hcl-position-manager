@@ -12,8 +12,16 @@ use crate::error::RoutingError;
 /// Exact `2^64` as `f64` (IEEE-754 binary64 exponent `1023 + 64 = 0x43F`, mantissa `0`).
 pub(crate) const TWO_POW_64: f64 = f64::from_bits(0x43F0_0000_0000_0000);
 
-/// Exact `2^32` as `f64` (IEEE-754 binary64 exponent `1023 + 32 = 0x41F`, mantissa `0`).
-const TWO_POW_32: f64 = f64::from_bits(0x41F0_0000_0000_0000);
+/// IEEE-754 bit pattern for `2^52` (`exponent = 1023 + 52 = 0x433`), anchoring the low 32 bits
+/// of a `u64` directly into the `f64` mantissa with zero rounding.
+const U64_LO_BIAS_BITS: u64 = 0x4330_0000_0000_0000;
+
+/// IEEE-754 bit pattern for `2^84` (`exponent = 1023 + 84 = 0x453`), anchoring the high 32 bits
+/// of a `u64` (scaled by `2^32`) directly into the `f64` mantissa with zero rounding.
+const U64_HI_BIAS_BITS: u64 = 0x4530_0000_0000_0000;
+
+/// Exact `2^84 + 2^52` subtracted from `U64_HI_BIAS_BITS | hi32` before adding `U64_LO_BIAS_BITS | lo32`.
+const U64_COMBINED_BIAS: f64 = f64::from_bits(0x4530_0000_0010_0000);
 
 /// Exact checked `floor(a * b / d)` over `alloy_primitives::U256` via `hpm-kernel`'s 512-bit
 /// Creusot-verified `checked_mul_div_u256`.
@@ -117,13 +125,17 @@ pub fn u256_isqrt(n: U256) -> U256 {
     }
 }
 
-/// Converts a `u64` to `f64` with zero `as` casts by splitting into exact 32-bit halves.
+/// Converts a `u64` to `f64` with zero `as` casts and zero `libm::fma` calls via exact
+/// IEEE-754 biased-mantissa assembly (`((2^84 + hi32 * 2^32) - (2^84 + 2^52)) + (2^52 + lo32)`).
+///
+/// Both intermediate operands are exact in binary64, so the single final addition performs
+/// IEEE-754 round-to-nearest-even bit-identically across all `0..=u64::MAX`.
 #[inline]
 #[must_use]
-pub fn u64_to_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(0);
-    let lo = u32::try_from(value & 0xFFFF_FFFF).unwrap_or(0);
-    f64::from(hi).mul_add(TWO_POW_32, f64::from(lo))
+pub const fn u64_to_f64(value: u64) -> f64 {
+    let lo = f64::from_bits(U64_LO_BIAS_BITS | (value & 0xFFFF_FFFF));
+    let hi = f64::from_bits(U64_HI_BIAS_BITS | (value >> 32)) - U64_COMBINED_BIAS;
+    hi + lo
 }
 
 /// Converts a `usize` to `f64` with zero `as` casts.
@@ -134,13 +146,26 @@ pub fn usize_to_f64(value: usize) -> f64 {
     u64_to_f64(wide)
 }
 
+/// Scales `x` by exact `2^64` (`TWO_POW_64`). Because multiplying a finite non-overflowing
+/// binary64 value by an exact power of two only shifts its exponent with zero mantissa rounding,
+/// `mul_two_pow_64(x) + y` is bit-identical to `x.mul_add(TWO_POW_64, y)` while avoiding software
+/// `libm::fma` calls on non-FMA `x86_64` targets.
+#[inline]
+const fn mul_two_pow_64(x: f64) -> f64 {
+    x * TWO_POW_64
+}
+
 /// Converts a `u128` to `f64` with zero `as` casts by splitting into exact 64-bit halves.
 #[inline]
 #[must_use]
 pub fn u128_to_f64(value: u128) -> f64 {
     let hi = u64::try_from(value >> 64).unwrap_or(0);
     let lo = u64::try_from(value & u128::from(u64::MAX)).unwrap_or(0);
-    u64_to_f64(hi).mul_add(TWO_POW_64, u64_to_f64(lo))
+    if hi == 0 {
+        u64_to_f64(lo)
+    } else {
+        mul_two_pow_64(u64_to_f64(hi)) + u64_to_f64(lo)
+    }
 }
 
 /// Converts a signed `i128` to `f64` with zero `as` casts.
@@ -152,14 +177,26 @@ pub fn i128_to_f64(value: i128) -> f64 {
 }
 
 /// Converts a `U256` to a finite non-negative `f64` with zero `as` casts (`2^256 ~ 1.158e77 < f64::MAX`).
+///
+/// Short-circuits zero upper limbs and uses exact power-of-two scaling (`mul_two_pow_64`),
+/// remaining IEEE-754 bit-exact with 4-limb Horner `mul_add` while avoiding software `libm::fma`.
 #[inline]
 #[must_use]
-pub fn u256_to_f64(value: U256) -> f64 {
-    let limbs = value.as_limbs();
-    let acc3 = u64_to_f64(limbs[3]);
-    let acc2 = acc3.mul_add(TWO_POW_64, u64_to_f64(limbs[2]));
-    let acc1 = acc2.mul_add(TWO_POW_64, u64_to_f64(limbs[1]));
-    acc1.mul_add(TWO_POW_64, u64_to_f64(limbs[0]))
+pub const fn u256_to_f64(value: U256) -> f64 {
+    let [l0, l1, l2, l3] = *value.as_limbs();
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            u64_to_f64(l0)
+        } else {
+            mul_two_pow_64(u64_to_f64(l1)) + u64_to_f64(l0)
+        }
+    } else if l3 == 0 {
+        mul_two_pow_64(mul_two_pow_64(u64_to_f64(l2)) + u64_to_f64(l1)) + u64_to_f64(l0)
+    } else {
+        let acc2 = mul_two_pow_64(u64_to_f64(l3)) + u64_to_f64(l2);
+        let acc1 = mul_two_pow_64(acc2) + u64_to_f64(l1);
+        mul_two_pow_64(acc1) + u64_to_f64(l0)
+    }
 }
 
 /// Converts a non-negative finite `f64` to its exact floor `u128` via IEEE-754 bit decoding
@@ -655,6 +692,129 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn ref_u64_to_f64(value: u64) -> f64 {
+        const TWO_POW_32: f64 = f64::from_bits(0x41F0_0000_0000_0000);
+        let hi = u32::try_from(value >> 32).unwrap_or(0);
+        let lo = u32::try_from(value & 0xFFFF_FFFF).unwrap_or(0);
+        f64::from(hi).mul_add(TWO_POW_32, f64::from(lo))
+    }
+
+    fn ref_u128_to_f64(value: u128) -> f64 {
+        let hi = u64::try_from(value >> 64).unwrap_or(0);
+        let lo = u64::try_from(value & u128::from(u64::MAX)).unwrap_or(0);
+        ref_u64_to_f64(hi).mul_add(TWO_POW_64, ref_u64_to_f64(lo))
+    }
+
+    fn ref_u256_to_f64(value: U256) -> f64 {
+        let limbs = value.as_limbs();
+        let acc3 = ref_u64_to_f64(limbs[3]);
+        let acc2 = acc3.mul_add(TWO_POW_64, ref_u64_to_f64(limbs[2]));
+        let acc1 = acc2.mul_add(TWO_POW_64, ref_u64_to_f64(limbs[1]));
+        acc1.mul_add(TWO_POW_64, ref_u64_to_f64(limbs[0]))
+    }
+
+    #[test]
+    fn fast_f64_conversions_are_ieee754_bit_exact_across_all_widths() {
+        let mut s = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut u64_cases = vec![
+            0_u64,
+            1,
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            (1_u64 << 52) - 1,
+            1_u64 << 52,
+            (1_u64 << 52) + 1,
+            (1_u64 << 53) - 1,
+            1_u64 << 53,
+            (1_u64 << 53) + 1,
+            (1_u64 << 53) + 2,
+            (1_u64 << 53) + 3,
+            (1_u64 << 53) + 4,
+            (1_u64 << 63) - 1,
+            1_u64 << 63,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for _ in 0..10_000 {
+            u64_cases.push(next());
+        }
+        for v in u64_cases {
+            assert_eq!(
+                u64_to_f64(v).to_bits(),
+                ref_u64_to_f64(v).to_bits(),
+                "u64_to_f64 bit mismatch for {v:#x}"
+            );
+        }
+
+        let u128_edges = [
+            0_u128,
+            1,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            (1_u128 << 105) + 1,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for v in u128_edges.into_iter().chain((0..2_048).map(|_| {
+            let lo = u128::from(next());
+            let hi = u128::from(next());
+            lo | (hi << 64)
+        })) {
+            assert_eq!(
+                u128_to_f64(v).to_bits(),
+                ref_u128_to_f64(v).to_bits(),
+                "u128_to_f64 bit mismatch for {v:#x}"
+            );
+        }
+        for v in [i128::MIN, i128::MIN + 1, -1_i128, 0, 1, i128::MAX] {
+            let expected = {
+                let mag = ref_u128_to_f64(v.unsigned_abs());
+                if v < 0 { -mag } else { mag }
+            };
+            assert_eq!(
+                i128_to_f64(v).to_bits(),
+                expected.to_bits(),
+                "i128_to_f64 bit mismatch for {v}"
+            );
+        }
+
+        let u256_edges = [
+            U256::ZERO,
+            U256::from(1_u64),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::from_limbs([0, 0, 1, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, 0]),
+            U256::from_limbs([0, 0, 0, 1]),
+            U256::MAX,
+        ];
+        for v in u256_edges
+            .into_iter()
+            .chain((0..4_096).map(|i| match i % 4 {
+                0 => U256::from(next()),
+                1 => U256::from_limbs([next(), next(), 0, 0]),
+                2 => U256::from_limbs([next(), next(), next(), 0]),
+                _ => U256::from_limbs([next(), next(), next(), next()]),
+            }))
+        {
+            assert_eq!(
+                u256_to_f64(v).to_bits(),
+                ref_u256_to_f64(v).to_bits(),
+                "u256_to_f64 bit mismatch for {v:#x}"
+            );
         }
     }
 }

@@ -321,6 +321,7 @@ class WorkbenchCacheStore {
 
   public reconcileInitialLatestReview(
     initialResult: ApiResult<LatestReviewPayload> | null,
+    mode: "full" | "desk-preview" = "full",
   ): ReconciledReviewInitialState {
     if (!isBrowser()) {
       return {
@@ -352,6 +353,11 @@ class WorkbenchCacheStore {
 
     if (initialResult !== null) {
       if (isLiveResult(initialResult)) {
+        // A desk preview has no Rail Map. Allow the first render to display
+        // it but never offer it to another route, even before effects run.
+        if (mode === "desk-preview") {
+          return { result: initialResult, clockAnchor: null, shouldFetch: true };
+        }
         this.latestReview = { result: initialResult, clockAnchor: null };
         this.reviewHasSeeded = true;
         return { result: initialResult, clockAnchor: null, shouldFetch: false };
@@ -572,7 +578,8 @@ export const getCachedLatestReview = () => workbenchCache.getLatestReview();
 export const getReviewCacheVersion = () => workbenchCache.getReviewVersion();
 export const reconcileInitialLatestReview = (
   initialResult: ApiResult<LatestReviewPayload> | null,
-) => workbenchCache.reconcileInitialLatestReview(initialResult);
+  mode: "full" | "desk-preview" = "full",
+) => workbenchCache.reconcileInitialLatestReview(initialResult, mode);
 export const hydrateLatestReviewCache = (
   result: ApiResult<LatestReviewPayload> | null | undefined,
   clockAnchor: ReviewClockAnchor | null = null,

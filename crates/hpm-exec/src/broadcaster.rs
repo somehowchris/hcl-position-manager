@@ -124,18 +124,7 @@ pub(crate) async fn probe_json_rpc_batch_support(
         }
         return BatchProbeOutcome::TransientFailure(format!("HTTP {status}: {text}"));
     }
-    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(val) => val,
-        Err(err) => {
-            if is_batch_rejection_text(&text) {
-                return BatchProbeOutcome::Unsupported;
-            }
-            return BatchProbeOutcome::TransientFailure(format!(
-                "invalid JSON-RPC batch probe response: {err}"
-            ));
-        }
-    };
-    classify_batch_probe_json(&parsed, &text)
+    classify_batch_probe_text(&text)
 }
 
 fn is_batch_rejection_http_status(status: reqwest::StatusCode, body: &str) -> bool {
@@ -151,24 +140,613 @@ fn is_batch_rejection_http_status(status: reqwest::StatusCode, body: &str) -> bo
     )
 }
 
+#[inline]
+fn contains_batch_rejection_marker_lower(lower: &str) -> bool {
+    lower.contains("batch")
+        || lower.contains("cannot unmarshal array")
+        || lower.contains("expected a sequence")
+        || lower.contains("invalid type: sequence")
+        || lower.contains("invalid type: map")
+        || lower.contains("invalid request")
+        || lower.contains("missing field")
+        || lower.contains("deserialization")
+        || lower.contains("incorrect call context")
+        || lower.contains("-32600")
+        || lower.contains("-32700")
+        || lower.contains("-32602")
+}
+
+/// Zero-allocation stack-buffered ASCII case-insensitive detector for JSON-RPC batch rejection
+/// markers across HTTP error bodies and JSON-RPC error payloads.
+#[inline(never)]
 fn is_batch_rejection_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "batch",
-        "cannot unmarshal array",
-        "expected a sequence",
-        "invalid type: sequence",
-        "invalid type: map",
-        "invalid request",
-        "missing field",
-        "deserialization",
-        "incorrect call context",
-        "-32600",
-        "-32700",
-        "-32602",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    const CHUNK: usize = 128;
+    const OVERLAP: usize = 32;
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return contains_batch_rejection_marker_lower(text);
+    }
+    let mut stack = [0u8; CHUNK];
+    if let Some(dst) = stack.get_mut(..bytes.len()) {
+        for (d, &s) in dst.iter_mut().zip(bytes.iter()) {
+            *d = s.to_ascii_lowercase();
+        }
+        return std::str::from_utf8(dst).is_ok_and(contains_batch_rejection_marker_lower);
+    }
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let mut end = offset.saturating_add(CHUNK).min(bytes.len());
+        while end < bytes.len() && !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let Some(src) = bytes.get(offset..end) else {
+            break;
+        };
+        let Some(dst) = stack.get_mut(..src.len()) else {
+            break;
+        };
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = s.to_ascii_lowercase();
+        }
+        if std::str::from_utf8(dst).is_ok_and(contains_batch_rejection_marker_lower) {
+            return true;
+        }
+        if end == bytes.len() {
+            break;
+        }
+        let mut next = end.saturating_sub(OVERLAP);
+        while next > offset && !text.is_char_boundary(next) {
+            next = next.saturating_sub(1);
+        }
+        offset = if next <= offset { end } else { next };
+    }
+    false
+}
+
+#[inline]
+fn is_valid_probe_u64_str(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix("0x") {
+        let bytes = hex.as_bytes();
+        if !bytes.is_empty() && bytes.iter().all(u8::is_ascii_hexdigit) {
+            let sig = bytes
+                .iter()
+                .position(|&b| b != b'0')
+                .map_or(0, |i| bytes.len().saturating_sub(i));
+            return sig <= 16;
+        }
+    }
+    s.parse::<U64>().is_ok()
+}
+
+#[inline]
+const fn swar_json_special_mask(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let has_ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+    let xq = w ^ 0x2222_2222_2222_2222;
+    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    has_ctrl | (xq.wrapping_sub(LO) & !xq & HI) | (xb.wrapping_sub(LO) & !xb & HI)
+}
+
+#[inline]
+fn first_marked_json_lane(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    let bits = mask.trailing_zeros();
+    #[cfg(target_endian = "big")]
+    let bits = mask.leading_zeros();
+    usize::try_from(bits >> 3).unwrap_or(0)
+}
+
+#[inline]
+fn skip_probe_json_ws(bytes: &[u8], pos: &mut usize) {
+    while bytes
+        .get(*pos)
+        .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        *pos = pos.saturating_add(1);
+    }
+}
+
+fn scan_plain_probe_str<'a>(raw: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = raw.as_bytes();
+    if *bytes.get(*pos)? != b'"' {
+        return None;
+    }
+    let start = pos.saturating_add(1);
+    let mut i = start;
+    while i < bytes.len() {
+        while let Some(Ok(arr)) = bytes.get(i..i.saturating_add(8)).map(<[u8; 8]>::try_from) {
+            let mask = swar_json_special_mask(u64::from_ne_bytes(arr));
+            if mask != 0 {
+                i = i.saturating_add(first_marked_json_lane(mask));
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let &b = bytes.get(i)?;
+        if b == b'"' {
+            *pos = i.saturating_add(1);
+            return raw.get(start..i);
+        }
+        if b < 0x20 || b == b'\\' {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn skip_probe_json_str_strict(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if *bytes.get(*pos)? != b'"' {
+        return None;
+    }
+    let mut i = pos.saturating_add(1);
+    while i < bytes.len() {
+        while let Some(Ok(arr)) = bytes.get(i..i.saturating_add(8)).map(<[u8; 8]>::try_from) {
+            let mask = swar_json_special_mask(u64::from_ne_bytes(arr));
+            if mask != 0 {
+                i = i.saturating_add(first_marked_json_lane(mask));
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let &b = bytes.get(i)?;
+        if b == b'"' {
+            *pos = i.saturating_add(1);
+            return Some(());
+        }
+        if b == b'\\' {
+            let &esc = bytes.get(i.saturating_add(1))?;
+            if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                i = i.saturating_add(2);
+                continue;
+            }
+            return None;
+        }
+        if b < 0x20 {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn parse_probe_json_i64_strict(raw: &str, pos: &mut usize) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let start = *pos;
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i = i.saturating_add(1);
+    }
+    match *bytes.get(i)? {
+        b'0' => {
+            i = i.saturating_add(1);
+            if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        b'1'..=b'9' => {
+            i = i.saturating_add(1);
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i = i.saturating_add(1);
+            }
+        }
+        _ => return None,
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|&b| matches!(b, b'.' | b'e' | b'E'))
+    {
+        return None;
+    }
+    let val = raw.get(start..i)?.parse::<i64>().ok()?;
+    *pos = i;
+    Some(val)
+}
+
+fn skip_probe_json_lit(bytes: &[u8], pos: &mut usize, lit: &[u8]) -> Option<()> {
+    if bytes.get(*pos..pos.saturating_add(lit.len())) != Some(lit) {
+        return None;
+    }
+    *pos = pos.saturating_add(lit.len());
+    Some(())
+}
+
+#[derive(Clone, Copy)]
+enum ProbeSkipState {
+    Value,
+    AfterValue,
+    ObjKey,
+}
+
+fn skip_probe_json_value_strict(raw: &str, pos: &mut usize) -> Option<()> {
+    let bytes = raw.as_bytes();
+    let mut stack = [0u8; 32];
+    let mut depth = 0usize;
+    let mut state = ProbeSkipState::Value;
+
+    loop {
+        match state {
+            ProbeSkipState::Value => {
+                skip_probe_json_ws(bytes, pos);
+                match *bytes.get(*pos)? {
+                    b'"' => {
+                        skip_probe_json_str_strict(bytes, pos)?;
+                        state = ProbeSkipState::AfterValue;
+                    }
+                    b'{' | b'[' => {
+                        let is_obj = *bytes.get(*pos)? == b'{';
+                        let close = if is_obj { b'}' } else { b']' };
+                        *pos = pos.saturating_add(1);
+                        skip_probe_json_ws(bytes, pos);
+                        if bytes.get(*pos) == Some(&close) {
+                            *pos = pos.saturating_add(1);
+                            state = ProbeSkipState::AfterValue;
+                        } else {
+                            *stack.get_mut(depth)? = close;
+                            depth = depth.saturating_add(1);
+                            state = if is_obj {
+                                ProbeSkipState::ObjKey
+                            } else {
+                                ProbeSkipState::Value
+                            };
+                        }
+                    }
+                    b't' => {
+                        skip_probe_json_lit(bytes, pos, b"true")?;
+                        state = ProbeSkipState::AfterValue;
+                    }
+                    b'f' => {
+                        skip_probe_json_lit(bytes, pos, b"false")?;
+                        state = ProbeSkipState::AfterValue;
+                    }
+                    b'n' => {
+                        skip_probe_json_lit(bytes, pos, b"null")?;
+                        state = ProbeSkipState::AfterValue;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        let _ = parse_probe_json_i64_strict(raw, pos)?;
+                        state = ProbeSkipState::AfterValue;
+                    }
+                    _ => return None,
+                }
+            }
+            ProbeSkipState::ObjKey => {
+                skip_probe_json_str_strict(bytes, pos)?;
+                skip_probe_json_ws(bytes, pos);
+                if *bytes.get(*pos)? != b':' {
+                    return None;
+                }
+                *pos = pos.saturating_add(1);
+                state = ProbeSkipState::Value;
+            }
+            ProbeSkipState::AfterValue => {
+                if depth == 0 {
+                    return Some(());
+                }
+                skip_probe_json_ws(bytes, pos);
+                let close = *stack.get(depth.saturating_sub(1))?;
+                let next = *bytes.get(*pos)?;
+                if next == close {
+                    *pos = pos.saturating_add(1);
+                    depth = depth.saturating_sub(1);
+                } else if next == b',' {
+                    *pos = pos.saturating_add(1);
+                    skip_probe_json_ws(bytes, pos);
+                    state = if close == b'}' {
+                        ProbeSkipState::ObjKey
+                    } else {
+                        ProbeSkipState::Value
+                    };
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParsedRpcError<'a> {
+    present: bool,
+    code: Option<i64>,
+    msg: Option<&'a str>,
+    msg_escaped: bool,
+}
+
+fn scan_probe_error_object<'a>(raw: &'a str, pos: &mut usize) -> Option<ParsedRpcError<'a>> {
+    let bytes = raw.as_bytes();
+    if *bytes.get(*pos)? != b'{' {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    skip_probe_json_ws(bytes, pos);
+    let mut err = ParsedRpcError {
+        present: true,
+        ..ParsedRpcError::default()
+    };
+    if bytes.get(*pos) == Some(&b'}') {
+        *pos = pos.saturating_add(1);
+        return Some(err);
+    }
+    let mut seen_code = false;
+    let mut seen_msg = false;
+    loop {
+        let key = scan_plain_probe_str(raw, pos)?;
+        skip_probe_json_ws(bytes, pos);
+        if *bytes.get(*pos)? != b':' {
+            return None;
+        }
+        *pos = pos.saturating_add(1);
+        skip_probe_json_ws(bytes, pos);
+        match key {
+            "code" => {
+                if seen_code {
+                    return None;
+                }
+                seen_code = true;
+                if bytes
+                    .get(*pos)
+                    .is_some_and(|&b| b == b'-' || b.is_ascii_digit())
+                {
+                    err.code = Some(parse_probe_json_i64_strict(raw, pos)?);
+                } else {
+                    skip_probe_json_value_strict(raw, pos)?;
+                }
+            }
+            "message" => {
+                if seen_msg {
+                    return None;
+                }
+                seen_msg = true;
+                if bytes.get(*pos) == Some(&b'"') {
+                    let saved = *pos;
+                    if let Some(s) = scan_plain_probe_str(raw, pos) {
+                        err.msg = Some(s);
+                    } else {
+                        *pos = saved;
+                        skip_probe_json_str_strict(bytes, pos)?;
+                        err.msg_escaped = true;
+                    }
+                } else {
+                    skip_probe_json_value_strict(raw, pos)?;
+                }
+            }
+            _ if bytes.get(*pos) == Some(&b'"') => skip_probe_json_str_strict(bytes, pos)?,
+            _ => skip_probe_json_value_strict(raw, pos)?,
+        }
+        skip_probe_json_ws(bytes, pos);
+        match *bytes.get(*pos)? {
+            b',' => {
+                *pos = pos.saturating_add(1);
+                skip_probe_json_ws(bytes, pos);
+            }
+            b'}' => {
+                *pos = pos.saturating_add(1);
+                return Some(err);
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParsedProbeItem<'a> {
+    id: Option<u64>,
+    error: ParsedRpcError<'a>,
+    result_valid_u64: bool,
+}
+
+fn scan_probe_item_object<'a>(raw: &'a str, pos: &mut usize) -> Option<ParsedProbeItem<'a>> {
+    let bytes = raw.as_bytes();
+    if *bytes.get(*pos)? != b'{' {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    skip_probe_json_ws(bytes, pos);
+    let mut item = ParsedProbeItem::default();
+    if bytes.get(*pos) == Some(&b'}') {
+        *pos = pos.saturating_add(1);
+        return Some(item);
+    }
+    let mut seen_mask = 0u8;
+    loop {
+        let key = scan_plain_probe_str(raw, pos)?;
+        skip_probe_json_ws(bytes, pos);
+        if *bytes.get(*pos)? != b':' {
+            return None;
+        }
+        *pos = pos.saturating_add(1);
+        skip_probe_json_ws(bytes, pos);
+        match key {
+            "id" => {
+                if (seen_mask & 1) != 0 {
+                    return None;
+                }
+                seen_mask |= 1;
+                if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                    let v = parse_probe_json_i64_strict(raw, pos)?;
+                    item.id = u64::try_from(v).ok();
+                } else {
+                    skip_probe_json_value_strict(raw, pos)?;
+                }
+            }
+            "error" => {
+                if (seen_mask & 2) != 0 {
+                    return None;
+                }
+                seen_mask |= 2;
+                match bytes.get(*pos) {
+                    Some(&b'n') => skip_probe_json_lit(bytes, pos, b"null")?,
+                    Some(&b'{') => item.error = scan_probe_error_object(raw, pos)?,
+                    _ => {
+                        skip_probe_json_value_strict(raw, pos)?;
+                        item.error.present = true;
+                    }
+                }
+            }
+            "result" => {
+                if (seen_mask & 4) != 0 {
+                    return None;
+                }
+                seen_mask |= 4;
+                if bytes.get(*pos) == Some(&b'"') {
+                    let s = scan_plain_probe_str(raw, pos)?;
+                    item.result_valid_u64 = is_valid_probe_u64_str(s);
+                } else {
+                    skip_probe_json_value_strict(raw, pos)?;
+                }
+            }
+            _ if bytes.get(*pos) == Some(&b'"') => skip_probe_json_str_strict(bytes, pos)?,
+            _ => skip_probe_json_value_strict(raw, pos)?,
+        }
+        skip_probe_json_ws(bytes, pos);
+        match *bytes.get(*pos)? {
+            b',' => {
+                *pos = pos.saturating_add(1);
+                skip_probe_json_ws(bytes, pos);
+            }
+            b'}' => {
+                *pos = pos.saturating_add(1);
+                return Some(item);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn evaluate_parsed_probe_items(items: [ParsedProbeItem<'_>; 2]) -> Option<BatchProbeOutcome> {
+    let mut saw_id_1 = false;
+    let mut saw_id_2 = false;
+    for item in items {
+        match item.id {
+            Some(1) if !saw_id_1 => saw_id_1 = true,
+            Some(2) if !saw_id_2 => saw_id_2 = true,
+            _ => return Some(BatchProbeOutcome::Unsupported),
+        }
+        if item.error.present {
+            if item.error.code == Some(-32601) {
+                continue;
+            }
+            if matches!(item.error.code, Some(-32600 | -32700 | -32602)) {
+                return Some(BatchProbeOutcome::Unsupported);
+            }
+            if item.error.msg_escaped {
+                return None;
+            }
+            if item.error.msg.is_some_and(is_batch_rejection_text) {
+                return Some(BatchProbeOutcome::Unsupported);
+            }
+            // Defer transient RPC errors to serde_json::Value so Display formatting matches 1:1.
+            return None;
+        }
+        if !item.result_valid_u64 {
+            return Some(BatchProbeOutcome::Unsupported);
+        }
+    }
+    Some(if saw_id_1 && saw_id_2 {
+        BatchProbeOutcome::Supported
+    } else {
+        BatchProbeOutcome::Unsupported
+    })
+}
+
+/// Zero-DOM, zero-allocation single-pass classifier for JSON-RPC 2.0 batch capability probes.
+/// Strictly validates the full JSON payload and returns `None` on invalid JSON, transient errors
+/// needing exact `serde_json::Value` Display formatting, duplicate keys, escaped keys, floats, or
+/// deep nesting so [`classify_batch_probe_text`] transparently falls back to `serde_json`.
+fn try_classify_batch_probe_fast(raw: &str) -> Option<BatchProbeOutcome> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    skip_probe_json_ws(bytes, &mut pos);
+    match *bytes.get(pos)? {
+        b'[' => {
+            pos = pos.saturating_add(1);
+            skip_probe_json_ws(bytes, &mut pos);
+            if bytes.get(pos) == Some(&b']') {
+                pos = pos.saturating_add(1);
+                skip_probe_json_ws(bytes, &mut pos);
+                return (pos == bytes.len()).then_some(BatchProbeOutcome::Unsupported);
+            }
+            let mut items = [ParsedProbeItem::default(); 2];
+            let mut count = 0usize;
+            let mut all_objects = true;
+            loop {
+                if count < 2 && bytes.get(pos) == Some(&b'{') {
+                    *items.get_mut(count)? = scan_probe_item_object(raw, &mut pos)?;
+                } else {
+                    if count < 2 {
+                        all_objects = false;
+                    }
+                    skip_probe_json_value_strict(raw, &mut pos)?;
+                }
+                count = count.saturating_add(1);
+                skip_probe_json_ws(bytes, &mut pos);
+                match *bytes.get(pos)? {
+                    b',' => {
+                        pos = pos.saturating_add(1);
+                        skip_probe_json_ws(bytes, &mut pos);
+                    }
+                    b']' => {
+                        pos = pos.saturating_add(1);
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            skip_probe_json_ws(bytes, &mut pos);
+            if pos != bytes.len() {
+                return None;
+            }
+            if count != 2 || !all_objects {
+                return Some(BatchProbeOutcome::Unsupported);
+            }
+            evaluate_parsed_probe_items(items)
+        }
+        b'{' => {
+            let root = scan_probe_item_object(raw, &mut pos)?;
+            skip_probe_json_ws(bytes, &mut pos);
+            if pos != bytes.len() {
+                return None;
+            }
+            if !root.error.present {
+                return Some(BatchProbeOutcome::Unsupported);
+            }
+            if matches!(root.error.code, Some(-32600 | -32700 | -32602))
+                || is_batch_rejection_text(raw)
+            {
+                return Some(BatchProbeOutcome::Unsupported);
+            }
+            None
+        }
+        _ => {
+            skip_probe_json_value_strict(raw, &mut pos)?;
+            skip_probe_json_ws(bytes, &mut pos);
+            (pos == bytes.len()).then_some(BatchProbeOutcome::Unsupported)
+        }
+    }
+}
+
+#[inline(never)]
+fn classify_batch_probe_text(text: &str) -> BatchProbeOutcome {
+    if let Some(outcome) = try_classify_batch_probe_fast(text) {
+        return outcome;
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(text) {
+        Ok(val) => val,
+        Err(err) => {
+            if is_batch_rejection_text(text) {
+                return BatchProbeOutcome::Unsupported;
+            }
+            return BatchProbeOutcome::TransientFailure(format!(
+                "invalid JSON-RPC batch probe response: {err}"
+            ));
+        }
+    };
+    classify_batch_probe_json(&parsed, text)
 }
 
 fn classify_batch_probe_json(parsed: &serde_json::Value, raw_text: &str) -> BatchProbeOutcome {
@@ -5377,5 +5955,115 @@ mod concurrent_receipt_tests {
         )
         .expect_err("length mismatch must fail");
         assert!(matches!(mismatch, ExecError::RlpDecodeError(_)));
+    }
+
+    #[test]
+    fn zero_dom_batch_probe_classifier_matches_serde_json_across_all_shapes() {
+        let ref_classify = |text: &str| -> super::BatchProbeOutcome {
+            match serde_json::from_str::<Value>(text) {
+                Ok(val) => super::classify_batch_probe_json(&val, text),
+                Err(err) => {
+                    if super::is_batch_rejection_text(text) {
+                        super::BatchProbeOutcome::Unsupported
+                    } else {
+                        super::BatchProbeOutcome::TransientFailure(format!(
+                            "invalid JSON-RPC batch probe response: {err}"
+                        ))
+                    }
+                }
+            }
+        };
+
+        // Fast-path canonical replies (must hit try_classify_batch_probe_fast -> Some)
+        let fast_cases = [
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x2105"},{"jsonrpc":"2.0","id":2,"result":"0x2105"}]"#,
+            r#"[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}]"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Batch requests disabled"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Cannot Unmarshal Array into Go value"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":"0x2105"}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x2105"}]"#,
+            "[]",
+            "[1, 2]",
+            "null",
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x2105"},{"jsonrpc":"2.0","id":1,"result":"0x2105"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"result":"not-hex"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}},{"jsonrpc":"2.0","id":2,"result":"0x1"}]"#,
+        ];
+        for case in fast_cases {
+            let expected = ref_classify(case);
+            assert_eq!(
+                super::try_classify_batch_probe_fast(case),
+                Some(expected.clone()),
+                "fast path must handle canonical payload identically: {case}"
+            );
+            assert_eq!(
+                super::classify_batch_probe_text(case),
+                expected,
+                "classify_batch_probe_text parity mismatch: {case}"
+            );
+        }
+
+        // Fallback / transient / invalid / duplicate-key / escaped-message cases
+        let fallback_cases = [
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"busy"}},{"jsonrpc":"2.0","id":2,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"busy"}},{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"line1\nbatch disabled"}},{"jsonrpc":"2.0","id":2,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"id":2,"result":"0x1"},{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#,
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x1",},{"jsonrpc":"2.0","id":2,"result":"0x1"}]"#,
+            "not json at all",
+            "not json: BATCH not supported",
+            r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"result":"0x1"}] trailing"#,
+        ];
+        for case in fallback_cases {
+            assert_eq!(
+                super::classify_batch_probe_text(case),
+                ref_classify(case),
+                "fallback parity mismatch: {case}"
+            );
+        }
+
+        // Single-pass zero-alloc rejection marker detection parity across all 12 markers + mixed case
+        let marker_cases = [
+            ("BATCH", true),
+            ("Cannot Unmarshal Array", true),
+            ("Expected A Sequence", true),
+            ("Invalid Type: Sequence", true),
+            ("Invalid Type: Map", true),
+            ("INVALID REQUEST", true),
+            ("Missing Field `method`", true),
+            ("Deserialization error", true),
+            ("Incorrect Call Context", true),
+            ("err -32600", true),
+            ("err -32700", true),
+            ("err -32602", true),
+            ("err -32601 method not found", false),
+            ("upstream rate limit exceeded", false),
+            ("", false),
+        ];
+        for (text, expected) in marker_cases {
+            assert_eq!(
+                super::is_batch_rejection_text(text),
+                expected,
+                "marker detection mismatch for {text:?}"
+            );
+        }
+        let cross_boundary = format!(
+            "{}Cannot Unmarshal Array{}",
+            "x".repeat(504),
+            "y".repeat(64)
+        );
+        assert!(
+            super::is_batch_rejection_text(&cross_boundary),
+            "marker spanning 512-byte chunk boundary must still match"
+        );
+        let long_clean = "z".repeat(1_200);
+        assert!(
+            !super::is_batch_rejection_text(&long_clean),
+            "long clean body must not falsely match"
+        );
     }
 }

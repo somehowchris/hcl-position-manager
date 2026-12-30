@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use serde::Deserialize;
@@ -223,18 +224,203 @@ impl AllocBudgetConfig {
 }
 
 /// Cap worker threads to bound memory footprint and scheduler overhead on high-core hosts.
-const MAX_WORKERS: usize = 16;
+const MAX_WORKERS: usize = 12;
 
-/// Single-pass, zero-allocation Rust lexical scanner for non-test allocation & clone-family calls.
+/// Safe 8-byte SWAR constants (zero `[]` indexing) for bulk byte scanning.
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_SLASH: u64 = swar_splat(b'/');
+const SWAR_QUOTE: u64 = swar_splat(b'"');
+const SWAR_SQUOTE: u64 = swar_splat(b'\'');
+const SWAR_HASH: u64 = swar_splat(b'#');
+const SWAR_DOT: u64 = swar_splat(b'.');
+const SWAR_COLON: u64 = swar_splat(b':');
+
+#[inline]
+const fn swar_splat(b: u8) -> u64 {
+    u64::from_le_bytes([b; 8])
+}
+
+#[inline]
+const fn swar_has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+const fn swar_eq_mask(word: u64, splat: u64) -> u64 {
+    swar_has_zero_byte(word ^ splat)
+}
+
+#[inline]
+fn first_swar_lane(mask: u64) -> usize {
+    usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
+}
+
+#[inline]
+const fn split_u64_pair(chunk: &[u8; 16]) -> (u64, u64) {
+    let &[
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = chunk;
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+#[inline]
+const fn scan_trigger_word_mask(word: u64) -> u64 {
+    // Only stop on `:` when followed by another `:` inside this word or sitting in lane 7
+    // (boundary check), skipping ~85% of single `:` type/field annotations inside SWAR.
+    let col = swar_eq_mask(word, SWAR_COLON);
+    let dcol = col & ((col >> 8) | (1u64 << 63));
+    swar_eq_mask(word, SWAR_SLASH)
+        | swar_eq_mask(word, SWAR_QUOTE)
+        | swar_eq_mask(word, SWAR_SQUOTE)
+        | swar_eq_mask(word, SWAR_HASH)
+        | swar_eq_mask(word, SWAR_DOT)
+        | dcol
+}
+
+/// Finds the next Rust lexical trigger byte in `bytes`: `/`, `"`, `'`, `#`, `.`, or `::`.
+/// Unrolled 2× (`16` bytes/iter) with safe `u64` SWAR.
+#[inline]
+fn find_scan_trigger(bytes: &[u8]) -> Option<usize> {
+    let (chunks16, rem16) = bytes.as_chunks::<16>();
+    for (idx, chunk) in chunks16.iter().enumerate() {
+        let (lo, hi) = split_u64_pair(chunk);
+        let m0 = scan_trigger_word_mask(lo);
+        let m1 = scan_trigger_word_mask(hi);
+        if (m0 | m1) != 0 {
+            let base = idx.saturating_mul(16);
+            return Some(if m0 != 0 {
+                base.saturating_add(first_swar_lane(m0))
+            } else {
+                base.saturating_add(8).saturating_add(first_swar_lane(m1))
+            });
+        }
+    }
+    let mut base = chunks16.len().saturating_mul(16);
+    let (chunks8, rem) = rem16.as_chunks::<8>();
+    if let Some(chunk) = chunks8.first() {
+        let m = scan_trigger_word_mask(u64::from_le_bytes(*chunk));
+        if m != 0 {
+            return Some(base.saturating_add(first_swar_lane(m)));
+        }
+        base = base.saturating_add(8);
+    }
+    rem.iter()
+        .position(|&b| matches!(b, b'/' | b'"' | b'\'' | b'#' | b'.' | b':'))
+        .map(|rel| base.saturating_add(rel))
+}
+
+#[inline]
+fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = swar_splat(needle);
+    let (chunks16, rem16) = bytes.as_chunks::<16>();
+    for (idx, chunk) in chunks16.iter().enumerate() {
+        let (w0, w1) = split_u64_pair(chunk);
+        let m0 = swar_eq_mask(w0, splat);
+        let m1 = swar_eq_mask(w1, splat);
+        if (m0 | m1) != 0 {
+            let base = idx.saturating_mul(16);
+            return Some(if m0 != 0 {
+                base.saturating_add(first_swar_lane(m0))
+            } else {
+                base.saturating_add(8).saturating_add(first_swar_lane(m1))
+            });
+        }
+    }
+    let mut base = chunks16.len().saturating_mul(16);
+    let (chunks8, rem) = rem16.as_chunks::<8>();
+    if let Some(chunk) = chunks8.first() {
+        let mask = swar_eq_mask(u64::from_le_bytes(*chunk), splat);
+        if mask != 0 {
+            return Some(base.saturating_add(first_swar_lane(mask)));
+        }
+        base = base.saturating_add(8);
+    }
+    rem.iter()
+        .position(|&b| b == needle)
+        .map(|rel| base.saturating_add(rel))
+}
+
+#[inline]
+fn find_two_bytes_simd(bytes: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = swar_splat(a);
+    let sb = swar_splat(b);
+    let (chunks16, rem16) = bytes.as_chunks::<16>();
+    for (idx, chunk) in chunks16.iter().enumerate() {
+        let (w0, w1) = split_u64_pair(chunk);
+        let m0 = swar_eq_mask(w0, sa) | swar_eq_mask(w0, sb);
+        let m1 = swar_eq_mask(w1, sa) | swar_eq_mask(w1, sb);
+        if (m0 | m1) != 0 {
+            let base = idx.saturating_mul(16);
+            return Some(if m0 != 0 {
+                base.saturating_add(first_swar_lane(m0))
+            } else {
+                base.saturating_add(8).saturating_add(first_swar_lane(m1))
+            });
+        }
+    }
+    let mut base = chunks16.len().saturating_mul(16);
+    let (chunks8, rem) = rem16.as_chunks::<8>();
+    if let Some(chunk) = chunks8.first() {
+        let word = u64::from_le_bytes(*chunk);
+        let mask = swar_eq_mask(word, sa) | swar_eq_mask(word, sb);
+        if mask != 0 {
+            return Some(base.saturating_add(first_swar_lane(mask)));
+        }
+        base = base.saturating_add(8);
+    }
+    rem.iter()
+        .position(|&x| x == a || x == b)
+        .map(|rel| base.saturating_add(rel))
+}
+
+/// Token immediately preceding a `::` path separator, resolved lazily on tracked UFCS/turbofish sites.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevToken<'a> {
+    None,
+    Ident(&'a [u8]),
+    QSelf,
+}
+
+/// Single-pass, zero-allocation SWAR Rust lexical scanner for non-test allocation & clone-family calls.
+///
+/// Jumps directly across identifiers, literals, whitespace, and punctuation at 8 bytes per
+/// iteration, stopping only on the 6 syntax trigger bytes (`/`, `"`, `'`, `#`, `.`, `:`) and
+/// resolving the preceding token lazily on the rare `::` turbofish / tracked-method call sites.
 struct RustAllocScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
     counts: AllocCounts,
-    /// Most recent identifier token before `.` or `::` (for `Arc`/`Rc`/`Bytes` refcount exemption
-    /// and ensuring qualified paths have a preceding segment).
-    prev_ident: Option<&'a [u8]>,
-    /// True when the immediately preceding token was `>` from a qualified self `<T as Trait>::`.
-    prev_was_qself: bool,
+    /// Lower bound for backward token lookup (advanced past strings, chars/lifetimes, attributes,
+    /// and skipped `#[cfg(test)]` constructs so backward inspection never crosses them).
+    token_floor: usize,
+    /// End byte offset of the most recently skipped comment (`//` or `/* ... */`).
+    last_comment_end: usize,
+    /// End byte offset of the last non-whitespace code token preceding the comment chain ending at
+    /// `last_comment_end`.
+    code_end_before_comment: usize,
+    /// End byte offset immediately after the most recently skipped turbofish `::<...>`.
+    turbofish_end: usize,
+    /// Preserved token before the most recently skipped turbofish (e.g. `Arc` in `Arc::<str>::clone`).
+    turbofish_prev: PrevToken<'a>,
 }
 
 impl<'a> RustAllocScanner<'a> {
@@ -250,55 +436,175 @@ impl<'a> RustAllocScanner<'a> {
                 to_owned: 0,
                 to_string: 0,
             },
-            prev_ident: None,
-            prev_was_qself: false,
+            token_floor: 0,
+            last_comment_end: 0,
+            code_end_before_comment: 0,
+            turbofish_end: 0,
+            turbofish_prev: PrevToken::None,
         }
     }
 
     fn scan(mut self) -> AllocCounts {
-        while let Some(&byte) = self.bytes.get(self.pos) {
+        while let Some(tail) = self.bytes.get(self.pos..) {
+            let Some(rel) = find_scan_trigger(tail) else {
+                break;
+            };
+            self.pos = self.pos.saturating_add(rel);
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                break;
+            };
             match byte {
-                b' ' | b'\t' | b'\n' | b'\r' | 0x0c => {
-                    self.pos = self.pos.saturating_add(1);
+                b':' => {
+                    if self.bytes.get(self.pos.saturating_add(1)) != Some(&b':') {
+                        self.pos = self.pos.saturating_add(1);
+                    } else if !matches!(
+                        self.bytes.get(self.pos.saturating_add(2)),
+                        Some(b'c' | b't' | b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/')
+                    ) {
+                        // Fast path: `::` cannot start `clone`/`cloned`/`clone_from`/`to_owned`/
+                        // `to_string` or a `::<...>` turbofish.
+                        self.pos = self.pos.saturating_add(2);
+                    } else {
+                        self.handle_colon();
+                    }
                 }
-                b'/' => self.handle_slash(),
-                b'"' => {
-                    self.pos = skip_quoted_string(self.bytes, self.pos);
-                    self.clear_prev();
+                b'.' => {
+                    if matches!(
+                        self.bytes.get(self.pos.saturating_add(1)),
+                        Some(b'.' | b'c' | b't' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/')
+                    ) {
+                        self.handle_dot();
+                    } else {
+                        // Fast path: `.` cannot start `..` or any tracked allocation method.
+                        self.pos = self.pos.saturating_add(1);
+                    }
                 }
+                b'/' => {
+                    if matches!(
+                        self.bytes.get(self.pos.saturating_add(1)),
+                        Some(b'/' | b'*')
+                    ) {
+                        self.handle_slash();
+                    } else {
+                        self.pos = self.pos.saturating_add(1);
+                    }
+                }
+                b'"' => self.handle_double_quote(),
                 b'\'' => self.handle_single_quote(),
                 b'#' => self.handle_hash(),
-                b'.' => self.handle_dot(),
-                b':' => self.handle_colon(),
-                b'>' => {
-                    self.pos = self.pos.saturating_add(1);
-                    self.prev_ident = None;
-                    self.prev_was_qself = true;
-                }
-                b if is_ident_start(b) => self.handle_ident_or_literal(),
-                _ => {
-                    self.pos = self.pos.saturating_add(1);
-                    self.clear_prev();
-                }
+                _ => self.pos = self.pos.saturating_add(1),
             }
         }
         self.counts
     }
 
-    const fn clear_prev(&mut self) {
-        self.prev_ident = None;
-        self.prev_was_qself = false;
+    const fn reset_floor(&mut self, pos: usize) {
+        self.token_floor = pos;
+        self.last_comment_end = pos;
+        self.code_end_before_comment = pos;
+        self.turbofish_end = pos;
+        self.turbofish_prev = PrevToken::None;
+    }
+
+    fn note_comment_start(&mut self, comment_start: usize) {
+        let floor = self.token_floor.max(self.last_comment_end);
+        let code_end = trim_end_ascii_ws(self.bytes, floor, comment_start);
+        if code_end != self.last_comment_end || self.last_comment_end <= self.token_floor {
+            self.code_end_before_comment = code_end;
+        }
+    }
+
+    fn effective_code_end(&self, before_pos: usize) -> usize {
+        let floor = self.token_floor.max(self.last_comment_end);
+        let end = trim_end_ascii_ws(self.bytes, floor, before_pos);
+        if end == self.last_comment_end && self.last_comment_end > self.token_floor {
+            self.code_end_before_comment
+        } else {
+            end
+        }
+    }
+
+    fn prev_token_before(&self, before_pos: usize) -> PrevToken<'a> {
+        let end = self.effective_code_end(before_pos);
+        if end <= self.token_floor {
+            return PrevToken::None;
+        }
+        if end == self.turbofish_end && self.turbofish_end > self.token_floor {
+            return self.turbofish_prev;
+        }
+        let Some(&last) = self.bytes.get(end.saturating_sub(1)) else {
+            return PrevToken::None;
+        };
+        if last == b'>' {
+            return PrevToken::QSelf;
+        }
+        if !is_ident_continue(last) {
+            return PrevToken::None;
+        }
+        let mut start = end.saturating_sub(1);
+        while start > self.token_floor
+            && self
+                .bytes
+                .get(start.saturating_sub(1))
+                .is_some_and(|&b| is_ident_continue(b))
+        {
+            start = start.saturating_sub(1);
+        }
+        // Raw identifier `r#ident` (must not be preceded by an ident-continue letter/underscore).
+        if start >= self.token_floor.saturating_add(2)
+            && self.bytes.get(start.saturating_sub(2)..start) == Some(b"r#")
+            && self.bytes.get(start).is_some_and(|&b| is_ident_start(b))
+        {
+            let before_r = start.saturating_sub(2);
+            let raw_boundary = before_r == self.token_floor
+                || self
+                    .bytes
+                    .get(before_r.saturating_sub(1))
+                    .is_none_or(|&b| !is_ident_continue(b) || b.is_ascii_digit());
+            if raw_boundary {
+                return PrevToken::Ident(self.bytes.get(before_r..end).unwrap_or_default());
+            }
+        }
+        // Strip any leading ASCII digits (matches forward scanning where digits clear prev_ident
+        // and any trailing ident suffix such as `0usize` starts a fresh identifier).
+        while start < end && self.bytes.get(start).is_some_and(u8::is_ascii_digit) {
+            start = start.saturating_add(1);
+        }
+        if start < end && self.bytes.get(start).is_some_and(|&b| is_ident_start(b)) {
+            PrevToken::Ident(self.bytes.get(start..end).unwrap_or_default())
+        } else {
+            PrevToken::None
+        }
     }
 
     fn handle_slash(&mut self) {
         match self.bytes.get(self.pos.saturating_add(1)) {
-            Some(b'/') => self.pos = skip_line_comment(self.bytes, self.pos),
-            Some(b'*') => self.pos = skip_block_comment(self.bytes, self.pos),
+            Some(b'/') => {
+                self.note_comment_start(self.pos);
+                let end = skip_line_comment(self.bytes, self.pos);
+                self.pos = end;
+                self.last_comment_end = end;
+            }
+            Some(b'*') => {
+                self.note_comment_start(self.pos);
+                let end = skip_block_comment(self.bytes, self.pos);
+                self.pos = end;
+                self.last_comment_end = end;
+            }
             _ => {
                 self.pos = self.pos.saturating_add(1);
-                self.clear_prev();
             }
         }
+    }
+
+    fn handle_double_quote(&mut self) {
+        let end = raw_string_hashes_before_quote(self.bytes, self.pos, self.token_floor)
+            .map_or_else(
+                || skip_quoted_string(self.bytes, self.pos),
+                |hashes| skip_raw_string_body(self.bytes, self.pos.saturating_add(1), hashes),
+            );
+        self.pos = end;
+        self.reset_floor(end);
     }
 
     fn handle_single_quote(&mut self) {
@@ -324,18 +630,27 @@ impl<'a> RustAllocScanner<'a> {
                 self.pos = self.pos.saturating_add(1);
             }
         }
-        self.clear_prev();
+        self.reset_floor(self.pos);
     }
 
     fn handle_hash(&mut self) {
         let after_hash = self.pos.saturating_add(1);
+        // Fast path for raw strings (`r#"..."#`), raw identifiers (`r#type`), and `##`.
+        if !matches!(
+            self.bytes.get(after_hash),
+            Some(b'[' | b'!' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/')
+        ) {
+            self.pos = after_hash;
+            return;
+        }
         let next = skip_ws_and_comments(self.bytes, after_hash);
         if self.bytes.get(next) == Some(&b'!') {
             let after_bang = skip_ws_and_comments(self.bytes, next.saturating_add(1));
             if self.bytes.get(after_bang) == Some(&b'[') {
                 // Inner attribute `#![...]`: skip balanced brackets.
-                self.pos = skip_balanced_group(self.bytes, after_bang, b'[', b']');
-                self.clear_prev();
+                let end = skip_balanced_group(self.bytes, after_bang, b'[', b']');
+                self.pos = end;
+                self.reset_floor(end);
                 return;
             }
         } else if self.bytes.get(next) == Some(&b'[') {
@@ -343,15 +658,16 @@ impl<'a> RustAllocScanner<'a> {
             let inner_start = next.saturating_add(1);
             let inner_end = attr_end.saturating_sub(1).max(inner_start);
             let inner = self.bytes.get(inner_start..inner_end).unwrap_or_default();
-            self.pos = attr_end;
-            self.clear_prev();
-            if is_test_attr(inner) {
-                self.pos = skip_attributed_construct(self.bytes, self.pos);
-            }
+            let end = if is_test_attr(inner) {
+                skip_attributed_construct(self.bytes, attr_end)
+            } else {
+                attr_end
+            };
+            self.pos = end;
+            self.reset_floor(end);
             return;
         }
         self.pos = after_hash;
-        self.clear_prev();
     }
 
     fn handle_dot(&mut self) {
@@ -361,7 +677,7 @@ impl<'a> RustAllocScanner<'a> {
             if self.bytes.get(self.pos) == Some(&b'=') {
                 self.pos = self.pos.saturating_add(1);
             }
-            self.clear_prev();
+            self.reset_floor(self.pos);
             return;
         }
         let ident_start = skip_ws_and_comments(self.bytes, self.pos.saturating_add(1));
@@ -370,71 +686,60 @@ impl<'a> RustAllocScanner<'a> {
                 record_method_bytes(&mut self.counts, ident);
             }
             self.pos = after_ident;
-            self.prev_ident = Some(ident);
-            self.prev_was_qself = false;
         } else {
             self.pos = self.pos.saturating_add(1);
-            self.clear_prev();
+            self.reset_floor(self.pos);
         }
     }
 
     fn handle_colon(&mut self) {
         if self.bytes.get(self.pos.saturating_add(1)) != Some(&b':') {
             self.pos = self.pos.saturating_add(1);
-            self.clear_prev();
             return;
         }
-        let after_colons = skip_ws_and_comments(self.bytes, self.pos.saturating_add(2));
-        // Turbofish segment `Ident::<T>::...`: preserve `prev_ident` (e.g. `Arc::<str>::clone`).
+        let colon_pos = self.pos;
+        let after_colons = skip_ws_and_comments(self.bytes, colon_pos.saturating_add(2));
+        // Turbofish segment `Ident::<T>::...`: preserve preceding token (e.g. `Arc::<str>::clone`).
         if self.bytes.get(after_colons) == Some(&b'<') {
+            let prev = self.prev_token_before(colon_pos);
             if let Some(after_angle) = skip_angle_generics(self.bytes, after_colons) {
                 self.pos = after_angle;
+                self.turbofish_end = after_angle;
+                self.turbofish_prev = prev;
                 return;
             }
             self.pos = after_colons.saturating_add(1);
-            self.clear_prev();
+            self.reset_floor(self.pos);
             return;
         }
         if let Some((ident, after_ident)) = read_ident(self.bytes, after_colons) {
-            let has_prefix = self.prev_ident.is_some() || self.prev_was_qself;
-            if has_prefix
-                && is_tracked_method(ident)
-                && has_call_parens_after(self.bytes, after_ident)
-            {
-                let is_refcount_clone = ident == b"clone"
-                    && !self.prev_was_qself
-                    && self.prev_ident.is_some_and(is_zero_cost_refcount_bytes);
-                if !is_refcount_clone {
-                    record_method_bytes(&mut self.counts, ident);
+            if is_tracked_method(ident) && has_call_parens_after(self.bytes, after_ident) {
+                let prev = self.prev_token_before(colon_pos);
+                if prev != PrevToken::None {
+                    let is_refcount_clone = ident == b"clone"
+                        && matches!(prev, PrevToken::Ident(p) if is_zero_cost_refcount_bytes(p));
+                    if !is_refcount_clone {
+                        record_method_bytes(&mut self.counts, ident);
+                    }
                 }
             }
             self.pos = after_ident;
-            self.prev_ident = Some(ident);
-            self.prev_was_qself = false;
         } else {
-            self.pos = self.pos.saturating_add(2);
-            self.clear_prev();
+            self.pos = colon_pos.saturating_add(2);
+            self.reset_floor(self.pos);
         }
     }
+}
 
-    fn handle_ident_or_literal(&mut self) {
-        let Some(&first) = self.bytes.get(self.pos) else {
-            return;
-        };
-        if let Some(end) = try_skip_prefixed_literal(self.bytes, self.pos, first) {
-            self.pos = end;
-            self.clear_prev();
-            return;
-        }
-        if let Some((ident, after_ident)) = read_ident(self.bytes, self.pos) {
-            self.pos = after_ident;
-            self.prev_ident = Some(ident);
-            self.prev_was_qself = false;
-        } else {
-            self.pos = self.pos.saturating_add(1);
-            self.clear_prev();
-        }
+fn trim_end_ascii_ws(bytes: &[u8], floor: usize, mut pos: usize) -> usize {
+    while pos > floor
+        && bytes
+            .get(pos.saturating_sub(1))
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+    {
+        pos = pos.saturating_sub(1);
     }
+    pos
 }
 
 const fn is_ident_start(b: u8) -> bool {
@@ -516,7 +821,7 @@ fn skip_line_comment(bytes: &[u8], pos: usize) -> usize {
     let start = pos.saturating_add(2);
     bytes
         .get(start..)
-        .and_then(|tail| tail.iter().position(|&b| b == b'\n'))
+        .and_then(|tail| find_byte_simd(tail, b'\n'))
         .map_or(bytes.len(), |rel| {
             start.saturating_add(rel).saturating_add(1)
         })
@@ -526,6 +831,13 @@ fn skip_block_comment(bytes: &[u8], pos: usize) -> usize {
     let mut idx = pos.saturating_add(2);
     let mut depth = 1usize;
     while depth > 0 {
+        let Some(tail) = bytes.get(idx..) else {
+            break;
+        };
+        let Some(rel) = find_two_bytes_simd(tail, b'/', b'*') else {
+            return bytes.len();
+        };
+        idx = idx.saturating_add(rel);
         match (bytes.get(idx), bytes.get(idx.saturating_add(1))) {
             (Some(b'/'), Some(b'*')) => {
                 depth = depth.saturating_add(1);
@@ -561,7 +873,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
 fn skip_quoted_string(bytes: &[u8], pos: usize) -> usize {
     let mut idx = pos.saturating_add(1);
     while let Some(tail) = bytes.get(idx..) {
-        let Some(rel) = tail.iter().position(|&b| b == b'"' || b == b'\\') else {
+        let Some(rel) = find_two_bytes_simd(tail, b'"', b'\\') else {
             return bytes.len();
         };
         let hit = idx.saturating_add(rel);
@@ -577,7 +889,7 @@ fn skip_quoted_string(bytes: &[u8], pos: usize) -> usize {
 /// Skips the body of a raw string starting right after its opening `"` with `hashes` closing `#`.
 fn skip_raw_string_body(bytes: &[u8], mut idx: usize, hashes: usize) -> usize {
     while let Some(tail) = bytes.get(idx..) {
-        let Some(rel) = tail.iter().position(|&b| b == b'"') else {
+        let Some(rel) = find_byte_simd(tail, b'"') else {
             return bytes.len();
         };
         idx = idx.saturating_add(rel).saturating_add(1);
@@ -612,34 +924,52 @@ fn try_skip_raw_string(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(skip_raw_string_body(bytes, idx.saturating_add(1), hashes))
 }
 
+/// True when `pos` sits immediately after a raw-identifier prefix `r#` within `bytes[floor..]`.
+fn preceded_by_raw_ident_prefix(bytes: &[u8], pos: usize, floor: usize) -> bool {
+    if pos < floor.saturating_add(2) || bytes.get(pos.saturating_sub(2)..pos) != Some(b"r#") {
+        return false;
+    }
+    let before_r = pos.saturating_sub(2);
+    before_r == floor
+        || bytes
+            .get(before_r.saturating_sub(1))
+            .is_none_or(|&b| !is_ident_continue(b))
+}
+
 /// Returns `Some(hash_count)` if the `"` at `quote_pos` opens a raw string (`r#*"`, `br#*"`, or
 /// `cr#*"`), allowing callers to scan directly to `"` without stopping on every `r`/`b`/`c`.
-fn raw_string_hashes_before_quote(bytes: &[u8], quote_pos: usize) -> Option<usize> {
+fn raw_string_hashes_before_quote(bytes: &[u8], quote_pos: usize, floor: usize) -> Option<usize> {
     let mut back = quote_pos;
     let mut hashes = 0usize;
-    while let Some(prev) = back.checked_sub(1) {
-        if bytes.get(prev) == Some(&b'#') {
-            hashes = hashes.saturating_add(1);
-            back = prev;
-        } else {
-            break;
-        }
+    while back > floor && bytes.get(back.saturating_sub(1)) == Some(&b'#') {
+        hashes = hashes.saturating_add(1);
+        back = back.saturating_sub(1);
     }
-    let r_pos = back.checked_sub(1)?;
+    if back <= floor {
+        return None;
+    }
+    let r_pos = back.saturating_sub(1);
     if bytes.get(r_pos) != Some(&b'r') {
         return None;
     }
-    match r_pos.checked_sub(1).and_then(|p| bytes.get(p)) {
+    if r_pos == floor {
+        return Some(hashes);
+    }
+    match bytes.get(r_pos.saturating_sub(1)) {
         None => Some(hashes),
-        Some(&b) if !is_ident_continue(b) => Some(hashes),
         Some(b'b' | b'c') => {
-            let before_prefix = r_pos
-                .saturating_sub(1)
-                .checked_sub(1)
-                .and_then(|p| bytes.get(p));
-            before_prefix
-                .is_none_or(|&b| !is_ident_continue(b))
-                .then_some(hashes)
+            let prefix_pos = r_pos.saturating_sub(1);
+            if preceded_by_raw_ident_prefix(bytes, prefix_pos, floor) {
+                return None;
+            }
+            let valid_before = prefix_pos == floor
+                || bytes
+                    .get(prefix_pos.saturating_sub(1))
+                    .is_none_or(|&b| !is_ident_continue(b));
+            valid_before.then_some(hashes)
+        }
+        Some(&b) if !is_ident_continue(b) => {
+            (!preceded_by_raw_ident_prefix(bytes, r_pos, floor)).then_some(hashes)
         }
         Some(_) => None,
     }
@@ -739,20 +1069,105 @@ fn has_call_parens_after(bytes: &[u8], after_ident: usize) -> bool {
     bytes.get(pos) == Some(&b'(')
 }
 
+/// Advances past balanced chunks free of `/`, `"`, `'` using 2×-unrolled `u64` SWAR (`16`
+/// bytes/iter) with branchless `popcnt` depth updates, returning the offset of the next lexical
+/// escape or closing delimiter that requires scalar handling.
+fn find_balanced_stop_swar(
+    tail: &[u8],
+    open: u8,
+    close: u8,
+    s_open: u64,
+    s_close: u64,
+    depth: &mut usize,
+) -> Option<usize> {
+    let (chunks16, rem16) = tail.as_chunks::<16>();
+    for (c_idx, chunk) in chunks16.iter().enumerate() {
+        let (w0, w1) = split_u64_pair(chunk);
+        let lex0 = swar_eq_mask(w0, SWAR_SLASH)
+            | swar_eq_mask(w0, SWAR_QUOTE)
+            | swar_eq_mask(w0, SWAR_SQUOTE);
+        let lex1 = swar_eq_mask(w1, SWAR_SLASH)
+            | swar_eq_mask(w1, SWAR_QUOTE)
+            | swar_eq_mask(w1, SWAR_SQUOTE);
+        let o0 = swar_eq_mask(w0, s_open);
+        let c0 = swar_eq_mask(w0, s_close);
+        let o1 = swar_eq_mask(w1, s_open);
+        let c1 = swar_eq_mask(w1, s_close);
+        if (lex0 | lex1) == 0 {
+            if (o0 | c0 | o1 | c1) == 0 {
+                continue;
+            }
+            let closes0 = usize::try_from(c0.count_ones()).unwrap_or(0);
+            let closes1 = usize::try_from(c1.count_ones()).unwrap_or(0);
+            let total_closes = closes0.saturating_add(closes1);
+            if *depth > total_closes {
+                let opens = usize::try_from(o0.count_ones())
+                    .unwrap_or(0)
+                    .saturating_add(usize::try_from(o1.count_ones()).unwrap_or(0));
+                *depth = depth.saturating_add(opens).saturating_sub(total_closes);
+                continue;
+            }
+            if *depth > closes0 {
+                let opens0 = usize::try_from(o0.count_ones()).unwrap_or(0);
+                *depth = depth.saturating_add(opens0).saturating_sub(closes0);
+                return Some(
+                    c_idx
+                        .saturating_mul(16)
+                        .saturating_add(8)
+                        .saturating_add(first_swar_lane(o1 | c1)),
+                );
+            }
+        }
+        let m0 = lex0 | o0 | c0;
+        let base = c_idx.saturating_mul(16);
+        return Some(if m0 != 0 {
+            base.saturating_add(first_swar_lane(m0))
+        } else {
+            base.saturating_add(8)
+                .saturating_add(first_swar_lane(lex1 | o1 | c1))
+        });
+    }
+    let mut base = chunks16.len().saturating_mul(16);
+    let (chunks8, rem) = rem16.as_chunks::<8>();
+    if let Some(chunk) = chunks8.first() {
+        let word = u64::from_le_bytes(*chunk);
+        let m_lex = swar_eq_mask(word, SWAR_SLASH)
+            | swar_eq_mask(word, SWAR_QUOTE)
+            | swar_eq_mask(word, SWAR_SQUOTE);
+        let m_open = swar_eq_mask(word, s_open);
+        let m_close = swar_eq_mask(word, s_close);
+        let closes = usize::try_from(m_close.count_ones()).unwrap_or(0);
+        if m_lex == 0 && *depth > closes {
+            let opens = usize::try_from(m_open.count_ones()).unwrap_or(0);
+            *depth = depth.saturating_add(opens).saturating_sub(closes);
+        } else {
+            let mask = m_lex | m_open | m_close;
+            if mask != 0 {
+                return Some(base.saturating_add(first_swar_lane(mask)));
+            }
+        }
+        base = base.saturating_add(8);
+    }
+    rem.iter()
+        .position(|&b| b == open || b == close || matches!(b, b'/' | b'"' | b'\''))
+        .map(|rel| base.saturating_add(rel))
+}
+
 /// Skips a balanced delimited group (`(...)`, `[...]`, or `{...}`) starting at `open` byte `pos`.
 fn skip_balanced_group(bytes: &[u8], pos: usize, open: u8, close: u8) -> usize {
     if bytes.get(pos) != Some(&open) {
         return pos;
     }
-    let mut idx = pos.saturating_add(1);
+    let s_open = swar_splat(open);
+    let s_close = swar_splat(close);
+    let floor = pos.saturating_add(1);
+    let mut idx = floor;
     let mut depth = 1usize;
     while depth > 0 {
         let Some(tail) = bytes.get(idx..) else {
             break;
         };
-        let Some(rel) = tail
-            .iter()
-            .position(|&b| b == open || b == close || matches!(b, b'/' | b'"' | b'\''))
+        let Some(rel) = find_balanced_stop_swar(tail, open, close, s_open, s_close, &mut depth)
         else {
             return bytes.len();
         };
@@ -769,7 +1184,7 @@ fn skip_balanced_group(bytes: &[u8], pos: usize, open: u8, close: u8) -> usize {
             }
             b'/' => idx = idx.saturating_add(1),
             b'"' => {
-                idx = raw_string_hashes_before_quote(bytes, idx).map_or_else(
+                idx = raw_string_hashes_before_quote(bytes, idx, floor).map_or_else(
                     || skip_quoted_string(bytes, idx),
                     |hashes| skip_raw_string_body(bytes, idx.saturating_add(1), hashes),
                 );
@@ -1253,12 +1668,113 @@ pub(crate) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
     Ok(report)
 }
 
-/// One source file scheduled for parallel scanning.
-struct SourceJob {
+/// Collects `.rs` source files under `dir` using `DirEntry::file_type` (`d_type`, avoiding
+/// per-file `lstat` syscalls while strictly refusing symlinks).
+fn collect_rs_files_dtype(
     crate_idx: usize,
-    order_idx: usize,
-    size: u64,
-    path: PathBuf,
+    dir: &Path,
+    dir_stack: &mut Vec<PathBuf>,
+    out: &mut Vec<(usize, PathBuf)>,
+) -> Result<(), String> {
+    dir_stack.clear();
+    dir_stack.push(dir.to_path_buf());
+    while let Some(cur) = dir_stack.pop() {
+        let entries =
+            fs::read_dir(&cur).map_err(|e| format!("failed reading {}: {e}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("metadata error at {}: {e}", path.display()))?;
+            if ft.is_symlink() {
+                return Err(format!(
+                    "symlink forbidden in source tree: {}",
+                    path.display()
+                ));
+            }
+            if ft.is_dir() {
+                dir_stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push((crate_idx, path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collects `.rs` source files across all crate `src/` directories in parallel using lock-free
+/// `AtomicUsize` dispatch and `DirEntry::file_type` (`d_type`, avoiding per-file `lstat` syscalls
+/// while strictly refusing symlinks).
+fn collect_all_rs_files_parallel(src_dirs: &[PathBuf]) -> Result<Vec<(usize, PathBuf)>, String> {
+    type WalkOutcome = Result<Vec<(usize, PathBuf)>, (usize, String)>;
+
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(src_dirs.len());
+
+    if workers <= 1 {
+        let mut jobs = Vec::with_capacity(512);
+        let mut dir_stack = Vec::with_capacity(16);
+        for (crate_idx, src_dir) in src_dirs.iter().enumerate() {
+            collect_rs_files_dtype(crate_idx, src_dir, &mut dir_stack, &mut jobs)?;
+        }
+        return Ok(jobs);
+    }
+
+    let next_crate = AtomicUsize::new(0);
+    let run_walker = || -> WalkOutcome {
+        let mut local = Vec::with_capacity(64);
+        let mut dir_stack = Vec::with_capacity(16);
+        loop {
+            let crate_idx = next_crate.fetch_add(1, Ordering::Relaxed);
+            let Some(src_dir) = src_dirs.get(crate_idx) else {
+                break;
+            };
+            collect_rs_files_dtype(crate_idx, src_dir, &mut dir_stack, &mut local)
+                .map_err(|err| (crate_idx, err))?;
+        }
+        Ok(local)
+    };
+
+    let parts: Vec<WalkOutcome> = thread::scope(|scope| {
+        let helpers = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            if let Ok(handle) = thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, run_walker)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len().saturating_add(1));
+        out.push(run_walker());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err((usize::MAX, String::from("alloc-budget walker panicked")))
+            }));
+        }
+        out
+    });
+
+    let mut first_error: Option<(usize, String)> = None;
+    let mut jobs = Vec::with_capacity(512);
+    for part in parts {
+        match part {
+            Ok(mut local) => jobs.append(&mut local),
+            Err(err) => {
+                if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = first_error {
+        return Err(err);
+    }
+    Ok(jobs)
 }
 
 /// Non-test allocation counts of every crate under `crates/` and `bins/` that has a `src/`.
@@ -1296,24 +1812,20 @@ fn count_workspace(workspace_root: &Path) -> Result<BTreeMap<String, AllocCounts
         }
     }
 
-    let crate_names: Vec<String> = crate_dirs.keys().cloned().collect();
-    let mut jobs: Vec<SourceJob> = Vec::new();
-    for (crate_idx, src_dir) in crate_dirs.values().enumerate() {
-        let mut rs_files = Vec::new();
-        collect_rs_files(src_dir, &mut rs_files)?;
-        rs_files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (path, size) in rs_files {
-            let order_idx = jobs.len();
-            jobs.push(SourceJob {
-                crate_idx,
-                order_idx,
-                size,
-                path,
-            });
-        }
+    if crate_dirs.is_empty() {
+        return Ok(BTreeMap::new());
     }
 
-    let crate_totals = scan_jobs_parallel(crate_names.len(), jobs)?;
+    let crate_count = crate_dirs.len();
+    let mut crate_names = Vec::with_capacity(crate_count);
+    let mut src_dirs = Vec::with_capacity(crate_count);
+    for (name, src_dir) in crate_dirs {
+        crate_names.push(name);
+        src_dirs.push(src_dir);
+    }
+
+    let jobs = collect_all_rs_files_parallel(&src_dirs)?;
+    let crate_totals = scan_jobs_lock_free(crate_count, &jobs)?;
     let mut per_crate = BTreeMap::new();
     for (name, counts) in crate_names.into_iter().zip(crate_totals) {
         per_crate.insert(name, counts);
@@ -1321,12 +1833,15 @@ fn count_workspace(workspace_root: &Path) -> Result<BTreeMap<String, AllocCounts
     Ok(per_crate)
 }
 
-/// Scans `jobs` across a bounded `std::thread::scope` pool (LPT-balanced by file size) with a
-/// reusable per-worker read buffer, returning deterministic per-crate totals.
-fn scan_jobs_parallel(
+/// Scans `jobs` across a bounded lock-free `AtomicUsize` work-stealing pool with graceful
+/// sequential fallback if spawning helper threads fails, reporting the earliest failing file
+/// deterministically.
+fn scan_jobs_lock_free(
     crate_count: usize,
-    mut jobs: Vec<SourceJob>,
+    jobs: &[(usize, PathBuf)],
 ) -> Result<Vec<AllocCounts>, String> {
+    type WorkerOutcome = Result<Vec<AllocCounts>, (usize, String)>;
+
     if jobs.is_empty() {
         return Ok(vec![AllocCounts::default(); crate_count]);
     }
@@ -1337,58 +1852,48 @@ fn scan_jobs_parallel(
 
     if workers <= 1 {
         let mut totals = vec![AllocCounts::default(); crate_count];
-        let mut buf = String::with_capacity(64 * 1024);
-        for job in &jobs {
-            read_file_into(&job.path, job.size, &mut buf)?;
-            let counts = scan_bytes(buf.as_bytes());
-            if let Some(slot) = totals.get_mut(job.crate_idx) {
+        let mut buf = vec![0u8; 64 * 1024];
+        for (crate_idx, path) in jobs {
+            let bytes = read_file_into_scratch(path, &mut buf)?;
+            let counts = scan_bytes(bytes);
+            if let Some(slot) = totals.get_mut(*crate_idx) {
                 slot.add_assign(counts);
             }
         }
         return Ok(totals);
     }
 
-    // Longest-Processing-Time (LPT) assignment keeps straggler large files balanced.
-    jobs.sort_by(|a, b| {
-        b.size
-            .cmp(&a.size)
-            .then_with(|| a.order_idx.cmp(&b.order_idx))
-    });
-    let mut buckets: Vec<Vec<SourceJob>> = (0..workers).map(|_| Vec::new()).collect();
-    let mut loads = vec![0u64; workers];
-    for job in jobs {
-        let target = loads
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &load)| load)
-            .map_or(0, |(idx, _)| idx);
-        if let Some(load) = loads.get_mut(target) {
-            *load = load.saturating_add(job.size.max(1));
+    let next_idx = AtomicUsize::new(0);
+    let run_worker = || -> WorkerOutcome {
+        let mut local = vec![AllocCounts::default(); crate_count];
+        let mut buf = vec![0u8; 512 * 1024];
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some((crate_idx, path)) = jobs.get(idx) else {
+                break;
+            };
+            let bytes = read_file_into_scratch(path, &mut buf).map_err(|err| (idx, err))?;
+            let counts = scan_bytes(bytes);
+            if let Some(slot) = local.get_mut(*crate_idx) {
+                slot.add_assign(counts);
+            }
         }
-        if let Some(bucket) = buckets.get_mut(target) {
-            bucket.push(job);
-        }
-    }
+        Ok(local)
+    };
 
-    let worker_results: Vec<Result<Vec<AllocCounts>, (usize, String)>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
-            handles.push(scope.spawn(move || {
-                let mut local = vec![AllocCounts::default(); crate_count];
-                let mut buf = String::with_capacity(64 * 1024);
-                for job in &bucket {
-                    if let Err(err) = read_file_into(&job.path, job.size, &mut buf) {
-                        return Err((job.order_idx, err));
-                    }
-                    let counts = scan_bytes(buf.as_bytes());
-                    if let Some(slot) = local.get_mut(job.crate_idx) {
-                        slot.add_assign(counts);
-                    }
-                }
-                Ok(local)
-            }));
+    let worker_results: Vec<WorkerOutcome> = thread::scope(|scope| {
+        let helpers = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            if let Ok(handle) = thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, run_worker)
+            {
+                handles.push(handle);
+            }
         }
-        let mut results = Vec::with_capacity(handles.len());
+        let mut results = Vec::with_capacity(handles.len().saturating_add(1));
+        results.push(run_worker());
         for handle in handles {
             results.push(handle.join().unwrap_or_else(|_| {
                 Err((usize::MAX, String::from("alloc-budget worker panicked")))
@@ -1419,17 +1924,45 @@ fn scan_jobs_parallel(
     Ok(totals)
 }
 
-fn read_file_into(path: &Path, size_hint: u64, buf: &mut String) -> Result<(), String> {
-    buf.clear();
-    let reserve = usize::try_from(size_hint).unwrap_or(0);
-    if buf.capacity() < reserve {
-        buf.reserve(reserve.saturating_sub(buf.len()));
-    }
+/// Reads a source file directly into a reusable pre-initialized byte buffer via `File::read`
+/// (eliminating the `statx` + `lseek` syscalls that `File::read_to_end` / `read_to_string` issue
+/// on every file), growing to exact file length only on the rare files exceeding buffer size, and
+/// validating UTF-8 identically to `read_to_string`.
+fn read_file_into_scratch<'a>(path: &Path, buf: &'a mut Vec<u8>) -> Result<&'a [u8], String> {
     let mut file =
         File::open(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    file.read_to_string(buf)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    Ok(())
+    let mut len = 0usize;
+    let mut checked_meta = false;
+    loop {
+        if len == buf.len() {
+            let target = if checked_meta {
+                len.saturating_add(64 * 1024)
+            } else {
+                checked_meta = true;
+                file.metadata()
+                    .ok()
+                    .and_then(|m| usize::try_from(m.len()).ok())
+                    .map(|sz| sz.saturating_add(1))
+                    .filter(|&sz| sz > len)
+                    .unwrap_or_else(|| len.saturating_add(64 * 1024))
+            };
+            buf.resize(target, 0);
+        }
+        let Some(slot) = buf.get_mut(len..) else {
+            break;
+        };
+        match file.read(slot) {
+            Ok(0) => break,
+            Ok(n) => len = len.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("failed reading {}: {e}", path.display())),
+        }
+    }
+    let bytes = buf.get(..len).unwrap_or_default();
+    if let Err(e) = std::str::from_utf8(bytes) {
+        return Err(format!("failed reading {}: {e}", path.display()));
+    }
+    Ok(bytes)
 }
 
 fn format_report(
@@ -1497,29 +2030,6 @@ fn format_report(
         total.all_total()
     );
     (total, report)
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("metadata error at {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "symlink forbidden in source tree: {}",
-                path.display()
-            ));
-        }
-        if meta.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push((path, meta.len()));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1931,5 +2441,96 @@ mod tests {
                 to_string: 2, // 7u8.to_string() in format!, production_when_feature_enabled
             }
         );
+    }
+
+    #[test]
+    fn swar_scanner_handles_comment_and_turbofish_backward_lookup_and_raw_idents() {
+        let src = r##"
+            pub fn adversarial(a: &std::sync::Arc<str>, s: &str) {
+                // Exempt across single and chained comments, and chained turbofish:
+                let _e1 = Arc // line comment
+                    ::clone(a);
+                let _e2 = Arc /* c1 */ /* c2 */ ::clone(a);
+                let _e3 = Arc::<str> /* c */ ::clone(a);
+                let _e4 = Arc::<str>::<()>::clone(a);
+                let _e5 = std::sync::Rc // line 1
+                    // line 2
+                    ::clone(a);
+
+                // Non-exempt: raw ident r#Arc, qself, non-refcount turbofish, leading ::, digits:
+                let _c1 = r#Arc::clone(a);
+                let _c2 = <Arc<str> as Clone> /* c */ ::clone(a);
+                let _c3 = Foo::<Bar>::clone(a);
+                let _c4 = 0usize::to_string(&1);
+
+                // Floor barriers must block backward lookup (no prefix -> not counted):
+                let _n1 = "Arc" /* c */ ::clone(a);
+                let _n2 = r#"Arc"#::clone(a);
+                let _n3 = 'a::clone(a);
+                let _n4 = ::clone(a);
+                let _n5 = 123::clone(a);
+
+                // Raw ident `r#r` directly before normal string must NOT be misparsed as raw string `r"..."`:
+                let _raw_ident_before_str = (r#r, r#r"\".clone()\"");
+                let _after_str = s.to_owned();
+
+                // 8-byte & 16-byte boundary stress for `::` and `.`:
+                let _b0 = "0123456"; let _b1 = s.clone();
+                let _b2 = "01234567"; let _b3 = Clone::clone(s);
+            }
+
+            #[cfg(test)]
+            mod big_nested_test_block {
+                fn nested_braces() {
+                    {{{{{{{{ let _ignored = "x".clone().to_owned().to_string(); }}}}}}}}
+                    let _s = "}}}}}}}}";
+                    // }}}}
+                    /* }}}} /* }}}} */ }}}} */
+                    let _r = r#"}}}}"#;
+                }
+            }
+
+            pub fn after_cfg_test(s: &str) -> String {
+                s.to_string()
+            }
+        "##;
+        let counts = scan_source(Path::new("adversarial.rs"), src);
+        assert_eq!(
+            counts,
+            AllocCounts {
+                files: 1,
+                clone: 5, // r#Arc::clone, qself, Foo::<Bar>::clone, s.clone(), Clone::clone(s)
+                cloned: 0,
+                clone_from: 0,
+                to_owned: 1,  // s.to_owned()
+                to_string: 2, // 0usize::to_string, after_cfg_test
+            }
+        );
+    }
+
+    #[test]
+    fn parallel_walk_rejects_invalid_utf8_and_symlinks() {
+        let scratch = Scratch::new("alloc-budget-errors");
+        scratch.write("crates/hpm-bad/src/bad.rs", &[0xff, 0xfe, 0xfd]);
+        let err = super::count_workspace(scratch.root()).expect_err("invalid UTF-8 must fail");
+        assert!(err.contains("failed reading"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let sym_scratch = Scratch::new("alloc-budget-symlink");
+            sym_scratch.write("crates/hpm-sym/src/real.rs", "pub fn ok() {}\n");
+            let link = sym_scratch.root().join("crates/hpm-sym/src/link.rs");
+            std::os::unix::fs::symlink(
+                sym_scratch.root().join("crates/hpm-sym/src/real.rs"),
+                &link,
+            )
+            .expect("create symlink");
+            let sym_err =
+                super::count_workspace(sym_scratch.root()).expect_err("symlink must be rejected");
+            assert!(
+                sym_err.contains("symlink forbidden in source tree"),
+                "{sym_err}"
+            );
+        }
     }
 }

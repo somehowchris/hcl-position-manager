@@ -4,11 +4,12 @@
 //! materialization, bridge and protocol indexing, single-transaction `redb` undo WAL commits
 //! (`FinishedHeight` barrier), and crash-atomic snapshot + dual-lane `HPMX` publication.
 
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Bytes};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     BlockStateDeltaHeader, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader,
@@ -643,7 +644,7 @@ impl ExExIndexerEngine {
                 Vec::with_capacity(transitions.len().saturating_sub(cursor));
             let mut watch_set_undo: Vec<(WatchSetBucket, Address)> = Vec::new();
             let mut batch_discovered_events = Vec::new();
-            let mut batch_risk_signals = Vec::new();
+            let mut batch_risk_signals = UniqueRisks::default();
             let mut batch_warnings = Vec::new();
             let mut batch_ch3_traces: usize = 0;
             let mut batch_digest_hasher = blake3::Hasher::new();
@@ -746,7 +747,7 @@ impl ExExIndexerEngine {
                 batch_ch3_traces = batch_ch3_traces.saturating_add(extracted.ch3_traces.len());
                 batch_warnings.append(&mut extracted.warnings);
                 for sig in core::mem::take(&mut extracted.risk_signals) {
-                    push_unique_risk(&mut batch_risk_signals, sig);
+                    batch_risk_signals.push(sig);
                 }
 
                 for mutation in &extracted.ch2.proxy_slot_mutations {
@@ -758,7 +759,7 @@ impl ExExIndexerEngine {
 
                 batch_warnings.extend(discovery_outcome.warnings);
                 for sig in discovery_outcome.risk_signals {
-                    push_unique_risk(&mut batch_risk_signals, sig);
+                    batch_risk_signals.push(sig);
                 }
 
                 let next_pools = Arc::make_mut(&mut next_pools_arc);
@@ -870,12 +871,12 @@ impl ExExIndexerEngine {
 
                 let bridge_outcome = self.bridges.process_block(frame, diff, &extracted);
                 for sig in bridge_outcome.risk_signals {
-                    push_unique_risk(&mut batch_risk_signals, sig);
+                    batch_risk_signals.push(sig);
                 }
 
                 let protocol_outcome = self.protocols.process_block(frame, diff, &extracted);
                 for sig in protocol_outcome.risk_signals {
-                    push_unique_risk(&mut batch_risk_signals, sig);
+                    batch_risk_signals.push(sig);
                 }
 
                 let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
@@ -1083,7 +1084,7 @@ impl ExExIndexerEngine {
                     &self.publisher,
                     self.chain,
                     staged,
-                    &batch_risk_signals,
+                    &batch_risk_signals.ordered,
                     &batch_discovered_events,
                     staged_blocks.iter_mut().map(|blk| {
                         (
@@ -1130,7 +1131,7 @@ impl ExExIndexerEngine {
                     checkpoint: copy_checkpoint(&self.checkpoint),
                     published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
                     discovered_entities: batch_discovered_events,
-                    risk_signals: batch_risk_signals,
+                    risk_signals: batch_risk_signals.ordered,
                     warnings: batch_warnings,
                     reorged_entity_keys: Vec::new(),
                     ch3_traces_executed: batch_ch3_traces,
@@ -1390,9 +1391,9 @@ impl ExExIndexerEngine {
         let ch3_traces_executed = extracted.ch3_traces.len();
         let mut warnings = core::mem::take(&mut extracted.warnings);
 
-        let mut risk_signals = Vec::new();
+        let mut risk_signals = UniqueRisks::default();
         for sig in core::mem::take(&mut extracted.risk_signals) {
-            push_unique_risk(&mut risk_signals, sig);
+            risk_signals.push(sig);
         }
 
         // Immediately invalidate Tier-A cached bindings on any Channel-2 E3032 proxy/beacon write.
@@ -1409,7 +1410,7 @@ impl ExExIndexerEngine {
                 .process_block(frame, diff, &extracted, self.state_reader.as_ref())?;
         warnings.extend(discovery_outcome.warnings);
         for sig in discovery_outcome.risk_signals {
-            push_unique_risk(&mut risk_signals, sig);
+            risk_signals.push(sig);
         }
 
         // 3. Hybrid Tier-A / Tier-B PoolSnapshot v8 Materialization using lock-free double
@@ -1613,12 +1614,12 @@ impl ExExIndexerEngine {
         // 4. Bridge & Extended Protocol Indexing.
         let bridge_outcome = self.bridges.process_block(frame, diff, &extracted);
         for sig in bridge_outcome.risk_signals {
-            push_unique_risk(&mut risk_signals, sig);
+            risk_signals.push(sig);
         }
 
         let protocol_outcome = self.protocols.process_block(frame, diff, &extracted);
         for sig in protocol_outcome.risk_signals {
-            push_unique_risk(&mut risk_signals, sig);
+            risk_signals.push(sig);
         }
 
         // 5. Serialize aux_delta (required for E9204), compute fast O(delta) rolling BLAKE3 digest,
@@ -1746,6 +1747,7 @@ impl ExExIndexerEngine {
         };
         let force_durable = has_structural_amm_admission
             || risk_signals
+                .ordered
                 .iter()
                 .any(|sig| sig.severity == RiskSeverity::Critical);
         let commit_res = if force_durable {
@@ -1793,7 +1795,7 @@ impl ExExIndexerEngine {
             &self.publisher,
             self.chain,
             staged,
-            &risk_signals,
+            &risk_signals.ordered,
             &discovery_outcome.events,
             core::iter::once((
                 block_number,
@@ -1837,7 +1839,7 @@ impl ExExIndexerEngine {
                 checkpoint: copy_checkpoint(&self.checkpoint),
                 published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
                 discovered_entities: discovery_outcome.events,
-                risk_signals,
+                risk_signals: risk_signals.ordered,
                 warnings,
                 reorged_entity_keys: Vec::new(),
                 ch3_traces_executed,
@@ -2185,11 +2187,26 @@ fn activate_staged_with_ipc_events<'a>(
         aux_delta_rkyv,
     ) in deltas
     {
-        let block_delta_rkyv = rkyv::to_bytes::<RkyvError>(block_delta)
-            .map_err(|err| {
-                ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize block_delta: {err}"))
-            })?
-            .into_vec();
+        let capacity = size_of::<rkyv::Archived<ReversibleBlockDelta>>()
+            .saturating_add(
+                block_delta
+                    .uni_v2_deltas
+                    .len()
+                    .saturating_mul(size_of::<rkyv::Archived<hpm_pool_state::UniV2Delta>>()),
+            )
+            .saturating_add(
+                block_delta
+                    .clmm_deltas
+                    .len()
+                    .saturating_mul(size_of::<rkyv::Archived<hpm_pool_state::ClmmDelta>>()),
+            );
+        let block_delta_rkyv =
+            rkyv::api::high::to_bytes_in::<_, RkyvError>(block_delta, Vec::with_capacity(capacity))
+                .map_err(|err| {
+                    ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                        "serialize block_delta: {err}"
+                    ))
+                })?;
         touched_pool_ids.sort_unstable();
         touched_pool_ids.dedup();
         let mut delta_header = BlockStateDeltaHeader {
@@ -3352,9 +3369,44 @@ fn copy_published_header(header: &PublishedSnapshotHeader) -> PublishedSnapshotH
     }
 }
 
-fn push_unique_risk(out: &mut Vec<ProtocolRiskSignal>, signal: ProtocolRiskSignal) {
-    if !out.contains(&signal) {
-        out.push(signal);
+/// Preserve first-seen IPC order. For large batches, index the output positions
+/// without cloning signals or their selector lists. Hash collisions always go
+/// through the same full equality comparison as the short linear scan.
+#[derive(Default)]
+struct UniqueRisks {
+    ordered: Vec<ProtocolRiskSignal>,
+    index: HashTable<(u64, usize)>,
+    hasher: DefaultHashBuilder,
+}
+
+impl UniqueRisks {
+    fn push(&mut self, signal: ProtocolRiskSignal) {
+        const LINEAR_LIMIT: usize = 16;
+        if self.ordered.last() == Some(&signal) {
+            return;
+        }
+        if self.ordered.len() < LINEAR_LIMIT {
+            if !self.ordered.contains(&signal) {
+                self.ordered.push(signal);
+            }
+            return;
+        }
+        if self.index.is_empty() {
+            self.index = HashTable::with_capacity(LINEAR_LIMIT.saturating_add(1));
+            for (i, existing) in self.ordered.iter().enumerate() {
+                let hash = self.hasher.hash_one(existing);
+                self.index.insert_unique(hash, (hash, i), |entry| entry.0);
+            }
+        }
+        let hash = self.hasher.hash_one(&signal);
+        if let hashbrown::hash_table::Entry::Vacant(slot) = self.index.entry(
+            hash,
+            |&(_, i)| self.ordered.get(i) == Some(&signal),
+            |entry| entry.0,
+        ) {
+            slot.insert((hash, self.ordered.len()));
+            self.ordered.push(signal);
+        }
     }
 }
 
@@ -4014,6 +4066,92 @@ mod tests {
     const TOKEN1: Address = address!("3333333333333333333333333333333333333333");
     const ORACLE_ADDR: Address = address!("4444444444444444444444444444444444444444");
     const PROXY_ADDR: Address = address!("5555555555555555555555555555555555555555");
+
+    #[test]
+    fn risk_signals_match_first_seen_order_across_index_promotions_and_resizes() {
+        let mut seen = UniqueRisks::default();
+        let mut expected = Vec::new();
+        for id in (0u32..=1_024).flat_map(|i| [i, i, i / 2, 0]) {
+            let signal = ProtocolRiskSignal {
+                chain_id: 1,
+                block_number: 15,
+                block_hash: B256Bytes([15; 32]),
+                tx_hash: B256Bytes([1; 32]),
+                tx_index: 0,
+                severity: RiskSeverity::Critical,
+                kind: ProtocolRiskKind::DiamondFacetCut {
+                    diamond: AddressBytes::from(PROXY_ADDR),
+                    affected_selectors: vec![[1; 4], id.to_be_bytes()],
+                },
+            };
+            if !expected.contains(&signal) {
+                expected.push(signal.clone());
+            }
+            seen.push(signal);
+        }
+        assert_eq!(seen.ordered, expected);
+    }
+
+    #[test]
+    fn batch_publishes_distinct_alerts_in_order_and_keeps_later_block_repeats() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let initial = build_baseline_snapshot(chain, 100, B256::repeat_byte(100));
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 32;
+        let mut engine = ExExIndexerEngine::open(cfg, initial, None).expect("open");
+        let (_, mut rx) = engine.publisher().subscribe_events();
+        let mut transitions = Vec::new();
+        for n in [101u8, 102] {
+            let height = u64::from(n);
+            let frame = mk_frame(
+                chain,
+                height,
+                B256::repeat_byte(n.saturating_sub(1)),
+                B256::repeat_byte(n),
+                1_750_000_000u64.saturating_add(height),
+            );
+            let receipt_logs = (128u8..=191)
+                .chain([129, 144, 191, 128])
+                .enumerate()
+                .map(|(i, id)| CommittedReceiptLog {
+                    block_number: height,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(n),
+                    log_index: u32::try_from(i).expect("log index"),
+                    address: Address::repeat_byte(id),
+                    topics: smallvec::smallvec![crate::extract::paused_topic()],
+                    data: Bytes::from(vec![0; 32]),
+                })
+                .collect();
+            transitions.push(CommittedBlockTransition {
+                frame,
+                diff: Arc::new(BundleDiffView {
+                    first_block: height,
+                    receipt_logs,
+                    ..BundleDiffView::default()
+                }),
+            });
+        }
+        let step = engine
+            .process_committed_transitions(&transitions)
+            .expect("commit");
+        assert_eq!(step.risk_signals.len(), 128);
+        for (signal, (height, id)) in step.risk_signals.iter().zip(
+            [101u64, 102]
+                .into_iter()
+                .flat_map(|n| (128u8..=191).map(move |id| (n, id))),
+        ) {
+            assert_eq!(signal.block_number, height);
+            assert!(
+                matches!(signal.kind, ProtocolRiskKind::ProtocolPausedOrCapChanged {target, ..}
+                if target == AddressBytes::from(Address::repeat_byte(id)))
+            );
+            assert!(matches!(rx.try_recv(), Some(DualLaneItem::Priority(event))
+                if event.as_ref() == &IndexerIpcEvent::ProtocolRiskSignal(signal.clone())));
+        }
+        assert!(matches!(rx.try_recv(), Some(DualLaneItem::Bulk(_))));
+    }
 
     fn build_baseline_snapshot(chain: Chain, block_number: u64, block_hash: B256) -> PoolSnapshot {
         let header = PoolSnapshotHeader::from_block_ref(BlockRef {
@@ -5890,6 +6028,94 @@ mod tests {
     }
 
     #[test]
+    fn active_readers_receive_canonical_empty_and_mixed_block_delta_archives() {
+        use hpm_pool_state::{ClmmDelta, U256Bytes, UniV2Delta};
+
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let publisher =
+            SnapshotPublisher::new(SnapshotPublisherConfig::new(dir.path())).expect("publisher");
+        let (_, mut first) = publisher.subscribe_events();
+        let (_, mut second) = publisher.subscribe_events();
+
+        for (block_number, rows) in [(1, 0), (2, 3), (3, 1_025)] {
+            let hash = B256::repeat_byte(u8::try_from(block_number).expect("block number"));
+            let delta = ReversibleBlockDelta {
+                block_number,
+                block_hash: hash.into(),
+                parent_hash: B256Bytes::default(),
+                uni_v2_deltas: (0..rows)
+                    .map(|row_index| UniV2Delta {
+                        row_index,
+                        prev_reserve0: u128::from(row_index),
+                        prev_reserve1: 2,
+                        next_reserve0: 3,
+                        next_reserve1: 4,
+                    })
+                    .collect(),
+                clmm_deltas: (0..rows)
+                    .map(|row_index| ClmmDelta {
+                        protocol: match row_index % 3 {
+                            0 => PoolKindTag::UniV3,
+                            1 => PoolKindTag::AeroCl,
+                            _ => PoolKindTag::UniV4,
+                        },
+                        row_index,
+                        prev_sqrt_price_x96: U256Bytes([3; 32]),
+                        prev_tick: -42,
+                        prev_liquidity: 0,
+                        next_sqrt_price_x96: U256Bytes([4; 32]),
+                        next_tick: 42,
+                        next_liquidity: u128::MAX,
+                    })
+                    .collect(),
+            };
+            let expected = rkyv::to_bytes::<RkyvError>(&delta).expect("canonical archive");
+            let staged = publisher
+                .stage_publication(
+                    chain,
+                    Arc::new(build_baseline_snapshot(chain, block_number, hash)),
+                    Arc::new(BridgeStateSnapshot::empty(chain, block_number, hash.into())),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        chain,
+                        block_number,
+                        hash.into(),
+                    )),
+                    SnapshotDiskPolicy::OnCadence,
+                )
+                .expect("stage");
+            let item = (
+                block_number,
+                hash.into(),
+                delta.parent_hash,
+                Vec::new(),
+                &delta,
+                vec![7; 111],
+            );
+            let result =
+                activate_staged_with_ipc_events(&publisher, chain, staged, &[], &[], [item])
+                    .expect("publish");
+            assert_eq!(result.warnings, Vec::<ExExIndexerWarning>::new());
+            for reader in [&mut first, &mut second] {
+                assert!(matches!(
+                    reader.try_recv(), Some(DualLaneItem::Bulk(event))
+                    if matches!(event.as_ref(), IndexerIpcEvent::BlockDelta(d)
+                        if d.block_number == block_number
+                            && d.block_delta_rkyv.as_slice() == expected.as_slice()
+                            && d.aux_delta_rkyv == [7; 111]
+                            && d.payload_blake3 == d.compute_payload_blake3())
+                ));
+                assert!(matches!(
+                    reader.try_recv(), Some(DualLaneItem::Bulk(event))
+                    if matches!(event.as_ref(), IndexerIpcEvent::SnapshotPublished(h)
+                        if h.block_number == block_number)
+                ));
+                assert!(reader.try_recv().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn d1_15_block_delta_is_delivered_strictly_before_snapshot_published() {
         let dir = tempdir().expect("tempdir");
         let chain = Chain::Base;
@@ -5944,6 +6170,15 @@ mod tests {
                 match ev.as_ref() {
                     IndexerIpcEvent::BlockDelta(d) => {
                         assert_eq!(d.block_number, 101);
+                        let entries = engine
+                            .wal()
+                            .load_forward_pool_deltas(chain, 100, 101)
+                            .expect("read committed delta");
+                        let (_, undo) = entries.first().expect("block 101");
+                        let expected = rkyv::to_bytes::<RkyvError>(&undo.block_delta)
+                            .expect("serialize WAL delta");
+                        assert_eq!(d.block_delta_rkyv.as_slice(), expected.as_slice());
+                        assert_eq!(d.payload_blake3, d.compute_payload_blake3());
                         bulk_order.push("BlockDelta");
                     }
                     IndexerIpcEvent::SnapshotPublished(h) => {

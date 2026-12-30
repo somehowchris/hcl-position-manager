@@ -858,6 +858,7 @@ impl HpmRuntime {
         if pairs.is_empty() {
             return Ok(());
         }
+        hpm_indexer::pool_discovery::retain_distinct_route_pair_scopes(header.chain, &mut pairs);
         let reports = if let &[(src, dst)] = pairs.as_slice() {
             let request = PairDiscoveryRequest::new(header.chain, src, dst);
             let report = Box::pin(discover_pools_for_pair(

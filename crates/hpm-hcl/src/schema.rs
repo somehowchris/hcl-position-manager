@@ -1331,62 +1331,146 @@ pub(crate) fn parse_checked_address(
     None
 }
 
+/// Decodes 8 ASCII hex bytes into 4 output bytes via pure branchless SWAR bit-parallel math,
+/// accumulating any non-hex / non-ASCII lane error bits into `invalid`.
+#[inline]
+const fn decode_hex_chunk8_swar(chunk: [u8; 8], invalid: &mut u64) -> [u8; 4] {
+    const M80: u64 = 0x8080_8080_8080_8080;
+    const M20: u64 = 0x2020_2020_2020_2020;
+    const M0F: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    const M50: u64 = 0x5050_5050_5050_5050;
+    const M46: u64 = 0x4646_4646_4646_4646;
+    const M1F: u64 = 0x1F1F_1F1F_1F1F_1F1F;
+    const M19: u64 = 0x1919_1919_1919_1919;
+
+    let w = u64::from_le_bytes(chunk);
+    let w7 = w & !M80;
+    let is_digit = (w7.wrapping_add(M50) & !w7.wrapping_add(M46)) & M80;
+    let lower = w7 | M20;
+    let is_alpha = (lower.wrapping_add(M1F) & !lower.wrapping_add(M19)) & M80;
+    *invalid |= (w & M80) | ((is_digit | is_alpha) ^ M80);
+
+    let nibbles = (w & M0F)
+        .wrapping_add(is_alpha >> 4)
+        .wrapping_add(is_alpha >> 7);
+    let p0 = ((nibbles & 0x00FF_00FF_00FF_00FF) << 4) | ((nibbles >> 8) & 0x00FF_00FF_00FF_00FF);
+    let p1 = (p0 | (p0 >> 8)) & 0x0000_FFFF_0000_FFFF;
+    let [b0, b1, b2, b3, ..] = (p1 | (p1 >> 16)).to_le_bytes();
+    [b0, b1, b2, b3]
+}
+
+#[inline]
+fn decode_hex_b256(hex_body: &str) -> Option<B256> {
+    let bytes = hex_body.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let mut invalid = 0u64;
+    let (src_chunks, _) = bytes.as_chunks::<8>();
+    let (dst_chunks, _) = out.as_chunks_mut::<4>();
+    for (dst, &src) in dst_chunks.iter_mut().zip(src_chunks) {
+        *dst = decode_hex_chunk8_swar(src, &mut invalid);
+    }
+    (invalid == 0).then(|| B256::from(out))
+}
+
+#[inline]
+fn decode_hex_selector(hex_body: &str) -> Option<[u8; 4]> {
+    let (&chunk, _) = hex_body.as_bytes().split_first_chunk::<8>()?;
+    if hex_body.len() != 8 {
+        return None;
+    }
+    let mut invalid = 0u64;
+    let out = decode_hex_chunk8_swar(chunk, &mut invalid);
+    (invalid == 0).then_some(out)
+}
+
+#[cold]
+#[inline(never)]
+fn push_invalid_b256(
+    raw: &str,
+    field: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("invalid 32-byte hex digest for `{field}`: `{raw}`"),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: "expected 64 hex characters (optionally `0x` or `keccak256:0x` prefixed)"
+                .to_owned(),
+            is_primary: true,
+        }),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn push_invalid_selector(raw: &str, span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("invalid 4-byte function selector `{raw}`"),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: "expected 4-byte hex selector like `0x70a08231`".to_owned(),
+            is_primary: true,
+        }),
+    );
+}
+
 /// Parses a 32-byte `0x`-prefixed or `keccak256:0x`-prefixed hex digest.
+#[inline]
 pub(crate) fn parse_b256_literal(
     raw: &str,
     field: &str,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<B256> {
-    let stripped = raw
-        .strip_prefix("keccak256:")
-        .or_else(|| raw.strip_prefix("sha256:"))
-        .unwrap_or(raw);
-    let hex_body = stripped.strip_prefix("0x").unwrap_or(stripped);
-    let mut out = [0u8; 32];
-    if hex::decode_to_slice(hex_body, &mut out).is_err() {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                format!("invalid 32-byte hex digest for `{field}`: `{raw}`"),
-            )
-            .with_span(span)
-            .with_label(DiagnosticLabel {
-                span,
-                message: "expected 64 hex characters (optionally `0x` or `keccak256:0x` prefixed)"
-                    .to_owned(),
-                is_primary: true,
-            }),
-        );
-        return None;
+    let hex_body = match raw.len() {
+        66 => raw.strip_prefix("0x"),
+        64 => Some(raw),
+        76 => raw.strip_prefix("keccak256:0x"),
+        74 => raw.strip_prefix("keccak256:"),
+        73 => raw.strip_prefix("sha256:0x"),
+        71 => raw.strip_prefix("sha256:"),
+        _ => None,
+    };
+    if let Some(body) = hex_body
+        && let Some(out) = decode_hex_b256(body)
+    {
+        return Some(out);
     }
-    Some(B256::from(out))
+    push_invalid_b256(raw, field, span, diagnostics);
+    None
 }
 
 /// Parses a 4-byte `0x`-prefixed function selector.
+#[inline]
 pub(crate) fn parse_selector_literal(
     raw: &str,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<[u8; 4]> {
-    let hex_body = raw.strip_prefix("0x").unwrap_or(raw);
-    let mut out = [0u8; 4];
-    if hex::decode_to_slice(hex_body, &mut out).is_err() {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                format!("invalid 4-byte function selector `{raw}`"),
-            )
-            .with_span(span)
-            .with_label(DiagnosticLabel {
-                span,
-                message: "expected 4-byte hex selector like `0x70a08231`".to_owned(),
-                is_primary: true,
-            }),
-        );
-        return None;
+    let hex_body = match raw.len() {
+        10 => raw.strip_prefix("0x"),
+        8 => Some(raw),
+        _ => None,
+    };
+    if let Some(body) = hex_body
+        && let Some(out) = decode_hex_selector(body)
+    {
+        return Some(out);
     }
-    Some(out)
+    push_invalid_selector(raw, span, diagnostics);
+    None
 }
 
 /// Parses an HCL chain slug (`"mainnet"`, `"base"`, `"optimism"`, `"arbitrum"`).
@@ -1438,37 +1522,299 @@ pub(crate) fn parse_protocol_slug(
     Some(id)
 }
 
+const TAG_EMPTY_SLOT: u8 = u8::MAX;
+const TAG_MAX_LEN: usize = 28;
+
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+struct TagRecord<T: Copy> {
+    /// For `len >= 8`: bytes `0..8`; for `len in 4..=7`: `head4` (lo) and `tail4` (hi).
+    w0: u64,
+    /// For `len >= 8`: bytes `len-8..len`; `0` for `len < 8`.
+    w1: u64,
+    /// For `len > 16`: bytes `8..16`; `0` otherwise.
+    w2: u64,
+    /// For `len > 16`: bytes `len-12..len-8` (with `w0`/`w1`/`w2`, covers every byte of `4..=28`).
+    w3: u32,
+    len: u8,
+    val: T,
+}
+
+impl<T: Copy> TagRecord<T> {
+    const fn from_tag(tag: &str, val: T) -> Self {
+        let bytes = tag.as_bytes();
+        let len = bytes.len();
+        let [len_u8, ..] = len.to_le_bytes();
+        if let (Some((f8, _)), Some((_, l8))) = (
+            bytes.split_first_chunk::<8>(),
+            bytes.split_last_chunk::<8>(),
+        ) {
+            let w0 = u64::from_ne_bytes(*f8);
+            let w1 = u64::from_ne_bytes(*l8);
+            let (w2, w3) = if len > 16 {
+                let m8 = if let Some((_, tail)) = bytes.split_at_checked(8)
+                    && let Some((chunk, _)) = tail.split_first_chunk::<8>()
+                {
+                    u64::from_ne_bytes(*chunk)
+                } else {
+                    0
+                };
+                let m4 = if let Some((_, tail)) = bytes.split_at_checked(len.saturating_sub(12))
+                    && let Some((chunk, _)) = tail.split_first_chunk::<4>()
+                {
+                    u32::from_ne_bytes(*chunk)
+                } else {
+                    0
+                };
+                (m8, m4)
+            } else {
+                (0, 0)
+            };
+            return Self {
+                w0,
+                w1,
+                w2,
+                w3,
+                len: len_u8,
+                val,
+            };
+        }
+        if let (Some((h4, _)), Some((_, t4))) = (
+            bytes.split_first_chunk::<4>(),
+            bytes.split_last_chunk::<4>(),
+        ) {
+            let w0 = u64::from_le_bytes([h4[0], h4[1], h4[2], h4[3], t4[0], t4[1], t4[2], t4[3]]);
+            return Self {
+                w0,
+                w1: 0,
+                w2: 0,
+                w3: 0,
+                len: len_u8,
+                val,
+            };
+        }
+        Self {
+            w0: 0,
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            len: len_u8,
+            val,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, bytes: &[u8], head4: u32, tail4: u32) -> bool {
+        let len = bytes.len();
+        if len != usize::from(self.len) {
+            return false;
+        }
+        if let (Some((f8, _)), Some((_, l8))) = (
+            bytes.split_first_chunk::<8>(),
+            bytes.split_last_chunk::<8>(),
+        ) {
+            let mut diff =
+                (u64::from_ne_bytes(*f8) ^ self.w0) | (u64::from_ne_bytes(*l8) ^ self.w1);
+            if len > 16 {
+                let Some((_, t8)) = bytes.split_at_checked(8) else {
+                    return false;
+                };
+                let Some((m8, _)) = t8.split_first_chunk::<8>() else {
+                    return false;
+                };
+                let Some((_, t12)) = bytes.split_at_checked(len.saturating_sub(12)) else {
+                    return false;
+                };
+                let Some((m4, _)) = t12.split_first_chunk::<4>() else {
+                    return false;
+                };
+                diff |= (u64::from_ne_bytes(*m8) ^ self.w2)
+                    | u64::from(u32::from_ne_bytes(*m4) ^ self.w3);
+            }
+            return diff == 0;
+        }
+        self.w0 == (u64::from(head4) | (u64::from(tail4) << 32))
+    }
+}
+
+#[inline]
+const fn ph_slot_u8(head4: u32, tail4: u32, len: usize, mult: u32, shift: u32) -> u8 {
+    let [len_b, ..] = len.to_le_bytes();
+    let len_u32 = u32::from_le_bytes([len_b, 0, 0, 0]);
+    let key = head4 ^ tail4 ^ len_u32.wrapping_mul(0x9E37_79B1);
+    let [slot, ..] = (key.wrapping_mul(mult) >> shift).to_le_bytes();
+    slot
+}
+
+const fn const_u8_to_usize(v: u8) -> usize {
+    let mut out: usize = 0;
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        if (v & (1u8 << bit)) != 0 {
+            out |= 1usize << bit;
+        }
+        bit = bit.saturating_add(1);
+    }
+    out
+}
+
+const fn build_tag_records<const N: usize, T: Copy>(
+    pairs: &[(&str, T); N],
+    placeholder: T,
+) -> [TagRecord<T>; N] {
+    let mut out = [TagRecord {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        len: 0,
+        val: placeholder,
+    }; N];
+    let mut i: usize = 0;
+    while i < N {
+        if let Some((_, rest)) = pairs.split_at_checked(i)
+            && let [(tag, val), ..] = rest
+            && let Some((_, dst_rest)) = out.split_at_mut_checked(i)
+            && let [dst, ..] = dst_rest
+        {
+            *dst = TagRecord::from_tag(tag, *val);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+const fn build_tag_lut<const N: usize, const S: usize, T: Copy>(
+    pairs: &[(&str, T); N],
+    mult: u32,
+    shift: u32,
+) -> [u8; S] {
+    let mut lut = [TAG_EMPTY_SLOT; S];
+    let mut i: usize = 0;
+    while i < N {
+        if let Some((_, rest)) = pairs.split_at_checked(i)
+            && let [(tag, _), ..] = rest
+        {
+            let b = tag.as_bytes();
+            assert!(
+                b.len() >= 4 && b.len() <= TAG_MAX_LEN,
+                "tag len out of bounds"
+            );
+            if let (Some((h4, _)), Some((_, t4))) =
+                (b.split_first_chunk::<4>(), b.split_last_chunk::<4>())
+            {
+                let slot = const_u8_to_usize(ph_slot_u8(
+                    u32::from_le_bytes(*h4),
+                    u32::from_le_bytes(*t4),
+                    b.len(),
+                    mult,
+                    shift,
+                ));
+                if let Some((_, dst_rest)) = lut.split_at_mut_checked(slot)
+                    && let [dst, ..] = dst_rest
+                {
+                    assert!(*dst == TAG_EMPTY_SLOT, "perfect hash LUT collision");
+                    let [idx_u8, ..] = i.to_le_bytes();
+                    *dst = idx_u8;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    lut
+}
+
+#[inline]
+fn lookup_tag<const N: usize, const S: usize, T: Copy>(
+    raw: &str,
+    lut: &[u8; S],
+    records: &[TagRecord<T>; N],
+    mult: u32,
+    shift: u32,
+    max_len: usize,
+) -> Option<T> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if let (Some((head4, _)), Some((_, tail4))) = (
+        bytes.split_first_chunk::<4>(),
+        bytes.split_last_chunk::<4>(),
+    ) && len <= max_len
+    {
+        let h4 = u32::from_le_bytes(*head4);
+        let t4 = u32::from_le_bytes(*tail4);
+        let slot = usize::from(ph_slot_u8(h4, t4, len, mult, shift));
+        if let Some(&idx) = lut.get(slot)
+            && let Some(rec) = records.get(usize::from(idx))
+            && rec.matches(bytes, h4, t4)
+        {
+            return Some(rec.val);
+        }
+    }
+    None
+}
+
+const RECEIPT_TAG_PAIRS: [(&str, ReceiptStandard); 13] = [
+    ("native", ReceiptStandard::Native),
+    ("erc20", ReceiptStandard::Erc20Fungible),
+    ("erc20_fungible", ReceiptStandard::Erc20Fungible),
+    ("erc4626", ReceiptStandard::Erc4626Share),
+    ("erc4626_share", ReceiptStandard::Erc4626Share),
+    ("erc721", ReceiptStandard::Erc721Nft),
+    ("erc721_nft", ReceiptStandard::Erc721Nft),
+    ("erc6909", ReceiptStandard::Erc6909),
+    ("rebasing", ReceiptStandard::RebasingToken),
+    ("rebasing_token", ReceiptStandard::RebasingToken),
+    ("debt", ReceiptStandard::DebtToken),
+    ("debt_token", ReceiptStandard::DebtToken),
+    ("bridge_intent", ReceiptStandard::BridgeIntent),
+];
+const RECEIPT_HASH_MULT: u32 = 0x28b7_bc6f;
+const RECEIPT_HASH_SHIFT: u32 = 27;
+const RECEIPT_TAG_RECORDS: [TagRecord<ReceiptStandard>; 13] =
+    build_tag_records(&RECEIPT_TAG_PAIRS, ReceiptStandard::Native);
+const RECEIPT_TAG_LUT: [u8; 32] =
+    build_tag_lut(&RECEIPT_TAG_PAIRS, RECEIPT_HASH_MULT, RECEIPT_HASH_SHIFT);
+
+#[cold]
+#[inline(never)]
+fn push_unknown_receipt_standard(
+    other: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("unknown receipt_standard `{other}`"),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: "expected one of: native, erc20, erc4626, erc721, erc6909, rebasing, debt, bridge_intent".to_owned(),
+            is_primary: true,
+        }),
+    );
+}
+
 /// Parses a `receipt_standard` string into [`ReceiptStandard`].
+#[inline]
 pub(crate) fn parse_receipt_standard(
     raw: &str,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ReceiptStandard> {
-    match raw {
-        "native" => Some(ReceiptStandard::Native),
-        "erc20" | "erc20_fungible" => Some(ReceiptStandard::Erc20Fungible),
-        "erc4626" | "erc4626_share" => Some(ReceiptStandard::Erc4626Share),
-        "erc721" | "erc721_nft" => Some(ReceiptStandard::Erc721Nft),
-        "erc6909" => Some(ReceiptStandard::Erc6909),
-        "rebasing" | "rebasing_token" => Some(ReceiptStandard::RebasingToken),
-        "debt" | "debt_token" => Some(ReceiptStandard::DebtToken),
-        "bridge_intent" => Some(ReceiptStandard::BridgeIntent),
-        other => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("unknown receipt_standard `{other}`"),
-                )
-                .with_span(span)
-                .with_label(DiagnosticLabel {
-                    span,
-                    message: "expected one of: native, erc20, erc4626, erc721, erc6909, rebasing, debt, bridge_intent".to_owned(),
-                    is_primary: true,
-                }),
-            );
-            None
-        }
+    if let Some(parsed) = lookup_tag(
+        raw,
+        &RECEIPT_TAG_LUT,
+        &RECEIPT_TAG_RECORDS,
+        RECEIPT_HASH_MULT,
+        RECEIPT_HASH_SHIFT,
+        14,
+    ) {
+        return Some(parsed);
     }
+    push_unknown_receipt_standard(raw, span, diagnostics);
+    None
 }
 
 /// Infers the default onchain receipt standard produced by a protocol when `receipt_standard` is
@@ -1603,121 +1949,251 @@ pub(crate) fn check_legacy_string_call(
     true
 }
 
+const ARCHETYPE_TAG_PAIRS: [(&str, ProtocolArchetype); 71] = [
+    ("wrapped_native", ProtocolArchetype::WrappedNative),
+    ("erc20_wrap", ProtocolArchetype::WrappedNative),
+    ("erc4626_vault", ProtocolArchetype::Erc4626Vault),
+    ("erc4626", ProtocolArchetype::Erc4626Vault),
+    (
+        "auto_compounder_vault",
+        ProtocolArchetype::AutoCompounderVault,
+    ),
+    ("beefy_v7", ProtocolArchetype::AutoCompounderVault),
+    (
+        "cowcentrated_clm_vault",
+        ProtocolArchetype::CowcentratedClmVault,
+    ),
+    ("clm_wrapper", ProtocolArchetype::CowcentratedClmVault),
+    (
+        "cowcentrated_clm_strategy",
+        ProtocolArchetype::CowcentratedClmStrategy,
+    ),
+    (
+        "constant_product_amm",
+        ProtocolArchetype::ConstantProductAmm,
+    ),
+    ("uniswap_v2", ProtocolArchetype::ConstantProductAmm),
+    (
+        "constant_product_amm_pool",
+        ProtocolArchetype::ConstantProductAmmPool,
+    ),
+    ("solidly_amm", ProtocolArchetype::SolidlyAmm),
+    ("solidly_dex", ProtocolArchetype::SolidlyAmm),
+    ("solidly_amm_pool", ProtocolArchetype::SolidlyAmmPool),
+    (
+        "solidly_factory_registry",
+        ProtocolArchetype::SolidlyFactoryRegistry,
+    ),
+    ("clmm_v3", ProtocolArchetype::ClmmV3),
+    ("clmm_dex", ProtocolArchetype::ClmmV3),
+    ("clmm_v3_pool", ProtocolArchetype::ClmmV3Pool),
+    ("clmm_solidly", ProtocolArchetype::ClmmSolidly),
+    ("clmm_solidly_pool", ProtocolArchetype::ClmmSolidlyPool),
+    ("singleton_hook_amm", ProtocolArchetype::SingletonHookAmm),
+    ("uniswap_v4", ProtocolArchetype::SingletonHookAmm),
+    ("stableswap_ng", ProtocolArchetype::StableSwapNg),
+    ("stableswap_dex", ProtocolArchetype::StableSwapNg),
+    ("stableswap_ng_pool", ProtocolArchetype::StableSwapNgPool),
+    ("cryptoswap_amm", ProtocolArchetype::CryptoSwapAmm),
+    ("singleton_vault_amm", ProtocolArchetype::SingletonVaultAmm),
+    ("weighted_dex", ProtocolArchetype::SingletonVaultAmm),
+    ("universal_router", ProtocolArchetype::UniversalRouter),
+    ("lending_pool", ProtocolArchetype::LendingPool),
+    ("lending_aave", ProtocolArchetype::LendingPool),
+    (
+        "lending_liquidity_hub",
+        ProtocolArchetype::LendingLiquidityHub,
+    ),
+    ("lending_spoke", ProtocolArchetype::LendingSpoke),
+    ("lending_registry", ProtocolArchetype::LendingRegistry),
+    (
+        "lending_data_provider",
+        ProtocolArchetype::LendingDataProvider,
+    ),
+    ("compound_v2_lending", ProtocolArchetype::CompoundV2Lending),
+    ("lending_compound", ProtocolArchetype::CompoundV2Lending),
+    ("compound_v2_mtoken", ProtocolArchetype::CompoundV2MToken),
+    ("compound_v3_comet", ProtocolArchetype::CompoundV3Comet),
+    ("singleton_lending", ProtocolArchetype::SingletonLending),
+    ("lending_isolated", ProtocolArchetype::SingletonLending),
+    ("vault_lending", ProtocolArchetype::VaultLending),
+    (
+        "yield_tokenization_router",
+        ProtocolArchetype::YieldTokenizationRouter,
+    ),
+    ("yield_pt_yt", ProtocolArchetype::YieldTokenizationRouter),
+    (
+        "yield_tokenization_factory",
+        ProtocolArchetype::YieldTokenizationFactory,
+    ),
+    (
+        "yield_tokenization_market",
+        ProtocolArchetype::YieldTokenizationMarket,
+    ),
+    ("standardized_yield", ProtocolArchetype::StandardizedYield),
+    ("principal_token", ProtocolArchetype::PrincipalToken),
+    ("yield_token", ProtocolArchetype::YieldToken),
+    ("liquid_staking", ProtocolArchetype::LiquidStaking),
+    (
+        "makina_machine_vault",
+        ProtocolArchetype::MakinaMachineVault,
+    ),
+    ("makina_machine", ProtocolArchetype::MakinaMachineVault),
+    ("makina_caliber_vm", ProtocolArchetype::MakinaCaliberVM),
+    ("makina_periphery", ProtocolArchetype::MakinaPeriphery),
+    ("makina_registry", ProtocolArchetype::MakinaRegistry),
+    (
+        "makina_security_module",
+        ProtocolArchetype::MakinaSecurityModule,
+    ),
+    ("ve33_gauge_voter", ProtocolArchetype::Ve33GaugeVoter),
+    ("ve33_gauge", ProtocolArchetype::Ve33Gauge),
+    ("gauge_booster", ProtocolArchetype::Ve33Gauge),
+    (
+        "incentive_distributor",
+        ProtocolArchetype::IncentiveDistributor,
+    ),
+    ("price_oracle", ProtocolArchetype::PriceOracle),
+    ("execution_batcher", ProtocolArchetype::ExecutionBatcher),
+    ("allowance_router", ProtocolArchetype::AllowanceRouter),
+    ("intent_bridge", ProtocolArchetype::IntentBridge),
+    ("burn_mint_bridge", ProtocolArchetype::BurnMintBridge),
+    (
+        "oft_liquidity_bridge",
+        ProtocolArchetype::OftLiquidityBridge,
+    ),
+    ("messaging_bridge", ProtocolArchetype::MessagingBridge),
+    ("clearing_bridge", ProtocolArchetype::ClearingBridge),
+    ("solver_bridge", ProtocolArchetype::SolverBridge),
+    (
+        "native_rollup_bridge",
+        ProtocolArchetype::NativeRollupBridge,
+    ),
+];
+const ARCHETYPE_HASH_MULT: u32 = 0x343d_2079;
+const ARCHETYPE_HASH_SHIFT: u32 = 24;
+const ARCHETYPE_TAG_RECORDS: [TagRecord<ProtocolArchetype>; 71] =
+    build_tag_records(&ARCHETYPE_TAG_PAIRS, ProtocolArchetype::WrappedNative);
+const ARCHETYPE_TAG_LUT: [u8; 256] = build_tag_lut(
+    &ARCHETYPE_TAG_PAIRS,
+    ARCHETYPE_HASH_MULT,
+    ARCHETYPE_HASH_SHIFT,
+);
+
+#[cold]
+#[inline(never)]
+fn push_unknown_protocol_archetype(
+    other: &str,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("unknown protocol archetype `{other}`"),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: "expected a canonical ProtocolArchetype slug (e.g., `erc4626_vault`, `clmm_solidly`, `lending_pool`, `yield_pt_yt`)".to_owned(),
+            is_primary: true,
+        }),
+    );
+}
+
 /// Parses an HCL `protocol.archetype` string into [`ProtocolArchetype`].
+#[inline]
 pub(crate) fn parse_protocol_archetype(
     raw: &str,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ProtocolArchetype> {
-    let parsed = match raw {
-        "wrapped_native" | "erc20_wrap" => ProtocolArchetype::WrappedNative,
-        "erc4626_vault" | "erc4626" => ProtocolArchetype::Erc4626Vault,
-        "auto_compounder_vault" | "beefy_v7" => ProtocolArchetype::AutoCompounderVault,
-        "cowcentrated_clm_vault" | "clm_wrapper" => ProtocolArchetype::CowcentratedClmVault,
-        "cowcentrated_clm_strategy" => ProtocolArchetype::CowcentratedClmStrategy,
-        "constant_product_amm" | "uniswap_v2" => ProtocolArchetype::ConstantProductAmm,
-        "constant_product_amm_pool" => ProtocolArchetype::ConstantProductAmmPool,
-        "solidly_amm" | "solidly_dex" => ProtocolArchetype::SolidlyAmm,
-        "solidly_amm_pool" => ProtocolArchetype::SolidlyAmmPool,
-        "solidly_factory_registry" => ProtocolArchetype::SolidlyFactoryRegistry,
-        "clmm_v3" | "clmm_dex" => ProtocolArchetype::ClmmV3,
-        "clmm_v3_pool" => ProtocolArchetype::ClmmV3Pool,
-        "clmm_solidly" => ProtocolArchetype::ClmmSolidly,
-        "clmm_solidly_pool" => ProtocolArchetype::ClmmSolidlyPool,
-        "singleton_hook_amm" | "uniswap_v4" => ProtocolArchetype::SingletonHookAmm,
-        "stableswap_ng" | "stableswap_dex" => ProtocolArchetype::StableSwapNg,
-        "stableswap_ng_pool" => ProtocolArchetype::StableSwapNgPool,
-        "cryptoswap_amm" => ProtocolArchetype::CryptoSwapAmm,
-        "singleton_vault_amm" | "weighted_dex" => ProtocolArchetype::SingletonVaultAmm,
-        "universal_router" => ProtocolArchetype::UniversalRouter,
-        "lending_pool" | "lending_aave" => ProtocolArchetype::LendingPool,
-        "lending_liquidity_hub" => ProtocolArchetype::LendingLiquidityHub,
-        "lending_spoke" => ProtocolArchetype::LendingSpoke,
-        "lending_registry" => ProtocolArchetype::LendingRegistry,
-        "lending_data_provider" => ProtocolArchetype::LendingDataProvider,
-        "compound_v2_lending" | "lending_compound" => ProtocolArchetype::CompoundV2Lending,
-        "compound_v2_mtoken" => ProtocolArchetype::CompoundV2MToken,
-        "compound_v3_comet" => ProtocolArchetype::CompoundV3Comet,
-        "singleton_lending" | "lending_isolated" => ProtocolArchetype::SingletonLending,
-        "vault_lending" => ProtocolArchetype::VaultLending,
-        "yield_tokenization_router" | "yield_pt_yt" => ProtocolArchetype::YieldTokenizationRouter,
-        "yield_tokenization_factory" => ProtocolArchetype::YieldTokenizationFactory,
-        "yield_tokenization_market" => ProtocolArchetype::YieldTokenizationMarket,
-        "standardized_yield" => ProtocolArchetype::StandardizedYield,
-        "principal_token" => ProtocolArchetype::PrincipalToken,
-        "yield_token" => ProtocolArchetype::YieldToken,
-        "liquid_staking" | "lst" => ProtocolArchetype::LiquidStaking,
-        "makina_machine_vault" | "makina_machine" => ProtocolArchetype::MakinaMachineVault,
-        "makina_caliber_vm" => ProtocolArchetype::MakinaCaliberVM,
-        "makina_periphery" => ProtocolArchetype::MakinaPeriphery,
-        "makina_registry" => ProtocolArchetype::MakinaRegistry,
-        "makina_security_module" => ProtocolArchetype::MakinaSecurityModule,
-        "ve33_gauge_voter" => ProtocolArchetype::Ve33GaugeVoter,
-        "ve33_gauge" | "gauge_booster" => ProtocolArchetype::Ve33Gauge,
-        "incentive_distributor" => ProtocolArchetype::IncentiveDistributor,
-        "price_oracle" => ProtocolArchetype::PriceOracle,
-        "execution_batcher" => ProtocolArchetype::ExecutionBatcher,
-        "allowance_router" => ProtocolArchetype::AllowanceRouter,
-        "intent_bridge" => ProtocolArchetype::IntentBridge,
-        "burn_mint_bridge" => ProtocolArchetype::BurnMintBridge,
-        "oft_liquidity_bridge" => ProtocolArchetype::OftLiquidityBridge,
-        "messaging_bridge" => ProtocolArchetype::MessagingBridge,
-        "clearing_bridge" => ProtocolArchetype::ClearingBridge,
-        "solver_bridge" => ProtocolArchetype::SolverBridge,
-        "native_rollup_bridge" => ProtocolArchetype::NativeRollupBridge,
-        other => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("unknown protocol archetype `{other}`"),
-                )
-                .with_span(span)
-                .with_label(DiagnosticLabel {
-                    span,
-                    message: "expected a canonical ProtocolArchetype slug (e.g., `erc4626_vault`, `clmm_solidly`, `lending_pool`, `yield_pt_yt`)".to_owned(),
-                    is_primary: true,
-                }),
-            );
-            return None;
-        }
-    };
-    Some(parsed)
+    if let Some(parsed) = lookup_tag(
+        raw,
+        &ARCHETYPE_TAG_LUT,
+        &ARCHETYPE_TAG_RECORDS,
+        ARCHETYPE_HASH_MULT,
+        ARCHETYPE_HASH_SHIFT,
+        26,
+    ) {
+        return Some(parsed);
+    }
+    if raw.as_bytes() == b"lst" {
+        return Some(ProtocolArchetype::LiquidStaking);
+    }
+    push_unknown_protocol_archetype(raw, span, diagnostics);
+    None
+}
+
+const YIELD_TAG_PAIRS: [(&str, YieldComponentKind); 16] = [
+    ("principal", YieldComponentKind::Principal),
+    ("native_yield", YieldComponentKind::NativeYield),
+    ("vault_compounding", YieldComponentKind::NativeYield),
+    ("staking_yield", YieldComponentKind::NativeYield),
+    ("fixed_yield", YieldComponentKind::NativeYield),
+    ("swap_fees", YieldComponentKind::SwapFees),
+    ("trading_fees", YieldComponentKind::SwapFees),
+    (
+        "incentive_emissions",
+        YieldComponentKind::IncentiveEmissions,
+    ),
+    ("emissions", YieldComponentKind::IncentiveEmissions),
+    (
+        "borrow_interest_paid",
+        YieldComponentKind::BorrowInterestPaid,
+    ),
+    ("borrow_interest", YieldComponentKind::BorrowInterestPaid),
+    ("protocol_fees_paid", YieldComponentKind::ProtocolFeesPaid),
+    ("protocol_fees", YieldComponentKind::ProtocolFeesPaid),
+    ("gas_fees_paid", YieldComponentKind::GasFeesPaid),
+    ("gas_fees", YieldComponentKind::GasFeesPaid),
+    ("price_move_and_il", YieldComponentKind::PriceMoveAndIl),
+];
+const YIELD_HASH_MULT: u32 = 0x3a5a_1869;
+const YIELD_HASH_SHIFT: u32 = 27;
+const YIELD_TAG_RECORDS: [TagRecord<YieldComponentKind>; 16] =
+    build_tag_records(&YIELD_TAG_PAIRS, YieldComponentKind::Principal);
+const YIELD_TAG_LUT: [u8; 32] = build_tag_lut(&YIELD_TAG_PAIRS, YIELD_HASH_MULT, YIELD_HASH_SHIFT);
+
+#[cold]
+#[inline(never)]
+fn push_unknown_yield_kind(other: &str, span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            format!("unknown yield_kind `{other}`"),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: "expected one of: principal, native_yield, swap_fees, incentive_emissions, borrow_interest_paid, protocol_fees_paid, gas_fees_paid, price_move_and_il".to_owned(),
+            is_primary: true,
+        }),
+    );
 }
 
 /// Parses an HCL `protocol.yield_kinds` item into [`YieldComponentKind`].
+#[inline]
 pub(crate) fn parse_yield_component_kind(
     raw: &str,
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<YieldComponentKind> {
-    let parsed = match raw {
-        "principal" => YieldComponentKind::Principal,
-        "native_yield" | "vault_compounding" | "staking_yield" | "fixed_yield" => {
-            YieldComponentKind::NativeYield
-        }
-        "swap_fees" | "trading_fees" => YieldComponentKind::SwapFees,
-        "incentive_emissions" | "emissions" => YieldComponentKind::IncentiveEmissions,
-        "borrow_interest_paid" | "borrow_interest" => YieldComponentKind::BorrowInterestPaid,
-        "protocol_fees_paid" | "protocol_fees" => YieldComponentKind::ProtocolFeesPaid,
-        "gas_fees_paid" | "gas_fees" => YieldComponentKind::GasFeesPaid,
-        "price_move_and_il" | "il" => YieldComponentKind::PriceMoveAndIl,
-        other => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("unknown yield_kind `{other}`"),
-                )
-                .with_span(span)
-                .with_label(DiagnosticLabel {
-                    span,
-                    message: "expected one of: principal, native_yield, swap_fees, incentive_emissions, borrow_interest_paid, protocol_fees_paid, gas_fees_paid, price_move_and_il".to_owned(),
-                    is_primary: true,
-                }),
-            );
-            return None;
-        }
-    };
-    Some(parsed)
+    if let Some(parsed) = lookup_tag(
+        raw,
+        &YIELD_TAG_LUT,
+        &YIELD_TAG_RECORDS,
+        YIELD_HASH_MULT,
+        YIELD_HASH_SHIFT,
+        20,
+    ) {
+        return Some(parsed);
+    }
+    if raw.as_bytes() == b"il" {
+        return Some(YieldComponentKind::PriceMoveAndIl);
+    }
+    push_unknown_yield_kind(raw, span, diagnostics);
+    None
 }
 
 #[cfg(test)]
@@ -1886,5 +2362,143 @@ mod tests {
              resource and venue blocks",
             "design §3.1"
         );
+    }
+
+    #[test]
+    fn perfect_hash_parsers_match_all_tags_and_reject_middle_byte_mutations() {
+        use super::{
+            ARCHETYPE_TAG_PAIRS, RECEIPT_TAG_PAIRS, YIELD_TAG_PAIRS, parse_protocol_archetype,
+            parse_receipt_standard, parse_yield_component_kind,
+        };
+        use hpm_domain::{
+            DiagnosticEnvelope, FileId, ProtocolArchetype, SourceSpan, YieldComponentKind,
+        };
+
+        let span = SourceSpan::new(FileId(0), 0, 1);
+        let mut diag = DiagnosticEnvelope::new();
+
+        for &(tag, expected) in &ARCHETYPE_TAG_PAIRS {
+            assert_eq!(
+                parse_protocol_archetype(tag, span, &mut diag),
+                Some(expected),
+                "archetype tag `{tag}`"
+            );
+            // Mutate every single byte position individually to verify full-length equality.
+            for idx in 0..tag.len() {
+                let mut mutated = tag.as_bytes().to_vec();
+                if let Some(b) = mutated.get_mut(idx) {
+                    *b = if *b == b'z' { b'y' } else { b'z' };
+                }
+                let bad = String::from_utf8(mutated).unwrap_or_default();
+                if !ARCHETYPE_TAG_PAIRS.iter().any(|&(t, _)| t == bad) && bad != "lst" {
+                    let before = diag.diagnostics.len();
+                    assert!(
+                        parse_protocol_archetype(&bad, span, &mut diag).is_none(),
+                        "mutated archetype `{bad}` (from `{tag}` idx {idx}) must fail"
+                    );
+                    assert_eq!(diag.diagnostics.len(), before.saturating_add(1));
+                }
+            }
+        }
+        assert_eq!(
+            parse_protocol_archetype("lst", span, &mut diag),
+            Some(ProtocolArchetype::LiquidStaking)
+        );
+        assert!(parse_protocol_archetype("lsx", span, &mut diag).is_none());
+
+        for &(tag, expected) in &YIELD_TAG_PAIRS {
+            assert_eq!(
+                parse_yield_component_kind(tag, span, &mut diag),
+                Some(expected),
+                "yield tag `{tag}`"
+            );
+        }
+        assert_eq!(
+            parse_yield_component_kind("il", span, &mut diag),
+            Some(YieldComponentKind::PriceMoveAndIl)
+        );
+        assert!(parse_yield_component_kind("ix", span, &mut diag).is_none());
+
+        for &(tag, expected) in &RECEIPT_TAG_PAIRS {
+            assert_eq!(
+                parse_receipt_standard(tag, span, &mut diag),
+                Some(expected),
+                "receipt tag `{tag}`"
+            );
+        }
+        assert!(parse_receipt_standard("erc9999", span, &mut diag).is_none());
+    }
+
+    #[test]
+    fn swar_hex_decoders_match_hex_crate_across_all_byte_values_and_prefixes() {
+        use super::{decode_hex_chunk8_swar, parse_b256_literal, parse_selector_literal};
+        use alloy_primitives::B256;
+        use hpm_domain::{DiagnosticEnvelope, FileId, SourceSpan};
+
+        // Exhaustively verify every byte value 0..=255 in every lane 0..8.
+        for pos in 0..8 {
+            for b in 0u8..=u8::MAX {
+                let mut arr = *b"01234567";
+                if let Some(slot) = arr.get_mut(pos) {
+                    *slot = b;
+                }
+                let mut invalid = 0u64;
+                let got = decode_hex_chunk8_swar(arr, &mut invalid);
+                let mut ref_out = [0u8; 4];
+                let ref_ok = hex::decode_to_slice(arr, &mut ref_out).is_ok();
+                assert_eq!(invalid == 0, ref_ok, "lane={pos} byte={b:#x}");
+                if ref_ok {
+                    assert_eq!(got, ref_out, "lane={pos} byte={b:#x}");
+                }
+            }
+        }
+
+        let span = SourceSpan::new(FileId(0), 0, 1);
+        let mut diag = DiagnosticEnvelope::new();
+        let body = "0123456789abcdefABCDEF0123456789fedcba9876543210FEDCBA9876543210";
+        let mut expected_bytes = [0u8; 32];
+        assert!(hex::decode_to_slice(body, &mut expected_bytes).is_ok());
+        let expected = B256::from(expected_bytes);
+
+        for prefix in [
+            "",
+            "0x",
+            "sha256:",
+            "sha256:0x",
+            "keccak256:",
+            "keccak256:0x",
+        ] {
+            let full = format!("{prefix}{body}");
+            assert_eq!(
+                parse_b256_literal(&full, "codehash", span, &mut diag),
+                Some(expected),
+                "prefix `{prefix}`"
+            );
+        }
+        let non_ascii = format!(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd{}",
+            char::from(0xE9u8)
+        );
+        for bad in [
+            "0x1234",
+            "md5:0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+            non_ascii.as_str(),
+        ] {
+            assert!(
+                parse_b256_literal(bad, "codehash", span, &mut diag).is_none(),
+                "invalid b256 `{bad}` must fail"
+            );
+        }
+        assert_eq!(
+            parse_selector_literal("0x70a08231", span, &mut diag),
+            Some([0x70, 0xa0, 0x82, 0x31])
+        );
+        assert_eq!(
+            parse_selector_literal("A9059cBb", span, &mut diag),
+            Some([0xa9, 0x05, 0x9c, 0xbb])
+        );
+        assert!(parse_selector_literal("0x70a0823", span, &mut diag).is_none());
+        assert!(parse_selector_literal("0x70a0823g", span, &mut diag).is_none());
     }
 }

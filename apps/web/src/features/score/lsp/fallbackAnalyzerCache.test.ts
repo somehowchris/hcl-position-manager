@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
-import { completeFallback, definitionFallback, hoverFallback } from "./fallbackAnalyzer";
+import { analyzeFallback, completeFallback, definitionFallback, hoverFallback } from "./fallbackAnalyzer";
 import { spanFromUtf16 } from "./utf16";
 
 const TEST_CATALOG: readonly ProtocolModuleEntry[] = [
@@ -246,4 +246,39 @@ test("hoverFallback resolves quoted names before tokens and skips plain attribut
   assert.equal(at("protocols/weth")?.kind, "module");
   assert.equal(at("base_currency"), null);
   assert.equal(at("1.0.0"), null);
+});
+
+test("late parameter completion keeps document offsets and checks the entire earlier text", () => {
+  const prefix = `# ${"x".repeat(13_000)} 🧊\r\nasset "token" {}\n# ${"y".repeat(4200)}\n`;
+  const draft = prefix + 'use "add" {\n  template = "weth.wrap_base"\n  params = {\n    a';
+  analyzeFallback({ source: draft, version: 1 });
+  const edited = draft + "m";
+  const complete = (source: string) => completeFallback({ source, cursor_utf16: source.length });
+  const result = complete(edited);
+  assert.equal(result.replace_from_utf16, edited.length - 2);
+  assert.deepEqual(result.items.map((item) => item.label), ["amount"]);
+  const changed = edited.replace("asset", "/*set");
+  assert.deepEqual(complete(changed).items, []);
+  assert.deepEqual(complete(edited), result);
+});
+
+test("late block completion still reads subsequent attributes across comments", () => {
+  const prefix = `# ${"x".repeat(13_000)}\nasset "token" {}\n/* ${"}".repeat(4200)} */\n`;
+  const draft = prefix + 'asset "second" {\n  de';
+  analyzeFallback({ source: draft, version: 1 });
+  const source = draft + "c\n  decimals = 18\n}";
+  const result = completeFallback({ source, cursor_utf16: draft.length + 1 });
+  assert.deepEqual(result.items, []);
+});
+
+test("global suggestions after local completion still see earlier declarations", () => {
+  const prefix = `# ${"x".repeat(13_000)}\nasset "token" {}\n# ${"x".repeat(4200)}\n`;
+  const draft = prefix + 'asset "next" {\n  de';
+  analyzeFallback({ source: draft, version: 1 });
+  const source = draft + "c\n}\nlocals { x = asset.to }";
+  const attribute = completeFallback({ source, cursor_utf16: draft.length + 1 });
+  assert.deepEqual(attribute.items.map((item) => item.label), ["decimals"]);
+  analyzeFallback({ source, version: 2 });
+  const member = completeFallback({ source, cursor_utf16: source.indexOf("asset.to") + 8 });
+  assert.deepEqual(member.items.map((item) => item.label), ["token"]);
 });
