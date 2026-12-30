@@ -130,7 +130,7 @@ pub async fn get_positions(
     };
 
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(unfiltered_positions(&state));
+        return Ok(full_positions(&state, None));
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
@@ -166,7 +166,7 @@ pub async fn get_positions(
         && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
 
     if matches!(claim_graph, PortfolioClaimGraph::Absent) && retained_entire_snapshot {
-        return Ok(Json(current).into_response());
+        return Ok(full_positions(&state, Some(current)));
     }
 
     let denom = src.total_principal_base.denom.as_str();
@@ -222,8 +222,15 @@ pub async fn get_positions(
     )))
 }
 
-fn unfiltered_positions(state: &ApiState) -> Response {
+fn full_positions(state: &ApiState, matched: Option<Arc<PortfolioSnapshotDto>>) -> Response {
     let (snapshot, active) = state.portfolio_for_response();
+    // A replacement during filtering may no longer match. Only share the publication
+    // whose positions and block references passed the filter.
+    if let Some(original) = matched
+        && !Arc::ptr_eq(&original, &snapshot)
+    {
+        return Json(original).into_response();
+    }
     if let Some(body) = active {
         return json_bytes_response(body);
     }
@@ -1823,6 +1830,22 @@ mod view_tests {
 
     use super::PortfolioSnapshotView;
     use crate::state::{default_base_usdc, empty_portfolio_snapshot};
+
+    #[tokio::test]
+    async fn full_positions_keeps_the_matched_snapshot_if_replaced_during_filtering() {
+        let (_tmp, state) = test_state_with_saga_store();
+        let matched = state.portfolio();
+        let expected = serde_json::to_vec(matched.as_ref()).expect("serialize original");
+        let mut replacement = (*matched).clone();
+        replacement.owner = Address::repeat_byte(0x42).to_checksum(None);
+        state.set_portfolio(replacement);
+
+        let response = super::full_positions(&state, Some(matched));
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .expect("read response");
+        assert_eq!(body.as_ref(), expected);
+    }
 
     #[test]
     fn portfolio_snapshot_view_serializes_identically_to_dto() {

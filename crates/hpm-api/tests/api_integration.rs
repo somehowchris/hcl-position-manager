@@ -5635,7 +5635,7 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
 }
 
 #[tokio::test]
-async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication() {
+async fn full_positions_share_only_active_bodies_from_the_same_publication() {
     let state = build_test_state(test_api_config());
     let app = build_router(state.share());
     let read = |uri: &'static str| {
@@ -5657,10 +5657,14 @@ async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication
         .positions
         .push(make_test_position("first", "base", "weth", "100", "90"));
     state.set_portfolio(snapshot.clone());
-    let first = read("/v1/positions").await;
+    let first = read("/v1/positions?chain=base").await;
     assert_eq!(first.as_ref(), serde_json::to_vec(&snapshot).unwrap());
     let other = read("/v1/positions").await;
     assert_eq!(first.as_ptr(), other.as_ptr());
+    let again = read("/v1/positions").await;
+    assert_eq!(other.as_ptr(), again.as_ptr());
+    let same = read("/v1/positions?chain=8453&protocol=WETH").await;
+    assert_eq!(first.as_ptr(), same.as_ptr());
     let filtered = read("/v1/positions?protocol=other").await;
     let subset: PortfolioSnapshotDto = serde_json::from_slice(&filtered).unwrap();
     assert_eq!(subset.positions.len(), 0);
@@ -5673,6 +5677,12 @@ async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication
     assert_eq!(next.as_ref(), serde_json::to_vec(&snapshot).unwrap());
     assert_ne!(next, first);
     assert_eq!(first, other);
+
+    // All rows still match, but an attached graph requires scoped valuation.
+    let scoped = read("/v1/positions?chain=base").await;
+    let decoded: PortfolioSnapshotDto = serde_json::from_slice(&scoped).unwrap();
+    assert!(decoded.claim_graph.is_some());
+    assert_ne!(scoped, next);
 }
 
 fn make_test_position(
