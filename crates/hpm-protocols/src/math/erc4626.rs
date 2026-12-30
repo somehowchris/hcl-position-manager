@@ -237,6 +237,62 @@ fn div_3by2_mg(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, recip: u64) -> (u64,
     }
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "preserves zero-overhead inlining into mul_div_u128_wide direct quote path"
+)]
+#[inline(always)]
+fn div_u192_by_u64_norm(u: [u64; 3], dn: u64, recip: u64, shift: u32) -> (u128, bool) {
+    let [p0, p1, h0] = u;
+    let (u2, u1, u0) = if shift == 0 {
+        (h0, p1, p0)
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        (
+            (h0 << shift) | (p1 >> inv),
+            (p1 << shift) | (p0 >> inv),
+            p0 << shift,
+        )
+    };
+    if u2 == 0 && u1 < dn {
+        let (q0, rem0) = div_2by1_mg(u1, u0, dn, recip);
+        (u128::from(q0), rem0 != 0)
+    } else {
+        let (q1, rem1) = div_2by1_mg(u2, u1, dn, recip);
+        let (q0, rem0) = div_2by1_mg(rem1, u0, dn, recip);
+        (join_u128(q0, q1), rem0 != 0)
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "preserves zero-overhead inlining into mul_div_u128_wide direct quote path"
+)]
+#[inline(always)]
+fn div_u256_by_u128_norm(u: [u64; 4], dn1: u64, dn0: u64, recip: u64, shift: u32) -> (u128, bool) {
+    let [p0, p1, h0, h1] = u;
+    let (u3, u2, u1, u0) = if shift == 0 {
+        (h1, h0, p1, p0)
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        (
+            (h1 << shift) | (h0 >> inv),
+            (h0 << shift) | (p1 >> inv),
+            (p1 << shift) | (p0 >> inv),
+            p0 << shift,
+        )
+    };
+    if u3 == 0 && (u2 < dn1 || (u2 == dn1 && u1 < dn0)) {
+        let (q0, rem0) = div_3by2_mg(u2, u1, u0, dn1, dn0, recip);
+        (u128::from(q0), rem0 != 0)
+    } else {
+        let (q1, rem1) = div_3by2_mg(u3, u2, u1, dn1, dn0, recip);
+        let (r1_lo, r1_hi) = split_u128(rem1);
+        let (q0, rem0) = div_3by2_mg(r1_hi, r1_lo, u0, dn1, dn0, recip);
+        (join_u128(q0, q1), rem0 != 0)
+    }
+}
+
 /// Exact division-free widening `lhs * rhs / denom` over `u128` (`denom > 0`) returning
 /// `Some(result)` whenever the rounded quotient fits in `u128`.
 ///
@@ -244,7 +300,6 @@ fn div_3by2_mg(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, recip: u64) -> (u64,
 /// reciprocal division (zero `__udivti3` libcalls and single-step 3-by-2 whenever `quot < 2^64`).
 #[expect(
     clippy::inline_always,
-    clippy::too_many_lines,
     reason = "inlined division-free 256-by-128 mul_div so Rounding constant-folds with zero call overhead"
 )]
 #[inline(always)]
@@ -271,26 +326,9 @@ fn mul_div_u128_wide(lhs: u128, rhs: u128, denom: u128, rounding: Rounding) -> O
                 };
             }
             let shift = d0.leading_zeros();
-            let (dn, u2, u1, u0) = if shift == 0 {
-                (d0, 0u64, p1, p0)
-            } else {
-                let inv = 64u32.wrapping_sub(shift);
-                (
-                    d0 << shift,
-                    p1 >> inv,
-                    (p1 << shift) | (p0 >> inv),
-                    p0 << shift,
-                )
-            };
-            let recip = reciprocal_word(dn);
-            let (quot, rem_nonzero) = if u2 == 0 && u1 < dn {
-                let (q0, rem0) = div_2by1_mg(u1, u0, dn, recip);
-                (u128::from(q0), rem0 != 0)
-            } else {
-                let (q1, rem1) = div_2by1_mg(u2, u1, dn, recip);
-                let (q0, rem0) = div_2by1_mg(rem1, u0, dn, recip);
-                (join_u128(q0, q1), rem0 != 0)
-            };
+            let dn = d0.wrapping_shl(shift);
+            let (quot, rem_nonzero) =
+                div_u192_by_u64_norm([p0, p1, 0], dn, reciprocal_word(dn), shift);
             return match rounding {
                 Rounding::Down => Some(quot),
                 Rounding::Up => {
@@ -310,23 +348,12 @@ fn mul_div_u128_wide(lhs: u128, rhs: u128, denom: u128, rounding: Rounding) -> O
         }
         let (p0, p1) = split_u128(prod);
         let shift = d1.leading_zeros();
-        let (dn1, dn0, u2, u1, u0) = if shift == 0 {
-            (d1, d0, 0u64, p1, p0)
-        } else {
-            let inv = 64u32.wrapping_sub(shift);
-            (
-                (d1 << shift) | (d0 >> inv),
-                d0 << shift,
-                p1 >> inv,
-                (p1 << shift) | (p0 >> inv),
-                p0 << shift,
-            )
-        };
-        let recip = reciprocal_word(dn1);
-        let (q0, rem0) = div_3by2_mg(u2, u1, u0, dn1, dn0, recip);
+        let (dn0, dn1) = split_u128(denom.wrapping_shl(shift));
+        let (q0, rem_nonzero) =
+            div_u256_by_u128_norm([p0, p1, 0, 0], dn1, dn0, reciprocal_word(dn1), shift);
         return match rounding {
-            Rounding::Down => Some(u128::from(q0)),
-            Rounding::Up => Some(u128::from(q0).wrapping_add(u128::from(rem0 != 0))),
+            Rounding::Down => Some(q0),
+            Rounding::Up => Some(q0.wrapping_add(u128::from(rem_nonzero))),
         };
     }
 
@@ -350,51 +377,12 @@ fn mul_div_u128_wide(lhs: u128, rhs: u128, denom: u128, rounding: Rounding) -> O
 
     let (quot, rem_nonzero) = if d1 == 0 {
         let shift = d0.leading_zeros();
-        let (dn, u2, u1, u0) = if shift == 0 {
-            (d0, h0, p1, p0)
-        } else {
-            let inv = 64u32.wrapping_sub(shift);
-            (
-                d0 << shift,
-                (h0 << shift) | (p1 >> inv),
-                (p1 << shift) | (p0 >> inv),
-                p0 << shift,
-            )
-        };
-        let recip = reciprocal_word(dn);
-        if u2 == 0 && u1 < dn {
-            let (q0, rem0) = div_2by1_mg(u1, u0, dn, recip);
-            (u128::from(q0), rem0 != 0)
-        } else {
-            let (q1, rem1) = div_2by1_mg(u2, u1, dn, recip);
-            let (q0, rem0) = div_2by1_mg(rem1, u0, dn, recip);
-            (join_u128(q0, q1), rem0 != 0)
-        }
+        let dn = d0.wrapping_shl(shift);
+        div_u192_by_u64_norm([p0, p1, h0], dn, reciprocal_word(dn), shift)
     } else {
         let shift = d1.leading_zeros();
-        let (dn1, dn0, u3, u2, u1, u0) = if shift == 0 {
-            (d1, d0, h1, h0, p1, p0)
-        } else {
-            let inv = 64u32.wrapping_sub(shift);
-            (
-                (d1 << shift) | (d0 >> inv),
-                d0 << shift,
-                (h1 << shift) | (h0 >> inv),
-                (h0 << shift) | (p1 >> inv),
-                (p1 << shift) | (p0 >> inv),
-                p0 << shift,
-            )
-        };
-        let recip = reciprocal_word(dn1);
-        if u3 == 0 && (u2 < dn1 || (u2 == dn1 && u1 < dn0)) {
-            let (q0, rem0) = div_3by2_mg(u2, u1, u0, dn1, dn0, recip);
-            (u128::from(q0), rem0 != 0)
-        } else {
-            let (q1, rem1) = div_3by2_mg(u3, u2, u1, dn1, dn0, recip);
-            let (r1_lo, r1_hi) = split_u128(rem1);
-            let (q0, rem0) = div_3by2_mg(r1_hi, r1_lo, u0, dn1, dn0, recip);
-            (join_u128(q0, q1), rem0 != 0)
-        }
+        let (dn0, dn1) = split_u128(denom.wrapping_shl(shift));
+        div_u256_by_u128_norm([p0, p1, h0, h1], dn1, dn0, reciprocal_word(dn1), shift)
     };
     match rounding {
         Rounding::Down => Some(quot),
@@ -966,6 +954,147 @@ pub fn quote_erc4626_with_mode(
             // Convex Booster wraps/unwraps Curve LP tokens 1:1 (or at stored total_assets/total_supply
             // when configured as a reward wrapper) with standard pause & capacity guards.
             quote_erc4626_edge(state, direction, amount_in)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreparedErc4626Denom {
+    Identity,
+    U64(u64, u64, u32),
+    U128(u64, u64, u64, u32),
+}
+
+impl PreparedErc4626Denom {
+    #[inline]
+    fn new(mul_num: u128, den: u128) -> Self {
+        if mul_num == den {
+            return Self::Identity;
+        }
+        let (d0, d1) = split_u128(den);
+        if d1 == 0 {
+            let shift = d0.leading_zeros();
+            let dn = d0.wrapping_shl(shift);
+            Self::U64(dn, reciprocal_word(dn), shift)
+        } else {
+            let shift = d1.leading_zeros();
+            let (d0, d1) = split_u128(den.wrapping_shl(shift));
+            Self::U128(d1, d0, reciprocal_word(d1), shift)
+        }
+    }
+
+    #[inline]
+    fn mul_div_down(self, lhs: u128, rhs: u128, den: u128) -> Option<u128> {
+        if lhs == 0 {
+            return Some(0);
+        }
+        if matches!(self, Self::Identity) {
+            return Some(lhs);
+        }
+        let (hi, lo) = wide_mul_u128(lhs, rhs);
+        if hi >= den {
+            return None;
+        }
+        let (p0, p1) = split_u128(lo);
+        let (h0, h1) = split_u128(hi);
+        match self {
+            Self::Identity => Some(lhs),
+            Self::U64(dn, recip, shift) => {
+                Some(div_u192_by_u64_norm([p0, p1, h0], dn, recip, shift).0)
+            }
+            Self::U128(d1, d0, recip, shift) => Some(if hi == 0 && lo < den {
+                0
+            } else {
+                div_u256_by_u128_norm([p0, p1, h0, h1], d1, d0, recip, shift).0
+            }),
+        }
+    }
+}
+
+/// Prepared immutable read-only ERC-4626 / LST conversion quote context caching the normalized
+/// Möller–Granlund reciprocal of `total_assets` (Deposit) or `total_supply` (Redeem) across
+/// repeated probes with 0-wei bit-exact parity against [`quote_erc4626_with_mode`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedErc4626 {
+    ta: u128,
+    ts: u128,
+    cap: U256,
+    denom: PreparedErc4626Denom,
+    fee_bps: u16,
+    is_deposit: bool,
+}
+
+impl PreparedErc4626 {
+    /// Prepares a read-only `u128` ERC-4626 context matching [`quote_erc4626_with_mode`],
+    /// returning `None` for paused, one-way-redeem, invalid-fee, zero, or `> u128` states so the
+    /// caller falls back directly without heap allocation.
+    #[inline]
+    pub(super) fn try_prepare(
+        state: Erc4626EdgeState,
+        mode: WrapperMode,
+        direction: VaultDirection,
+    ) -> Option<Self> {
+        if mode == WrapperMode::OneWayMintOnly && direction == VaultDirection::Redeem {
+            return None;
+        }
+        let (cap, fee_bps, is_deposit) = match direction {
+            VaultDirection::Deposit => (state.max_deposit, state.entry_fee_bps, true),
+            VaultDirection::Redeem => (state.max_redeem, state.exit_fee_bps, false),
+        };
+        if state.pause_state != VaultPauseState::Active || u32::from(fee_bps) >= 10_000 {
+            return None;
+        }
+        let ta = u256_to_u128(state.total_assets)?;
+        let ts = u256_to_u128(state.total_supply)?;
+        if ta == 0 || ts == 0 {
+            return None;
+        }
+        let denom = if is_deposit {
+            PreparedErc4626Denom::new(ts, ta)
+        } else {
+            PreparedErc4626Denom::new(ta, ts)
+        };
+        Some(Self {
+            ta,
+            ts,
+            cap,
+            denom,
+            fee_bps,
+            is_deposit,
+        })
+    }
+
+    /// Evaluates an exact read-only `(amount_out, fee_paid)` on the cached `u128` path, returning
+    /// `None` only when `amount_in` or intermediate totals require full `U256` fallback.
+    #[inline]
+    pub(super) fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        if amount_in.is_zero() {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let amt = u256_to_u128(amount_in)?;
+        if u256_lt_u128(self.cap, amt) {
+            return None;
+        }
+        if self.is_deposit {
+            let fee = compute_bps_fee_up_u128(amt, self.fee_bps)?;
+            let net_assets = amt.checked_sub(fee)?;
+            let shares_out = self.denom.mul_div_down(net_assets, self.ts, self.ta)?;
+            self.ta.checked_add(net_assets)?;
+            self.ts.checked_add(shares_out)?;
+            Some(Ok((u128_to_u256(shares_out), u128_to_u256(fee))))
+        } else if amt <= self.ts {
+            let gross_assets = self.denom.mul_div_down(amt, self.ta, self.ts)?;
+            if gross_assets <= self.ta {
+                let fee = compute_bps_fee_up_u128(gross_assets, self.fee_bps)?;
+                Some(Ok((
+                    u128_to_u256(gross_assets.saturating_sub(fee)),
+                    u128_to_u256(fee),
+                )))
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 }

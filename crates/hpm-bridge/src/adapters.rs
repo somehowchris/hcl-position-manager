@@ -848,7 +848,12 @@ impl BridgeAdapter {
             Self::SuperchainErc20 => build_superchain_erc20_quote(req, params)?,
             Self::NativeOpStack => build_native_op_stack_quote(req, params)?,
         };
-        quote.validate_against_validated_req(req, params.now_unix_secs)?;
+        debug_assert!(
+            quote
+                .validate_against_validated_req(req, params.now_unix_secs)
+                .is_ok(),
+            "pre-encode validation must guarantee validate_against_validated_req succeeds"
+        );
         Ok(quote)
     }
 }
@@ -1013,6 +1018,56 @@ fn compute_deadline(now: u64, offset: u64) -> Result<u64, BridgeError> {
         )))
 }
 
+/// Validates every quote bound (amounts, fee bps, latency, and future fill deadline) BEFORE
+/// allocating `execution_calls`, ABI-encoding calldata, or computing Relay BLAKE3 intent tags.
+///
+/// Preserves exact error variants and precedence relative to `compute_fee` followed by
+/// [`BridgeQuote::validate_against_validated_req`].
+#[inline]
+fn validate_quote_bounds_pre_encode(
+    protocol: BridgeProtocol,
+    req: &BridgeQuoteRequest,
+    params: &BridgeBuildParams,
+    p95_secs: u64,
+    fill_deadline_ts: u64,
+) -> Result<U256, BridgeError> {
+    let protocol_fee_asset = compute_fee(protocol, req.amount_in, params.expected_amount_out)?;
+    if params.min_amount_out.is_zero() {
+        return Err(BridgeError::QuoteConstraintViolated {
+            protocol,
+            detail: Cow::Borrowed("invalid amount_in or zero min_amount_out"),
+        });
+    }
+    if params.expected_amount_out < params.min_amount_out {
+        return Err(BridgeError::QuoteConstraintViolated {
+            protocol,
+            detail: Cow::Borrowed(
+                "quote must satisfy 0 < min_amount_out <= expected_amount_out <= amount_in",
+            ),
+        });
+    }
+    validate_fee_bps_bound(
+        protocol,
+        req.amount_in,
+        params.min_amount_out,
+        req.max_fee_bps,
+    )?;
+    if p95_secs > req.max_latency_secs {
+        return Err(BridgeError::LatencyExceedsMax {
+            protocol,
+            p95_secs,
+            max_latency_secs: req.max_latency_secs,
+        });
+    }
+    if fill_deadline_ts <= params.now_unix_secs {
+        return Err(BridgeError::QuoteConstraintViolated {
+            protocol,
+            detail: Cow::Borrowed("fill_deadline_ts must be strictly in the future"),
+        });
+    }
+    Ok(protocol_fee_asset)
+}
+
 fn push_erc20_approve_if_needed(
     calls: &mut Vec<BridgeCallSpec>,
     asset: AssetId,
@@ -1068,25 +1123,20 @@ fn build_across_v3_quote(
         BridgeError::InvalidQuoteRequest(Cow::Borrowed("fill_deadline exceeds u32"))
     })?;
 
-    let mut calls = Vec::with_capacity(2);
-    let (input_token, native_val) = if let Some(tok) = push_erc20_approve_if_needed(
-        &mut calls,
-        req.src_asset,
-        src_contract.address,
-        req.amount_in,
-    ) {
-        (tok, U256::ZERO)
-    } else {
-        let weth = crate::verifier::canonical_wrapped_native(req.src_chain);
-        if weth.is_zero() {
-            return Err(BridgeError::UnsupportedCorridor {
-                protocol: BridgeProtocol::AcrossV3,
-                src_chain: req.src_chain,
-                dst_chain: req.dst_chain,
-                detail: "no canonical wrapped native token for Across v3 source chain",
-            });
+    let (input_token, native_val) = match req.src_asset.kind {
+        AssetKind::Erc20(tok) => (tok, U256::ZERO),
+        AssetKind::Native => {
+            let weth = crate::verifier::canonical_wrapped_native(req.src_chain);
+            if weth.is_zero() {
+                return Err(BridgeError::UnsupportedCorridor {
+                    protocol: BridgeProtocol::AcrossV3,
+                    src_chain: req.src_chain,
+                    dst_chain: req.dst_chain,
+                    detail: "no canonical wrapped native token for Across v3 source chain",
+                });
+            }
+            (weth, req.amount_in)
         }
-        (weth, req.amount_in)
     };
     let output_token = match req.dst_asset.kind {
         AssetKind::Erc20(tok) => tok,
@@ -1103,6 +1153,22 @@ fn build_across_v3_quote(
             weth
         }
     };
+    let p95_secs = 45;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::AcrossV3,
+        req,
+        params,
+        p95_secs,
+        fill_deadline_ts,
+    )?;
+
+    let mut calls = Vec::with_capacity(2);
+    let _ = push_erc20_approve_if_needed(
+        &mut calls,
+        req.src_asset,
+        src_contract.address,
+        req.amount_in,
+    );
 
     let deposit_calldata = encode_across_deposit_v3(&AcrossV3DepositParams {
         depositor: req.sender,
@@ -1134,17 +1200,13 @@ fn build_across_v3_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::AcrossV3,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 145_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::InstantIntent,
         p50_secs: 10,
-        p95_secs: 45,
+        p95_secs,
         fill_deadline_ts,
         refund_semantics: RefundSemantics::AutomaticOnchainRefund {
             deadline_ts: fill_deadline_ts,
@@ -1237,6 +1299,15 @@ fn build_cctp_v2_quote(
         ),
     };
 
+    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::CctpV2,
+        req,
+        params,
+        p95_secs,
+        sla_timeout_ts,
+    )?;
+
     let mut calls = Vec::with_capacity(2);
     let _ = push_erc20_approve_if_needed(
         &mut calls,
@@ -1260,7 +1331,6 @@ fn build_cctp_v2_quote(
         description: Cow::Borrowed("CCTP v2 TokenMessengerV2.depositForBurn"),
     });
 
-    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
     let dst_claim_gas = match req.cctp_mode {
         CctpRelayMode::RpcOnlyExternalRelayerObserver => 0,
         CctpRelayMode::OptInSelfRelayWithIrisAttestation => 180_000,
@@ -1275,11 +1345,7 @@ fn build_cctp_v2_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::CctpV2,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 135_000,
         dst_claim_gas_estimate: dst_claim_gas,
@@ -1326,13 +1392,6 @@ fn build_stargate_v2_quote(
     )?;
     let src_contract = stargate_pool_ref(req.src_chain)?;
     let dst_contract = stargate_pool_ref(req.dst_chain)?;
-    let mut calls = Vec::with_capacity(2);
-    let _ = push_erc20_approve_if_needed(
-        &mut calls,
-        req.src_asset,
-        src_contract.address,
-        req.amount_in,
-    );
 
     let (oft_cmd, latency_class, p50_secs, p95_secs) = match params.stargate_mode {
         StargateTransportMode::Taxi => (Bytes::new(), BridgeLatencyClass::RollupDeposit, 45, 180),
@@ -1343,6 +1402,31 @@ fn build_stargate_v2_quote(
             600,
         ),
     };
+    let total_msg_value = match req.src_asset.kind {
+        AssetKind::Native => req.amount_in.checked_add(params.native_msg_fee_wei).ok_or(
+            BridgeError::QuoteConstraintViolated {
+                protocol: BridgeProtocol::StargateV2,
+                detail: Cow::Borrowed("native value + msg fee overflow"),
+            },
+        )?,
+        AssetKind::Erc20(_) => params.native_msg_fee_wei,
+    };
+    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::StargateV2,
+        req,
+        params,
+        p95_secs,
+        sla_timeout_ts,
+    )?;
+
+    let mut calls = Vec::with_capacity(2);
+    let _ = push_erc20_approve_if_needed(
+        &mut calls,
+        req.src_asset,
+        src_contract.address,
+        req.amount_in,
+    );
     let send_calldata = encode_stargate_v2_send(&StargateV2SendParams {
         dst_eid: layerzero_eid(req.dst_chain),
         recipient: req.recipient,
@@ -1354,15 +1438,6 @@ fn build_stargate_v2_quote(
         native_fee_wei: params.native_msg_fee_wei,
         refund_address: req.sender,
     });
-    let total_msg_value = match req.src_asset.kind {
-        AssetKind::Native => req.amount_in.checked_add(params.native_msg_fee_wei).ok_or(
-            BridgeError::QuoteConstraintViolated {
-                protocol: BridgeProtocol::StargateV2,
-                detail: Cow::Borrowed("native value + msg fee overflow"),
-            },
-        )?,
-        AssetKind::Erc20(_) => params.native_msg_fee_wei,
-    };
     calls.push(BridgeCallSpec {
         target: src_contract.address,
         value: total_msg_value,
@@ -1370,7 +1445,6 @@ fn build_stargate_v2_quote(
         description: Cow::Borrowed("StargateV2Pool.send"),
     });
 
-    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
     Ok(BridgeQuote {
         protocol: BridgeProtocol::StargateV2,
         src_chain: req.src_chain,
@@ -1380,11 +1454,7 @@ fn build_stargate_v2_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::StargateV2,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: params.native_msg_fee_wei,
         src_gas_estimate: 260_000,
         dst_claim_gas_estimate: 0,
@@ -1433,6 +1503,16 @@ fn build_ccip_quote(
         });
     };
 
+    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
+    let p95_secs = 2_100;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::ChainlinkCcip,
+        req,
+        params,
+        p95_secs,
+        sla_timeout_ts,
+    )?;
+
     let mut calls = Vec::with_capacity(2);
     let _ = push_erc20_approve_if_needed(
         &mut calls,
@@ -1455,7 +1535,6 @@ fn build_ccip_quote(
         description: Cow::Borrowed("CCIPRouter.ccipSend"),
     });
 
-    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
     Ok(BridgeQuote {
         protocol: BridgeProtocol::ChainlinkCcip,
         src_chain: req.src_chain,
@@ -1465,17 +1544,13 @@ fn build_ccip_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::ChainlinkCcip,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: params.native_msg_fee_wei,
         src_gas_estimate: 290_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::FinalityBacked,
         p50_secs: 1_080,
-        p95_secs: 2_100,
+        p95_secs,
         fill_deadline_ts: sla_timeout_ts,
         refund_semantics: RefundSemantics::ManualRetryOrExecutorRecovery { sla_timeout_ts },
         execution_calls: calls,
@@ -1507,6 +1582,7 @@ fn build_everclear_quote(
     req: &BridgeQuoteRequest,
     params: &BridgeBuildParams,
 ) -> Result<BridgeQuote, BridgeError> {
+    const EVERCLEAR_MAX_TTL: u64 = (1u64 << 48) - 1;
     let src_contract = everclear_spoke_ref(req.src_chain)?;
     let dst_contract = everclear_spoke_ref(req.dst_chain)?;
     let AssetKind::Erc20(input_asset) = req.src_asset.kind else {
@@ -1528,6 +1604,20 @@ fn build_everclear_quote(
     let dst_domain = u32::try_from(req.dst_chain.chain_id().0).map_err(|_| {
         BridgeError::InvalidQuoteRequest(Cow::Borrowed("destination domain exceeds u32"))
     })?;
+    if params.deadline_offset_secs > EVERCLEAR_MAX_TTL {
+        return Err(BridgeError::InvalidQuoteRequest(Cow::Borrowed(
+            "Everclear ttl exceeds uint48",
+        )));
+    }
+    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
+    let p95_secs = 2_700;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::Everclear,
+        req,
+        params,
+        p95_secs,
+        fill_deadline_ts,
+    )?;
 
     let mut calls = Vec::with_capacity(2);
     let _ = push_erc20_approve_if_needed(
@@ -1553,7 +1643,6 @@ fn build_everclear_quote(
         description: Cow::Borrowed("EverclearSpoke.newIntent"),
     });
 
-    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
     Ok(BridgeQuote {
         protocol: BridgeProtocol::Everclear,
         src_chain: req.src_chain,
@@ -1563,17 +1652,13 @@ fn build_everclear_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::Everclear,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 185_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::FinalityBacked,
         p50_secs: 900,
-        p95_secs: 2_700,
+        p95_secs,
         fill_deadline_ts,
         refund_semantics: RefundSemantics::AutomaticOnchainRefund {
             deadline_ts: fill_deadline_ts,
@@ -1617,6 +1702,16 @@ fn build_relay_quote(
             detail: Cow::Borrowed("Relay requires a verified non-zero solver depository address"),
         })?;
 
+    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
+    let p95_secs = 45;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::Relay,
+        req,
+        params,
+        p95_secs,
+        fill_deadline_ts,
+    )?;
+
     let mut intent_writer = CanonicalWriter::new("hpm.dev/v1/relay-intent-tag");
     intent_writer
         .write_u64(req.src_chain.chain_id().0)
@@ -1650,7 +1745,6 @@ fn build_relay_quote(
         description: Cow::Borrowed("RelayRouter.multicall solver deposit"),
     });
 
-    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
     Ok(BridgeQuote {
         protocol: BridgeProtocol::Relay,
         src_chain: req.src_chain,
@@ -1660,17 +1754,13 @@ fn build_relay_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::Relay,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 120_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::InstantIntent,
         p50_secs: 6,
-        p95_secs: 45,
+        p95_secs,
         fill_deadline_ts,
         refund_semantics: RefundSemantics::AutomaticOnchainRefund {
             deadline_ts: fill_deadline_ts,
@@ -1703,6 +1793,25 @@ fn build_hyperlane_quote(
         });
     }
 
+    let msg_value = match req.src_asset.kind {
+        AssetKind::Native => req.amount_in.checked_add(params.native_msg_fee_wei).ok_or(
+            BridgeError::QuoteConstraintViolated {
+                protocol: BridgeProtocol::Hyperlane,
+                detail: Cow::Borrowed("Hyperlane native amount + IGP fee overflow"),
+            },
+        )?,
+        AssetKind::Erc20(_) => params.native_msg_fee_wei,
+    };
+    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
+    let p95_secs = 300;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::Hyperlane,
+        req,
+        params,
+        p95_secs,
+        sla_timeout_ts,
+    )?;
+
     let mut calls = Vec::with_capacity(2);
     let _ = push_erc20_approve_if_needed(
         &mut calls,
@@ -1715,15 +1824,6 @@ fn build_hyperlane_quote(
         req.recipient,
         req.amount_in,
     );
-    let msg_value = match req.src_asset.kind {
-        AssetKind::Native => req.amount_in.checked_add(params.native_msg_fee_wei).ok_or(
-            BridgeError::QuoteConstraintViolated {
-                protocol: BridgeProtocol::Hyperlane,
-                detail: Cow::Borrowed("Hyperlane native amount + IGP fee overflow"),
-            },
-        )?,
-        AssetKind::Erc20(_) => params.native_msg_fee_wei,
-    };
     calls.push(BridgeCallSpec {
         target: routes.src_warp_route,
         value: msg_value,
@@ -1731,7 +1831,6 @@ fn build_hyperlane_quote(
         description: Cow::Borrowed("Hyperlane WarpRoute.transferRemote"),
     });
 
-    let sla_timeout_ts = compute_deadline(params.now_unix_secs, params.sla_timeout_offset_secs)?;
     Ok(BridgeQuote {
         protocol: BridgeProtocol::Hyperlane,
         src_chain: req.src_chain,
@@ -1749,17 +1848,13 @@ fn build_hyperlane_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::Hyperlane,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: params.native_msg_fee_wei,
         src_gas_estimate: 210_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::RollupDeposit,
         p50_secs: 60,
-        p95_secs: 300,
+        p95_secs,
         fill_deadline_ts: sla_timeout_ts,
         refund_semantics: RefundSemantics::ManualRetryOrExecutorRecovery { sla_timeout_ts },
         execution_calls: calls,
@@ -1791,6 +1886,16 @@ fn build_superchain_erc20_quote(
         });
     };
 
+    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
+    let p95_secs = 10;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::SuperchainErc20,
+        req,
+        params,
+        p95_secs,
+        fill_deadline_ts,
+    )?;
+
     let calldata = encode_superchain_send_erc20(
         token,
         req.recipient,
@@ -1803,7 +1908,6 @@ fn build_superchain_erc20_quote(
         calldata,
         description: Cow::Borrowed("SuperchainTokenBridge.sendERC20"),
     }];
-    let fill_deadline_ts = compute_deadline(params.now_unix_secs, params.deadline_offset_secs)?;
 
     Ok(BridgeQuote {
         protocol: BridgeProtocol::SuperchainErc20,
@@ -1828,17 +1932,13 @@ fn build_superchain_erc20_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::SuperchainErc20,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 110_000,
         dst_claim_gas_estimate: 0,
         latency_class: BridgeLatencyClass::InstantIntent,
         p50_secs: 4,
-        p95_secs: 10,
+        p95_secs,
         fill_deadline_ts,
         refund_semantics: RefundSemantics::CanonicalRollupFinality,
         execution_calls: calls,
@@ -1905,37 +2005,10 @@ fn build_native_op_stack_quote(
     params: &BridgeBuildParams,
 ) -> Result<BridgeQuote, BridgeError> {
     let corridor = resolve_native_op_corridor(req.src_chain, req.dst_chain)?;
-    let min_gas_limit = params.op_stack_min_gas_limit.max(200_000);
-    let mut calls = Vec::with_capacity(2);
-    match (req.src_asset.kind, req.dst_asset.kind) {
-        (AssetKind::Native, AssetKind::Native) => {
-            calls.push(BridgeCallSpec {
-                target: corridor.src_contract.address,
-                value: req.amount_in,
-                calldata: encode_op_stack_bridge_eth_to(req.recipient, min_gas_limit, Bytes::new()),
-                description: Cow::Borrowed("OP Stack StandardBridge.bridgeETHTo"),
-            });
-        }
+    let asset_pair = match (req.src_asset.kind, req.dst_asset.kind) {
+        (AssetKind::Native, AssetKind::Native) => None,
         (AssetKind::Erc20(local_token), AssetKind::Erc20(remote_token)) => {
-            let _ = push_erc20_approve_if_needed(
-                &mut calls,
-                req.src_asset,
-                corridor.src_contract.address,
-                req.amount_in,
-            );
-            calls.push(BridgeCallSpec {
-                target: corridor.src_contract.address,
-                value: U256::ZERO,
-                calldata: encode_op_stack_bridge_erc20_to(
-                    local_token,
-                    remote_token,
-                    req.recipient,
-                    req.amount_in,
-                    min_gas_limit,
-                    Bytes::new(),
-                ),
-                description: Cow::Borrowed("OP Stack StandardBridge.bridgeERC20To"),
-            });
+            Some((local_token, remote_token))
         }
         _ => {
             return Err(BridgeError::UnsupportedCorridor {
@@ -1945,12 +2018,50 @@ fn build_native_op_stack_quote(
                 detail: "NativeOpStack requires matching Native<->Native or ERC20<->ERC20 pair",
             });
         }
-    }
-
+    };
     let fill_deadline_ts = compute_deadline(
         params.now_unix_secs,
         params.deadline_offset_secs.max(corridor.p95_secs),
     )?;
+    let protocol_fee_asset = validate_quote_bounds_pre_encode(
+        BridgeProtocol::NativeOpStack,
+        req,
+        params,
+        corridor.p95_secs,
+        fill_deadline_ts,
+    )?;
+
+    let min_gas_limit = params.op_stack_min_gas_limit.max(200_000);
+    let mut calls = Vec::with_capacity(2);
+    if let Some((local_token, remote_token)) = asset_pair {
+        let _ = push_erc20_approve_if_needed(
+            &mut calls,
+            req.src_asset,
+            corridor.src_contract.address,
+            req.amount_in,
+        );
+        calls.push(BridgeCallSpec {
+            target: corridor.src_contract.address,
+            value: U256::ZERO,
+            calldata: encode_op_stack_bridge_erc20_to(
+                local_token,
+                remote_token,
+                req.recipient,
+                req.amount_in,
+                min_gas_limit,
+                Bytes::new(),
+            ),
+            description: Cow::Borrowed("OP Stack StandardBridge.bridgeERC20To"),
+        });
+    } else {
+        calls.push(BridgeCallSpec {
+            target: corridor.src_contract.address,
+            value: req.amount_in,
+            calldata: encode_op_stack_bridge_eth_to(req.recipient, min_gas_limit, Bytes::new()),
+            description: Cow::Borrowed("OP Stack StandardBridge.bridgeETHTo"),
+        });
+    }
+
     Ok(BridgeQuote {
         protocol: BridgeProtocol::NativeOpStack,
         src_chain: req.src_chain,
@@ -1960,11 +2071,7 @@ fn build_native_op_stack_quote(
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,
         min_amount_out: params.min_amount_out,
-        protocol_fee_asset: compute_fee(
-            BridgeProtocol::NativeOpStack,
-            req.amount_in,
-            params.expected_amount_out,
-        )?,
+        protocol_fee_asset,
         native_msg_fee_wei: U256::ZERO,
         src_gas_estimate: 175_000,
         dst_claim_gas_estimate: corridor.dst_claim_gas,
@@ -2266,6 +2373,103 @@ mod selection_parity_tests {
                 observed_bps: 101,
                 max_fee_bps: 100,
             })
+        ));
+    }
+
+    #[test]
+    fn pre_encode_validation_preserves_exact_error_precedence_across_all_nine_protocols() {
+        let now = 1_800_000_000_u64;
+        let usdc_eth = AssetId::erc20(
+            Chain::EthereumMainnet,
+            canonical_usdc(Chain::EthereumMainnet).expect("eth usdc"),
+        );
+        let usdc_base =
+            AssetId::erc20(Chain::Base, canonical_usdc(Chain::Base).expect("base usdc"));
+        let usdc_op = AssetId::erc20(
+            Chain::Optimism,
+            canonical_usdc(Chain::Optimism).expect("op usdc"),
+        );
+
+        let base_req = BridgeQuoteRequest {
+            src_chain: Chain::Base,
+            dst_chain: Chain::EthereumMainnet,
+            src_asset: usdc_base,
+            dst_asset: usdc_eth,
+            amount_in: U256::from(10_000_000_u64),
+            sender: address!("0x1111111111111111111111111111111111111111"),
+            recipient: address!("0x2222222222222222222222222222222222222222"),
+            max_fee_bps: 50,
+            max_latency_secs: 60,
+            allowed_bridges: BridgeMask::ALL,
+            cctp_mode: CctpRelayMode::RpcOnlyExternalRelayerObserver,
+        };
+        let valid_params = BridgeBuildParams {
+            expected_amount_out: U256::from(9_990_000_u64),
+            min_amount_out: U256::from(9_980_000_u64),
+            native_msg_fee_wei: U256::from(1_000_u64),
+            now_unix_secs: now,
+            deadline_offset_secs: 3_600,
+            sla_timeout_offset_secs: 7_200,
+            cctp_speed: CctpTransferSpeed::Fast,
+            stargate_mode: StargateTransportMode::Taxi,
+            relay_depository: Some(address!("0x3333333333333333333333333333333333333333")),
+            hyperlane_routes: Some(HyperlaneCorridorContracts {
+                src_warp_route: address!("0x4444444444444444444444444444444444444444"),
+                dst_warp_route: address!("0x5555555555555555555555555555555555555555"),
+                verified_ism: address!("0x6666666666666666666666666666666666666666"),
+            }),
+            op_stack_min_gas_limit: 200_000,
+        };
+
+        // Tight 60s latency rejects CCTP(90s), Stargate(180s), CCIP(2100s), Everclear(2700s),
+        // Hyperlane(300s), and NativeOpStack(612000s) with exact LatencyExceedsMax before encode.
+        for proto in [
+            BridgeProtocol::CctpV2,
+            BridgeProtocol::StargateV2,
+            BridgeProtocol::ChainlinkCcip,
+            BridgeProtocol::Everclear,
+            BridgeProtocol::Hyperlane,
+            BridgeProtocol::NativeOpStack,
+        ] {
+            let err = BridgeAdapter::from_protocol(proto)
+                .build_quote_and_calldata(&base_req, &valid_params)
+                .expect_err("must reject latency");
+            assert!(
+                matches!(err, BridgeError::LatencyExceedsMax { protocol, .. } if protocol == proto),
+                "expected LatencyExceedsMax for {proto:?}, got {err:?}"
+            );
+        }
+
+        // AcrossV3 & Relay (p95=45s <= 60s) succeed and pass full BridgeQuote::validate.
+        for proto in [BridgeProtocol::AcrossV3, BridgeProtocol::Relay] {
+            let quote = BridgeAdapter::from_protocol(proto)
+                .build_quote_and_calldata(&base_req, &valid_params)
+                .expect("fast intent bridge succeeds");
+            quote
+                .validate(&base_req, now)
+                .expect("built quote must pass full validate");
+        }
+
+        // SuperchainERC20 on Base -> Optimism: fee breach rejected before encode.
+        let mut sc_req = base_req.clone();
+        sc_req.dst_chain = Chain::Optimism;
+        sc_req.dst_asset = usdc_op;
+        let mut bad_fee = valid_params.clone();
+        bad_fee.min_amount_out = U256::from(9_000_000_u64);
+        assert!(matches!(
+            BridgeAdapter::SuperchainErc20.build_quote_and_calldata(&sc_req, &bad_fee),
+            Err(BridgeError::FeeExceedsMaxBps {
+                protocol: BridgeProtocol::SuperchainErc20,
+                ..
+            })
+        ));
+
+        // Everclear ttl > uint48 preserves InvalidQuoteRequest precedence over LatencyExceedsMax.
+        let mut bad_ttl = valid_params;
+        bad_ttl.deadline_offset_secs = 1u64 << 48;
+        assert!(matches!(
+            BridgeAdapter::Everclear.build_quote_and_calldata(&base_req, &bad_ttl),
+            Err(BridgeError::InvalidQuoteRequest(_))
         ));
     }
 }

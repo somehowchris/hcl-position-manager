@@ -58,9 +58,8 @@ use crate::lowering_bridge::{
     infer_primary_chain, weth_for_chain,
 };
 use crate::output::{
-    EvaluatedOutputJson, JsonMode, OutputFormat, TerminalStyle, build_evaluated_outputs_json,
-    effective_output_format, glyphs, render_evaluated_outputs_human, write_stderr_line,
-    write_stdout_json, write_stdout_line,
+    EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
+    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
 };
 use crate::render_dag::render_plan_dag;
 use crate::rpc_bridge::{ManagedErpcClient, connect_chain_rpc};
@@ -117,11 +116,11 @@ pub struct PlanArgs {
 }
 
 #[derive(Debug, Serialize)]
-struct PlanCliOutput {
+struct PlanCliOutput<'a> {
     schema_version: &'static str,
     file: String,
     program_id: String,
-    outputs: BTreeMap<String, EvaluatedOutputJson>,
+    outputs: EvaluatedOutputs<'a>,
     plan: PlanResponse,
     route: Option<RouteJsonSummary>,
     external_quote_comparison: Option<ExternalQuoteComparisonJson>,
@@ -442,7 +441,7 @@ pub async fn run(
             schema_version: hpm_domain::SCHEMA_VERSION,
             file: file_display,
             program_id: format!("{:#x}", program.program_id.0),
-            outputs: build_evaluated_outputs_json(&program),
+            outputs: EvaluatedOutputs(Some(&program)),
             plan: planned.plan.response,
             route: route_summary,
             external_quote_comparison: external_comparison

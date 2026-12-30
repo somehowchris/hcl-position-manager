@@ -337,6 +337,47 @@ for (const route of ["/rails", "/positions"] as const) {
   });
 }
 
+test("Fleet replaces a stalled read on stream resync and shares the replacement with Positions", async ({ page }) => {
+  await page.addInitScript(() => {
+    class FleetStream extends EventTarget {
+      constructor() {
+        super();
+        for (const topic of ["portfolio.updated", "stream.resync_required"]) {
+          window.addEventListener(topic, () => {
+            this.dispatchEvent(new MessageEvent(topic, { data: "{}" }));
+          });
+        }
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: FleetStream });
+  });
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  await page.goto("/fleet", { waitUntil: "domcontentloaded" });
+  const grid = page.getByTestId("fleet-virtual-list");
+  await expect(grid).toContainText("Aave v3");
+
+  const reads: Route[] = [];
+  await page.route("**/api/hpm/v1/positions", (route) => { reads.push(route); });
+  await page.evaluate(() => window.dispatchEvent(new Event("portfolio.updated")));
+  await expect.poll(() => reads.length).toBe(1);
+  const cancelled = page.waitForEvent("requestfailed", (request) => request === reads[0]!.request());
+  await page.evaluate(() => window.dispatchEvent(new Event("stream.resync_required")));
+  await cancelled;
+  await expect.poll(() => reads.length).toBe(2);
+  await expect(grid).toContainText("Aave v3");
+
+  // The resync invalidated only the first generation. Navigation can still
+  // reuse this second live read while it is in flight.
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+  await expect(page).toHaveURL(/\/positions$/);
+  const json = buildStrataPositionsFixture();
+  (json.portfolio as { positions: JsonRecord[] }).positions[1]!.label = "After resync";
+  await reads[1]!.fulfill({ json });
+  await expect(page.getByTestId("strata-treegrid")).toContainText("After resync");
+  expect(reads).toHaveLength(2);
+});
+
 test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bursts", async ({ page }) => {
   await page.addInitScript(() => {
     class BurstStream extends EventTarget {

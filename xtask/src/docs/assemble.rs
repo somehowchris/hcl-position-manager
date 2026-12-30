@@ -28,7 +28,6 @@ use std::process::Command;
 use std::thread;
 
 use hpm_domain::DiagCode;
-use serde_json::json;
 
 use super::sha256_hex;
 use crate::heldout::{self, HeldOut};
@@ -745,12 +744,430 @@ struct CorpusCounts {
     first_party_pub_traits: usize,
 }
 
-fn read_crates_index_counts(dist_public: &Path) -> (usize, usize) {
-    let path = dist_public.join("data/crates-index.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return (0, 0);
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+const fn swar_has_json_special(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL_SUB: u64 = 0x2020_2020_2020_2020;
+    const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+    const BS_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let has_ctrl = w.wrapping_sub(CTRL_SUB) & !w & HI;
+    let xq = w ^ QUOTE_MASK;
+    let has_quote = xq.wrapping_sub(LO) & !xq & HI;
+    let xb = w ^ BS_MASK;
+    let has_bs = xb.wrapping_sub(LO) & !xb & HI;
+    (has_ctrl | has_quote | has_bs) != 0
+}
+
+fn push_usize_dec(out: &mut Vec<u8>, mut n: usize) {
+    if n < 10 {
+        out.push(b'0'.wrapping_add(u8::try_from(n).unwrap_or(0)));
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n >= 100 {
+        let pair = (n % 100).saturating_mul(2);
+        n /= 100;
+        if let (Some(&hi), Some(&lo)) = (DEC_DIGITS_LUT.get(pair), DEC_DIGITS_LUT.get(pair + 1)) {
+            pos = pos.saturating_sub(2);
+            if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+                dst.copy_from_slice(&[hi, lo]);
+            }
+        }
+    }
+    if n >= 10 {
+        let pair = n.saturating_mul(2);
+        if let (Some(&hi), Some(&lo)) = (DEC_DIGITS_LUT.get(pair), DEC_DIGITS_LUT.get(pair + 1)) {
+            pos = pos.saturating_sub(2);
+            if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+                dst.copy_from_slice(&[hi, lo]);
+            }
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(dst) = buf.get_mut(pos) {
+            *dst = b'0'.wrapping_add(u8::try_from(n).unwrap_or(0));
+        }
+    }
+    if let Some(slice) = buf.get(pos..) {
+        out.extend_from_slice(slice);
+    }
+}
+
+fn push_json_escaped_bytes(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
+            let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            if swar_has_json_special(u64::from_ne_bytes(arr)) {
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if start < i
+            && let Some(clean) = bytes.get(start..i)
+        {
+            out.extend_from_slice(clean);
+        }
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0C => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            ctrl => {
+                let hi = HEX_LOWER
+                    .get(usize::from(ctrl >> 4))
+                    .copied()
+                    .unwrap_or(b'0');
+                let lo = HEX_LOWER
+                    .get(usize::from(ctrl & 0x0F))
+                    .copied()
+                    .unwrap_or(b'0');
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+            }
+        }
+        i = i.saturating_add(1);
+        start = i;
+    }
+    if start < bytes.len()
+        && let Some(tail) = bytes.get(start..)
+    {
+        out.extend_from_slice(tail);
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while let Some(&b) = bytes.get(*pos) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            *pos = pos.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_plain_json_str<'a>(raw: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = raw.as_bytes();
+    if *bytes.get(*pos)? != b'"' {
+        return None;
+    }
+    let start = pos.saturating_add(1);
+    let mut i = start;
+    while i < bytes.len() {
+        while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
+            let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            if swar_has_json_special(u64::from_ne_bytes(arr)) {
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let &b = bytes.get(i)?;
+        if b == b'"' {
+            *pos = i.saturating_add(1);
+            return raw.get(start..i);
+        }
+        if b < 0x20 || b == b'\\' {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn skip_json_str_strict(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if *bytes.get(*pos)? != b'"' {
+        return None;
+    }
+    let mut i = pos.saturating_add(1);
+    while i < bytes.len() {
+        while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
+            let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            if swar_has_json_special(u64::from_ne_bytes(arr)) {
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let &b = bytes.get(i)?;
+        if b == b'"' {
+            *pos = i.saturating_add(1);
+            return Some(());
+        }
+        if b == b'\\' {
+            let &esc = bytes.get(i.saturating_add(1))?;
+            if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                i = i.saturating_add(2);
+                continue;
+            }
+            return None;
+        }
+        if b < 0x20 {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn parse_json_usize_strict(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let &first = bytes.get(*pos)?;
+    if first == b'0' {
+        let next_pos = pos.saturating_add(1);
+        if bytes
+            .get(next_pos)
+            .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'))
+        {
+            return None;
+        }
+        *pos = next_pos;
+        return Some(0);
+    }
+    if !matches!(first, b'1'..=b'9') {
+        return None;
+    }
+    let mut val: u64 = u64::from(first.saturating_sub(b'0'));
+    let mut i = pos.saturating_add(1);
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_digit() {
+            val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+            i = i.saturating_add(1);
+        } else if matches!(b, b'.' | b'e' | b'E') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    *pos = i;
+    usize::try_from(val).ok()
+}
+
+fn skip_json_int_strict(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let mut i = *pos;
+    if bytes.get(i) == Some(&b'-') {
+        i = i.saturating_add(1);
+    }
+    let &first = bytes.get(i)?;
+    if first == b'0' {
+        i = i.saturating_add(1);
+        if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+    } else if matches!(first, b'1'..=b'9') {
+        let mut digits = 1usize;
+        i = i.saturating_add(1);
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_digit() {
+                digits = digits.saturating_add(1);
+                if digits > 18 {
+                    return None;
+                }
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    } else {
+        return None;
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|&b| matches!(b, b'.' | b'e' | b'E'))
+    {
+        return None;
+    }
+    *pos = i;
+    Some(())
+}
+
+#[derive(Clone, Copy)]
+enum JsonSkipState {
+    Value,
+    AfterValue,
+    ObjKey,
+}
+
+fn skip_json_literal(bytes: &[u8], pos: &mut usize, lit: &[u8]) -> Option<()> {
+    if bytes.get(*pos..pos.saturating_add(lit.len())) != Some(lit) {
+        return None;
+    }
+    *pos = pos.saturating_add(lit.len());
+    Some(())
+}
+
+fn skip_json_value_strict(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let mut stack = [0u8; 64];
+    let mut depth = 0usize;
+    let mut state = JsonSkipState::Value;
+
+    loop {
+        match state {
+            JsonSkipState::Value => {
+                skip_json_ws(bytes, pos);
+                match *bytes.get(*pos)? {
+                    b'"' => {
+                        skip_json_str_strict(bytes, pos)?;
+                        state = JsonSkipState::AfterValue;
+                    }
+                    b'{' | b'[' => {
+                        let is_obj = *bytes.get(*pos)? == b'{';
+                        let close = if is_obj { b'}' } else { b']' };
+                        *pos = pos.saturating_add(1);
+                        skip_json_ws(bytes, pos);
+                        if bytes.get(*pos) == Some(&close) {
+                            *pos = pos.saturating_add(1);
+                            state = JsonSkipState::AfterValue;
+                        } else {
+                            *stack.get_mut(depth)? = close;
+                            depth = depth.saturating_add(1);
+                            state = if is_obj {
+                                JsonSkipState::ObjKey
+                            } else {
+                                JsonSkipState::Value
+                            };
+                        }
+                    }
+                    b't' => {
+                        skip_json_literal(bytes, pos, b"true")?;
+                        state = JsonSkipState::AfterValue;
+                    }
+                    b'f' => {
+                        skip_json_literal(bytes, pos, b"false")?;
+                        state = JsonSkipState::AfterValue;
+                    }
+                    b'n' => {
+                        skip_json_literal(bytes, pos, b"null")?;
+                        state = JsonSkipState::AfterValue;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        skip_json_int_strict(bytes, pos)?;
+                        state = JsonSkipState::AfterValue;
+                    }
+                    _ => return None,
+                }
+            }
+            JsonSkipState::ObjKey => {
+                skip_json_str_strict(bytes, pos)?;
+                skip_json_ws(bytes, pos);
+                if *bytes.get(*pos)? != b':' {
+                    return None;
+                }
+                *pos = pos.saturating_add(1);
+                state = JsonSkipState::Value;
+            }
+            JsonSkipState::AfterValue => {
+                if depth == 0 {
+                    return Some(());
+                }
+                skip_json_ws(bytes, pos);
+                let close = *stack.get(depth.saturating_sub(1))?;
+                let next = *bytes.get(*pos)?;
+                if next == close {
+                    *pos = pos.saturating_add(1);
+                    depth = depth.saturating_sub(1);
+                } else if next == b',' {
+                    *pos = pos.saturating_add(1);
+                    skip_json_ws(bytes, pos);
+                    state = if close == b'}' {
+                        JsonSkipState::ObjKey
+                    } else {
+                        JsonSkipState::Value
+                    };
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Zero-DOM single-pass extractor for top-level `crate_count` and `first_party_pub_traits` in
+/// `crates-index.json`, strictly validating the full document and returning `None` on any
+/// non-canonical syntax, escape in a top-level key, duplicate target key, float/huge int, or
+/// deep nesting so `parse_crates_index_counts_str` transparently falls back to `serde_json`.
+fn try_scan_crates_index_counts(raw: &str) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+    if *bytes.get(pos)? != b'{' {
+        return None;
+    }
+    pos = pos.saturating_add(1);
+    skip_json_ws(bytes, &mut pos);
+
+    let mut crate_count: Option<usize> = None;
+    let mut pub_traits: Option<usize> = None;
+
+    if bytes.get(pos) == Some(&b'}') {
+        pos = pos.saturating_add(1);
+    } else {
+        loop {
+            let key = scan_plain_json_str(raw, &mut pos)?;
+            skip_json_ws(bytes, &mut pos);
+            if *bytes.get(pos)? != b':' {
+                return None;
+            }
+            pos = pos.saturating_add(1);
+            skip_json_ws(bytes, &mut pos);
+            match key {
+                "crate_count" => {
+                    if crate_count.is_some() {
+                        return None;
+                    }
+                    crate_count = Some(parse_json_usize_strict(bytes, &mut pos)?);
+                }
+                "first_party_pub_traits" => {
+                    if pub_traits.is_some() {
+                        return None;
+                    }
+                    pub_traits = Some(parse_json_usize_strict(bytes, &mut pos)?);
+                }
+                _ => skip_json_value_strict(bytes, &mut pos)?,
+            }
+            skip_json_ws(bytes, &mut pos);
+            match *bytes.get(pos)? {
+                b',' => {
+                    pos = pos.saturating_add(1);
+                    skip_json_ws(bytes, &mut pos);
+                }
+                b'}' => {
+                    pos = pos.saturating_add(1);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    skip_json_ws(bytes, &mut pos);
+    (pos == bytes.len()).then_some((crate_count.unwrap_or(0), pub_traits.unwrap_or(0)))
+}
+
+fn parse_crates_index_counts_str(raw: &str) -> (usize, usize) {
+    if let Some(counts) = try_scan_crates_index_counts(raw) {
+        return counts;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return (0, 0);
     };
     let crates = val
@@ -764,6 +1181,14 @@ fn read_crates_index_counts(dist_public: &Path) -> (usize, usize) {
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
     (crates, traits)
+}
+
+fn read_crates_index_counts(dist_public: &Path) -> (usize, usize) {
+    let path = dist_public.join("data/crates-index.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (0, 0);
+    };
+    parse_crates_index_counts_str(&raw)
 }
 
 #[expect(
@@ -1080,6 +1505,71 @@ fn hash_manifest_targets(
     Ok(hashed)
 }
 
+fn format_docs_manifest_json(
+    canonical_prefix: &str,
+    git_sha: &str,
+    entries: &[HashedManifestEntry],
+) -> Vec<u8> {
+    let prefix_len = canonical_prefix.len();
+    let entries_cap: usize = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .rel
+                .len()
+                .saturating_mul(2)
+                .saturating_add(entry.kind.len())
+                .saturating_add(entry.sha256.len())
+                .saturating_add(prefix_len)
+                .saturating_add(168)
+        })
+        .sum();
+    let cap = entries_cap
+        .saturating_add(prefix_len)
+        .saturating_add(git_sha.len())
+        .saturating_add(hpm_domain::SCHEMA_VERSION.len())
+        .saturating_add(160);
+    let mut out = Vec::with_capacity(cap);
+
+    if entries.is_empty() {
+        out.extend_from_slice(b"{\n  \"entries\": [],\n");
+    } else {
+        out.extend_from_slice(b"{\n  \"entries\": [\n");
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    {\n      \"approx_tokens\": ");
+            push_usize_dec(&mut out, entry.bytes.div_ceil(4));
+            out.extend_from_slice(b",\n      \"bytes\": ");
+            push_usize_dec(&mut out, entry.bytes);
+            out.extend_from_slice(b",\n      \"kind\": \"");
+            push_json_escaped_bytes(&mut out, entry.kind);
+            out.extend_from_slice(b"\",\n      \"path\": \"/");
+            push_json_escaped_bytes(&mut out, &entry.rel);
+            out.extend_from_slice(b"\",\n      \"sha256\": \"");
+            push_json_escaped_bytes(&mut out, &entry.sha256);
+            out.extend_from_slice(b"\",\n      \"url\": \"");
+            push_json_escaped_bytes(&mut out, canonical_prefix);
+            out.push(b'/');
+            push_json_escaped_bytes(&mut out, &entry.rel);
+            out.extend_from_slice(b"\"\n    }");
+        }
+        out.extend_from_slice(b"\n  ],\n");
+    }
+
+    out.extend_from_slice(b"  \"entry_count\": ");
+    push_usize_dec(&mut out, entries.len());
+    out.extend_from_slice(b",\n  \"git_sha\": \"");
+    push_json_escaped_bytes(&mut out, git_sha);
+    out.extend_from_slice(b"\",\n  \"schema_version\": \"");
+    push_json_escaped_bytes(&mut out, hpm_domain::SCHEMA_VERSION);
+    out.extend_from_slice(b"\",\n  \"site_url\": \"");
+    push_json_escaped_bytes(&mut out, canonical_prefix);
+    out.extend_from_slice(b"\"\n}\n");
+    out
+}
+
 fn emit_docs_manifest(
     workspace_root: &Path,
     dist_public: &Path,
@@ -1108,35 +1598,12 @@ fn emit_docs_manifest(
 
     let eligible = collect_manifest_targets(dist_public)?;
     let hashed = hash_manifest_targets(eligible)?;
-    let entries: Vec<serde_json::Value> = hashed
-        .into_iter()
-        .map(|entry| {
-            let approx_tok = entry.bytes.div_ceil(4);
-            json!({
-                "path": format!("/{}", entry.rel),
-                "url": format!("{canonical_prefix}/{}", entry.rel),
-                "kind": entry.kind,
-                "bytes": entry.bytes,
-                "approx_tokens": approx_tok,
-                "sha256": entry.sha256,
-            })
-        })
-        .collect();
-
-    let manifest = json!({
-        "schema_version": hpm_domain::SCHEMA_VERSION,
-        "site_url": canonical_prefix,
-        "git_sha": git_sha,
-        "entry_count": entries.len(),
-        "entries": entries,
-    });
-    let mut raw = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("failed encoding docs-manifest.json: {e}"))?;
-    raw.push('\n');
-    fs::write(dist_public.join("docs-manifest.json"), raw.as_bytes())
+    let entry_count = hashed.len();
+    let raw = format_docs_manifest_json(canonical_prefix, &git_sha, &hashed);
+    fs::write(dist_public.join("docs-manifest.json"), &raw)
         .map_err(|e| format!("failed writing docs-manifest.json: {e}"))?;
 
-    Ok(entries.len())
+    Ok(entry_count)
 }
 
 const fn approx_tokens(text: &str) -> usize {
@@ -1949,5 +2416,138 @@ version = "0.1.0"
         )
         .expect_err("new planted file must fail step 6");
         assert!(err.contains("rustdoc/hpm_kernel/leak.html:1:"), "{err}");
+    }
+
+    #[test]
+    fn assemble_format_docs_manifest_matches_serde_json_byte_for_byte() {
+        let canonical_prefix = "https://somehowchris.github.io/hcl-position-manager";
+        let git_sha = "f3fb87e8fc1592d881278b6742892943cf3beda6";
+
+        let encode_ref =
+            |prefix: &str, sha: &str, items: &[super::HashedManifestEntry]| -> Vec<u8> {
+                let vals: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|entry| {
+                        let approx_tok = entry.bytes.div_ceil(4);
+                        serde_json::json!({
+                            "path": format!("/{}", entry.rel),
+                            "url": format!("{prefix}/{}", entry.rel),
+                            "kind": entry.kind,
+                            "bytes": entry.bytes,
+                            "approx_tokens": approx_tok,
+                            "sha256": entry.sha256,
+                        })
+                    })
+                    .collect();
+                let manifest = serde_json::json!({
+                    "schema_version": hpm_domain::SCHEMA_VERSION,
+                    "site_url": prefix,
+                    "git_sha": sha,
+                    "entry_count": vals.len(),
+                    "entries": vals,
+                });
+                let mut raw = serde_json::to_string_pretty(&manifest).expect("reference encode");
+                raw.push('\n');
+                raw.into_bytes()
+            };
+
+        // Empty manifest
+        assert_eq!(
+            super::format_docs_manifest_json(canonical_prefix, git_sha, &[]),
+            encode_ref(canonical_prefix, git_sha, &[]),
+            "empty manifest must match serde_json byte-for-byte"
+        );
+
+        // Escaping edge cases across every ASCII byte 0x00..=0x7F plus multibyte UTF-8
+        let mut all_ascii = String::with_capacity(140);
+        for b in 0u8..=127u8 {
+            all_ascii.push(char::from(b));
+        }
+        all_ascii.push_str("alpha-beta-gamma-delta");
+        let entries = vec![
+            super::HashedManifestEntry {
+                order_idx: 0,
+                rel: String::from("index.html"),
+                kind: "html",
+                bytes: 0,
+                sha256: "0".repeat(64),
+            },
+            super::HashedManifestEntry {
+                order_idx: 1,
+                rel: all_ascii,
+                kind: "markdown",
+                bytes: 12_345_678,
+                sha256: String::from("a\"b\\c\td\ne\rf"),
+            },
+            super::HashedManifestEntry {
+                order_idx: 2,
+                rel: String::from("guides/very-long-clean-swar-path-segment-0123456789.md"),
+                kind: "json",
+                bytes: 9,
+                sha256: String::from("deadbeef"),
+            },
+        ];
+        assert_eq!(
+            super::format_docs_manifest_json("https://example.com/\"q\"\\p", git_sha, &entries),
+            encode_ref("https://example.com/\"q\"\\p", git_sha, &entries),
+            "escaped and multi-entry manifest must match serde_json byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn assemble_crates_index_counts_scanner_matches_serde_json_and_fails_closed() {
+        let real_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("apps/docs/docs/public/data/crates-index.json");
+        let real_raw = std::fs::read_to_string(&real_path).expect("read crates-index.json");
+        let ref_counts = |raw: &str| -> (usize, usize) {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return (0, 0);
+            };
+            let crates = val
+                .get("crate_count")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let traits = val
+                .get("first_party_pub_traits")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            (crates, traits)
+        };
+
+        assert_eq!(
+            super::try_scan_crates_index_counts(&real_raw),
+            Some(ref_counts(&real_raw)),
+            "fast scanner must accept canonical crates-index.json without fallback"
+        );
+
+        let cases = [
+            "{}",
+            "{\"crate_count\": 0, \"first_party_pub_traits\": 0}",
+            "{\"first_party_pub_traits\": 7, \"nested\": [true, false, null, -42, {\"k\": \"a\\nb\\\"c\"}], \"crate_count\": 19}",
+            // Invalid JSON must fail closed to (0, 0) matching serde_json
+            "{\"crate_count\": 26, \"first_party_pub_traits\": 6,}",
+            "{\"crate_count\": 26, \"crates\": [1, 2,], \"first_party_pub_traits\": 6}",
+            "{\"crate_count\": 01, \"first_party_pub_traits\": 6}",
+            "{\"crate_count\": 26, \"first_party_pub_traits\": 6} trailing",
+            "{\"crate_count\": 26, \"bad\": \"unclosed",
+            "{\"crate_count\": 26, \"bad\": [1, 2}",
+            "{\"crate_count\": 26, \"bad\": 1e99999}",
+            // Valid non-canonical / fallback cases must still match serde_json identically
+            "{\"crate_count\": 1, \"crate_count\": 42, \"first_party_pub_traits\": 9}",
+            "{\"crate_count\": -5, \"first_party_pub_traits\": \"nope\"}",
+            "{\"crate_count\": 10.0, \"first_party_pub_traits\": 3}",
+            "[1, 2, 3]",
+        ];
+        for case in cases {
+            assert_eq!(
+                super::parse_crates_index_counts_str(case),
+                ref_counts(case),
+                "parity mismatch for case: {case}"
+            );
+        }
     }
 }

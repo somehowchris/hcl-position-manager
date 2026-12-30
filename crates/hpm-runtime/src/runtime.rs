@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use alloy_primitives::{Address, B256, U256};
 #[cfg(feature = "execution")]
@@ -601,7 +601,8 @@ pub struct HpmRuntime {
     saga_store: Option<Arc<CrossChainSagaStore>>,
     #[cfg(feature = "execution")]
     broadcaster: Option<Arc<Broadcaster>>,
-    router: Mutex<ConvexRouter>,
+    // Allocate the reusable scratchpad only on first candidate screening or routing.
+    router: LazyLock<Mutex<ConvexRouter>>,
     lazy_route_pages: LazyPageCache,
 }
 
@@ -636,7 +637,7 @@ impl HpmRuntime {
             saga_store: None,
             #[cfg(feature = "execution")]
             broadcaster: None,
-            router: Mutex::new(ConvexRouter::new()),
+            router: LazyLock::new(|| Mutex::new(ConvexRouter::new())),
             lazy_route_pages: LazyPageCache::new(),
         }
     }
@@ -5228,6 +5229,46 @@ mod venue_resolution_tests {
                 wire_kind: ShiftedWireKind::CowAmm,
             }
         );
+    }
+
+    #[test]
+    fn planning_without_a_swap_or_snapshot_leaves_the_router_uninitialized() {
+        use std::sync::{Arc, LazyLock};
+
+        use hpm_routing::TokenDemand;
+
+        use super::{
+            FlowDagArena, HpmRuntime, PlanAndRouteRequest, PlanInput, RouteRequest, RuntimeConfig,
+            RuntimeError,
+        };
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let runtime = HpmRuntime::new(config, Arc::new(load_contracts()));
+        assert_eq!(runtime.config().base_currency, base);
+        assert!(format!("{runtime:?}").contains("HpmRuntime"));
+        let plan = |route_request| PlanAndRouteRequest {
+            input: PlanInput::Arena(FlowDagArena::new()),
+            planner_config: None,
+            initial_diagnostics: Vec::new(),
+            route_request,
+            pool_snapshot: None,
+        };
+        let planned = runtime.plan_and_route(plan(None)).expect("plan only");
+        assert!(planned.route.is_none());
+
+        let token = AssetId::erc20(Chain::Base, Address::repeat_byte(1));
+        let route = RouteRequest::single_swap(
+            mk_fork_header(1, B256::repeat_byte(1), B256::ZERO).to_block_ref(),
+            TokenDemand::simple(base, token, U256::ONE, U256::ZERO),
+            base,
+            0,
+        );
+        assert!(matches!(
+            runtime.plan_and_route(plan(Some(&route))),
+            Err(RuntimeError::MissingComponent("indexer_store"))
+        ));
+        assert!(LazyLock::get(&runtime.router).is_none());
     }
 
     #[test]

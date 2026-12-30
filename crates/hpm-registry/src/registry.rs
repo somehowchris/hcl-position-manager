@@ -1048,10 +1048,8 @@ impl VerifiedContract {
 /// Maximum number of top-level items accepted in a single JSON ABI array.
 const MAX_ABI_ITEMS: usize = 16_384;
 
-/// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.json` or
-/// `contracts/manifest.toml`.
-#[derive(Clone, Debug)]
-pub struct ContractRegistry {
+#[derive(Debug)]
+struct ContractRegistryInner {
     schema_version: String,
     verified_blocks: BTreeMap<ChainId, u64>,
     contracts: Vec<VerifiedContract>,
@@ -1062,7 +1060,40 @@ pub struct ContractRegistry {
     unique_abi_cells: Vec<Arc<LazyAbiCell>>,
 }
 
+/// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.json` or
+/// `contracts/manifest.toml`.
+///
+/// Backed by an immutable `Arc` inner table so [`Self::share`] and [`Clone`] perform an O(1)
+/// reference-count increment with zero heap allocations.
+#[derive(Debug)]
+pub struct ContractRegistry {
+    inner: Arc<ContractRegistryInner>,
+}
+
+impl Clone for ContractRegistry {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+
 impl ContractRegistry {
+    /// Returns an O(1) shared handle to this immutable registry without copying any tables or ABIs.
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns `true` if `self` and `other` share the exact same underlying registry allocation.
+    #[must_use]
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Loads `manifest.json` (when present and at least as fresh as `manifest.toml`) or
     /// `manifest.toml` from `contracts_dir`, eagerly validates all EIP-55 addresses, proxy pins,
     /// CREATE2 deployment recipes, relative ABI path safety, and uniqueness constraints, and
@@ -1186,7 +1217,7 @@ impl ContractRegistry {
     ///
     /// Returns the first [`RegistryError`] encountered across all registered ABIs.
     pub fn verify_all(&self) -> Result<(), RegistryError> {
-        for cell in &self.unique_abi_cells {
+        for cell in &self.inner.unique_abi_cells {
             let _ = cell.get_or_verify_abi()?;
         }
         Ok(())
@@ -1297,61 +1328,67 @@ impl ContractRegistry {
         }
 
         Ok(Self {
-            schema_version: String::from(manifest.schema_version.as_str()),
-            verified_blocks,
-            contracts,
-            contracts_by_id,
-            contracts_by_addr,
-            contracts_by_abi_path,
-            abis_by_id,
-            unique_abi_cells,
+            inner: Arc::new(ContractRegistryInner {
+                schema_version: String::from(manifest.schema_version.as_str()),
+                verified_blocks,
+                contracts,
+                contracts_by_id,
+                contracts_by_addr,
+                contracts_by_abi_path,
+                abis_by_id,
+                unique_abi_cells,
+            }),
         })
     }
 
     /// Manifest schema version string (`"1.0.0"`).
     #[must_use]
     pub fn schema_version(&self) -> &str {
-        &self.schema_version
+        &self.inner.schema_version
     }
 
     /// Number of loaded verified contracts.
     #[must_use]
-    pub const fn contract_count(&self) -> usize {
-        self.contracts.len()
+    pub fn contract_count(&self) -> usize {
+        self.inner.contracts.len()
     }
 
     /// Number of distinct loaded ABI keys (standard IDs + relative ABI paths).
     #[must_use]
     pub fn abi_count(&self) -> usize {
-        self.abis_by_id.len()
+        self.inner.abis_by_id.len()
     }
 
     /// Pinned verification block numbers by [`ChainId`].
     #[must_use]
-    pub const fn verified_blocks(&self) -> &BTreeMap<ChainId, u64> {
-        &self.verified_blocks
+    pub fn verified_blocks(&self) -> &BTreeMap<ChainId, u64> {
+        &self.inner.verified_blocks
     }
 
     /// Looks up a verified contract by its manifest [`ContractId`] in O(1) time.
     #[must_use]
     pub fn get_by_id(&self, id: &ContractId) -> Option<&VerifiedContract> {
-        let &idx = self.contracts_by_id.get(id.as_str())?;
-        self.contracts.get(idx)
+        let &idx = self.inner.contracts_by_id.get(id.as_str())?;
+        self.inner.contracts.get(idx)
     }
 
     /// Looks up a verified contract by `(ChainId, Address)` in O(1) time.
     #[must_use]
     pub fn get_by_address(&self, chain_id: ChainId, address: Address) -> Option<&VerifiedContract> {
-        let &idx = self.contracts_by_addr.get(&(chain_id, address))?;
-        self.contracts.get(idx)
+        let &idx = self.inner.contracts_by_addr.get(&(chain_id, address))?;
+        self.inner.contracts.get(idx)
     }
 
     /// Looks up the first manifest-verified contract (in deterministic `ContractId` order)
     /// matching `(chain_id, abi_path)` in O(1) time without heap allocation.
     #[must_use]
     pub fn get_by_abi_path(&self, chain_id: ChainId, abi_path: &str) -> Option<&VerifiedContract> {
-        let &idx = self.contracts_by_abi_path.get(&chain_id)?.get(abi_path)?;
-        self.contracts.get(idx)
+        let &idx = self
+            .inner
+            .contracts_by_abi_path
+            .get(&chain_id)?
+            .get(abi_path)?;
+        self.inner.contracts.get(idx)
     }
 
     /// Verifies (on first access) and borrows a cached [`JsonAbi`] by standard ID or relative ABI
@@ -1364,6 +1401,7 @@ impl ContractRegistry {
     /// tamper/corruption.
     pub fn try_abi_ref(&self, abi_id: &str) -> Result<(B256, &JsonAbi), RegistryError> {
         let (sha, cell) = self
+            .inner
             .abis_by_id
             .get(abi_id)
             .ok_or_else(|| RegistryError::NotFound(String::from(abi_id)))?;
@@ -1380,6 +1418,7 @@ impl ContractRegistry {
     /// error on tamper/corruption.
     pub fn try_abi_arc(&self, abi_id: &str) -> Result<(B256, Arc<JsonAbi>), RegistryError> {
         let (sha, cell) = self
+            .inner
             .abis_by_id
             .get(abi_id)
             .ok_or_else(|| RegistryError::NotFound(String::from(abi_id)))?;
@@ -1438,7 +1477,7 @@ impl ContractRegistry {
 
     /// Iterates over all loaded verified contracts in deterministic `ContractId` order.
     pub fn iter_contracts(&self) -> impl Iterator<Item = &VerifiedContract> {
-        self.contracts.iter()
+        self.inner.contracts.iter()
     }
 
     /// Validates that `requested` preserves manifest proxy constraints whenever `(chain_id, address)`
@@ -1541,6 +1580,7 @@ impl ContractRegistry {
                     });
                 }
                 let (sha, cell) = self
+                    .inner
                     .abis_by_id
                     .get(abi_id.as_str())
                     .ok_or_else(|| RegistryError::NotFound(String::from(abi_id.as_str())))?;
@@ -3451,5 +3491,20 @@ source_repo = "test/test"
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn share_and_clone_reuse_underlying_arc_without_deep_copy() {
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("contracts");
+        let reg = ContractRegistry::load_from_dir(&contracts_dir).unwrap();
+        let shared = reg.share();
+        let cloned = reg.clone();
+        assert!(reg.ptr_eq(&shared));
+        assert!(reg.ptr_eq(&cloned));
+        assert_eq!(reg.contract_count(), shared.contract_count());
+        assert_eq!(reg.schema_version(), cloned.schema_version());
     }
 }

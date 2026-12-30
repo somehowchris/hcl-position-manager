@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -7,8 +8,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{
-    ApiMetrics, CompletedHttpSpan, OTLP_MAX_BATCH_BYTES, OTLP_QUEUE_CAPACITY, OtlpSpanExporter,
-    encode_otlp_json_batch, export_otlp_queue,
+    ApiMetrics, CompletedHttpSpan, OTLP_FALLBACK_BATCH, OTLP_MAX_BATCH_BYTES, OTLP_QUEUE_CAPACITY,
+    OtlpSpanExporter, encode_otlp_json_batch, export_otlp_queue,
 };
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -16,6 +17,17 @@ const TOO_LARGE: &[u8] =
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+// Count only spans dropped by the worker, excluding the collector's expected bodies.
+tokio::task_local! {
+    static RELEASED_SPANS: Arc<AtomicUsize>;
+}
+
+impl Drop for CompletedHttpSpan {
+    fn drop(&mut self) {
+        let _ = RELEASED_SPANS.try_with(|count| count.fetch_add(1, Ordering::Relaxed));
+    }
+}
 
 fn span(id: usize) -> CompletedHttpSpan {
     CompletedHttpSpan {
@@ -60,6 +72,8 @@ async fn receive(listener: &TcpListener, expected: &[CompletedHttpSpan]) -> TcpS
 
 // Optionally hold a single-span request open while filling the queue. Enqueue the final
 // spans and close the sender during the next POST. An empty reply drops the connection.
+// The allocation scanner reads this file independently of the parent module's test gate.
+#[cfg(test)]
 async fn check_drain(
     primer: Option<CompletedHttpSpan>,
     queued: &[CompletedHttpSpan],
@@ -82,6 +96,8 @@ async fn check_drain(
     let metrics = Arc::new(ApiMetrics::new());
     let (tx, rx) = mpsc::channel(OTLP_QUEUE_CAPACITY);
     let worker = export_otlp_queue(rx, client, url, Arc::clone(&metrics));
+    let released = Arc::new(AtomicUsize::new(0));
+    let worker = RELEASED_SPANS.scope(Arc::clone(&released), worker);
     let collector = async move {
         let exporter = OtlpSpanExporter { tx: Some(tx) };
         let first = if let Some(item) = primer {
@@ -93,12 +109,21 @@ async fn check_drain(
         for item in queued {
             exporter.record_span(item.clone());
         }
+        let mut settled = usize::from(first.is_some());
         if let Some(mut socket) = first {
             socket.write_all(OK).await.expect("release first POST");
         }
         let mut sender = Some(exporter);
         for (expected, reply) in replies {
             let mut socket = receive(&listener, expected).await;
+            assert_eq!(
+                released.load(Ordering::Relaxed),
+                settled,
+                "release settled spans before waiting for the next reply"
+            );
+            if *reply != TOO_LARGE || expected.len() <= OTLP_FALLBACK_BATCH {
+                settled += expected.len();
+            }
             if let Some(sender) = sender.take() {
                 for item in final_spans {
                     sender.record_span(item.clone());
@@ -112,6 +137,10 @@ async fn check_drain(
     })
     .await
     .expect("worker must finish draining after sender drop");
+    assert_counts(&metrics, successes, failures);
+}
+
+fn assert_counts(metrics: &ApiMetrics, successes: usize, failures: usize) {
     let text = metrics.render_prometheus();
     assert!(
         text.contains(&format!("hpm_otlp_spans_exported_total {successes}\n")),
@@ -130,6 +159,44 @@ fn exporter_stays_disabled_without_a_runtime() {
         Arc::new(ApiMetrics::new()),
     );
     assert!(!exporter.is_enabled(), "no worker without a runtime");
+}
+
+#[test]
+fn runtime_shutdown_counts_only_the_in_flight_post_as_failed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let metrics = Arc::new(ApiMetrics::new());
+    let collect = async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind collector");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("collector address")
+        );
+        let exporter = OtlpSpanExporter::start_optional(Some(&url), Arc::clone(&metrics));
+        exporter.record_span(span(1));
+        let mut first = receive(&listener, &[span(1)]).await;
+        let queued: Vec<_> = (2..=257).map(span).collect();
+        for item in &queued {
+            exporter.record_span(item.clone());
+        }
+        first.write_all(OK).await.expect("acknowledge first POST");
+        let held = receive(&listener, &queued).await;
+        exporter.record_span(span(258)); // Queued, but never attempted.
+        drop(exporter);
+        assert_counts(&metrics, 1, 0);
+        held
+    };
+    let held = runtime
+        .block_on(async { timeout(Duration::from_secs(10), collect).await })
+        .expect("receive both POSTs");
+    // Keep the socket open so only runtime shutdown can interrupt the pending reply.
+    drop(runtime);
+    assert_counts(&metrics, 1, 1);
+    drop(held);
 }
 
 #[tokio::test]
@@ -225,6 +292,29 @@ async fn size_rejection_falls_back_once_even_if_smaller_post_is_rejected() {
         ],
         35,
         2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn split_releases_accepted_rejected_and_unconfirmed_prefixes_in_order() {
+    let queued: Vec<_> = (2..=50).map(span).collect();
+    let (accepted, tail) = queued.split_at(16);
+    let (rejected, tail) = tail.split_at(16);
+    let (unconfirmed, last) = tail.split_at(16);
+    check_drain(
+        Some(span(1)),
+        &queued,
+        &[],
+        &[
+            (&queued, TOO_LARGE),
+            (accepted, OK),
+            (rejected, TOO_LARGE),
+            (unconfirmed, b""),
+            (last, OK),
+        ],
+        18,
+        3,
     )
     .await;
 }

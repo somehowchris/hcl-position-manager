@@ -46,6 +46,444 @@ const ERC20_INCREASE_ALLOWANCE_SELECTOR: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 const ERC20_TRANSFER_FROM_SELECTOR: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
 
+const ERC20_APPROVE_U32: u32 = u32::from_be_bytes(ERC20_APPROVE_SELECTOR);
+const ERC20_INCREASE_ALLOWANCE_U32: u32 = u32::from_be_bytes(ERC20_INCREASE_ALLOWANCE_SELECTOR);
+const ERC20_TRANSFER_U32: u32 = u32::from_be_bytes(ERC20_TRANSFER_SELECTOR);
+const ERC20_TRANSFER_FROM_U32: u32 = u32::from_be_bytes(ERC20_TRANSFER_FROM_SELECTOR);
+
+const PACKED_EMPTY_BUCKET: u32 = u32::MAX;
+const PACKED_INDEX_MASK: u32 = 0x00FF_FFFF;
+const PACKED_MAX_LEN: usize = 0x00FF_FFFE;
+const STACK_SMALL_CAP: usize = 8;
+const STACK_MED_CAP: usize = 32;
+const STACK_BOUNDARY_SLOTS: usize = 64;
+const STACK_EXEC_SLOTS: usize = 128;
+const STACK_EMPTY_U8: u8 = u8::MAX;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^ (x >> 32)
+}
+
+#[inline]
+const fn mix32(mut x: u32) -> u32 {
+    x = x.wrapping_mul(0x9e37_79b1);
+    x ^ (x >> 16)
+}
+
+#[inline]
+fn packed_tag(hash: u64) -> u32 {
+    u32::try_from(hash >> 56).unwrap_or(0).min(0xFE) << 24
+}
+
+#[inline]
+fn eq_addr(a: Address, b: Address) -> bool {
+    let (Some((a0, _)), Some((_, a1))) = (
+        a.0.0.split_first_chunk::<16>(),
+        a.0.0.split_last_chunk::<4>(),
+    ) else {
+        return a == b;
+    };
+    let (Some((b0, _)), Some((_, b1))) = (
+        b.0.0.split_first_chunk::<16>(),
+        b.0.0.split_last_chunk::<4>(),
+    ) else {
+        return a == b;
+    };
+    ((u128::from_ne_bytes(*a0) ^ u128::from_ne_bytes(*b0))
+        | u128::from(u32::from_ne_bytes(*a1) ^ u32::from_ne_bytes(*b1)))
+        == 0
+}
+
+#[inline]
+fn hash_addr(addr: Address) -> u64 {
+    let (chunks, rem) = addr.0.0.as_chunks::<8>();
+    let w0 = chunks.first().copied().map_or(0, u64::from_ne_bytes);
+    let w1 = chunks.get(1).copied().map_or(0, u64::from_ne_bytes);
+    let w2 = rem
+        .split_first_chunk::<4>()
+        .map_or(0, |(c, _)| u64::from(u32::from_ne_bytes(*c)));
+    mix64(w0 ^ w1.rotate_left(19) ^ w2.rotate_left(41))
+}
+
+#[inline]
+fn hash_b256_head(id: B256) -> u64 {
+    let (chunks, _) = id.0.as_chunks::<8>();
+    let w0 = chunks.first().copied().map_or(0, u64::from_ne_bytes);
+    let w1 = chunks.get(1).copied().map_or(0, u64::from_ne_bytes);
+    mix64(w0 ^ w1.rotate_left(17))
+}
+
+#[inline]
+fn probe_packed<E>(
+    buckets: &[u32],
+    entries: &[E],
+    hash: u64,
+    mut matches: impl FnMut(&E) -> bool,
+) -> Option<Result<usize, usize>> {
+    let mask = buckets.len().checked_sub(1)?;
+    let tag = packed_tag(hash);
+    let mut s = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+    for _ in 0..buckets.len() {
+        let p = buckets.get(s).copied().unwrap_or(PACKED_EMPTY_BUCKET);
+        if p == PACKED_EMPTY_BUCKET {
+            return Some(Err(s));
+        }
+        if (p & !PACKED_INDEX_MASK) == tag {
+            let idx = usize::try_from(p & PACKED_INDEX_MASK).unwrap_or(usize::MAX);
+            if entries.get(idx).is_some_and(&mut matches) {
+                return Some(Ok(idx));
+            }
+        }
+        s = s.wrapping_add(1) & mask;
+    }
+    None
+}
+
+/// Zero-alloc (`<= 32`) / packed 4B `(tag8 | idx24)` (`> 32`) `BoundaryId` -> slice-index lookup.
+enum BoundaryIndex {
+    Inline,
+    Stack64 { slots: [u8; STACK_BOUNDARY_SLOTS] },
+    Packed { buckets: Vec<u32> },
+}
+
+impl BoundaryIndex {
+    fn build<T>(
+        items: &[T],
+        mut key_of: impl FnMut(&T) -> BoundaryId,
+        mut on_dup: impl FnMut(usize, &T) -> Result<(), ExecError>,
+    ) -> Result<Self, ExecError> {
+        let len = items.len();
+        if len <= STACK_SMALL_CAP {
+            for (i, item) in items.iter().enumerate() {
+                let k = key_of(item);
+                if let Some(prev_idx) = items
+                    .get(..i)
+                    .unwrap_or(&[])
+                    .iter()
+                    .position(|prev| key_of(prev) == k)
+                {
+                    on_dup(prev_idx, item)?;
+                }
+            }
+            return Ok(Self::Inline);
+        }
+        if len <= STACK_MED_CAP {
+            let mut slots = [STACK_EMPTY_U8; STACK_BOUNDARY_SLOTS];
+            let mask = STACK_BOUNDARY_SLOTS.saturating_sub(1);
+            for (i, item) in items.iter().enumerate() {
+                let k = key_of(item);
+                let mut s = usize::try_from(mix32(k.0)).unwrap_or(0) & mask;
+                for _ in 0..STACK_BOUNDARY_SLOTS {
+                    let cur = slots.get(s).copied().unwrap_or(STACK_EMPTY_U8);
+                    if cur == STACK_EMPTY_U8 {
+                        if let Some(dst) = slots.get_mut(s) {
+                            *dst = u8::try_from(i).unwrap_or(STACK_EMPTY_U8);
+                        }
+                        break;
+                    }
+                    let prev_idx = usize::from(cur);
+                    if items.get(prev_idx).is_some_and(|prev| key_of(prev) == k) {
+                        on_dup(prev_idx, item)?;
+                        break;
+                    }
+                    s = s.wrapping_add(1) & mask;
+                }
+            }
+            return Ok(Self::Stack64 { slots });
+        }
+        let cap = len
+            .saturating_mul(2)
+            .max(STACK_BOUNDARY_SLOTS)
+            .checked_next_power_of_two()
+            .unwrap_or_else(|| len.saturating_mul(2));
+        let mut buckets = vec![PACKED_EMPTY_BUCKET; cap];
+        for (i, item) in items.iter().enumerate() {
+            let k = key_of(item);
+            let h = mix64(u64::from(k.0));
+            match probe_packed(&buckets, items, h, |prev| key_of(prev) == k) {
+                Some(Ok(prev_idx)) => on_dup(prev_idx, item)?,
+                Some(Err(slot)) => {
+                    if let (Ok(idx_u32), Some(dst)) = (u32::try_from(i), buckets.get_mut(slot)) {
+                        *dst = packed_tag(h) | idx_u32;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(Self::Packed { buckets })
+    }
+
+    #[inline]
+    fn find<T>(
+        &self,
+        items: &[T],
+        target: BoundaryId,
+        key_of: impl Fn(&T) -> BoundaryId,
+    ) -> Option<usize> {
+        match self {
+            Self::Inline => items.iter().position(|item| key_of(item) == target),
+            Self::Stack64 { slots } => {
+                let mask = STACK_BOUNDARY_SLOTS.saturating_sub(1);
+                let mut s = usize::try_from(mix32(target.0)).unwrap_or(0) & mask;
+                for _ in 0..STACK_BOUNDARY_SLOTS {
+                    let cur = slots.get(s).copied().unwrap_or(STACK_EMPTY_U8);
+                    if cur == STACK_EMPTY_U8 {
+                        return None;
+                    }
+                    let idx = usize::from(cur);
+                    if items.get(idx).is_some_and(|item| key_of(item) == target) {
+                        return Some(idx);
+                    }
+                    s = s.wrapping_add(1) & mask;
+                }
+                None
+            }
+            Self::Packed { buckets } => {
+                let h = mix64(u64::from(target.0));
+                match probe_packed(buckets, items, h, |item| key_of(item) == target) {
+                    Some(Ok(idx)) => Some(idx),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoundarySpendErr {
+    boundary_id: BoundaryId,
+    detail: &'static str,
+}
+
+#[cold]
+#[inline(never)]
+const fn invalid_boundary_err(err: BoundarySpendErr) -> ExecError {
+    ExecError::InvalidBoundaryReservation {
+        boundary_id: err.boundary_id,
+        detail: Cow::Borrowed(err.detail),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Erc20SpendEntry {
+    token: Address,
+    boundary_id: BoundaryId,
+    max_approved: U256,
+    debit: U256,
+}
+
+impl Erc20SpendEntry {
+    const EMPTY: Self = Self {
+        token: Address::ZERO,
+        boundary_id: BoundaryId(0),
+        max_approved: U256::ZERO,
+        debit: U256::ZERO,
+    };
+}
+
+#[inline]
+fn update_min_token(
+    min_tb: &mut Option<(Address, BoundaryId)>,
+    token: Address,
+    boundary_id: BoundaryId,
+) {
+    if min_tb.is_none_or(|(min_tok, _)| token < min_tok) {
+        *min_tb = Some((token, boundary_id));
+    }
+}
+
+#[inline]
+fn add_approved_amount(
+    dst: &mut U256,
+    amount: U256,
+    boundary_id: BoundaryId,
+) -> Result<(), BoundarySpendErr> {
+    *dst = dst.checked_add(amount).ok_or(BoundarySpendErr {
+        boundary_id,
+        detail: "approved ERC-20 boundary spend sum overflow",
+    })?;
+    Ok(())
+}
+
+/// Zero-heap-alloc open-addressed ERC-20 approved-spend & debit table for `<= CAP` claims.
+struct StackErc20Ledger<const SLOTS: usize, const CAP: usize> {
+    slots: [u8; SLOTS],
+    entries: [Erc20SpendEntry; CAP],
+    len: usize,
+    min_token_boundary: Option<(Address, BoundaryId)>,
+}
+
+impl<const SLOTS: usize, const CAP: usize> StackErc20Ledger<SLOTS, CAP> {
+    fn from_claims(claims: &[ActiveSubmissionClaimRecord]) -> Result<Self, BoundarySpendErr> {
+        let mut ledger = Self {
+            slots: [STACK_EMPTY_U8; SLOTS],
+            entries: [Erc20SpendEntry::EMPTY; CAP],
+            len: 0,
+            min_token_boundary: None,
+        };
+        let mask = SLOTS.saturating_sub(1);
+        for claim in claims {
+            let AssetKind::Erc20(token) = claim.dst_asset.kind else {
+                continue;
+            };
+            let boundary_id = claim.boundary_id;
+            let mut s = usize::try_from(hash_addr(token)).unwrap_or(0) & mask;
+            for _ in 0..SLOTS {
+                let cur = ledger.slots.get(s).copied().unwrap_or(STACK_EMPTY_U8);
+                if cur == STACK_EMPTY_U8 {
+                    let idx = ledger.len;
+                    if let (Some(dst_entry), Some(dst_slot), Ok(idx_u8)) = (
+                        ledger.entries.get_mut(idx),
+                        ledger.slots.get_mut(s),
+                        u8::try_from(idx),
+                    ) {
+                        *dst_entry = Erc20SpendEntry {
+                            token,
+                            boundary_id,
+                            max_approved: claim.approved_spend_amount,
+                            debit: U256::ZERO,
+                        };
+                        *dst_slot = idx_u8;
+                        ledger.len = idx.saturating_add(1);
+                        update_min_token(&mut ledger.min_token_boundary, token, boundary_id);
+                    }
+                    break;
+                }
+                if let Some(entry) = ledger.entries.get_mut(usize::from(cur))
+                    && eq_addr(entry.token, token)
+                {
+                    add_approved_amount(
+                        &mut entry.max_approved,
+                        claim.approved_spend_amount,
+                        boundary_id,
+                    )?;
+                    break;
+                }
+                s = s.wrapping_add(1) & mask;
+            }
+        }
+        Ok(ledger)
+    }
+
+    #[inline]
+    fn find_entry_mut(&mut self, token: Address) -> Option<&mut Erc20SpendEntry> {
+        let mask = SLOTS.saturating_sub(1);
+        let mut s = usize::try_from(hash_addr(token)).unwrap_or(0) & mask;
+        for _ in 0..SLOTS {
+            let cur = self.slots.get(s).copied().unwrap_or(STACK_EMPTY_U8);
+            if cur == STACK_EMPTY_U8 {
+                return None;
+            }
+            let idx = usize::from(cur);
+            if self
+                .entries
+                .get(idx)
+                .is_some_and(|e| eq_addr(e.token, token))
+            {
+                return self.entries.get_mut(idx);
+            }
+            s = s.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn reset_debits(&mut self) {
+        for e in self.entries.get_mut(..self.len).unwrap_or(&mut []) {
+            e.debit = U256::ZERO;
+        }
+    }
+
+    fn default_boundary(&self) -> BoundaryId {
+        self.min_token_boundary.map_or(BoundaryId(0), |(_, id)| id)
+    }
+}
+
+/// Pre-sized packed 4B `(tag8 | idx24)` ERC-20 ledger for `> 32` claims.
+struct PackedErc20Ledger {
+    buckets: Vec<u32>,
+    entries: Vec<Erc20SpendEntry>,
+    min_token_boundary: Option<(Address, BoundaryId)>,
+}
+
+impl PackedErc20Ledger {
+    fn from_claims(
+        claims: &[ActiveSubmissionClaimRecord],
+        erc20_count: usize,
+    ) -> Result<Option<Self>, BoundarySpendErr> {
+        let Some(cap) = erc20_count
+            .saturating_mul(2)
+            .max(64)
+            .checked_next_power_of_two()
+        else {
+            return Ok(None);
+        };
+        let mut ledger = Self {
+            buckets: vec![PACKED_EMPTY_BUCKET; cap],
+            entries: Vec::with_capacity(erc20_count),
+            min_token_boundary: None,
+        };
+        for claim in claims {
+            let AssetKind::Erc20(token) = claim.dst_asset.kind else {
+                continue;
+            };
+            let boundary_id = claim.boundary_id;
+            let h = hash_addr(token);
+            match probe_packed(&ledger.buckets, &ledger.entries, h, |e| {
+                eq_addr(e.token, token)
+            }) {
+                Some(Ok(idx)) => {
+                    if let Some(entry) = ledger.entries.get_mut(idx) {
+                        add_approved_amount(
+                            &mut entry.max_approved,
+                            claim.approved_spend_amount,
+                            boundary_id,
+                        )?;
+                    }
+                }
+                Some(Err(slot)) => {
+                    let Ok(idx_u32) = u32::try_from(ledger.entries.len()) else {
+                        return Ok(None);
+                    };
+                    ledger.entries.push(Erc20SpendEntry {
+                        token,
+                        boundary_id,
+                        max_approved: claim.approved_spend_amount,
+                        debit: U256::ZERO,
+                    });
+                    if let Some(dst) = ledger.buckets.get_mut(slot) {
+                        *dst = packed_tag(h) | idx_u32;
+                    }
+                    update_min_token(&mut ledger.min_token_boundary, token, boundary_id);
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ledger))
+    }
+
+    #[inline]
+    fn find_entry_mut(&mut self, token: Address) -> Option<&mut Erc20SpendEntry> {
+        let h = hash_addr(token);
+        let Ok(idx) = probe_packed(&self.buckets, &self.entries, h, |e| eq_addr(e.token, token))?
+        else {
+            return None;
+        };
+        self.entries.get_mut(idx)
+    }
+
+    fn reset_debits(&mut self) {
+        for e in &mut self.entries {
+            e.debit = U256::ZERO;
+        }
+    }
+
+    fn default_boundary(&self) -> BoundaryId {
+        self.min_token_boundary.map_or(BoundaryId(0), |(_, id)| id)
+    }
+}
+
 /// Execution mode separating live broadcast from dry-run preview (zero `bool` parameters).
 #[expect(
     clippy::exhaustive_enums,
@@ -463,21 +901,19 @@ fn build_persisted_claim_queries<'a>(
     ExecError,
 > {
     // Fast path: `claim_refs` is persisted in the exact order of `required_boundaries`, avoiding
-    // any map allocation; fall back to an O(B log B) BTreeMap index when reordered (`#74`).
+    // any index build; otherwise use zero-alloc stack (`<= 32`) / packed 4B (`> 32`) lookup.
     let aligned = required_boundaries
         .iter()
         .zip(claim_refs.iter())
         .all(|(&req_b, claim_ref)| claim_ref.boundary_id == req_b);
-    let ref_index: Option<BTreeMap<BoundaryId, &PersistedBoundaryClaimRef>> = if aligned {
+    let ref_index = if aligned {
         None
     } else {
-        let mut by_boundary: BTreeMap<BoundaryId, &PersistedBoundaryClaimRef> = BTreeMap::new();
-        for claim_ref in claim_refs {
-            by_boundary
-                .entry(claim_ref.boundary_id)
-                .or_insert(claim_ref);
-        }
-        Some(by_boundary)
+        Some(BoundaryIndex::build(
+            claim_refs,
+            |r| r.boundary_id,
+            |_, _| Ok(()),
+        )?)
     };
 
     let mut ordered_refs: Vec<&PersistedBoundaryClaimRef> =
@@ -488,7 +924,11 @@ fn build_persisted_claim_queries<'a>(
     for (idx, &req_b) in required_boundaries.iter().enumerate() {
         let claim_ref = ref_index.as_ref().map_or_else(
             || claim_refs.get(idx),
-            |by_boundary| by_boundary.get(&req_b).copied(),
+            |by_boundary| {
+                by_boundary
+                    .find(claim_refs, req_b, |r| r.boundary_id)
+                    .and_then(|pos| claim_refs.get(pos))
+            },
         );
         let Some(claim_ref) = claim_ref else {
             return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
@@ -594,22 +1034,34 @@ fn verify_required_boundaries_live(
         });
     }
 
-    let mut claim_map: BTreeMap<BoundaryId, &BoundarySubmissionClaim> = BTreeMap::new();
-    for claim in boundary_claims {
-        if let Some(prev) = claim_map.insert(claim.boundary_id(), claim)
-            && *prev != *claim
-        {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: claim.boundary_id(),
-                detail: Cow::Borrowed("conflicting duplicate BoundarySubmissionClaim entries"),
-            });
-        }
-    }
+    let claim_index = BoundaryIndex::build(
+        boundary_claims,
+        BoundarySubmissionClaim::boundary_id,
+        |prev_idx, claim| {
+            if boundary_claims
+                .get(prev_idx)
+                .is_some_and(|prev| prev != claim)
+            {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: claim.boundary_id(),
+                    detail: Cow::Borrowed("conflicting duplicate BoundarySubmissionClaim entries"),
+                });
+            }
+            Ok(())
+        },
+    )?;
 
     let mut queries: Vec<SubmissionClaimVerificationQuery> =
         Vec::with_capacity(bundle.required_boundaries.len());
     for &required_id in &bundle.required_boundaries {
-        let Some(&claim) = claim_map.get(&required_id) else {
+        let Some(claim) = claim_index
+            .find(
+                boundary_claims,
+                required_id,
+                BoundarySubmissionClaim::boundary_id,
+            )
+            .and_then(|pos| boundary_claims.get(pos))
+        else {
             return Err(ExecError::MissingBoundaryReservation {
                 boundary_id: required_id,
             });
@@ -684,7 +1136,9 @@ fn verify_bundle_debits_within_approved_spend(
 ) -> Result<(), ExecError> {
     let mut approved_native = U256::ZERO;
     let mut has_native_boundary = false;
-    let mut approved_erc20: BTreeMap<Address, (BoundaryId, U256)> = BTreeMap::new();
+    let mut erc20_count = 0usize;
+    let mut first_erc20: Option<(Address, BoundaryId, U256)> = None;
+    let mut single_token = true;
 
     for claim in claims {
         let boundary_id = claim.boundary_id;
@@ -699,15 +1153,22 @@ fn verify_bundle_debits_within_approved_spend(
                     })?;
             }
             AssetKind::Erc20(token) => {
-                let entry = approved_erc20
-                    .entry(token)
-                    .or_insert((boundary_id, U256::ZERO));
-                entry.1 = entry.1.checked_add(claim.approved_spend_amount).ok_or(
-                    ExecError::InvalidBoundaryReservation {
-                        boundary_id,
-                        detail: Cow::Borrowed("approved ERC-20 boundary spend sum overflow"),
-                    },
-                )?;
+                erc20_count = erc20_count.saturating_add(1);
+                match first_erc20 {
+                    None => first_erc20 = Some((token, boundary_id, claim.approved_spend_amount)),
+                    Some((tok0, bid0, sum0)) if single_token && eq_addr(tok0, token) => {
+                        let next = sum0.checked_add(claim.approved_spend_amount).ok_or(
+                            ExecError::InvalidBoundaryReservation {
+                                boundary_id,
+                                detail: Cow::Borrowed(
+                                    "approved ERC-20 boundary spend sum overflow",
+                                ),
+                            },
+                        )?;
+                        first_erc20 = Some((tok0, bid0, next));
+                    }
+                    Some(_) => single_token = false,
+                }
             }
         }
     }
@@ -727,11 +1188,98 @@ fn verify_bundle_debits_within_approved_spend(
         }
     }
 
-    if !approved_erc20.is_empty() {
-        verify_bundle_erc20_debits(bundle, &approved_erc20)?;
+    let Some((tok0, bid0, sum0)) = first_erc20 else {
+        return Ok(());
+    };
+    if single_token {
+        let mut entry = Erc20SpendEntry {
+            token: tok0,
+            boundary_id: bid0,
+            max_approved: sum0,
+            debit: U256::ZERO,
+        };
+        return verify_bundle_erc20_with(
+            bundle,
+            &mut entry,
+            bid0,
+            |e, target| eq_addr(target, e.token).then_some(e),
+            |e| e.debit = U256::ZERO,
+        )
+        .map_err(invalid_boundary_err);
     }
+    verify_bundle_erc20_multi(bundle, claims, erc20_count).map_err(invalid_boundary_err)
+}
 
-    Ok(())
+fn verify_bundle_erc20_multi(
+    bundle: &LoweredBundle,
+    claims: &[ActiveSubmissionClaimRecord],
+    erc20_count: usize,
+) -> Result<(), BoundarySpendErr> {
+    if erc20_count <= STACK_SMALL_CAP {
+        let mut ledger = StackErc20Ledger::<16, STACK_SMALL_CAP>::from_claims(claims)?;
+        let default_boundary = ledger.default_boundary();
+        return verify_bundle_erc20_with(
+            bundle,
+            &mut ledger,
+            default_boundary,
+            StackErc20Ledger::find_entry_mut,
+            StackErc20Ledger::reset_debits,
+        );
+    }
+    if erc20_count <= STACK_MED_CAP {
+        let mut ledger = StackErc20Ledger::<64, STACK_MED_CAP>::from_claims(claims)?;
+        let default_boundary = ledger.default_boundary();
+        return verify_bundle_erc20_with(
+            bundle,
+            &mut ledger,
+            default_boundary,
+            StackErc20Ledger::find_entry_mut,
+            StackErc20Ledger::reset_debits,
+        );
+    }
+    if erc20_count <= PACKED_MAX_LEN
+        && let Some(mut ledger) = PackedErc20Ledger::from_claims(claims, erc20_count)?
+    {
+        let default_boundary = ledger.default_boundary();
+        return verify_bundle_erc20_with(
+            bundle,
+            &mut ledger,
+            default_boundary,
+            PackedErc20Ledger::find_entry_mut,
+            PackedErc20Ledger::reset_debits,
+        );
+    }
+    let mut approved_map: BTreeMap<Address, Erc20SpendEntry> = BTreeMap::new();
+    for claim in claims {
+        if let AssetKind::Erc20(token) = claim.dst_asset.kind {
+            let entry = approved_map.entry(token).or_insert(Erc20SpendEntry {
+                token,
+                boundary_id: claim.boundary_id,
+                max_approved: U256::ZERO,
+                debit: U256::ZERO,
+            });
+            add_approved_amount(
+                &mut entry.max_approved,
+                claim.approved_spend_amount,
+                claim.boundary_id,
+            )?;
+        }
+    }
+    let default_boundary = approved_map
+        .values()
+        .next()
+        .map_or(BoundaryId(0), |e| e.boundary_id);
+    verify_bundle_erc20_with(
+        bundle,
+        &mut approved_map,
+        default_boundary,
+        |map, target| map.get_mut(&target),
+        |map| {
+            for e in map.values_mut() {
+                e.debit = U256::ZERO;
+            }
+        },
+    )
 }
 
 fn compute_bundle_native_debit(bundle: &LoweredBundle) -> Result<U256, ExecError> {
@@ -762,24 +1310,6 @@ fn payload_native_value(payload: &LoweredPayload) -> Result<U256, ExecError> {
     }
 }
 
-/// Calls `visit` with the target and calldata of every call of a sealed payload; every payload
-/// kind is named, as in [`payload_native_value`].
-#[deny(clippy::wildcard_enum_match_arm)]
-fn for_each_payload_call(
-    payload: &LoweredPayload,
-    mut visit: impl FnMut(Address, &[u8]) -> Result<(), ExecError>,
-) -> Result<(), ExecError> {
-    match payload {
-        LoweredPayload::Multicall3 { calls } => calls
-            .iter()
-            .try_for_each(|call| visit(call.target, call.call_data.as_ref())),
-        LoweredPayload::RawCalldata { txs } => txs
-            .iter()
-            .try_for_each(|tx| visit(tx.to, tx.call_data.as_ref())),
-        LoweredPayload::Weiroll { .. } | LoweredPayload::Makina { .. } => Ok(()),
-    }
-}
-
 fn sum_native(
     mut values: impl Iterator<Item = U256>,
     overflow: &'static str,
@@ -793,53 +1323,86 @@ fn sum_native(
     })
 }
 
-fn verify_bundle_erc20_debits(
+#[deny(clippy::wildcard_enum_match_arm)]
+fn verify_bundle_erc20_with<L>(
     bundle: &LoweredBundle,
-    approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
-) -> Result<(), ExecError> {
-    let mut direct_tx_debits: BTreeMap<Address, U256> = BTreeMap::new();
-    for tx in &bundle.transactions {
-        check_single_erc20_call(
-            tx.to,
-            tx.data.as_ref(),
-            approved_erc20,
-            &mut direct_tx_debits,
-        )?;
+    ledger: &mut L,
+    default_boundary: BoundaryId,
+    mut find_mut: impl FnMut(&mut L, Address) -> Option<&mut Erc20SpendEntry>,
+    mut reset: impl FnMut(&mut L),
+) -> Result<(), BoundarySpendErr> {
+    if !bundle.transactions.is_empty() {
+        for tx in &bundle.transactions {
+            if let Some(entry) = find_mut(ledger, tx.to) {
+                check_erc20_calldata(
+                    tx.data.as_ref(),
+                    entry.boundary_id,
+                    entry.max_approved,
+                    &mut entry.debit,
+                )?;
+            }
+        }
+        reset(ledger);
     }
-    let mut payload_debits: BTreeMap<Address, U256> = BTreeMap::new();
     match &bundle.payload {
-        LoweredPayload::Multicall3 { .. } | LoweredPayload::RawCalldata { .. } => {
-            for_each_payload_call(&bundle.payload, |target, calldata| {
-                check_single_erc20_call(target, calldata, approved_erc20, &mut payload_debits)
-            })
+        LoweredPayload::Multicall3 { calls } => {
+            for call in calls {
+                if let Some(entry) = find_mut(ledger, call.target) {
+                    check_erc20_calldata(
+                        call.call_data.as_ref(),
+                        entry.boundary_id,
+                        entry.max_approved,
+                        &mut entry.debit,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        LoweredPayload::RawCalldata { txs } => {
+            for tx in txs {
+                if let Some(entry) = find_mut(ledger, tx.to) {
+                    check_erc20_calldata(
+                        tx.call_data.as_ref(),
+                        entry.boundary_id,
+                        entry.max_approved,
+                        &mut entry.debit,
+                    )?;
+                }
+            }
+            Ok(())
         }
         LoweredPayload::Weiroll { commands, state }
         | LoweredPayload::Makina {
             commands, state, ..
-        } => verify_weiroll_erc20_commands(commands, state, approved_erc20, &mut payload_debits),
+        } => verify_weiroll_erc20_commands_with(
+            commands,
+            state,
+            ledger,
+            default_boundary,
+            |l, target| {
+                let e = find_mut(l, target)?;
+                Some((e.boundary_id, e.max_approved, &mut e.debit))
+            },
+        ),
     }
 }
 
-fn verify_weiroll_erc20_commands(
+fn verify_weiroll_erc20_commands_with<L>(
     commands: &[B256],
     state: &[bytes::Bytes],
-    approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
-    cumulative_debits: &mut BTreeMap<Address, U256>,
-) -> Result<(), ExecError> {
+    ledger: &mut L,
+    default_boundary: BoundaryId,
+    mut find_mut: impl FnMut(&mut L, Address) -> Option<(BoundaryId, U256, &mut U256)>,
+) -> Result<(), BoundarySpendErr> {
     const WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK: u8 = 0x3C;
     const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
     const WEIROLL_NO_OUTPUT: u8 = 0xFF;
 
-    let default_boundary = approved_erc20
-        .values()
-        .next()
-        .map_or(BoundaryId(0), |&(id, _)| id);
     let mut mutated_slots_mask: u128 = 0;
     let mut cmd_idx = 0usize;
 
     while let Some(cmd) = commands.get(cmd_idx) {
-        let raw = cmd.as_slice();
-        let flags = raw.get(4).copied().unwrap_or(0);
+        let [s0, s1, s2, s3, flags, ..] = cmd.0;
         let is_extended = (flags & WEIROLL_EXTENDED_FLAG) != 0;
         let next_idx = if is_extended {
             cmd_idx.saturating_add(2)
@@ -847,47 +1410,42 @@ fn verify_weiroll_erc20_commands(
             cmd_idx.saturating_add(1)
         };
         if (flags & WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK) != 0 {
-            return Err(ExecError::InvalidBoundaryReservation {
+            return Err(BoundarySpendErr {
                 boundary_id: default_boundary,
-                detail: Cow::Borrowed(
-                    "Weiroll/Makina command sets forbidden unpinned-calldata flag bits (0x3C)",
-                ),
+                detail: "Weiroll/Makina command sets forbidden unpinned-calldata flag bits (0x3C)",
             });
         }
         if is_extended && commands.get(cmd_idx.saturating_add(1)).is_none() {
-            return Err(ExecError::InvalidBoundaryReservation {
+            return Err(BoundarySpendErr {
                 boundary_id: default_boundary,
-                detail: Cow::Borrowed(
-                    "extended Weiroll/Makina command is missing its trailing descriptor word",
-                ),
+                detail: "extended Weiroll/Makina command is missing its trailing descriptor word",
             });
         }
 
-        if let (Some(sel), Some(target_bytes)) = (raw.get(0..4), raw.get(12..32)) {
-            let target = Address::from_slice(target_bytes);
-            if let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target)
-                && let Some(abi_amount_arg_index) = erc20_amount_arg_index(sel)
-            {
-                let amount = decode_weiroll_erc20_amount(
-                    raw,
-                    flags,
-                    abi_amount_arg_index,
-                    mutated_slots_mask,
-                    state,
-                    boundary_id,
-                )?;
-                accumulate_erc20_debit(
-                    target,
-                    boundary_id,
-                    amount,
-                    max_approved,
-                    cumulative_debits,
-                    "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
-                )?;
-            }
+        if let Some(abi_amount_arg_index) =
+            erc20_amount_arg_index_u32(u32::from_be_bytes([s0, s1, s2, s3]))
+            && let Some((_, target_bytes)) = cmd.0.split_last_chunk::<20>()
+            && let Some((boundary_id, max_approved, debit)) =
+                find_mut(ledger, Address::from(*target_bytes))
+        {
+            let amount = decode_weiroll_erc20_amount(
+                cmd.as_slice(),
+                flags,
+                abi_amount_arg_index,
+                mutated_slots_mask,
+                state,
+                boundary_id,
+            )?;
+            accumulate_debit_slot(
+                debit,
+                boundary_id,
+                amount,
+                max_approved,
+                "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
+            )?;
         }
 
-        let out_slot = raw.get(11).copied().unwrap_or(WEIROLL_NO_OUTPUT);
+        let out_slot = cmd.0.get(11).copied().unwrap_or(WEIROLL_NO_OUTPUT);
         if out_slot != WEIROLL_NO_OUTPUT {
             let slot_index = out_slot & 0x7F;
             if slot_index < 127 {
@@ -906,7 +1464,7 @@ fn decode_weiroll_erc20_amount(
     mutated_slots_mask: u128,
     state: &[bytes::Bytes],
     boundary_id: BoundaryId,
-) -> Result<U256, ExecError> {
+) -> Result<U256, BoundarySpendErr> {
     const WEIROLL_CALLTYPE_MASK: u8 = 0x03;
     const WEIROLL_CALLTYPE_CALL_WITH_VALUE: u8 = 0x03;
     const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
@@ -916,11 +1474,9 @@ fn decode_weiroll_erc20_amount(
     const INLINE_ARGS_OFFSET: usize = 5;
 
     if (flags & WEIROLL_EXTENDED_FLAG) != 0 {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed(
-                "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
-            ),
+            detail: "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
         });
     }
     // Match `hpm-lowering/src/weiroll.rs::encode_weiroll_call_args`: `CallWithValue` (`0x03`)
@@ -936,141 +1492,100 @@ fn decode_weiroll_erc20_amount(
         .copied()
         .unwrap_or(WEIROLL_END_OF_ARGS);
     if slot_byte == WEIROLL_END_OF_ARGS || slot_byte == WEIROLL_RESERVED_SLOT {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed(
-                "Weiroll/Makina ERC-20 debit command is missing its amount argument slot",
-            ),
+            detail: "Weiroll/Makina ERC-20 debit command is missing its amount argument slot",
         });
     }
     if (slot_byte & WEIROLL_DYNAMIC_FLAG) != 0 {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed(
-                "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
-            ),
+            detail: "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
         });
     }
     if (mutated_slots_mask & (1u128 << slot_byte)) != 0 {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed("Weiroll/Makina ERC-20 debit reads runtime-mutated return slot"),
+            detail: "Weiroll/Makina ERC-20 debit reads runtime-mutated return slot",
         });
     }
     let Some(slot_bytes) = state.get(usize::from(slot_byte)) else {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed(
-                "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
-            ),
+            detail: "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
         });
     };
     let Ok(word): Result<[u8; 32], _> = slot_bytes.as_ref().try_into() else {
-        return Err(ExecError::InvalidBoundaryReservation {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed(
-                "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
-            ),
+            detail: "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
         });
     };
     Ok(U256::from_be_bytes(word))
 }
 
-fn erc20_amount_arg_index(sel: &[u8]) -> Option<usize> {
-    if sel == ERC20_APPROVE_SELECTOR
-        || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR
-        || sel == ERC20_TRANSFER_SELECTOR
-    {
-        Some(1)
-    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
-        Some(2)
-    } else {
-        None
+#[inline]
+const fn erc20_amount_arg_index_u32(sel: u32) -> Option<usize> {
+    match sel {
+        ERC20_APPROVE_U32 | ERC20_INCREASE_ALLOWANCE_U32 | ERC20_TRANSFER_U32 => Some(1),
+        ERC20_TRANSFER_FROM_U32 => Some(2),
+        _ => None,
     }
 }
 
-fn check_single_erc20_call(
-    target: Address,
+#[inline]
+fn check_erc20_calldata(
     calldata: &[u8],
-    approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
-    cumulative_debits: &mut BTreeMap<Address, U256>,
-) -> Result<(), ExecError> {
-    let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
+    boundary_id: BoundaryId,
+    max_approved: U256,
+    debit: &mut U256,
+) -> Result<(), BoundarySpendErr> {
+    let Some((sel_bytes, _)) = calldata.split_first_chunk::<4>() else {
         return Ok(());
     };
-    let Some(sel) = calldata.get(..4) else {
-        return Ok(());
-    };
-    if sel == ERC20_APPROVE_SELECTOR || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR {
-        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
-                detail: Cow::Borrowed(
-                    "truncated ERC-20 approve/increaseAllowance calldata (< 68 bytes)",
-                ),
-            });
-        };
-        accumulate_erc20_debit(
-            target,
-            boundary_id,
-            amt,
-            max_approved,
-            cumulative_debits,
+    let (offset, short_err, exceed_err) = match u32::from_be_bytes(*sel_bytes) {
+        ERC20_APPROVE_U32 | ERC20_INCREASE_ALLOWANCE_U32 => (
+            36,
+            "truncated ERC-20 approve/increaseAllowance calldata (< 68 bytes)",
             "bundle ERC-20 approve/debit exceeds approved boundary spend",
-        )?;
-    } else if sel == ERC20_TRANSFER_SELECTOR {
-        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
-                detail: Cow::Borrowed("truncated ERC-20 transfer calldata (< 68 bytes)"),
-            });
-        };
-        accumulate_erc20_debit(
-            target,
-            boundary_id,
-            amt,
-            max_approved,
-            cumulative_debits,
+        ),
+        ERC20_TRANSFER_U32 => (
+            36,
+            "truncated ERC-20 transfer calldata (< 68 bytes)",
             "bundle ERC-20 transfer debit exceeds approved boundary spend",
-        )?;
-    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
-        let Some(amt) = decode_abi_u256_word(calldata, 68) else {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
-                detail: Cow::Borrowed("truncated ERC-20 transferFrom calldata (< 100 bytes)"),
-            });
-        };
-        accumulate_erc20_debit(
-            target,
-            boundary_id,
-            amt,
-            max_approved,
-            cumulative_debits,
+        ),
+        ERC20_TRANSFER_FROM_U32 => (
+            68,
+            "truncated ERC-20 transferFrom calldata (< 100 bytes)",
             "bundle ERC-20 transfer debit exceeds approved boundary spend",
-        )?;
-    }
-    Ok(())
+        ),
+        _ => return Ok(()),
+    };
+    let Some(amt) = decode_abi_u256_word(calldata, offset) else {
+        return Err(BoundarySpendErr {
+            boundary_id,
+            detail: short_err,
+        });
+    };
+    accumulate_debit_slot(debit, boundary_id, amt, max_approved, exceed_err)
 }
 
-fn accumulate_erc20_debit(
-    token: Address,
+#[inline]
+fn accumulate_debit_slot(
+    debit: &mut U256,
     boundary_id: BoundaryId,
     amount: U256,
     max_approved: U256,
-    cumulative_debits: &mut BTreeMap<Address, U256>,
     exceeded_detail: &'static str,
-) -> Result<(), ExecError> {
-    let entry = cumulative_debits.entry(token).or_insert(U256::ZERO);
-    *entry = entry
-        .checked_add(amount)
-        .ok_or(ExecError::InvalidBoundaryReservation {
+) -> Result<(), BoundarySpendErr> {
+    *debit = debit.checked_add(amount).ok_or(BoundarySpendErr {
+        boundary_id,
+        detail: "bundle ERC-20 spend/approval sum overflow",
+    })?;
+    if *debit > max_approved {
+        return Err(BoundarySpendErr {
             boundary_id,
-            detail: Cow::Borrowed("bundle ERC-20 spend/approval sum overflow"),
-        })?;
-    if *entry > max_approved {
-        return Err(ExecError::InvalidBoundaryReservation {
-            boundary_id,
-            detail: Cow::Borrowed(exceeded_detail),
+            detail: exceeded_detail,
         });
     }
     Ok(())
@@ -1862,10 +2377,11 @@ fn check_run_order(
     Ok(())
 }
 
-/// Checks for duplicate [`ExecutableId`]s in `executables`: zero-alloc pairwise scan when
-/// `len <= 16`, falling back to `BTreeSet` for larger plans (`#74`).
+/// Checks for duplicate [`ExecutableId`]s in `executables`: zero-alloc pairwise scan (`<= 16`),
+/// zero-alloc 128-slot stack open table (`<= 64`), and 4B `(tag8 | idx24)` packed table (`> 64`).
 fn has_duplicate_executable_id(executables: &[ApprovedExecutable]) -> bool {
-    if executables.len() <= 16 {
+    let len = executables.len();
+    if len <= 16 {
         for (idx, a) in executables.iter().enumerate() {
             if let Some(rest) = executables.get(idx.saturating_add(1)..)
                 && rest.iter().any(|b| b.id == a.id)
@@ -1873,11 +2389,52 @@ fn has_duplicate_executable_id(executables: &[ApprovedExecutable]) -> bool {
                 return true;
             }
         }
-        false
-    } else {
-        let mut seen = BTreeSet::new();
-        executables.iter().any(|approved| !seen.insert(approved.id))
+        return false;
     }
+    if len <= 64 {
+        let mut slots = [STACK_EMPTY_U8; STACK_EXEC_SLOTS];
+        let mask = STACK_EXEC_SLOTS.saturating_sub(1);
+        for (i, item) in executables.iter().enumerate() {
+            let mut s = usize::try_from(hash_b256_head(item.id.0)).unwrap_or(0) & mask;
+            for _ in 0..STACK_EXEC_SLOTS {
+                let cur = slots.get(s).copied().unwrap_or(STACK_EMPTY_U8);
+                if cur == STACK_EMPTY_U8 {
+                    if let Some(dst) = slots.get_mut(s) {
+                        *dst = u8::try_from(i).unwrap_or(STACK_EMPTY_U8);
+                    }
+                    break;
+                }
+                if executables
+                    .get(usize::from(cur))
+                    .is_some_and(|prev| prev.id == item.id)
+                {
+                    return true;
+                }
+                s = s.wrapping_add(1) & mask;
+            }
+        }
+        return false;
+    }
+    if len <= PACKED_MAX_LEN
+        && let Some(cap) = len.saturating_mul(2).checked_next_power_of_two()
+    {
+        let mut buckets = vec![PACKED_EMPTY_BUCKET; cap];
+        for (i, item) in executables.iter().enumerate() {
+            let h = hash_b256_head(item.id.0);
+            match probe_packed(&buckets, executables, h, |prev| prev.id == item.id) {
+                Some(Ok(_)) => return true,
+                Some(Err(slot)) => {
+                    if let (Ok(idx_u32), Some(dst)) = (u32::try_from(i), buckets.get_mut(slot)) {
+                        *dst = packed_tag(h) | idx_u32;
+                    }
+                }
+                None => {}
+            }
+        }
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    executables.iter().any(|approved| !seen.insert(approved.id))
 }
 
 /// Earlier executable at `step` is confirmed by a successful receipt of its own bytes
@@ -2083,6 +2640,60 @@ pub(crate) mod tests {
     const EXPIRES: u64 = 1_794_001_800;
     const NOW: u64 = PLAN_TS + 600;
     const GAS_LIMIT: u64 = 160_000;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn for_each_payload_call(
+        payload: &LoweredPayload,
+        mut visit: impl FnMut(Address, &[u8]) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        match payload {
+            LoweredPayload::Multicall3 { calls } => calls
+                .iter()
+                .try_for_each(|call| visit(call.target, call.call_data.as_ref())),
+            LoweredPayload::RawCalldata { txs } => txs
+                .iter()
+                .try_for_each(|tx| visit(tx.to, tx.call_data.as_ref())),
+            LoweredPayload::Weiroll { .. } | LoweredPayload::Makina { .. } => Ok(()),
+        }
+    }
+
+    fn verify_weiroll_erc20_commands(
+        commands: &[B256],
+        state: &[bytes::Bytes],
+        approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
+        cumulative_debits: &mut BTreeMap<Address, U256>,
+    ) -> Result<(), ExecError> {
+        let default_boundary = approved_erc20
+            .values()
+            .next()
+            .map_or(BoundaryId(0), |&(id, _)| id);
+        verify_weiroll_erc20_commands_with(
+            commands,
+            state,
+            cumulative_debits,
+            default_boundary,
+            |debits, target| {
+                let &(bid, cap) = approved_erc20.get(&target)?;
+                let debit = debits.entry(target).or_insert(U256::ZERO);
+                Some((bid, cap, debit))
+            },
+        )
+        .map_err(invalid_boundary_err)
+    }
+
+    fn check_single_erc20_call(
+        target: Address,
+        calldata: &[u8],
+        approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
+        cumulative_debits: &mut BTreeMap<Address, U256>,
+    ) -> Result<(), ExecError> {
+        let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
+            return Ok(());
+        };
+        let debit = cumulative_debits.entry(target).or_insert(U256::ZERO);
+        check_erc20_calldata(calldata, boundary_id, max_approved, debit)
+            .map_err(invalid_boundary_err)
+    }
 
     struct Run {
         signer: ExecutionSigner,
@@ -3512,5 +4123,297 @@ pub(crate) mod tests {
             .is_err(),
             "over-cap CallWithValue ERC20::transfer after extended command must fail closed"
         );
+    }
+
+    fn test_addr_w44(i: u64) -> Address {
+        let mut b = [0u8; 20];
+        b[12..20].copy_from_slice(&0x1000_0000_0000_0000u64.saturating_add(i).to_be_bytes());
+        Address::from(b)
+    }
+
+    fn test_erc20_claim_w44(id: u32, token: Address, cap: U256) -> ActiveSubmissionClaimRecord {
+        ActiveSubmissionClaimRecord {
+            claim_id: B256::repeat_byte(u8::try_from(id & 0xFF).unwrap_or(0)),
+            saga_id: B256::repeat_byte(u8::try_from((id.wrapping_add(1)) & 0xFF).unwrap_or(0)),
+            boundary_id: BoundaryId(id),
+            receipt_key: B256::ZERO,
+            exec_id: ExecutionId(B256::ZERO),
+            expected_sender: test_addr_w44(0),
+            total_bundle_txs: 1,
+            sealed_bundle_digest: B256::ZERO,
+            bound_tx_hashes: Vec::new(),
+            bound_nonces: Vec::new(),
+            bound_replacement_tx_hashes: Vec::new(),
+            envelopes_authenticated: true,
+            dst_asset: hpm_domain::AssetId::erc20(Chain::Base, token),
+            recipient: test_addr_w44(0),
+            verified_delivered_amount: cap,
+            approved_spend_amount: cap,
+            certified_debit_amount: U256::ZERO,
+            simulation_outcome_digest: B256::ZERO,
+            approval_version: 1,
+            approval_expires_at_unix_secs: 2_000_000_000,
+            claimed_at_unix_secs: 1_999_000_000,
+            dst_block_hash: B256::ZERO,
+            dst_block_number: 1,
+        }
+    }
+
+    fn test_approve_cd_w44(amt: u128) -> bytes::Bytes {
+        let mut cd = [0u8; 68];
+        cd[0..4].copy_from_slice(&ERC20_APPROVE_SELECTOR);
+        cd[36..68].copy_from_slice(&U256::from(amt).to_be_bytes::<32>());
+        bytes::Bytes::copy_from_slice(&cd)
+    }
+
+    fn test_bundle_w44(
+        txs: Vec<hpm_execution_ir::SealedTxEnvelope>,
+        payload: LoweredPayload,
+    ) -> LoweredBundle {
+        LoweredBundle {
+            bundle_id: 1,
+            program_id: hpm_domain::ProgramId(B256::ZERO),
+            wave: 1,
+            chain: Chain::Base,
+            target: hpm_domain::ExecutionTarget::Multicall3,
+            sender: test_addr_w44(0),
+            executor: test_addr_w44(1),
+            target_address: test_addr_w44(1),
+            native_value: U256::ZERO,
+            nonce: 1,
+            max_fee_per_gas: 1_000_000,
+            max_priority_fee_per_gas: 1_000,
+            gas_limit: 500_000,
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 1,
+                hash: B256::repeat_byte(1),
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1_999_000_000,
+            },
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: B256::ZERO,
+            expires_at_unix_secs: 2_000_000_000,
+            transactions: txs,
+            required_boundaries: vec![BoundaryId(1)],
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn fused_erc20_ledger_single_tier_parity() {
+        use hpm_execution_ir::SealedTxEnvelope;
+
+        let tok0 = test_addr_w44(10);
+        let single_claims = vec![
+            test_erc20_claim_w44(7, tok0, U256::from(300u64)),
+            test_erc20_claim_w44(11, tok0, U256::from(200u64)),
+        ];
+        let single_txs = vec![SealedTxEnvelope {
+            to: tok0,
+            value: U256::ZERO,
+            nonce: 0,
+            data: test_approve_cd_w44(500),
+        }];
+        let ok_single = test_bundle_w44(
+            single_txs.clone(),
+            LoweredPayload::Multicall3 {
+                calls: vec![
+                    Multicall3Call {
+                        target: tok0,
+                        allow_failure: false,
+                        value: U256::ZERO,
+                        call_data: test_approve_cd_w44(250),
+                    },
+                    Multicall3Call {
+                        target: tok0,
+                        allow_failure: false,
+                        value: U256::ZERO,
+                        call_data: test_approve_cd_w44(250),
+                    },
+                ],
+            },
+        );
+        verify_bundle_debits_within_approved_spend(&ok_single, &single_claims)
+            .expect("exact cap on both tx list and payload must pass after reset");
+
+        let bad_single = test_bundle_w44(
+            single_txs,
+            LoweredPayload::Multicall3 {
+                calls: vec![Multicall3Call {
+                    target: tok0,
+                    allow_failure: false,
+                    value: U256::ZERO,
+                    call_data: test_approve_cd_w44(501),
+                }],
+            },
+        );
+        let err = verify_bundle_debits_within_approved_spend(&bad_single, &single_claims)
+            .expect_err("cap + 1 must fail");
+        assert!(
+            matches!(
+                err,
+                ExecError::InvalidBoundaryReservation {
+                    boundary_id: BoundaryId(7),
+                    ..
+                }
+            ),
+            "expected first claim boundary_id=7, got {err:?}"
+        );
+
+        let overflow_claims = vec![
+            test_erc20_claim_w44(7, tok0, U256::MAX),
+            test_erc20_claim_w44(99, tok0, U256::from(1u64)),
+        ];
+        let ov_err = verify_bundle_debits_within_approved_spend(&ok_single, &overflow_claims)
+            .expect_err("U256 sum overflow must fail");
+        assert!(matches!(
+            ov_err,
+            ExecError::InvalidBoundaryReservation {
+                boundary_id: BoundaryId(99),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn fused_erc20_ledger_multi_tier_and_default_boundary_parity() {
+        for (distinct, total_claims) in [(4usize, 6usize), (16, 24), (40, 48)] {
+            let claims: Vec<ActiveSubmissionClaimRecord> = (0..total_claims)
+                .rev()
+                .map(|i| {
+                    let tok_idx = u64::try_from(i % distinct).unwrap_or(0);
+                    let bid = u32::try_from(i.saturating_add(100)).unwrap_or(0);
+                    test_erc20_claim_w44(
+                        bid,
+                        test_addr_w44(500u64.saturating_add(tok_idx)),
+                        U256::from(100u64),
+                    )
+                })
+                .collect();
+            let calls: Vec<Multicall3Call> = (0..distinct)
+                .map(|i| {
+                    let tok_idx = u64::try_from(i).unwrap_or(0);
+                    Multicall3Call {
+                        target: test_addr_w44(500u64.saturating_add(tok_idx)),
+                        allow_failure: false,
+                        value: U256::ZERO,
+                        call_data: test_approve_cd_w44(100),
+                    }
+                })
+                .collect();
+            let ok_bundle = test_bundle_w44(Vec::new(), LoweredPayload::Multicall3 { calls });
+            verify_bundle_debits_within_approved_spend(&ok_bundle, &claims)
+                .expect("within-cap multi-token bundle must pass");
+
+            let bad_bundle = test_bundle_w44(
+                Vec::new(),
+                LoweredPayload::Multicall3 {
+                    calls: vec![Multicall3Call {
+                        target: test_addr_w44(500),
+                        allow_failure: false,
+                        value: U256::ZERO,
+                        call_data: test_approve_cd_w44(10_000),
+                    }],
+                },
+            );
+            assert!(
+                verify_bundle_debits_within_approved_spend(&bad_bundle, &claims).is_err(),
+                "exceeding cap in tier ({distinct}, {total_claims}) must fail"
+            );
+
+            let mut min_tok_expected = None;
+            for c in &claims {
+                if let AssetKind::Erc20(tok) = c.dst_asset.kind {
+                    let replace = match min_tok_expected {
+                        None => true,
+                        Some((best_tok, _)) => tok < best_tok,
+                    };
+                    if replace {
+                        min_tok_expected = Some((tok, c.boundary_id));
+                    }
+                }
+            }
+            let expected_default_bid = min_tok_expected.map_or(BoundaryId(0), |(_, bid)| bid);
+            let mut forbidden_cmd = [0u8; 32];
+            forbidden_cmd[4] = 0x04;
+            let weiroll_bad = test_bundle_w44(
+                Vec::new(),
+                LoweredPayload::Weiroll {
+                    commands: vec![B256::from(forbidden_cmd)],
+                    state: Vec::new(),
+                },
+            );
+            let w_err = verify_bundle_debits_within_approved_spend(&weiroll_bad, &claims)
+                .expect_err("forbidden Weiroll flag must fail");
+            assert!(
+                matches!(
+                    w_err,
+                    ExecError::InvalidBoundaryReservation { boundary_id, .. }
+                        if boundary_id == expected_default_bid
+                ),
+                "tier ({distinct}, {total_claims}) default_boundary mismatch: expected {expected_default_bid:?}, got {w_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_index_and_duplicate_executable_id_cover_all_tiers() {
+        // BoundaryIndex: aligned fast path, Inline (<= 8), Stack64 (9..=32), Packed (> 32).
+        for n in [4u32, 24, 48] {
+            let reqs: Vec<BoundaryId> = (0..n).map(BoundaryId).collect();
+            let refs_rev: Vec<PersistedBoundaryClaimRef> = (0..n)
+                .rev()
+                .map(|i| PersistedBoundaryClaimRef {
+                    boundary_id: BoundaryId(i),
+                    saga_id: B256::repeat_byte(u8::try_from(i & 0xFF).unwrap_or(0)),
+                    claim_id: B256::repeat_byte(
+                        u8::try_from(i.saturating_add(1) & 0xFF).unwrap_or(0),
+                    ),
+                    approval_expires_at_unix_secs: 2_000_000_000,
+                    approved_spend_amount: U256::from(1_000u64),
+                })
+                .collect();
+            let (ordered, queries) = build_persisted_claim_queries(&reqs, &refs_rev, 1_999_000_000)
+                .expect("reordered claims must resolve");
+            assert_eq!(ordered.len(), usize::try_from(n).unwrap_or(0));
+            assert_eq!(queries.len(), usize::try_from(n).unwrap_or(0));
+            for (idx, (r, q)) in ordered.iter().zip(queries.iter()).enumerate() {
+                let expected = BoundaryId(u32::try_from(idx).unwrap_or(0));
+                assert_eq!(r.boundary_id, expected);
+                assert_eq!(q.expected_boundary, expected);
+            }
+            let missing_reqs: Vec<BoundaryId> = (1..=n).map(BoundaryId).collect();
+            assert!(matches!(
+                build_persisted_claim_queries(&missing_reqs, &refs_rev, 1_999_000_000),
+                Err(ExecError::MissingBoundaryReservation { boundary_id }) if boundary_id == BoundaryId(n)
+            ));
+        }
+
+        // has_duplicate_executable_id: <= 16 (pairwise), 17..=64 (Stack128), > 64 (Packed).
+        for n in [8usize, 48, 96] {
+            let mut exes: Vec<ApprovedExecutable> = (0..n)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    let v = u64::try_from(i)
+                        .unwrap_or(0)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    b[0..8].copy_from_slice(&v.to_le_bytes());
+                    ApprovedExecutable {
+                        id: ExecutableId(B256::from(b)),
+                        gas_ceiling: 200_000,
+                    }
+                })
+                .collect();
+            assert!(!has_duplicate_executable_id(&exes));
+            if let (Some(first), Some(last)) = (exes.first().copied(), exes.last_mut()) {
+                last.id = first.id;
+            }
+            assert!(has_duplicate_executable_id(&exes));
+        }
     }
 }

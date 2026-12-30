@@ -24,7 +24,7 @@
 //!   `ExExEvent::FinishedHeight` emission from `outcome.finished_block_to_emit` (never advancing
 //!   on `ChainReverted`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -852,6 +852,276 @@ struct PreparedBootstrapPool {
     state: DecodedBootstrapState,
 }
 
+const MAX_BOOTSTRAP_TOKEN_DECIMALS: u8 = 36;
+const BOOTSTRAP_PPM_DENOMINATOR: u32 = 1_000_000;
+
+#[inline]
+const fn is_supported_bootstrap_kind(kind: PoolKindTag) -> bool {
+    matches!(
+        kind,
+        PoolKindTag::UniV2 | PoolKindTag::UniV3 | PoolKindTag::AeroCl
+    )
+}
+
+#[inline]
+const fn pool_needs_venue_hydration(kind: PoolKindTag, params: &DiscoveredPoolParams) -> bool {
+    match kind {
+        PoolKindTag::UniV2 => params.fee_ppm.is_none(),
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            params.fee_ppm.is_none() || params.tick_spacing.is_none()
+        }
+        _ => false,
+    }
+}
+
+struct LazyBootstrapSession<'a> {
+    head_ref: BlockRef,
+    excess_blob_gas: Option<u64>,
+    hydration_enabled: bool,
+    init_attempted: bool,
+    reader: &'a CanonicalStateReader,
+    session: Option<Evm2ReplaySession<'a, CanonicalStateReader>>,
+}
+
+impl<'a> LazyBootstrapSession<'a> {
+    const fn new(
+        head_ref: BlockRef,
+        excess_blob_gas: Option<u64>,
+        reader: &'a CanonicalStateReader,
+    ) -> Self {
+        Self {
+            head_ref,
+            excess_blob_gas,
+            hydration_enabled: head_ref.timestamp >= MAINNET_CANCUN_TIMESTAMP,
+            init_attempted: false,
+            reader,
+            session: None,
+        }
+    }
+
+    #[inline]
+    const fn hydration_enabled(&self) -> bool {
+        self.hydration_enabled
+    }
+
+    fn get_or_init(&mut self) -> Option<&mut Evm2ReplaySession<'a, CanonicalStateReader>> {
+        if !self.hydration_enabled {
+            return None;
+        }
+        if !self.init_attempted {
+            self.init_attempted = true;
+            let pin = OverlayPin::from_block_ref(self.head_ref, 0, B256::ZERO, 0);
+            let sim_header = pin.to_snapshot_header(self.excess_blob_gas.or(Some(0)));
+            self.session = ChainSimulator::for_header(
+                sim_header,
+                SimulationBlockMode::HistoricalReplay,
+                Address::ZERO,
+                BaseL1FeeConfig::zero(self.head_ref.number),
+            )
+            .ok()
+            .map(|sim| Evm2ReplaySession::new(sim, self.reader));
+        }
+        self.session.as_mut()
+    }
+}
+
+struct BootstrapHydrationCaches {
+    /// Lazily initialized verified on-chain ERC-20 `decimals()` results (`Some(dec)` or `None` if
+    /// view call failed/exceeded 36), pre-seeded from `snapshot.tokens` only on the first spec
+    /// missing explicit decimals and never populated from unverified `spec.token{0,1}_decimals`.
+    token_decimals: Option<revm::primitives::HashMap<Address, Option<u8>>>,
+    /// Inline cache of EIP-7702 delegation prefix (`0xef0100`) checks keyed by `code_hash`
+    /// (typically 1–4 factory codehashes across hundreds of pools), populated strictly on
+    /// `Ok(code)` so `Err(_)` keeps identical non-rejecting fallback semantics.
+    eip7702_by_codehash: SmallVec<[(B256, bool); 4]>,
+    /// Tokens already in `snapshot.tokens` or guaranteed to be admitted by an earlier spec in
+    /// the current batch, mirroring `admit_discovered_amm_pools_batch`'s `BatchTokenLookup`.
+    batch_known_tokens: revm::primitives::HashSet<Address>,
+    /// Pool addresses guaranteed to be admitted by an earlier spec in the current batch.
+    seen_admissible_addrs: revm::primitives::HashSet<Address>,
+    /// Whether `snapshot` already contained pools before this batch started.
+    had_existing_pools: bool,
+}
+
+impl BootstrapHydrationCaches {
+    fn from_snapshot(snapshot: &PoolSnapshot, specs_len: usize) -> Self {
+        let mut batch_known_tokens = revm::primitives::HashSet::default();
+        if !snapshot.tokens.is_empty() {
+            batch_known_tokens.reserve(snapshot.tokens.len());
+            for meta in &snapshot.tokens {
+                batch_known_tokens.insert(meta.address.to_address());
+            }
+        }
+        let mut seen_admissible_addrs = revm::primitives::HashSet::default();
+        seen_admissible_addrs.reserve(specs_len);
+        Self {
+            token_decimals: None,
+            eip7702_by_codehash: SmallVec::new(),
+            batch_known_tokens,
+            seen_admissible_addrs,
+            had_existing_pools: snapshot.csr.num_pools > 0,
+        }
+    }
+
+    fn is_eip7702_delegated(&mut self, reader: &CanonicalStateReader, code_hash: B256) -> bool {
+        for &(cached_hash, delegated) in &self.eip7702_by_codehash {
+            if cached_hash == code_hash {
+                return delegated;
+            }
+        }
+        if let Ok(code) = reader.code_by_hash(code_hash) {
+            let delegated = code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00]);
+            if self.eip7702_by_codehash.len() < 32 {
+                self.eip7702_by_codehash.push((code_hash, delegated));
+            }
+            return delegated;
+        }
+        false
+    }
+
+    fn ensure_token_decimals_map(
+        &mut self,
+        snapshot: &PoolSnapshot,
+    ) -> &mut revm::primitives::HashMap<Address, Option<u8>> {
+        self.token_decimals.get_or_insert_with(|| {
+            let mut map = revm::primitives::HashMap::default();
+            map.reserve(snapshot.tokens.len().saturating_add(16));
+            for meta in &snapshot.tokens {
+                map.insert(meta.address.to_address(), Some(meta.decimals));
+            }
+            map
+        })
+    }
+
+    fn hydrate_record_params(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        spec: &BootstrapPoolSpec,
+        record: &mut DiscoveredEntityRecord,
+        lazy_session: &mut LazyBootstrapSession<'_>,
+    ) {
+        if !lazy_session.hydration_enabled() {
+            return;
+        }
+        let missing_tok0 = record.pool_params.token0_decimals.is_none();
+        let missing_tok1 = record.pool_params.token1_decimals.is_none();
+        let venue_needs_evm = pool_needs_venue_hydration(spec.pool_kind, &record.pool_params);
+        if !(missing_tok0 || missing_tok1 || venue_needs_evm) {
+            return;
+        }
+
+        let [tok0, tok1] = spec.tokens;
+        let mut tok0_cached_failed = false;
+        let mut tok0_needs_evm = false;
+        let mut tok1_cached_failed = false;
+        let mut tok1_needs_evm = false;
+
+        if missing_tok0 || missing_tok1 {
+            let map = self.ensure_token_decimals_map(snapshot);
+            if missing_tok0 {
+                if tok0.is_zero() {
+                    record.pool_params.token0_decimals = Some(18);
+                } else if let Some(&cached) = map.get(&tok0) {
+                    if let Some(dec) = cached {
+                        record.pool_params.token0_decimals = Some(dec);
+                    } else {
+                        tok0_cached_failed = true;
+                    }
+                } else {
+                    tok0_needs_evm = true;
+                }
+            }
+            if missing_tok1 {
+                if tok1.is_zero() {
+                    record.pool_params.token1_decimals = Some(18);
+                } else if let Some(&cached) = map.get(&tok1) {
+                    if let Some(dec) = cached {
+                        record.pool_params.token1_decimals = Some(dec);
+                    } else {
+                        tok1_cached_failed = true;
+                    }
+                } else {
+                    tok1_needs_evm = true;
+                }
+            }
+        }
+
+        if !(tok0_needs_evm || tok1_needs_evm || venue_needs_evm) {
+            return;
+        }
+
+        // Mask already-failed tokens across the call so `hydrate_discovered_pool_params` does not
+        // re-execute reverting `decimals()` calls while still hydrating venue fee/tickSpacing.
+        if tok0_cached_failed {
+            record.pool_params.token0_decimals = Some(0);
+        }
+        if tok1_cached_failed {
+            record.pool_params.token1_decimals = Some(0);
+        }
+        if let Some(session) = lazy_session.get_or_init() {
+            PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, record, session);
+        }
+        if tok0_cached_failed {
+            record.pool_params.token0_decimals = None;
+        }
+        if tok1_cached_failed {
+            record.pool_params.token1_decimals = None;
+        }
+
+        if (tok0_needs_evm || tok1_needs_evm)
+            && let Some(map) = self.token_decimals.as_mut()
+        {
+            if tok0_needs_evm {
+                map.insert(tok0, record.pool_params.token0_decimals);
+            }
+            if tok1_needs_evm {
+                map.insert(tok1, record.pool_params.token1_decimals);
+            }
+        }
+    }
+
+    #[inline]
+    fn token_decimals_resolvable(&self, tok: Address, param_dec: Option<u8>) -> bool {
+        param_dec.is_some_and(|d| d <= MAX_BOOTSTRAP_TOKEN_DECIMALS)
+            || tok.is_zero()
+            || self.batch_known_tokens.contains(&tok)
+    }
+
+    fn record_guaranteed_admissible(
+        &self,
+        spec: &BootstrapPoolSpec,
+        params: &DiscoveredPoolParams,
+    ) -> bool {
+        let [tok0, tok1] = spec.tokens;
+        if tok0 == tok1
+            || !self.token_decimals_resolvable(tok0, params.token0_decimals)
+            || !self.token_decimals_resolvable(tok1, params.token1_decimals)
+        {
+            return false;
+        }
+        match spec.pool_kind {
+            PoolKindTag::UniV2 => params
+                .fee_ppm
+                .is_some_and(|f| f < BOOTSTRAP_PPM_DENOMINATOR),
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+                params
+                    .fee_ppm
+                    .is_some_and(|f| f < BOOTSTRAP_PPM_DENOMINATOR)
+                    && params.tick_spacing.is_some_and(|ts| ts > 0)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn mark_admissible(&mut self, spec: &BootstrapPoolSpec) {
+        let [tok0, tok1] = spec.tokens;
+        self.seen_admissible_addrs.insert(spec.address);
+        self.batch_known_tokens.insert(tok0);
+        self.batch_known_tokens.insert(tok1);
+    }
+}
+
 fn hydrate_specs_into_snapshot(
     snapshot: &mut PoolSnapshot,
     head_ref: BlockRef,
@@ -863,20 +1133,7 @@ fn hydrate_specs_into_snapshot(
         return Ok(0);
     }
 
-    let mut maybe_session = if head_ref.timestamp >= MAINNET_CANCUN_TIMESTAMP {
-        let pin = OverlayPin::from_block_ref(head_ref, 0, B256::ZERO, 0);
-        let sim_header = pin.to_snapshot_header(excess_blob_gas.or(Some(0)));
-        ChainSimulator::for_header(
-            sim_header,
-            SimulationBlockMode::HistoricalReplay,
-            Address::ZERO,
-            BaseL1FeeConfig::zero(head_ref.number),
-        )
-        .ok()
-        .map(|sim| Evm2ReplaySession::new(sim, reader))
-    } else {
-        None
-    };
+    let mut lazy_session = LazyBootstrapSession::new(head_ref, excess_blob_gas, reader);
 
     let mut scratch_delta = ReversibleBlockDelta {
         block_number: head_ref.number,
@@ -892,7 +1149,7 @@ fn hydrate_specs_into_snapshot(
             snapshot,
             head_ref,
             reader,
-            maybe_session.as_mut(),
+            &mut lazy_session,
             single,
             &mut scratch_delta,
             &mut scratch_touched,
@@ -901,18 +1158,52 @@ fn hydrate_specs_into_snapshot(
         return Ok(usize::from(hydrated));
     }
 
+    let mut pool_addr_index = hpm_exex_indexer::build_pool_addr_index(snapshot);
+    let mut caches = BootstrapHydrationCaches::from_snapshot(snapshot, specs.len());
     let mut prepared = Vec::with_capacity(specs.len());
     for spec in specs {
-        if let Some(item) =
-            prepare_bootstrap_pool(snapshot, head_ref, reader, maybe_session.as_mut(), spec)?
+        if (caches.had_existing_pools
+            && pool_addr_index.contains_key(&AddressBytes::from(spec.address)))
+            || caches.seen_admissible_addrs.contains(&spec.address)
         {
+            continue;
+        }
+        if let Some(item) = prepare_bootstrap_pool(
+            snapshot,
+            head_ref,
+            reader,
+            &mut lazy_session,
+            &mut caches,
+            spec,
+        )? {
+            if caches.record_guaranteed_admissible(spec, &item.record.pool_params) {
+                caches.mark_admissible(spec);
+            }
             prepared.push(item);
         }
     }
 
+    if prepared.is_empty() {
+        snapshot.validate_invariants()?;
+        return Ok(0);
+    }
+
+    let pre_existing_pools = snapshot.csr.num_pools;
+    let batch_refs: Vec<(&DiscoveredEntityRecord, Option<_>)> =
+        prepared.iter().map(|item| (&item.record, None)).collect();
+    let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+        snapshot,
+        &batch_refs,
+        InitialLiquidity::NonZero,
+        &mut pool_addr_index,
+    )?;
+
     let hydrated_count = materialize_prepared_bootstrap_pools(
         snapshot,
         &prepared,
+        pre_existing_pools,
+        admitted.len(),
+        |addr| pool_addr_index.get(&addr).copied(),
         &mut scratch_delta,
         &mut scratch_touched,
     )?;
@@ -925,7 +1216,8 @@ fn prepare_bootstrap_pool(
     snapshot: &PoolSnapshot,
     head_ref: BlockRef,
     reader: &CanonicalStateReader,
-    maybe_session: Option<&mut Evm2ReplaySession<'_, CanonicalStateReader>>,
+    lazy_session: &mut LazyBootstrapSession<'_>,
+    caches: &mut BootstrapHydrationCaches,
     spec: &BootstrapPoolSpec,
 ) -> eyre::Result<Option<PreparedBootstrapPool>> {
     let Some(acct) = reader.basic_account(spec.address)? else {
@@ -940,19 +1232,26 @@ fn prepare_bootstrap_pool(
     if acct.code_hash == KECCAK256_EMPTY || acct.code_hash.is_zero() {
         return Ok(None);
     }
+    let [tok0, tok1] = spec.tokens;
+    if tok0 == tok1 {
+        return Ok(None);
+    }
+    if !is_supported_bootstrap_kind(spec.pool_kind) {
+        debug!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            kind = ?spec.pool_kind,
+            "skipping unsupported pool kind during live MDBX bootstrap"
+        );
+        return Ok(None);
+    }
     // Reject EIP-7702 delegated EOAs (`0xef0100`) masquerading as pools (`E3034`).
-    if let Ok(code) = reader.code_by_hash(acct.code_hash)
-        && code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00])
-    {
+    if caches.is_eip7702_delegated(reader, acct.code_hash) {
         warn!(
             target: "hpm::reth_mainnet::bootstrap",
             pool = %spec.address,
             "skipping EIP-7702 delegated account during MDBX pool bootstrap"
         );
-        return Ok(None);
-    }
-    let [tok0, tok1] = spec.tokens;
-    if tok0 == tok1 {
         return Ok(None);
     }
 
@@ -998,21 +1297,11 @@ fn prepare_bootstrap_pool(
                 },
             )
         }
-        _ => {
-            debug!(
-                target: "hpm::reth_mainnet::bootstrap",
-                pool = %spec.address,
-                kind = ?spec.pool_kind,
-                "skipping unsupported pool kind during live MDBX bootstrap"
-            );
-            return Ok(None);
-        }
+        _ => return Ok(None),
     };
 
     let mut record = build_bootstrap_discovery_record(head_ref, acct.code_hash, spec);
-    if let Some(session) = maybe_session {
-        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
-    }
+    caches.hydrate_record_params(snapshot, spec, &mut record, lazy_session);
 
     Ok(Some(PreparedBootstrapPool {
         address: spec.address,
@@ -1023,36 +1312,27 @@ fn prepare_bootstrap_pool(
     }))
 }
 
-fn materialize_prepared_bootstrap_pools(
+fn materialize_prepared_bootstrap_pools<F>(
     snapshot: &mut PoolSnapshot,
     prepared: &[PreparedBootstrapPool],
+    pre_existing_pools: u32,
+    admitted_len: usize,
+    lookup_pool: F,
     scratch_delta: &mut ReversibleBlockDelta,
     scratch_touched: &mut Vec<u32>,
-) -> eyre::Result<usize> {
-    if prepared.is_empty() {
+) -> eyre::Result<usize>
+where
+    F: Fn(AddressBytes) -> Option<(PoolKindTag, u32, hpm_pool_state::PoolId)>,
+{
+    if admitted_len == 0 {
         return Ok(0);
     }
 
-    let pre_existing_pools = snapshot.csr.num_pools;
-    let mut pool_addr_index = hpm_exex_indexer::build_pool_addr_index(snapshot);
-    let batch_refs: Vec<(&DiscoveredEntityRecord, Option<_>)> =
-        prepared.iter().map(|item| (&item.record, None)).collect();
-    let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
-        snapshot,
-        &batch_refs,
-        InitialLiquidity::NonZero,
-        &mut pool_addr_index,
-    )?;
-    if admitted.is_empty() {
-        return Ok(0);
-    }
-
-    let mut applied_newly_admitted = vec![false; admitted.len()];
+    let mut applied_newly_admitted = vec![false; admitted_len];
     let mut hydrated_count: usize = 0;
 
     for item in prepared {
-        let Some(&(admitted_kind, row_idx, pid)) =
-            pool_addr_index.get(&AddressBytes::from(item.address))
+        let Some((admitted_kind, row_idx, pid)) = lookup_pool(AddressBytes::from(item.address))
         else {
             continue;
         };
@@ -1119,11 +1399,40 @@ fn materialize_prepared_bootstrap_pools(
     Ok(hydrated_count)
 }
 
+fn hydrate_single_record_if_needed(
+    snapshot: &PoolSnapshot,
+    spec: &BootstrapPoolSpec,
+    record: &mut DiscoveredEntityRecord,
+    lazy_session: &mut LazyBootstrapSession<'_>,
+) {
+    if !lazy_session.hydration_enabled() {
+        return;
+    }
+    let [tok0, tok1] = spec.tokens;
+    let needs_tok0 = record.pool_params.token0_decimals.is_none()
+        && !tok0.is_zero()
+        && !snapshot
+            .tokens
+            .iter()
+            .any(|m| m.address.to_address() == tok0);
+    let needs_tok1 = record.pool_params.token1_decimals.is_none()
+        && !tok1.is_zero()
+        && !snapshot
+            .tokens
+            .iter()
+            .any(|m| m.address.to_address() == tok1);
+    if (needs_tok0 || needs_tok1 || pool_needs_venue_hydration(spec.pool_kind, &record.pool_params))
+        && let Some(session) = lazy_session.get_or_init()
+    {
+        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, record, session);
+    }
+}
+
 fn hydrate_single_bootstrap_pool(
     snapshot: &mut PoolSnapshot,
     head_ref: BlockRef,
     reader: &CanonicalStateReader,
-    maybe_session: Option<&mut Evm2ReplaySession<'_, CanonicalStateReader>>,
+    lazy_session: &mut LazyBootstrapSession<'_>,
     spec: &BootstrapPoolSpec,
     scratch_delta: &mut ReversibleBlockDelta,
     scratch_touched: &mut Vec<u32>,
@@ -1140,6 +1449,19 @@ fn hydrate_single_bootstrap_pool(
     if acct.code_hash == KECCAK256_EMPTY || acct.code_hash.is_zero() {
         return Ok(false);
     }
+    let [tok0, tok1] = spec.tokens;
+    if tok0 == tok1 {
+        return Ok(false);
+    }
+    if !is_supported_bootstrap_kind(spec.pool_kind) {
+        debug!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            kind = ?spec.pool_kind,
+            "skipping unsupported pool kind during live MDBX bootstrap"
+        );
+        return Ok(false);
+    }
     // Reject EIP-7702 delegated EOAs (`0xef0100`) masquerading as pools (`E3034`).
     if let Ok(code) = reader.code_by_hash(acct.code_hash)
         && code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00])
@@ -1153,9 +1475,7 @@ fn hydrate_single_bootstrap_pool(
     }
 
     let mut record = build_bootstrap_discovery_record(head_ref, acct.code_hash, spec);
-    if let Some(session) = maybe_session {
-        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
-    }
+    hydrate_single_record_if_needed(snapshot, spec, &mut record, lazy_session);
 
     match spec.pool_kind {
         PoolKindTag::UniV2 => {
@@ -1213,14 +1533,7 @@ fn hydrate_single_bootstrap_pool(
                 return Ok(true);
             }
         }
-        _ => {
-            debug!(
-                target: "hpm::reth_mainnet::bootstrap",
-                pool = %spec.address,
-                kind = ?spec.pool_kind,
-                "skipping unsupported pool kind during live MDBX bootstrap"
-            );
-        }
+        _ => {}
     }
 
     Ok(false)
@@ -1303,10 +1616,22 @@ pub const fn map_account_status(
 /// [`BundleDiffView`] (Channel 2) with deterministic ordering.
 #[must_use]
 pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> BundleDiffView {
-    let mut account_diffs = Vec::with_capacity(bundle.state.len());
-    let mut storage_diffs = Vec::new();
-
+    let mut sorted_accounts: Vec<(Address, &revm::database::states::BundleAccount)> =
+        Vec::with_capacity(bundle.state.len());
+    let mut storage_cap: usize = 0;
     for (&address, bundle_acct) in &bundle.state {
+        storage_cap = storage_cap.saturating_add(bundle_acct.storage.len());
+        sorted_accounts.push((address, bundle_acct));
+    }
+    // `bundle.state` keys are strictly unique, so unstable sort on 32-byte `(Address, &_)` refs
+    // produces exact canonical order with zero scratch allocation and lets per-account storage
+    // slices sort locally in L1 cache instead of running a global 120-byte merge sort.
+    sorted_accounts.sort_unstable_by_key(|&(addr, _)| addr);
+
+    let mut account_diffs = Vec::with_capacity(sorted_accounts.len());
+    let mut storage_diffs = Vec::with_capacity(storage_cap);
+
+    for (address, bundle_acct) in sorted_accounts {
         if let Some(status) = map_account_status(
             bundle_acct.status,
             bundle_acct.original_info.as_ref(),
@@ -1328,6 +1653,7 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
             });
         }
 
+        let slot_start = storage_diffs.len();
         for (&slot, slot_change) in &bundle_acct.storage {
             if slot_change.previous_or_original_value != slot_change.present_value {
                 storage_diffs.push(StorageSlotDiff {
@@ -1338,6 +1664,11 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
                 });
             }
         }
+        if let Some(acct_slots) = storage_diffs.get_mut(slot_start..)
+            && acct_slots.len() > 1
+        {
+            acct_slots.sort_unstable_by_key(|s| s.slot);
+        }
     }
 
     let mut deployed_codes = Vec::with_capacity(bundle.contracts.len());
@@ -1347,10 +1678,9 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
             bytecode: bytecode.original_bytes(),
         });
     }
-
-    account_diffs.sort_by_key(|a| a.address);
-    storage_diffs.sort_by_key(|s| (s.address, s.slot));
-    deployed_codes.sort_by_key(|c| c.codehash);
+    if deployed_codes.len() > 1 {
+        deployed_codes.sort_unstable_by_key(|c| c.codehash);
+    }
 
     BundleDiffView {
         first_block,
@@ -1376,7 +1706,10 @@ fn extract_per_block_receipt_logs(
     for (block, receipts) in chain.blocks_and_receipts() {
         let block_number = block.number();
         let mut block_log_index: u32 = 0;
-        let mut logs = Vec::new();
+        let total_logs: usize = receipts
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.logs().len()));
+        let mut logs = Vec::with_capacity(total_logs);
 
         for (tx_idx, (tx, receipt)) in block
             .body()
@@ -1389,17 +1722,13 @@ fn extract_per_block_receipt_logs(
             let tx_hash = *tx.tx_hash();
 
             for log in receipt.logs() {
-                let mut topics: SmallVec<[B256; 4]> = SmallVec::new();
-                for &topic in log.topics() {
-                    topics.push(topic);
-                }
                 logs.push(CommittedReceiptLog {
                     block_number,
                     tx_index,
                     tx_hash,
                     log_index: block_log_index,
                     address: log.address,
-                    topics,
+                    topics: SmallVec::from_slice(log.topics()),
                     data: Bytes::clone(&log.data.data),
                 });
                 block_log_index = block_log_index.saturating_add(1);
@@ -1476,8 +1805,14 @@ fn decompose_mainnet_per_block_diffs(
     }
 
     let prefix_len = bundle.reverts.len().saturating_sub(1);
+    let earliest_cap: usize = bundle
+        .reverts
+        .iter()
+        .take(prefix_len)
+        .fold(0usize, |acc, r| acc.saturating_add(r.len()));
     let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
         revm::primitives::HashMap::default();
+    earliest_revert_block.reserve(earliest_cap);
     for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
         for (addr, _) in block_reverts {
             earliest_revert_block.entry(*addr).or_insert(idx);
@@ -1486,13 +1821,19 @@ fn decompose_mainnet_per_block_diffs(
 
     let mut cursor = SparseRevertOverlay::new(bundle);
     let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(block_numbers.len());
+    let mut sorted_reverts_scratch: Vec<(Address, &AccountRevert)> = Vec::new();
 
     for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
         let Some(&block_number) = block_numbers.get(idx) else {
             eyre::bail!("missing block number at index {idx} during transition decomposition");
         };
-        let mut diff =
-            extract_single_block_diff_from_revert(block_number, &cursor, bundle, block_reverts);
+        let mut diff = extract_single_block_diff_from_revert(
+            block_number,
+            &cursor,
+            bundle,
+            block_reverts,
+            &mut sorted_reverts_scratch,
+        );
         if idx > 0 {
             for (address, acct_revert) in block_reverts {
                 if earliest_revert_block
@@ -1834,18 +2175,46 @@ impl<'a> SparseRevertOverlay<'a> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "extracts per-block account, storage, and deployed bytecode diffs from a revert slice using compact address-grouped local sorting"
+)]
 fn extract_single_block_diff_from_revert<'a>(
     block_number: u64,
     cursor: &SparseRevertOverlay<'a>,
     full_bundle: &'a BundleState,
     block_reverts: &'a [(Address, AccountRevert)],
+    sorted_reverts: &mut Vec<(Address, &'a AccountRevert)>,
 ) -> BundleDiffView {
-    let mut account_diffs = Vec::with_capacity(block_reverts.len());
-    let mut storage_diffs = Vec::new();
-    let mut deployed_codes_map: BTreeMap<B256, Bytes> = BTreeMap::new();
-
+    sorted_reverts.clear();
+    sorted_reverts.reserve(block_reverts.len());
+    let mut storage_cap: usize = 0;
     for (address, acct_revert) in block_reverts {
-        let address = *address;
+        storage_cap = storage_cap.saturating_add(acct_revert.storage.len());
+        sorted_reverts.push((*address, acct_revert));
+    }
+    // Stable sort on compact 32-byte `(Address, &AccountRevert)` pairs preserves exact input
+    // order for any duplicate addresses in synthetic revert slices while allowing per-address
+    // L1-local slot sorting with pre-sized output buffers.
+    sorted_reverts.sort_by_key(|&(addr, _)| addr);
+
+    let mut account_diffs = Vec::with_capacity(block_reverts.len());
+    let mut storage_diffs: Vec<StorageSlotDiff> = Vec::with_capacity(storage_cap);
+    let mut deployed_codes: Vec<DeployedCodeDiff> = Vec::new();
+    let mut run_addr: Option<Address> = None;
+    let mut run_slot_start: usize = 0;
+
+    for &(address, acct_revert) in sorted_reverts.iter() {
+        if run_addr != Some(address) {
+            if let Some(prev_slots) = storage_diffs.get_mut(run_slot_start..)
+                && prev_slots.len() > 1
+            {
+                prev_slots.sort_by_key(|s| s.slot);
+            }
+            run_addr = Some(address);
+            run_slot_start = storage_diffs.len();
+        }
+
         let view = cursor.account_view(&address);
         let post_info = view.info();
         let post_status = view.status();
@@ -1918,17 +2287,23 @@ fn extract_single_block_diff_from_revert<'a>(
                 && next_codehash != prev_codehash
                 && let Some(bytecode) = full_bundle.contracts.get(&next_codehash)
             {
-                deployed_codes_map.insert(next_codehash, bytecode.original_bytes());
+                deployed_codes.push(DeployedCodeDiff {
+                    codehash: next_codehash,
+                    bytecode: bytecode.original_bytes(),
+                });
             }
         }
     }
 
-    account_diffs.sort_by_key(|a| a.address);
-    storage_diffs.sort_by_key(|s| (s.address, s.slot));
-    let deployed_codes = deployed_codes_map
-        .into_iter()
-        .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
-        .collect();
+    if let Some(tail_slots) = storage_diffs.get_mut(run_slot_start..)
+        && tail_slots.len() > 1
+    {
+        tail_slots.sort_by_key(|s| s.slot);
+    }
+    if deployed_codes.len() > 1 {
+        deployed_codes.sort_unstable_by_key(|c| c.codehash);
+        deployed_codes.dedup_by_key(|c| c.codehash);
+    }
 
     BundleDiffView {
         first_block: block_number,
@@ -4342,5 +4717,422 @@ mod mainnet_mempool_prescreen_tests {
             "non-canonical overlay must bypass canonical account fast-skip"
         );
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies lazy EVM bootstrap hydration caches decimals and EIP-7702 checks across pools and preserves pre/post-Cancun and error/duplicate parity"
+    )]
+    fn bootstrap_lazy_hydration_caches_decimals_eip7702_and_preserves_edge_parity()
+    -> eyre::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use alloy_primitives::keccak256;
+        use hpm_exex_core::{MdbxSnapshotHandle, StateReadRequest};
+        use hpm_sim::{SimAccountInfo, SimBytecode, SimError};
+
+        // Minimal ERC-20 `decimals()` runtime bytecode: PUSH1 dec, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
+        let mk_erc20_dec = |dec: u8| -> Bytes {
+            Bytes::from(vec![
+                0x60, dec, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+            ])
+        };
+        let reverting_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xFD]);
+        let pool_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xF3]);
+        let eip7702_code = Bytes::from_static(&[
+            0xEF, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB,
+            0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11, 0x22, 0x33, 0x44,
+        ]);
+
+        let tok_weth = Address::repeat_byte(0xA1);
+        let tok_usdc = Address::repeat_byte(0xA2);
+        let tok_broken = Address::repeat_byte(0xA3);
+        let pool_eip7702 = Address::repeat_byte(0xE7);
+        let pool_err_code = Address::repeat_byte(0xE8);
+
+        let weth_code = mk_erc20_dec(18);
+        let usdc_code = mk_erc20_dec(6);
+        let weth_hash = keccak256(&weth_code);
+        let usdc_hash = keccak256(&usdc_code);
+        let broken_hash = keccak256(&reverting_code);
+        let pool_hash = keccak256(&pool_code);
+        let eip7702_hash = keccak256(&eip7702_code);
+        let err_code_hash = B256::repeat_byte(0xEE);
+
+        let code_reads = Arc::new(AtomicUsize::new(0));
+        let token_acct_reads = Arc::new(AtomicUsize::new(0));
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+            Chain::EthereumMainnet,
+            21_000_000,
+            B256::repeat_byte(0x21),
+            DEFAULT_STATE_CHANNEL_CAPACITY,
+        );
+        let cr = Arc::clone(&code_reads);
+        let tr = Arc::clone(&token_acct_reads);
+        let worker = std::thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                match req {
+                    StateReadRequest::BasicAccount { address, reply } => {
+                        let resp = if address == tok_weth {
+                            tr.fetch_add(1, Ordering::Relaxed);
+                            Some(SimAccountInfo::new(U256::ZERO, 1, weth_hash, None))
+                        } else if address == tok_usdc {
+                            tr.fetch_add(1, Ordering::Relaxed);
+                            Some(SimAccountInfo::new(U256::ZERO, 1, usdc_hash, None))
+                        } else if address == tok_broken {
+                            tr.fetch_add(1, Ordering::Relaxed);
+                            Some(SimAccountInfo::new(U256::ZERO, 1, broken_hash, None))
+                        } else if address == pool_eip7702 {
+                            Some(SimAccountInfo::new(U256::ZERO, 1, eip7702_hash, None))
+                        } else if address == pool_err_code {
+                            Some(SimAccountInfo::new(U256::ZERO, 1, err_code_hash, None))
+                        } else {
+                            Some(SimAccountInfo::new(U256::ZERO, 1, pool_hash, None))
+                        };
+                        let _ = reply.send(Ok(resp));
+                    }
+                    StateReadRequest::CodeByHash { code_hash, reply } => {
+                        cr.fetch_add(1, Ordering::Relaxed);
+                        if code_hash == err_code_hash {
+                            let _ = reply.send(Err(SimError::RpcUnavailable {
+                                chain: Chain::EthereumMainnet,
+                                block_hash: B256::repeat_byte(0x21),
+                                reason: "synthetic code miss".to_owned(),
+                            }));
+                        } else if code_hash == weth_hash {
+                            let _ =
+                                reply.send(Ok(SimBytecode::from_stored(Bytes::clone(&weth_code))));
+                        } else if code_hash == usdc_hash {
+                            let _ =
+                                reply.send(Ok(SimBytecode::from_stored(Bytes::clone(&usdc_code))));
+                        } else if code_hash == broken_hash {
+                            let _ = reply
+                                .send(Ok(SimBytecode::from_stored(Bytes::clone(&reverting_code))));
+                        } else if code_hash == eip7702_hash {
+                            let _ = reply
+                                .send(Ok(SimBytecode::from_stored(Bytes::clone(&eip7702_code))));
+                        } else {
+                            let _ =
+                                reply.send(Ok(SimBytecode::from_stored(Bytes::clone(&pool_code))));
+                        }
+                    }
+                    StateReadRequest::StorageAt { slot, reply, .. } => {
+                        let val = if slot == U256::from(8u64) {
+                            (U256::from(1_000_000u64) << 112) | U256::from(2_000_000u64)
+                        } else {
+                            U256::ZERO
+                        };
+                        let _ = reply.send(Ok(val));
+                    }
+                    StateReadRequest::BlockHash { number, reply } => {
+                        let _ = reply.send(Ok(keccak256(number.to_le_bytes())));
+                    }
+                }
+            }
+        });
+
+        let reader = CanonicalStateReader::MdbxLocal(handle);
+        let head_post_cancun = BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: 21_000_000,
+            hash: B256::repeat_byte(0x21),
+            parent_hash: B256::repeat_byte(0x20),
+            state_root: B256::repeat_byte(0x31),
+            timestamp: MAINNET_CANCUN_TIMESTAMP.saturating_add(1_000),
+        };
+
+        // 1. Pre-populated post-Cancun specs must NEVER initialize Evm2ReplaySession or read tokens,
+        //    and must query `code_by_hash` only ONCE for shared pool factory bytecode.
+        let mut pre_specs = Vec::new();
+        for i in 1u8..=12u8 {
+            pre_specs.push(BootstrapPoolSpec {
+                address: Address::repeat_byte(0x30u8.saturating_add(i)),
+                pool_kind: PoolKindTag::UniV2,
+                tokens: [tok_weth, tok_usdc],
+                wire_abi: SwapWireAbi::UniV2,
+                fee_ppm: Some(3_000),
+                tick_spacing: None,
+                token0_decimals: Some(18),
+                token1_decimals: Some(6),
+            });
+        }
+        let (pre_snap, pre_count) =
+            bootstrap_pool_snapshot_from_mdbx(head_post_cancun, Some(0), &reader, &pre_specs)?;
+        assert_eq!(pre_count, 12);
+        assert_eq!(pre_snap.csr.num_pools, 12);
+        assert_eq!(
+            token_acct_reads.load(Ordering::Relaxed),
+            0,
+            "pre-populated bootstrap must not invoke EVM decimals() calls"
+        );
+        assert_eq!(
+            code_reads.load(Ordering::Relaxed),
+            1,
+            "identical pool factory code_hash must be fetched once"
+        );
+
+        // 2. Live-hydrated post-Cancun batch covering:
+        //    - unverified invalid `Some(99)` override never poisoning token_decimals cache,
+        //    - explicit override for reverting `tok_broken` allowing later `None` pool to inherit via token_lookup,
+        //    - EIP-7702 rejection (`pool_eip7702`),
+        //    - `code_by_hash` `Err(_)` non-rejection (`pool_err_code`),
+        //    - invalid `tok0 == tok1` duplicate followed by valid spec for same address.
+        let mut live_specs = Vec::new();
+        let p_bad_override = Address::repeat_byte(0x50);
+        live_specs.push(BootstrapPoolSpec {
+            address: p_bad_override,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_usdc],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: Some(99), // invalid > 36; must NOT poison cache for tok_weth!
+            token1_decimals: Some(6),
+        });
+        // Valid pool supplying explicit decimals for reverting `tok_broken`.
+        live_specs.push(BootstrapPoolSpec {
+            address: Address::repeat_byte(0x51),
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_broken],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: None,
+            token1_decimals: Some(8),
+        });
+        // Two pools referencing reverting `tok_broken` with `None` -> must inherit `8` via token_lookup!
+        for i in 2u8..=3u8 {
+            live_specs.push(BootstrapPoolSpec {
+                address: Address::repeat_byte(0x50u8.saturating_add(i)),
+                pool_kind: PoolKindTag::UniV2,
+                tokens: [tok_usdc, tok_broken],
+                wire_abi: SwapWireAbi::UniV2,
+                fee_ppm: Some(3_000),
+                tick_spacing: None,
+                token0_decimals: None,
+                token1_decimals: None,
+            });
+        }
+        // EIP-7702 delegated pool (rejected) + `code_by_hash` Err pool (accepted!).
+        live_specs.push(BootstrapPoolSpec {
+            address: pool_eip7702,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_usdc],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+        live_specs.push(BootstrapPoolSpec {
+            address: pool_err_code,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_usdc],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+        // Duplicate: invalid `tok0 == tok1` followed by valid spec.
+        let p_dup = Address::repeat_byte(0x59);
+        live_specs.push(BootstrapPoolSpec {
+            address: p_dup,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_weth],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+        live_specs.push(BootstrapPoolSpec {
+            address: p_dup,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [tok_weth, tok_usdc],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+        // 10 more pools reusing the same hub tokens (0 extra EVM calls!).
+        for i in 0u8..10u8 {
+            live_specs.push(BootstrapPoolSpec {
+                address: Address::repeat_byte(0x60u8.saturating_add(i)),
+                pool_kind: PoolKindTag::UniV2,
+                tokens: [tok_weth, tok_usdc],
+                wire_abi: SwapWireAbi::UniV2,
+                fee_ppm: Some(3_000),
+                tick_spacing: None,
+                token0_decimals: None,
+                token1_decimals: None,
+            });
+        }
+
+        let (live_snap, live_count) =
+            bootstrap_pool_snapshot_from_mdbx(head_post_cancun, Some(0), &reader, &live_specs)?;
+        // Expected admitted: 0x51, 0x52, 0x53, pool_err_code, p_dup, 0x60..0x69 = 15 pools.
+        // Rejected: p_bad_override (dec=99), pool_eip7702, duplicate invalid tok0==tok1.
+        assert_eq!(live_count, 15);
+        assert_eq!(live_snap.csr.num_pools, 15);
+        // Each of the 3 unique tokens (tok_weth, tok_usdc, tok_broken) is read at most once.
+        assert_eq!(token_acct_reads.load(Ordering::Relaxed), 3);
+
+        // 3. Pre-Cancun gating: `token0_decimals: None` on non-zero token must NOT hydrate.
+        let mut head_pre_cancun = head_post_cancun;
+        head_pre_cancun.timestamp = MAINNET_CANCUN_TIMESTAMP.saturating_sub(12);
+        let (_, pre_cancun_count) = bootstrap_pool_snapshot_from_mdbx(
+            head_pre_cancun,
+            None,
+            &reader,
+            &[BootstrapPoolSpec {
+                address: Address::repeat_byte(0x70),
+                pool_kind: PoolKindTag::UniV2,
+                tokens: [tok_weth, tok_usdc],
+                wire_abi: SwapWireAbi::UniV2,
+                fee_ppm: Some(3_000),
+                tick_spacing: None,
+                token0_decimals: None,
+                token1_decimals: None,
+            }],
+        )?;
+        assert_eq!(pre_cancun_count, 0);
+
+        drop(reader);
+        assert!(worker.join().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies BundleState and synthetic duplicate-Address revert diff ordering and codehash deduplication"
+    )]
+    fn extract_bundle_and_revert_diffs_preserve_exact_ordering_and_duplicate_stability() {
+        use revm::database::states::{BundleAccount, StorageSlot};
+
+        let mut bundle = BundleState::default();
+        let code_a = revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x00]));
+        let code_b = revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x60, 0x02, 0x00]));
+        let hash_a = code_a.hash_slow();
+        let hash_b = code_b.hash_slow();
+        bundle.contracts.insert(hash_b, code_b);
+        bundle.contracts.insert(hash_a, code_a);
+
+        // Insert accounts and storage slots in reverse/scrambled order.
+        for idx in (1u8..=8u8).rev() {
+            let addr = Address::repeat_byte(idx.wrapping_mul(17));
+            let mut storage = revm::primitives::HashMap::default();
+            for s in [9u64, 2, 7, 1, 5] {
+                storage.insert(
+                    U256::from(s),
+                    StorageSlot::new_changed(U256::from(s), U256::from(s.saturating_add(100))),
+                );
+            }
+            // No-op slot must be omitted.
+            storage.insert(
+                U256::from(42u64),
+                StorageSlot::new_changed(U256::from(77u64), U256::from(77u64)),
+            );
+            let info = AccountInfo::new(
+                U256::from(u64::from(idx)),
+                u64::from(idx),
+                hash_a,
+                revm::bytecode::Bytecode::default(),
+            );
+            bundle.state.insert(
+                addr,
+                BundleAccount {
+                    info: Some(info),
+                    original_info: None,
+                    storage,
+                    status: AccountStatus::Changed,
+                },
+            );
+        }
+
+        let diff = extract_bundle_state_diffs(123, &bundle);
+        assert_eq!(diff.account_diffs.len(), 8);
+        assert!(
+            diff.account_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.address < b.address)),
+            "account_diffs must be strictly sorted by address"
+        );
+        assert_eq!(diff.storage_diffs.len(), 40);
+        assert!(
+            diff.storage_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if (a.address, a.slot) < (b.address, b.slot))),
+            "storage_diffs must be strictly sorted by (address, slot)"
+        );
+        assert!(
+            matches!(diff.deployed_codes.as_slice(), [a, b] if a.codehash < b.codehash),
+            "deployed_codes must contain 2 codehashes in strictly ascending order"
+        );
+
+        // Synthetic `block_reverts` with duplicate `Address` entries and duplicate deployed codehash:
+        // verify stable ordering matches global stable sort on `(address, slot)`.
+        let dup_addr = Address::repeat_byte(17);
+        let other_addr = Address::repeat_byte(34);
+        let mut rev1 = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev1.storage
+            .insert(U256::from(5u64), RevertToSlot::Some(U256::from(1u64)));
+        rev1.storage
+            .insert(U256::from(2u64), RevertToSlot::Some(U256::from(2u64)));
+
+        let mut rev2 = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev2.storage
+            .insert(U256::from(5u64), RevertToSlot::Some(U256::from(9u64)));
+        rev2.storage
+            .insert(U256::from(1u64), RevertToSlot::Some(U256::from(3u64)));
+
+        let mut rev_other = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev_other
+            .storage
+            .insert(U256::from(7u64), RevertToSlot::Some(U256::from(4u64)));
+
+        let block_reverts = vec![(other_addr, rev_other), (dup_addr, rev1), (dup_addr, rev2)];
+        let cursor = SparseRevertOverlay::new(&bundle);
+        let mut scratch = Vec::new();
+        let rev_diff = extract_single_block_diff_from_revert(
+            123,
+            &cursor,
+            &bundle,
+            &block_reverts,
+            &mut scratch,
+        );
+        // Duplicate codehash across multiple accounts must deduplicate to 1 entry.
+        assert_eq!(rev_diff.deployed_codes.len(), 1);
+        assert_eq!(
+            rev_diff.deployed_codes.first().map(|c| c.codehash),
+            Some(hash_a)
+        );
+        // Duplicate slot 5 on `dup_addr` must preserve rev1 (prev=1) BEFORE rev2 (prev=9)!
+        let slot5_prevs: Vec<U256> = rev_diff
+            .storage_diffs
+            .iter()
+            .filter(|s| s.address == dup_addr && s.slot == U256::from(5u64))
+            .map(|s| s.prev_value)
+            .collect();
+        assert_eq!(slot5_prevs, vec![U256::from(1u64), U256::from(9u64)]);
+        assert!(
+            rev_diff
+                .storage_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if (a.address, a.slot) <= (b.address, b.slot))),
+            "revert storage_diffs must be non-decreasing by (address, slot)"
+        );
     }
 }

@@ -3681,28 +3681,6 @@ fn div_u192_by_u64_to_u128(hi: u64, mid: u64, lo: u64, d: u64) -> u128 {
     (q1 << 64) | q0
 }
 
-#[inline]
-fn div_u192_by_3(v: U256) -> U256 {
-    let [a0, a1, a2, _] = *v.as_limbs();
-    let q2 = a2 / 3;
-    let r2 = a2.wrapping_sub(q2.wrapping_mul(3));
-    let cur1 = u128_from_limbs(a1, r2);
-    let q1 = cur1 / 3;
-    let r1 = cur1.wrapping_sub(q1.wrapping_mul(3));
-    let cur0 = (r1 << 64) | u128::from(a0);
-    let q0 = cur0 / 3;
-    let (q1_lo, _) = split_u128(q1);
-    let (q0_lo, _) = split_u128(q0);
-    U256::from_limbs([q0_lo, q1_lo, q2, 0])
-}
-
-/// Computes `x^3` for `x < 2^171`, returning `None` if `x^3 >= 2^512` (so `x^3 > n` for all `U512`).
-#[inline]
-const fn checked_cube_u256_to_u512(x: U256) -> Option<U512> {
-    let sq: U512 = x.widening_mul(x);
-    sq.checked_mul(u256_to_u512(x))
-}
-
 /// Divides a 384-bit value `a[0..6]` by a normalized `u128` (`d >= 2^127`), returning the exact
 /// 256-bit quotient when `a < d * 2^256`.
 #[inline]
@@ -3862,38 +3840,368 @@ fn mul_div_u192_recip(
     }
 }
 
-#[inline]
-fn icbrt_u128(n: u128) -> u128 {
-    // Upper-bound seed table: `ceil((k + 1)^(1/3) * 16)` for `k in 0..64`, giving 5+ exact bits.
-    const SEED6: [u8; 64] = [
-        16, 21, 24, 26, 28, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 42, 43, 44, 45, 45, 46,
-        47, 47, 48, 48, 49, 50, 50, 51, 51, 52, 52, 53, 53, 54, 54, 55, 55, 56, 56, 57, 57, 58, 58,
-        58, 59, 59, 60, 60, 60, 61, 61, 62, 62, 62, 63, 63, 63, 64, 64, 64, 64,
-    ];
-    if n <= 1 {
-        return n;
-    }
-    let bits = 128 - n.leading_zeros();
-    let mut x = if bits <= 12 {
-        1u128 << (bits.saturating_add(2) / 3)
-    } else {
-        // Group bits in triples so `top` is in `8..64` (`bits - 3*s` in `4..=6`).
-        let s = (bits - 4) / 3;
-        let top = usize::try_from(n >> (s * 3)).unwrap_or(63).min(63);
-        let seed = u128::from(SEED6.get(top).copied().unwrap_or(64));
-        if s >= 4 {
-            seed << (s - 4)
+/// Compile-time exact ceiling table `ceil((i / 512)^(-1/3) * 2^30)` (`Q2.30`) for `i in 64..=512`,
+/// covering normalized cube-root mantissas `m in [1/8, 1]`.
+///
+/// By convexity of `m^(-1/3)` together with ceiling node rounding, secant interpolation on every
+/// interval plus the `2^-28` bias in [`inv_cbrt_q2_62_quartic`] guarantees `m * y0^3 > 1`
+/// strictly for every 64-bit mantissa.
+const CBRT_INV_LUT449: [u32; 449] = {
+    const RHS: u128 = 1u128 << 99;
+    let mut lut = [0u32; 449];
+    let mut rem: &mut [u32] = &mut lut;
+    let mut i: u128 = 64;
+    while let Some((slot, tail)) = rem.split_first_mut() {
+        if i == 64 {
+            *slot = 0x8000_0000;
         } else {
-            (seed >> (4 - s)) + 1
+            let mut v32: u32 = 0x7fff_ffff;
+            let mut v128: u128 = 0x7fff_ffff;
+            let mut b32: u32 = 1u32 << 29;
+            let mut b128: u128 = 1u128 << 29;
+            while b32 > 0 {
+                let cand = v128 - b128;
+                if cand * cand * cand * i >= RHS {
+                    v32 -= b32;
+                    v128 = cand;
+                }
+                b32 >>= 1;
+                b128 >>= 1;
+            }
+            *slot = v32;
         }
+        i += 1;
+        rem = tail;
+    }
+    lut
+};
+
+/// High 64 bits of the 128-bit unsigned product `a * b`.
+#[expect(
+    clippy::inline_always,
+    reason = "single-mulq high-word product in division-free cube root"
+)]
+#[inline(always)]
+fn mul_hi_u64(a: u64, b: u64) -> u64 {
+    split_u128(u128::from(a).wrapping_mul(u128::from(b))).1
+}
+
+/// Exact `(floor((r * 2^64 + a) / 3), (r * 2^64 + a) % 3)` for `r in 0..3` via `2^64 = 3 * M3 + 1`.
+#[inline]
+const fn div_limb_with_rem3(r: u64, a: u64) -> (u64, u64) {
+    const M3: u64 = 0x5555_5555_5555_5555;
+    let qa = a / 3;
+    let ra = a.wrapping_sub(qa.wrapping_mul(3));
+    let rem_sum = ra.wrapping_add(r);
+    let base = r.wrapping_mul(M3).wrapping_add(qa);
+    if rem_sum >= 3 {
+        (base.wrapping_add(1), rem_sum.wrapping_sub(3))
+    } else {
+        (base, rem_sum)
+    }
+}
+
+/// Exact division-free `floor(v / 3)` over `u128` using two 64-bit magic multiplies (zero `__udivti3`).
+#[expect(
+    clippy::inline_always,
+    reason = "hot division-free u128/3 for Newton inverse cube root"
+)]
+#[inline(always)]
+fn div_u128_by_3_exact(v: u128) -> u128 {
+    let (a0, a1) = split_u128(v);
+    let (q1, r1) = div_limb_with_rem3(0, a1);
+    let (q0, _) = div_limb_with_rem3(r1, a0);
+    u128_from_limbs(q0, q1)
+}
+
+/// Computes `m^(-1/3)` in `Q2.62` to 56.5+ exact bits using one secant LUT lookup and one
+/// branchless 4th-order Householder/Taylor update `(1 + e)^(-1/3) = 1 - e/3 + 2e^2/9 - 14e^3/81`.
+///
+/// Precondition: `m_64 >= 2^61` (corresponding to `m in [1/8, 1)`).
+#[inline]
+fn inv_cbrt_q2_62_quartic(m_64: u64) -> u64 {
+    const ONE_THIRD_Q64: u64 = 0x5555_5555_5555_5555;
+    const TWO_NINTHS_Q64: u64 = 0x38e3_8e38_e38e_38e4;
+    const FOURTEEN_81ST_Q64: u64 = 0x2c3c_9eec_bfb1_5b57;
+
+    let raw_idx = usize::try_from((m_64 >> 55).saturating_sub(64)).unwrap_or(0);
+    let idx = raw_idx.min(447);
+    let sub = (m_64 >> 39) & 0xffff;
+    let y_lo = u64::from(CBRT_INV_LUT449.get(idx).copied().unwrap_or(0x4000_0000));
+    let y_hi = u64::from(
+        CBRT_INV_LUT449
+            .get(idx.wrapping_add(1))
+            .copied()
+            .unwrap_or(0x4000_0000),
+    );
+    let y0 = ((y_lo << 16).wrapping_sub(y_lo.wrapping_sub(y_hi).wrapping_mul(sub)) << 16)
+        .wrapping_add(1u64 << 34);
+    let y2 = mul_hi_u64(y0, y0);
+    let my = mul_hi_u64(m_64, y0);
+    let my3 = mul_hi_u64(my, y2);
+    let e_q64 = my3.saturating_sub(1u64 << 58) << 6;
+    let p2 = TWO_NINTHS_Q64.wrapping_sub(mul_hi_u64(e_q64, FOURTEEN_81ST_Q64));
+    let p1 = ONE_THIRD_Q64.wrapping_sub(mul_hi_u64(e_q64, p2));
+    let corr = mul_hi_u64(e_q64, p1);
+    y0.wrapping_sub(mul_hi_u64(y0, corr))
+}
+
+/// Refines `m^(-1/3)` to `Q2.126` (111+ exact bits) via one branchless `u128` Newton iteration
+/// `y1 = y0 * ((4 - m * y0^3) / 3)` with zero divisions.
+#[expect(
+    clippy::inline_always,
+    reason = "single-step 128-bit Newton inverse cube root for 129..=512-bit inputs"
+)]
+#[inline(always)]
+fn inv_cbrt_q2_126(m_128: u128) -> u128 {
+    let (_, m_64) = split_u128(m_128);
+    let y64 = inv_cbrt_q2_62_quartic(m_64);
+    let y2_q4_124 = u128::from(y64).wrapping_mul(u128::from(y64));
+    let (my_hi, my_lo) = mul_u128_by_u64_wide(m_128, y64);
+    let my_q2_126 = (my_hi << 64) | (my_lo >> 64);
+    let (my3_q6_122, _) = wide_mul_u128(my_q2_126, y2_q4_124);
+    let f = (4u128 << 122).wrapping_sub(my3_q6_122);
+    let f_div3 = div_u128_by_3_exact(f);
+    let (p_hi, p_lo) = mul_u128_by_u64_wide(f_div3, y64);
+    (p_hi << 70) | (p_lo >> 58)
+}
+
+/// Extracts the top 192 bits of `n` shifted right by `three_k - 192` (`three_k in 258..=513`).
+#[inline]
+const fn u512_top_bits_192(nl: [u64; 8], three_k: u32) -> [u64; 3] {
+    let sh = three_k.wrapping_sub(192);
+    let [b0, b1, b2, b3] = match sh >> 6 {
+        1 => [nl[1], nl[2], nl[3], nl[4]],
+        2 => [nl[2], nl[3], nl[4], nl[5]],
+        3 => [nl[3], nl[4], nl[5], nl[6]],
+        4 => [nl[4], nl[5], nl[6], nl[7]],
+        _ => [nl[5], nl[6], nl[7], 0],
     };
+    let s = sh & 63;
+    if s == 0 {
+        [b0, b1, b2]
+    } else {
+        let inv = 64u32.wrapping_sub(s);
+        [
+            (b0 >> s) | (b1 << inv),
+            (b1 >> s) | (b2 << inv),
+            (b2 >> s) | (b3 << inv),
+        ]
+    }
+}
+
+/// Cold exact boundary verifier for `u128` cube roots landing within the `2^-10` integer-boundary band.
+#[cold]
+#[inline(never)]
+const fn verify_icbrt_u128_boundary(n: u128, mut x: u128) -> u128 {
     loop {
-        let next = (2 * x + n / (x * x)) / 3;
-        if next >= x {
+        let sq = x.wrapping_mul(x);
+        if let Some(c) = sq.checked_mul(x) {
+            if c > n {
+                x = x.saturating_sub(1);
+                continue;
+            }
+            let rem = n - c;
+            let step = sq.wrapping_add(x).saturating_mul(3).saturating_add(1);
+            if rem >= step {
+                x = x.wrapping_add(1);
+                continue;
+            }
             return x;
         }
-        x = next;
+        x = x.saturating_sub(1);
     }
+}
+
+/// Cold exact boundary verifier for `U256` cube roots landing within the `2^-12` integer-boundary band.
+#[cold]
+#[inline(never)]
+fn verify_icbrt_u256_boundary(n: U256, mut x: u128) -> u128 {
+    loop {
+        let (sq_hi, sq_lo) = wide_mul_u128(x, x);
+        let (p0_hi, p0_lo) = wide_mul_u128(sq_lo, x);
+        let (p1_hi, p1_lo) = wide_mul_u128(sq_hi, x);
+        let (hi, ov) = p0_hi.overflowing_add(p1_lo);
+        if p1_hi != 0 || ov {
+            x = x.saturating_sub(1);
+            continue;
+        }
+        let (l0, l1) = split_u128(p0_lo);
+        let (l2, l3) = split_u128(hi);
+        let c = U256::from_limbs([l0, l1, l2, l3]);
+        if c > n {
+            x = x.saturating_sub(1);
+            continue;
+        }
+        let rem = n - c;
+        let (s0, s1) = split_u128(sq_lo);
+        let (s2, s3) = split_u128(sq_hi);
+        let sq256 = U256::from_limbs([s0, s1, s2, s3]);
+        let sum = sq256.wrapping_add(u128_to_u256(x));
+        let step = (sum << 1usize).wrapping_add(sum).wrapping_add(U256::ONE);
+        if rem >= step {
+            x = x.wrapping_add(1);
+            continue;
+        }
+        return x;
+    }
+}
+
+/// Cold exact boundary verifier for `U512` cube roots landing within the `2^-11` integer-boundary band.
+#[cold]
+#[inline(never)]
+fn verify_icbrt_u512_boundary(n: U512, mut cur: [u64; 3]) -> U512 {
+    loop {
+        let [x0, x1, x2] = cur;
+        let x_lo = u128_from_limbs(x0, x1);
+        let (sq0_hi, s0) = wide_mul_u128(x_lo, x_lo);
+        let (m_hi, m_lo) = mul_u128_by_u64_wide(x_lo, x2);
+        let (s1, c1) = sq0_hi.overflowing_add(m_lo << 1);
+        let s2 = u128::from(x2)
+            .wrapping_mul(u128::from(x2))
+            .wrapping_add(m_hi << 1)
+            .wrapping_add(m_lo >> 127)
+            .wrapping_add(u128::from(c1));
+        let (p0_hi, c0) = wide_mul_u128(s0, x_lo);
+        let (p1_hi, p1_lo) = wide_mul_u128(s1, x_lo);
+        let (q0_hi, q0_lo) = mul_u128_by_u64_wide(s0, x2);
+        let (t1a, carry_c1_first) = p0_hi.overflowing_add(p1_lo);
+        let (c1_out, carry_c1_second) = t1a.overflowing_add(q0_lo);
+        let k1 = u128::from(u8::from(carry_c1_first) + u8::from(carry_c1_second));
+        let (p2_hi, p2_lo) = wide_mul_u128(s2, x_lo);
+        let (q1_hi, q1_lo) = mul_u128_by_u64_wide(s1, x2);
+        let (t2a, carry_c2_first) = p1_hi.overflowing_add(q0_hi);
+        let (t2b, carry_c2_second) = t2a.overflowing_add(p2_lo);
+        let (t2c, carry_c2_third) = t2b.overflowing_add(q1_lo);
+        let (c2_out, carry_c2_fourth) = t2c.overflowing_add(k1);
+        let k2 = u128::from(
+            u8::from(carry_c2_first)
+                + u8::from(carry_c2_second)
+                + u8::from(carry_c2_third)
+                + u8::from(carry_c2_fourth),
+        );
+        let (q2_hi, q2_lo) = mul_u128_by_u64_wide(s2, x2);
+        let cube_opt = if q2_hi != 0 {
+            None
+        } else {
+            p2_hi
+                .checked_add(q1_hi)
+                .and_then(|v| v.checked_add(q2_lo))
+                .and_then(|v| v.checked_add(k2))
+                .map(|c3_out| {
+                    let (l0, l1) = split_u128(c0);
+                    let (l2, l3) = split_u128(c1_out);
+                    let (l4, l5) = split_u128(c2_out);
+                    let (l6, l7) = split_u128(c3_out);
+                    U512::from_limbs([l0, l1, l2, l3, l4, l5, l6, l7])
+                })
+        };
+        if let Some(cube) = cube_opt {
+            if cube > n {
+                let (n0, b0) = cur[0].overflowing_sub(1);
+                let (n1, b1) = cur[1].overflowing_sub(u64::from(b0));
+                cur = [n0, n1, cur[2].wrapping_sub(u64::from(b1))];
+                continue;
+            }
+            let rem = n - cube;
+            let (sl0, sl1) = split_u128(s0);
+            let (sl2, sl3) = split_u128(s1);
+            let (sl4, sl5) = split_u128(s2);
+            let sq_512 = U512::from_limbs([sl0, sl1, sl2, sl3, sl4, sl5, 0, 0]);
+            let cur_512 = U512::from_limbs([cur[0], cur[1], cur[2], 0, 0, 0, 0, 0]);
+            let sum = sq_512.wrapping_add(cur_512);
+            let step = (sum << 1usize).wrapping_add(sum).wrapping_add(U512::ONE);
+            if rem >= step {
+                let (n0, carry0) = cur[0].overflowing_add(1);
+                let (n1, carry1) = cur[1].overflowing_add(u64::from(carry0));
+                cur = [n0, n1, cur[2].wrapping_add(u64::from(carry1))];
+                continue;
+            }
+            return cur_512;
+        }
+        let (n0, b0) = cur[0].overflowing_sub(1);
+        let (n1, b1) = cur[1].overflowing_sub(u64::from(b0));
+        cur = [n0, n1, cur[2].wrapping_sub(u64::from(b1))];
+    }
+}
+
+/// Certified zero-division `floor(cbrt(n))` for `n: u128`.
+#[inline]
+fn icbrt_u128_cert(n: u128) -> u128 {
+    if n < 64 {
+        return if n == 0 {
+            0
+        } else if n < 8 {
+            1
+        } else if n < 27 {
+            2
+        } else {
+            3
+        };
+    }
+    let bits = 128u32.wrapping_sub(n.leading_zeros());
+    let k = bits.div_ceil(3);
+    let three_k = k * 3;
+    let m_64 = split_u128(if three_k >= 64 {
+        n >> (three_k - 64)
+    } else {
+        n << (64 - three_k)
+    })
+    .0;
+    let y64 = inv_cbrt_q2_62_quartic(m_64);
+    let y2_q4_60 = mul_hi_u64(y64, y64);
+    let r_q4_124 = u128::from(m_64).wrapping_mul(u128::from(y2_q4_60));
+    let rsh = 124 - k;
+    let x = r_q4_124 >> rsh;
+    // Relative error < 2^-55.4 on k <= 43 => root error < 2^-12.4; top 16 frac bits in
+    // [64, 0xffc0] (2^-10 guard band, >6x safety margin) certifies floor(cbrt(n)) == x.
+    let frac16 = (r_q4_124 >> (rsh - 16)) & 0xffff;
+    if (64..=0xffc0).contains(&frac16) {
+        return x;
+    }
+    verify_icbrt_u128_boundary(n, x)
+}
+
+/// Certified zero-division `floor(cbrt(n))` for `n: U256`.
+#[inline]
+fn icbrt_u256_cert(n: U256) -> u128 {
+    let [n0, n1, n2, n3] = *n.as_limbs();
+    if (n2 | n3) == 0 {
+        return icbrt_u128_cert(u128_from_limbs(n0, n1));
+    }
+    let bits = if n3 != 0 {
+        256u32.wrapping_sub(n3.leading_zeros())
+    } else {
+        192u32.wrapping_sub(n2.leading_zeros())
+    };
+    let k = bits.div_ceil(3);
+    let three_k = k * 3;
+    let sh = three_k - 128;
+    let [b0, b1, b2] = match sh >> 6 {
+        0 => [n0, n1, n2],
+        1 => [n1, n2, n3],
+        2 => [n2, n3, 0],
+        _ => [n3, 0, 0],
+    };
+    let s = sh & 63;
+    let m_128 = if s == 0 {
+        u128_from_limbs(b0, b1)
+    } else {
+        let inv = 64u32.wrapping_sub(s);
+        u128_from_limbs((b0 >> s) | (b1 << inv), (b1 >> s) | (b2 << inv))
+    };
+    let y128 = inv_cbrt_q2_126(m_128);
+    let (y2_hi, _) = wide_mul_u128(y128, y128);
+    let (r_q4_124, _) = wide_mul_u128(m_128, y2_hi);
+    let rsh = 124 - k;
+    let x = r_q4_124 >> rsh;
+    // Relative error < 2^-109.9 on k <= 86 => root error < 2^-23.9; top 16 frac bits in
+    // [16, 0xfff0] (2^-12 guard band, >3800x safety margin) certifies floor(cbrt(n)) == x.
+    let frac16 = (r_q4_124 >> (rsh - 16)) & 0xffff;
+    if (16..=0xfff0).contains(&frac16) {
+        return x;
+    }
+    verify_icbrt_u256_boundary(n, x)
 }
 
 /// Checked ceiling division `ceil(a / b)` over [`U512`].
@@ -4114,77 +4422,107 @@ pub fn isqrt_u512_ceil(n: U512) -> U512 {
 
 /// Exact integer `floor(cbrt(n))` over [`U512`].
 ///
-/// Seeds an exact 41-bit upper bound from the top 124..=126 bits via `u128` cube root, performs the
-/// first quadratic Newton step via fast 256/128 division, and finishes with `U256::widening_mul`
-/// and a fast 3-limb division by `3`.
+/// Uses a zero-division three-tier inverse cube root pipeline (`Q2.62` quartic Householder for
+/// `<= 128` bits, `Q2.126` Newton for `129..=256` bits, and coupled `Q1.191` Newton for
+/// `257..=512` bits) with certified fractional guard bands, falling back to exact integer cube
+/// verification only on inputs within `2^-10..2^-12` of an integer cube root.
 #[must_use]
 pub fn icbrt_u512(n: U512) -> U512 {
-    if n <= U512::from(1u64) {
-        return n;
+    let nl = *n.as_limbs();
+    if (nl[4] | nl[5] | nl[6] | nl[7]) == 0 {
+        return U512::from(icbrt_u256_cert(U256::from_limbs([
+            nl[0], nl[1], nl[2], nl[3],
+        ])));
     }
-    let bits = n.bit_len();
-    if bits <= 126 {
-        let nl = n.as_limbs();
-        return U512::from(icbrt_u128(u128_from_u64_pair(nl[0], nl[1])));
-    }
-    let shift = (bits - 124) / 3;
-    let top_u512 = n >> (shift * 3);
-    let tl = top_u512.as_limbs();
-    let r0 = icbrt_u128(u128_from_u64_pair(tl[0], tl[1]));
-    let r0_up = r0 + 1;
-    // Strict upper bound accurate to 41 bits (`<= 2^171`, always fits in `U256`).
-    let x0 = U256::from(r0_up) << shift;
-    // First Newton step: `floor((n >> 2*shift) / (r0 + 1)^2)` via fast 256/128 division.
-    let a0_512 = n >> (shift * 2);
-    let al = a0_512.as_limbs();
-    let d0_u128 = r0_up.wrapping_mul(r0_up);
-    let a0_lo = u128_from_limbs(al[0], al[1]);
-    let a0_hi = u128_from_limbs(al[2], al[3]);
-    let q0 = if a0_hi < d0_u128 {
-        u128_to_u256(div_u256_by_u128_fast(a0_hi, a0_lo, d0_u128).0)
+    let bits = if nl[7] != 0 {
+        512u32.wrapping_sub(nl[7].leading_zeros())
+    } else if nl[6] != 0 {
+        448u32.wrapping_sub(nl[6].leading_zeros())
+    } else if nl[5] != 0 {
+        384u32.wrapping_sub(nl[5].leading_zeros())
     } else {
-        U256::from_limbs([al[0], al[1], al[2], al[3]])
-            .checked_div(u128_to_u256(d0_u128))
-            .unwrap_or(U256::ZERO)
+        320u32.wrapping_sub(nl[4].leading_zeros())
     };
-    let x1 = div_u192_by_3((x0 << 1) + q0);
-    // Second Newton step (82 -> 164 bits): 1 `U512` division.
-    let x1_sq: U512 = x1.widening_mul(x1);
-    let q1_512 = n.checked_div(x1_sq).unwrap_or(U512::ZERO);
-    let q1l = q1_512.as_limbs();
-    let q1 = U256::from_limbs([q1l[0], q1l[1], q1l[2], q1l[3]]);
-    let x2 = div_u192_by_3((x1 << 1) + q1);
-    // `x2 >= floor(cbrt(n))` always holds; for `bits <= 490`, `x2 <= floor(cbrt(n)) + 1` already.
-    if checked_cube_u256_to_u512(x2).is_some_and(|c| c <= n) {
-        return u256_to_u512(x2);
-    }
-    let x2_minus_1 = x2 - U256::ONE;
-    if checked_cube_u256_to_u512(x2_minus_1).is_some_and(|c| c <= n) {
-        return u256_to_u512(x2_minus_1);
-    }
-    // Only reached near 512-bit top when `x2 - cbrt(n) >= 2`: one final Newton step gives exact/exact+1.
-    let mut x = x2;
-    loop {
-        let sq: U512 = x.widening_mul(x);
-        if sq.is_zero() {
-            return U512::from(1u64);
+    let k = bits.div_ceil(3);
+    let three_k = k * 3;
+    let [m0, m1, m2] = u512_top_bits_192(nl, three_k);
+    let m_128 = u128_from_limbs(m1, m2);
+    let y128 = inv_cbrt_q2_126(m_128);
+    let (y2_hi, _) = wide_mul_u128(y128, y128);
+    let (r0_hi, r0_lo) = wide_mul_u128(m_128, y2_hi);
+    let y2_div3 = div_u128_by_3_exact(y2_hi);
+    // Bias `r0` (Q1.127) downward by 2^-101 so `m_192 > r0^3` strictly everywhere, enabling a
+    // single branchless unsigned coupled Newton update `r1 = r0 + (m - r0^3) * (m^(-2/3) / 3)`.
+    let r0 = ((r0_hi << 3) | (r0_lo >> 125)).wrapping_sub(1u128 << 26);
+    let (r0_lo64, r0_hi64) = split_u128(r0);
+    let (sq_hi, sq_lo) = wide_mul_u128(r0, r0);
+    let (c_hi, c_lo) = wide_mul_u128(sq_hi, r0);
+    let (_, sq_lo_hi) = split_u128(sq_lo);
+    let c_tail_hi = mul_hi_u64(sq_lo_hi, r0_hi64);
+    let (_, c_lo_hi) = split_u128(c_lo);
+    let (c0, ov0) = c_lo_hi.overflowing_add(c_tail_hi);
+    let (c1, _) = split_u128(c_hi.wrapping_add(u128::from(ov0)));
+    let ms0 = (m0 >> 3) | (m1 << 61);
+    let ms1 = (m1 >> 3) | (m2 << 61);
+    let diff = u128_from_limbs(ms0, ms1).wrapping_sub(u128_from_limbs(c0, c1));
+    let (k_hi, k_lo) = wide_mul_u128(diff, y2_div3);
+    let corr_q191 = (k_hi << 6) | (k_lo >> 122);
+    let (corr_lo, corr_hi) = split_u128(corr_q191);
+    let (r1_1, c1a) = r0_lo64.overflowing_add(corr_hi);
+    let r1_2 = r0_hi64.wrapping_add(u64::from(c1a));
+    let r1_0 = corr_lo;
+    let rsh = 191 - k;
+    let fsh = rsh - 16;
+    let frac_word = {
+        let s = fsh & 63;
+        if fsh < 64 {
+            if s == 0 {
+                r1_0
+            } else {
+                (r1_0 >> s) | (r1_1 << (64 - s))
+            }
+        } else if s == 0 {
+            r1_1
+        } else {
+            (r1_1 >> s) | (r1_2 << (64 - s))
         }
-        let q512 = n.checked_div(sq).unwrap_or(U512::ZERO);
-        let ql = q512.as_limbs();
-        let q = U256::from_limbs([ql[0], ql[1], ql[2], ql[3]]);
-        let next = div_u192_by_3((x << 1) + q);
-        if next >= x {
-            return u256_to_u512(x);
+    };
+    let frac16 = frac_word & 0xffff;
+    let cur = {
+        let s = rsh & 63;
+        if rsh < 64 {
+            if s == 0 {
+                [r1_0, r1_1, r1_2]
+            } else {
+                let inv = 64 - s;
+                [
+                    (r1_0 >> s) | (r1_1 << inv),
+                    (r1_1 >> s) | (r1_2 << inv),
+                    r1_2 >> s,
+                ]
+            }
+        } else if s == 0 {
+            [r1_1, r1_2, 0]
+        } else {
+            let inv = 64 - s;
+            [(r1_1 >> s) | (r1_2 << inv), r1_2 >> s, 0]
         }
-        x = next;
+    };
+    // Worst-case Q1.191 error <= 15 ULPs (< 2^-16.1 root units); top 16 fractional bits in
+    // [32, 0xffe0] (2^-11 guard band, >34x safety margin) certifies floor(cbrt(n)) == cur.
+    if (32..=0xffe0).contains(&frac16) {
+        return U512::from_limbs([cur[0], cur[1], cur[2], 0, 0, 0, 0, 0]);
     }
+    verify_icbrt_u512_boundary(n, cur)
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{I256, U256, U512};
     use hpm_kernel::{KernelMathError, Rounding};
-    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq, proptest};
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
 
     use super::{
         E24_TO_WAD_DIV, FOUR_WAD, HALF_LN2_E24_I128, HALF_WAD, INV_SQRT2_E24_U128, LN2_E24_U128,
@@ -4197,6 +4535,103 @@ mod tests {
         signed_from_u256, u256_to_u512, u512_to_u256,
     };
     use crate::error::ProtocolError;
+
+    fn run_parallel_range(total: usize, batch: usize, work: impl Fn(usize) + Sync) {
+        const MAX_WORKERS: usize = 8;
+        let batch = batch.max(1);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(total.div_ceil(batch));
+        if workers <= 1 {
+            for idx in 0..total {
+                work(idx);
+            }
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                loop {
+                    let start = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = start.saturating_add(batch).min(total);
+                    for idx in start..end {
+                        work(idx);
+                    }
+                }
+            };
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    fn run_proptest_parallel<S, F>(cases: u32, strategy: S, check: F)
+    where
+        S: Strategy,
+        S::Value: Sync + core::fmt::Debug,
+        F: Fn(&S::Value) -> Result<(), String> + Sync,
+    {
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let count = usize::try_from(cases).unwrap_or(0);
+        let mut trees = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tree = strategy
+                .new_tree(&mut runner)
+                .expect("proptest strategy generation");
+            values.push(tree.current());
+            trees.push(tree);
+        }
+        let first_fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        run_parallel_range(values.len(), 8, |idx| {
+            if let Some(val) = values.get(idx)
+                && check(val).is_err()
+            {
+                first_fail.fetch_min(idx, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let fail_idx = first_fail.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(tree) = trees.get_mut(fail_idx) {
+            let mut best = tree.current();
+            let mut err = check(&best).unwrap_err();
+            let max_shrink = runner.config().max_shrink_iters();
+            let mut iters = 0u32;
+            if tree.simplify() {
+                while iters < max_shrink {
+                    iters = iters.saturating_add(1);
+                    let cand = tree.current();
+                    match check(&cand) {
+                        Err(e) => {
+                            best = cand;
+                            err = e;
+                            if !tree.simplify() {
+                                break;
+                            }
+                        }
+                        Ok(()) => {
+                            if !tree.complicate() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                Ok(()),
+                Err::<(), String>(err),
+                "proptest failed on minimal input {best:?}"
+            );
+        }
+    }
 
     fn assert_exact_isqrt_u256(n: U256) {
         let r = isqrt_u256(n);
@@ -4234,29 +4669,31 @@ mod tests {
 
     #[test]
     fn isqrt_and_icbrt_exact_small_and_power_of_two_boundaries() {
-        for v in 0u64..10_000 {
-            assert_exact_isqrt_u256(U256::from(v));
-            assert_exact_isqrt_u512(U512::from(v));
-            assert_exact_icbrt_u512(U512::from(v));
-        }
-        for b in 1usize..256 {
-            let p = U256::ONE << b;
-            assert_exact_isqrt_u256(p - U256::ONE);
-            assert_exact_isqrt_u256(p);
-            assert_exact_isqrt_u256(p + U256::ONE);
-        }
+        run_parallel_range(10_000 + 511, 128, |idx| {
+            if idx < 10_000 {
+                let v = u64::try_from(idx).unwrap();
+                assert_exact_isqrt_u256(U256::from(v));
+                assert_exact_isqrt_u512(U512::from(v));
+                assert_exact_icbrt_u512(U512::from(v));
+            } else {
+                let b = (idx - 10_000) + 1;
+                if b < 256 {
+                    let p = U256::ONE << b;
+                    assert_exact_isqrt_u256(p - U256::ONE);
+                    assert_exact_isqrt_u256(p);
+                    assert_exact_isqrt_u256(p + U256::ONE);
+                }
+                let p512 = U512::ONE << b;
+                assert_exact_isqrt_u512(p512 - U512::ONE);
+                assert_exact_isqrt_u512(p512);
+                assert_exact_isqrt_u512(p512 + U512::ONE);
+                assert_exact_icbrt_u512(p512 - U512::ONE);
+                assert_exact_icbrt_u512(p512);
+                assert_exact_icbrt_u512(p512 + U512::ONE);
+            }
+        });
         assert_exact_isqrt_u256(U256::MAX - U256::ONE);
         assert_exact_isqrt_u256(U256::MAX);
-
-        for b in 1usize..512 {
-            let p = U512::ONE << b;
-            assert_exact_isqrt_u512(p - U512::ONE);
-            assert_exact_isqrt_u512(p);
-            assert_exact_isqrt_u512(p + U512::ONE);
-            assert_exact_icbrt_u512(p - U512::ONE);
-            assert_exact_icbrt_u512(p);
-            assert_exact_icbrt_u512(p + U512::ONE);
-        }
         assert_exact_isqrt_u512(U512::MAX - U512::ONE);
         assert_exact_isqrt_u512(U512::MAX);
         assert_exact_icbrt_u512(U512::MAX - U512::ONE);
@@ -4272,11 +4709,22 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        for i in 0usize..2_048 {
-            let l0 = next_u64();
-            let l1 = next_u64();
-            let l2 = next_u64();
-            let l3 = next_u64();
+        let seeds: Vec<[u64; 8]> = (0usize..2_048)
+            .map(|_| {
+                [
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                ]
+            })
+            .collect();
+        run_parallel_range(seeds.len(), 32, |i| {
+            let [l0, l1, l2, l3, l4, l5, l6, l7] = seeds.get(i).copied().unwrap();
             let x256 = U256::from_limbs([l0, l1, l2, l3]) >> (i % 256);
             assert_exact_isqrt_u256(x256);
 
@@ -4290,16 +4738,7 @@ mod tests {
                 assert_exact_isqrt_u256(sq256 + U256::ONE);
             }
 
-            let x512 = U512::from_limbs([
-                l0,
-                l1,
-                l2,
-                l3,
-                next_u64(),
-                next_u64(),
-                next_u64(),
-                next_u64(),
-            ]) >> (i % 512);
+            let x512 = U512::from_limbs([l0, l1, l2, l3, l4, l5, l6, l7]) >> (i % 512);
             assert_exact_isqrt_u512(x512);
             assert_exact_icbrt_u512(x512);
 
@@ -4323,7 +4762,7 @@ mod tests {
                     assert_exact_icbrt_u512(c512 + U512::ONE);
                 }
             }
-        }
+        });
     }
 
     #[test]
@@ -4562,73 +5001,82 @@ mod tests {
             prop_assert_eq!(div_ceil_u256(U256::from(a), U256::from(b)).unwrap(), U256::from(expected));
             prop_assert_eq!(div_ceil_u512(U512::from(a), U512::from(b)).unwrap(), U512::from(expected));
         }
+    }
 
-        #[test]
-        fn proptest_ln_wad_zero_wei_parity_u128_and_u256(
-            l0 in 0u64..u64::MAX,
-            l1 in 0u64..u64::MAX,
-            l2 in 0u64..u64::MAX,
-            l3 in 0u64..u64::MAX,
-            mode in 0u8..4u8,
-        ) {
+    #[test]
+    fn proptest_ln_wad_zero_wei_parity_u128_and_u256() {
+        let strat = (
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u8..4u8,
+        );
+        run_proptest_parallel(256, strat, |&(l0, l1, l2, l3, mode)| {
             let x = match mode {
                 0 => U256::from(l0.max(1)),
                 1 => U256::from_limbs([l0, l1 & 0x03ff_ffff_ffff, 0, 0]).max(U256::ONE),
                 2 => U256::from_limbs([l0, l1, 0, 0]).max(U256::ONE),
                 _ => U256::from_limbs([l0, l1, l2, l3]).max(U256::ONE),
             };
-            prop_assert_eq!(
-                res_key(ln_wad_to_e24(x).map(i128_to_i256)),
-                res_key(ref_ln_wad_to_e24(x)),
-                "ln_wad_to_e24 0-wei mismatch for x={}",
-                x
-            );
-            prop_assert_eq!(
-                res_key(ln_wad(x)),
-                res_key(ref_ln_wad(x)),
-                "ln_wad 0-wei mismatch for x={}",
-                x
-            );
-        }
+            let got_e24 = res_key(ln_wad_to_e24(x).map(i128_to_i256));
+            let want_e24 = res_key(ref_ln_wad_to_e24(x));
+            if got_e24 != want_e24 {
+                return Err(format!(
+                    "ln_wad_to_e24 0-wei mismatch for x={x}: got={got_e24:?} want={want_e24:?}"
+                ));
+            }
+            let got = res_key(ln_wad(x));
+            let want = res_key(ref_ln_wad(x));
+            if got != want {
+                return Err(format!(
+                    "ln_wad 0-wei mismatch for x={x}: got={got:?} want={want:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn proptest_exp_wad_zero_wei_parity(
-            raw in -135_000_000_000_000_000_000i128..=135_000_000_000_000_000_000i128,
-        ) {
+    #[test]
+    fn proptest_exp_wad_zero_wei_parity() {
+        let strat = -135_000_000_000_000_000_000i128..=135_000_000_000_000_000_000i128;
+        run_proptest_parallel(256, strat, |&raw| {
             let x = i128_to_i256(raw);
             for rounding in [Rounding::Down, Rounding::Up] {
-                prop_assert_eq!(
-                    res_key(exp_wad(x, rounding)),
-                    res_key(ref_exp_wad(x, rounding)),
-                    "exp_wad 0-wei mismatch for x={}, rounding={:?}",
-                    raw,
-                    rounding
-                );
+                let got = res_key(exp_wad(x, rounding));
+                let want = res_key(ref_exp_wad(x, rounding));
+                if got != want {
+                    return Err(format!(
+                        "exp_wad 0-wei mismatch for x={raw}, rounding={rounding:?}: got={got:?} want={want:?}"
+                    ));
+                }
             }
-        }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn proptest_pow_wad_zero_wei_parity(
-            base_raw in 0u128..=(500u128 * WAD_U128),
-            exp_raw in 0u128..=(50u128 * WAD_U128),
-        ) {
+    #[test]
+    fn proptest_pow_wad_zero_wei_parity() {
+        let strat = (0u128..=(500u128 * WAD_U128), 0u128..=(50u128 * WAD_U128));
+        run_proptest_parallel(256, strat, |&(base_raw, exp_raw)| {
             let base = U256::from(base_raw);
             let exp = U256::from(exp_raw);
-            prop_assert_eq!(
-                res_key(pow_wad_up(base, exp)),
-                res_key(ref_pow_wad_up(base, exp)),
-                "pow_wad_up 0-wei mismatch for base={}, exp={}",
-                base,
-                exp
-            );
-            prop_assert_eq!(
-                res_key(pow_wad_down(base, exp)),
-                res_key(ref_pow_wad_down(base, exp)),
-                "pow_wad_down 0-wei mismatch for base={}, exp={}",
-                base,
-                exp
-            );
-        }
+            let got_up = res_key(pow_wad_up(base, exp));
+            let want_up = res_key(ref_pow_wad_up(base, exp));
+            if got_up != want_up {
+                return Err(format!(
+                    "pow_wad_up 0-wei mismatch for base={base}, exp={exp}: got={got_up:?} want={want_up:?}"
+                ));
+            }
+            let got_down = res_key(pow_wad_down(base, exp));
+            let want_down = res_key(ref_pow_wad_down(base, exp));
+            if got_down != want_down {
+                return Err(format!(
+                    "pow_wad_down 0-wei mismatch for base={base}, exp={exp}: got={got_down:?} want={want_down:?}"
+                ));
+            }
+            Ok(())
+        });
     }
 
     fn res_key<T>(r: Result<T, ProtocolError>) -> Result<T, String> {
@@ -5115,38 +5563,34 @@ mod tests {
             U256::from(u128::MAX),
             U256::MAX,
         ];
-        for base in bases {
-            for exp in exps {
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "pow_wad_up boundary mismatch for base={base}, exp={exp}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "pow_wad_down boundary mismatch for base={base}, exp={exp}"
-                );
-            }
-        }
-
-        // Dense grid over typical DeFi (base, exp) domain: 24 x 24 = 576 pairs.
-        for bi in 1u64..=24u64 {
-            let base = U256::from(bi * 100_000_000_000_000_000u64 + 13_579u64);
-            for ei in 1u64..=24u64 {
-                let exp = U256::from(ei * 210_000_000_000_000_000u64 + 7_777u64);
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "dense pow_wad_up mismatch at bi={bi}, ei={ei}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "dense pow_wad_down mismatch at bi={bi}, ei={ei}"
-                );
-            }
-        }
+        // Boundary grid (14 x 18 = 252) + dense DeFi grid (24 x 24 = 576) in one parallel sweep.
+        let boundary_pairs = bases.len() * exps.len();
+        run_parallel_range(boundary_pairs + 24 * 24, 16, |idx| {
+            let (base, exp) = if idx < boundary_pairs {
+                (
+                    bases.get(idx / exps.len()).copied().unwrap(),
+                    exps.get(idx % exps.len()).copied().unwrap(),
+                )
+            } else {
+                let dense_idx = idx - boundary_pairs;
+                let bi = u64::try_from((dense_idx / 24) + 1).unwrap();
+                let ei = u64::try_from((dense_idx % 24) + 1).unwrap();
+                (
+                    U256::from(bi * 100_000_000_000_000_000u64 + 13_579u64),
+                    U256::from(ei * 210_000_000_000_000_000u64 + 7_777u64),
+                )
+            };
+            assert_eq!(
+                res_key(pow_wad_up(base, exp)),
+                res_key(ref_pow_wad_up(base, exp)),
+                "pow_wad_up mismatch for base={base}, exp={exp}"
+            );
+            assert_eq!(
+                res_key(pow_wad_down(base, exp)),
+                res_key(ref_pow_wad_down(base, exp)),
+                "pow_wad_down mismatch for base={base}, exp={exp}"
+            );
+        });
 
         // Guard margin boundaries including u64/u128/U256 transitions.
         for raw in [
@@ -5273,27 +5717,27 @@ mod tests {
             LN_LUT_STEP_SHIFT, MAX_BASE_HALF_WAD_U128, MAX_BASE_QUARTER_WAD_U128,
         };
         // Exhaustive check of ALL 150 LN_LUT and 149 EXP_LUT_Q127 bucket endpoints!
-        for i in 0u128..150u128 {
-            let m_lo = INV_SQRT2_E24_U128 + (i << LN_LUT_STEP_SHIFT);
-            let m_mid = m_lo + LN_LUT_HALF_STEP;
-            let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
-            for m in [m_lo, m_mid.min(SQRT2_E24_U128), m_hi] {
-                let x = U256::from(m / u128::from(E24_TO_WAD_DIV));
-                assert_eq!(
-                    res_key(ln_wad(x)),
-                    res_key(ref_ln_wad(x)),
-                    "ln_wad LUT bucket {i} mismatch for x={x}"
-                );
-            }
-        }
-        for i in 0i128..149i128 {
-            let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
-            for off in [-EXP_LUT_HALF_STEP, 0, EXP_LUT_HALF_STEP] {
-                let r = ri + off;
+        let exp_offs = [-EXP_LUT_HALF_STEP, 0, EXP_LUT_HALF_STEP];
+        run_parallel_range(150 + 149 * 3, 4, |idx| {
+            if idx < 150 {
+                let i = u128::try_from(idx).unwrap();
+                let m_lo = INV_SQRT2_E24_U128 + (i << LN_LUT_STEP_SHIFT);
+                let m_mid = (m_lo + LN_LUT_HALF_STEP).min(SQRT2_E24_U128);
+                let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
+                for m in [m_lo, m_mid, m_hi] {
+                    let x = U256::from(m / u128::from(E24_TO_WAD_DIV));
+                    assert_eq!(res_key(ln_wad(x)), res_key(ref_ln_wad(x)), "ln bucket {i}");
+                }
+            } else {
+                let exp_idx = idx - 150;
+                let i = i128::try_from(exp_idx / 3).unwrap();
+                let r = ((i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT)
+                    + exp_offs.get(exp_idx % 3).copied().unwrap();
                 if r.abs() <= HALF_LN2_E24_I128 {
                     for k_mul in [-10i128, -1, 0, 5, 6, 10, 14, 20] {
-                        let x_e24 = r + k_mul * (LN2_E24_U128.cast_signed());
-                        let x_wad = i128_to_i256(x_e24 / i128::from(E24_TO_WAD_DIV));
+                        let x_wad = i128_to_i256(
+                            (r + k_mul * LN2_E24_U128.cast_signed()) / i128::from(E24_TO_WAD_DIV),
+                        );
                         for rounding in [Rounding::Down, Rounding::Up] {
                             assert_eq!(
                                 res_key(exp_wad(x_wad, rounding)),
@@ -5304,7 +5748,7 @@ mod tests {
                     }
                 }
             }
-        }
+        });
         // HALF_WAD & QUARTER_WAD exact threshold transitions (`MAX_BASE_* +/- 1`, exact 4th powers, `r == u64::MAX`).
         let root_edge_bases = [
             U256::ONE,
@@ -5451,13 +5895,13 @@ mod tests {
 
         // 3. Sweep clean decimal multiples across [0.075 WAD .. 0.3465 WAD] where r^2 >= 2^152 AND
         //    r^2 / (2 * 10^24) is exact so mul_q128_certified misses whenever the LUT guard misses.
-        let mut exp_lut_misses: u32 = 0;
-        let mut step_val: i128 = 75_000;
-        while step_val <= 346_500 {
+        let exp_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        run_parallel_range(346_500 - 75_000 + 1, 2_048, |offset| {
+            let step_val = 75_000_i128 + i128::try_from(offset).unwrap();
             let x_wad_i128 = step_val * 1_000_000_000_000_i128;
             let x_e24 = x_wad_i128 * i128::from(E24_TO_WAD_DIV);
             if exp_e24_to_wad_i128_certified(x_e24, 0, Rounding::Down).is_none() {
-                exp_lut_misses += 1;
+                exp_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for signed_x in [x_wad_i128, -x_wad_i128] {
                     let x = i128_to_i256(signed_x);
                     for rounding in [Rounding::Down, Rounding::Up] {
@@ -5469,8 +5913,8 @@ mod tests {
                     }
                 }
             }
-            step_val += 1;
-        }
+        });
+        let exp_lut_misses = exp_lut_misses.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             exp_lut_misses >= 10,
             "expected >= 10 exp_wad LUT-guard misses across clean decimals, observed {exp_lut_misses}"
@@ -5486,105 +5930,87 @@ mod tests {
 
         let e24 = U256::from(SCALE_E24_U128);
 
-        // 1. Verify EXP_LUT_Q127 + Estrin Taylor error strictly <= EXP_LUT_ERR_GUARD across all
-        //    149 buckets (33 points per bucket) against exact U256 24-term series.
-        for i in 0i128..149i128 {
-            let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
-            for step in 0i128..=32i128 {
-                let offset = -EXP_LUT_HALF_STEP + ((EXP_LUT_HALF_STEP * 2) * step) / 32;
-                let r = ri + offset;
-                if r.abs() > HALF_LN2_E24_I128 {
-                    continue;
-                }
-                let r_abs = U256::from(r.unsigned_abs());
-                let mut ref_sum = e24;
-                let mut term = e24;
-                for n in 1u64..=24u64 {
-                    term = (term * r_abs) / (e24 * U256::from(n));
-                    if term.is_zero() {
-                        break;
+        // Verify EXP_LUT_Q127 (149 buckets) + LN_LUT (150 buckets) Estrin Taylor error bounds
+        // (33 points per bucket) against exact U256 series in one parallel sweep.
+        run_parallel_range(149 + LN_LUT.len(), 4, |work_idx| {
+            if work_idx < 149 {
+                let i = i128::try_from(work_idx).unwrap();
+                let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
+                for step in 0i128..=32i128 {
+                    let offset = -EXP_LUT_HALF_STEP + ((EXP_LUT_HALF_STEP * 2) * step) / 32;
+                    let r = ri + offset;
+                    if r.abs() > HALF_LN2_E24_I128 {
+                        continue;
                     }
-                    if r < 0 && (n & 1) == 1 {
-                        ref_sum -= term;
-                    } else {
-                        ref_sum += term;
+                    let r_abs = U256::from(r.unsigned_abs());
+                    let mut ref_sum = e24;
+                    let mut term = e24;
+                    for n in 1u64..=24u64 {
+                        term = (term * r_abs) / (e24 * U256::from(n));
+                        if term.is_zero() {
+                            break;
+                        }
+                        if r < 0 && (n & 1) == 1 {
+                            ref_sum -= term;
+                        } else {
+                            ref_sum += term;
+                        }
                     }
+                    let ref_u128 = u128::try_from(ref_sum).unwrap();
+                    let fast_u128 = fast_exp_r_e24(r);
+                    let err = fast_u128.abs_diff(ref_u128);
+                    assert!(
+                        err <= EXP_LUT_ERR_GUARD,
+                        "fast_exp_r_e24 exceeded EXP_LUT_ERR_GUARD ({EXP_LUT_ERR_GUARD}) at bucket={i}, step={step}: err={err}"
+                    );
                 }
-                let ref_u128 = u128::try_from(ref_sum).unwrap();
-                let fast_u128 = fast_exp_r_e24(r);
-                let err = fast_u128.abs_diff(ref_u128);
-                assert!(
-                    err <= EXP_LUT_ERR_GUARD,
-                    "fast_exp_r_e24 exceeded EXP_LUT_ERR_GUARD ({EXP_LUT_ERR_GUARD}) at bucket={i}, step={step}: err={err}"
-                );
+            } else {
+                let idx = work_idx - 149;
+                let (_, _, bnd) = LN_LUT.get(idx).copied().unwrap();
+                let m_lo = INV_SQRT2_E24_U128 + (u128::try_from(idx).unwrap() << LN_LUT_STEP_SHIFT);
+                let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
+                for step in 0u128..=32u128 {
+                    let m = m_lo + ((m_hi - m_lo) * step) / 32;
+                    let m_u = U256::from(m);
+                    let z_neg = m < SCALE_E24_U128;
+                    let num = m_u.abs_diff(e24);
+                    let den = m_u + e24;
+                    let z = (num * e24) / den;
+                    let z2 = (z * z) / e24;
+                    let mut term = z;
+                    let mut sum = U256::ZERO;
+                    for j in 0u64..12u64 {
+                        sum += term / U256::from(2 * j + 1);
+                        term = (term * z2) / e24;
+                        if term.is_zero() {
+                            break;
+                        }
+                    }
+                    let ref_mag = i128::try_from(sum * U256::from(2u64)).unwrap();
+                    let ref_ln = if z_neg { -ref_mag } else { ref_mag };
+                    let (fast_ln, fast_bnd) = fast_ln_m_e24(m);
+                    assert_eq!(fast_bnd, bnd);
+                    let err = fast_ln.abs_diff(ref_ln);
+                    assert!(
+                        err <= u128::from(bnd),
+                        "fast_ln_m_e24 exceeded LN_LUT[{idx}].2 ({bnd}) at step={step}: err={err}"
+                    );
+                }
             }
-        }
-
-        // 2. Verify LN_LUT + Estrin Taylor error strictly <= LN_LUT[i].2 across all 150 buckets
-        //    (33 points per bucket) against exact U256 odd hyperbolic series.
-        for (idx, &(_, _, bnd)) in LN_LUT.iter().enumerate() {
-            let m_lo = INV_SQRT2_E24_U128 + (u128::try_from(idx).unwrap() << LN_LUT_STEP_SHIFT);
-            let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
-            for step in 0u128..=32u128 {
-                let m = m_lo + ((m_hi - m_lo) * step) / 32;
-                let m_u = U256::from(m);
-                let z_neg = m < SCALE_E24_U128;
-                let num = m_u.abs_diff(e24);
-                let den = m_u + e24;
-                let z = (num * e24) / den;
-                let z2 = (z * z) / e24;
-                let mut term = z;
-                let mut sum = U256::ZERO;
-                for j in 0u64..12u64 {
-                    sum += term / U256::from(2 * j + 1);
-                    term = (term * z2) / e24;
-                    if term.is_zero() {
-                        break;
-                    }
-                }
-                let ref_mag = i128::try_from(sum * U256::from(2u64)).unwrap();
-                let ref_ln = if z_neg { -ref_mag } else { ref_mag };
-                let (fast_ln, fast_bnd) = fast_ln_m_e24(m);
-                assert_eq!(fast_bnd, bnd);
-                let err = fast_ln.abs_diff(ref_ln);
-                assert!(
-                    err <= u128::from(bnd),
-                    "fast_ln_m_e24 exceeded LN_LUT[{idx}].2 ({bnd}) at step={step}: err={err}"
-                );
-            }
-        }
+        });
     }
 
     #[test]
     fn lut_guard_miss_sweeps_for_ln_and_pow_zero_wei_parity() {
         use super::{exp_e24_to_wad_i128_certified, fast_ln_m_e24, reduce_ln_mantissa_e24_inner};
 
-        // 1. Hunt ln_wad LUT-guard misses across [0.71 WAD .. 1.41 WAD] and verify 0-wei parity.
-        let mut ln_lut_misses: u32 = 0;
-        let mut x_raw: u64 = 710_000_000_000_000_000;
-        while x_raw <= 1_410_000_000_000_000_000 {
-            let x = U256::from(x_raw);
-            let (m, _) = reduce_ln_mantissa_e24_inner(x).unwrap();
-            let (ln_fast, bnd) = fast_ln_m_e24(m);
-            let rem = ln_fast.unsigned_abs() % u128::from(E24_TO_WAD_DIV);
-            let b = u128::from(bnd);
-            if rem <= b || rem >= u128::from(E24_TO_WAD_DIV) - b {
-                ln_lut_misses += 1;
-                assert_eq!(
-                    res_key(ln_wad(x)),
-                    res_key(ref_ln_wad(x)),
-                    "ln_wad LUT-miss parity mismatch at x={x_raw}"
-                );
-            }
-            x_raw += 37_000_000_000_003;
-        }
-        assert!(
-            ln_lut_misses >= 5,
-            "expected >= 5 ln_wad LUT-guard misses, observed {ln_lut_misses}"
-        );
-
-        // 2. Verify pow_wad_up & pow_wad_down across inputs whose ln(base) * exp / WAD triggers
-        //    pow_wad_general_exact_cold (including P1's 0.076497 target and worst-case bnd_m=6117).
+        const LN_SWEEP_START: u64 = 710_000_000_000_000_000;
+        const LN_SWEEP_END: u64 = 1_410_000_000_000_000_000;
+        const LN_SWEEP_STEP: u64 = 37_000_000_000_003;
+        const LN_CHUNK: usize = 512;
+        let ln_sweep_count =
+            usize::try_from((LN_SWEEP_END - LN_SWEEP_START) / LN_SWEEP_STEP + 1).unwrap();
+        let ln_chunks = ln_sweep_count.div_ceil(LN_CHUNK);
         let target_bases = [
             U256::from(1_079_498_951_835_452_241u128), // exp(0.076497)
             U256::from(1_079_498_951_835_452_242u128),
@@ -5593,62 +6019,206 @@ mod tests {
             U256::from(1_250_000_000_000_000_000u128),
             U256::from(750_000_000_000_000_000u128),
         ];
-        let mut pow_lut_misses: u32 = 0;
-        for &base in &target_bases {
-            let ln_ref = ref_ln_wad_to_e24(base).unwrap();
-            let ln_abs = ln_ref.unsigned_abs();
-            let (m, _) = reduce_ln_mantissa_e24_inner(base).unwrap();
-            let (_, bnd_m) = fast_ln_m_e24(m);
-            let exp_p1 =
-                (U256::from(76_497_000_000_000_000u128) * U256::from(E24_TO_WAD_DIV) * WAD)
-                    / ln_abs;
-            for delta in 0u64..8u64 {
-                let exp = exp_p1 + U256::from(delta);
-                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
-                let exp_u128 = u128::try_from(exp).unwrap();
-                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
-                if let Ok(prod_i128) = i128::try_from(prod_up)
-                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
-                {
-                    pow_lut_misses += 1;
+        let ln_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        let pow_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        run_parallel_range(ln_chunks + target_bases.len(), 1, |work_idx| {
+            if work_idx < ln_chunks {
+                let start = work_idx * LN_CHUNK;
+                let end = (start + LN_CHUNK).min(ln_sweep_count);
+                for idx in start..end {
+                    let x_raw = LN_SWEEP_START + u64::try_from(idx).unwrap() * LN_SWEEP_STEP;
+                    let x = U256::from(x_raw);
+                    let (m, _) = reduce_ln_mantissa_e24_inner(x).unwrap();
+                    let (ln_fast, bnd) = fast_ln_m_e24(m);
+                    let rem = ln_fast.unsigned_abs() % u128::from(E24_TO_WAD_DIV);
+                    let b = u128::from(bnd);
+                    if rem <= b || rem >= u128::from(E24_TO_WAD_DIV) - b {
+                        ln_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(
+                            res_key(ln_wad(x)),
+                            res_key(ref_ln_wad(x)),
+                            "ln_wad LUT-miss parity mismatch at x={x_raw}"
+                        );
+                    }
                 }
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "pow_wad_up P1-target parity mismatch for base={base}, exp={exp}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "pow_wad_down P1-target parity mismatch for base={base}, exp={exp}"
-                );
-            }
-            for k in 1u64..=120u64 {
-                let exp =
-                    U256::from(k) * U256::from(167_000_000_000_000_000u64) + U256::from(997u64);
-                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
-                let exp_u128 = u128::try_from(exp).unwrap();
-                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
-                if let Ok(prod_i128) = i128::try_from(prod_up)
-                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
-                {
-                    pow_lut_misses += 1;
+            } else {
+                let base = target_bases.get(work_idx - ln_chunks).copied().unwrap();
+                let ln_ref = ref_ln_wad_to_e24(base).unwrap();
+                let (m, _) = reduce_ln_mantissa_e24_inner(base).unwrap();
+                let (_, bnd_m) = fast_ln_m_e24(m);
+                let exp_p1 =
+                    (U256::from(76_497_000_000_000_000u128) * U256::from(E24_TO_WAD_DIV) * WAD)
+                        / ln_ref.unsigned_abs();
+                let check_miss = |exp: U256| -> bool {
+                    let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
+                    let exp_u128 = u128::try_from(exp).unwrap();
+                    let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
+                    i128::try_from(prod_up).is_ok_and(|p| {
+                        exp_e24_to_wad_i128_certified(p, e_prod, Rounding::Up).is_none()
+                    })
+                };
+                for delta in 0u64..8u64 {
+                    let exp = exp_p1 + U256::from(delta);
+                    if check_miss(exp) {
+                        pow_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     assert_eq!(
                         res_key(pow_wad_up(base, exp)),
-                        res_key(ref_pow_wad_up(base, exp)),
-                        "pow_wad_up LUT-miss parity mismatch for base={base}, exp={exp}"
+                        res_key(ref_pow_wad_up(base, exp))
                     );
                     assert_eq!(
                         res_key(pow_wad_down(base, exp)),
-                        res_key(ref_pow_wad_down(base, exp)),
-                        "pow_wad_down LUT-miss parity mismatch for base={base}, exp={exp}"
+                        res_key(ref_pow_wad_down(base, exp))
                     );
+                }
+                for k in 1u64..=120u64 {
+                    let exp =
+                        U256::from(k) * U256::from(167_000_000_000_000_000u64) + U256::from(997u64);
+                    if check_miss(exp) {
+                        pow_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(
+                            res_key(pow_wad_up(base, exp)),
+                            res_key(ref_pow_wad_up(base, exp))
+                        );
+                        assert_eq!(
+                            res_key(pow_wad_down(base, exp)),
+                            res_key(ref_pow_wad_down(base, exp))
+                        );
+                    }
+                }
+            }
+        });
+        assert!(
+            ln_lut_misses.load(std::sync::atomic::Ordering::Relaxed) >= 5,
+            "expected >= 5 ln_wad LUT-guard misses"
+        );
+        assert!(
+            pow_lut_misses.load(std::sync::atomic::Ordering::Relaxed) >= 10,
+            "expected >= 10 pow_wad LUT-guard misses"
+        );
+    }
+
+    #[test]
+    fn icbrt_u512_lut_intervals_invariants() {
+        use super::{
+            CBRT_INV_LUT449, div_u128_by_3_exact, inv_cbrt_q2_126, mul_hi_u64, split_u128,
+            u128_from_limbs, wide_mul_u128,
+        };
+
+        // 1. Verify every single one of the 449 LUT entries is the exact ceiling bound.
+        let rhs_lut = U512::from(512u64) << 90usize;
+        for (offset, &entry) in CBRT_INV_LUT449.iter().enumerate() {
+            let i = u64::try_from(offset + 64).unwrap();
+            let v = U512::from(entry);
+            let v_prev = U512::from(entry - 1);
+            assert!(
+                v * v * v * U512::from(i) >= rhs_lut,
+                "LUT[{offset}] below ceil bound"
+            );
+            assert!(
+                v_prev * v_prev * v_prev * U512::from(i) < rhs_lut,
+                "LUT[{offset}] not tight ceil bound"
+            );
+        }
+
+        // 2. Verify all 448 LUT intervals preserve strict `m * y0^3 > 1` (zero clamp) and
+        //    non-negative Tier-3 residual `ms >= c` (zero underflow).
+        let sub_points: [u64; 5] = [0, 1, 0x8000, 0xfffe, 0xffff];
+        for (idx, pair) in CBRT_INV_LUT449.windows(2).enumerate() {
+            let [lo_entry, hi_entry] = match pair {
+                [a, b] => [*a, *b],
+                _ => continue,
+            };
+            let i = u64::try_from(idx + 64).unwrap();
+            let y_lo = u64::from(lo_entry);
+            let y_hi = u64::from(hi_entry);
+            for &sub in &sub_points {
+                for &low_mask in &[0u64, 0x7f_ffff_ffffu64] {
+                    let m_64 = (i << 55) | (sub << 39) | low_mask;
+                    let y0 = ((y_lo << 16).wrapping_sub(y_lo.wrapping_sub(y_hi).wrapping_mul(sub))
+                        << 16)
+                        .wrapping_add(1u64 << 34);
+                    let my3 = mul_hi_u64(mul_hi_u64(m_64, y0), mul_hi_u64(y0, y0));
+                    assert!(
+                        my3 > (1u64 << 58),
+                        "m * y0^3 fell below 1 at idx={idx}, sub={sub:#x}"
+                    );
+
+                    let m_128 = u128_from_limbs(u64::MAX, m_64);
+                    let y128 = inv_cbrt_q2_126(m_128);
+                    let (y_sq_hi, _) = wide_mul_u128(y128, y128);
+                    let (r0_hi, r0_lo) = wide_mul_u128(m_128, y_sq_hi);
+                    let r0 = ((r0_hi << 3) | (r0_lo >> 125)).wrapping_sub(1u128 << 26);
+                    let (_, r0_hi64) = split_u128(r0);
+                    let (sq_hi, sq_lo) = wide_mul_u128(r0, r0);
+                    let (c_hi, c_lo) = wide_mul_u128(sq_hi, r0);
+                    let c_tail_hi = mul_hi_u64(split_u128(sq_lo).1, r0_hi64);
+                    let (c0, ov0) = split_u128(c_lo).1.overflowing_add(c_tail_hi);
+                    let (c1, _) = split_u128(c_hi.wrapping_add(u128::from(ov0)));
+                    let ms1 = (u64::MAX >> 3) | (m_64 << 61);
+                    assert!(
+                        u128_from_limbs(u64::MAX, ms1) >= u128_from_limbs(c0, c1),
+                        "Tier-3 residual underflow at idx={idx}, sub={sub:#x}"
+                    );
+                    let _ = div_u128_by_3_exact(y_sq_hi);
                 }
             }
         }
-        assert!(
-            pow_lut_misses >= 10,
-            "expected >= 10 pow_wad LUT-guard misses, observed {pow_lut_misses}"
-        );
+    }
+
+    #[test]
+    fn icbrt_u512_certified_boundary_verifiers() {
+        use super::{
+            verify_icbrt_u128_boundary, verify_icbrt_u256_boundary, verify_icbrt_u512_boundary,
+        };
+
+        let tier1_roots: [u128; 5] = [4, 255, 65_536, 1_000_000_000, 6_981_463_658_331];
+        for r in tier1_roots {
+            let cube = r * r * r;
+            assert_exact_icbrt_u512(U512::from(cube - 1));
+            assert_exact_icbrt_u512(U512::from(cube));
+            assert_exact_icbrt_u512(U512::from(cube + 1));
+            assert_eq!(verify_icbrt_u128_boundary(cube - 1, r), r - 1);
+            assert_eq!(verify_icbrt_u128_boundary(cube, r - 1), r);
+        }
+
+        let tier2_roots: [u128; 4] = [
+            1u128 << 43,
+            (1u128 << 64) + 12345,
+            (1u128 << 84) + 999_999,
+            (1u128 << 85) + 0x1234_5678_9abc_def0,
+        ];
+        for r in tier2_roots {
+            let r256 = U256::from(r);
+            let cube = r256 * r256 * r256;
+            assert_exact_icbrt_u512(u256_to_u512(cube - U256::ONE));
+            assert_exact_icbrt_u512(u256_to_u512(cube));
+            assert_exact_icbrt_u512(u256_to_u512(cube + U256::ONE));
+            assert_eq!(verify_icbrt_u256_boundary(cube - U256::ONE, r), r - 1);
+            assert_eq!(verify_icbrt_u256_boundary(cube, r - 1), r);
+        }
+
+        let tier3_roots: [U512; 4] = [
+            U512::ONE << 86usize,
+            (U512::ONE << 128usize) + U512::from(777u64),
+            (U512::ONE << 160usize) + (U512::from(0xdead_beef_u64) << 64usize),
+            (U512::ONE << 170usize) + (U512::ONE << 169usize),
+        ];
+        for r in tier3_roots {
+            let cube = r * r * r;
+            assert_exact_icbrt_u512(cube - U512::ONE);
+            assert_exact_icbrt_u512(cube);
+            assert_exact_icbrt_u512(cube + U512::ONE);
+            let rl = *r.as_limbs();
+            assert_eq!(
+                verify_icbrt_u512_boundary(cube - U512::ONE, [rl[0], rl[1], rl[2]]),
+                r - U512::ONE
+            );
+            let rm1 = *(r - U512::ONE).as_limbs();
+            assert_eq!(
+                verify_icbrt_u512_boundary(cube, [rm1[0], rm1[1], rm1[2]]),
+                r
+            );
+        }
     }
 }
