@@ -1585,8 +1585,8 @@ impl ErpcClient {
     }
 
     /// Looks up canonical receipts for every unique transaction hash in `tx_hashes` in at most
-    /// two batched RPC roundtrips when JSON-RPC array batching is supported (transparently falling
-    /// back to bounded-concurrent single calls if the upstream rejects array batches):
+    /// two batched RPC roundtrips when the upstream accepts the arrays. An HTTP 413 batch
+    /// rejection tries smaller receipt arrays once before the existing single-read fallback.
     ///
     /// 1. **RTT 1:** Batched `eth_getTransactionReceipt` across all unique `tx_hashes`. Returns
     ///    immediately with `None` entries if every requested transaction is still pending.
@@ -1753,6 +1753,31 @@ impl ErpcClient {
         chain: Chain,
         chunk: &[B256],
     ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
+        if let Some(receipts) = self.try_receipt_batch(chain, chunk).await? {
+            return Ok(receipts);
+        }
+        // Keep one POST in flight per chunk. On another batch rejection the caller
+        // still owns the single-read fallback and its shared concurrency bound.
+        if chunk.len() < 4 {
+            return Err(BatchCallError::BatchUnsupported);
+        }
+        let mut receipts = Vec::with_capacity(chunk.len());
+        for half in chunk.chunks(chunk.len().div_ceil(2)) {
+            let part = self
+                .try_receipt_batch(chain, half)
+                .await?
+                .ok_or(BatchCallError::BatchUnsupported)?;
+            receipts.extend(part);
+        }
+        Ok(receipts)
+    }
+
+    // Only an HTTP 413 already eligible for single-read fallback can return None.
+    async fn try_receipt_batch(
+        &self,
+        chain: Chain,
+        chunk: &[B256],
+    ) -> Result<Option<Vec<(B256, Option<TransactionReceipt>)>>, BatchCallError> {
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let mut batch = client.new_batch();
         let mut waiters = Vec::with_capacity(chunk.len());
@@ -1782,6 +1807,21 @@ impl ErpcClient {
         if let Err(err) = send_res {
             let detail = err.to_string();
             if is_json_rpc_batch_unsupported_error(&detail) {
+                if err
+                    .as_transport_err()
+                    .and_then(|transport| transport.as_http_error())
+                    .is_some_and(|http| http.status == 413)
+                    && !detail.to_ascii_lowercase().contains("revert")
+                {
+                    let error = RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionReceipt",
+                        detail,
+                    };
+                    if error.is_payload_limit() {
+                        return Ok(None);
+                    }
+                }
                 return Err(BatchCallError::BatchUnsupported);
             }
             return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
@@ -1815,7 +1855,7 @@ impl ErpcClient {
                 }
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     async fn fetch_receipts_raw_single_concurrent(
