@@ -749,7 +749,10 @@ export function normalizeRailDag(
 // GET /v1/review/latest -> ReviewDeskData Adapter
 // ============================================================================
 
-export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload {
+export function normalizeLatestReviewResponse(
+  raw: unknown,
+  mode: "full" | "desk-preview" = "full",
+): LatestReviewPayload {
   const rec = asRec(raw);
   if (!rec) {
     return {
@@ -805,7 +808,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
       passed: topPassed && nestedPassed,
       signable: topSignable && nestedSignable && topPassed && nestedPassed,
     };
-    const railDag = rec.railDag
+    const railDag = mode === "desk-preview" ? null : rec.railDag
       ? (rec.railDag as RailDagData)
       : normalizeRailDag(rec.plan, rec.simulation);
     return {
@@ -828,7 +831,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
       signable: false,
       serverUnixSecs,
       review: null,
-      railDag: normalizeRailDag(plan, null),
+      railDag: mode === "desk-preview" ? null : normalizeRailDag(plan, null),
     };
   }
 
@@ -1368,7 +1371,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     signable: review.signable,
     serverUnixSecs,
     review,
-    railDag: normalizeRailDag(plan, sim),
+    railDag: mode === "desk-preview" ? null : normalizeRailDag(plan, sim),
   };
 }
 

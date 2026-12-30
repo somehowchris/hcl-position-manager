@@ -10947,6 +10947,21 @@ async fn w3_history_checkpoint_fingerprint_includes_scan_from_for_wider_lookback
             .any(|b| b.contract == early_token && b.quantity == Known::Known(U256::from(7_777u64))),
         "wider lookback must NOT serve incomplete narrow-scan checkpoint cache!"
     );
+
+    // The deferred probe must persist the newly computed fingerprint, never
+    // the rejected narrow one. The next wide request should hit both rows.
+    let warm = reconstruct_wallet_history(&client, &registry, &store, &wide_req)
+        .await
+        .unwrap();
+    assert!(
+        warm.checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+    assert_eq!(
+        warm.checkpoints.last().unwrap().balances,
+        wide_cp2000.balances
+    );
 }
 
 #[test]
@@ -12356,6 +12371,40 @@ async fn history_cold_vs_warm_exact_report_equality_and_multicall_eth_balance_fo
         cold_norm, warm_norm,
         "cold and warm WalletHistoryReport must be 100% identical"
     );
+
+    // Seed every mixed subset of the four checkpoints using real cache rows.
+    // The first touch at 1050 and the later touch at 1250 must advance the sweep
+    // even when a warm hit separates two cold probes.
+    for mask in 1u8..15 {
+        let partial = IndexerStore::open_in_memory().unwrap();
+        for (idx, checkpoint) in cold_norm.checkpoints.iter().enumerate() {
+            if mask & (1 << idx) != 0 {
+                let block = checkpoint.block_ref.number;
+                let row = store
+                    .get_raw_historical_checkpoint(req.chain, wallet, block)
+                    .unwrap()
+                    .unwrap();
+                partial
+                    .put_raw_historical_checkpoint(req.chain, wallet, block, &row)
+                    .unwrap();
+            }
+        }
+        let mut mixed = reconstruct_wallet_history(&client, &registry, &partial, &req)
+            .await
+            .unwrap();
+        for (idx, cp) in mixed.checkpoints.iter_mut().enumerate() {
+            let expected_origin = if mask & (1 << idx) == 0 {
+                CacheOrigin::RpcArchive
+            } else {
+                CacheOrigin::RedbCache
+            };
+            assert_eq!(cp.origin, expected_origin, "mask {mask:04b}, index {idx}");
+            cp.origin = CacheOrigin::RpcArchive;
+        }
+        mixed.rpc_timestamp_resolutions = 0;
+        mixed.cached_timestamp_resolutions = 0;
+        assert_eq!(mixed, cold_norm, "mixed checkpoint mask {mask:04b}");
+    }
 }
 
 #[tokio::test]
@@ -12796,7 +12845,9 @@ async fn history_mid_history_cold_wave_reorg_discards_uncommitted_cache_and_rest
         tx_hash: B256::repeat_byte(0xAA),
         tx_index: 0,
         log_index: 0,
-        address: usdc,
+        // Fork B touches USDC instead. A leaked Fork A footprint would still
+        // contain this address, even if the replacement balances were correct.
+        address: weth_base,
         topics: vec![
             erc20_abi::Transfer::SIGNATURE_HASH,
             B256::left_padding_from(eoa.as_slice()),
@@ -12931,6 +12982,23 @@ async fn history_mid_history_cold_wave_reorg_discards_uncommitted_cache_and_rest
         U256::from(7_777_000_000u64),
         "cashflows must reflect Fork B atomically with zero Fork A bleed"
     );
+
+    // Include the persisted fingerprint in the comparison. A warm retry alone
+    // could mask a stale row by recomputing and replacing it.
+    let fresh = IndexerStore::open_in_memory().unwrap();
+    let canonical = reconstruct_wallet_history(&client, &registry, &fresh, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep.checkpoints, canonical.checkpoints);
+    for checkpoint in &rep.checkpoints {
+        let block = checkpoint.block_ref.number;
+        let read_row = |db: &IndexerStore| {
+            db.get_raw_historical_checkpoint(req.chain, wallet, block)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read_row(&store), read_row(&fresh), "block {block}");
+    }
 
     // Repeat warm query on the SAME store -> must serve Fork B from cache with 0 reorgs!
     let rep_warm = reconstruct_wallet_history(&client, &registry, &store, &req)

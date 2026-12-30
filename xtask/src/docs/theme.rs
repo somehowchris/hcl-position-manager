@@ -5,13 +5,333 @@
 //! The rustdoc bar cannot load that file, so its four colours are spliced into a marked region
 //! of `rustdoc/head.html` and inlined into the generated `/rustdoc/index.html`.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 
 use super::{GeneratedFiles, insert_unique};
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+const fn swar_has_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+const fn swar_first_lane(mask: u64) -> usize {
+    match mask.trailing_zeros() >> 3 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        _ => 7,
+    }
+}
+
+const CHAR_HEX: u8 = 0b01;
+const CHAR_IDENT: u8 = 0b10;
+
+/// Single 128-byte ASCII lookup table (`bit 0 = hex digit`, `bit 1 = CSS token ident char`).
+/// Bytes `>= 0x80` return `false`, preserving exact UTF-8 char-boundary safety.
+#[rustfmt::skip]
+const CHAR_CLASS_LUT: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00..=0x0F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10..=0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, // 0x20..=0x2F ('-' at 0x2D)
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, // 0x30..=0x3F ('0'..='9')
+    0, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 0x40..=0x4F ('A'..='O')
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 2, // 0x50..=0x5F ('P'..='Z', '_' at 0x5F)
+    0, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 0x60..=0x6F ('a'..='o')
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, // 0x70..=0x7F ('p'..='z')
+];
+
+#[inline]
+fn is_hex_byte(b: u8) -> bool {
+    CHAR_CLASS_LUT
+        .get(usize::from(b))
+        .is_some_and(|&c| (c & CHAR_HEX) != 0)
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    CHAR_CLASS_LUT
+        .get(usize::from(b))
+        .is_some_and(|&c| (c & CHAR_IDENT) != 0)
+}
+
+/// Fast deterministic Fx-style non-cryptographic hasher for internal CSS token-name maps/sets.
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let v = u64::try_from(i).unwrap_or(0);
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+    }
+}
+
+type FastHashMap<'a, V> = HashMap<&'a str, V, FastBuildHasher>;
+
+/// Returns a bitmask with `0x80` set in every lane containing `(`, `)`, `[`, `]`, `{`, `}`, or
+/// `sep_byte` using only 4 SWAR operations (zero false positives, zero false negatives).
+#[inline]
+const fn swar_top_level_mask(word: u64, sep_byte: u8) -> u64 {
+    let parens = swar_has_byte(word & 0xFEFE_FEFE_FEFE_FEFE, b'(');
+    let open_br = swar_has_byte(word & 0xDFDF_DFDF_DFDF_DFDF, b'[');
+    let close_br = swar_has_byte(word & 0xDFDF_DFDF_DFDF_DFDF, b']');
+    parens | open_br | close_br | swar_has_byte(word, sep_byte)
+}
+
+#[inline]
+fn swar_find_mask(
+    bytes: &[u8],
+    word_mask: impl Fn(u64) -> u64,
+    byte_match: impl Fn(u8) -> bool,
+) -> Option<usize> {
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    let mut base = 0_usize;
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        let &[c0, c1, c2, c3] = words else {
+            break;
+        };
+        let m0 = word_mask(u64::from_le_bytes(c0));
+        let m1 = word_mask(u64::from_le_bytes(c1));
+        let m2 = word_mask(u64::from_le_bytes(c2));
+        let m3 = word_mask(u64::from_le_bytes(c3));
+        if (m0 | m1 | m2 | m3) != 0 {
+            return if m0 != 0 {
+                Some(base.saturating_add(swar_first_lane(m0)))
+            } else if m1 != 0 {
+                Some(base.saturating_add(8).saturating_add(swar_first_lane(m1)))
+            } else if m2 != 0 {
+                Some(base.saturating_add(16).saturating_add(swar_first_lane(m2)))
+            } else {
+                Some(base.saturating_add(24).saturating_add(swar_first_lane(m3)))
+            };
+        }
+        base = base.saturating_add(32);
+    }
+    for (idx, &b) in rem.iter().enumerate() {
+        if byte_match(b) {
+            return Some(base.saturating_add(idx));
+        }
+    }
+    None
+}
+
+#[inline]
+fn swar_find_any3(bytes: &[u8], b1: u8, b2: u8, b3: u8) -> Option<usize> {
+    swar_find_mask(
+        bytes,
+        |w| swar_has_byte(w, b1) | swar_has_byte(w, b2) | swar_has_byte(w, b3),
+        |b| b == b1 || b == b2 || b == b3,
+    )
+}
+
+#[inline]
+fn swar_find_any2(bytes: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    swar_find_mask(
+        bytes,
+        |w| swar_has_byte(w, b1) | swar_has_byte(w, b2),
+        |b| b == b1 || b == b2,
+    )
+}
+
+/// Visits every byte index in `bytes` equal to `target` in ascending order using 32-byte unrolled
+/// SWAR scanning; stops early when `visit` returns `true`.
+#[inline]
+fn swar_for_each_byte(bytes: &[u8], target: u8, mut visit: impl FnMut(usize) -> bool) {
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    let mut base = 0_usize;
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        let &[c0, c1, c2, c3] = words else {
+            break;
+        };
+        let mut m0 = swar_has_byte(u64::from_le_bytes(c0), target);
+        let mut m1 = swar_has_byte(u64::from_le_bytes(c1), target);
+        let mut m2 = swar_has_byte(u64::from_le_bytes(c2), target);
+        let mut m3 = swar_has_byte(u64::from_le_bytes(c3), target);
+        if (m0 | m1 | m2 | m3) != 0 {
+            while m0 != 0 {
+                let idx = base.saturating_add(swar_first_lane(m0));
+                m0 &= m0.wrapping_sub(1);
+                if visit(idx) {
+                    return;
+                }
+            }
+            while m1 != 0 {
+                let idx = base.saturating_add(8).saturating_add(swar_first_lane(m1));
+                m1 &= m1.wrapping_sub(1);
+                if visit(idx) {
+                    return;
+                }
+            }
+            while m2 != 0 {
+                let idx = base.saturating_add(16).saturating_add(swar_first_lane(m2));
+                m2 &= m2.wrapping_sub(1);
+                if visit(idx) {
+                    return;
+                }
+            }
+            while m3 != 0 {
+                let idx = base.saturating_add(24).saturating_add(swar_first_lane(m3));
+                m3 &= m3.wrapping_sub(1);
+                if visit(idx) {
+                    return;
+                }
+            }
+        }
+        base = base.saturating_add(32);
+    }
+    for (off, &b) in rem.iter().enumerate() {
+        if b == target && visit(base.saturating_add(off)) {
+            return;
+        }
+    }
+}
+
+#[inline]
+fn swar_find_comment_close(bytes: &[u8]) -> Option<usize> {
+    let mut found = None;
+    swar_for_each_byte(bytes, b'*', |hit| {
+        if bytes.get(hit.saturating_add(1)) == Some(&b'/') {
+            found = Some(hit);
+            return true;
+        }
+        false
+    });
+    found
+}
+
+#[inline]
+fn push_arena_str(arena: &mut String, s: &str) -> ArenaSpan {
+    let start = arena.len();
+    arena.push_str(s);
+    ArenaSpan {
+        start,
+        end: arena.len(),
+    }
+}
+
+#[inline]
+fn push_arena_gl_var_ref(arena: &mut String, target: &str) -> ArenaSpan {
+    let start = arena.len();
+    arena.push_str("var(--gl-");
+    arena.push_str(target);
+    arena.push(')');
+    ArenaSpan {
+        start,
+        end: arena.len(),
+    }
+}
+
+#[inline]
+fn push_prefix_var_references_into(arena: &mut String, text: &str) {
+    const NEEDLE: &str = "var(--";
+    let mut pos = 0_usize;
+    while let Some(rel) = text.get(pos..).and_then(|rest| rest.find(NEEDLE)) {
+        let hit = pos.saturating_add(rel);
+        if let Some(before) = text.get(pos..hit) {
+            arena.push_str(before);
+        }
+        arena.push_str("var(--gl-");
+        pos = hit.saturating_add(NEEDLE.len());
+    }
+    if let Some(tail) = text.get(pos..) {
+        arena.push_str(tail);
+    }
+}
+
+#[inline]
+fn push_normalized_half_into(arena: &mut String, half: &str) -> ArenaSpan {
+    let start = arena.len();
+    let trimmed = half.trim();
+    let bytes = trimmed.as_bytes();
+    let mut prev = 0_u8;
+    let mut needs_collapse = false;
+    let mut has_non_ascii = false;
+    let mut has_double_dash = false;
+    for &b in bytes {
+        if b >= 0x80 {
+            has_non_ascii = true;
+            break;
+        }
+        if b == b' ' {
+            if prev == b' ' {
+                needs_collapse = true;
+            }
+        } else if b.is_ascii_whitespace() {
+            needs_collapse = true;
+        } else if b == b'-' && prev == b'-' {
+            has_double_dash = true;
+        }
+        prev = b;
+    }
+    if !has_non_ascii && !needs_collapse {
+        if has_double_dash && trimmed.contains("var(--") {
+            push_prefix_var_references_into(arena, trimmed);
+        } else {
+            arena.push_str(trimmed);
+        }
+    } else {
+        for (idx, word) in trimmed.split_whitespace().enumerate() {
+            if idx > 0 {
+                arena.push(' ');
+            }
+            if word.contains("var(--") {
+                push_prefix_var_references_into(arena, word);
+            } else {
+                arena.push_str(word);
+            }
+        }
+    }
+    ArenaSpan {
+        start,
+        end: arena.len(),
+    }
+}
 
 /// Glacier Ledger token source, relative to the workspace root.
 pub(super) const TOKENS_SOURCE: &str = "apps/web/src/styles/tokens.css";
@@ -52,35 +372,79 @@ const TOKEN_BLOCK_MARKER: &str = "--canvas:";
 /// and a `:root` qualifier do not matter (see [`is_dark_scheme_selector`]).
 const DARK_SELECTOR: &str = "[data-scheme=\"dark\"]";
 
-/// One palette entry: a token name without its `--` prefix and its light and dark values, with
-/// `var(--x)` references already rewritten to `var(--gl-x)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PaletteToken {
-    name: String,
-    light: String,
-    dark: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArenaSpan {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaletteSlot {
+    name: ArenaSpan,
+    light: ArenaSpan,
+    dark: ArenaSpan,
+}
+
+/// Borrowed view of one palette entry backed by [`Palette`]'s contiguous string arena: a token
+/// name without its `--` prefix and its light and dark values, with `var(--x)` references already
+/// rewritten to `var(--gl-x)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PaletteToken<'a> {
+    name: &'a str,
+    light: &'a str,
+    dark: &'a str,
 }
 
 /// The Glacier Ledger palette: every `light-dark()` token in source order, then the folded
-/// [`ALIASES`].
+/// [`ALIASES`], stored in a single contiguous string arena to avoid per-token heap allocations.
 #[derive(Debug)]
 pub(super) struct Palette {
-    tokens: Vec<PaletteToken>,
-    aliases: Vec<PaletteToken>,
+    arena: String,
+    tokens: Vec<PaletteSlot>,
+    aliases: Vec<PaletteSlot>,
 }
 
 impl Palette {
+    #[inline]
+    fn span_str(&self, span: ArenaSpan) -> &str {
+        self.arena.get(span.start..span.end).unwrap_or("")
+    }
+
+    #[inline]
+    fn slot_view(&self, slot: PaletteSlot) -> PaletteToken<'_> {
+        PaletteToken {
+            name: self.span_str(slot.name),
+            light: self.span_str(slot.light),
+            dark: self.span_str(slot.dark),
+        }
+    }
+
     /// The token or alias called `name` (without `--`), tokens first.
-    pub(super) fn get(&self, name: &str) -> Option<&PaletteToken> {
+    pub(super) fn get(&self, name: &str) -> Option<PaletteToken<'_>> {
         self.tokens
             .iter()
             .chain(&self.aliases)
-            .find(|token| token.name == name)
+            .find(|slot| self.span_str(slot.name) == name)
+            .map(|&slot| self.slot_view(slot))
     }
 
     /// True when `name` (without `--`) is a palette token or alias.
     pub(super) fn contains(&self, name: &str) -> bool {
         self.get(name).is_some()
+    }
+
+    #[cfg(test)]
+    fn set_token_dark(&mut self, name: &str, dark: &str) {
+        if let Some(pos) = self
+            .tokens
+            .iter()
+            .position(|slot| self.span_str(slot.name) == name)
+        {
+            let span = push_arena_str(&mut self.arena, dark);
+            if let Some(slot) = self.tokens.get_mut(pos) {
+                slot.dark = span;
+            }
+        }
     }
 }
 
@@ -131,12 +495,20 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
             "no `{DARK_SELECTOR}` rule in `@layer {TOKEN_LAYER}`; the dark half of the CTA aliases comes from it (selector renamed?)"
         ));
     }
-    let dark = rules.dark_rules.join(";");
-
-    let root_decls = declarations(root)?;
-    let tokens = parse_tokens(&root_decls)?;
-    let aliases = fold_aliases(&root_decls, &dark, &tokens)?;
-    let palette = Palette { tokens, aliases };
+    let mut arena = String::with_capacity(root.len());
+    let parsed_root = parse_root_block(root, &mut arena)?;
+    let aliases = fold_aliases(
+        &parsed_root.special_alias_values,
+        &rules.dark_rules,
+        &parsed_root.decl_kinds,
+        &parsed_root.candidates,
+        &mut arena,
+    )?;
+    let palette = Palette {
+        arena,
+        tokens: parsed_root.tokens,
+        aliases,
+    };
     for (variable, token) in BAR_TOKENS {
         if palette.get(token).is_none() {
             return Err(format!(
@@ -158,7 +530,7 @@ pub(super) fn strip_comments(source: &str) -> Result<String, String> {
     let mut i = 0_usize;
 
     while let Some(rest) = bytes.get(i..) {
-        let Some(offset) = rest.iter().position(|&b| matches!(b, b'"' | b'\'' | b'/')) else {
+        let Some(offset) = swar_find_any3(rest, b'"', b'\'', b'/') else {
             break;
         };
         i = i.saturating_add(offset);
@@ -170,7 +542,7 @@ pub(super) fn strip_comments(source: &str) -> Result<String, String> {
                 let open = b;
                 i = i.saturating_add(1);
                 while let Some(qrest) = bytes.get(i..) {
-                    let Some(qoff) = qrest.iter().position(|&c| c == open || c == b'\\') else {
+                    let Some(qoff) = swar_find_any2(qrest, open, b'\\') else {
                         i = len;
                         break;
                     };
@@ -189,7 +561,8 @@ pub(super) fn strip_comments(source: &str) -> Result<String, String> {
                 }
                 out.push(' ');
                 let body_start = i.saturating_add(2);
-                let Some(rel_end) = source.get(body_start..).and_then(|s| s.find("*/")) else {
+                let Some(rel_end) = bytes.get(body_start..).and_then(swar_find_comment_close)
+                else {
                     return Err(String::from("unterminated `/*` comment"));
                 };
                 i = body_start.saturating_add(rel_end).saturating_add(2);
@@ -209,57 +582,87 @@ pub(super) fn strip_comments(source: &str) -> Result<String, String> {
 
 /// Byte index of the `}` that closes the block whose body starts at `body_start`.
 fn block_end(text: &str, body_start: usize) -> Result<usize, String> {
+    let bytes = text.as_bytes().get(body_start..).unwrap_or(&[]);
     let mut depth = 0_usize;
-    for (idx, &b) in text
-        .as_bytes()
-        .get(body_start..)
-        .unwrap_or(&[])
-        .iter()
-        .enumerate()
-    {
-        match b {
-            b'{' => depth = depth.saturating_add(1),
-            b'}' => match depth.checked_sub(1) {
+    let mut pos = 0_usize;
+    while let Some(rest) = bytes.get(pos..) {
+        let Some(offset) = swar_find_any2(rest, b'{', b'}') else {
+            break;
+        };
+        let hit = pos.saturating_add(offset);
+        if bytes.get(hit) == Some(&b'{') {
+            depth = depth.saturating_add(1);
+        } else {
+            match depth.checked_sub(1) {
                 Some(outer) => depth = outer,
-                None => return Ok(body_start.saturating_add(idx)),
-            },
-            _ => {}
+                None => return Ok(body_start.saturating_add(hit)),
+            }
         }
+        pos = hit.saturating_add(1);
     }
     Err(String::from("unterminated `{` block"))
 }
 
 /// The body of the `@layer {layer} { … }` block.
 fn layer_body<'a>(source: &'a str, layer: &str) -> Result<&'a str, String> {
-    let needle = format!("@layer {layer}");
+    const PREFIX: &str = "@layer ";
     let mut from = 0_usize;
-    while let Some(found) = source.get(from..).and_then(|rest| rest.find(&needle)) {
-        let after = from.saturating_add(found).saturating_add(needle.len());
-        let tail = source.get(after..).unwrap_or("");
-        if let Some(body) = tail.trim_start().strip_prefix('{') {
-            let body_start = source.len().saturating_sub(body.len());
-            let end =
-                block_end(source, body_start).map_err(|e| format!("`@layer {layer}`: {e}"))?;
-            return source
-                .get(body_start..end)
-                .ok_or_else(|| format!("`@layer {layer}` has no body"));
+    while let Some(found) = source.get(from..).and_then(|rest| rest.find(PREFIX)) {
+        let after_prefix = from.saturating_add(found).saturating_add(PREFIX.len());
+        let tail = source.get(after_prefix..).unwrap_or("");
+        if let Some(after_layer) = tail.strip_prefix(layer) {
+            let after = after_prefix.saturating_add(layer.len());
+            if let Some(body) = after_layer.trim_start().strip_prefix('{') {
+                let body_start = source.len().saturating_sub(body.len());
+                let end =
+                    block_end(source, body_start).map_err(|e| format!("`@layer {layer}`: {e}"))?;
+                return source
+                    .get(body_start..end)
+                    .ok_or_else(|| format!("`@layer {layer}` has no body"));
+            }
+            from = after;
+        } else {
+            from = after_prefix;
         }
-        from = after;
     }
     Err(format!("missing `@layer {layer} {{ … }}` block"))
 }
 
+/// True when `prelude` collapses to `:root` or `[data-night="true"], :root`.
+#[inline]
+fn is_root_selector(prelude: &str) -> bool {
+    let mut words = prelude.split_whitespace();
+    matches!(
+        (words.next(), words.next(), words.next()),
+        (Some(":root"), None, None) | (Some(r#"[data-night="true"],"#), Some(":root"), None)
+    )
+}
+
 /// True for [`DARK_SELECTOR`] in any quote style (or none), with any whitespace, and with or
-/// without a `:root` qualifier.
-fn is_dark_scheme_selector(prelude: &str) -> bool {
-    if !prelude.contains("data-scheme") || !prelude.contains("dark") {
-        return false;
+/// without a `:root` qualifier. Caller has already verified `prelude` contains `"data-scheme"`
+/// and `"dark"`.
+#[inline]
+fn is_dark_scheme_selector_matched(prelude: &str) -> bool {
+    if prelude.is_ascii() {
+        let mut iter = prelude
+            .as_bytes()
+            .iter()
+            .copied()
+            .filter(|&b| !(b.is_ascii_whitespace() || b == b'"' || b == b'\''));
+        return match iter.next() {
+            Some(b'[') => iter.eq(b"data-scheme=dark]".iter().copied()),
+            Some(b':') => iter.eq(b"root[data-scheme=dark]".iter().copied()),
+            _ => false,
+        };
     }
-    let stripped = prelude
+    let mut iter = prelude
         .chars()
         .filter(|c| !(c.is_whitespace() || matches!(c, '"' | '\'')));
-    stripped.clone().eq("[data-scheme=dark]".chars())
-        || stripped.eq(":root[data-scheme=dark]".chars())
+    match iter.next() {
+        Some('[') => iter.eq("data-scheme=dark]".chars()),
+        Some(':') => iter.eq("root[data-scheme=dark]".chars()),
+        _ => false,
+    }
 }
 
 struct LayerRules<'a> {
@@ -277,91 +680,109 @@ fn scan_layer_rules(layer: &str) -> Result<LayerRules<'_>, String> {
         lookalikes: 0,
         dark_rules: Vec::new(),
     };
+    let bytes = layer.as_bytes();
     let mut pos = 0_usize;
-    while let Some(rest) = layer.get(pos..) {
-        let Some(stop) = rest.find(['{', ';', '}']) else {
+    while let Some(rest_bytes) = bytes.get(pos..) {
+        let Some(stop) = swar_find_any3(rest_bytes, b'{', b';', b'}') else {
             break;
         };
-        let prelude = rest.get(..stop).unwrap_or("");
-        match rest.as_bytes().get(stop) {
+        let abs_stop = pos.saturating_add(stop);
+        let prelude = layer.get(pos..abs_stop).unwrap_or("");
+        match bytes.get(abs_stop) {
             Some(&b'{') => {
-                let body_start = pos.saturating_add(stop).saturating_add(1);
+                let body_start = abs_stop.saturating_add(1);
                 let end = block_end(layer, body_start)
                     .map_err(|e| format!("`{}`: {e}", collapse_whitespace(prelude)))?;
                 let body = layer.get(body_start..end).unwrap_or("");
-                let collapsed = collapse_whitespace(prelude);
                 if out.root.is_none()
-                    && matches!(
-                        collapsed.as_str(),
-                        ":root" | r#"[data-night="true"], :root"#
-                    )
+                    && is_root_selector(prelude)
                     && body.contains(TOKEN_BLOCK_MARKER)
                 {
                     out.root = Some(body);
                 }
-                if is_dark_scheme_selector(&collapsed) {
-                    out.dark_rules.push(body);
-                } else if collapsed.contains("data-scheme") && collapsed.contains("dark") {
-                    out.lookalikes = out.lookalikes.saturating_add(1);
+                if prelude.contains("data-scheme") && prelude.contains("dark") {
+                    if is_dark_scheme_selector_matched(prelude) {
+                        out.dark_rules.push(body);
+                    } else {
+                        out.lookalikes = out.lookalikes.saturating_add(1);
+                    }
                 }
                 pos = end.saturating_add(1);
             }
-            Some(&b';') => pos = pos.saturating_add(stop).saturating_add(1),
+            Some(&b';') => pos = abs_stop.saturating_add(1),
             _ => return Err(String::from("unbalanced `}` in a cascade layer")),
         }
     }
     Ok(out)
 }
 
-/// Splits `text` at every `sep` outside `()`, `[]` and `{}`. Fails on unbalanced brackets.
-fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, String> {
-    let mut parts = Vec::new();
+/// Streams each top-level `sep_byte`-delimited slice outside `()`, `[]`, and `{}` into `visit`
+/// using 16-byte unrolled 4-op SWAR scanning with zero intermediate `Vec<&str>` allocation.
+fn for_each_top_level_ascii<'a, F>(text: &'a str, sep_byte: u8, mut visit: F) -> Result<(), String>
+where
+    F: FnMut(&'a str) -> Result<(), String>,
+{
+    let bytes = text.as_bytes();
     let mut depth = 0_usize;
     let mut start = 0_usize;
-    if let Ok(sep_byte) = u8::try_from(u32::from(sep))
-        && sep_byte.is_ascii()
-    {
-        for (idx, &b) in text.as_bytes().iter().enumerate() {
-            match b {
-                b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
-                b')' | b']' | b'}' => {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        format!("unbalanced `{}` in `{}`", char::from(b), text.trim())
-                    })?;
+    let mut handle = |idx: usize, b: u8| -> Result<(), String> {
+        match b {
+            b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    format!("unbalanced `{}` in `{}`", char::from(b), text.trim())
+                })?;
+            }
+            c if c == sep_byte && depth == 0 => {
+                visit(text.get(start..idx).unwrap_or(""))?;
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    let mut base = 0_usize;
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        let &[c0, c1] = words else {
+            break;
+        };
+        let mut m0 = swar_top_level_mask(u64::from_le_bytes(c0), sep_byte);
+        let mut m1 = swar_top_level_mask(u64::from_le_bytes(c1), sep_byte);
+        if (m0 | m1) != 0 {
+            while m0 != 0 {
+                let idx = base.saturating_add(swar_first_lane(m0));
+                m0 &= m0.wrapping_sub(1);
+                if let Some(&b) = bytes.get(idx) {
+                    handle(idx, b)?;
                 }
-                c if c == sep_byte && depth == 0 => {
-                    parts.push(text.get(start..idx).unwrap_or(""));
-                    start = idx.saturating_add(1);
+            }
+            while m1 != 0 {
+                let idx = base.saturating_add(8).saturating_add(swar_first_lane(m1));
+                m1 &= m1.wrapping_sub(1);
+                if let Some(&b) = bytes.get(idx) {
+                    handle(idx, b)?;
                 }
-                _ => {}
             }
         }
-    } else {
-        for (idx, ch) in text.char_indices() {
-            match ch {
-                '(' | '[' | '{' => depth = depth.saturating_add(1),
-                ')' | ']' | '}' => {
-                    depth = depth
-                        .checked_sub(1)
-                        .ok_or_else(|| format!("unbalanced `{ch}` in `{}`", text.trim()))?;
-                }
-                c if c == sep && depth == 0 => {
-                    parts.push(text.get(start..idx).unwrap_or(""));
-                    start = idx.saturating_add(c.len_utf8());
-                }
-                _ => {}
-            }
-        }
+        base = base.saturating_add(16);
     }
+
+    for (off, &b) in rem.iter().enumerate() {
+        handle(base.saturating_add(off), b)?;
+    }
+
     if depth != 0 {
         return Err(format!("unterminated bracket in `{}`", text.trim()));
     }
-    parts.push(text.get(start..).unwrap_or(""));
-    Ok(parts)
+    visit(text.get(start..).unwrap_or(""))
 }
 
 /// `--name: value` -> `(name, value)` without the `--`. `None` for a blank or a property that is
 /// not a custom property (such as `color-scheme`).
+#[inline]
 fn parse_declaration(decl: &str) -> Result<Option<(&str, &str)>, String> {
     let trimmed = decl.trim();
     if trimmed.is_empty() {
@@ -376,79 +797,161 @@ fn parse_declaration(decl: &str) -> Result<Option<(&str, &str)>, String> {
         .map(|custom| (custom, value.trim())))
 }
 
-/// Every custom-property declaration of a rule body, in source order.
-fn declarations(body: &str) -> Result<Vec<(&str, &str)>, String> {
-    let mut out = Vec::new();
-    for decl in split_top_level(body, ';')? {
-        if let Some(pair) = parse_declaration(decl)? {
-            out.push(pair);
-        }
-    }
-    Ok(out)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    LightDark,
+    Candidate(usize),
+    Other,
 }
 
-/// The `light-dark()` declarations of the palette block. Fails on a duplicate name.
-fn parse_tokens(decls: &[(&str, &str)]) -> Result<Vec<PaletteToken>, String> {
-    let mut seen = HashSet::with_capacity(decls.len());
-    let mut tokens = Vec::new();
-    for &(name, value) in decls {
-        if !seen.insert(name) {
-            return Err(format!("duplicate token `--{name}`"));
+struct ParsedRootBlock<'a> {
+    tokens: Vec<PaletteSlot>,
+    decl_kinds: FastHashMap<'a, DeclKind>,
+    candidates: Vec<(&'a str, &'a str)>,
+    special_alias_values: [Option<&'a str>; ALIASES.len()],
+}
+
+/// Streams custom-property declarations directly from the `:root` body in one pass, checking for
+/// duplicates, writing normalized `light-dark()` pairs into `arena`, and recording alias
+/// candidates + special [`ALIASES`] values without allocating an intermediate declarations `Vec`.
+fn parse_root_block<'a>(
+    root_body: &'a str,
+    arena: &mut String,
+) -> Result<ParsedRootBlock<'a>, String> {
+    let est = (root_body.len() / 48).max(16);
+    let mut decl_kinds: FastHashMap<'a, DeclKind> =
+        HashMap::with_capacity_and_hasher(est, FastBuildHasher);
+    let mut tokens = Vec::with_capacity(est / 2);
+    let mut candidates = Vec::with_capacity(est / 4);
+    let mut special_alias_values: [Option<&'a str>; ALIASES.len()] = [None; ALIASES.len()];
+
+    for_each_top_level_ascii(root_body, b';', |decl| {
+        let Some((name, value)) = parse_declaration(decl)? else {
+            return Ok(());
+        };
+        let entry = match decl_kinds.entry(name) {
+            Entry::Occupied(_) => return Err(format!("duplicate token `--{name}`")),
+            Entry::Vacant(v) => v,
+        };
+        let mut special_idx = None;
+        for (idx, &(alias, _)) in ALIASES.iter().enumerate() {
+            if name == alias {
+                special_idx = Some(idx);
+                break;
+            }
         }
-        if let Some((light, dark)) =
-            light_dark_halves(value).map_err(|e| format!("`--{name}`: {e}"))?
+        if let Some(idx) = special_idx {
+            if let Some(slot) = special_alias_values.get_mut(idx) {
+                *slot = Some(value);
+            }
+            if let Some((light, dark)) =
+                light_dark_halves_into(value, arena).map_err(|e| format!("`--{name}`: {e}"))?
+            {
+                entry.insert(DeclKind::LightDark);
+                let name_span = push_arena_str(arena, name);
+                tokens.push(PaletteSlot {
+                    name: name_span,
+                    light,
+                    dark,
+                });
+            } else {
+                entry.insert(DeclKind::Other);
+            }
+        } else if let Some((light, dark)) =
+            light_dark_halves_into(value, arena).map_err(|e| format!("`--{name}`: {e}"))?
         {
-            tokens.push(PaletteToken {
-                name: name.to_owned(),
+            entry.insert(DeclKind::LightDark);
+            let name_span = push_arena_str(arena, name);
+            tokens.push(PaletteSlot {
+                name: name_span,
                 light,
                 dark,
             });
+        } else if let Some(target) = plain_var_target(value) {
+            entry.insert(DeclKind::Candidate(candidates.len()));
+            candidates.push((name, target));
+        } else {
+            entry.insert(DeclKind::Other);
         }
-    }
-    Ok(tokens)
+        Ok(())
+    })?;
+
+    Ok(ParsedRootBlock {
+        tokens,
+        decl_kinds,
+        candidates,
+        special_alias_values,
+    })
 }
 
-/// The two normalized halves of `light-dark(a, b)`; `None` if `value` is not a `light-dark()`.
-fn light_dark_halves(value: &str) -> Result<Option<(String, String)>, String> {
+/// Parses the two raw halves of `light-dark(a, b)`; `None` if `value` is not a `light-dark()`.
+fn split_light_dark_raw(value: &str) -> Result<Option<(&str, &str)>, String> {
     let Some(open) = value.trim().strip_prefix("light-dark(") else {
         return Ok(None);
     };
     let inner = open
         .strip_suffix(')')
         .ok_or_else(|| format!("`{value}` does not end with `)`"))?;
-    match split_top_level(inner, ',')?.as_slice() {
-        [light, dark] if light.trim().is_empty() || dark.trim().is_empty() => Err(format!(
+    let mut depth = 0_usize;
+    let mut comma_pos: Option<usize> = None;
+    let mut comma_count = 0_usize;
+    for (idx, &b) in inner.as_bytes().iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    format!("unbalanced `{}` in `{}`", char::from(b), inner.trim())
+                })?;
+            }
+            b',' if depth == 0 => {
+                if comma_pos.is_none() {
+                    comma_pos = Some(idx);
+                }
+                comma_count = comma_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(format!("unterminated bracket in `{}`", inner.trim()));
+    }
+    let Some(split_idx) = comma_pos.filter(|_| comma_count == 1) else {
+        return Err(format!(
+            "`light-dark()` takes exactly 2 arguments, found {} in `{}`",
+            comma_count.saturating_add(1),
+            collapse_whitespace(value)
+        ));
+    };
+    let light = inner.get(..split_idx).unwrap_or("");
+    let dark = inner.get(split_idx.saturating_add(1)..).unwrap_or("");
+    if light.trim().is_empty() || dark.trim().is_empty() {
+        return Err(format!(
             "`light-dark()` has an empty argument in `{}`",
             collapse_whitespace(value)
-        )),
-        [light, dark] => Ok(Some((
-            normalize_light_dark_half(light),
-            normalize_light_dark_half(dark),
-        ))),
-        parts => Err(format!(
-            "`light-dark()` takes exactly 2 arguments, found {} in `{}`",
-            parts.len(),
-            collapse_whitespace(value)
-        )),
+        ));
     }
+    Ok(Some((light, dark)))
 }
 
-fn normalize_light_dark_half(half: &str) -> String {
-    let collapsed = collapse_whitespace(half);
-    if collapsed.contains("var(--") {
-        prefix_var_references(&collapsed)
-    } else {
-        collapsed
-    }
+/// The two normalized halves of `light-dark(a, b)` appended directly into `arena`.
+fn light_dark_halves_into(
+    value: &str,
+    arena: &mut String,
+) -> Result<Option<(ArenaSpan, ArenaSpan)>, String> {
+    let Some((light, dark)) = split_light_dark_raw(value)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        push_normalized_half_into(arena, light),
+        push_normalized_half_into(arena, dark),
+    )))
 }
 
 /// `var(--x)` -> `x`; `None` for anything else, fallbacks included.
+#[inline]
 fn plain_var_target(value: &str) -> Option<&str> {
     let name = value.trim().strip_prefix("var(--")?.strip_suffix(')')?;
-    let is_ident = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let is_ident = !name.is_empty() && name.as_bytes().iter().all(|&b| is_ident_byte(b));
     is_ident.then_some(name)
 }
 
@@ -460,10 +963,6 @@ enum AliasPassState {
     Resolved(usize),
 }
 
-fn is_special_alias(name: &str) -> bool {
-    ALIASES.iter().any(|(alias, _)| name == *alias)
-}
-
 /// Computes the exact fixed-point resolution pass index for every candidate alias in `O(N)`
 /// via iterative DFS memoization.
 ///
@@ -472,8 +971,7 @@ fn is_special_alias(name: &str) -> bool {
 /// (already inserted earlier in the same pass) and `pass(j) + 1` when `j > i`.
 fn compute_alias_passes(
     candidates: &[(&str, &str)],
-    candidate_idx: &HashMap<&str, usize>,
-    base_tokens: &HashSet<&str>,
+    decl_kinds: &FastHashMap<'_, DeclKind>,
 ) -> (Vec<AliasPassState>, usize, usize) {
     let mut states = vec![AliasPassState::Unvisited; candidates.len()];
     let mut stack: Vec<usize> = Vec::new();
@@ -496,19 +994,22 @@ fn compute_alias_passes(
                     let Some(&(_, target)) = candidates.get(cur) else {
                         break None;
                     };
-                    if base_tokens.contains(target) {
-                        let _ = stack.pop();
-                        if let Some(slot) = states.get_mut(cur) {
-                            *slot = AliasPassState::Resolved(1);
+                    match decl_kinds.get(target).copied() {
+                        Some(DeclKind::LightDark) => {
+                            let _ = stack.pop();
+                            if let Some(slot) = states.get_mut(cur) {
+                                *slot = AliasPassState::Resolved(1);
+                            }
+                            max_pass = max_pass.max(1);
+                            resolved_count = resolved_count.saturating_add(1);
+                            break Some((cur, 1));
                         }
-                        max_pass = max_pass.max(1);
-                        resolved_count = resolved_count.saturating_add(1);
-                        break Some((cur, 1));
-                    }
-                    if let Some(&next) = candidate_idx.get(target) {
-                        cur = next;
-                    } else {
-                        break None;
+                        Some(DeclKind::Candidate(next)) => {
+                            cur = next;
+                        }
+                        Some(DeclKind::Other) | None => {
+                            break None;
+                        }
                     }
                 }
                 Some(AliasPassState::Resolved(target_pass)) => {
@@ -548,24 +1049,26 @@ fn compute_alias_passes(
 }
 
 /// Emits resolved candidate aliases in exact `(pass, source_index)` ascending order in `O(N)` via
-/// counting-sort bucketing.
+/// counting-sort bucketing, writing strings directly into `arena`.
 fn emit_resolved_aliases(
     candidates: &[(&str, &str)],
     states: &[AliasPassState],
     max_pass: usize,
     resolved_count: usize,
-    aliases: &mut Vec<PaletteToken>,
+    arena: &mut String,
+    aliases: &mut Vec<PaletteSlot>,
 ) {
     if max_pass == 1 {
         for (idx, &state) in states.iter().enumerate() {
             if matches!(state, AliasPassState::Resolved(_))
                 && let Some(&(name, target)) = candidates.get(idx)
             {
-                let reference = format!("var(--gl-{target})");
-                aliases.push(PaletteToken {
-                    name: name.to_owned(),
-                    light: reference.clone(),
-                    dark: reference,
+                let name_span = push_arena_str(arena, name);
+                let ref_span = push_arena_gl_var_ref(arena, target);
+                aliases.push(PaletteSlot {
+                    name: name_span,
+                    light: ref_span,
+                    dark: ref_span,
                 });
             }
         }
@@ -597,11 +1100,12 @@ fn emit_resolved_aliases(
         }
         for idx in ordered {
             if let Some(&(name, target)) = candidates.get(idx) {
-                let reference = format!("var(--gl-{target})");
-                aliases.push(PaletteToken {
-                    name: name.to_owned(),
-                    light: reference.clone(),
-                    dark: reference,
+                let name_span = push_arena_str(arena, name);
+                let ref_span = push_arena_gl_var_ref(arena, target);
+                aliases.push(PaletteSlot {
+                    name: name_span,
+                    light: ref_span,
+                    dark: ref_span,
                 });
             }
         }
@@ -612,43 +1116,50 @@ fn emit_resolved_aliases(
 /// memoization, preserving the exact emission order and cycle/missing-ref semantics of iterative
 /// fixed-point folding.
 fn fold_aliases(
-    root_decls: &[(&str, &str)],
-    dark: &str,
-    tokens: &[PaletteToken],
-) -> Result<Vec<PaletteToken>, String> {
-    let dark_decls = declarations(dark)?;
-    let mut base_tokens: HashSet<&str> = HashSet::with_capacity(tokens.len());
-    for token in tokens {
-        base_tokens.insert(token.name.as_str());
+    root_special_values: &[Option<&str>; ALIASES.len()],
+    dark_rules: &[&str],
+    decl_kinds: &FastHashMap<'_, DeclKind>,
+    candidates: &[(&str, &str)],
+    arena: &mut String,
+) -> Result<Vec<PaletteSlot>, String> {
+    let mut dark_alias_values: [Option<&str>; ALIASES.len()] = [None; ALIASES.len()];
+    for &rule_body in dark_rules {
+        for_each_top_level_ascii(rule_body, b';', |decl| {
+            if let Some((name, value)) = parse_declaration(decl)? {
+                for (slot, &(alias, _)) in dark_alias_values.iter_mut().zip(&ALIASES) {
+                    if name == alias {
+                        *slot = Some(value);
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
 
-    let candidate_cap = root_decls.len().saturating_sub(tokens.len());
-    let mut candidates: Vec<(&str, &str)> = Vec::with_capacity(candidate_cap);
-    let mut candidate_idx: HashMap<&str, usize> = HashMap::with_capacity(candidate_cap);
-    for &(name, value) in root_decls {
-        if is_special_alias(name) || base_tokens.contains(name) {
-            continue;
-        }
-        if let Some(target) = plain_var_target(value)
-            && let Entry::Vacant(entry) = candidate_idx.entry(name)
-        {
-            entry.insert(candidates.len());
-            candidates.push((name, target));
-        }
-    }
-
-    let (states, max_pass, resolved_count) =
-        compute_alias_passes(&candidates, &candidate_idx, &base_tokens);
+    let (states, max_pass, resolved_count) = compute_alias_passes(candidates, decl_kinds);
     let mut aliases = Vec::with_capacity(resolved_count.saturating_add(ALIASES.len()));
-    emit_resolved_aliases(&candidates, &states, max_pass, resolved_count, &mut aliases);
+    emit_resolved_aliases(
+        candidates,
+        &states,
+        max_pass,
+        resolved_count,
+        arena,
+        &mut aliases,
+    );
 
-    for (alias, dark_override) in ALIASES {
-        let light = alias_target(root_decls, alias, &base_tokens)?
+    for (idx, (alias, dark_override)) in ALIASES.into_iter().enumerate() {
+        let light_raw = root_special_values
+            .get(idx)
+            .copied()
+            .flatten()
             .ok_or_else(|| format!("missing alias `--{alias}` in the palette block"))?;
-        let dark_target = match (
-            alias_target(&dark_decls, alias, &base_tokens)?,
-            dark_override,
-        ) {
+        let light = validate_alias_target(alias, light_raw, decl_kinds)?;
+        let dark_raw = dark_alias_values.get(idx).copied().flatten();
+        let dark_parsed = match dark_raw {
+            Some(value) => Some(validate_alias_target(alias, value, decl_kinds)?),
+            None => None,
+        };
+        let dark_target = match (dark_parsed, dark_override) {
             (Some(target), _) => target,
             (None, DarkOverride::Optional) => light,
             (None, DarkOverride::Required) => {
@@ -657,29 +1168,32 @@ fn fold_aliases(
                 ));
             }
         };
-        aliases.push(PaletteToken {
-            name: alias.to_owned(),
-            light: format!("var(--gl-{light})"),
-            dark: format!("var(--gl-{dark_target})"),
+        let name_span = push_arena_str(arena, alias);
+        let light_span = push_arena_gl_var_ref(arena, light);
+        let dark_span = if dark_target == light {
+            light_span
+        } else {
+            push_arena_gl_var_ref(arena, dark_target)
+        };
+        aliases.push(PaletteSlot {
+            name: name_span,
+            light: light_span,
+            dark: dark_span,
         });
     }
     Ok(aliases)
 }
 
-/// The token that the last `--{alias}` declaration in `decls` points at, or `None` when `decls`
-/// does not set the alias. Fails unless it is a plain `var()` of a palette token.
-fn alias_target<'a>(
-    decls: &[(&'a str, &'a str)],
+#[inline]
+fn validate_alias_target<'a>(
     alias: &str,
-    base_tokens: &HashSet<&str>,
-) -> Result<Option<&'a str>, String> {
-    let Some(&(_, value)) = decls.iter().rev().find(|(name, _)| *name == alias) else {
-        return Ok(None);
-    };
+    value: &'a str,
+    decl_kinds: &FastHashMap<'_, DeclKind>,
+) -> Result<&'a str, String> {
     let target = plain_var_target(value)
         .ok_or_else(|| format!("alias `--{alias}: {value}` is not a plain `var(--token)`"))?;
-    if base_tokens.contains(target) {
-        Ok(Some(target))
+    if decl_kinds.get(target) == Some(&DeclKind::LightDark) {
+        Ok(target)
     } else {
         Err(format!(
             "alias `--{alias}` points at `--{target}`, which is not a `light-dark()` token"
@@ -698,42 +1212,42 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
-/// `var(--x)` -> `var(--gl-x)`.
-fn prefix_var_references(text: &str) -> String {
-    text.replace("var(--", "var(--gl-")
-}
-
 /// The generated docs palette (`docs/glacier-tokens.generated.css`).
 fn render_tokens_css(palette: &Palette) -> String {
     let cap = palette
-        .tokens
+        .arena
         .len()
-        .saturating_mul(80)
-        .saturating_add(palette.aliases.len().saturating_mul(48))
-        .saturating_add(128)
-        .max(4096);
+        .saturating_add(palette.tokens.len().saturating_mul(28))
+        .saturating_add(palette.aliases.len().saturating_mul(20))
+        .saturating_add(160);
     let mut out = String::with_capacity(cap);
-    let _ = writeln!(
-        out,
-        "/* Generated by `cargo run -p xtask -- docs generate` from {TOKENS_SOURCE}. Do not edit. */"
-    );
-    out.push_str(":root {\n");
-    for token in &palette.tokens {
-        let _ = writeln!(
-            out,
-            "  --gl-{}: light-dark({}, {});",
-            token.name, token.light, token.dark
-        );
+    out.push_str("/* Generated by `cargo run -p xtask -- docs generate` from ");
+    out.push_str(TOKENS_SOURCE);
+    out.push_str(". Do not edit. */\n:root {\n");
+    for &slot in &palette.tokens {
+        let token = palette.slot_view(slot);
+        out.push_str("  --gl-");
+        out.push_str(token.name);
+        out.push_str(": light-dark(");
+        out.push_str(token.light);
+        out.push_str(", ");
+        out.push_str(token.dark);
+        out.push_str(");\n");
     }
-    for alias in &palette.aliases {
-        if alias.light == alias.dark {
-            let _ = writeln!(out, "  --gl-{}: {};", alias.name, alias.light);
+    for &slot in &palette.aliases {
+        let alias = palette.slot_view(slot);
+        out.push_str("  --gl-");
+        out.push_str(alias.name);
+        if slot.light == slot.dark || alias.light == alias.dark {
+            out.push_str(": ");
+            out.push_str(alias.light);
+            out.push_str(";\n");
         } else {
-            let _ = writeln!(
-                out,
-                "  --gl-{}: light-dark({}, {});",
-                alias.name, alias.light, alias.dark
-            );
+            out.push_str(": light-dark(");
+            out.push_str(alias.light);
+            out.push_str(", ");
+            out.push_str(alias.dark);
+            out.push_str(");\n");
         }
     }
     out.push_str("}\n");
@@ -743,113 +1257,276 @@ fn render_tokens_css(palette: &Palette) -> String {
 /// The rustdoc bar colours (light, rustdoc's dark themes, and the system dark scheme), indented
 /// for the `<style>` element of `rustdoc/head.html`.
 pub(super) fn rustdoc_bar_css(palette: &Palette) -> Result<String, String> {
-    let mut light = String::new();
-    let mut dark = String::new();
-    let mut system_dark = String::new();
-    for (variable, name) in BAR_TOKENS {
-        let token = palette
-            .get(name)
+    let mut found: [Option<(&str, &str)>; BAR_TOKENS.len()] = [None; BAR_TOKENS.len()];
+    let mut remaining = BAR_TOKENS.len();
+    for &slot in palette.tokens.iter().chain(&palette.aliases) {
+        let name = palette.span_str(slot.name);
+        for (idx, &(_, wanted)) in BAR_TOKENS.iter().enumerate() {
+            if name == wanted
+                && let Some(entry) = found.get_mut(idx)
+                && entry.is_none()
+            {
+                *entry = Some((palette.span_str(slot.light), palette.span_str(slot.dark)));
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    let mut resolved = [("", "", ""); BAR_TOKENS.len()];
+    for (idx, ((variable, name), dst)) in BAR_TOKENS.into_iter().zip(&mut resolved).enumerate() {
+        let (light, dark) = found
+            .get(idx)
+            .copied()
+            .flatten()
             .ok_or_else(|| format!("missing token `--{name}` for `{variable}`"))?;
-        if token.light.contains("var(") || token.dark.contains("var(") {
+        if light.contains("var(") || dark.contains("var(") {
             return Err(format!(
                 "`--{name}` refers to another token; the rustdoc bar needs literal colours"
             ));
         }
-        let _ = writeln!(light, "    {variable}: {};", token.light);
-        let _ = writeln!(dark, "    {variable}: {};", token.dark);
-        let _ = writeln!(system_dark, "      {variable}: {};", token.dark);
+        *dst = (variable, light, dark);
     }
-    Ok(format!(
-        "  :root {{\n{light}  }}\n  \
-         :root[data-theme=\"dark\"],\n  :root[data-theme=\"ayu\"] {{\n{dark}  }}\n  \
-         @media (prefers-color-scheme: dark) {{\n    :root:not([data-theme=\"light\"]) {{\n{system_dark}    }}\n  }}\n"
-    ))
+    let mut out = String::with_capacity(768);
+    out.push_str("  :root {\n");
+    for &(variable, light, _) in &resolved {
+        out.push_str("    ");
+        out.push_str(variable);
+        out.push_str(": ");
+        out.push_str(light);
+        out.push_str(";\n");
+    }
+    out.push_str("  }\n  :root[data-theme=\"dark\"],\n  :root[data-theme=\"ayu\"] {\n");
+    for &(variable, _, dark) in &resolved {
+        out.push_str("    ");
+        out.push_str(variable);
+        out.push_str(": ");
+        out.push_str(dark);
+        out.push_str(";\n");
+    }
+    out.push_str(
+        "  }\n  @media (prefers-color-scheme: dark) {\n    :root:not([data-theme=\"light\"]) {\n",
+    );
+    for &(variable, _, dark) in &resolved {
+        out.push_str("      ");
+        out.push_str(variable);
+        out.push_str(": ");
+        out.push_str(dark);
+        out.push_str(";\n");
+    }
+    out.push_str("    }\n  }\n");
+    Ok(out)
+}
+
+#[inline]
+fn try_push_hex_colour<'a>(text: &'a str, bytes: &[u8], idx: usize, out: &mut Vec<&'a str>) {
+    let start = idx.saturating_add(1);
+    if !bytes.get(start).is_some_and(|&b| is_hex_byte(b)) {
+        return;
+    }
+    let mut cur = start.saturating_add(1);
+    let limit = bytes.len().min(start.saturating_add(9));
+    while cur < limit {
+        let Some(&b) = bytes.get(cur) else {
+            break;
+        };
+        if !is_hex_byte(b) {
+            break;
+        }
+        cur = cur.saturating_add(1);
+    }
+    let digits = cur.saturating_sub(start);
+    if matches!(digits, 3 | 4 | 6 | 8)
+        && bytes.get(cur).is_none_or(|&b| !is_ident_byte(b))
+        && let Some(colour) = text.get(idx..cur)
+    {
+        out.push(colour);
+    }
 }
 
 /// Every hex colour in `text`: `#` and 3, 4, 6 or 8 hex digits, then a non-identifier character.
 /// Shared by the `docs check` theme lint and the rustdoc index test.
 pub(super) fn hex_colours(text: &str) -> Vec<&str> {
-    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    text.match_indices('#')
-        .filter_map(|(idx, _)| {
-            let rest = text.get(idx.saturating_add(1)..)?;
-            let digits = rest
-                .find(|c: char| !c.is_ascii_hexdigit())
-                .unwrap_or(rest.len());
-            let ends_word = rest
-                .get(digits..)
-                .and_then(|tail| tail.chars().next())
-                .is_none_or(|c| !is_ident(c));
-            (matches!(digits, 3 | 4 | 6 | 8) && ends_word)
-                .then(|| text.get(idx..idx.saturating_add(digits).saturating_add(1)))
-                .flatten()
-        })
-        .collect()
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    swar_for_each_byte(bytes, b'#', |idx| {
+        try_push_hex_colour(text, bytes, idx, &mut out);
+        false
+    });
+    out
+}
+
+#[inline]
+fn try_push_gl_token_ref<'a>(
+    text: &'a str,
+    bytes: &[u8],
+    paren_idx: usize,
+    out: &mut Vec<&'a str>,
+) {
+    if bytes.get(paren_idx.saturating_add(1)) != Some(&b'-') {
+        return;
+    }
+    let Some(start) = paren_idx.checked_sub(3) else {
+        return;
+    };
+    let name_start = paren_idx.saturating_add(6);
+    if bytes.get(start..name_start) != Some(b"var(--gl-") {
+        return;
+    }
+    let mut end = name_start;
+    while let Some(&b) = bytes.get(end) {
+        if !is_ident_byte(b) {
+            break;
+        }
+        end = end.saturating_add(1);
+    }
+    if end > name_start
+        && let Some(name) = text.get(name_start..end)
+    {
+        out.push(name);
+    }
 }
 
 /// The token names after every `var(--gl-` in `text`. A `var(--gl-*)` wildcard in prose names no
 /// token and is skipped.
 pub(super) fn gl_token_refs(text: &str) -> Vec<&str> {
-    const NEEDLE: &str = "var(--gl-";
-    text.match_indices(NEEDLE)
-        .filter_map(|(idx, _)| {
-            let rest = text.get(idx.saturating_add(NEEDLE.len())..)?;
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-                .unwrap_or(rest.len());
-            rest.get(..end).filter(|name| !name.is_empty())
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RegionState {
-    Before,
-    Inside,
-    After,
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    swar_for_each_byte(bytes, b'(', |idx| {
+        try_push_gl_token_ref(text, bytes, idx, &mut out);
+        false
+    });
+    out
 }
 
 /// Replaces the lines strictly between the [`REGION_START`] and [`REGION_END`] marker lines with
 /// `body`. Fails unless each marker appears exactly once, start first.
 fn splice_region(source: &str, body: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(source.len().saturating_add(body.len()));
-    let mut state = RegionState::Before;
-    for line in source.split_inclusive('\n') {
-        let marker = line.trim();
-        let is_start = marker == REGION_START;
-        let is_end = marker == REGION_END;
-        state = match (state, is_start, is_end) {
-            (RegionState::Before, true, _) => {
-                out.push_str(line);
-                out.push_str(body);
-                RegionState::Inside
+    const COMMON_PREFIX: &str = "/* hpm:glacier-tokens:";
+    let dup_err =
+        || format!("markers `{REGION_START}` and `{REGION_END}` must each appear once, in order");
+    let bytes = source.as_bytes();
+    let mut from = 0_usize;
+    let mut start_line_end: Option<usize> = None;
+    let mut end_line_begin: Option<usize> = None;
+
+    while let Some(rel) = source.get(from..).and_then(|rest| rest.find(COMMON_PREFIX)) {
+        let hit = from.saturating_add(rel);
+        let line_start = bytes
+            .get(..hit)
+            .and_then(|prefix| prefix.iter().rposition(|&b| b == b'\n'))
+            .map_or(0, |nl| nl.saturating_add(1));
+        let after_hit = hit.saturating_add(COMMON_PREFIX.len());
+        let line_end = bytes
+            .get(after_hit..)
+            .and_then(|tail| tail.iter().position(|&b| b == b'\n'))
+            .map_or(bytes.len(), |off| {
+                after_hit.saturating_add(off).saturating_add(1)
+            });
+        let trimmed = source.get(line_start..line_end).map(str::trim);
+        if trimmed == Some(REGION_START) {
+            if start_line_end.is_some() {
+                return Err(dup_err());
             }
-            (RegionState::Inside, _, true) => {
-                out.push_str(line);
-                RegionState::After
+            start_line_end = Some(line_end);
+        } else if trimmed == Some(REGION_END) {
+            if start_line_end.is_none() || end_line_begin.is_some() {
+                return Err(dup_err());
             }
-            (RegionState::Before | RegionState::After, false, false) => {
-                out.push_str(line);
-                state
-            }
-            (RegionState::Inside, false, false) => state,
-            _ => {
-                return Err(format!(
-                    "markers `{REGION_START}` and `{REGION_END}` must each appear once, in order"
-                ));
-            }
-        };
+            end_line_begin = Some(line_start);
+        }
+        from = line_end;
     }
-    match state {
-        RegionState::After => Ok(out),
-        RegionState::Before => Err(format!("missing marker line `{REGION_START}`")),
-        RegionState::Inside => Err(format!("unterminated region: missing `{REGION_END}`")),
-    }
+
+    let Some(head_end) = start_line_end else {
+        return Err(format!("missing marker line `{REGION_START}`"));
+    };
+    let Some(tail_start) = end_line_begin else {
+        return Err(format!("unterminated region: missing `{REGION_END}`"));
+    };
+
+    let head = source.get(..head_end).unwrap_or("");
+    let tail = source.get(tail_start..).unwrap_or("");
+    let mut out = String::with_capacity(
+        head.len()
+            .saturating_add(body.len())
+            .saturating_add(tail.len()),
+    );
+    out.push_str(head);
+    out.push_str(body);
+    out.push_str(tail);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
+
+    fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, String> {
+        let mut parts = Vec::new();
+        if let Ok(sep_byte) = u8::try_from(u32::from(sep))
+            && sep_byte.is_ascii()
+        {
+            for_each_top_level_ascii(text, sep_byte, |part| {
+                parts.push(part);
+                Ok(())
+            })?;
+            return Ok(parts);
+        }
+        let mut depth = 0_usize;
+        let mut start = 0_usize;
+        for (idx, ch) in text.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth = depth.saturating_add(1),
+                ')' | ']' | '}' => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or_else(|| format!("unbalanced `{ch}` in `{}`", text.trim()))?;
+                }
+                c if c == sep && depth == 0 => {
+                    parts.push(text.get(start..idx).unwrap_or(""));
+                    start = idx.saturating_add(c.len_utf8());
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return Err(format!("unterminated bracket in `{}`", text.trim()));
+        }
+        parts.push(text.get(start..).unwrap_or(""));
+        Ok(parts)
+    }
+
+    fn declarations(body: &str) -> Result<Vec<(&str, &str)>, String> {
+        let mut out = Vec::new();
+        for_each_top_level_ascii(body, b';', |decl| {
+            if let Some(pair) = parse_declaration(decl)? {
+                out.push(pair);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn light_dark_halves(value: &str) -> Result<Option<(String, String)>, String> {
+        let mut buf = String::new();
+        let Some((l, d)) = light_dark_halves_into(value, &mut buf)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            buf.get(l.start..l.end).unwrap_or("").to_owned(),
+            buf.get(d.start..d.end).unwrap_or("").to_owned(),
+        )))
+    }
+
+    fn prefix_var_references(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        push_prefix_var_references_into(&mut out, text);
+        out
+    }
 
     const FIXTURE: &str = r#"@layer base, tokens;
 @layer tokens {
@@ -884,14 +1561,18 @@ mod tests {
         parse_palette(FIXTURE).expect("fixture palette parses")
     }
 
-    fn token<'a>(palette: &'a Palette, name: &str) -> &'a PaletteToken {
+    fn token<'a>(palette: &'a Palette, name: &str) -> PaletteToken<'a> {
         palette.get(name).expect("token exists")
     }
 
     #[test]
     fn parses_light_dark_pairs_and_folds_colour_aliases() {
         let palette = palette();
-        let names: Vec<&str> = palette.tokens.iter().map(|t| t.name.as_str()).collect();
+        let names: Vec<&str> = palette
+            .tokens
+            .iter()
+            .map(|&s| palette.slot_view(s).name)
+            .collect();
         assert_eq!(
             names,
             [
@@ -1235,9 +1916,7 @@ mod tests {
             "system dark scheme block"
         );
         let mut referencing = palette();
-        if let Some(ink) = referencing.tokens.iter_mut().find(|t| t.name == "ink") {
-            ink.dark = String::from("var(--gl-canvas)");
-        }
+        referencing.set_token_dark("ink", "var(--gl-canvas)");
         assert!(
             rustdoc_bar_css(&referencing).is_err(),
             "a token reference cannot reach rustdoc"
@@ -1246,11 +1925,14 @@ mod tests {
 
     fn reference_fixed_point_aliases(
         root_decls: &[(&str, &str)],
-        tokens: &[PaletteToken],
-    ) -> Vec<PaletteToken> {
+        palette: &Palette,
+    ) -> Vec<(String, String, String)> {
         let mut aliases = Vec::new();
-        let mut known: std::collections::BTreeSet<&str> =
-            tokens.iter().map(|t| t.name.as_str()).collect();
+        let mut known: std::collections::BTreeSet<&str> = palette
+            .tokens
+            .iter()
+            .map(|&s| palette.slot_view(s).name)
+            .collect();
         loop {
             let before = known.len();
             for &(name, value) in root_decls {
@@ -1262,11 +1944,7 @@ mod tests {
                 {
                     known.insert(name);
                     let reference = format!("var(--gl-{target})");
-                    aliases.push(PaletteToken {
-                        name: name.to_owned(),
-                        light: reference.clone(),
-                        dark: reference,
-                    });
+                    aliases.push((name.to_owned(), reference.clone(), reference));
                 }
             }
             if before == known.len() {
@@ -1318,63 +1996,65 @@ mod tests {
         Ok(out)
     }
 
+    fn alias_chain_tuples(p: &Palette) -> Vec<(String, String, String)> {
+        p.aliases
+            .get(..p.aliases.len().saturating_sub(ALIASES.len()))
+            .expect("chain prefix")
+            .iter()
+            .map(|&s| {
+                let t = p.slot_view(s);
+                (t.name.to_owned(), t.light.to_owned(), t.dark.to_owned())
+            })
+            .collect()
+    }
+
     #[test]
     fn fold_aliases_matches_fixed_point_on_reverse_chains_cycles_and_missing_refs() {
-        let mut body = String::from(
-            "\
-    --canvas: light-dark(oklch(0.96 0.01 82), oklch(0.16 0.02 262));
-    --ink: light-dark(oklch(0.19 0.02 262), oklch(0.96 0.01 84));
-    --line-hair: light-dark(oklch(0.86 0.01 82), oklch(0.30 0.02 262));
-    --glacier: light-dark(oklch(0.43 0.19 264), oklch(0.72 0.13 258));
-    --on-glacier: light-dark(oklch(0.98 0.01 85), oklch(0.97 0.01 84));
-    --glow: 0 0 0 2px var(--glacier);
-",
-        );
+        let mut body = String::from(concat!(
+            "    --canvas: light-dark(oklch(0.96 0.01 82), oklch(0.16 0.02 262));\n",
+            "    --ink: light-dark(oklch(0.19 0.02 262), oklch(0.96 0.01 84));\n",
+            "    --line-hair: light-dark(oklch(0.86 0.01 82), oklch(0.30 0.02 262));\n",
+            "    --glacier: light-dark(oklch(0.43 0.19 264), oklch(0.72 0.13 258));\n",
+            "    --on-glacier: light-dark(oklch(0.98 0.01 85), oklch(0.97 0.01 84));\n",
+            "    --glow: 0 0 0 2px var(--glacier);\n",
+        ));
         // Reverse chain of 32 aliases (`--rev-00` -> `--rev-01` -> ... -> `--rev-31` -> `--canvas`).
         for idx in 0_usize..31 {
             let _ = writeln!(body, "    --rev-{idx:02}: var(--rev-{:02});", idx + 1);
         }
-        body.push_str("    --rev-31: var(--canvas);\n");
-        // Mixed forward + backward diamond chain to exercise within-pass propagation.
-        body.push_str(
-            "\
-    --mix-a: var(--mix-b);
-    --mix-b: var(--mix-c);
-    --mix-c: var(--ink);
-    --mix-d: var(--mix-a);
-    --mix-e: var(--mix-b);
-    --mix-f: var(--mix-c);
-    --mix-g: var(--mix-d);
-    --self-cycle: var(--self-cycle);
-    --cyc-a: var(--cyc-b);
-    --cyc-b: var(--cyc-a);
-    --into-cyc: var(--cyc-a);
-    --tri-1: var(--tri-2);
-    --tri-2: var(--tri-3);
-    --tri-3: var(--tri-1);
-    --missing-leaf: var(--does-not-exist);
-    --missing-chain: var(--missing-leaf);
-    --ref-special: var(--cta-bg);
-    --ref-shadow: var(--glow);
-    --cta-bg: var(--glacier);
-    --cta-fg: var(--on-glacier);
-",
-        );
+        body.push_str(concat!(
+            "    --rev-31: var(--canvas);\n",
+            "    --mix-a: var(--mix-b);\n",
+            "    --mix-b: var(--mix-c);\n",
+            "    --mix-c: var(--ink);\n",
+            "    --mix-d: var(--mix-a);\n",
+            "    --mix-e: var(--mix-b);\n",
+            "    --mix-f: var(--mix-c);\n",
+            "    --mix-g: var(--mix-d);\n",
+            "    --self-cycle: var(--self-cycle);\n",
+            "    --cyc-a: var(--cyc-b);\n",
+            "    --cyc-b: var(--cyc-a);\n",
+            "    --into-cyc: var(--cyc-a);\n",
+            "    --tri-1: var(--tri-2);\n",
+            "    --tri-2: var(--tri-3);\n",
+            "    --tri-3: var(--tri-1);\n",
+            "    --missing-leaf: var(--does-not-exist);\n",
+            "    --missing-chain: var(--missing-leaf);\n",
+            "    --ref-special: var(--cta-bg);\n",
+            "    --ref-shadow: var(--glow);\n",
+            "    --cta-bg: var(--glacier);\n",
+            "    --cta-fg: var(--on-glacier);\n",
+        ));
         let css = format!(
             "@layer tokens {{\n  :root {{\n{body}  }}\n  [data-scheme=\"dark\"] {{\n    --cta-fg: var(--canvas);\n  }}\n}}\n"
         );
 
         let palette = parse_palette(&css).expect("complex alias graph parses");
         let root_decls = declarations(&body).expect("root declarations parse");
-        let expected_chain = reference_fixed_point_aliases(&root_decls, &palette.tokens);
-        let actual_chain = palette
-            .aliases
-            .get(..palette.aliases.len().saturating_sub(ALIASES.len()))
-            .expect("chain prefix");
-
+        let expected_chain = reference_fixed_point_aliases(&root_decls, &palette);
         assert_eq!(
-            actual_chain,
-            expected_chain.as_slice(),
+            alias_chain_tuples(&palette),
+            expected_chain,
             "O(N) DFS pass-index folding must preserve exact fixed-point emission order"
         );
         for excluded in [
@@ -1401,7 +2081,7 @@ mod tests {
                 .iter()
                 .rev()
                 .take(2)
-                .map(|t| t.name.as_str())
+                .map(|&s| palette.slot_view(s).name)
                 .collect::<Vec<_>>(),
             ["cta-fg", "cta-bg"],
             "special ALIASES remain last in declared order"
@@ -1413,17 +2093,11 @@ mod tests {
         let clean = strip_comments(&real_source).expect("strip comments");
         let layer = layer_body(&clean, TOKEN_LAYER).expect("layer body");
         let rules = scan_layer_rules(layer).expect("scan layer rules");
-        let real_root = rules.root.expect("root block");
-        let real_decls = declarations(real_root).expect("real root decls");
+        let real_decls = declarations(rules.root.expect("root block")).expect("real root decls");
         let real_palette = parse_palette(&real_source).expect("real palette");
-        let real_expected = reference_fixed_point_aliases(&real_decls, &real_palette.tokens);
-        let real_actual = real_palette
-            .aliases
-            .get(..real_palette.aliases.len().saturating_sub(ALIASES.len()))
-            .expect("real chain aliases");
         assert_eq!(
-            real_actual,
-            real_expected.as_slice(),
+            alias_chain_tuples(&real_palette),
+            reference_fixed_point_aliases(&real_decls, &real_palette),
             "real tokens.css alias emission order matches fixed-point reference"
         );
     }
@@ -1463,5 +2137,92 @@ mod tests {
             reference_strip_comments(&real_source),
             "real tokens.css comment stripping must be byte-exact"
         );
+    }
+
+    #[test]
+    fn swar_scanners_match_reference_across_chunk_boundaries_and_utf8() {
+        fn reference_hex(text: &str) -> Vec<&str> {
+            let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            text.match_indices('#')
+                .filter_map(|(idx, _)| {
+                    let rest = text.get(idx.saturating_add(1)..)?;
+                    let digits = rest
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(rest.len());
+                    let ends_word = rest
+                        .get(digits..)
+                        .and_then(|tail| tail.chars().next())
+                        .is_none_or(|c| !is_ident(c));
+                    (matches!(digits, 3 | 4 | 6 | 8) && ends_word)
+                        .then(|| text.get(idx..idx.saturating_add(digits).saturating_add(1)))
+                        .flatten()
+                })
+                .collect()
+        }
+        fn reference_gl(text: &str) -> Vec<&str> {
+            const NEEDLE: &str = "var(--gl-";
+            text.match_indices(NEEDLE)
+                .filter_map(|(idx, _)| {
+                    let rest = text.get(idx.saturating_add(NEEDLE.len())..)?;
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                        .unwrap_or(rest.len());
+                    rest.get(..end).filter(|name| !name.is_empty())
+                })
+                .collect()
+        }
+
+        // Sweep offsets 0..=40 so hits straddle every 8/16/32-byte SWAR lane and remainder tail.
+        for pad in 0..=40 {
+            let prefix = " ".repeat(pad);
+            let sample = format!(
+                concat!(
+                    "{prefix}#fff #1234 #a1b2c3 #01234567 #deadbeef0 #12345 #abc— #defé ",
+                    "var(--gl-canvas) var(--gl-ink_2) var(--gl-*) var(--gl-é) var(--glacier) ",
+                    "/* comment {prefix} * / still */ \"quoted /* keep */ \\\" /* keep */\" 's \\' /* keep */'"
+                ),
+                prefix = prefix
+            );
+            assert_eq!(
+                hex_colours(&sample),
+                reference_hex(&sample),
+                "hex_colours parity at pad={pad}"
+            );
+            assert_eq!(
+                gl_token_refs(&sample),
+                reference_gl(&sample),
+                "gl_token_refs parity at pad={pad}"
+            );
+            assert_eq!(
+                strip_comments(&sample),
+                reference_strip_comments(&sample),
+                "strip_comments parity at pad={pad}"
+            );
+        }
+
+        // Verify splice_region ignores partial inline occurrences and handles duplicate starts
+        // even when no end marker follows.
+        let inline_noise = concat!(
+            "before /* hpm:glacier-tokens:start */ inline\n",
+            "/* hpm:glacier-tokens:start */\n",
+            "old\n",
+            "/* hpm:glacier-tokens:end */ trailing\n",
+            "/* hpm:glacier-tokens:end */\n",
+            "after\n"
+        );
+        assert_eq!(
+            splice_region(inline_noise, "new\n").expect("inline partial markers ignored"),
+            concat!(
+                "before /* hpm:glacier-tokens:start */ inline\n",
+                "/* hpm:glacier-tokens:start */\n",
+                "new\n",
+                "/* hpm:glacier-tokens:end */\n",
+                "after\n"
+            )
+        );
+        let dup_start_no_end =
+            "/* hpm:glacier-tokens:start */\nmid\n/* hpm:glacier-tokens:start */\n";
+        let err = splice_region(dup_start_no_end, "x\n").expect_err("duplicate start rejected");
+        assert!(err.contains("each appear once"), "{err}");
     }
 }

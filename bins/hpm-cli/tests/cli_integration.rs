@@ -1415,6 +1415,79 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
 }
 
 #[test]
+fn cli_analyze_machine_stdout_preserves_export_and_reports_broken_pipe() -> TestResult {
+    let rpc = FixedHeaderRpc::start()?;
+    let wallet = format!("{:#x}", Address::repeat_byte(0x11));
+    let from = rpc.header_timestamp.saturating_sub(240).to_string();
+    let to = rpc.header_timestamp.saturating_sub(200).to_string();
+
+    for format in ["json", "ndjson"] {
+        let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let args = [
+            "--format",
+            format,
+            "--data-dir",
+            "data",
+            "analyze",
+            "--address",
+            &wallet,
+            "--chain",
+            "base",
+            "--from",
+            &from,
+            "--to",
+            &to,
+            "--rpc-url",
+            &rpc.url,
+            "--reconcile-export",
+            "résumé.json",
+        ];
+        let out = run_hpm(&args, tmp.path())?;
+        assert_exit(&out, 0, format)?;
+        let report = parse_stdout_json(&out)?;
+        ensure!(
+            report.get("lot_ledger").is_some(),
+            "{format}: missing ledger"
+        );
+
+        // Reconstruct the exact final field from the artifact written before buffer reuse.
+        let bytes = fs::read(tmp.path().join("résumé.json")).map_err(|e| e.to_string())?;
+        let export: hpm_domain::HistoricalAnalyticsExport =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let suffix = if format == "json" {
+            let pretty = serde_json::to_string_pretty(&export).map_err(|e| e.to_string())?;
+            format!(",\n  \"analytics\": {}\n}}\n", pretty.replace('\n', "\n  "))
+        } else {
+            let compact = serde_json::to_string(&export).map_err(|e| e.to_string())?;
+            ensure_eq!(out.stdout.split(|b| *b == b'\n').count(), 2);
+            format!(",\"analytics\":{compact}}}\n")
+        };
+        ensure!(
+            out.stdout.ends_with(suffix.as_bytes()),
+            "{format}: wrong analytics bytes"
+        );
+
+        // Close the reader before spawning so even a small report fails deterministically.
+        let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        drop(reader);
+        let failed = Command::new(hpm_bin())
+            .current_dir(tmp.path())
+            .env("HPM_WORKSPACE_ROOT", workspace_root()?)
+            .args(args)
+            .stdout(writer)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert_exit(&failed, 7, "analyze broken stdout")?;
+        ensure!(
+            stderr_str(&failed).contains("I/O error (write stdout)"),
+            "{format}: {}",
+            stderr_str(&failed)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_analyze_rejects_specific_id_and_oversized_window_in_o1() -> TestResult {
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
 
@@ -1459,6 +1532,40 @@ fn cli_analyze_rejects_specific_id_and_oversized_window_in_o1() -> TestResult {
         "expected oversized 6-year window to fail closed in O(1)"
     );
 
+    Ok(())
+}
+
+#[test]
+fn cli_serve_busy_address_does_not_announce_or_open_stores() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let out = run_hpm(
+        &[
+            "--data-dir",
+            "state",
+            "--erpc-url",
+            "http://127.0.0.1:4000",
+            "serve",
+            "--bind",
+            &addr,
+        ],
+        tmp.path(),
+    )?;
+    assert_exit(&out, 7, "serve on occupied address")?;
+    ensure!(
+        stderr_str(&out).contains("serve hpm-api HTTP/SSE/WS listener"),
+        "unexpected startup error: {}",
+        stderr_str(&out)
+    );
+    ensure!(out.stdout.is_empty(), "server claimed to be listening");
+    ensure!(
+        !tmp.path().join("state").exists(),
+        "failed bind opened durable stores"
+    );
     Ok(())
 }
 

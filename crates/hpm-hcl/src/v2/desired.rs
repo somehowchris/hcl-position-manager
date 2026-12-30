@@ -201,40 +201,44 @@ fn load_provider_library(
 
     let mut loaded: Vec<(String, CompiledProvider)> = Vec::with_capacity(aliases.len());
     let mut next_file_id: u32 = 1;
+    // Only identical aliases of the same immutable mounted source can share
+    // a successful compilation. The first validates it. The last supplies
+    // the original FileId for every span retained by ProviderLibrary.
+    let mut repeats = BTreeMap::new();
+    let mut shared_aliases = BTreeMap::new();
+    if aliases.len() > 2 {
+        for (alias, decl) in &aliases {
+            if let Some((pin, _)) = decl.sha256
+                && options.get_module(&decl.source).is_some()
+            {
+                let version = decl.version.as_ref().map(|(version, _)| version.as_str());
+                repeats.insert((decl.source.as_str(), pin, version), (alias, false));
+            }
+        }
+    }
 
     for (alias, decl) in &aliases {
-        let Some((pinned_sha, sha_span)) = decl.sha256 else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2011,
-                    format!("`module \"{alias}\"` requires a `sha256` content pin"),
-                )
-                .with_span(decl.span),
-            );
+        let Some((source_text, pinned_sha)) =
+            verified_provider_source(alias, decl, options, diagnostics)
+        else {
             continue;
         };
-
-        let Some(source_text) = read_provider_source(decl, options, diagnostics) else {
-            continue;
-        };
-
-        let actual_sha = B256::from(<[u8; 32]>::from(Sha256::digest(source_text.as_bytes())));
-        if actual_sha != pinned_sha {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2011,
-                    format!(
-                        "module `{alias}` (`{}`) SHA-256 mismatch: expected {pinned_sha}, computed {actual_sha}",
-                        decl.source
-                    ),
-                )
-                .with_span(sha_span),
-            );
-            continue;
-        }
 
         let file_id = FileId(next_file_id);
         next_file_id = next_file_id.saturating_add(1);
+        let version = decl.version.as_ref().map(|(version, _)| version.as_str());
+        let repeat = repeats.get_mut(&(decl.source.as_str(), pinned_sha, version));
+        if let Some((last, true)) = repeat.as_deref()
+            && *last != alias
+        {
+            if !alias.is_empty() {
+                shared_aliases.insert(
+                    String::from(alias.as_str()),
+                    String::from(decl.source.as_str()),
+                );
+            }
+            continue;
+        }
         let Ok(mod_source) = SourceFile::new(file_id, decl.source.as_str(), source_text) else {
             diagnostics.push(
                 Diagnostic::new(
@@ -264,6 +268,9 @@ fn load_provider_library(
                     );
                     continue;
                 }
+                if let Some((_, compiled_once)) = repeat {
+                    *compiled_once = true;
+                }
                 loaded.push((String::from(alias.as_str()), compiled));
             }
             Err(env_err) => {
@@ -274,7 +281,44 @@ fn load_provider_library(
         }
     }
 
-    ProviderLibrary::from_modules(loaded)
+    ProviderLibrary::from_modules_with_aliases(loaded, shared_aliases)
+}
+
+fn verified_provider_source(
+    alias: &str,
+    decl: &ModuleAliasDecl,
+    options: &CompileOptions,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(String, B256)> {
+    let Some((pinned_sha, sha_span)) = decl.sha256 else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2011,
+                format!("`module \"{alias}\"` requires a `sha256` content pin"),
+            )
+            .with_span(decl.span),
+        );
+        return None;
+    };
+
+    let source_text = read_provider_source(decl, options, diagnostics)?;
+
+    let actual_sha = B256::from(<[u8; 32]>::from(Sha256::digest(source_text.as_bytes())));
+    if actual_sha != pinned_sha {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2011,
+                format!(
+                    "module `{alias}` (`{}`) SHA-256 mismatch: expected {pinned_sha}, computed {actual_sha}",
+                    decl.source
+                ),
+            )
+            .with_span(sha_span),
+        );
+        return None;
+    }
+
+    Some((source_text, pinned_sha))
 }
 
 fn read_provider_source(
@@ -1464,6 +1508,100 @@ fn compile_quantity_attr(
                     );
                     None
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn shared_provider_preserves_aliases_and_last_source_spans() {
+        let source = r#"
+protocol "sample" {
+    version = "2.0.0"
+    chains = ["base"]
+}
+resource "unit" {
+    identity = "derived"
+    chains = ["base"]
+    schema {
+        token = { type = "asset", role = "identity" }
+    }
+    observe {
+        present = true
+        state {}
+    }
+}
+"#;
+        let registry = ContractRegistry::from_in_memory(
+            r#"{"schema_version":"1.0.0","hash_algorithm":"sha256","codehash_algorithm":"keccak256","verification_policy":"rpc-only-codehash-plus-sourcify-abi","verified_blocks":{},"standards":[],"contracts":[]}"#,
+            &BTreeMap::new(),
+        ).expect("empty registry");
+        let path = "protocols/sample/provider.hcl";
+        let options = CompileOptions {
+            modules: BTreeMap::from([(String::from(path), String::from(source))]),
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            ..CompileOptions::default()
+        };
+        let pin = hex::encode(Sha256::digest(source));
+        let mut input = String::new();
+        for alias in ["a", "b", "c", "d"] {
+            write!(
+                input,
+                r#"module "{alias}" {{
+  source = "{path}"
+  sha256 = "sha256:{pin}"
+  version = "2.0.0"
+}}
+"#
+            )
+            .expect("write alias");
+        }
+        for (text, error) in [
+            (input.replacen("2.0.0", "3.0.0", 1), Some(DiagCode::E2106)),
+            (
+                input.replacen(&pin, &"00".repeat(32), 1),
+                Some(DiagCode::E2011),
+            ),
+            (input, None),
+        ] {
+            let file = SourceFile::new(FileId(0), "strategy.hcl", text).expect("source");
+            let mut parsed = parse_source(&file);
+            let library = load_provider_library(
+                &parsed.arena,
+                Some(&registry),
+                &options,
+                &mut parsed.diagnostics,
+            );
+            assert_eq!(
+                parsed
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .map(|diag| diag.code)
+                    .collect::<Vec<_>>(),
+                error.into_iter().collect::<Vec<_>>(),
+                "{:?}",
+                parsed.diagnostics
+            );
+            assert_eq!(library.module_hashes().len(), 1);
+            let expected_id = if error == Some(DiagCode::E2011) {
+                FileId(3)
+            } else {
+                FileId(4)
+            };
+            for alias in ["b", "c", "d"] {
+                let observation = library
+                    .resource_by_alias(alias, "unit")
+                    .expect("resource")
+                    .observation(Chain::Base)
+                    .expect("base");
+                assert_eq!(observation.present.span.file_id, expected_id);
             }
         }
     }

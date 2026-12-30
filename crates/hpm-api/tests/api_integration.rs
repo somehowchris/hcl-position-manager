@@ -10,12 +10,12 @@
     reason = "integration tests assert loudly on HTTP/SSE/WS contracts and JSON payload invariants"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use hpm_api::dto::{
 use hpm_api::{
     ApiConfig, ApiState, PROBLEM_JSON_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, ProblemDetailsDto,
     RpcOverridePolicy, SESSION_HEADER, SessionAuthMode, TRACEPARENT_HEADER, build_router,
-    default_base_usdc, empty_portfolio_snapshot, spawn_ephemeral_server,
+    default_base_usdc, empty_portfolio_snapshot, serve_with_shutdown, spawn_ephemeral_server,
 };
 use hpm_bridge::{BridgeProtocol, CreateSagaRequest, CrossChainSagaStore};
 use hpm_domain::{
@@ -38,8 +38,10 @@ use hpm_domain::{
     MandateMode, MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
+use hpm_indexer::IndexerStore;
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
 use http::HeaderValue;
 use tempfile::TempDir;
@@ -1555,158 +1557,654 @@ async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation(
     assert_eq!(parsed_recon["schema_version"].as_str(), Some("1.0.0"));
 }
 
-/// Mock archive node that holds every reply until `open` is set and counts chain-head reads, one
-/// per started analysis.
-fn spawn_gated_archive_mock(
-    listener: TcpListener,
-    open: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    head_reads: Arc<std::sync::atomic::AtomicUsize>,
-) -> thread::JoinHandle<()> {
-    listener.set_nonblocking(true).unwrap();
-    thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
-            if !open.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(2));
-                continue;
-            }
+/// Mock archive node behind a caching gateway for `POST /v1/analyze`: blocks up to `head`, two
+/// every 24 s with the same timestamp, so that an even block `n` is at `ANALYZE_GENESIS + 12 n`.
+struct AnalyzeNode {
+    port: u16,
+    ctl: Arc<AnalyzeNodeCtl>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+struct AnalyzeNodeCtl {
+    stop: AtomicBool,
+    /// Requests are held until this is set.
+    open: AtomicBool,
+    /// Every request gets a JSON-RPC error.
+    broken: AtomicBool,
+    head: AtomicU64,
+    /// What happens to the chain right after this block was read past the cache.
+    on_read: OnceLock<(u64, ChainEvent)>,
+    /// First block of another branch, if the chain was reorganised.
+    fork_at: AtomicU64,
+    /// The same as seen by reads that allow the gateway's cache.
+    cached_fork_at: AtomicU64,
+    requests: AtomicUsize,
+    /// Reads of the chain head: one per started analysis.
+    analyses: AtomicUsize,
+    /// Held requests whose client closed the connection.
+    hangups: AtomicUsize,
+}
+
+const ANALYZE_GENESIS: u64 = 1_795_000_000;
+
+type ChainEvent = fn(&AnalyzeNodeCtl);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatewayCache {
+    Allowed,
+    Skipped,
+}
+
+impl AnalyzeNode {
+    fn start() -> Self {
+        let node = Self::start_held();
+        node.ctl.open.store(true, Ordering::SeqCst);
+        node
+    }
+
+    /// Starts a node that holds every request until `ctl.open` is set.
+    fn start_held() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctl = Arc::new(AnalyzeNodeCtl {
+            stop: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            head: AtomicU64::new(200),
+            on_read: OnceLock::new(),
+            fork_at: AtomicU64::new(u64::MAX),
+            cached_fork_at: AtomicU64::new(u64::MAX),
+            requests: AtomicUsize::new(0),
+            analyses: AtomicUsize::new(0),
+            hangups: AtomicUsize::new(0),
+        });
+        let server_ctl = Arc::clone(&ctl);
+        let server = Some(thread::spawn(move || server_ctl.serve(&listener)));
+        Self { port, ctl, server }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn analyses(&self) -> usize {
+        self.ctl.analyses.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> usize {
+        self.ctl.requests.load(Ordering::SeqCst)
+    }
+
+    /// API state whose own eRPC is this node.
+    fn api_state(&self, config: ApiConfig) -> (ApiState, TempDir) {
+        let root = workspace_root();
+        let dir = TempDir::new().unwrap();
+        let erpc_config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, self.url().parse().unwrap())]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .unwrap();
+        let runtime = HpmRuntime::new(
+            RuntimeConfig::strict_defaults(default_base_usdc()).unwrap(),
+            Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).unwrap()),
+        )
+        .with_erpc(Arc::new(ErpcClient::new(erpc_config).unwrap()))
+        .with_indexer_store(Arc::new(IndexerStore::open(dir.path()).unwrap()));
+        let protocols = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+        (ApiState::new(config, runtime, protocols), dir)
+    }
+}
+
+impl Drop for AnalyzeNode {
+    fn drop(&mut self) {
+        self.ctl.stop.store(true, Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+impl AnalyzeNodeCtl {
+    /// Replaces all blocks from `number` on.
+    fn reorg_from(&self, number: u64) {
+        self.fork_at.store(number, Ordering::SeqCst);
+        self.cached_fork_at.store(number, Ordering::SeqCst);
+    }
+
+    fn serve(&self, listener: &TcpListener) {
+        while !self.stop.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
                 thread::sleep(Duration::from_millis(2));
                 continue;
             };
             let _ = stream.set_nonblocking(false);
-            let mut buf = [0u8; 16_384];
-            let Ok(n) = stream.read(&mut buf) else {
+            let Some((head, body)) = read_http_request(&mut stream) else {
                 continue;
             };
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let req: serde_json::Value =
-                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}"))
-                    .unwrap_or(serde_json::Value::Null);
-            let result = match req["method"].as_str().unwrap_or("") {
-                "eth_getBlockByNumber" => {
-                    let param = req["params"][0].as_str().unwrap_or("latest");
-                    let number = if matches!(param, "latest" | "finalized") {
-                        let _ =
-                            head_reads.fetch_add(usize::from(param == "latest"), Ordering::SeqCst);
-                        200
-                    } else {
-                        u64::from_str_radix(param.trim_start_matches("0x"), 16).unwrap()
-                    };
-                    let tag = u8::try_from(number % 250).unwrap().saturating_add(1);
-                    let zero = B256::ZERO;
-                    serde_json::json!({
-                        "number": format!("{number:#x}"),
-                        "hash": B256::repeat_byte(tag),
-                        "parentHash": B256::repeat_byte(tag.saturating_sub(1)),
-                        "nonce": "0x0000000000000000",
-                        "sha3Uncles": zero,
-                        "logsBloom": format!("0x{}", "00".repeat(256)),
-                        "transactionsRoot": zero,
-                        "stateRoot": zero,
-                        "receiptsRoot": zero,
-                        "miner": Address::ZERO,
-                        "mixHash": zero,
-                        "difficulty": "0x0",
-                        "extraData": "0x",
-                        "gasLimit": "0x1c9c380",
-                        "gasUsed": "0x5208",
-                        "timestamp": format!("{:#x}", 1_795_000_000 + number * 12),
-                        "baseFeePerGas": "0x3b9aca00",
-                        "transactions": [],
-                        "uncles": []
-                    })
-                }
-                "eth_getLogs" => serde_json::json!([]),
-                "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
-                "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
-                _ => serde_json::Value::Null,
+            let _ = self.requests.fetch_add(1, Ordering::SeqCst);
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let skips = "x-erpc-skip-cache-read: true";
+            let cache = if head.to_ascii_lowercase().contains(skips) {
+                GatewayCache::Skipped
+            } else {
+                GatewayCache::Allowed
             };
-            let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
-                .to_string();
+            let answer = req.as_array().map_or_else(
+                || self.answer(&req, cache),
+                |calls| calls.iter().map(|call| self.answer(call, cache)).collect(),
+            );
+            if !self.held_until_open(&mut stream) {
+                continue;
+            }
+            let body = answer.to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
+    }
+
+    fn answer(&self, call: &serde_json::Value, cache: GatewayCache) -> serde_json::Value {
+        if self.broken.load(Ordering::SeqCst) {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32_000, "message": "node is broken"}
+            });
+        }
+        let result = match call["method"].as_str().unwrap_or("") {
+            "eth_getBlockByNumber" => self.block(call["params"][0].as_str().unwrap(), cache),
+            "eth_getLogs" => serde_json::json!([]),
+            "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+            "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
+            _ => serde_json::Value::Null,
+        };
+        serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+    }
+
+    /// Returns `false` if the client went away first.
+    fn held_until_open(&self, stream: &mut std::net::TcpStream) -> bool {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        while !self.open.load(Ordering::SeqCst) {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            if matches!(stream.read(&mut [0u8; 1]), Ok(0)) {
+                let _ = self.hangups.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn block(&self, tag: &str, cache: GatewayCache) -> serde_json::Value {
+        let head = self.head.load(Ordering::SeqCst);
+        let (is_new_run, fork_at) = match cache {
+            GatewayCache::Allowed => (tag == "latest", &self.cached_fork_at),
+            GatewayCache::Skipped => (false, &self.fork_at),
+        };
+        let fork_at = fork_at.load(Ordering::SeqCst);
+        let _ = self
+            .analyses
+            .fetch_add(usize::from(is_new_run), Ordering::SeqCst);
+        let number = if tag == "latest" {
+            head
+        } else if tag == "finalized" {
+            0
+        } else {
+            u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
+        };
+        if let Some(&(read, then)) = self.on_read.get()
+            && read == number
+            && cache == GatewayCache::Skipped
+        {
+            then(self);
+        }
+        if number > head {
+            return serde_json::Value::Null;
+        }
+        let hash = |number| analyze_block_hash(number, u64::from(number >= fork_at));
+        let zero = B256::ZERO;
+        serde_json::json!({
+            "number": format!("{number:#x}"),
+            "hash": hash(number),
+            "parentHash": hash(number.saturating_sub(1)),
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": zero,
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": zero,
+            "stateRoot": zero,
+            "receiptsRoot": zero,
+            "miner": Address::ZERO,
+            "mixHash": zero,
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": format!("{:#x}", ANALYZE_GENESIS + number.div_ceil(2) * 24),
+            "baseFeePerGas": "0x3b9aca00",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+}
+
+/// `branch` is 0 for the original chain and 1 for the one that replaced it.
+fn analyze_block_hash(number: u64, branch: u64) -> B256 {
+    B256::from(U256::from(number * 2 + branch + 1))
+}
+
+/// Analysis of blocks 100 to 120 of an [`AnalyzeNode`].
+fn analyze_window() -> serde_json::Value {
+    serde_json::json!({
+        "address": SYNTH_WALLET.to_checksum(None),
+        "chain": "base",
+        "from_unix_secs": ANALYZE_GENESIS + 100 * 12,
+        "to_unix_secs": ANALYZE_GENESIS + 120 * 12,
+        "interval": "interval:120"
     })
+}
+
+/// Repeats `window` as `session` until the answer is not a timeout.
+async fn analyze_until_done(
+    app: &axum::Router,
+    session: &str,
+    window: &serde_json::Value,
+) -> (StatusCode, Vec<u8>) {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries < 60, "the analysis never finished");
+        let request = authed_post_with_session("/v1/analyze", session, window.clone());
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        if status == StatusCode::OK {
+            let content_type = response.headers().get(header::CONTENT_TYPE).unwrap();
+            assert_eq!(content_type, "application/json", "a finished analysis");
+        }
+        if status != StatusCode::GATEWAY_TIMEOUT {
+            return (status, read_body_bytes(response).await);
+        }
+    }
+}
+
+/// Polls until `done`, well within the 30 s after which an RPC call gives up by itself.
+async fn eventually(what: &str, done: impl Fn() -> bool + Send + Sync) {
+    let polled = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let polled = tokio::time::timeout(Duration::from_secs(15), polled).await;
+    assert!(polled.is_ok(), "still waiting: {what}");
 }
 
 #[tokio::test]
 async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_only() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let open = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mock = spawn_gated_archive_mock(
-        listener,
-        Arc::clone(&open),
-        Arc::clone(&stop),
-        Arc::clone(&head_reads),
-    );
+    for with_rpc_url in [false, true] {
+        let node = AnalyzeNode::start_held();
+        let (state, _dir) = node.api_state(ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            request_timeout_secs: 2,
+            ..test_api_config()
+        });
+        let app = build_router(state);
+        let mut window = analyze_window();
+        if with_rpc_url {
+            window["rpc_url"] = serde_json::json!(node.url());
+        }
+
+        let first = authed_post("/v1/analyze", window.clone());
+        let timed_out = app.clone().oneshot(first).await.unwrap();
+        assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(timed_out).await).unwrap();
+        assert_eq!(problem.detail, "request exceeded configured timeout of 2s");
+
+        node.ctl.open.store(true, Ordering::SeqCst);
+        let (status, body) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), body);
+        assert_eq!(node.analyses(), 1, "one run served both");
+
+        // Confirming the finished result costs one block read.
+        let before = node.requests();
+        let repeated = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(repeated, (StatusCode::OK, body.clone()));
+        assert_eq!((node.analyses(), node.requests()), (1, before + 1));
+
+        // The same request from another session runs again, and builds the same bytes.
+        let (_, other) = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+        assert_eq!(other, body);
+        assert_eq!(node.analyses(), 2);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_after_a_reorg_or_a_lower_head_runs_again() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let window = analyze_window();
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    let last_block_is = |body: &[u8], branch| {
+        let decoded: AnalyzeResponse = serde_json::from_slice(body).unwrap();
+        let hash = format!("{:#x}", analyze_block_hash(120, branch));
+        decoded.reconciliation_csv.contains(&hash)
+    };
+    let (status, first) = ask().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(last_block_is(&first, 0));
+
+    // A reorg after the window changes nothing.
+    node.ctl.reorg_from(121);
+    assert_eq!(ask().await, (StatusCode::OK, first));
+    assert_eq!(node.analyses(), 1);
+
+    // One inside the window does.
+    node.ctl.reorg_from(119);
+    let (status, reorged) = ask().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(last_block_is(&reorged, 1) && !last_block_is(&reorged, 0));
+    assert_eq!(node.analyses(), 2);
+    assert_eq!(ask().await, (StatusCode::OK, reorged));
+    assert_eq!(node.analyses(), 2, "the new result is served again");
+
+    // With the head back inside the window, a new analysis is refused. So is the old result.
+    node.ctl.head.store(118, Ordering::SeqCst);
+    assert_eq!(ask().await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn analyze_retry_is_not_fooled_by_a_replaced_block_in_the_gateway_cache() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let window = analyze_window();
+    let (status, first) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(status, StatusCode::OK);
+    // Only reads that skip the cache see the new branch. A new run may fail in this state, but the
+    // old result must not come back.
+    node.ctl.fork_at.store(119, Ordering::SeqCst);
+    let (_, retried) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_ne!(retried, first);
+    assert_eq!(node.analyses(), 2);
+}
+
+#[tokio::test]
+async fn analyze_result_from_a_request_rpc_url_is_checked_against_that_node() {
+    let node = AnalyzeNode::start();
+    // This server has no RPC of its own.
     let app = build_router(build_test_state(ApiConfig {
         rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
-        request_timeout_secs: 1,
         ..test_api_config()
     }));
-    let ask = |session: &str| {
-        app.clone().oneshot(authed_post_with_session(
-            "/v1/analyze",
-            session,
-            serde_json::json!({
-                "address": SYNTH_WALLET.to_checksum(None),
-                "chain": "base",
-                "from_unix_secs": 1_795_000_000u64 + 100 * 12,
-                "to_unix_secs": 1_795_000_000u64 + 120 * 12,
-                "interval": "interval:120",
-                "rpc_url": format!("http://127.0.0.1:{port}")
-            }),
-        ))
+    let mut window = analyze_window();
+    window["rpc_url"] = serde_json::json!(node.url());
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    let first = ask().await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(ask().await, first);
+    assert_eq!(node.analyses(), 1);
+    node.ctl.reorg_from(119);
+    let reorged = ask().await;
+    assert_eq!(reorged.0, StatusCode::OK);
+    assert_ne!(reorged.1, first.1);
+    assert_eq!(node.analyses(), 2);
+}
+
+#[test]
+fn openapi_tells_analyze_callers_how_to_resume_after_a_timeout() {
+    let spec: serde_json::Value = serde_json::from_str(&hpm_api::build_openapi_json()).unwrap();
+    let timeout = &spec["paths"]["/v1/analyze"]["post"]["responses"]["504"];
+    let description = timeout["description"].as_str().unwrap_or_default();
+    for part in [
+        "request_timeout_secs",
+        "RPC node did not answer in time",
+        "1 hour",
+        "identical request",
+        "X-HPM-Session",
+    ] {
+        assert!(description.contains(part), "missing {part}: {timeout}");
+    }
+    assert!(timeout["content"][PROBLEM_JSON_CONTENT_TYPE].is_object());
+}
+
+#[tokio::test]
+async fn analyze_result_survives_a_node_failure_during_its_check() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let window = analyze_window();
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    let (status, first) = ask().await;
+    assert_eq!(status, StatusCode::OK);
+    node.ctl.broken.store(true, Ordering::SeqCst);
+    let (status, _) = ask().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    node.ctl.broken.store(false, Ordering::SeqCst);
+    assert_eq!(ask().await, (StatusCode::OK, first));
+    assert_eq!(node.analyses(), 1);
+}
+
+#[tokio::test]
+async fn analyze_result_is_served_again_for_a_window_ending_at_its_block_bound() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
+    // Block 120 has the same timestamp, but lies after the bound.
+    window["search_high_block"] = serde_json::json!(119);
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    let first = ask().await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(ask().await, first);
+    assert_eq!(node.analyses(), 1);
+    node.ctl.reorg_from(110);
+    assert_ne!(ask().await, first);
+}
+
+#[tokio::test]
+async fn analyze_retry_is_refused_like_a_new_run_once_the_head_is_below_its_block_bound() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
+    window["search_high_block"] = serde_json::json!(200);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let again = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!((again, node.analyses()), (first, 1));
+    // The window ends at block 120: the new head is far behind it, or that block itself.
+    for head in [150, 120] {
+        node.ctl.head.store(200, Ordering::SeqCst);
+        let result = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(result.0, StatusCode::OK);
+        node.ctl.head.store(head, Ordering::SeqCst);
+        let retry = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+        assert_eq!(new_run.0, StatusCode::BAD_REQUEST);
+        assert_eq!(retry.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_is_refused_like_a_new_run_once_the_window_ends_after_the_head() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    // Between blocks 120 and 121, so that the result ends at block 120.
+    window["to_unix_secs"] = serde_json::json!(ANALYZE_GENESIS + 121 * 12);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    node.ctl.head.store(120, Ordering::SeqCst);
+    for session in [TEST_SESSION_TOKEN, TEST_SESSION_TOKEN_B] {
+        let refused = analyze_until_done(&app, session, &window).await;
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_notices_a_reorg_between_the_reads_of_its_check() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let mut window = analyze_window();
+    window["search_low_block"] = serde_json::json!(90);
+    window["search_high_block"] = serde_json::json!(200);
+    let first = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let reorg = |ctl: &AnalyzeNodeCtl| ctl.reorg_from(110);
+    node.ctl.on_read.set((200, reorg)).unwrap();
+    let retry = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+    assert_ne!(first, new_run);
+    assert_eq!(retry, new_run);
+}
+
+#[tokio::test]
+async fn analyze_retry_gets_the_first_runs_result_while_the_window_ends_at_the_head() {
+    for joins_the_run in [false, true] {
+        let node = AnalyzeNode::start_held();
+        node.ctl.head.store(120, Ordering::SeqCst);
+        let (state, _dir) = node.api_state(ApiConfig {
+            request_timeout_secs: 2,
+            ..test_api_config()
+        });
+        let app = build_router(state);
+        let window = analyze_window();
+        let first = authed_post("/v1/analyze", window.clone());
+        let timed_out = app.clone().oneshot(first).await.unwrap();
+        assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let run = async {
+            // Long enough for the retry to be waiting already.
+            let head_start = if joins_the_run { 200 } else { 0 };
+            tokio::time::sleep(Duration::from_millis(head_start)).await;
+            node.ctl.open.store(true, Ordering::SeqCst);
+        };
+        let retry = async {
+            let head_start = if joins_the_run { 0 } else { 1_000 };
+            tokio::time::sleep(Duration::from_millis(head_start)).await;
+            analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await
+        };
+        let ((), retried) = tokio::join!(run, retry);
+        assert_eq!(retried.0, StatusCode::OK);
+        assert_eq!(node.analyses(), 1, "joins the run: {joins_the_run}");
+        let again = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!((&again, node.analyses()), (&retried, 1));
+
+        // Another block in place of the head is not the block the result ends at.
+        node.ctl.reorg_from(120);
+        let reorged = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        assert_eq!(reorged.0, StatusCode::OK);
+        assert_ne!(reorged, retried);
+        assert_eq!(node.analyses(), 2);
+    }
+}
+
+#[tokio::test]
+async fn analyze_retry_includes_a_block_mined_during_its_check() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(test_api_config());
+    let app = build_router(state);
+    let window = analyze_window();
+    let ask = || analyze_until_done(&app, TEST_SESSION_TOKEN, &window);
+    // Blocks 119 and 120 have the same timestamp, which is the end of the window.
+    node.ctl.head.store(119, Ordering::SeqCst);
+    let first = ask().await;
+    assert_eq!(first.0, StatusCode::OK);
+    let mine = |ctl: &AnalyzeNodeCtl| ctl.head.store(120, Ordering::SeqCst);
+    node.ctl.on_read.set((120, mine)).unwrap();
+    let retried = ask().await;
+    assert_eq!(node.ctl.head.load(Ordering::SeqCst), 120);
+    let new_run = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
+    assert_eq!(retried, new_run);
+    assert_ne!(retried, first);
+}
+
+#[tokio::test]
+async fn analyze_requests_without_credentials_never_share_a_run() {
+    let node = AnalyzeNode::start();
+    let (state, _dir) = node.api_state(ApiConfig {
+        session_auth_mode: SessionAuthMode::ExplicitLoopbackOptOut,
+        ..test_api_config()
+    });
+    let app = build_router(state);
+    let ask = || {
+        let mut request = authed_post("/v1/analyze", analyze_window());
+        let _ = request.headers_mut().remove(SESSION_HEADER);
+        app.clone().oneshot(request)
     };
+    let (first, second) = tokio::join!(ask(), ask());
+    assert_eq!(first.unwrap().status(), StatusCode::OK);
+    assert_eq!(second.unwrap().status(), StatusCode::OK);
+    assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(node.analyses(), 3);
+}
 
-    let timed_out = ask(TEST_SESSION_TOKEN).await.unwrap();
-    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
-    let problem: ProblemDetailsDto =
-        serde_json::from_slice(&read_body_bytes(timed_out).await).unwrap();
-    assert_eq!(problem.detail, "request exceeded configured timeout of 1s");
+fn send_analyze(
+    addr: std::net::SocketAddr,
+) -> impl Future<Output = reqwest::Result<reqwest::Response>> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/v1/analyze"))
+        .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+        .json(&analyze_window())
+        .send()
+}
 
-    open.store(true, Ordering::SeqCst);
-    let mut retried = ask(TEST_SESSION_TOKEN).await.unwrap();
-    for _ in 0..20 {
-        if retried.status() == StatusCode::OK {
-            break;
-        }
-        retried = ask(TEST_SESSION_TOKEN).await.unwrap();
+/// Starts an analysis over a real connection and drops that connection without an answer.
+async fn analyze_and_disconnect(addr: std::net::SocketAddr, node: &AnalyzeNode) {
+    tokio::select! {
+        answer = send_analyze(addr) => panic!("the node must not have answered: {answer:?}"),
+        () = eventually("the analysis to start", || node.requests() > 0) => {}
     }
+}
+
+#[tokio::test]
+async fn analyze_survives_a_dropped_connection_and_the_end_of_another_server() {
+    let node = AnalyzeNode::start_held();
+    let (state, _dir) = node.api_state(ApiConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..test_api_config()
+    });
+    let (addr, _stop) = spawn_ephemeral_server(state.share()).await.unwrap();
+    analyze_and_disconnect(addr, &node).await;
+    // Another server on the same state starts and ends completely.
+    serve_with_shutdown(state, std::future::ready(()))
+        .await
+        .unwrap();
+    node.ctl.open.store(true, Ordering::SeqCst);
+    let retried = send_analyze(addr).await.unwrap();
     assert_eq!(retried.status(), StatusCode::OK);
-    assert_eq!(
-        retried.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/json"
-    );
-    let body = read_body_bytes(retried).await;
-    let decoded: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(serde_json::to_vec(&decoded).unwrap(), body);
-    assert_eq!(head_reads.load(Ordering::SeqCst), 1, "one run served both");
+    let _: AnalyzeResponse = serde_json::from_slice(&retried.bytes().await.unwrap()).unwrap();
+    assert_eq!(node.analyses(), 1, "the retry took over the first run");
+}
 
-    let repeated = ask(TEST_SESSION_TOKEN).await.unwrap();
-    assert_eq!(read_body_bytes(repeated).await, body);
-    assert_eq!(head_reads.load(Ordering::SeqCst), 1);
-
-    // The same request from another session runs again, and builds the same bytes.
-    let mut other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
-    for _ in 0..20 {
-        if other.status() == StatusCode::OK {
-            break;
-        }
-        other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
-    }
-    assert_eq!(read_body_bytes(other).await, body);
-    assert_eq!(head_reads.load(Ordering::SeqCst), 2);
-
-    stop.store(true, Ordering::SeqCst);
-    mock.join().unwrap();
+#[tokio::test]
+async fn analyze_job_stops_with_its_server() {
+    let node = AnalyzeNode::start_held();
+    let (state, _dir) = node.api_state(test_api_config());
+    let (addr, stop) = spawn_ephemeral_server(state).await.unwrap();
+    analyze_and_disconnect(addr, &node).await;
+    assert_eq!(node.ctl.hangups.load(Ordering::SeqCst), 0);
+    stop.send(()).unwrap();
+    eventually("the job to drop its RPC call", || {
+        node.ctl.hangups.load(Ordering::SeqCst) == 1
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2144,9 +2642,51 @@ async fn live_loopback_websocket_replay_preserves_session_gaps_and_resync_order(
     let _ = shutdown.send(());
 }
 
+async fn assert_ws_going_away(stream: &mut TcpStream) {
+    let mut frame = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut frame))
+        .await
+        .expect("shutdown should close the connection without waiting for a reply")
+        .unwrap();
+    assert!(frame.len() >= 4, "missing WebSocket close status");
+    assert_eq!(frame[0], 0x88, "expected a final close frame");
+    assert_eq!(usize::from(frame[1]) + 2, frame.len(), "expected one frame");
+    assert_eq!(
+        u16::from_be_bytes([frame[2], frame[3]]),
+        1001,
+        "expected Going Away"
+    );
+}
+
 #[tokio::test]
-async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
+async fn websocket_shutdown_is_local_to_one_listener_even_with_shared_state() {
     let state = build_test_state(test_api_config());
+    let (first, stop_first) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let (second, stop_second) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let mut leaving = connect_ws(first, 0).await;
+    let mut peer = connect_ws(second, 0).await;
+    let metrics = || state.metrics().render_prometheus();
+
+    stop_first.send(()).unwrap();
+    assert_ws_going_away(&mut leaving).await;
+    assert!(metrics().contains("hpm_ws_active_clients 1\n"));
+
+    state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    assert_eq!(read_ws_json(&mut peer).await["envelope"]["seq"], 1);
+    write_masked_ws_text_frame(&mut peer, r#"{"op":"ping"}"#).await;
+    assert_eq!(read_ws_json(&mut peer).await["type"], "pong");
+    drop(stop_second);
+    assert_ws_going_away(&mut peer).await;
+    assert!(metrics().contains("hpm_ws_active_clients 0\n"));
+}
+
+async fn start_stalled_ws_replay(
+    state: &ApiState,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    TcpStream,
+) {
     // Exceed the socket write buffer many times, then stop consuming mid-replay.
     for _ in 0..64 {
         state.publish_event(
@@ -2159,7 +2699,35 @@ async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
     let (addr, shutdown) = spawn_ephemeral_server(state.share()).await.unwrap();
     let mut slow = connect_ws(addr, 64).await;
     write_masked_ws_text_frame(&mut slow, r#"{"op":"replay","since_seq":0}"#).await;
-    assert_eq!(read_ws_json(&mut slow).await["envelope"]["seq"], 1);
+    assert_eq!(
+        read_ws_json(&mut slow).await["envelope"]["seq"],
+        1,
+        "wait for replay to start before stalling the reader"
+    );
+    (addr, shutdown, slow)
+}
+
+#[tokio::test]
+async fn websocket_shutdown_releases_state_during_a_stalled_replay() {
+    let state = build_test_state(test_api_config());
+    let snapshot = Arc::downgrade(&state.portfolio());
+    let (_, shutdown, slow) = start_stalled_ws_replay(&state).await;
+    drop(state);
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while snapshot.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown should release state before the peer reads or disconnects");
+    drop(slow);
+}
+
+#[tokio::test]
+async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
+    let state = build_test_state(test_api_config());
+    let (addr, shutdown, mut slow) = start_stalled_ws_replay(&state).await;
 
     let mut peer = connect_ws(addr, 64).await;
     write_masked_ws_text_frame(&mut peer, r#"{"op":"ping"}"#).await;
@@ -3918,6 +4486,11 @@ where
 }
 
 fn read_http_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    read_http_request(stream).map(|(_, body)| body)
+}
+
+/// Returns the request line with all headers, and the body.
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -3930,7 +4503,7 @@ fn read_http_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
             break pos + 4;
         }
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let content_len: usize = head
         .lines()
         .find_map(|line| {
@@ -3947,7 +4520,7 @@ fn read_http_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    Some(buf[header_end..].to_vec())
+    Some((head, buf[header_end..].to_vec()))
 }
 
 const TEST_WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313ce56711610062578063313ce5671461018757806370a08231146101ad57806395d89b41146101d8578063a9059cbb14610207578063d0e30db014610226578063dd62ed3e1461022e575f80fd5b806306fdde03146100b0578063095ea7b3146100fe57806318160ddd1461012d57806323b872dd146101495780632e1a7d4d14610168575f80fd5b366100ac576100aa610264565b005b5f80fd5b3480156100bb575f80fd5b506100e86040518060400160405280600d81526020016c2bb930b83832b21022ba3432b960991b81525081565b6040516100f5919061075b565b60405180910390f35b348015610109575f80fd5b5061011d6101183660046107c2565b6102f5565b60405190151581526020016100f5565b348015610138575f80fd5b50475b6040519081526020016100f5565b348015610154575f80fd5b5061011d6101633660046107ea565b610361565b348015610173575f80fd5b506100aa610182366004610823565b6105c2565b348015610192575f80fd5b5061019b601281565b60405160ff90911681526020016100f5565b3480156101b8575f80fd5b5061013b6101c736600461083a565b5f6020819052908152604090205481565b3480156101e3575f80fd5b506100e8604051806040016040528060048152602001630ae8aa8960e31b81525081565b348015610212575f80fd5b5061011d6102213660046107c2565b610748565b6100aa610264565b348015610239575f80fd5b5061013b610248366004610853565b600160209081525f928352604080842090915290825290205481565b335f9081526020819052604081208054349290610282908490610898565b909155505060405134815233907fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c9060200160405180910390a260405134815233905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a3565b335f8181526001602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b9259061034f9086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152602081905260408120548211156103cd5760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064015b60405180910390fd5b6001600160a01b038416331480159061040957506001600160a01b0384165f9081526001602090815260408083203384529091529020545f1914155b15610511576001600160a01b0384165f9081526001602090815260408083203384529091529020548211156104805760405162461bcd60e51b815260206004820152601c60248201527f574554483a20696e73756666696369656e7420616c6c6f77616e63650000000060448201526064016103c4565b6001600160a01b0384165f908152600160209081526040808320338452909152812080548492906104b29084906108ab565b90915550506001600160a01b0384165f81815260016020908152604080832033808552908352928190205490519081529192917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925910160405180910390a35b6001600160a01b0384165f90815260208190526040812080548492906105389084906108ab565b90915550506001600160a01b0383165f9081526020819052604081208054849290610564908490610898565b92505081905550826001600160a01b0316846001600160a01b03167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040516105b091815260200190565b60405180910390a35060019392505050565b335f908152602081905260409020548111156106205760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064016103c4565b335f908152602081905260408120805483929061063e9084906108ab565b909155505060405181815233907f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b659060200160405180910390a26040518181525f9033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a36040515f90339083908381818185875af1925050503d805f81146106ee576040519150601f19603f3d011682016040523d82523d5f602084013e6106f3565b606091505b50509050806107445760405162461bcd60e51b815260206004820152601960248201527f574554483a20455448207472616e73666572206661696c65640000000000000060448201526064016103c4565b5050565b5f610754338484610361565b9392505050565b5f602080835283518060208501525f5b818110156107875785810183015185820160400152820161076b565b505f604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b03811681146107bd575f80fd5b919050565b5f80604083850312156107d3575f80fd5b6107dc836107a7565b946020939093013593505050565b5f805f606084860312156107fc575f80fd5b610805846107a7565b9250610813602085016107a7565b9150604084013590509250925092565b5f60208284031215610833575f80fd5b5035919050565b5f6020828403121561084a575f80fd5b610754826107a7565b5f8060408385031215610864575f80fd5b61086d836107a7565b915061087b602084016107a7565b90509250929050565b634e487b7160e01b5f52601160045260245ffd5b8082018082111561035b5761035b610884565b8181038181111561035b5761035b61088456fea2646970667358221220b50f36e54788d1d88fa2bb143e3a19dfadc406c4a893f51dcc33c63530cc701c64736f6c63430008180033";
@@ -5061,6 +5634,47 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
     );
 }
 
+#[tokio::test]
+async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let read = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap()
+        }
+    };
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    snapshot
+        .positions
+        .push(make_test_position("first", "base", "weth", "100", "90"));
+    state.set_portfolio(snapshot.clone());
+    let first = read("/v1/positions").await;
+    assert_eq!(first.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    let other = read("/v1/positions").await;
+    assert_eq!(first.as_ptr(), other.as_ptr());
+    let filtered = read("/v1/positions?protocol=other").await;
+    let subset: PortfolioSnapshotDto = serde_json::from_slice(&filtered).unwrap();
+    assert_eq!(subset.positions.len(), 0);
+    snapshot.positions[0].label = String::from("next");
+    state.set_portfolio_with_claim_graph(
+        snapshot.clone(),
+        hpm_accounting::ClaimGraph::new(default_base_usdc()),
+    );
+    let next = read("/v1/positions").await;
+    assert_eq!(next.as_ref(), serde_json::to_vec(&snapshot).unwrap());
+    assert_ne!(next, first);
+    assert_eq!(first, other);
+}
+
 fn make_test_position(
     id: &str,
     chain: &str,
@@ -5113,6 +5727,77 @@ fn make_test_position(
         risk_flags: Vec::new(),
         children: Vec::new(),
     }
+}
+
+// Preserve the original Bytes owner so subsequent requests overlap a live response.
+async fn positions_body(app: &axum::Router, query: &str, trace: &str) -> bytes::Bytes {
+    let id = trace.repeat(32);
+    let req = Request::builder()
+        .uri(format!("/v1/positions{query}"))
+        .header(TRACEPARENT_HEADER, format!("00-{id}-00f067aa0ba902b7-01"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "GET /v1/positions{query}");
+    assert_eq!(
+        resp.headers()["x-trace-id"],
+        id,
+        "each request keeps its trace"
+    );
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "application/json",
+        "expected JSON for {query}"
+    );
+    axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn filtered_positions_share_only_matching_live_bodies() {
+    let state = build_test_state(test_api_config());
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 100);
+    snapshot.positions = vec![
+        make_test_position("base-aave", "base", "aave_v3", "500", "490"),
+        make_test_position("base-weth", "base", "weth", "700", "690"),
+        make_test_position("eth-aave", "mainnet", "aave_v3", "1000", "990"),
+    ];
+    state.set_portfolio(snapshot.clone());
+    let app = build_router(state.share());
+    let decode = |body: &[u8]| serde_json::from_slice::<PortfolioSnapshotDto>(body).unwrap();
+    let original = positions_body(&app, "?chain=base&protocol=aave_v3", "1").await;
+    let same = positions_body(&app, "?protocol=aave_v3&chain=8453", "2").await;
+    assert_eq!(original.as_ptr(), same.as_ptr());
+    assert_eq!(decode(&original).positions, snapshot.positions[..1]);
+    assert_eq!(
+        positions_body(&app, "", "3").await,
+        serde_json::to_vec(&snapshot).unwrap()
+    );
+
+    // Change one input at a time with the preceding body still live.
+    let mainnet = positions_body(&app, "?chain=mainnet&protocol=aave_v3", "4").await;
+    assert_eq!(decode(&mainnet).positions, snapshot.positions[2..]);
+    let missing = positions_body(&app, "?chain=mainnet&protocol=weth", "5").await;
+    assert_eq!(decode(&missing).positions, []);
+    let weth = positions_body(&app, "?protocol=weth", "6").await;
+    assert_eq!(decode(&weth).positions, snapshot.positions[1..2]);
+
+    let invalid = Request::builder()
+        .uri("/v1/positions?chain=bogus&protocol=weth")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(invalid).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An equal observation timestamp does not imply the same snapshot.
+    snapshot.positions.clear();
+    state.set_portfolio(snapshot);
+    let next = positions_body(&app, "?protocol=weth", "7").await;
+    assert_eq!(decode(&next).positions, []);
+    assert_eq!(decode(&weth).positions.len(), 1);
 }
 
 #[tokio::test]
@@ -5195,20 +5880,9 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
     });
     state.set_portfolio(multi_dto.clone());
 
-    let resp_b = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_b.status(), StatusCode::OK);
-    let snap_b: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_b).await).unwrap();
+    // Keep the serialized body live across a graph-only replacement of the same DTO.
+    let body_b = positions_body(&app, "?chain=base", "b").await;
+    let snap_b: PortfolioSnapshotDto = serde_json::from_slice(&body_b).unwrap();
     assert_eq!(snap_b.positions.len(), 2);
     assert!(
         snap_b.claim_graph.is_none(),
@@ -5313,7 +5987,7 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
         ),
         debt_repayment_mode: hpm_accounting::DebtRepaymentMode::DeductFromGrossNav,
     });
-    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    state.set_portfolio_with_claim_graph(multi_dto.clone(), graph.clone());
 
     let resp_c = app
         .clone()
@@ -5354,25 +6028,32 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
 
     // (d) Protocol + chain filter (`?chain=base&protocol=aerodrome_v2`): deducts 0 Base Aero debt
     // while excluding Base Aave debt (400) and Mainnet Aave debt (300).
-    let resp_d = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/v1/positions?chain=base&protocol=aerodrome_v2")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_d.status(), StatusCode::OK);
-    let snap_d: PortfolioSnapshotDto =
-        serde_json::from_slice(&read_body_bytes(resp_d).await).unwrap();
+    let aero = "?chain=base&protocol=aerodrome_v2";
+    let body_d = positions_body(&app, aero, "d").await;
+    let snap_d: PortfolioSnapshotDto = serde_json::from_slice(&body_d).unwrap();
     assert_eq!(snap_d.positions.len(), 1);
     let cg_d = snap_d.claim_graph.as_ref().unwrap();
     assert_eq!(cg_d.gross_mark_base, "500");
     assert_eq!(cg_d.total_liabilities_base, "0");
     assert_eq!(cg_d.net_mark_base, "500");
     assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+
+    // The same DTO with an invalid graph must fail closed while the valid reply is live.
+    graph
+        .add_attribution(hpm_accounting::ClaimAttribution {
+            root: graph.claims()[1].root,
+            position_id: hpm_domain::PositionId::new("base-aero").unwrap(),
+            branch_tag: String::from("primary"),
+            quantity: U256::from(501u64),
+            branch_mode: hpm_kernel::CustodyNodeMode::Held,
+        })
+        .unwrap();
+    state.set_portfolio_with_claim_graph(multi_dto, graph);
+    let invalid = positions_body(&app, aero, "e").await;
+    let scoped: PortfolioSnapshotDto = serde_json::from_slice(&invalid).unwrap();
+    assert!(scoped.claim_graph.is_none());
+    assert!(scoped.total_dual_valuation.onchain_mark_base.is_none());
+    assert_eq!(scoped.total_dual_valuation.status, "incomplete");
 }
 
 #[tokio::test]
@@ -6118,6 +6799,72 @@ async fn post_diff_pre_indexed_portfolio_matches_explicit_observed_positions_byt
 }
 
 #[tokio::test]
+async fn multi_frame_diff_keeps_its_snapshot_after_portfolio_replacement() {
+    use futures_util::TryStreamExt as _;
+
+    let state = build_test_state(test_api_config());
+    let strategy = valid_4layer_strategy_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let post = |body| app.clone().oneshot(authed_post("/v1/diff", body));
+    let empty = || empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_789_800_000);
+
+    // Exercise both a leading destroy row and two ranges split by a desired position.
+    let (no_positions, _) = strategy.split_once("position \"eth_root\"").unwrap();
+    for source in [no_positions, strategy.as_str()] {
+        let mut snapshot = empty();
+        let position = |id: &str| make_test_position(id, "base", "é\n\"pool", "123", "120");
+        snapshot.positions.push(position("eth_root"));
+        for i in 0..192 {
+            snapshot.positions.push(position(&format!("a{i}")));
+            snapshot.positions.push(position(&format!("z{i}")));
+        }
+        let observed: Vec<_> = snapshot
+            .positions
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "position_id": p.position_id, "chain": p.chain, "protocol": p.protocol,
+                    "receipt_asset": p.receipt_asset, "receipt_amount_raw": p.receipt_quantity_raw,
+                })
+            })
+            .collect();
+        state.set_portfolio(snapshot);
+        let held = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(held.headers()[header::CONTENT_TYPE], "application/json");
+
+        // The next request must see the replacement before we poll the first body.
+        state.set_portfolio(empty());
+        let fresh = post(serde_json::json!({"source": source})).await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        let refreshed: DiffResponse =
+            serde_json::from_slice(&read_body_bytes(fresh).await).unwrap();
+        assert_eq!(refreshed.to_destroy, 0);
+
+        let explicit = post(serde_json::json!({"source": source, "observed_positions": observed}))
+            .await
+            .unwrap();
+        assert_eq!(explicit.status(), StatusCode::OK);
+        let expected = read_body_bytes(explicit).await;
+        assert_eq!(
+            held.headers()[header::CONTENT_LENGTH],
+            HeaderValue::from(expected.len())
+        );
+        let frames: Vec<_> = held
+            .into_body()
+            .into_data_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(frames.len() > 1, "large diff should share the indexed rows");
+        assert!(
+            frames.concat() == expected,
+            "held diff changed after replacement"
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_protocols_serves_byte_exact_pre_serialized_catalog() {
     let state = build_test_state(test_api_config());
     let expected_bytes = serde_json::to_vec(state.protocol_catalog()).unwrap();
@@ -6173,7 +6920,7 @@ async fn live_loopback_sse_stalled_clients_never_block_fast_readers_and_keepaliv
     }
 
     // 2. Open 5 fast readers expecting initial heartbeat + 40 live events (exceeding 16-slot ring).
-    let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ready = Arc::new(AtomicUsize::new(0));
     let mut fast_handles = Vec::with_capacity(5);
     for _ in 0..5 {
         let ready_c = Arc::clone(&ready);

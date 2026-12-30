@@ -13,16 +13,113 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use hpm_desktop_theme::{DesktopTheme, GlacierPalette};
+use hpm_desktop_theme::{
+    ContrastPreference, CvdPreference, DesktopTheme, GlacierAppearance, GlacierPalette,
+    ThemeConfig, TransparencyPreference,
+};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineDash, Path, Stroke, Text};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::color::{font_mono, font_sans, font_sans_medium, to_iced};
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+const fn mix_u64(state: u64, word: u64) -> u64 {
+    (state.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn mix_u32_pair(state: u64, lo: u32, hi: u32) -> u64 {
+    mix_u64(state, u64::from(lo) | (u64::from(hi) << 32))
+}
+
+#[inline]
+fn mix_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        state = mix_u64(state, u64::from_le_bytes(*chunk));
+    }
+    if !tail.is_empty() {
+        let mut rem = 0u64;
+        for (idx, &byte) in tail.iter().enumerate() {
+            let shift = u32::try_from(idx.saturating_mul(8)).unwrap_or(0);
+            rem |= u64::from(byte) << shift;
+        }
+        state = mix_u64(state, rem);
+    }
+    mix_u64(state, u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+#[inline]
+const fn theme_config_bits(cfg: ThemeConfig) -> u64 {
+    let b0: u64 = match cfg.appearance {
+        GlacierAppearance::Dark => 1,
+        _ => 0,
+    };
+    let b1: u64 = match cfg.contrast {
+        ContrastPreference::More => 2,
+        _ => 0,
+    };
+    let b2: u64 = match cfg.cvd {
+        CvdPreference::Plus => 4,
+        _ => 0,
+    };
+    let b3: u64 = match cfg.transparency {
+        TransparencyPreference::Reduce => 8,
+        _ => 0,
+    };
+    b0 | b1 | b2 | b3
+}
+
+#[inline]
+fn push_u32_dec(out: &mut String, mut val: u32) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    loop {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(u8::try_from(val % 10).unwrap_or(0));
+        }
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Some(slice) = buf.get(pos..)
+        && let Ok(s) = core::str::from_utf8(slice)
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn format_u32_string(val: u32) -> String {
+    let mut out = String::with_capacity(10);
+    push_u32_dec(&mut out, val);
+    out
+}
+
+#[inline]
+fn format_u32_bps(val: u32) -> String {
+    let mut out = String::with_capacity(14);
+    push_u32_dec(&mut out, val);
+    out.push_str(" bps");
+    out
+}
+
+#[inline]
+fn format_outlier_caption(label: &str, gap_bps: u32) -> String {
+    let mut out = String::with_capacity(label.len().saturating_add(18));
+    out.push_str(label);
+    out.push_str(" · ");
+    push_u32_dec(&mut out, gap_bps);
+    out.push_str(" bps");
+    out
+}
 
 #[derive(Default)]
 struct CachedCanvasState {
@@ -61,21 +158,13 @@ struct StrataMicrobarColors {
 
 impl StrataMicrobarColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.line_hair.argb_u32,
-            p.ember_wash.argb_u32,
-            p.ember_mark.argb_u32,
-            p.ember_ink.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.canvas.argb_u32,
-            p.lilac_ink.argb_u32,
-            p.ink.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0x9e37_79b9_7f4a_7c15, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.line_hair.argb_u32, p.ember_wash.argb_u32);
+        h = mix_u32_pair(h, p.ember_mark.argb_u32, p.ember_ink.argb_u32);
+        h = mix_u32_pair(h, p.lagoon_mark.argb_u32, p.canvas.argb_u32);
+        h = mix_u32_pair(h, p.lilac_ink.argb_u32, p.ink.argb_u32);
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             line_hair: to_iced(p.line_hair),
             ember_wash: to_iced(p.ember_wash),
             ember_mark: to_iced(p.ember_mark),
@@ -103,21 +192,13 @@ struct EquityCurveColors {
 
 impl EquityCurveColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.canvas.argb_u32,
-            p.well.argb_u32,
-            p.line_hair.argb_u32,
-            p.ink_2.argb_u32,
-            p.ink_3.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.signal_core.argb_u32,
-            p.signal_ink.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0x517c_c1b7_2722_0a95, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.canvas.argb_u32, p.well.argb_u32);
+        h = mix_u32_pair(h, p.line_hair.argb_u32, p.ink_2.argb_u32);
+        h = mix_u32_pair(h, p.ink_3.argb_u32, p.lagoon_mark.argb_u32);
+        h = mix_u32_pair(h, p.signal_core.argb_u32, p.signal_ink.argb_u32);
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             canvas: to_iced(p.canvas),
             well: to_iced(p.well),
             line_hair: to_iced(p.line_hair),
@@ -142,18 +223,12 @@ struct ExitGapStripColors {
 
 impl ExitGapStripColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.well.argb_u32,
-            p.line_hair.argb_u32,
-            p.ink_3.argb_u32,
-            p.ember_mark.argb_u32,
-            p.slate_mark.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0x2545_f491_4f6c_dd1d, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.well.argb_u32, p.line_hair.argb_u32);
+        h = mix_u32_pair(h, p.ink_3.argb_u32, p.ember_mark.argb_u32);
+        h = mix_u64(h, u64::from(p.slate_mark.argb_u32));
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             well: to_iced(p.well),
             line_hair: to_iced(p.line_hair),
             ink_3: to_iced(p.ink_3),
@@ -181,24 +256,15 @@ struct PearlChainColors {
 
 impl PearlChainColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.surface.argb_u32,
-            p.ink.argb_u32,
-            p.ink_2.argb_u32,
-            p.line_hair.argb_u32,
-            p.line_control.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.lagoon_ink.argb_u32,
-            p.signal_core.argb_u32,
-            p.signal_ink.argb_u32,
-            p.saffron_mark.argb_u32,
-            p.saffron_ink.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0x94d0_49bb_1331_11eb, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.surface.argb_u32, p.ink.argb_u32);
+        h = mix_u32_pair(h, p.ink_2.argb_u32, p.line_hair.argb_u32);
+        h = mix_u32_pair(h, p.line_control.argb_u32, p.lagoon_mark.argb_u32);
+        h = mix_u32_pair(h, p.lagoon_ink.argb_u32, p.signal_core.argb_u32);
+        h = mix_u32_pair(h, p.signal_ink.argb_u32, p.saffron_mark.argb_u32);
+        h = mix_u64(h, u64::from(p.saffron_ink.argb_u32));
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             surface: to_iced(p.surface),
             ink: to_iced(p.ink),
             ink_2: to_iced(p.ink_2),
@@ -229,21 +295,13 @@ struct GapMapColors {
 
 impl GapMapColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.canvas.argb_u32,
-            p.line_hair.argb_u32,
-            p.ink.argb_u32,
-            p.ink_3.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.saffron_ink.argb_u32,
-            p.garnet_mark.argb_u32,
-            p.signal_ink.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0xbf58_476d_1ce4_e5b9, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.canvas.argb_u32, p.line_hair.argb_u32);
+        h = mix_u32_pair(h, p.ink.argb_u32, p.ink_3.argb_u32);
+        h = mix_u32_pair(h, p.lagoon_mark.argb_u32, p.saffron_ink.argb_u32);
+        h = mix_u32_pair(h, p.garnet_mark.argb_u32, p.signal_ink.argb_u32);
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             canvas: to_iced(p.canvas),
             line_hair: to_iced(p.line_hair),
             ink: to_iced(p.ink),
@@ -420,14 +478,18 @@ struct StrataMicrobarProgram {
 }
 
 impl StrataMicrobarProgram {
+    #[inline]
     fn cache_key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.data.cost_bps.hash(&mut hasher);
-        self.data.earned_bps.hash(&mut hasher);
-        self.data.incentive_bps.hash(&mut hasher);
-        self.shared_scale_bps.hash(&mut hasher);
-        self.colors.palette_key.hash(&mut hasher);
-        hasher.finish()
+        let mut h = mix_u32_pair(
+            self.colors.palette_key,
+            self.data.cost_bps,
+            self.data.earned_bps,
+        );
+        let scale_word = self
+            .shared_scale_bps
+            .map_or(0u64, |s| (1u64 << 32) | u64::from(s));
+        h = mix_u64(h, u64::from(self.data.incentive_bps));
+        mix_u64(h, scale_word)
     }
 }
 
@@ -580,38 +642,80 @@ pub struct SharedHistorySeries {
     equity_data_hash: u64,
     gaps_data_hash: u64,
     max_gap_bps: u32,
+    has_any_gap: bool,
+    has_any_gap_bps: bool,
+    pinned_inline: [usize; 4],
+    pinned_inline_len: u8,
+    pinned_overflow: Vec<usize>,
 }
 
 impl SharedHistorySeries {
     /// Construct a pre-hashed [`SharedHistorySeries`] from normalized [`HistoryChartPoint`]s.
     #[must_use]
     pub fn from_points(points: Vec<HistoryChartPoint>) -> Self {
-        let mut eq_h = DefaultHasher::new();
-        points.len().hash(&mut eq_h);
-        let mut gap_h = DefaultHasher::new();
-        points.len().hash(&mut gap_h);
+        let len_u64 = u64::try_from(points.len()).unwrap_or(u64::MAX);
+        let mut eq_h = mix_u64(0x9e37_79b9_7f4a_7c15, len_u64);
+        let mut gap_h = mix_u64(0xbf58_476d_1ce4_e5b9, len_u64);
         let mut max_gap = 0u32;
-        for pt in &points {
-            pt.mark_scaled.hash(&mut eq_h);
-            pt.realizable_scaled.hash(&mut eq_h);
-            pt.pinned.hash(&mut eq_h);
-            pt.gap_bps.hash(&mut gap_h);
-            if let Some(g) = pt.gap_bps {
-                max_gap = max_gap.max(g);
+        let mut has_any_gap = false;
+        let mut has_any_gap_bps = false;
+        let mut pinned_inline = [0usize; 4];
+        let mut pinned_inline_len = 0u8;
+        let mut pinned_overflow = Vec::new();
+        for (idx, pt) in points.iter().enumerate() {
+            let mark_word = pt.mark_scaled.map_or(0u64, |v| (1u64 << 32) | u64::from(v));
+            let real_word = pt
+                .realizable_scaled
+                .map_or(0u64, |v| (1u64 << 32) | u64::from(v));
+            eq_h = mix_u64(eq_h, mark_word | (u64::from(pt.pinned) << 33));
+            eq_h = mix_u64(eq_h, real_word);
+            if pt.realizable_scaled.is_none() || pt.mark_scaled.is_none() {
+                has_any_gap = true;
             }
+            if pt.pinned {
+                let slot = usize::from(pinned_inline_len);
+                if let Some(dst) = pinned_inline.get_mut(slot) {
+                    *dst = idx;
+                    pinned_inline_len = pinned_inline_len.saturating_add(1);
+                } else {
+                    pinned_overflow.push(idx);
+                }
+            }
+            let gap_word = pt.gap_bps.map_or(0u64, |g| {
+                has_any_gap_bps = true;
+                max_gap = max_gap.max(g);
+                (1u64 << 32) | u64::from(g)
+            });
+            gap_h = mix_u64(gap_h, gap_word);
         }
         if let Some(first) = points.first() {
-            first.label.hash(&mut eq_h);
+            eq_h = mix_bytes(eq_h, first.label.as_bytes());
         }
         if let Some(last) = points.last() {
-            last.label.hash(&mut eq_h);
+            eq_h = mix_bytes(eq_h, last.label.as_bytes());
         }
         Self {
             points,
-            equity_data_hash: eq_h.finish(),
-            gaps_data_hash: gap_h.finish(),
+            equity_data_hash: eq_h,
+            gaps_data_hash: gap_h,
             max_gap_bps: max_gap.max(50),
+            has_any_gap,
+            has_any_gap_bps,
+            pinned_inline,
+            pinned_inline_len,
+            pinned_overflow,
         }
+    }
+
+    #[inline]
+    fn pinned_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let inline_len = usize::from(self.pinned_inline_len).min(self.pinned_inline.len());
+        self.pinned_inline
+            .get(..inline_len)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .chain(self.pinned_overflow.iter().copied())
     }
 
     /// Borrow the underlying normalized [`HistoryChartPoint`] slice.
@@ -704,16 +808,15 @@ struct EquityCurveProgram {
 }
 
 impl EquityCurveProgram {
+    #[inline]
     fn cache_key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.series.equity_data_hash.hash(&mut hasher);
+        let mut h = mix_u64(self.colors.palette_key, self.series.equity_data_hash);
         if let Some(y) = &self.y_axis {
-            y.max_label.hash(&mut hasher);
-            y.mid_label.hash(&mut hasher);
-            y.min_label.hash(&mut hasher);
+            h = mix_bytes(h, y.max_label.as_bytes());
+            h = mix_bytes(h, y.mid_label.as_bytes());
+            h = mix_bytes(h, y.min_label.as_bytes());
         }
-        self.colors.palette_key.hash(&mut hasher);
-        hasher.finish()
+        h
     }
 }
 
@@ -832,66 +935,82 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
                 (n - 1).div_ceil(max_labels.saturating_sub(1).max(1)).max(1)
             };
             let last_x = x_for(n - 1);
-            let mut last_gap_label_x = f32::NEG_INFINITY;
-
-            // Batch gap highlight bands into 1 Path
-            let mut gap_label_xs: Vec<f32> = Vec::new();
-            let gap_bands = Path::new(|b| {
-                for (i, pt) in points.iter().enumerate() {
-                    if pt.realizable_scaled.is_none() || pt.mark_scaled.is_none() {
-                        let x = x_for(i);
-                        b.rectangle(Point::new(x - 6.0, pad_t), Size::new(12.0, plot_h));
-                        if x - last_gap_label_x >= 32.0 {
-                            gap_label_xs.push(x);
-                            last_gap_label_x = x;
+            // Batch gap highlight bands into 1 Path (skipped in O(1) when series is gap-free)
+            if self.series.has_any_gap {
+                let mut last_gap_label_x = f32::NEG_INFINITY;
+                let mut gap_label_xs: Vec<f32> = Vec::new();
+                let gap_bands = Path::new(|b| {
+                    for (i, pt) in points.iter().enumerate() {
+                        if pt.realizable_scaled.is_none() || pt.mark_scaled.is_none() {
+                            let x = x_for(i);
+                            b.rectangle(Point::new(x - 6.0, pad_t), Size::new(12.0, plot_h));
+                            if x - last_gap_label_x >= 32.0 {
+                                gap_label_xs.push(x);
+                                last_gap_label_x = x;
+                            }
                         }
                     }
-                }
-            });
-            if !gap_label_xs.is_empty() {
-                frame.fill(&gap_bands, c.well.scale_alpha(0.85));
-                for x in gap_label_xs {
-                    frame.fill_text(Text {
-                        content: "gap".to_owned(),
-                        position: Point::new(x - 10.0, pad_t + 4.0),
-                        color: c.ink_3,
-                        size: 11.0.into(),
-                        font: font_mono(),
-                        ..Text::default()
-                    });
+                });
+                if !gap_label_xs.is_empty() {
+                    frame.fill(&gap_bands, c.well.scale_alpha(0.85));
+                    for x in gap_label_xs {
+                        frame.fill_text(Text {
+                            content: "gap".to_owned(),
+                            position: Point::new(x - 10.0, pad_t + 4.0),
+                            color: c.ink_3,
+                            size: 11.0.into(),
+                            font: font_mono(),
+                            ..Text::default()
+                        });
+                    }
                 }
             }
 
-            for (i, pt) in points.iter().enumerate() {
-                let x = x_for(i);
-                if pt.pinned {
+            // Draw pinned checkpoint vertical rules/dots directly from precomputed indices (O(pinned)).
+            for i in self.series.pinned_indices() {
+                if let Some(pt) = points.get(i) {
+                    let x = x_for(i);
                     frame.stroke(
                         &Path::line(Point::new(x, pad_t), Point::new(x, pad_t + plot_h)),
                         Stroke::default().with_color(c.signal_ink).with_width(1.5),
                     );
                     if let Some(val) = pt.realizable_scaled {
-                        frame.fill(&Path::circle(Point::new(x, y_for(val)), 4.5), c.signal_core);
+                        let dot = Path::circle(Point::new(x, y_for(val)), 4.5);
+                        frame.fill(&dot, c.signal_core);
                         frame.stroke(
-                            &Path::circle(Point::new(x, y_for(val)), 4.5),
+                            &dot,
                             Stroke::default().with_color(c.signal_ink).with_width(1.5),
                         );
                     }
                 }
-                let draw_tick = if n <= 10 {
-                    i == 0 || i == n - 1 || i % 2 == 0
-                } else {
-                    i == 0 || i == n - 1 || (i % label_step == 0 && (last_x - x) >= 56.0)
-                };
-                if draw_tick {
-                    frame.fill_text(Text {
-                        content: pt.label.clone(),
-                        position: Point::new((x - 18.0).max(4.0), h - 18.0),
-                        color: c.ink_3,
-                        size: 11.0.into(),
-                        font: font_mono(),
-                        ..Text::default()
-                    });
+            }
+
+            // Draw only the <= 10 visible X-axis ticks directly (O(1) instead of O(N)).
+            let mut idx = 0usize;
+            while idx < n {
+                if let Some(pt) = points.get(idx) {
+                    let x = x_for(idx);
+                    let emit = if n <= 10 {
+                        true
+                    } else {
+                        idx == 0 || idx == n - 1 || (last_x - x) >= 56.0
+                    };
+                    if emit {
+                        frame.fill_text(Text {
+                            content: pt.label.clone(),
+                            position: Point::new((x - 18.0).max(4.0), h - 18.0),
+                            color: c.ink_3,
+                            size: 11.0.into(),
+                            font: font_mono(),
+                            ..Text::default()
+                        });
+                    }
                 }
+                if idx == n - 1 {
+                    break;
+                }
+                let next = idx.saturating_add(label_step);
+                idx = if next >= n { n - 1 } else { next };
             }
         })]
     }
@@ -903,11 +1022,9 @@ struct ExitGapStripProgram {
 }
 
 impl ExitGapStripProgram {
+    #[inline]
     fn cache_key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.series.gaps_data_hash.hash(&mut hasher);
-        self.colors.palette_key.hash(&mut hasher);
-        hasher.finish()
+        mix_u64(self.colors.palette_key, self.series.gaps_data_hash)
     }
 }
 
@@ -935,7 +1052,7 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             let plot_h = (h - 22.0).max(10.0);
 
             frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.well);
-            let max_bps = if points.iter().any(|pt| pt.gap_bps.is_some()) {
+            let max_bps = if self.series.has_any_gap_bps {
                 self.series.max_gap_bps
             } else {
                 100
@@ -943,64 +1060,77 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             let n = points.len().max(1);
             let ember_c = c.ember_mark;
             let slate_c = c.slate_mark;
+            let max_bps_u64 = u64::from(max_bps);
 
-            let bin_w = 3.0_f32;
-            let bin_count = f32_to_usize_floor(plot_w / bin_w).max(1);
-            if n > bin_count {
-                // Aggregate dense series into 3px bins (max gap per bin) with fast non-AA fill_rectangle!
-                let mut bin_max_bps: Vec<Option<u32>> = vec![None; bin_count];
-                for (i, pt) in points.iter().enumerate() {
-                    if let Some(bps) = pt.gap_bps {
-                        let cx = history_x_for(i, n, pad_l, plot_w);
-                        let bin = f32_to_usize_floor((cx - pad_l) / bin_w)
-                            .min(bin_count.saturating_sub(1));
-                        if let Some(slot) = bin_max_bps.get_mut(bin) {
-                            *slot = Some(slot.map_or(bps, |prev| prev.max(bps)));
+            if self.series.has_any_gap_bps {
+                let bin_w = 3.0_f32;
+                let bin_count = f32_to_usize_floor(plot_w / bin_w).max(1);
+                if n > bin_count {
+                    // Aggregate dense series into 3px bins (max gap per bin) with compact sentinel storage.
+                    const EMPTY_BIN: u32 = u32::MAX;
+                    let mut bin_max_bps: Vec<u32> = vec![EMPTY_BIN; bin_count];
+                    let inv_bin_w = 1.0_f32 / bin_w;
+                    let max_bin = bin_count.saturating_sub(1);
+                    for (i, pt) in points.iter().enumerate() {
+                        if let Some(bps) = pt.gap_bps {
+                            let cx = history_x_for(i, n, pad_l, plot_w);
+                            let bin = f32_to_usize_floor((cx - pad_l) * inv_bin_w).min(max_bin);
+                            if let Some(slot) = bin_max_bps.get_mut(bin) {
+                                let clamped = bps.min(EMPTY_BIN.saturating_sub(1));
+                                *slot = if *slot == EMPTY_BIN {
+                                    clamped
+                                } else {
+                                    (*slot).max(clamped)
+                                };
+                            }
                         }
                     }
-                }
-                for (bin, maybe_bps) in bin_max_bps.into_iter().enumerate() {
-                    if let Some(bps) = maybe_bps {
-                        let permille = u64::from(bps).saturating_mul(1_000) / u64::from(max_bps);
-                        let frac = f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000))
-                            / 1_000.0;
-                        let bh = (plot_h * frac).max(2.0);
-                        let x = pad_l + f32::from(u16::try_from(bin).unwrap_or(u16::MAX)) * bin_w;
-                        let y = 10.0 + (plot_h - bh);
-                        frame.fill_rectangle(
-                            Point::new(x, y),
-                            Size::new(2.2, bh),
-                            if bps >= 100 { ember_c } else { slate_c },
-                        );
+                    for (bin, bps) in bin_max_bps.into_iter().enumerate() {
+                        if bps != EMPTY_BIN {
+                            let permille = u64::from(bps).saturating_mul(1_000) / max_bps_u64;
+                            let frac =
+                                f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000))
+                                    / 1_000.0;
+                            let bh = (plot_h * frac).max(2.0);
+                            let x =
+                                pad_l + f32::from(u16::try_from(bin).unwrap_or(u16::MAX)) * bin_w;
+                            let y = 10.0 + (plot_h - bh);
+                            frame.fill_rectangle(
+                                Point::new(x, y),
+                                Size::new(2.2, bh),
+                                if bps >= 100 { ember_c } else { slate_c },
+                            );
+                        }
                     }
-                }
-            } else {
-                let step_w = if n > 1 {
-                    plot_w / f32::from(u16::try_from(n - 1).unwrap_or(1))
                 } else {
-                    plot_w
-                };
-                let bar_w = (step_w * 0.28).clamp(6.0, 22.0);
-                for (i, pt) in points.iter().enumerate() {
-                    if let Some(bps) = pt.gap_bps {
-                        let permille = u64::from(bps).saturating_mul(1_000) / u64::from(max_bps);
-                        let frac = f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000))
-                            / 1_000.0;
-                        let bh = (plot_h * frac).max(2.0);
-                        let cx = history_x_for(i, n, pad_l, plot_w);
-                        let x =
-                            (cx - bar_w * 0.5).clamp(pad_l, (pad_l + plot_w - bar_w).max(pad_l));
-                        let y = 10.0 + (plot_h - bh);
-                        frame.fill_rectangle(
-                            Point::new(x, y),
-                            Size::new(bar_w, bh),
-                            if bps >= 100 { ember_c } else { slate_c },
-                        );
+                    let step_w = if n > 1 {
+                        plot_w / f32::from(u16::try_from(n - 1).unwrap_or(1))
+                    } else {
+                        plot_w
+                    };
+                    let bar_w = (step_w * 0.28).clamp(6.0, 22.0);
+                    let max_x = (pad_l + plot_w - bar_w).max(pad_l);
+                    for (i, pt) in points.iter().enumerate() {
+                        if let Some(bps) = pt.gap_bps {
+                            let permille = u64::from(bps).saturating_mul(1_000) / max_bps_u64;
+                            let frac =
+                                f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000))
+                                    / 1_000.0;
+                            let bh = (plot_h * frac).max(2.0);
+                            let cx = history_x_for(i, n, pad_l, plot_w);
+                            let x = (cx - bar_w * 0.5).clamp(pad_l, max_x);
+                            let y = 10.0 + (plot_h - bh);
+                            frame.fill_rectangle(
+                                Point::new(x, y),
+                                Size::new(bar_w, bh),
+                                if bps >= 100 { ember_c } else { slate_c },
+                            );
+                        }
                     }
                 }
             }
 
-            let max_bps_txt = format!("{max_bps} bps");
+            let max_bps_txt = format_u32_bps(max_bps);
             let max_bps_w = f32::from(u16::try_from(max_bps_txt.len().min(12)).unwrap_or(8)) * 6.3;
             frame.fill_text(Text {
                 content: "gap".to_owned(),
@@ -1153,15 +1283,16 @@ struct PearlChainProgram {
 
 impl PearlChainProgram {
     fn cache_key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.stages.len().hash(&mut hasher);
+        let mut h = mix_u64(
+            self.colors.palette_key,
+            u64::try_from(self.stages.len()).unwrap_or(u64::MAX),
+        );
         for st in &self.stages {
-            st.label.hash(&mut hasher);
-            st.state.hash(&mut hasher);
-            st.is_diamond.hash(&mut hasher);
+            h = mix_bytes(h, st.label.as_bytes());
+            let flags = u64::from(st.state) | (u64::from(st.is_diamond) << 8);
+            h = mix_u64(h, flags);
         }
-        self.colors.palette_key.hash(&mut hasher);
-        hasher.finish()
+        h
     }
 }
 
@@ -1225,9 +1356,10 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
                     frame.fill(&d, fill);
                     frame.stroke(&d, Stroke::default().with_color(stroke_c).with_width(1.6));
                 } else {
-                    frame.fill(&Path::circle(Point::new(cx, cy), 7.5), fill);
+                    let circle = Path::circle(Point::new(cx, cy), 7.5);
+                    frame.fill(&circle, fill);
                     frame.stroke(
-                        &Path::circle(Point::new(cx, cy), 7.5),
+                        &circle,
                         Stroke::default().with_color(stroke_c).with_width(1.6),
                     );
                 }
@@ -1277,19 +1409,31 @@ pub const SCATTER_Y_MIN_BPS: u32 = 10;
 /// Compute the shared `log10` horizontal fraction (`0.0..=1.0`) for both Fleet scatter ticks and dots.
 #[must_use]
 pub fn scatter_log_x_frac(usd_whole: u64, min_usd: u64, max_usd: u64) -> f32 {
-    scatter_log_scale(min_usd, max_usd)(usd_whole)
+    let lo = min_usd.max(1);
+    let hi = max_usd.max(lo.saturating_add(1));
+    let log_lo = log10_u64_fixed(lo);
+    let span = log10_u64_fixed(hi).saturating_sub(log_lo).max(1);
+    let log_v = log10_u64_fixed(usd_whole.clamp(lo, hi));
+    let num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
+    f32::from(u16::try_from(num.min(10_000)).unwrap_or(10_000)) / 10_000.0
 }
 
-// Reuse the fixed-point endpoints for every marker, tick and callout on an axis.
+// Reuse the fixed-point endpoints and exact 64-bit reciprocal for every marker, tick, and callout.
 fn scatter_log_scale(min: u64, max: u64) -> impl Fn(u64) -> f32 {
+    const RECIP_SHIFT: u32 = 49;
     let lo = min.max(1);
     let hi = max.max(lo.saturating_add(1));
     let log_lo = log10_u64_fixed(lo);
     let span = log10_u64_fixed(hi).saturating_sub(log_lo).max(1);
+    // `span <= 200_000` and `num_raw <= 2_000_000_000 < 2^31`, so `num_raw * (span - 1) < 2^49`:
+    // `((num_raw * magic) >> 49)` equals `num_raw / span` bit-for-bit with zero runtime division.
+    let magic = (1u64 << RECIP_SHIFT).div_ceil(span);
     move |value| {
         let log_v = log10_u64_fixed(value.clamp(lo, hi));
-        let num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
-        f32::from(u16::try_from(num.min(10_000)).unwrap_or(10_000)) / 10_000.0
+        let num_raw = log_v.saturating_sub(log_lo).saturating_mul(10_000);
+        let prod = u128::from(num_raw).saturating_mul(u128::from(magic)) >> RECIP_SHIFT;
+        let num = u16::try_from(prod.min(10_000)).unwrap_or(10_000);
+        f32::from(num) / 10_000.0
     }
 }
 
@@ -1326,10 +1470,30 @@ pub fn gap_map_canvas<'a, Message: 'a>(
 #[derive(Clone, Copy)]
 struct CompactGapDot {
     size_usd_whole: u64,
-    gap_bps: u32,
-    needs_attention: bool,
-    is_critical: bool,
-    is_selected: bool,
+    /// Low 32 bits store `gap_bps`; bits 32..35 store `(needs_attention, is_critical, is_selected)`.
+    gap_and_flags: u64,
+}
+
+impl CompactGapDot {
+    #[inline]
+    fn gap_bps(self) -> u32 {
+        u32::try_from(self.gap_and_flags & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    const fn needs_attention(self) -> bool {
+        (self.gap_and_flags & (1u64 << 32)) != 0
+    }
+
+    #[inline]
+    const fn is_critical(self) -> bool {
+        (self.gap_and_flags & (1u64 << 33)) != 0
+    }
+
+    #[inline]
+    const fn is_selected(self) -> bool {
+        (self.gap_and_flags & (1u64 << 34)) != 0
+    }
 }
 
 fn build_gap_map_program(
@@ -1339,42 +1503,47 @@ fn build_gap_map_program(
 ) -> GapMapProgram {
     let colors = GapMapColors::from_palette(palette);
     let mut compact = Vec::with_capacity(dots.len());
-    let mut outliers = Vec::with_capacity(GAP_MAP_CALLOUT_LIMIT);
-    let mut hasher = DefaultHasher::new();
-    dots.len().hash(&mut hasher);
-    privacy_redacted.hash(&mut hasher);
+    let mut outliers: Vec<(u64, u32, String)> = Vec::new();
+    let mut data_max_usd = 0u64;
+    let mut data_max_bps = 0u32;
+    let mut h = mix_u64(
+        colors.palette_key,
+        (u64::try_from(dots.len()).unwrap_or(u64::MAX) << 1) | u64::from(privacy_redacted),
+    );
     for d in dots {
         let is_crit = d.is_critical || d.gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
         if is_crit && outliers.len() < GAP_MAP_CALLOUT_LIMIT {
-            d.label.hash(&mut hasher);
+            if outliers.is_empty() {
+                outliers.reserve_exact(GAP_MAP_CALLOUT_LIMIT);
+            }
+            h = mix_bytes(h, d.label.as_bytes());
             outliers.push((
                 d.size_usd_whole,
                 d.gap_bps,
-                format!("{} · {} bps", d.label, d.gap_bps),
+                format_outlier_caption(&d.label, d.gap_bps),
             ));
         }
-        d.size_usd_whole.hash(&mut hasher);
-        // Feed two whole words per point. Each flag sits above the full 32-bit gap.
+        data_max_usd = data_max_usd.max(d.size_usd_whole);
+        data_max_bps = data_max_bps.max(d.gap_bps);
+        // Feed two aligned 64-bit words per point. Each flag sits above the full 32-bit gap.
         let gap_and_flags = u64::from(d.gap_bps)
             | (u64::from(d.needs_attention) << 32)
             | (u64::from(d.is_critical) << 33)
             | (u64::from(d.is_selected) << 34);
-        gap_and_flags.hash(&mut hasher);
+        h = mix_u64(h, d.size_usd_whole);
+        h = mix_u64(h, gap_and_flags);
         compact.push(CompactGapDot {
             size_usd_whole: d.size_usd_whole,
-            gap_bps: d.gap_bps,
-            needs_attention: d.needs_attention,
-            is_critical: d.is_critical,
-            is_selected: d.is_selected,
+            gap_and_flags,
         });
     }
-    colors.palette_key.hash(&mut hasher);
-    let cache_key = hasher.finish();
 
     GapMapProgram {
         dots: compact,
         outliers,
-        cache_key,
+        cache_key: h,
+        data_max_usd,
+        data_max_bps,
         privacy_redacted,
         colors,
     }
@@ -1402,6 +1571,8 @@ struct GapMapProgram {
     dots: Vec<CompactGapDot>,
     outliers: Vec<(u64, u32, String)>,
     cache_key: u64,
+    data_max_usd: u64,
+    data_max_bps: u32,
     privacy_redacted: bool,
     colors: GapMapColors,
 }
@@ -1433,15 +1604,8 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             // Open editorial — renders straight onto opaque `canvas` with ZERO outer border box!
             frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.canvas);
 
-            let data_max_bps = self.dots.iter().map(|d| d.gap_bps).max().unwrap_or(0);
-            let max_bps = data_max_bps.max(500);
-            let data_max_usd = self
-                .dots
-                .iter()
-                .map(|d| d.size_usd_whole)
-                .max()
-                .unwrap_or(0);
-            let max_usd = data_max_usd.max(SCATTER_X_MAX_USD);
+            let max_bps = self.data_max_bps.max(500);
+            let max_usd = self.data_max_usd.max(SCATTER_X_MAX_USD);
             let x_scale = scatter_log_scale(SCATTER_X_MIN_USD, max_usd);
             let y_scale = scatter_log_scale(u64::from(SCATTER_Y_MIN_BPS), u64::from(max_bps));
             let x_for_usd = |usd: u64| pad_l + pw * x_scale(usd);
@@ -1483,8 +1647,17 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                         ..Text::default()
                     });
                 }
+                let tick_txt = match tick_bps {
+                    10 => String::from("10"),
+                    25 => String::from("25"),
+                    50 => String::from("50"),
+                    100 => String::from("100"),
+                    250 => String::from("250"),
+                    500 => String::from("500"),
+                    other => format_u32_string(other),
+                };
                 frame.fill_text(Text {
-                    content: format!("{tick_bps}"),
+                    content: tick_txt,
                     position: Point::new(if tick_bps < 100 { 14.0 } else { 8.0 }, y - 6.0),
                     color: c.ink_3,
                     size: 11.0.into(),
@@ -1542,22 +1715,23 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             // and use lightweight 8-vertex octagons (zero cubic Bézier flattening!).
             let dedup = self.dots.len() > 256;
             let mut first_in_cell = dedup.then(|| scatter_cell_filter(w, h, self.dots.len()));
-            let mut nominal_pts: Vec<Point> = Vec::new();
+            let mut nominal_pts: Vec<Point> = Vec::with_capacity(self.dots.len().min(512));
             let mut caution_pts: Vec<Point> = Vec::new();
             let mut critical_pts: Vec<Point> = Vec::new();
             let mut selected_pts: Vec<Point> = Vec::new();
 
             for dot in &self.dots {
+                let gap_bps = dot.gap_bps();
                 let x = x_for_usd(dot.size_usd_whole);
-                let y = y_for_bps(dot.gap_bps);
-                let is_crit = dot.is_critical || dot.gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
-                if dot.is_selected {
+                let y = y_for_bps(gap_bps);
+                let is_crit = dot.is_critical() || gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
+                if dot.is_selected() {
                     selected_pts.push(Point::new(x, y));
                 }
                 let cat: u8 = if is_crit {
                     2
                 } else {
-                    u8::from(dot.needs_attention)
+                    u8::from(dot.needs_attention())
                 };
                 if let Some(first) = &mut first_in_cell
                     && !first(cat, x, y)
@@ -1697,64 +1871,117 @@ fn bps_to_unit(bps: u32) -> f32 {
     f32::from(u16::try_from(bps.min(10_000)).unwrap_or(10_000)) / 10_000.0
 }
 
-/// Deterministic pure-integer fixed-point `log10(v) * 10_000` (zero floats, zero `as` casts).
-/// Uses base-10 normalization into `[100, 1_000)` + 19-point linear interpolation (< 0.002 decade error).
-fn log10_u64_fixed(value: u64) -> u64 {
-    // `round(log10(1.0 + i * 0.5) * 10_000)` for mantissa `1.0, 1.5, 2.0, ..., 10.0` (scaled by 100)
-    const MANT_LUT: [(u64, u64); 19] = [
-        (100, 0),
-        (150, 1_761),
-        (200, 3_010),
-        (250, 3_979),
-        (300, 4_771),
-        (350, 5_441),
-        (400, 6_021),
-        (450, 6_532),
-        (500, 6_990),
-        (550, 7_404),
-        (600, 7_782),
-        (650, 8_129),
-        (700, 8_451),
-        (750, 8_751),
-        (800, 9_031),
-        (850, 9_294),
-        (900, 9_542),
-        (950, 9_777),
-        (1_000, 10_000),
+/// Compile-time exact `(magic, shift)` reciprocal for dividing `v = value >> k` (`v < 1000 * 5^k`)
+/// by `d5 = 5^k` (`k = 1..=17`, corresponding to `decade = k + 2` in `3..=19`).
+const fn div5_entry(d5: u128) -> (u64, u32) {
+    let bits = 128u32.saturating_sub(d5.leading_zeros());
+    let shift = 10u32.saturating_add(bits.saturating_mul(2));
+    let magic = (1u128 << shift).div_ceil(d5);
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = magic.to_le_bytes();
+    (u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]), shift)
+}
+
+const DIV5_MAGIC: [(u64, u32); 18] = [
+    (0, 0),
+    div5_entry(5),
+    div5_entry(25),
+    div5_entry(125),
+    div5_entry(625),
+    div5_entry(3_125),
+    div5_entry(15_625),
+    div5_entry(78_125),
+    div5_entry(390_625),
+    div5_entry(1_953_125),
+    div5_entry(9_765_625),
+    div5_entry(48_828_125),
+    div5_entry(244_140_625),
+    div5_entry(1_220_703_125),
+    div5_entry(6_103_515_625),
+    div5_entry(30_517_578_125),
+    div5_entry(152_587_890_625),
+    div5_entry(762_939_453_125),
+];
+
+/// Compile-time 901-entry mantissa table matching the 19-point linear interpolation of `log10`
+/// over `mant_x100 in 100..=1_000` bit-for-bit (zero runtime divisions or interpolation).
+const fn build_mant_frac_lut() -> [u16; 901] {
+    const MANT_Y: [u16; 19] = [
+        0, 1_761, 3_010, 3_979, 4_771, 5_441, 6_021, 6_532, 6_990, 7_404, 7_782, 8_129, 8_451,
+        8_751, 9_031, 9_294, 9_542, 9_777, 10_000,
     ];
+    let mut lut = [10_000u16; 901];
+    let mut seg: usize = 0;
+    while seg < 18 {
+        let (_, tail_y) = MANT_Y.split_at(seg);
+        let (y0, y1) = match tail_y {
+            [a, b, ..] => (*a, *b),
+            _ => (10_000, 10_000),
+        };
+        let [y0_lo, y0_hi] = y0.to_le_bytes();
+        let y0_u32 = u32::from_le_bytes([y0_lo, y0_hi, 0, 0]);
+        let [dy_lo, dy_hi] = y1.saturating_sub(y0).to_le_bytes();
+        let dy_u32 = u32::from_le_bytes([dy_lo, dy_hi, 0, 0]);
+        let mut r: usize = 0;
+        let mut r_u32: u32 = 0;
+        while r <= 50 {
+            let idx = seg.saturating_mul(50).saturating_add(r);
+            if idx <= 900 {
+                let frac = y0_u32.saturating_add(dy_u32.saturating_mul(r_u32) / 50);
+                let [b0, b1, ..] = frac.to_le_bytes();
+                let (_, rest) = lut.split_at_mut(idx);
+                if let Some(slot) = rest.first_mut() {
+                    *slot = u16::from_le_bytes([b0, b1]);
+                }
+            }
+            r += 1;
+            r_u32 += 1;
+        }
+        seg += 1;
+    }
+    lut
+}
+
+const MANT_FRAC_LUT: [u16; 901] = build_mant_frac_lut();
+
+/// Deterministic pure-integer fixed-point `log10(v) * 10_000` (zero floats, zero runtime divisions).
+/// Uses compile-time base-10 scaling for `< 1_000_000`, `u64::ilog10` + 128-bit reciprocal above,
+/// and a compile-time 901-entry mantissa LUT.
+#[inline]
+fn log10_u64_fixed(value: u64) -> u64 {
     if value <= 1 {
         return 0;
     }
-    let mut decade: u64 = 0;
-    let mut pow10: u64 = 1;
-    while pow10 <= value / 10 {
-        pow10 = pow10.saturating_mul(10);
-        decade = decade.saturating_add(1);
-    }
-    // Scale mantissa into `[100, 1_000]` safely without overflow
-    let mant_x100 = if pow10 >= 100 {
-        value / (pow10 / 100)
-    } else {
-        value.saturating_mul(100) / pow10
-    }
-    .clamp(100, 1_000);
-
-    let mut frac = 10_000_u64;
-    for pair in MANT_LUT.windows(2) {
-        if let [(x0, y0), (x1, y1)] = *pair
-            && mant_x100 >= x0
-            && mant_x100 <= x1
-        {
-            let span_x = x1.saturating_sub(x0).max(1);
-            frac = y0.saturating_add(
-                y1.saturating_sub(y0)
-                    .saturating_mul(mant_x100.saturating_sub(x0))
-                    / span_x,
-            );
-            break;
+    let (decade, mant_x100) = if value < 1_000_000 {
+        if value < 1_000 {
+            if value < 10 {
+                (0u32, value.saturating_mul(100))
+            } else if value < 100 {
+                (1u32, value.saturating_mul(10))
+            } else {
+                (2u32, value)
+            }
+        } else if value < 10_000 {
+            (3u32, value / 10)
+        } else if value < 100_000 {
+            (4u32, value / 100)
+        } else {
+            (5u32, value / 1_000)
         }
-    }
-    decade.saturating_mul(10_000).saturating_add(frac)
+    } else {
+        let d = value.ilog10();
+        let k = d.saturating_sub(2);
+        let shifted = value >> k;
+        let k_idx = usize::try_from(k).unwrap_or(17);
+        let (magic, shift) = DIV5_MAGIC.get(k_idx).copied().unwrap_or((0, 0));
+        let m = u64::try_from(u128::from(shifted).saturating_mul(u128::from(magic)) >> shift)
+            .unwrap_or(1_000);
+        (d, m)
+    };
+    let lut_idx = usize::try_from(mant_x100.clamp(100, 1_000).saturating_sub(100)).unwrap_or(900);
+    let frac = u64::from(MANT_FRAC_LUT.get(lut_idx).copied().unwrap_or(10_000));
+    u64::from(decade)
+        .saturating_mul(10_000)
+        .saturating_add(frac)
 }
 
 #[cfg(test)]
@@ -2056,6 +2283,114 @@ mod tests {
             let map_hc = build_gap_map_program(&sample_dots, false, &hc_p).cache_key;
             assert_ne!(map_base, map_cvd);
             assert_ne!(map_base, map_hc);
+        }
+    }
+
+    fn reference_log10_u64_fixed(value: u64) -> u64 {
+        const MANT_LUT: [(u64, u64); 19] = [
+            (100, 0),
+            (150, 1_761),
+            (200, 3_010),
+            (250, 3_979),
+            (300, 4_771),
+            (350, 5_441),
+            (400, 6_021),
+            (450, 6_532),
+            (500, 6_990),
+            (550, 7_404),
+            (600, 7_782),
+            (650, 8_129),
+            (700, 8_451),
+            (750, 8_751),
+            (800, 9_031),
+            (850, 9_294),
+            (900, 9_542),
+            (950, 9_777),
+            (1_000, 10_000),
+        ];
+        if value <= 1 {
+            return 0;
+        }
+        let mut decade: u64 = 0;
+        let mut pow10: u64 = 1;
+        while pow10 <= value / 10 {
+            pow10 = pow10.saturating_mul(10);
+            decade = decade.saturating_add(1);
+        }
+        let mant_x100 = if pow10 >= 100 {
+            value / (pow10 / 100)
+        } else {
+            value.saturating_mul(100) / pow10
+        }
+        .clamp(100, 1_000);
+        let mut frac = 10_000_u64;
+        for pair in MANT_LUT.windows(2) {
+            if let [(x0, y0), (x1, y1)] = *pair
+                && mant_x100 >= x0
+                && mant_x100 <= x1
+            {
+                let span_x = x1.saturating_sub(x0).max(1);
+                frac = y0.saturating_add(
+                    y1.saturating_sub(y0)
+                        .saturating_mul(mant_x100.saturating_sub(x0))
+                        / span_x,
+                );
+                break;
+            }
+        }
+        decade.saturating_mul(10_000).saturating_add(frac)
+    }
+
+    #[test]
+    fn fast_log10_and_scatter_scale_match_reference_bit_for_bit() {
+        for v in 0..=10_000u64 {
+            assert_eq!(log10_u64_fixed(v), reference_log10_u64_fixed(v), "v={v}");
+        }
+        let mut pow = 1u64;
+        for _ in 0..20 {
+            for delta in [-2i64, -1, 0, 1, 2] {
+                let v = if delta < 0 {
+                    pow.saturating_sub(delta.unsigned_abs())
+                } else {
+                    pow.saturating_add(delta.unsigned_abs())
+                };
+                assert_eq!(log10_u64_fixed(v), reference_log10_u64_fixed(v), "v={v}");
+            }
+            pow = pow.saturating_mul(10);
+        }
+        for v in (u64::MAX - 16)..=u64::MAX {
+            assert_eq!(log10_u64_fixed(v), reference_log10_u64_fixed(v), "v={v}");
+        }
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..5_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            assert_eq!(
+                log10_u64_fixed(state),
+                reference_log10_u64_fixed(state),
+                "rand v={state}"
+            );
+        }
+        for (min, max) in [
+            (1u64, 2u64),
+            (10, 500),
+            (SCATTER_X_MIN_USD, SCATTER_X_MAX_USD),
+            (999_999, 1_000_000),
+            (1, u64::MAX),
+        ] {
+            let scale = scatter_log_scale(min, max);
+            let lo = min.max(1);
+            let hi = max.max(lo.saturating_add(1));
+            let log_lo = reference_log10_u64_fixed(lo);
+            let span = reference_log10_u64_fixed(hi).saturating_sub(log_lo).max(1);
+            for sample in [0u64, 1, lo, lo.saturating_add(1), hi / 2, hi, u64::MAX] {
+                let log_v = reference_log10_u64_fixed(sample.clamp(lo, hi));
+                let expected_num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
+                let expected =
+                    f32::from(u16::try_from(expected_num.min(10_000)).unwrap_or(10_000)) / 10_000.0;
+                assert_eq!(scale(sample).to_bits(), expected.to_bits());
+            }
         }
     }
 }

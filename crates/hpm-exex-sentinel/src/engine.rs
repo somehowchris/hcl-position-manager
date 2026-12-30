@@ -51,7 +51,8 @@ use crate::optimizer::{
 };
 use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, ProtectPolicySpec};
 use crate::prefilter::{
-    CandidateTxSummary, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
+    CandidateTxSummary, DirectHitReason, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT,
+    WatchlistRegistry, WrapperEscalationReason,
 };
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, CowDeltaDigestAcc,
@@ -1265,6 +1266,61 @@ impl SentinelEngine {
         meta
     }
 
+    fn screen_unwatched_pending_tx(
+        &mut self,
+        raw: &[u8],
+        from: Address,
+        to: Option<Address>,
+        gas_limit: u64,
+    ) -> PrefilterDecision {
+        // Streaming zero-allocation RLP scan for EIP-2930/1559/4844/7702 access lists & EIP-7702
+        // authorizations. Legacy (`>= 0xc0`), OP deposit (`0x7e`), and empty/unknown bytes carry
+        // neither an access list nor EIP-7702 authorizations, so they skip RLP parsing entirely.
+        let mut has_eip7702_authorizations = false;
+        if let Some(&first) = raw.first()
+            && matches!(first, 0x01..=0x04)
+            && let Some(parsed) = scan_typed_rlp_prefilter_slices(first, raw)
+        {
+            has_eip7702_authorizations = parsed.has_eip7702_authorizations;
+            if !parsed.access_list.is_empty()
+                && let Some(hit) =
+                    match_streaming_access_list(&self.watchlist, parsed.access_list, parsed.input)
+            {
+                return hit;
+            }
+        }
+
+        // Step 5: Unknown-Wrapper Bypass Defense (`SPEC-14 §3.2`, `SENT-004`).
+        if gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
+            return PrefilterDecision::Skip;
+        }
+        let Some(target) = to else {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::ContractCreation,
+            };
+        };
+        if has_eip7702_authorizations {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::Eip7702DelegatedTarget,
+            };
+        }
+        let (target_code_len, target_eip7702) = self.inspect_account_overlay_cached(target);
+        if target_eip7702 || self.inspect_account_overlay_cached(from).1 {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::Eip7702DelegatedTarget,
+            };
+        }
+        if target_code_len > 0
+            && self.fresh_contracts.contains(&target)
+            && !self.watchlist.is_manifest_pinned(target)
+        {
+            return PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::FreshUnverifiedWrapper,
+            };
+        }
+        PrefilterDecision::Skip
+    }
+
     fn handle_pending_mempool_tx(
         &mut self,
         tx_hash: B256,
@@ -1274,83 +1330,32 @@ impl SentinelEngine {
         to: Option<Address>,
         gas_limit: u64,
     ) -> ChainEventOutcome {
-        // Fast-path zero-alloc, zero-IPC skip for low-gas transactions whose type cannot carry an
-        // EIP-2930 access list (legacy >= 0xc0, OP deposit 0x7e, empty/unknown) when neither `to`
-        // nor `from` is watched. Strictly equivalent to full `WatchlistRegistry::filter_tx`.
-        let to_watched = to.is_some_and(|t| self.watchlist.is_watched_address(t));
-        let from_watched = self.watchlist.is_watched_address(from);
-        if !to_watched
-            && !from_watched
-            && gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT
-            && !raw_eip2718
-                .first()
-                .is_some_and(|&b| matches!(b, 0x01..=0x04))
+        // Steps 1 & 2: Direct watched target / sender checks evaluated ONCE before any RLP
+        // parsing or overlay lookups. Only extract the calldata slice when `to` or `from` hits.
+        let decision = if let Some(target) = to
+            && self.watchlist.is_watched_address(target)
         {
-            return ChainEventOutcome::PendingMempoolScreened {
-                tx_hash,
-                decision: PrefilterDecision::Skip,
-                warning: None,
+            let input = extract_rlp_input_only(raw_eip2718.as_ref());
+            let selector_hit = self.watchlist.matched_critical_selector(input);
+            let reason = if selector_hit.is_some() {
+                DirectHitReason::CriticalSelectorOnWatchedTarget
+            } else {
+                DirectHitReason::WatchedTargetAddress
             };
-        }
-
-        // D2-12: Extract calldata, access list, and EIP-7702 authorization presence on stack.
-        let parsed = extract_mempool_prefilter_features(raw_eip2718.as_ref());
-
-        // Phase 1: Evaluate Steps 1–4 (direct watched target/sender/access-list/slot matches)
-        // BEFORE performing any overlay/MDBX account or bytecode reads.
-        let stage1_summary = CandidateTxSummary {
-            tx_hash,
-            from,
-            to,
-            input: parsed.input,
-            gas_limit: 0,
-            access_list_addresses: &parsed.access_list_addresses,
-            access_list_slots: &parsed.access_list_slots,
-            target_code_len: 0,
-            target_age_blocks: u64::MAX,
-            is_eip7702_delegated: false,
-        };
-        let direct_decision = self.watchlist.filter_tx(&stage1_summary);
-
-        let decision = if !matches!(direct_decision, PrefilterDecision::Skip) {
-            direct_decision
-        } else if gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
-            PrefilterDecision::Skip
+            PrefilterDecision::AdmitDirect {
+                reason,
+                matched_address: Some(target),
+                matched_selector: selector_hit,
+            }
+        } else if self.watchlist.is_watched_address(from) {
+            let input = extract_rlp_input_only(raw_eip2718.as_ref());
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedSenderAddress,
+                matched_address: Some(from),
+                matched_selector: self.watchlist.matched_critical_selector(input),
+            }
         } else {
-            // Phase 2: Step 5 unknown-wrapper / EIP-7702 bypass defense (`gas_limit >= 150_000`).
-            // Skip overlay reads entirely for contract creation (`to.is_none()`) or explicit
-            // EIP-7702 authorization lists, and short-circuit `from` if `to` is already EIP-7702.
-            let (target_code_len, target_eip7702) = if parsed.has_eip7702_authorizations {
-                (0, false)
-            } else {
-                to.map_or((0, false), |addr| self.inspect_account_overlay_cached(addr))
-            };
-            let from_eip7702 =
-                if to.is_none() || parsed.has_eip7702_authorizations || target_eip7702 {
-                    false
-                } else {
-                    self.inspect_account_overlay_cached(from).1
-                };
-            let is_eip7702_delegated =
-                target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
-            let target_age_blocks = if to.is_some_and(|t| self.fresh_contracts.contains(&t)) {
-                0
-            } else {
-                u64::MAX
-            };
-            let summary = CandidateTxSummary {
-                tx_hash,
-                from,
-                to,
-                input: parsed.input,
-                gas_limit,
-                access_list_addresses: &parsed.access_list_addresses,
-                access_list_slots: &parsed.access_list_slots,
-                target_code_len,
-                target_age_blocks,
-                is_eip7702_delegated,
-            };
-            self.watchlist.filter_tx(&summary)
+            self.screen_unwatched_pending_tx(raw_eip2718.as_ref(), from, to, gas_limit)
         };
 
         let warning = match decision {
@@ -1609,8 +1614,13 @@ impl SentinelEngine {
         eval: &CandidateEvalContext<'_>,
     ) -> Box<hpm_exex_core::TierAInferenceRequest> {
         let tx_feats = extract_tx_features_from_input(&eval.tx_input);
-        let (overlay_code, target_eip7702, target_codehash) =
-            load_target_code_from_overlay(&self.overlay, eval.tx_summary.to);
+        let (overlay_code, target_eip7702, target_codehash) = if eval.target_code.is_empty() {
+            load_target_code_from_overlay(&self.overlay, eval.tx_summary.to)
+        } else {
+            let (is_7702, codehash) =
+                inspect_target_eip7702_and_hash(&self.overlay, eval.tx_summary.to);
+            (Vec::new(), is_7702, codehash)
+        };
         let (_, from_eip7702) =
             inspect_target_account_overlay(&self.overlay, Some(eval.tx_summary.from));
 
@@ -2360,11 +2370,10 @@ struct ExtractedTxFeatures<'a> {
     has_eip7702_authorizations: bool,
 }
 
-#[derive(Default)]
-struct MempoolPrefilterFeatures<'a> {
+#[derive(Clone, Copy)]
+struct TypedRlpPrefilterSlices<'a> {
     input: &'a [u8],
-    access_list_addresses: SmallAccessListAddrs,
-    access_list_slots: SmallAccessListSlots,
+    access_list: &'a [u8],
     has_eip7702_authorizations: bool,
 }
 
@@ -2432,66 +2441,182 @@ enum RlpItem<'a> {
     List(&'a [u8]),
 }
 
-fn extract_mempool_prefilter_features(raw: &[u8]) -> MempoolPrefilterFeatures<'_> {
+#[inline]
+fn skip_rlp_item(buf: &[u8]) -> Option<&[u8]> {
+    let (&prefix, rest) = buf.split_first()?;
+    if prefix <= 0x7f {
+        return Some(rest);
+    }
+    if prefix <= 0xb7 {
+        let len = usize::from(prefix.saturating_sub(0x80));
+        return rest.get(len..);
+    }
+    if prefix <= 0xbf {
+        let len_bytes = usize::from(prefix.saturating_sub(0xb7));
+        let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+        let end = len_bytes.checked_add(len)?;
+        return rest.get(end..);
+    }
+    if prefix <= 0xf7 {
+        let len = usize::from(prefix.saturating_sub(0xc0));
+        return rest.get(len..);
+    }
+    let len_bytes = usize::from(prefix.saturating_sub(0xf7));
+    let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+    let end = len_bytes.checked_add(len)?;
+    rest.get(end..)
+}
+
+#[inline]
+fn skip_rlp_items(mut buf: &[u8], count: usize) -> Option<&[u8]> {
+    for _ in 0..count {
+        buf = skip_rlp_item(buf)?;
+    }
+    Some(buf)
+}
+
+fn extract_rlp_input_only(raw: &[u8]) -> &[u8] {
     let Some(&first) = raw.first() else {
-        return MempoolPrefilterFeatures::default();
+        return &[];
     };
-    if first >= 0xc0 {
+    let (payload, skip_count) = if first >= 0xc0 {
         let Some((RlpItem::List(payload), _)) = decode_rlp_item(raw) else {
-            return MempoolPrefilterFeatures::default();
+            return &[];
         };
-        let items = decode_rlp_list_items(payload, 6);
-        return MempoolPrefilterFeatures {
-            input: items.get(5).and_then(rlp_item_bytes).unwrap_or(&[]),
-            ..MempoolPrefilterFeatures::default()
+        (payload, 5usize)
+    } else {
+        let skip_count = match first {
+            0x01 => 6usize,
+            0x02..=0x04 | 0x7e => 7usize,
+            _ => return &[],
         };
+        let Some(body) = raw.get(1..) else {
+            return &[];
+        };
+        let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
+            return &[];
+        };
+        (payload, skip_count)
+    };
+    let Some(at_input) = skip_rlp_items(payload, skip_count) else {
+        return &[];
+    };
+    decode_rlp_item(at_input)
+        .and_then(|(item, _)| rlp_item_bytes(&item))
+        .unwrap_or(&[])
+}
+
+fn scan_typed_rlp_prefilter_slices(first: u8, raw: &[u8]) -> Option<TypedRlpPrefilterSlices<'_>> {
+    let body = raw.get(1..)?;
+    let (RlpItem::List(payload), _) = decode_rlp_item(body)? else {
+        return None;
+    };
+    let skip_before_input = if first == 0x01 { 6usize } else { 7usize };
+    let at_input = skip_rlp_items(payload, skip_before_input)?;
+    let (input_item, after_input) = decode_rlp_item(at_input)?;
+    let input = rlp_item_bytes(&input_item).unwrap_or(&[]);
+    let Some((al_item, after_al)) = decode_rlp_item(after_input) else {
+        return Some(TypedRlpPrefilterSlices {
+            input,
+            access_list: &[],
+            has_eip7702_authorizations: false,
+        });
+    };
+    let access_list = match al_item {
+        RlpItem::List(entries) => entries,
+        RlpItem::Bytes(_) => &[],
+    };
+    let has_eip7702_authorizations = first == 0x04
+        && matches!(
+            decode_rlp_item(after_al),
+            Some((RlpItem::List(auth), _)) if !auth.is_empty()
+        );
+    Some(TypedRlpPrefilterSlices {
+        input,
+        access_list,
+        has_eip7702_authorizations,
+    })
+}
+
+fn match_streaming_access_list(
+    watchlist: &WatchlistRegistry,
+    access_list_entries: &[u8],
+    input: &[u8],
+) -> Option<PrefilterDecision> {
+    // Pass 1 (Step 3): Check access-list addresses in O(1) per entry (skipping each slot list
+    // without decoding any storage keys), preserving strict Step-3-before-Step-4 precedence and
+    // `MAX_EXTRACTED_ACCESS_LIST_ADDRS` truncation semantics.
+    if watchlist.has_watched_addresses() {
+        let mut entries = access_list_entries;
+        let mut addr_count = 0usize;
+        while !entries.is_empty() && addr_count < MAX_EXTRACTED_ACCESS_LIST_ADDRS {
+            let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
+                break;
+            };
+            entries = tail;
+            let Some((RlpItem::Bytes(addr_bytes), _)) = decode_rlp_item(entry_buf) else {
+                continue;
+            };
+            let Ok(addr_arr) = <[u8; 20]>::try_from(addr_bytes) else {
+                continue;
+            };
+            let addr = Address::from(addr_arr);
+            addr_count = addr_count.saturating_add(1);
+            if watchlist.is_watched_address(addr) {
+                return Some(PrefilterDecision::AdmitDirect {
+                    reason: DirectHitReason::WatchedAccessListAddress,
+                    matched_address: Some(addr),
+                    matched_selector: watchlist.matched_critical_selector(input),
+                });
+            }
+        }
     }
 
-    let Some(body) = raw.get(1..) else {
-        return MempoolPrefilterFeatures::default();
-    };
-    let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
-        return MempoolPrefilterFeatures::default();
-    };
-    match first {
-        0x01 => {
-            let items = decode_rlp_list_items(payload, 8);
-            let (addrs, slots) = items.get(7).map_or_else(
-                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
-                decode_rlp_access_list,
-            );
-            MempoolPrefilterFeatures {
-                input: items.get(6).and_then(rlp_item_bytes).unwrap_or(&[]),
-                access_list_addresses: addrs,
-                access_list_slots: slots,
-                has_eip7702_authorizations: false,
+    // Pass 2 (Step 4): Only decode storage slots when the watchlist actively watches storage slots.
+    if watchlist.has_watched_storage_slots() {
+        let mut entries = access_list_entries;
+        let mut addr_count = 0usize;
+        let mut slot_count = 0usize;
+        while !entries.is_empty()
+            && addr_count < MAX_EXTRACTED_ACCESS_LIST_ADDRS
+            && slot_count < MAX_EXTRACTED_ACCESS_LIST_SLOTS
+        {
+            let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
+                break;
+            };
+            entries = tail;
+            let Some((RlpItem::Bytes(addr_bytes), after_addr)) = decode_rlp_item(entry_buf) else {
+                continue;
+            };
+            let Ok(addr_arr) = <[u8; 20]>::try_from(addr_bytes) else {
+                continue;
+            };
+            let addr = Address::from(addr_arr);
+            addr_count = addr_count.saturating_add(1);
+            if let Some((RlpItem::List(mut slot_list), _)) = decode_rlp_item(after_addr) {
+                while !slot_list.is_empty() && slot_count < MAX_EXTRACTED_ACCESS_LIST_SLOTS {
+                    let Some((RlpItem::Bytes(slot_bytes), slot_tail)) = decode_rlp_item(slot_list)
+                    else {
+                        break;
+                    };
+                    slot_list = slot_tail;
+                    if let Ok(slot_arr) = <[u8; 32]>::try_from(slot_bytes) {
+                        slot_count = slot_count.saturating_add(1);
+                        let slot = B256::from(slot_arr);
+                        if watchlist.is_watched_storage_slot(addr, slot) {
+                            return Some(PrefilterDecision::AdmitDirect {
+                                reason: DirectHitReason::WatchedStorageSlot,
+                                matched_address: Some(addr),
+                                matched_selector: watchlist.matched_critical_selector(input),
+                            });
+                        }
+                    }
+                }
             }
         }
-        0x02..=0x04 => {
-            let max_items = if first == 0x04 { 10 } else { 9 };
-            let items = decode_rlp_list_items(payload, max_items);
-            let (addrs, slots) = items.get(8).map_or_else(
-                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
-                decode_rlp_access_list,
-            );
-            let has_eip7702_authorizations = first == 0x04
-                && matches!(items.get(9), Some(RlpItem::List(auth)) if !auth.is_empty());
-            MempoolPrefilterFeatures {
-                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
-                access_list_addresses: addrs,
-                access_list_slots: slots,
-                has_eip7702_authorizations,
-            }
-        }
-        0x7e => {
-            let items = decode_rlp_list_items(payload, 8);
-            MempoolPrefilterFeatures {
-                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
-                ..MempoolPrefilterFeatures::default()
-            }
-        }
-        _ => MempoolPrefilterFeatures::default(),
     }
+
+    None
 }
 
 fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
@@ -2719,6 +2844,29 @@ fn inspect_target_account_overlay(
     let is_eip7702 =
         code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
     (raw.len(), is_eip7702)
+}
+
+fn inspect_target_eip7702_and_hash(
+    overlay: &StateOverlayStack,
+    target: Option<Address>,
+) -> (bool, Option<B256>) {
+    let Some(addr) = target else {
+        return (false, None);
+    };
+    let Ok(Some(acc)) = overlay.basic_account(addr) else {
+        return (false, None);
+    };
+    let code_hash = acc.normalized_code_hash();
+    if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        return (false, None);
+    }
+    let Ok(code) = overlay.code_by_hash(code_hash) else {
+        return (false, Some(code_hash));
+    };
+    let raw = code.original_byte_slice();
+    let is_eip7702 =
+        code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+    (is_eip7702, Some(code_hash))
 }
 
 fn load_target_code_from_overlay(
@@ -3536,17 +3684,30 @@ policy "protect" "onnx_e2e_shield" {{
         let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
         let listener = SecureUdsListener::bind(&onnx_sock, allowlist.clone()).expect("bind onnx");
 
+        // Release the stalled mock sidecar immediately once the engine returns its W9151
+        // degradation instead of burning a fixed 60ms wall-clock sleep.
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_slow_srv = Arc::clone(&release_slow);
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept_verified().await.expect("accept tier b");
-            let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::select! {
+                accepted = listener.accept_verified() => {
+                    let (mut stream, _) = accepted.expect("accept tier b");
+                    let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        release_slow_srv.notified(),
+                    )
+                    .await;
+                }
+                () = release_slow_srv.notified() => {}
+            }
         });
 
         let onnx_client =
             crate::onnx_client::OnnxSidecarClient::new(crate::onnx_client::OnnxClientConfig {
                 socket_path: onnx_sock,
-                tier_a_timeout: Duration::from_millis(15),
-                tier_b_timeout: Duration::from_millis(15),
+                tier_a_timeout: Duration::from_millis(3),
+                tier_b_timeout: Duration::from_millis(3),
                 health_timeout: Duration::from_millis(50),
                 allowed_peer_uids: Some(allowlist),
                 expected_tier_a_sha256: Some([0x11; 32]),
@@ -3577,6 +3738,7 @@ policy "protect" "onnx_e2e_shield" {{
             .evaluate_candidate_tx(&ctx)
             .await
             .expect("degrades safely and dispatches");
+        release_slow.notify_one();
         let warnings = match out {
             CandidateEvalOutcome::DispatchedTier0Webhook { warnings, .. } => Some(warnings),
             _ => None,
@@ -4729,81 +4891,89 @@ policy "protect" "onnx_e2e_shield" {{
         }
     }
 
-    #[tokio::test]
-    async fn reorg_cancel_batch_uds_ipc_r8_and_r64_preserve_order_and_clear_store() {
-        for count in [8u64, 64u64] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
-            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
-            let secret = vec![0x51u8; 32];
-            let now_secs = 1_793_902_100u64;
+    async fn run_reorg_cancel_batch_uds_ipc_case(count: u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x51u8; 32];
+        let now_secs = 1_793_902_100u64;
 
-            let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
-            let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
-            let tip = blocks.last().copied().expect("non-empty");
-            let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
-                socket_path: sock_path.clone(),
-                hmac_secret: Zeroizing::new(secret),
-                allowed_peer_uids: Some(allowlist.clone()),
-                request_timeout: Duration::from_secs(2),
-                intent_ttl_secs: 10,
-            })
-            .expect("dispatcher");
-            let engine = build_reorg_test_engine(
-                store,
-                tip,
-                "tier2_safe_presigned",
-                GuardianDispatchTransport::AuthenticatedUds(dispatcher),
-            );
+        let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
+        let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
+        let tip = blocks.last().copied().expect("non-empty");
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_secs(2),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let engine = build_reorg_test_engine(
+            store,
+            tip,
+            "tier2_safe_presigned",
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        );
 
-            let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
-            let server = tokio::spawn(async move {
-                for expected_seq in 1..=count {
-                    let (mut stream, _) = listener.accept_verified().await.expect("accept");
-                    let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
-                        .await
-                        .expect("read cancel");
-                    let cancel: ProtectionIntentCancel =
-                        frame.deserialize_payload().expect("decode");
-                    assert_eq!(cancel.intent_seq, expected_seq);
-                    assert_eq!(cancel.replacement_uuids.len(), 2);
-                    let ack = ProtectionIntentAck {
-                        intent_seq: cancel.intent_seq,
-                        chain_id: cancel.chain_id,
-                        status: GuardianIntentStatus::Cancelled,
-                        diag_code: None,
-                        tx_hash: None,
-                        detail: "cancelled".to_owned(),
-                    };
-                    write_hpmx_rkyv(
-                        &mut stream,
-                        GUARDIAN_LANE_INTENT_ACK,
-                        HPMX_FLAG_RESPONSE,
-                        &ack,
-                        MAX_GUARDIAN_FRAME_BYTES,
-                    )
+        let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
+        let server = tokio::spawn(async move {
+            for expected_seq in 1..=count {
+                let (mut stream, _) = listener.accept_verified().await.expect("accept");
+                let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
                     .await
-                    .expect("write ack");
-                }
-            });
-
-            let (cancels, acks) = engine
-                .retry_pending_reorg_cancellations(&blocks, now_secs)
+                    .expect("read cancel");
+                let cancel: ProtectionIntentCancel = frame.deserialize_payload().expect("decode");
+                assert_eq!(cancel.intent_seq, expected_seq);
+                assert_eq!(cancel.replacement_uuids.len(), 2);
+                let ack = ProtectionIntentAck {
+                    intent_seq: cancel.intent_seq,
+                    chain_id: cancel.chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: "cancelled".to_owned(),
+                };
+                write_hpmx_rkyv(
+                    &mut stream,
+                    GUARDIAN_LANE_INTENT_ACK,
+                    HPMX_FLAG_RESPONSE,
+                    &ack,
+                    MAX_GUARDIAN_FRAME_BYTES,
+                )
                 .await
-                .expect("ipc batch cancel");
-            assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
-            assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
-            for blk in &blocks {
-                assert_eq!(
-                    engine
-                        .pending_reorg_cancellation_uuids(blk.hash)
-                        .expect("ipc cleared")
-                        .len(),
-                    0
-                );
+                .expect("write ack");
             }
-            server.await.expect("server clean");
+        });
+
+        let (cancels, acks) = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs)
+            .await
+            .expect("ipc batch cancel");
+        assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
+        assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
+        for blk in &blocks {
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(blk.hash)
+                    .expect("ipc cleared")
+                    .len(),
+                0
+            );
         }
+        server.await.expect("server clean");
+    }
+
+    // Keep separate runtimes so synchronous fixture writes cannot stall the other
+    // case's acknowledgement while its request timeout is running.
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r8_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(8).await;
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r64_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(64).await;
     }
 
     async fn serve_cancel_statuses(
@@ -5711,7 +5881,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_mempool_7702,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -5771,7 +5941,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_b1,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -5833,7 +6003,7 @@ policy "protect" "onnx_e2e_shield" {{
             out_preconf,
             ChainEventOutcome::PendingMempoolScreened {
                 decision: PrefilterDecision::ProbeOnnxTierA {
-                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                    reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                 },
                 ..
             }
@@ -6784,5 +6954,107 @@ policy "protect" "onnx_e2e_shield" {{
         );
         assert!(engine.overlay_identity().mempool_digest.is_none());
         assert!(engine.overlay_identity().preconf_digest.is_some());
+    }
+
+    #[test]
+    fn streaming_rlp_mempool_prefilter_matches_filter_tx_precedence_across_eip2718_types() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip2930};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_primitives::Signature;
+
+        const CRITICAL_SEL: [u8; 4] = [0x36, 0x59, 0xcf, 0xe6];
+
+        let mut watchlist = WatchlistRegistry::new(Chain::EthereumMainnet);
+        let watched_al_addr = Address::repeat_byte(0x41);
+        let watched_slot_addr = Address::repeat_byte(0x42);
+        let watched_slot_key = B256::repeat_byte(0x77);
+        let watched_target = Address::repeat_byte(0x43);
+        watchlist.watch_pool(watched_al_addr);
+        watchlist.watch_protocol_or_proxy(watched_target);
+        watchlist.watch_storage_slot(watched_slot_addr, watched_slot_key);
+
+        let dummy_sig = Signature::test_signature();
+
+        // 1. Large EIP-1559 tx (>16 slots, spilling SmallVec on legacy path) with slot hit BEFORE
+        //    address hit: Step 3 (WatchedAccessListAddress) MUST win over Step 4 (WatchedStorageSlot)!
+        let mut al_items: Vec<AccessListItem> = vec![AccessListItem {
+            address: watched_slot_addr,
+            storage_keys: (0u8..12)
+                .map(|i| {
+                    if i == 10 {
+                        watched_slot_key
+                    } else {
+                        B256::repeat_byte(i)
+                    }
+                })
+                .collect(),
+        }];
+        al_items.push(AccessListItem {
+            address: watched_al_addr,
+            storage_keys: vec![B256::repeat_byte(0xaa); 6],
+        });
+        let tx_both = TxEip1559 {
+            chain_id: 1,
+            nonce: 1,
+            gas_limit: 210_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x99)),
+            value: U256::ZERO,
+            input: Bytes::from_static(&CRITICAL_SEL),
+            access_list: AccessList(al_items),
+        };
+        let raw_both = Signed::new_unchecked(tx_both, dummy_sig, B256::ZERO).encoded_2718();
+        let slices = scan_typed_rlp_prefilter_slices(0x02, &raw_both).expect("valid eip1559");
+        let decision = match_streaming_access_list(&watchlist, slices.access_list, slices.input)
+            .expect("must match access list");
+        assert_eq!(
+            decision,
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedAccessListAddress,
+                matched_address: Some(watched_al_addr),
+                matched_selector: Some(CRITICAL_SEL),
+            },
+            "Step 3 address hit must strictly precede Step 4 storage-slot hit"
+        );
+
+        // 2. EIP-2930 tx matching ONLY storage slot (no watched address in access list).
+        let tx_slot_only = TxEip2930 {
+            chain_id: 1,
+            nonce: 2,
+            gas_limit: 100_000,
+            gas_price: 2_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x98)),
+            value: U256::ZERO,
+            input: Bytes::from_static(&CRITICAL_SEL),
+            access_list: AccessList(vec![AccessListItem {
+                address: watched_slot_addr,
+                storage_keys: vec![B256::repeat_byte(0x01), watched_slot_key],
+            }]),
+        };
+        let raw_slot = Signed::new_unchecked(tx_slot_only, dummy_sig, B256::ZERO).encoded_2718();
+        let slices_slot = scan_typed_rlp_prefilter_slices(0x01, &raw_slot).expect("valid eip2930");
+        assert_eq!(
+            match_streaming_access_list(&watchlist, slices_slot.access_list, slices_slot.input),
+            Some(PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedStorageSlot,
+                matched_address: Some(watched_slot_addr),
+                matched_selector: Some(CRITICAL_SEL),
+            }),
+            "Step 4 storage slot match must preserve exact address and critical selector"
+        );
+
+        // 3. Direct input extraction parity for EIP-1559 & EIP-2930.
+        assert_eq!(
+            extract_rlp_input_only(&raw_both),
+            &CRITICAL_SEL,
+            "EIP-1559 direct input extraction must match calldata"
+        );
+        assert_eq!(
+            extract_rlp_input_only(&raw_slot),
+            &CRITICAL_SEL,
+            "EIP-2930 direct input extraction must match calldata"
+        );
     }
 }

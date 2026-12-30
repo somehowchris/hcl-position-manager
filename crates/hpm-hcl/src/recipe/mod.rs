@@ -20,7 +20,7 @@
 pub mod builtins;
 pub mod eval;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -2112,6 +2112,15 @@ fn ty_fits_shape(ty: &RecipeType, shape: &AbiShape) -> bool {
 
 /// Whether `expr` can coerce to `shape` under `mode` in a single bottom-up check.
 fn can_coerce_shape(expr: &TypedExpr, shape: &AbiShape, mode: ShapeCoerceMode) -> bool {
+    can_coerce_shape_cached(expr, shape, mode, None)
+}
+
+fn can_coerce_shape_cached(
+    expr: &TypedExpr,
+    shape: &AbiShape,
+    mode: ShapeCoerceMode,
+    order_cache: Option<&mut TupleOrderCache>,
+) -> bool {
     if mode == ShapeCoerceMode::AbiBoundary
         && matches!(
             (&expr.ty, shape),
@@ -2139,17 +2148,18 @@ fn can_coerce_shape(expr: &TypedExpr, shape: &AbiShape, mode: ShapeCoerceMode) -
             {
                 return true;
             }
-            items
-                .iter()
-                .all(|item| can_coerce_shape(item, elem, ShapeCoerceMode::Strict))
+            let mut elem_cache = TupleOrderCache::default();
+            items.iter().all(|item| {
+                can_coerce_shape_cached(item, elem, ShapeCoerceMode::Strict, Some(&mut elem_cache))
+            })
         }
         (Node::Tuple(items), AbiShape::Tuple(want)) => {
             if items.len() != want.len() {
                 return false;
             }
             if want.iter().all(|(name, _)| name.is_some()) {
-                literal_fields_match(items, want, |field, want_shape| {
-                    can_coerce_shape(field, want_shape, mode)
+                literal_fields_match_cached(items, want, order_cache, |field, want_shape| {
+                    can_coerce_shape_cached(field, want_shape, mode, None)
                 })
             } else {
                 ty_fits_shape(&expr.ty, shape)
@@ -2212,7 +2222,7 @@ fn coerce_abi_shape(
     shape: &AbiShape,
     code: DiagCode,
 ) -> Result<TypedExpr, Diagnostic> {
-    let (typed, _) = coerce_shape_inner(expr, shape, ShapeCoerceMode::AbiBoundary, code)?;
+    let (typed, _) = coerce_shape_inner(expr, shape, ShapeCoerceMode::AbiBoundary, code, None)?;
     Ok(typed)
 }
 
@@ -2224,6 +2234,7 @@ fn coerce_shape_inner(
     shape: &AbiShape,
     mode: ShapeCoerceMode,
     code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), Diagnostic> {
     let span = expr.span;
     if expr.ty == RecipeType::Nothing {
@@ -2234,7 +2245,7 @@ fn coerce_shape_inner(
             coerce_list_shape(items, expr.ty, span, shape, elem, mode, code)
         }
         (Node::Tuple(fields), AbiShape::Tuple(want)) => {
-            coerce_tuple_shape(fields, expr.ty, span, shape, want, mode, code)
+            coerce_tuple_shape(fields, expr.ty, span, shape, want, mode, code, order_cache)
         }
         (node, _) => coerce_leaf_shape(
             TypedExpr {
@@ -2282,6 +2293,7 @@ fn coerce_list_shape(
         ShapeCoerceMode::Strict
     };
     let mut all_fit = !abi_unit_list;
+    let mut elem_cache = TupleOrderCache::default();
     for slot in &mut items {
         let placeholder = TypedExpr {
             ty: RecipeType::Nothing,
@@ -2289,7 +2301,7 @@ fn coerce_list_shape(
             node: Node::List(Vec::new()),
         };
         let item = core::mem::replace(slot, placeholder);
-        let (coerced, fit) = coerce_shape_inner(item, elem, elem_mode, code)
+        let (coerced, fit) = coerce_shape_inner(item, elem, elem_mode, code, Some(&mut elem_cache))
             .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
         *slot = coerced;
         all_fit &= fit;
@@ -2308,6 +2320,10 @@ fn coerce_list_shape(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors coerce_shape_inner fields without allocating a wrapper struct"
+)]
 fn coerce_tuple_shape(
     mut fields: Vec<(Option<String>, TypedExpr)>,
     ty: RecipeType,
@@ -2316,6 +2332,7 @@ fn coerce_tuple_shape(
     want: &[(Option<String>, AbiShape)],
     mode: ShapeCoerceMode,
     code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), Diagnostic> {
     if fields.len() != want.len() {
         return Err(expected_shape_error(code, span, shape, &ty));
@@ -2346,7 +2363,7 @@ fn coerce_tuple_shape(
                 node: Node::List(Vec::new()),
             };
             let current = core::mem::replace(field_expr, placeholder);
-            let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code)
+            let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code, None)
                 .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
             *field_expr = coerced;
             all_fit &= fit;
@@ -2364,9 +2381,12 @@ fn coerce_tuple_shape(
             Ok((tuple(fields, span), false))
         };
     }
-    let Some(order) = resolve_literal_order(&fields, want) else {
+    let mut local_cache = TupleOrderCache::default();
+    let cache = order_cache.unwrap_or(&mut local_cache);
+    if !resolve_literal_order_into(&fields, want, cache) {
         return Err(expected_shape_error(code, span, shape, &ty));
-    };
+    }
+    let order = cache.last_order.as_slice();
     let mut all_fit = true;
     for (want_idx, &field_pos) in order.iter().enumerate() {
         let Some((_, field_expr)) = fields.get_mut(field_pos) else {
@@ -2381,7 +2401,7 @@ fn coerce_tuple_shape(
             node: Node::List(Vec::new()),
         };
         let current = core::mem::replace(field_expr, placeholder);
-        let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code)
+        let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code, None)
             .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
         *field_expr = coerced;
         all_fit &= fit;
@@ -2396,15 +2416,7 @@ fn coerce_tuple_shape(
             true,
         ));
     }
-    let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
-        fields.into_iter().map(Some).collect();
-    let mut reordered = Vec::with_capacity(order.len());
-    for position in order {
-        if let Some(entry) = slots.get_mut(position).and_then(Option::take) {
-            reordered.push(entry);
-        }
-    }
-    Ok((tuple(reordered, span), false))
+    Ok((tuple(reorder_tuple_fields(fields, order), span), false))
 }
 
 fn coerce_leaf_shape(
@@ -2848,6 +2860,88 @@ fn conditional(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InPlaceUnify {
+    /// `dst` already subsumes `src` (identical types or provenance already at least as wide).
+    Unchanged,
+    /// `dst` can absorb `src` via in-place provenance joins with zero allocations.
+    NeedsJoin,
+    /// `dst` (or a nested slot) is `Nothing` while `src` is non-`Nothing`; fall back to `unify`.
+    NeedsNothingReplace,
+    /// Incompatible types; `dst` must remain unmodified for exact diagnostics.
+    Mismatch,
+}
+
+#[inline]
+const fn combine_in_place_unify(a: InPlaceUnify, b: InPlaceUnify) -> InPlaceUnify {
+    match (a, b) {
+        (InPlaceUnify::Mismatch, _) | (_, InPlaceUnify::Mismatch) => InPlaceUnify::Mismatch,
+        (InPlaceUnify::NeedsNothingReplace, _) | (_, InPlaceUnify::NeedsNothingReplace) => {
+            InPlaceUnify::NeedsNothingReplace
+        }
+        (InPlaceUnify::NeedsJoin, _) | (_, InPlaceUnify::NeedsJoin) => InPlaceUnify::NeedsJoin,
+        (InPlaceUnify::Unchanged, InPlaceUnify::Unchanged) => InPlaceUnify::Unchanged,
+    }
+}
+
+fn can_unify_without_replace(dst: &RecipeType, src: &RecipeType) -> InPlaceUnify {
+    match (dst, src) {
+        (RecipeType::Call(_), _) | (_, RecipeType::Call(_)) => InPlaceUnify::Mismatch,
+        (_, RecipeType::Nothing) => InPlaceUnify::Unchanged,
+        (RecipeType::Nothing, _) => InPlaceUnify::NeedsNothingReplace,
+        (RecipeType::Address(left), RecipeType::Address(right))
+        | (RecipeType::Asset(left), RecipeType::Asset(right)) => {
+            if left.join(*right) == *left {
+                InPlaceUnify::Unchanged
+            } else {
+                InPlaceUnify::NeedsJoin
+            }
+        }
+        (RecipeType::List(left), RecipeType::List(right)) => can_unify_without_replace(left, right),
+        (RecipeType::Map(lk, lv), RecipeType::Map(rk, rv)) => combine_in_place_unify(
+            can_unify_without_replace(lk, rk),
+            can_unify_without_replace(lv, rv),
+        ),
+        (RecipeType::Tuple(left), RecipeType::Tuple(right)) if left.len() == right.len() => {
+            let mut status = InPlaceUnify::Unchanged;
+            for ((ln, lt), (rn, rt)) in left.iter().zip(right) {
+                if ln != rn {
+                    return InPlaceUnify::Mismatch;
+                }
+                status = combine_in_place_unify(status, can_unify_without_replace(lt, rt));
+                if status == InPlaceUnify::Mismatch {
+                    return InPlaceUnify::Mismatch;
+                }
+            }
+            status
+        }
+        _ if dst == src => InPlaceUnify::Unchanged,
+        _ => InPlaceUnify::Mismatch,
+    }
+}
+
+fn join_provenance_in_place(dst: &mut RecipeType, src: &RecipeType) {
+    match (dst, src) {
+        (RecipeType::Address(left), RecipeType::Address(right))
+        | (RecipeType::Asset(left), RecipeType::Asset(right)) => {
+            *left = left.join(*right);
+        }
+        (RecipeType::List(left), RecipeType::List(right)) => {
+            join_provenance_in_place(left, right);
+        }
+        (RecipeType::Map(lk, lv), RecipeType::Map(rk, rv)) => {
+            join_provenance_in_place(lk, rk);
+            join_provenance_in_place(lv, rv);
+        }
+        (RecipeType::Tuple(left), RecipeType::Tuple(right)) => {
+            for ((_, lt), (_, rt)) in left.iter_mut().zip(right) {
+                join_provenance_in_place(lt, rt);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
     // Allow untyped integer literals (`1`, `"100"`) inside a list literal containing `quantity`
     // or `bps` elements to adopt that unit, while still refusing non-literal unit mismatches
@@ -2872,15 +2966,24 @@ fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic
     };
     let mut element = RecipeType::Nothing;
     for item in &items {
-        if !matches!(element, RecipeType::Call(_)) && element == item.ty {
-            continue;
+        match can_unify_without_replace(&element, &item.ty) {
+            InPlaceUnify::Unchanged => {}
+            InPlaceUnify::NeedsJoin => join_provenance_in_place(&mut element, &item.ty),
+            InPlaceUnify::NeedsNothingReplace => {
+                element = element.unify(&item.ty).ok_or_else(|| {
+                    type_error(
+                        item.span,
+                        format!("a list element of type `{}` among `{element}`", item.ty),
+                    )
+                })?;
+            }
+            InPlaceUnify::Mismatch => {
+                return Err(type_error(
+                    item.span,
+                    format!("a list element of type `{}` among `{element}`", item.ty),
+                ));
+            }
         }
-        element = element.unify(&item.ty).ok_or_else(|| {
-            type_error(
-                item.span,
-                format!("a list element of type `{}` among `{element}`", item.ty),
-            )
-        })?;
     }
     Ok(TypedExpr {
         ty: RecipeType::List(Box::new(element)),
@@ -2913,8 +3016,38 @@ fn expect_bool(expr: TypedExpr, what: &str) -> Result<TypedExpr, Diagnostic> {
     ))
 }
 
+type NamedFieldSlot = Option<(Option<String>, TypedExpr)>;
+
+fn reorder_tuple_fields(
+    fields: Vec<(Option<String>, TypedExpr)>,
+    order: &[usize],
+) -> Vec<(Option<String>, TypedExpr)> {
+    let mut slots: SmallVec<[NamedFieldSlot; 16]> = fields.into_iter().map(Some).collect();
+    let mut reordered = Vec::with_capacity(order.len());
+    for &position in order {
+        if let Some(entry) = slots.get_mut(position).and_then(Option::take) {
+            reordered.push(entry);
+        }
+    }
+    reordered
+}
+
+/// Reusable permutation cache across homogeneous elements of a `Node::List` of named tuples.
+#[derive(Default)]
+struct TupleOrderCache {
+    last_order: SmallVec<[usize; 16]>,
+}
+
 /// Whether [`coerce`] turns `expr` into a `target`.
 pub(crate) fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
+    can_coerce_cached(expr, target, None)
+}
+
+fn can_coerce_cached(
+    expr: &TypedExpr,
+    target: &RecipeType,
+    order_cache: Option<&mut TupleOrderCache>,
+) -> bool {
     if expr.ty.fits(target) {
         return true;
     }
@@ -2929,20 +3062,26 @@ pub(crate) fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
             decimal(text).is_some()
         }
         (Node::List(items), _, RecipeType::List(item)) => {
-            items.iter().all(|element| can_coerce(element, item))
+            let mut elem_cache = TupleOrderCache::default();
+            items
+                .iter()
+                .all(|element| can_coerce_cached(element, item, Some(&mut elem_cache)))
         }
         (Node::Tuple(fields), _, RecipeType::Tuple(want)) => {
-            literal_fields_match(fields, want, can_coerce)
+            literal_fields_match_cached(fields, want, order_cache, |field, want_ty| {
+                can_coerce_cached(field, want_ty, None)
+            })
         }
         _ => false,
     }
 }
 
-/// Checks whether every named field of `want` exists in `fields` and satisfies `pred`, without
-/// allocating an intermediate pairing vector.
-fn literal_fields_match<R>(
+/// Checks whether every named field of `want` exists in `fields` and satisfies `pred`, reusing a
+/// cached field permutation across homogeneous list elements to avoid repeated `HashMap` builds.
+fn literal_fields_match_cached<R>(
     fields: &[(Option<String>, TypedExpr)],
     want: &[(Option<String>, R)],
+    order_cache: Option<&mut TupleOrderCache>,
     pred: impl Fn(&TypedExpr, &R) -> bool,
 ) -> bool {
     if fields.len() != want.len() {
@@ -2958,49 +3097,64 @@ fn literal_fields_match<R>(
             .zip(want)
             .all(|((_, field), (_, want_ty))| pred(field, want_ty));
     }
+    let mut local_cache = TupleOrderCache::default();
+    let cache = order_cache.unwrap_or(&mut local_cache);
+    if !resolve_literal_order_into(fields, want, cache) {
+        return false;
+    }
+    cache
+        .last_order
+        .iter()
+        .zip(want)
+        .all(|(&field_pos, (_, want_ty))| {
+            fields
+                .get(field_pos)
+                .is_some_and(|(_, field)| pred(field, want_ty))
+        })
+}
+
+/// Populates `cache.last_order` with the field position in `fields` for each entry of `want`.
+/// Verifies any previously cached permutation in O(F) before falling back to linear (`<= 16`) or
+/// `HashMap` (`> 16`) lookup; returns `false` unless every wanted field is named and present.
+fn resolve_literal_order_into<R>(
+    fields: &[(Option<String>, TypedExpr)],
+    want: &[(Option<String>, R)],
+    cache: &mut TupleOrderCache,
+) -> bool {
+    if fields.len() != want.len() {
+        return false;
+    }
+    if cache.last_order.len() == want.len()
+        && cache
+            .last_order
+            .iter()
+            .zip(want)
+            .all(|(&field_pos, (want_name, _))| {
+                want_name.as_deref().is_some_and(|wname| {
+                    fields
+                        .get(field_pos)
+                        .and_then(|(fname, _)| fname.as_deref())
+                        == Some(wname)
+                })
+            })
+    {
+        return true;
+    }
+    cache.last_order.clear();
     if fields.len() <= 16 {
-        return want.iter().all(|(name, want_ty)| {
+        for (name, _) in want {
             let Some(name) = name.as_deref() else {
                 return false;
             };
-            fields
+            let Some(pos) = fields
                 .iter()
-                .find(|(field_name, _)| field_name.as_deref() == Some(name))
-                .is_some_and(|(_, field)| pred(field, want_ty))
-        });
-    }
-    let mut by_name: HashMap<&str, &TypedExpr> = HashMap::with_capacity(fields.len());
-    for (name, field) in fields {
-        if let Some(name) = name.as_deref() {
-            by_name.entry(name).or_insert(field);
+                .position(|(field_name, _)| field_name.as_deref() == Some(name))
+            else {
+                return false;
+            };
+            cache.last_order.push(pos);
         }
-    }
-    want.iter().all(|(name, want_ty)| {
-        name.as_deref()
-            .and_then(|n| by_name.get(n).copied())
-            .is_some_and(|field| pred(field, want_ty))
-    })
-}
-
-/// Maps each index in `want` to the matching literal field position in `fields`; returns `None`
-/// unless every wanted field is named and present.
-fn resolve_literal_order<R>(
-    fields: &[(Option<String>, TypedExpr)],
-    want: &[(Option<String>, R)],
-) -> Option<SmallVec<[usize; 16]>> {
-    if fields.len() != want.len() {
-        return None;
-    }
-    let mut order: SmallVec<[usize; 16]> = SmallVec::with_capacity(want.len());
-    if fields.len() <= 16 {
-        for (name, _) in want {
-            let name = name.as_deref()?;
-            let pos = fields
-                .iter()
-                .position(|(field_name, _)| field_name.as_deref() == Some(name))?;
-            order.push(pos);
-        }
-        return Some(order);
+        return true;
     }
     let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(fields.len());
     for (pos, (name, _)) in fields.iter().enumerate() {
@@ -3009,10 +3163,22 @@ fn resolve_literal_order<R>(
         }
     }
     for (name, _) in want {
-        let name = name.as_deref()?;
-        order.push(*by_name.get(name)?);
+        let Some(name) = name.as_deref() else {
+            return false;
+        };
+        let Some(&pos) = by_name.get(name) else {
+            return false;
+        };
+        cache.last_order.push(pos);
     }
-    Some(order)
+    true
+}
+
+enum CoerceFail {
+    /// Mismatch carrying the original `RecipeType` back out for root diagnostics (zero clones).
+    Mismatch(RecipeType),
+    /// Concrete diagnostic (such as list unification failure) to propagate verbatim.
+    Diag(Diagnostic),
 }
 
 /// Inserts the implicit conversions that make `expr` a `target` (design §3.4 "Coercions"):
@@ -3024,97 +3190,290 @@ pub(crate) fn coerce(
     target: &RecipeType,
     code: DiagCode,
 ) -> Result<TypedExpr, Diagnostic> {
-    if expr.ty.fits(target) {
-        return Ok(expr);
-    }
-    if !can_coerce(&expr, target) {
-        return Err(error(
-            code,
-            expr.span,
-            format!("expected `{target}`, found `{}`", expr.ty),
-        ));
-    }
     let span = expr.span;
+    match coerce_inner(expr, target, code, None) {
+        Ok((typed, _)) => Ok(typed),
+        Err(CoerceFail::Mismatch(found_ty)) => Err(error(
+            code,
+            span,
+            format!("expected `{target}`, found `{found_ty}`"),
+        )),
+        Err(CoerceFail::Diag(diag)) => Err(diag),
+    }
+}
+
+/// Single-pass bottom-up coercion against [`RecipeType`], returning `(coerced, already_fit)`.
+fn coerce_inner(
+    expr: TypedExpr,
+    target: &RecipeType,
+    code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
+) -> Result<(TypedExpr, bool), CoerceFail> {
+    let span = expr.span;
+    if expr.ty == RecipeType::Nothing {
+        return Ok((expr, true));
+    }
     match (expr.node, target) {
-        (Node::Literal(Literal::Uint(number)), RecipeType::Quantity) => Ok(TypedExpr {
-            ty: RecipeType::Quantity,
-            span,
-            node: Node::Literal(Literal::Uint(number)),
-        }),
-        (Node::Literal(Literal::Uint(number)), RecipeType::Bps) => Ok(TypedExpr {
-            ty: RecipeType::Bps,
-            span,
-            node: Node::Literal(Literal::Uint(number)),
-        }),
-        (Node::Literal(Literal::Text(text)), RecipeType::Uint | RecipeType::Quantity) => {
-            let number = decimal(&text).ok_or_else(|| {
-                error(
-                    code,
-                    span,
-                    format!("`{text}` is not canonical decimal text"),
-                )
-            })?;
-            Ok(TypedExpr {
-                ty: if *target == RecipeType::Quantity {
-                    RecipeType::Quantity
-                } else {
-                    RecipeType::Uint
-                },
-                span,
-                node: Node::Literal(Literal::Uint(number)),
-            })
-        }
-        (Node::List(mut items), RecipeType::List(item)) => {
-            for slot in &mut items {
-                let placeholder = TypedExpr {
-                    ty: RecipeType::Nothing,
-                    span,
-                    node: Node::List(Vec::new()),
-                };
-                let element = core::mem::replace(slot, placeholder);
-                *slot = coerce(element, item, code)?;
-            }
-            list(items, span)
+        (Node::List(items), RecipeType::List(item_ty)) => {
+            coerce_list_inner(items, expr.ty, span, item_ty, code)
         }
         (Node::Tuple(fields), RecipeType::Tuple(want)) => {
-            let order = resolve_literal_order(&fields, want)
-                .ok_or_else(|| error(code, span, format!("expected `{target}`")))?;
-            let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
-                fields.into_iter().map(Some).collect();
-            let mut coerced = Vec::with_capacity(order.len());
-            for (want_idx, position) in order.into_iter().enumerate() {
-                if let Some((name, field)) = slots.get_mut(position).and_then(Option::take)
-                    && let Some((_, want_ty)) = want.get(want_idx)
-                {
-                    coerced.push((name, coerce(field, want_ty, code)?));
-                }
-            }
-            Ok(tuple(coerced, span))
+            coerce_tuple_inner(fields, expr.ty, span, target, want, code, order_cache)
         }
-        (node, _) => {
-            let inner = TypedExpr {
+        (node, _) => coerce_leaf_inner(
+            TypedExpr {
                 ty: expr.ty,
                 span,
                 node,
+            },
+            target,
+        ),
+    }
+}
+
+fn coerce_list_inner(
+    mut items: Vec<TypedExpr>,
+    orig_ty: RecipeType,
+    span: SourceSpan,
+    item_ty: &RecipeType,
+    code: DiagCode,
+) -> Result<(TypedExpr, bool), CoerceFail> {
+    if items.is_empty() {
+        return if matches!(&orig_ty, RecipeType::List(orig_item) if orig_item.fits(item_ty)) {
+            Ok((
+                TypedExpr {
+                    ty: orig_ty,
+                    span,
+                    node: Node::List(items),
+                },
+                true,
+            ))
+        } else {
+            Err(CoerceFail::Mismatch(orig_ty))
+        };
+    }
+    let mut all_fit = true;
+    let mut elem_cache = TupleOrderCache::default();
+    for slot in &mut items {
+        let placeholder = TypedExpr {
+            ty: RecipeType::Nothing,
+            span,
+            node: Node::List(Vec::new()),
+        };
+        let element = core::mem::replace(slot, placeholder);
+        match coerce_inner(element, item_ty, code, Some(&mut elem_cache)) {
+            Ok((coerced, fit)) => {
+                *slot = coerced;
+                all_fit &= fit;
+            }
+            Err(CoerceFail::Mismatch(_)) => return Err(CoerceFail::Mismatch(orig_ty)),
+            Err(CoerceFail::Diag(diag)) => return Err(CoerceFail::Diag(diag)),
+        }
+    }
+    if all_fit {
+        Ok((
+            TypedExpr {
+                ty: orig_ty,
+                span,
+                node: Node::List(items),
+            },
+            true,
+        ))
+    } else {
+        let coerced = list(items, span).map_err(CoerceFail::Diag)?;
+        Ok((coerced, false))
+    }
+}
+
+fn coerce_tuple_in_place_field(
+    field_expr: &mut TypedExpr,
+    want_ty: &RecipeType,
+    span: SourceSpan,
+    code: DiagCode,
+) -> Result<bool, CoerceFail> {
+    let placeholder = TypedExpr {
+        ty: RecipeType::Nothing,
+        span,
+        node: Node::List(Vec::new()),
+    };
+    let current = core::mem::replace(field_expr, placeholder);
+    let (coerced, fit) = coerce_inner(current, want_ty, code, None)?;
+    *field_expr = coerced;
+    Ok(fit)
+}
+
+fn coerce_tuple_inner(
+    mut fields: Vec<(Option<String>, TypedExpr)>,
+    orig_ty: RecipeType,
+    span: SourceSpan,
+    target: &RecipeType,
+    want: &[(Option<String>, RecipeType)],
+    code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
+) -> Result<(TypedExpr, bool), CoerceFail> {
+    if fields.len() != want.len() {
+        return Err(CoerceFail::Mismatch(orig_ty));
+    }
+    if !want.iter().all(|(name, _)| name.is_some()) {
+        return if orig_ty.fits(target) {
+            Ok((
+                TypedExpr {
+                    ty: orig_ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            ))
+        } else {
+            Err(CoerceFail::Mismatch(orig_ty))
+        };
+    }
+    let same_order = fields
+        .iter()
+        .zip(want)
+        .all(|((left, _), (right, _))| left == right);
+    if same_order {
+        let mut all_fit = true;
+        for ((_, field_expr), (_, want_ty)) in fields.iter_mut().zip(want) {
+            match coerce_tuple_in_place_field(field_expr, want_ty, span, code) {
+                Ok(fit) => all_fit &= fit,
+                Err(CoerceFail::Mismatch(_)) => return Err(CoerceFail::Mismatch(orig_ty)),
+                Err(CoerceFail::Diag(diag)) => return Err(CoerceFail::Diag(diag)),
+            }
+        }
+        return if all_fit {
+            Ok((
+                TypedExpr {
+                    ty: orig_ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            ))
+        } else {
+            Ok((tuple(fields, span), false))
+        };
+    }
+    let mut local_cache = TupleOrderCache::default();
+    let cache = order_cache.unwrap_or(&mut local_cache);
+    if !resolve_literal_order_into(&fields, want, cache) {
+        return if orig_ty.fits(target) {
+            Ok((
+                TypedExpr {
+                    ty: orig_ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            ))
+        } else {
+            Err(CoerceFail::Mismatch(orig_ty))
+        };
+    }
+    let order = cache.last_order.as_slice();
+    let mut all_fit = true;
+    for (want_idx, &field_pos) in order.iter().enumerate() {
+        let (Some((_, field_expr)), Some((_, want_ty))) =
+            (fields.get_mut(field_pos), want.get(want_idx))
+        else {
+            return Err(CoerceFail::Mismatch(orig_ty));
+        };
+        match coerce_tuple_in_place_field(field_expr, want_ty, span, code) {
+            Ok(fit) => all_fit &= fit,
+            Err(CoerceFail::Mismatch(_)) => return Err(CoerceFail::Mismatch(orig_ty)),
+            Err(CoerceFail::Diag(diag)) => return Err(CoerceFail::Diag(diag)),
+        }
+    }
+    if all_fit {
+        return Ok((
+            TypedExpr {
+                ty: orig_ty,
+                span,
+                node: Node::Tuple(fields),
+            },
+            true,
+        ));
+    }
+    Ok((tuple(reorder_tuple_fields(fields, order), span), false))
+}
+
+fn coerce_leaf_inner(
+    expr: TypedExpr,
+    target: &RecipeType,
+) -> Result<(TypedExpr, bool), CoerceFail> {
+    if expr.ty.fits(target) {
+        return Ok((expr, true));
+    }
+    let span = expr.span;
+    match (expr.node, expr.ty, target) {
+        (Node::Literal(Literal::Uint(number)), RecipeType::Uint, RecipeType::Quantity) => Ok((
+            TypedExpr {
+                ty: RecipeType::Quantity,
+                span,
+                node: Node::Literal(Literal::Uint(number)),
+            },
+            false,
+        )),
+        (Node::Literal(Literal::Uint(number)), RecipeType::Uint, RecipeType::Bps)
+            if number <= U256::from(10_000u64) =>
+        {
+            Ok((
+                TypedExpr {
+                    ty: RecipeType::Bps,
+                    span,
+                    node: Node::Literal(Literal::Uint(number)),
+                },
+                false,
+            ))
+        }
+        (Node::Literal(Literal::Text(text)), orig_ty, RecipeType::Uint | RecipeType::Quantity) => {
+            let Some(number) = decimal(&text) else {
+                return Err(CoerceFail::Mismatch(orig_ty));
             };
-            let (coercion, ty) = match inner.ty {
-                RecipeType::Asset(provenance) => {
-                    (Coercion::AssetToAddress, RecipeType::Address(provenance))
-                }
-                RecipeType::Address(provenance) => {
-                    (Coercion::AddressToAsset, RecipeType::Asset(provenance))
-                }
-                _ => return Ok(inner),
-            };
-            Ok(TypedExpr {
-                ty,
+            Ok((
+                TypedExpr {
+                    ty: if *target == RecipeType::Quantity {
+                        RecipeType::Quantity
+                    } else {
+                        RecipeType::Uint
+                    },
+                    span,
+                    node: Node::Literal(Literal::Uint(number)),
+                },
+                false,
+            ))
+        }
+        (node, RecipeType::Asset(provenance), RecipeType::Address(_)) => Ok((
+            TypedExpr {
+                ty: RecipeType::Address(provenance),
                 span,
                 node: Node::Coerce {
-                    coercion,
-                    inner: Box::new(inner),
+                    coercion: Coercion::AssetToAddress,
+                    inner: Box::new(TypedExpr {
+                        ty: RecipeType::Asset(provenance),
+                        span,
+                        node,
+                    }),
                 },
-            })
-        }
+            },
+            false,
+        )),
+        (node, RecipeType::Address(provenance), RecipeType::Asset(_)) => Ok((
+            TypedExpr {
+                ty: RecipeType::Asset(provenance),
+                span,
+                node: Node::Coerce {
+                    coercion: Coercion::AddressToAsset,
+                    inner: Box::new(TypedExpr {
+                        ty: RecipeType::Address(provenance),
+                        span,
+                        node,
+                    }),
+                },
+            },
+            false,
+        )),
+        (_, orig_ty, _) => Err(CoerceFail::Mismatch(orig_ty)),
     }
 }
 
@@ -3126,6 +3485,101 @@ fn decimal(text: &str) -> Option<U256> {
 // ---------------------------------------------------------------------------------------------
 // Address provenance of call arguments
 // ---------------------------------------------------------------------------------------------
+
+enum ExemptRecipients<'r> {
+    Small(&'r [ArgPath]),
+    Indexed(HashSet<&'r [u8]>),
+}
+
+impl<'r> ExemptRecipients<'r> {
+    fn from_slice(recipients: &'r [ArgPath]) -> Self {
+        if recipients.len() <= 8 {
+            Self::Small(recipients)
+        } else {
+            let mut set = HashSet::with_capacity(recipients.len());
+            for path in recipients {
+                set.insert(path.as_str().as_bytes());
+            }
+            Self::Indexed(set)
+        }
+    }
+
+    fn contains(&self, path: &[PathStep<'_>]) -> bool {
+        match self {
+            Self::Small(slice) => {
+                !slice.is_empty() && slice.iter().any(|exempt| matches_path(exempt, path))
+            }
+            Self::Indexed(set) => {
+                let mut buf = [0u8; ArgPath::MAX_LEN];
+                render_path_stack(path, &mut buf).is_some_and(|rendered| set.contains(rendered))
+            }
+        }
+    }
+}
+
+fn is_arg_path_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Formats `path` into `buf` using canonical [`ArgPath`] ASCII syntax (`field(.field|[u32])*`).
+/// Returns `None` if `path` cannot match any valid [`ArgPath`] (empty, leading non-field,
+/// invalid identifier characters, `Index(None)`, `index > u32::MAX`, or longer than `buf.len()`).
+fn render_path_stack<'b>(
+    path: &[PathStep<'_>],
+    buf: &'b mut [u8; ArgPath::MAX_LEN],
+) -> Option<&'b [u8]> {
+    let (first, rest) = path.split_first()?;
+    let PathStep::Field(root) = *first else {
+        return None;
+    };
+    if !is_arg_path_ident(root) {
+        return None;
+    }
+    let mut len = 0usize;
+    let push_bytes =
+        |buf: &mut [u8; ArgPath::MAX_LEN], len: &mut usize, bytes: &[u8]| -> Option<()> {
+            let end = len.checked_add(bytes.len())?;
+            buf.get_mut(*len..end)?.copy_from_slice(bytes);
+            *len = end;
+            Some(())
+        };
+    push_bytes(buf, &mut len, root.as_bytes())?;
+    let mut digits = [0u8; 10];
+    for step in rest {
+        match *step {
+            PathStep::Field(name) => {
+                if !is_arg_path_ident(name) {
+                    return None;
+                }
+                push_bytes(buf, &mut len, b".")?;
+                push_bytes(buf, &mut len, name.as_bytes())?;
+            }
+            PathStep::Index(Some(index)) => {
+                let mut n = u32::try_from(index).ok()?;
+                push_bytes(buf, &mut len, b"[")?;
+                let mut pos = digits.len();
+                loop {
+                    pos = pos.checked_sub(1)?;
+                    let digit = u8::try_from(n.checked_rem(10)?).ok()?;
+                    *digits.get_mut(pos)? = b'0'.wrapping_add(digit);
+                    n = n.checked_div(10)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                push_bytes(buf, &mut len, digits.get(pos..)?)?;
+                push_bytes(buf, &mut len, b"]")?;
+            }
+            PathStep::Index(None) => return None,
+        }
+    }
+    buf.get(..len)
+}
 
 /// Refuses an address argument of `call` whose origin is not proven (design §3.5 "Address
 /// provenance", DD-44, `E3108`).
@@ -3147,16 +3601,18 @@ pub fn check_call_provenance(call: &TypedExpr, recipients: &[ArgPath]) -> Result
         return Err(type_error(call.span, "function parameters are not a tuple"));
     };
     let mut path: SmallVec<[PathStep<'_>; 8]> = SmallVec::new();
+    let mut exempt: Option<ExemptRecipients<'_>> = None;
     for (position, ((name, _), arg)) in params.iter().zip(args).enumerate() {
         if !type_has_unproven_address(&arg.ty) {
             continue;
         }
+        let exempt_ref = exempt.get_or_insert_with(|| ExemptRecipients::from_slice(recipients));
         let first = name
             .as_deref()
             .map_or(PathStep::Index(Some(position)), PathStep::Field);
         path.clear();
         path.push(first);
-        check_arg(arg, &mut path, recipients)?;
+        check_arg(arg, &mut path, exempt_ref)?;
     }
     Ok(())
 }
@@ -3180,42 +3636,52 @@ enum PathStep<'a> {
     Index(Option<usize>),
 }
 
+#[inline]
+const fn may_contain_address(ty: &RecipeType) -> bool {
+    matches!(
+        ty,
+        RecipeType::Address(_) | RecipeType::List(_) | RecipeType::Tuple(_)
+    )
+}
+
 fn check_arg<'a>(
     arg: &'a TypedExpr,
     path: &mut SmallVec<[PathStep<'a>; 8]>,
-    recipients: &[ArgPath],
+    exempt: &ExemptRecipients<'_>,
 ) -> Result<(), Diagnostic> {
-    if !type_has_unproven_address(&arg.ty) {
-        return Ok(());
-    }
     match &arg.node {
-        Node::List(items) => items.iter().enumerate().try_for_each(|(index, item)| {
-            if !type_has_unproven_address(&item.ty) {
+        Node::List(items) => {
+            if items.len() >= 4 && !type_has_unproven_address(&arg.ty) {
                 return Ok(());
             }
-            path.push(PathStep::Index(Some(index)));
-            let result = check_arg(item, path, recipients);
-            path.pop();
-            result
-        }),
+            items.iter().enumerate().try_for_each(|(index, item)| {
+                if !may_contain_address(&item.ty) {
+                    return Ok(());
+                }
+                path.push(PathStep::Index(Some(index)));
+                let result = check_arg(item, path, exempt);
+                path.pop();
+                result
+            })
+        }
         Node::Tuple(fields) => {
             fields
                 .iter()
                 .enumerate()
                 .try_for_each(|(position, (name, field))| {
-                    if !type_has_unproven_address(&field.ty) {
+                    if !may_contain_address(&field.ty) {
                         return Ok(());
                     }
                     path.push(
                         name.as_deref()
                             .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
-                    let result = check_arg(field, path, recipients);
+                    let result = check_arg(field, path, exempt);
                     path.pop();
                     result
                 })
         }
-        _ => check_type(&arg.ty, path, arg.span, recipients),
+        _ => check_type(&arg.ty, path, arg.span, exempt),
     }
 }
 
@@ -3223,13 +3689,12 @@ fn check_type<'a>(
     ty: &'a RecipeType,
     path: &mut SmallVec<[PathStep<'a>; 8]>,
     span: SourceSpan,
-    recipients: &[ArgPath],
+    exempt: &ExemptRecipients<'_>,
 ) -> Result<(), Diagnostic> {
     match ty {
         RecipeType::Address(provenance)
             if !(provenance.is_proven()
-                || (*provenance == Provenance::Declared
-                    && recipients.iter().any(|exempt| matches_path(exempt, path)))) =>
+                || (*provenance == Provenance::Declared && exempt.contains(path))) =>
         {
             Err(error(
                 DiagCode::E3108,
@@ -3243,7 +3708,7 @@ fn check_type<'a>(
         }
         RecipeType::List(item) => {
             path.push(PathStep::Index(None));
-            let result = check_type(item, path, span, recipients);
+            let result = check_type(item, path, span, exempt);
             path.pop();
             result
         }
@@ -3256,7 +3721,7 @@ fn check_type<'a>(
                         name.as_deref()
                             .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
-                    let result = check_type(field, path, span, recipients);
+                    let result = check_type(field, path, span, exempt);
                     path.pop();
                     result
                 })
@@ -4676,5 +5141,274 @@ mod typecheck {
         ));
         assert!(has_duplicate_field(&fields, &seen, synthetic_hash, "alpha"));
         assert!(has_duplicate_field(&fields, &seen, synthetic_hash, "beta"));
+    }
+
+    #[test]
+    fn indexed_provenance_and_render_path_stack_parity_with_edge_cases() {
+        // Verify render_path_stack exact bijection vs matches_path on valid and adversarial paths.
+        let exempts: Vec<ArgPath> = (0..16)
+            .map(|i| ArgPath::new(&format!("items[{i}].recipient")).expect("valid ArgPath"))
+            .collect();
+        let indexed = ExemptRecipients::from_slice(&exempts);
+        let small = ExemptRecipients::Small(&exempts);
+
+        let valid_path = [
+            PathStep::Field("items"),
+            PathStep::Index(Some(11)),
+            PathStep::Field("recipient"),
+        ];
+        assert!(indexed.contains(&valid_path));
+        assert!(small.contains(&valid_path));
+
+        // Delimiter collision: a field literally named "items[11].recipient" must NOT match!
+        let spoof_dot = [PathStep::Field("items[11].recipient")];
+        assert!(!indexed.contains(&spoof_dot));
+        assert!(!small.contains(&spoof_dot));
+
+        // Computed list element (`Index(None)`) must NOT match.
+        let computed = [
+            PathStep::Field("items"),
+            PathStep::Index(None),
+            PathStep::Field("recipient"),
+        ];
+        assert!(!indexed.contains(&computed));
+        assert!(!small.contains(&computed));
+
+        // Leading unnamed index must NOT match.
+        let unnamed = [PathStep::Index(Some(0)), PathStep::Field("recipient")];
+        assert!(!indexed.contains(&unnamed));
+        assert!(!small.contains(&unnamed));
+
+        // Out-of-range index (> u32::MAX on 64-bit) must NOT match.
+        if let Ok(too_big) = usize::try_from(u64::from(u32::MAX).saturating_add(1)) {
+            let overflow_idx = [PathStep::Field("items"), PathStep::Index(Some(too_big))];
+            assert!(!indexed.contains(&overflow_idx));
+            assert!(!small.contains(&overflow_idx));
+        }
+
+        // Over-long path (> 256 bytes) returns None from render_path_stack and does not match.
+        let long_field = "a".repeat(ArgPath::MAX_LEN.saturating_add(4));
+        let long_path = [PathStep::Field(&long_field)];
+        let mut buf = [0u8; ArgPath::MAX_LEN];
+        assert!(render_path_stack(&long_path, &mut buf).is_none());
+        assert!(!indexed.contains(&long_path));
+    }
+
+    #[test]
+    fn single_pass_coerce_cache_and_in_place_list_unify_preserve_exact_semantics() {
+        let span = SourceSpan::new(FileId(0), 10, 20);
+        let inner_span = SourceSpan::new(FileId(0), 14, 18);
+
+        // 1. Bps > 10_000 and Quantity/Bps cross-coercion refused with outer span & outer type.
+        let over_bps = TypedExpr {
+            ty: RecipeType::Uint,
+            span,
+            node: Node::Literal(Literal::Uint(U256::from(10_001u64))),
+        };
+        let err = coerce(over_bps, &RecipeType::Bps, DiagCode::E3107).expect_err("bps > 10000");
+        assert_eq!(err.primary_span, Some(span));
+        assert!(err.message.contains("expected `bps`, found `uint`"));
+
+        let qty_lit = TypedExpr {
+            ty: RecipeType::Quantity,
+            span,
+            node: Node::Literal(Literal::Uint(U256::from(5u64))),
+        };
+        assert!(coerce(qty_lit, &RecipeType::Bps, DiagCode::E3107).is_err());
+
+        // 2. Non-canonical decimal inside nested list reports outer list span & outer list type.
+        let nested_bad = TypedExpr {
+            ty: RecipeType::List(Box::new(RecipeType::Text)),
+            span,
+            node: Node::List(vec![
+                TypedExpr {
+                    ty: RecipeType::Text,
+                    span: inner_span,
+                    node: Node::Literal(Literal::Text(String::from("42"))),
+                },
+                TypedExpr {
+                    ty: RecipeType::Text,
+                    span: inner_span,
+                    node: Node::Literal(Literal::Text(String::from("042"))),
+                },
+            ]),
+        };
+        let bad_err = coerce(
+            nested_bad,
+            &RecipeType::List(Box::new(RecipeType::Uint)),
+            DiagCode::E3107,
+        )
+        .expect_err("leading zero decimal must fail");
+        assert_eq!(bad_err.primary_span, Some(span));
+        assert!(
+            bad_err
+                .message
+                .contains("expected `list[uint]`, found `list[string]`")
+                || (bad_err.message.contains("expected `")
+                    && bad_err.message.contains("uint")
+                    && bad_err.message.contains("string")),
+            "unexpected error: {}",
+            bad_err.message
+        );
+
+        // 3. Reordered large tuples (>16 fields) inside a list exercise TupleOrderCache hit +
+        //    already_fit field-order preservation + reordering when coercion occurs.
+        let want_fields: Vec<(Option<String>, RecipeType)> = (0..20usize)
+            .map(|i| (Some(format!("f{i}")), RecipeType::Uint))
+            .collect();
+        let target = RecipeType::List(Box::new(RecipeType::Tuple(want_fields)));
+
+        let make_rev_tuple = |as_text: bool| {
+            let fields: Vec<(Option<String>, TypedExpr)> = (0..20usize)
+                .rev()
+                .map(|i| {
+                    let expr = if as_text {
+                        TypedExpr {
+                            ty: RecipeType::Text,
+                            span: inner_span,
+                            node: Node::Literal(Literal::Text(i.to_string())),
+                        }
+                    } else {
+                        TypedExpr {
+                            ty: RecipeType::Uint,
+                            span: inner_span,
+                            node: Node::Literal(Literal::Uint(U256::from(i))),
+                        }
+                    };
+                    (Some(format!("f{i}")), expr)
+                })
+                .collect();
+            tuple(fields, inner_span)
+        };
+
+        // Already-fitting reversed tuples preserve original reversed field order.
+        let fit_list =
+            list(vec![make_rev_tuple(false), make_rev_tuple(false)], span).expect("list");
+        let fit_out = coerce(fit_list, &target, DiagCode::E3107).expect("fit coerce");
+        let first_fit_name = match &fit_out.node {
+            Node::List(items) => match items.first().map(|item| &item.node) {
+                Some(Node::Tuple(fields)) => fields.first().and_then(|(n, _)| n.as_deref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(first_fit_name, Some("f19"));
+
+        // Coerced reversed tuples reorder to `want` order (`f0` first).
+        let coerce_list =
+            list(vec![make_rev_tuple(true), make_rev_tuple(true)], span).expect("list");
+        let coerced_out = coerce(coerce_list, &target, DiagCode::E3107).expect("coerce");
+        let first_reordered_name = match &coerced_out.node {
+            Node::List(items) => match items.first().map(|item| &item.node) {
+                Some(Node::Tuple(fields)) => fields.first().and_then(|(n, _)| n.as_deref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(first_reordered_name, Some("f0"));
+    }
+
+    #[test]
+    fn in_place_list_provenance_unify_preserves_unmutated_error_and_nothing_fallback() {
+        let span = SourceSpan::new(FileId(0), 10, 20);
+        let inner_span = SourceSpan::new(FileId(0), 14, 18);
+
+        // 1. In-place list provenance unification never mutates `element` on mismatch error.
+        let addr_expr = |prov| TypedExpr {
+            ty: RecipeType::Address(prov),
+            span: inner_span,
+            node: Node::Literal(Literal::Address(Address::ZERO)),
+        };
+        let holder_tuple = tuple(
+            vec![
+                (Some(String::from("a")), addr_expr(Provenance::Holder)),
+                (
+                    Some(String::from("b")),
+                    TypedExpr {
+                        ty: RecipeType::Uint,
+                        span: inner_span,
+                        node: Node::Literal(Literal::Uint(U256::from(1u64))),
+                    },
+                ),
+            ],
+            inner_span,
+        );
+        let mismatch_tuple = tuple(
+            vec![
+                (Some(String::from("a")), addr_expr(Provenance::Declared)),
+                (
+                    Some(String::from("b")),
+                    TypedExpr {
+                        ty: RecipeType::Bool,
+                        span: inner_span,
+                        node: Node::Literal(Literal::Bool(true)),
+                    },
+                ),
+            ],
+            inner_span,
+        );
+        let mut holder_ty = holder_tuple.ty.clone();
+        assert_eq!(
+            can_unify_without_replace(&holder_ty, &mismatch_tuple.ty),
+            InPlaceUnify::Mismatch
+        );
+        let unify_err = list(vec![holder_tuple, mismatch_tuple], span).expect_err("type mismatch");
+        assert!(
+            unify_err
+                .message
+                .contains("among `tuple{a: address, b: uint}`"),
+            "unexpected diagnostic message: {}",
+            unify_err.message
+        );
+        // Confirm join_provenance_in_place updates provenance in place with zero allocations.
+        let declared_ty = RecipeType::Tuple(vec![
+            (
+                Some(String::from("a")),
+                RecipeType::Address(Provenance::Declared),
+            ),
+            (Some(String::from("b")), RecipeType::Uint),
+        ]);
+        assert_eq!(
+            can_unify_without_replace(&holder_ty, &declared_ty),
+            InPlaceUnify::NeedsJoin
+        );
+        join_provenance_in_place(&mut holder_ty, &declared_ty);
+        assert_eq!(holder_ty, declared_ty);
+        assert_eq!(
+            can_unify_without_replace(&holder_ty, &declared_ty),
+            InPlaceUnify::Unchanged
+        );
+
+        // 2. NeedsNothingReplace fallback works when first element contains an empty list.
+        let empty_nested = tuple(
+            vec![(
+                Some(String::from("xs")),
+                list(Vec::new(), inner_span).expect("empty"),
+            )],
+            inner_span,
+        );
+        let populated_nested = tuple(
+            vec![(
+                Some(String::from("xs")),
+                list(
+                    vec![TypedExpr {
+                        ty: RecipeType::Uint,
+                        span: inner_span,
+                        node: Node::Literal(Literal::Uint(U256::from(7u64))),
+                    }],
+                    inner_span,
+                )
+                .expect("populated"),
+            )],
+            inner_span,
+        );
+        let unified = list(vec![empty_nested, populated_nested], span).expect("unified");
+        assert_eq!(
+            unified.ty,
+            RecipeType::List(Box::new(RecipeType::Tuple(vec![(
+                Some(String::from("xs")),
+                RecipeType::List(Box::new(RecipeType::Uint))
+            )])))
+        );
     }
 }

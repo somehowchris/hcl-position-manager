@@ -855,12 +855,111 @@ pub(in crate::model) mod tests {
     use proptest::collection::{btree_map, btree_set, vec};
     use proptest::option;
     use proptest::prelude::*;
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 
     use super::*;
     use crate::model::json::{refuses, round_trip};
     use crate::model::strategies::{
         address, asset, attr_name, b256, bps, chain, resource_address, text, type_ref, u256,
     };
+
+    fn run_proptest_parallel<S, MakeS, F>(
+        total_cases: u32,
+        seed_tag: u64,
+        make_strategy: MakeS,
+        check: F,
+    ) where
+        S: Strategy,
+        S::Value: core::fmt::Debug,
+        MakeS: Fn() -> S + Sync,
+        F: Fn(S::Value) -> Result<(), TestCaseError> + Sync,
+    {
+        const MAX_WORKERS: usize = 8;
+        let total = usize::try_from(total_cases).unwrap_or(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(total.max(1));
+        if workers <= 1 {
+            let mut seed = [0u8; 32];
+            if let Some(dst) = seed.get_mut(0..8) {
+                dst.copy_from_slice(&seed_tag.to_le_bytes());
+            }
+            let mut runner = TestRunner::new_with_rng(
+                ProptestConfig {
+                    cases: total_cases,
+                    failure_persistence: None,
+                    ..ProptestConfig::default()
+                },
+                TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
+            );
+            let strategy = make_strategy();
+            let res = runner.run(&strategy, &check);
+            assert!(res.is_ok(), "proptest failed: {res:?}");
+            return;
+        }
+        let workers_u32 = u32::try_from(workers).unwrap_or(1).max(1);
+        let base_cases = total_cases.checked_div(workers_u32).unwrap_or(0);
+        let rem_cases = total_cases.checked_rem(workers_u32).unwrap_or(0);
+        let next_worker = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                loop {
+                    let worker_idx = next_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if worker_idx >= workers {
+                        break;
+                    }
+                    let w_u32 = u32::try_from(worker_idx).unwrap_or(0);
+                    let worker_cases = base_cases.saturating_add(u32::from(w_u32 < rem_cases));
+                    if worker_cases == 0 {
+                        continue;
+                    }
+                    let mut seed = [0u8; 32];
+                    if let Some(dst) = seed.get_mut(0..8) {
+                        dst.copy_from_slice(&seed_tag.to_le_bytes());
+                    }
+                    if let Some(dst) = seed.get_mut(8..16) {
+                        dst.copy_from_slice(&u64::from(w_u32).to_le_bytes());
+                    }
+                    let mut runner = TestRunner::new_with_rng(
+                        ProptestConfig {
+                            cases: worker_cases,
+                            failure_persistence: None,
+                            ..ProptestConfig::default()
+                        },
+                        TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
+                    );
+                    let strategy = make_strategy();
+                    let res = runner.run(&strategy, &check);
+                    assert!(res.is_ok(), "proptest failed: {res:?}");
+                }
+            };
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    fn lower_slug() -> impl Strategy<Value = String> {
+        vec(b'a'..=b'z', 1..=6).prop_map(|bytes| String::from_utf8(bytes).expect("ascii"))
+    }
+
+    fn ident_string(max_tail: usize) -> impl Strategy<Value = String> {
+        const HEAD_BYTES: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+        const TAIL_BYTES: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+        (0..HEAD_BYTES.len(), vec(0..TAIL_BYTES.len(), 0..=max_tail)).prop_map(
+            |(head_idx, tail_idxs)| {
+                let mut bytes = Vec::with_capacity(tail_idxs.len().saturating_add(1));
+                bytes.push(HEAD_BYTES.get(head_idx).copied().unwrap_or(b'a'));
+                for idx in tail_idxs {
+                    bytes.push(TAIL_BYTES.get(idx).copied().unwrap_or(b'a'));
+                }
+                String::from_utf8(bytes).expect("ascii identifier")
+            },
+        )
+    }
 
     const KEY_A: Address = address!("0x00000000000000000000000000000000000000a1");
     const KEY_B: Address = address!("0x00000000000000000000000000000000000000b2");
@@ -1086,11 +1185,11 @@ pub(in crate::model) mod tests {
 
     fn mandate() -> impl Strategy<Value = MandateV2> {
         (
-            "[a-z]{1,6}",
+            lower_slug(),
             btree_set(chain(), 0..3),
-            btree_set("[a-z]{1,6}", 0..3),
+            btree_set(lower_slug(), 0..3),
             (bps(), bps(), bps(), any::<u32>(), any::<bool>()),
-            btree_map("[a-z]{1,6}", (chain(), address()), 0..2),
+            btree_map(lower_slug(), (chain(), address()), 0..2),
             vec((u256(), 1..=u64::MAX), 0..2),
         )
             .prop_map(|(name, chains, protocols, scalars, recipients, caps)| {
@@ -1131,7 +1230,7 @@ pub(in crate::model) mod tests {
             btree_map(text(), account_decl(), 0..3),
             vec(desired_resource(), 0..3),
             btree_map(text(), policy(), 0..2),
-            btree_map("[a-z]{1,6}", mandate(), 0..2),
+            btree_map(lower_slug(), mandate(), 0..2),
         )
             .prop_map(
                 |(workspace, base_currency, accounts, resources, policies, mandates)| {
@@ -1294,43 +1393,63 @@ pub(in crate::model) mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn model_desired_state_round_trips(state in desired_state()) {
-            prop_assert_eq!(&round_trip(&state), &state);
-            prop_assert_eq!(round_trip(&state).digest(), state.digest());
-        }
+    #[test]
+    fn model_desired_state_round_trips() {
+        run_proptest_parallel(256, 0x1001, desired_state, |state| {
+            let restored = round_trip(&state);
+            prop_assert_eq!(&restored, &state);
+            prop_assert_eq!(restored.digest(), state.digest());
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn model_desired_attr_value_round_trips(value in attr_value()) {
+    #[test]
+    fn model_desired_attr_value_round_trips() {
+        run_proptest_parallel(256, 0x1002, attr_value, |value| {
             prop_assert_eq!(round_trip(&value), value);
-        }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn model_desired_weight_map_round_trips(weights in weight_map()) {
+    #[test]
+    fn model_desired_weight_map_round_trips() {
+        run_proptest_parallel(256, 0x1003, weight_map, |weights| {
             prop_assert_eq!(&round_trip(&weights), &weights);
             for &(key, share) in weights.entries() {
                 prop_assert_eq!(weights.share(&key), Some(share));
             }
-        }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn model_desired_attr_name_round_trips(name in "[A-Za-z_][A-Za-z0-9_]{0,16}") {
-            let attr = AttrName::new(&name).expect("valid by construction");
-            prop_assert_eq!(attr.as_str(), name.as_str());
-            prop_assert_eq!(round_trip(&attr), attr);
-        }
+    #[test]
+    fn model_desired_attr_name_round_trips() {
+        run_proptest_parallel(
+            256,
+            0x1004,
+            || ident_string(16),
+            |name| {
+                let attr = AttrName::new(&name).expect("valid by construction");
+                prop_assert_eq!(attr.as_str(), name.as_str());
+                prop_assert_eq!(round_trip(&attr), attr);
+                Ok(())
+            },
+        );
+    }
 
-        #[test]
-        fn model_desired_attr_name_order_is_text_order(
-            a in "[A-Za-z_][A-Za-z0-9_]{0,3}",
-            b in "[A-Za-z_][A-Za-z0-9_]{0,3}",
-        ) {
-            let left = AttrName::new(&a).expect("valid");
-            let right = AttrName::new(&b).expect("valid");
-            prop_assert_eq!(left.cmp(&right), a.cmp(&b));
-        }
-
+    #[test]
+    fn model_desired_attr_name_order_is_text_order() {
+        run_proptest_parallel(
+            256,
+            0x1005,
+            || (ident_string(3), ident_string(3)),
+            |(a, b)| {
+                let left = AttrName::new(&a).expect("valid");
+                let right = AttrName::new(&b).expect("valid");
+                prop_assert_eq!(left.cmp(&right), a.cmp(&b));
+                Ok(())
+            },
+        );
     }
 
     #[test]

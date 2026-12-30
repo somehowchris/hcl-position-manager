@@ -656,7 +656,7 @@ fn mul_div_u128_by_const_up(a: u128, b: u64, d: u64, recip: Recip64) -> u128 {
     q.wrapping_add(u128::from(rem))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FluidDecimalScale {
     Identity,
     /// `token_decimals > 12`: `adjust` divides by `factor`, `normalize` multiplies by `factor`.
@@ -874,8 +874,27 @@ fn div_u256_by_u128_exact_pair(
     rhs_num: [u64; 4],
     rhs_den: u128,
 ) -> (u128, u128) {
-    let (_, lhs_hi) = split_u128(lhs_den);
-    let (_, rhs_hi) = split_u128(rhs_den);
+    let (lhs_d0, lhs_hi) = split_u128(lhs_den);
+    let (rhs_d0, rhs_hi) = split_u128(rhs_den);
+    if lhs_hi == 0 && rhs_hi == 0 && lhs_d0 > 1 && rhs_d0 > 1 {
+        let (ls, rs) = (lhs_d0.leading_zeros(), rhs_d0.leading_zeros());
+        let (ld, rd) = (lhs_d0.wrapping_shl(ls), rhs_d0.wrapping_shl(rs));
+        let (lv, rv) = reciprocal_2by1_pair(ld, rd);
+        let lr = Recip64 {
+            d_norm: ld,
+            v: lv,
+            shift: ls,
+        };
+        let rr = Recip64 {
+            d_norm: rd,
+            v: rv,
+            shift: rs,
+        };
+        return (
+            lr.div_u192_to_u128(lhs_num[0], lhs_num[1], lhs_num[2]),
+            rr.div_u192_to_u128(rhs_num[0], rhs_num[1], rhs_num[2]),
+        );
+    }
     if lhs_hi == 0 || rhs_hi == 0 {
         return (
             div_u256_by_u128_exact(lhs_num, lhs_den),
@@ -931,40 +950,145 @@ fn div_u256_by_u128_exact_pair(
     (lhs_q, rhs_q)
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "eliminates 80-byte Option<(u128; 5)> sret stack round-trip inside Fluid dual-curve quote"
-)]
-#[inline(always)]
-fn fluid_swap_u128(
-    reserve_in: u128,
-    reserve_out: u128,
-    cap: u128,
-    input: u128,
-    fee_factor_u64: u64,
-    retained_factor_u64: u64,
-) -> Option<(u128, u128, u128, u128, u128)> {
-    if input == 0 {
-        return Some((reserve_in, reserve_out, cap, 0, 0));
-    }
-    let net = mul_div_u128_by_const_down(input, fee_factor_u64, PPM_U64, RECIP_PPM);
-    let output = if net == 0 {
+#[inline]
+fn fluid_dual_outputs_u128(
+    inp: &FluidU128Inputs,
+    col_input: u128,
+    debt_input: u128,
+) -> Option<(u128, u128, u128, u128)> {
+    let col_net = if col_input == 0 {
         0
     } else {
-        let den = reserve_in.checked_add(net)?;
-        // Since `reserve_in > 0` for enabled curves, `net < den => output < reserve_out < 2^128`.
-        div_u256_by_u128_exact(mul_u128_wide(net, reserve_out), den)
+        mul_div_u128_by_const_down(col_input, inp.fee_factor_u64, PPM_U64, RECIP_PPM)
     };
-    let retained = mul_div_u128_by_const_down(
-        input,
-        retained_factor_u64,
-        FLUID_RETAINED_DENOM_U64,
-        RECIP_1E8,
-    );
-    let next_in = reserve_in.checked_add(retained)?;
-    let next_out = reserve_out.checked_sub(output)?;
-    let next_cap = cap.checked_sub(output)?;
-    Some((next_in, next_out, next_cap, output, input.wrapping_sub(net)))
+    let debt_net = if debt_input == 0 {
+        0
+    } else {
+        mul_div_u128_by_const_down(debt_input, inp.fee_factor_u64, PPM_U64, RECIP_PPM)
+    };
+    let (col_out, debt_out) = if col_net != 0 && debt_net != 0 {
+        div_u256_by_u128_exact_pair(
+            mul_u128_wide(col_net, inp.col_out_res),
+            inp.col_in_res.checked_add(col_net)?,
+            mul_u128_wide(debt_net, inp.debt_out_res),
+            inp.debt_in_res.checked_add(debt_net)?,
+        )
+    } else {
+        let co = if col_net == 0 {
+            0
+        } else {
+            div_u256_by_u128_exact(
+                mul_u128_wide(col_net, inp.col_out_res),
+                inp.col_in_res.checked_add(col_net)?,
+            )
+        };
+        let do_ = if debt_net == 0 {
+            0
+        } else {
+            div_u256_by_u128_exact(
+                mul_u128_wide(debt_net, inp.debt_out_res),
+                inp.debt_in_res.checked_add(debt_net)?,
+            )
+        };
+        (co, do_)
+    };
+    Some((
+        col_out,
+        col_input.wrapping_sub(col_net),
+        debt_out,
+        debt_input.wrapping_sub(debt_net),
+    ))
+}
+
+#[inline]
+fn fluid_check_onchain_limits(
+    raw_in: u128,
+    amount: u128,
+    half_total: u128,
+) -> Result<(), ProtocolError> {
+    if raw_in < 100 || !(1_000_000..(1u128 << 96)).contains(&amount) {
+        return Err(ProtocolError::InvalidParameters(
+            "Fluid input is outside the core's raw or adjusted amount range",
+        ));
+    }
+    if amount > half_total {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Fluid input exceeds half the enabled imaginary input reserves",
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FluidU128Inputs {
+    col_in_res: u128,
+    col_out_res: u128,
+    col_cap: u128,
+    debt_in_res: u128,
+    debt_out_res: u128,
+    debt_cap: u128,
+    in_scale: FluidDecimalScale,
+    out_scale: FluidDecimalScale,
+    fee_factor_u64: u64,
+    col_enabled: bool,
+    debt_enabled: bool,
+}
+
+impl FluidU128Inputs {
+    #[inline]
+    fn extract(
+        curves: &FluidDualCurve,
+        token_decimals: [u8; 2],
+        fee_ppm: u32,
+        direction: SwapDirection,
+    ) -> Option<Self> {
+        let (scale0, scale1) = (
+            FluidDecimalScale::new(token_decimals[0])?,
+            FluidDecimalScale::new(token_decimals[1])?,
+        );
+        let (in_scale, out_scale, c_in, c_out, c_cap, d_in, d_out, d_cap) = match direction {
+            SwapDirection::ZeroForOne => (
+                scale0,
+                scale1,
+                curves.col_r0,
+                curves.col_r1,
+                curves.col_max_out_1,
+                curves.debt_r0,
+                curves.debt_r1,
+                curves.debt_max_out_1,
+            ),
+            SwapDirection::OneForZero => (
+                scale1,
+                scale0,
+                curves.col_r1,
+                curves.col_r0,
+                curves.col_max_out_0,
+                curves.debt_r1,
+                curves.debt_r0,
+                curves.debt_max_out_0,
+            ),
+        };
+        Some(Self {
+            col_in_res: u256_bytes_to_u128(c_in)?,
+            col_out_res: u256_bytes_to_u128(c_out)?,
+            col_cap: u256_bytes_to_u128(c_cap)?,
+            debt_in_res: u256_bytes_to_u128(d_in)?,
+            debt_out_res: u256_bytes_to_u128(d_out)?,
+            debt_cap: u256_bytes_to_u128(d_cap)?,
+            in_scale,
+            out_scale,
+            fee_factor_u64: u64::from(1_000_000u32.wrapping_sub(fee_ppm)),
+            col_enabled: (curves.flags & FluidDualCurve::COLLATERAL_ENABLED) != 0,
+            debt_enabled: (curves.flags & FluidDualCurve::DEBT_ENABLED) != 0,
+        })
+    }
+
+    #[inline]
+    const fn reserves_valid(&self) -> bool {
+        !(self.col_enabled && (self.col_in_res == 0 || self.col_out_res == 0))
+            && !(self.debt_enabled && (self.debt_in_res == 0 || self.debt_out_res == 0))
+    }
 }
 
 #[expect(
@@ -994,83 +1118,48 @@ fn quote_fluid_t1_u128_fast(
         )));
     }
 
-    let col_r0 = u256_bytes_to_u128(curves.col_r0)?;
-    let col_r1 = u256_bytes_to_u128(curves.col_r1)?;
-    let debt_r0 = u256_bytes_to_u128(curves.debt_r0)?;
-    let debt_r1 = u256_bytes_to_u128(curves.debt_r1)?;
-    let col_cap0 = u256_bytes_to_u128(curves.col_max_out_0)?;
-    let col_cap1 = u256_bytes_to_u128(curves.col_max_out_1)?;
-    let debt_cap0 = u256_bytes_to_u128(curves.debt_max_out_0)?;
-    let debt_cap1 = u256_bytes_to_u128(curves.debt_max_out_1)?;
-
-    let fee_factor_u64 = u64::from(1_000_000u32.wrapping_sub(fee_ppm));
+    let inp = FluidU128Inputs::extract(curves, token_decimals, fee_ppm, direction)?;
     let retained_factor_u64 =
         u64::from(100_000_000 - fee_ppm * u32::from(curves.revenue_cut_percent));
-    let scale0 = FluidDecimalScale::new(token_decimals[0])?;
-    let scale1 = FluidDecimalScale::new(token_decimals[1])?;
-    let (in_scale, out_scale) = match direction {
-        SwapDirection::ZeroForOne => (scale0, scale1),
-        SwapDirection::OneForZero => (scale1, scale0),
-    };
-    let amount = in_scale.adjust(raw_in)?;
+    let amount = inp.in_scale.adjust(raw_in)?;
     if amount == 0 {
         return Some(Err(ProtocolError::ZeroInputAmount));
     }
-
-    let col_enabled = (curves.flags & FluidDualCurve::COLLATERAL_ENABLED) != 0;
-    let debt_enabled = (curves.flags & FluidDualCurve::DEBT_ENABLED) != 0;
-    let (col_in_res, col_out_res, col_cap, debt_in_res, debt_out_res, debt_cap) = match direction {
-        SwapDirection::ZeroForOne => (col_r0, col_r1, col_cap1, debt_r0, debt_r1, debt_cap1),
-        SwapDirection::OneForZero => (col_r1, col_r0, col_cap0, debt_r1, debt_r0, debt_cap0),
-    };
-    if (col_enabled && (col_in_res == 0 || col_out_res == 0))
-        || (debt_enabled && (debt_in_res == 0 || debt_out_res == 0))
-    {
+    if !inp.reserves_valid() {
         return Some(Err(ProtocolError::InvalidParameters(
             "enabled Fluid curve lacks imaginary reserves",
         )));
     }
 
     if policy == FluidSplitPolicy::OnChain {
-        if raw_in < 100 || !(1_000_000..(1u128 << 96)).contains(&amount) {
-            return Some(Err(ProtocolError::InvalidParameters(
-                "Fluid input is outside the core's raw or adjusted amount range",
-            )));
-        }
-        let total = (if col_enabled { col_in_res } else { 0 }).checked_add(if debt_enabled {
-            debt_in_res
-        } else {
-            0
-        })?;
-        if amount > (total >> 1) {
-            return Some(Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "Fluid input exceeds half the enabled imaginary input reserves",
-            }));
+        let total = (if inp.col_enabled { inp.col_in_res } else { 0 })
+            .checked_add(if inp.debt_enabled { inp.debt_in_res } else { 0 })?;
+        if let Err(err) = fluid_check_onchain_limits(raw_in, amount, total >> 1) {
+            return Some(Err(err));
         }
     }
 
-    let net_all = mul_div_u128_by_const_down(amount, fee_factor_u64, PPM_U64, RECIP_PPM);
-    let upper = if col_enabled {
+    let net_all = mul_div_u128_by_const_down(amount, inp.fee_factor_u64, PPM_U64, RECIP_PPM);
+    let upper = if inp.col_enabled {
         fluid_max_input_u128(
-            col_in_res,
-            col_out_res,
-            col_cap,
+            inp.col_in_res,
+            inp.col_out_res,
+            inp.col_cap,
             amount,
             net_all,
-            fee_factor_u64,
+            inp.fee_factor_u64,
         )?
     } else {
         0
     };
-    let debt_max = if debt_enabled {
+    let debt_max = if inp.debt_enabled {
         fluid_max_input_u128(
-            debt_in_res,
-            debt_out_res,
-            debt_cap,
+            inp.debt_in_res,
+            inp.debt_out_res,
+            inp.debt_cap,
             amount,
             net_all,
-            fee_factor_u64,
+            inp.fee_factor_u64,
         )?
     } else {
         0
@@ -1085,20 +1174,20 @@ fn quote_fluid_t1_u128_fast(
     let col_input = if lower == upper && policy == FluidSplitPolicy::Constrained {
         lower
     } else {
-        let ideal = match (col_enabled, debt_enabled) {
+        let ideal = match (inp.col_enabled, inp.debt_enabled) {
             (false, _) => 0,
             (true, false) => amount,
             (true, true) => {
-                let col_arg = fluid_root_arg_u256(col_in_res, col_out_res)?;
-                let debt_arg = fluid_root_arg_u256(debt_in_res, debt_out_res)?;
-                let (col_root, debt_root) = isqrt_u256_pair(col_arg, debt_arg);
-                let sum_in = debt_in_res.checked_add(amount)?;
+                let (col_root, debt_root) = isqrt_u256_pair(
+                    fluid_root_arg_u256(inp.col_in_res, inp.col_out_res)?,
+                    fluid_root_arg_u256(inp.debt_in_res, inp.debt_out_res)?,
+                );
                 let den = col_root.checked_add(debt_root)?;
                 if den == 0 {
                     return None;
                 }
-                let left = mul_u128_wide(sum_in, col_root);
-                let right = mul_u128_wide(col_in_res, debt_root);
+                let left = mul_u128_wide(inp.debt_in_res.checked_add(amount)?, col_root);
+                let right = mul_u128_wide(inp.col_in_res, debt_root);
                 sub_limbs_4(left, right)
                     .map_or(0, |diff| div_u256_by_u128_exact(diff, den).min(amount))
             }
@@ -1113,96 +1202,35 @@ fn quote_fluid_t1_u128_fast(
     };
 
     let debt_input = amount.wrapping_sub(col_input);
-    let (
-        (next_col_in, next_col_out, next_col_cap, col_out, col_fee),
-        (next_debt_in, next_debt_out, next_debt_cap, debt_out, debt_fee),
-    ) = if col_input != 0 && debt_input != 0 {
-        let col_net = mul_div_u128_by_const_down(col_input, fee_factor_u64, PPM_U64, RECIP_PPM);
-        let debt_net = mul_div_u128_by_const_down(debt_input, fee_factor_u64, PPM_U64, RECIP_PPM);
-        let (col_out, debt_out) = if col_net != 0 && debt_net != 0 {
-            let col_denom = col_in_res.checked_add(col_net)?;
-            let debt_denom = debt_in_res.checked_add(debt_net)?;
-            div_u256_by_u128_exact_pair(
-                mul_u128_wide(col_net, col_out_res),
-                col_denom,
-                mul_u128_wide(debt_net, debt_out_res),
-                debt_denom,
-            )
+    let (col_out, col_fee, debt_out, debt_fee) =
+        fluid_dual_outputs_u128(&inp, col_input, debt_input)?;
+    let retained = |input| {
+        if input == 0 {
+            0
         } else {
-            let co = if col_net == 0 {
-                0
-            } else {
-                div_u256_by_u128_exact(
-                    mul_u128_wide(col_net, col_out_res),
-                    col_in_res.checked_add(col_net)?,
-                )
-            };
-            let do_ = if debt_net == 0 {
-                0
-            } else {
-                div_u256_by_u128_exact(
-                    mul_u128_wide(debt_net, debt_out_res),
-                    debt_in_res.checked_add(debt_net)?,
-                )
-            };
-            (co, do_)
-        };
-        let col_retained = mul_div_u128_by_const_down(
-            col_input,
-            retained_factor_u64,
-            FLUID_RETAINED_DENOM_U64,
-            RECIP_1E8,
-        );
-        let debt_retained = mul_div_u128_by_const_down(
-            debt_input,
-            retained_factor_u64,
-            FLUID_RETAINED_DENOM_U64,
-            RECIP_1E8,
-        );
-        (
-            (
-                col_in_res.checked_add(col_retained)?,
-                col_out_res.checked_sub(col_out)?,
-                col_cap.checked_sub(col_out)?,
-                col_out,
-                col_input.wrapping_sub(col_net),
-            ),
-            (
-                debt_in_res.checked_add(debt_retained)?,
-                debt_out_res.checked_sub(debt_out)?,
-                debt_cap.checked_sub(debt_out)?,
-                debt_out,
-                debt_input.wrapping_sub(debt_net),
-            ),
-        )
-    } else {
-        (
-            fluid_swap_u128(
-                col_in_res,
-                col_out_res,
-                col_cap,
-                col_input,
-                fee_factor_u64,
+            mul_div_u128_by_const_down(
+                input,
                 retained_factor_u64,
-            )?,
-            fluid_swap_u128(
-                debt_in_res,
-                debt_out_res,
-                debt_cap,
-                debt_input,
-                fee_factor_u64,
-                retained_factor_u64,
-            )?,
-        )
+                FLUID_RETAINED_DENOM_U64,
+                RECIP_1E8,
+            )
+        }
     };
+    let next_col_in = inp.col_in_res.checked_add(retained(col_input))?;
+    let next_col_out = inp.col_out_res.checked_sub(col_out)?;
+    let next_col_cap = inp.col_cap.checked_sub(col_out)?;
+    let next_debt_in = inp.debt_in_res.checked_add(retained(debt_input))?;
+    let next_debt_out = inp.debt_out_res.checked_sub(debt_out)?;
+    let next_debt_cap = inp.debt_cap.checked_sub(debt_out)?;
 
-    let out_col_norm = out_scale.normalize(col_out)?;
-    let out_debt_norm = out_scale.normalize(debt_out)?;
-    let amount_out = out_col_norm.checked_add(out_debt_norm)?;
-    let fee_paid = in_scale.normalize(col_fee.checked_add(debt_fee)?)?;
+    let amount_out = inp
+        .out_scale
+        .normalize(col_out)?
+        .checked_add(inp.out_scale.normalize(debt_out)?)?;
+    let fee_paid = inp.in_scale.normalize(col_fee.checked_add(debt_fee)?)?;
 
     let mut next_curves = *curves;
-    let (res0_adj, res1_adj) = match direction {
+    let (res0_adj, res1_adj, scale0, scale1) = match direction {
         SwapDirection::ZeroForOne => {
             next_curves.col_r0 = u128_to_u256_bytes(next_col_in);
             next_curves.col_r1 = u128_to_u256_bytes(next_col_out);
@@ -1211,8 +1239,11 @@ fn quote_fluid_t1_u128_fast(
             next_curves.col_max_out_1 = u128_to_u256_bytes(next_col_cap);
             next_curves.debt_max_out_1 = u128_to_u256_bytes(next_debt_cap);
             (
-                col_cap0.checked_add(debt_cap0)?,
+                u256_bytes_to_u128(curves.col_max_out_0)?
+                    .checked_add(u256_bytes_to_u128(curves.debt_max_out_0)?)?,
                 next_col_cap.checked_add(next_debt_cap)?,
+                inp.in_scale,
+                inp.out_scale,
             )
         }
         SwapDirection::OneForZero => {
@@ -1224,7 +1255,10 @@ fn quote_fluid_t1_u128_fast(
             next_curves.debt_max_out_0 = u128_to_u256_bytes(next_debt_cap);
             (
                 next_col_cap.checked_add(next_debt_cap)?,
-                col_cap1.checked_add(debt_cap1)?,
+                u256_bytes_to_u128(curves.col_max_out_1)?
+                    .checked_add(u256_bytes_to_u128(curves.debt_max_out_1)?)?,
+                inp.out_scale,
+                inp.in_scale,
             )
         }
     };
@@ -1244,7 +1278,130 @@ fn quote_fluid_t1_u128_fast(
     )))
 }
 
-#[inline]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedShiftedPool {
+    eff_out: u128,
+    in_s: u128,
+    max_allowed_out: u128,
+    fee_factor: u128,
+    fee_ppm: u32,
+}
+
+impl PreparedShiftedPool {
+    #[expect(
+        clippy::inline_always,
+        reason = "zero-overhead reserve extraction shared across direct and prepared shifted CP paths"
+    )]
+    #[inline(always)]
+    fn extract_with_reals(
+        view: &ShiftedCpPoolView,
+        fictitious: Option<[U256; 2]>,
+        direction: SwapDirection,
+    ) -> Option<(Self, u128, u128)> {
+        let (real_in_u, real_out_u, virt_in_u, virt_out_u, fee_ppm, max_out_u) = match direction {
+            SwapDirection::ZeroForOne => (
+                view.real_r0,
+                view.real_r1,
+                view.virtual_r0,
+                view.virtual_r1,
+                view.fee_ppm_01,
+                view.max_out_1,
+            ),
+            SwapDirection::OneForZero => (
+                view.real_r1,
+                view.real_r0,
+                view.virtual_r1,
+                view.virtual_r0,
+                view.fee_ppm_10,
+                view.max_out_0,
+            ),
+        };
+        if fee_ppm >= 1_000_000
+            || fictitious.is_some() != (view.flavor == ShiftedFlavor::SmardexFictitious)
+        {
+            return None;
+        }
+        let real_in = u256_to_u128_fast(real_in_u)?;
+        let real_out = u256_to_u128_fast(real_out_u)?;
+        if real_out == 0 {
+            return None;
+        }
+        let max_out = u256_to_u128_fast(max_out_u)?;
+        let (eff_in, eff_out) = if let Some([r0, r1]) = fictitious {
+            let (a, b) = match direction {
+                SwapDirection::ZeroForOne => (r0, r1),
+                SwapDirection::OneForZero => (r1, r0),
+            };
+            (u256_to_u128_fast(a)?, u256_to_u128_fast(b)?)
+        } else {
+            (
+                real_in.checked_add(u256_to_u128_fast(virt_in_u)?)?,
+                real_out.checked_add(u256_to_u128_fast(virt_out_u)?)?,
+            )
+        };
+        if eff_in == 0 || eff_out == 0 {
+            return None;
+        }
+        let in_s = eff_in.checked_mul(u128::from(PPM_U64))?;
+        let max_allowed_out = if max_out != 0 {
+            max_out.min(real_out.wrapping_sub(1))
+        } else {
+            real_out.wrapping_sub(1)
+        };
+        Some((
+            Self {
+                eff_out,
+                in_s,
+                max_allowed_out,
+                fee_factor: u128::from(1_000_000u32.wrapping_sub(fee_ppm)),
+                fee_ppm,
+            },
+            real_in,
+            real_out,
+        ))
+    }
+
+    #[inline]
+    pub(super) fn try_prepare(
+        view: &ShiftedCpPoolView,
+        fictitious: Option<[U256; 2]>,
+        direction: SwapDirection,
+    ) -> Option<Self> {
+        Self::extract_with_reals(view, fictitious, direction).map(|(p, _, _)| p)
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "single-division shifted CP output kernel shared across direct and prepared paths"
+    )]
+    #[inline(always)]
+    fn eval_u128(&self, amt: u128) -> Option<Result<(u128, u128), ProtocolError>> {
+        if amt == 0 {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let dx_f = amt.checked_mul(self.fee_factor)?;
+        let den = self.in_s.checked_add(dx_f)?;
+        let amount_out = div_u256_by_u128_exact(mul_u128_wide(dx_f, self.eff_out), den);
+        if amount_out > self.max_allowed_out {
+            return Some(Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "shifted constant-product output exceeds withdrawable liquidity",
+            }));
+        }
+        let fee_paid = mul_div_u128_by_const_up(amt, u64::from(self.fee_ppm), PPM_U64, RECIP_PPM);
+        Some(Ok((amount_out, fee_paid)))
+    }
+
+    #[inline]
+    pub(super) fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        let amt = u256_to_u128_fast(amount_in)?;
+        Some(
+            self.eval_u128(amt)?
+                .map(|(out, fee)| (U256::from(out), U256::from(fee))),
+        )
+    }
+}
+
 fn quote_shifted_cp_u128_fast(
     view: &ShiftedCpPoolView,
     direction: SwapDirection,
@@ -1252,71 +1409,12 @@ fn quote_shifted_cp_u128_fast(
     fictitious: Option<[U256; 2]>,
 ) -> Option<Result<ShiftedCpQuote, ProtocolError>> {
     let amt = u256_to_u128_fast(amount_in)?;
-    let (real_in_u, real_out_u, virt_in_u, virt_out_u, fee_ppm, max_out_u) = match direction {
-        SwapDirection::ZeroForOne => (
-            view.real_r0,
-            view.real_r1,
-            view.virtual_r0,
-            view.virtual_r1,
-            view.fee_ppm_01,
-            view.max_out_1,
-        ),
-        SwapDirection::OneForZero => (
-            view.real_r1,
-            view.real_r0,
-            view.virtual_r1,
-            view.virtual_r0,
-            view.fee_ppm_10,
-            view.max_out_0,
-        ),
+    let (fast, real_in, real_out) =
+        PreparedShiftedPool::extract_with_reals(view, fictitious, direction)?;
+    let (amount_out, fee_paid) = match fast.eval_u128(amt)? {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
     };
-    if amt == 0 {
-        return Some(Err(ProtocolError::ZeroInputAmount));
-    }
-    if fee_ppm >= 1_000_000 {
-        return Some(Err(ProtocolError::InvalidParameters(
-            "swap fee_ppm must be < 1_000_000",
-        )));
-    }
-    let real_in = u256_to_u128_fast(real_in_u)?;
-    let real_out = u256_to_u128_fast(real_out_u)?;
-    if real_out == 0 {
-        return Some(Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "zero real output reserve in shifted constant-product pool",
-        }));
-    }
-    let max_out = u256_to_u128_fast(max_out_u)?;
-    let (eff_in, eff_out) = if let Some([r0, r1]) = fictitious {
-        let (a, b) = match direction {
-            SwapDirection::ZeroForOne => (r0, r1),
-            SwapDirection::OneForZero => (r1, r0),
-        };
-        (u256_to_u128_fast(a)?, u256_to_u128_fast(b)?)
-    } else {
-        (
-            real_in.checked_add(u256_to_u128_fast(virt_in_u)?)?,
-            real_out.checked_add(u256_to_u128_fast(virt_out_u)?)?,
-        )
-    };
-    if eff_in == 0 || eff_out == 0 {
-        return Some(Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "zero effective reserve in shifted constant-product pool",
-        }));
-    }
-    let fee_factor = u128::from(1_000_000u32.wrapping_sub(fee_ppm));
-    let dx_f = amt.checked_mul(fee_factor)?;
-    let in_s = eff_in.checked_mul(u128::from(PPM_U64))?;
-    let den = in_s.checked_add(dx_f)?;
-    let fee_paid = mul_div_u128_by_const_up(amt, u64::from(fee_ppm), PPM_U64, RECIP_PPM);
-    let amount_out = div_u256_by_u128_exact(mul_u128_wide(dx_f, eff_out), den);
-    if amount_out >= real_out || (max_out != 0 && amount_out > max_out) {
-        return Some(Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "shifted constant-product output exceeds withdrawable liquidity",
-        }));
-    }
     let new_real_in = real_in.checked_add(amt)?;
     let new_real_out = real_out.wrapping_sub(amount_out);
     let (new_real_r0, new_real_r1) = match direction {
@@ -2414,6 +2512,196 @@ pub fn quote_fluid_t1_exact_in(
         amount_in,
         FluidSplitPolicy::Constrained,
     )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FluidDiv128 {
+    One,
+    U64(Recip64),
+    U128(Recip128),
+}
+
+impl FluidDiv128 {
+    #[inline]
+    fn new(den: u128) -> Self {
+        let (d0, d1) = split_u128(den);
+        if d1 != 0 {
+            Self::U128(Recip128::new(den))
+        } else if d0 == 1 {
+            Self::One
+        } else {
+            Self::U64(Recip64::new(d0))
+        }
+    }
+
+    #[inline]
+    fn div_u256_exact(self, limbs: [u64; 4]) -> Option<u128> {
+        match self {
+            Self::One => Some(join_u128(limbs[0], limbs[1])),
+            Self::U64(r) => Some(r.div_u192_to_u128(limbs[0], limbs[1], limbs[2])),
+            Self::U128(r) => r.div_rem_u256_to_u128_checked(limbs).map(|(q, _)| q),
+        }
+    }
+}
+
+/// Prepared immutable read-only Fluid DEX T1 context precomputing dual 256-bit square roots
+/// (`col_root`, `debt_root`), split denominator reciprocal, and exact directional cap input
+/// ceilings once per pool state, matching [`quote_fluid_t1_with_policy`] to 0 wei.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedFluidT1 {
+    inp: FluidU128Inputs,
+    col_cap_max_in: u128,
+    debt_cap_max_in: u128,
+    col_root: u128,
+    right: [u64; 4],
+    den_div: FluidDiv128,
+    onchain_half_total: u128,
+    policy: FluidSplitPolicy,
+}
+
+#[inline]
+fn fluid_curve_cap_max_in(
+    reserve_in: u128,
+    reserve_out: u128,
+    cap: u128,
+    fee_factor_u64: u64,
+) -> u128 {
+    if cap == 0 {
+        return 0;
+    }
+    if cap >= reserve_out {
+        return u128::MAX;
+    }
+    cap.checked_add(1)
+        .and_then(|c| fluid_max_input_u128_capped(reserve_in, reserve_out, c, fee_factor_u64))
+        .unwrap_or(u128::MAX)
+}
+
+impl PreparedFluidT1 {
+    /// Prepares a read-only `u128` Fluid DEX T1 context matching [`quote_fluid_t1_with_policy`],
+    /// returning `None` for invalid parameters or `> u128` reserves so the caller falls back
+    /// without heap allocation.
+    #[inline]
+    pub(super) fn try_prepare(
+        curves: &FluidDualCurve,
+        token_decimals: [u8; 2],
+        fee_ppm: u32,
+        direction: SwapDirection,
+        policy: FluidSplitPolicy,
+    ) -> Option<Self> {
+        if fee_ppm >= 1_000_000 || curves.revenue_cut_percent > 100 {
+            return None;
+        }
+        let inp = FluidU128Inputs::extract(curves, token_decimals, fee_ppm, direction)?;
+        if !inp.reserves_valid() {
+            return None;
+        }
+        let total = (if inp.col_enabled { inp.col_in_res } else { 0 })
+            .checked_add(if inp.debt_enabled { inp.debt_in_res } else { 0 })?;
+        let (col_root, right, den_div) = if inp.col_enabled && inp.debt_enabled {
+            let (c_root, d_root) = isqrt_u256_pair(
+                fluid_root_arg_u256(inp.col_in_res, inp.col_out_res)?,
+                fluid_root_arg_u256(inp.debt_in_res, inp.debt_out_res)?,
+            );
+            let den = c_root.checked_add(d_root)?;
+            if den == 0 {
+                return None;
+            }
+            (
+                c_root,
+                mul_u128_wide(inp.col_in_res, d_root),
+                FluidDiv128::new(den),
+            )
+        } else {
+            (0, [0; 4], FluidDiv128::One)
+        };
+        Some(Self {
+            col_cap_max_in: if inp.col_enabled {
+                fluid_curve_cap_max_in(
+                    inp.col_in_res,
+                    inp.col_out_res,
+                    inp.col_cap,
+                    inp.fee_factor_u64,
+                )
+            } else {
+                0
+            },
+            debt_cap_max_in: if inp.debt_enabled {
+                fluid_curve_cap_max_in(
+                    inp.debt_in_res,
+                    inp.debt_out_res,
+                    inp.debt_cap,
+                    inp.fee_factor_u64,
+                )
+            } else {
+                0
+            },
+            inp,
+            col_root,
+            right,
+            den_div,
+            onchain_half_total: total >> 1,
+            policy,
+        })
+    }
+
+    /// Evaluates an exact read-only `(amount_out, fee_paid)` on the cached `u128` path, returning
+    /// `None` only when `amount_in` or intermediates require full `U256` fallback.
+    #[inline]
+    pub(super) fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        let inp = &self.inp;
+        let raw_in = u256_to_u128_fast(amount_in)?;
+        if raw_in == 0 {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let amount = inp.in_scale.adjust(raw_in)?;
+        if amount == 0 {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        if self.policy == FluidSplitPolicy::OnChain
+            && let Err(err) = fluid_check_onchain_limits(raw_in, amount, self.onchain_half_total)
+        {
+            return Some(Err(err));
+        }
+        let upper = amount.min(self.col_cap_max_in);
+        let lower = amount.saturating_sub(self.debt_cap_max_in);
+        if upper < lower {
+            return Some(Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Fluid input exceeds combined directional capacity",
+            }));
+        }
+        let col_input = if lower == upper && self.policy == FluidSplitPolicy::Constrained {
+            lower
+        } else {
+            let ideal = match (inp.col_enabled, inp.debt_enabled) {
+                (false, _) => 0,
+                (true, false) => amount,
+                (true, true) => {
+                    let left = mul_u128_wide(inp.debt_in_res.checked_add(amount)?, self.col_root);
+                    match sub_limbs_4(left, self.right) {
+                        Some(diff) => self.den_div.div_u256_exact(diff)?.min(amount),
+                        None => 0,
+                    }
+                }
+            };
+            if self.policy == FluidSplitPolicy::OnChain && !(lower..=upper).contains(&ideal) {
+                return Some(Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "Fluid's on-chain split exceeds a directional cap",
+                }));
+            }
+            ideal.max(lower).min(upper)
+        };
+        let (col_out, col_fee, debt_out, debt_fee) =
+            fluid_dual_outputs_u128(inp, col_input, amount.wrapping_sub(col_input))?;
+        let amount_out = inp
+            .out_scale
+            .normalize(col_out)?
+            .checked_add(inp.out_scale.normalize(debt_out)?)?;
+        let fee_paid = inp.in_scale.normalize(col_fee.checked_add(debt_fee)?)?;
+        Some(Ok((U256::from(amount_out), U256::from(fee_paid))))
+    }
 }
 
 #[expect(

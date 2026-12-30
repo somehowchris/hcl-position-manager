@@ -208,7 +208,7 @@ function handleAnalyzeMessage(payload) {
     const bindingsJson = encodeOptionalBindings(req.input_bindings);
     const clientVersion = hasExplicitClientVersion
       ? req.client_doc_version >>> 0
-      : cachedDocVersion;
+      : cachedFullResponse ? cachedDocVersion : 0;
 
     const raw = wasmModule.analyze_incremental(
       source,
@@ -248,7 +248,7 @@ function handleAnalyzeMessage(payload) {
 
     cachedDocVersion =
       parsed && typeof parsed.doc_version === "number" ? parsed.doc_version >>> 0 : 0;
-    cachedFullResponse = parsed;
+    cachedFullResponse = hasExplicitClientVersion ? null : parsed;
     return parsed;
   }
 
@@ -263,7 +263,7 @@ function handleAnalyzeMessage(payload) {
   const rawRes = wasmModule.analyze(JSON.stringify(legacyPayload));
   const data = JSON.parse(rawRes);
   cachedDocVersion = 0;
-  cachedFullResponse = data;
+  cachedFullResponse = null;
   return data;
 }
 

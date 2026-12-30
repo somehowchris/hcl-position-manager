@@ -24,7 +24,9 @@ function StoryRenderMarker({ storyId }: { storyId: string }) {
   useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.storyId = storyId;
-    root.dataset.storyRenderSeq = String(++storyRenderSeq);
+    const current = Number(root.dataset.storyRenderSeq ?? "0");
+    storyRenderSeq = Math.max(storyRenderSeq, Number.isFinite(current) ? current : 0) + 1;
+    root.dataset.storyRenderSeq = String(storyRenderSeq);
   });
   return null;
 }
@@ -112,10 +114,11 @@ const preview: Preview = {
         baseCurrency: "USDC",
       };
       const preferenceKey = [initial.scheme, initial.cvd, initial.contrast, initial.locale, initial.density].join("/");
+      const providerKey = isCompare ? "studio-compare" : studio ? id : preferenceKey;
       return (
         <div className="viz-workbench min-h-dvh bg-paper text-ink font-sans">
-          <PreferencesProvider key={isCompare ? id : preferenceKey} initial={initial}>
-            {isCompare ? <PreferencesGlobalSync initial={initial} /> : null}
+          <PreferencesProvider key={providerKey} initial={initial}>
+            {studio ? <PreferencesGlobalSync initial={initial} /> : null}
             <StoryRenderMarker storyId={id} />
             <GlowProvider>
               <GlyphSetProvider variant="outlined">

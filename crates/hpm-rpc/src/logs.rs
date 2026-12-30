@@ -387,6 +387,11 @@ impl AdaptiveRangeCursor {
     ///
     /// Returns [`RpcError::ChunkLimitExhausted`] if `chunk_size` is already `1`.
     pub fn on_limit_exceeded(&mut self, detail: String) -> Result<(), RpcError> {
+        self.reduce_after_limit(detail).map(drop)
+    }
+
+    /// Return the original refusal so a switch to pipelining can reuse the failed window.
+    pub(crate) fn reduce_after_limit(&mut self, detail: String) -> Result<String, RpcError> {
         let effective = self
             .to_block
             .saturating_sub(self.next_start)
@@ -416,7 +421,7 @@ impl AdaptiveRangeCursor {
         } else {
             halved
         };
-        Ok(())
+        Ok(detail)
     }
 }
 
@@ -567,6 +572,7 @@ pub(crate) struct LogScanScheduler {
     batch_clean_streak: u32,
     batch_recovery_streak_target: u32,
     batch_backoff_armed: bool,
+    incomplete_batch_retries_left: u8,
 
     phase: ScanPhase,
     pending_cap_evidence: Vec<PendingCapEvidence>,
@@ -633,6 +639,7 @@ impl LogScanScheduler {
             batch_clean_streak: 0,
             batch_recovery_streak_target: Self::INITIAL_BATCH_RECOVERY_STREAK,
             batch_backoff_armed: false,
+            incomplete_batch_retries_left: 1,
             phase: ScanPhase::InitialProbe,
             pending_cap_evidence: Vec::new(),
         }
@@ -1313,6 +1320,17 @@ impl LogScanScheduler {
         }
         let backoff_ms = u64::from(max_retries).saturating_mul(150).min(1_500);
         Ok(backoff_ms)
+    }
+
+    // The probe queue sends each window alone, preserving its kind and retry count.
+    // A second omission in this scan goes through the usual unsupported-array path.
+    pub(crate) fn retry_incomplete_batch(&mut self, windows: &[BlockWindow]) -> bool {
+        if self.incomplete_batch_retries_left == 0 {
+            return false;
+        }
+        self.incomplete_batch_retries_left -= 1;
+        self.probe_queue.extend(windows);
+        true
     }
 
     pub(crate) fn on_batch_unsupported(&mut self, windows: Vec<BlockWindow>) {

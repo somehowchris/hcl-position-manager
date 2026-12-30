@@ -1295,14 +1295,10 @@ fn pr37_2_venue_decode_twap_floor_fee_cap_and_reverts() {
 )]
 #[test]
 fn w7_venue_reads_enforce_manifest_proxy_beacon_and_followup_pins() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tmp = tempfile::tempdir().expect("tempdir");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join("contracts/abis"), tmp.path().join("abis"))
-        .expect("symlink abis");
+    let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
 
     let abi_meta = |rel: &str| -> (String, usize) {
-        let raw = std::fs::read_to_string(root.join("contracts/abis").join(rel)).expect("read abi");
+        let raw = std::fs::read_to_string(contracts.join("abis").join(rel)).expect("read abi");
         let sha = hex::encode(Sha256::digest(raw.as_bytes()));
         let count = serde_json::from_str::<serde_json::Value>(&raw)
             .expect("json abi")
@@ -1440,8 +1436,8 @@ source_repo = "test/test"
         proxy_twap = pool_addr.to_checksum(None),
         router = router_addr.to_checksum(None),
     );
-    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
-    let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load proxy registry");
+    let manifest = ManifestFile::from_toml_str(&manifest).expect("parse proxy manifest");
+    let reg = ContractRegistry::from_manifest(&contracts, &manifest).expect("load proxy registry");
 
     let provider_src = format!(
         r#"
