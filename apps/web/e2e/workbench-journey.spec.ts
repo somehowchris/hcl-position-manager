@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { FROZEN_ISO, installFixtureRoutes } from "./fixtures/scenarios";
+import { buildReviewLatestFixture, FROZEN_ISO, installFixtureRoutes } from "./fixtures/scenarios";
 
 test("the navigation opens in the viewport after scrolling and restores focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -212,4 +212,70 @@ test("leaving Review while an export is pending closes its gate", async ({ page 
   release();
   expect((await response).ok()).toBe(true);
   expect(await download).toBeNull();
+});
+
+test("Review Desk releases the first cached Rail graph after live updates", async ({ page }) => {
+  await installFixtureRoutes(page);
+  let reads = 0;
+  await page.route("**/api/hpm/v1/review/latest", (route) => {
+    reads++;
+    return route.fulfill({ json: buildReviewLatestFixture(reads === 2 ? "hazard" : "clean") });
+  });
+  await page.addInitScript(() => {
+    class Stream extends EventTarget {
+      onopen?: () => void;
+      constructor() {
+        super();
+        window.addEventListener("change-review", () => {
+          this.dispatchEvent(new MessageEvent("review.updated", { data: "{}" }));
+        });
+        queueMicrotask(() => this.onopen?.());
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+
+    let probe: WeakRef<object> | undefined;
+    Object.defineProperty(window, "hasOldRail", { value: () => !!probe?.deref() });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] !== "/api/hpm/v1/review/latest" || probe) return response;
+      const json = response.json.bind(response);
+      response.json = async () => {
+        const body = await json();
+        // Only a pre-normalized graph passes through the adapter by identity.
+        body.plan = {
+          planId: body.plan.plan_id, chains: [], nodes: [], bundles: [], edges: [], boundaries: [],
+          asyncStrategy: "parallel_pre_async", worldWidth: 640, worldHeight: 260,
+        };
+        probe = new WeakRef(body.plan);
+        return body;
+      };
+      return response;
+    };
+  });
+
+  await page.goto("/rails");
+  await expect(page.getByTestId("rails-empty-state")).toBeVisible();
+  await page.getByRole("link", { name: "Review Desk", exact: true }).click();
+  const sign = page.getByTestId("sign-execute-btn");
+  await expect(sign).toBeEnabled();
+  expect(reads).toBe(1);
+
+  const hasOldRail = async () => {
+    await page.requestGC();
+    return page.evaluate(() => (window as unknown as { hasOldRail: () => boolean }).hasOldRail());
+  };
+  expect(await hasOldRail()).toBe(true);
+  await page.evaluate(() => window.dispatchEvent(new Event("change-review")));
+  await expect(page.getByTestId("hazard-slab")).toBeVisible();
+  await expect(sign).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("change-review")));
+  await expect(sign).toBeEnabled();
+  await expect.poll(hasOldRail).toBe(false);
+
+  await page.getByRole("link", { name: "Rail Map", exact: true }).first().click();
+  await expect(page.getByTestId("rail-node-inspector")).toBeVisible();
+  expect(reads).toBe(3);
 });

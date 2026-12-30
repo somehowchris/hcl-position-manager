@@ -151,7 +151,9 @@ function digestGroups(digest: string): { readonly prefix: string; readonly group
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
-  const [initialMountState] = useState<{
+  // Keep one replaceable result. A separate mount snapshot would retain
+  // the first cached Rail graph for the full lifetime of this view.
+  const [{ result, ...initialMountState }, setReviewState] = useState<{
     readonly result: ApiResult<LatestReviewPayload> | null;
     readonly anchor: ReviewClockAnchor | null;
     readonly synced: boolean;
@@ -187,7 +189,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     return { result: null, anchor: null, synced: false, initialNowSecs: 0 };
   });
 
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(initialMountState.result);
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
   const [digestMatched, setDigestMatched] = useState(false);
@@ -270,7 +271,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
       hydrateLatestReviewCache(fresh, clock.current, version);
     }
-    setResult(fresh);
+    setReviewState((previous) => ({ ...previous, result: fresh }));
     setSynced(true);
   }, [expectedReview, observeClock]);
 
@@ -521,7 +522,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         generation.current++;
         setExportState({ kind: "idle" });
         setExportNotice(null);
-        setResult(fresh);
+        setReviewState((previous) => ({ ...previous, result: fresh }));
         return null;
       }
       return gateStillOpenFor(key, attempt) ? exportState.data : null;
