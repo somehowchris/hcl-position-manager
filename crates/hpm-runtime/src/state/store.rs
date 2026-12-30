@@ -2154,7 +2154,7 @@ fn apply_op(
             resplit(txn, scope, target, *from, *to)
         }
         StateOp::ReleaseEarmarks { policy, reason } => {
-            let released = released_sources(policy, reason, policies)?;
+            let released = released_sources(policy, reason, policies, <[_]>::contains)?;
             release(txn, scope, policy, released)
         }
     }
@@ -2241,6 +2241,7 @@ fn released_sources<'a>(
     policy: &str,
     reason: &'a ReleaseReason,
     policies: &BTreeMap<String, CompiledPolicy>,
+    contains: impl FnOnce(&[ResourceAddress], &ResourceAddress) -> bool,
 ) -> Result<Released<'a>, StateError> {
     match (reason, policies.get(policy)) {
         (ReleaseReason::PolicyRemoved, None) => Ok(Released::All),
@@ -2248,7 +2249,7 @@ fn released_sources<'a>(
             Err(policy_refused(policy, PolicyRefusal::StillDesired))
         }
         (ReleaseReason::SourceRemoved { source }, Some(desired)) => {
-            if desired.sources.contains(source) {
+            if contains(&desired.sources, source) {
                 return Err(policy_refused(policy, PolicyRefusal::SourceStillAttached));
             }
             Ok(Released::Source(source))
@@ -2271,13 +2272,30 @@ fn try_release_batch(
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
+    // SDK callers can supply unsorted sources. Check the order only when
+    // a large list is queried again, and only once per policy in this batch.
+    let mut sorted_by_policy = BTreeMap::new();
     let mut targets = BTreeMap::new();
     let mut ordered = Vec::new();
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
         };
-        let Ok(released) = released_sources(policy, reason, policies) else {
+        let contains = |sources: &[ResourceAddress], source: &ResourceAddress| {
+            if sources.len() >= 64 {
+                let sorted = sorted_by_policy
+                    .entry(policy.as_str())
+                    .and_modify(|checked: &mut Option<bool>| {
+                        checked.get_or_insert_with(|| sources.is_sorted());
+                    })
+                    .or_default();
+                if *sorted == Some(true) {
+                    return sources.binary_search(source).is_ok();
+                }
+            }
+            sources.contains(source)
+        };
+        let Ok(released) = released_sources(policy, reason, policies, contains) else {
             return Ok(false);
         };
         targets

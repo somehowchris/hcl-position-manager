@@ -2376,6 +2376,51 @@ fn state_store_release_batch_rolls_back_on_a_later_failure() {
 }
 
 #[test]
+fn state_store_release_checks_both_sorted_and_unsorted_policy_sources() {
+    let (fixture, run) = release_fixture(4, 1);
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let mut sorted = policy(policy_id(1), &[10_000]);
+    sorted.sources = (4..132).map(vault).collect();
+    // An SDK caller can also key policies with the same internal name differently.
+    let mut unsorted = policy(policy_id(2), &[10_000]);
+    unsorted.sources = (4..132).rev().map(vault).collect();
+    let desired = BTreeMap::from([
+        ("compound".to_owned(), sorted),
+        ("other".to_owned(), unsorted),
+    ]);
+    let other = |index| StateOp::ReleaseEarmarks {
+        policy: "other".into(),
+        reason: ReleaseReason::SourceRemoved {
+            source: vault(index),
+        },
+    };
+    for blocked in [detach(4), other(4), detach(131), other(131)] {
+        let ops = [detach(0), other(0), detach(1), other(1), blocked];
+        assert!(matches!(
+            store.apply_state_ops(run, &ops, &desired),
+            Err(StateError::PolicyOp {
+                reason: PolicyRefusal::SourceStillAttached,
+                ..
+            })
+        ));
+        assert_eq!(snapshot(&store), before);
+    }
+    store
+        .apply_state_ops(run, &[detach(0), other(0), detach(1), other(1)], &desired)
+        .expect("removed");
+    assert_eq!(
+        snapshot(&store)
+            .earmarks
+            .iter()
+            .filter(|row| !row.spent.is_empty())
+            .count(),
+        2
+    );
+    store.verify_invariants().expect("conservation");
+}
+
+#[test]
 fn state_store_release_batch_reports_errors_in_op_order() {
     let (fixture, run) = release_fixture(4, 1);
     let desired = compound_v2();
