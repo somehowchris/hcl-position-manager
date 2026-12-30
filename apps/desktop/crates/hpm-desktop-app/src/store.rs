@@ -405,7 +405,7 @@ pub enum BackendProbeStatus {
 }
 
 /// The backend and portfolio observed when both snapshot requests were launched.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FleetSourceGeneration {
     backend: u64,
     owner: u64,
@@ -727,10 +727,38 @@ pub enum DesktopMessage {
     },
 }
 
+struct InFlightRequest {
+    handle: iced::task::Handle,
+    /// Only portfolio refreshes can supply a transfer observation.
+    refresh_source: Option<FleetSourceGeneration>,
+}
+
 /// Unpublished list at the latest status, and the last status that could contradict it.
 struct PendingSagas {
     records: Vec<hpm_app_core::BridgeSagaRecord>,
     conflict_end: Instant,
+}
+
+impl PendingSagas {
+    /// A large list can own thousands of separate string allocations. Keep at
+    /// most one release queued, falling back to an immediate drop under load.
+    fn retire(self, task: Task<DesktopMessage>) -> Task<DesktopMessage> {
+        static CLEANUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        if self.records.len() < 1024 {
+            return task;
+        }
+        let Ok(permit) = CLEANUP.try_acquire() else {
+            return task;
+        };
+        let cleanup = Task::future(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(self);
+                drop(permit);
+            })
+            .await;
+        });
+        Task::batch([task, cleanup.discard()])
+    }
 }
 
 fn same_sagas(
@@ -762,7 +790,7 @@ pub struct HpmDesktopApp {
     /// Durable `redb` signing-intent journal file path (`NAT-004`).
     pub journal_path: PathBuf,
     /// Active abort handles for in-flight cancellable async requests keyed by `request_seq`.
-    in_flight_requests: BTreeMap<u64, iced::task::Handle>,
+    in_flight_requests: BTreeMap<u64, InFlightRequest>,
     /// Monotonic process start instant for server-anchored clock interpolation (`P1-06`).
     monotonic_boot: Instant,
     /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
@@ -1749,8 +1777,8 @@ impl HpmDesktopApp {
         for eff in effects {
             match eff {
                 AppEffect::CancelRequest { request_seq } => {
-                    if let Some(handle) = self.in_flight_requests.remove(&request_seq) {
-                        handle.abort();
+                    if let Some(request) = self.in_flight_requests.remove(&request_seq) {
+                        request.handle.abort();
                     }
                 }
                 AppEffect::RefreshPortfolioSnapshot { request_seq } => {
@@ -1778,7 +1806,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: Some(source_generation),
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::SimulateStrategy {
@@ -1815,7 +1849,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::SimulateSentinelExit {
@@ -1854,7 +1894,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::FetchHistoryAnalytics {
@@ -1888,7 +1934,13 @@ impl HpmDesktopApp {
                         },
                     )
                     .abortable();
-                    self.in_flight_requests.insert(request_seq, handle);
+                    self.in_flight_requests.insert(
+                        request_seq,
+                        InFlightRequest {
+                            handle,
+                            refresh_source: None,
+                        },
+                    );
                     tasks.push(task);
                 }
                 AppEffect::ResyncSseStream { last_event_id } => {
@@ -3089,21 +3141,24 @@ impl HpmDesktopApp {
                         self.dispatch_core(AppCommand::DisconnectBackend { reason })
                     }
                 };
-                // The desktop registers each request before starting it. Once
-                // the last eligible reply arrives and its status time has passed,
-                // every future read must be disjoint. Keep the ordering bounds.
+                // Only a newer refresh from the current backend and owner can
+                // still compare transfers. Once the status time has passed,
+                // future requests must be disjoint. Keep the ordering bounds.
                 if tracked
                     && self.pending_sagas.is_some()
-                    && self
+                    && !self
                         .in_flight_requests
-                        .last_key_value()
-                        .is_none_or(|(&seq, _)| seq < request_seq)
+                        .range(request_seq..)
+                        .any(|(_, request)| {
+                            request.refresh_source == Some(self.fleet_source_generation)
+                        })
                     && self
                         .last_saga_read
                         .as_ref()
                         .is_some_and(|last| last.end < Instant::now())
+                    && let Some(pending) = self.pending_sagas.take()
                 {
-                    self.pending_sagas = None;
+                    return pending.retire(task);
                 }
                 task
             }
@@ -7458,6 +7513,84 @@ mod fleet_freeze_tests {
             assert!(app.pending_sagas.is_none());
             drop(tasks);
         }
+    }
+
+    #[test]
+    fn unrelated_work_cannot_keep_an_unpublished_transfer_list_alive() {
+        use std::time::{Duration, Instant};
+
+        let (reserved, _) = settled_bridge();
+        for (newer, switched) in [(false, false), (true, false), (true, true)] {
+            let mut app = live();
+            let source_generation = app.fleet_source_generation;
+            let base = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("earlier read");
+            let at = |offset| base + Duration::from_millis(offset);
+            let reply =
+                |request_seq, owner, payload, start, end| DesktopMessage::LiveSnapshotLoaded {
+                    source_generation,
+                    request_seq,
+                    result: Ok(FetchedLiveSnapshot {
+                        owner: Some(owner),
+                        saga_read: Some(at(start)..at(end)),
+                        payload,
+                    }),
+                };
+            let mut work = vec![super::AppEffect::RefreshPortfolioSnapshot { request_seq: 3 }];
+            if newer {
+                work.push(super::AppEffect::RefreshPortfolioSnapshot { request_seq: 4 });
+            }
+            work.push(super::AppEffect::FetchHistoryAnalytics {
+                request_seq: 5,
+                address: format!("0x{}", "01".repeat(20)),
+                window_days: 30,
+            });
+            let tasks = app.execute_effects(work);
+            let owner = if switched { [2; 20] } else { [1; 20] };
+            let _ = app.update(reply(2, [1; 20], replacement(), 1, 4));
+            let _ = app.update(reply(3, owner, reserved.clone(), 3, 7));
+            assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+            assert!(app.in_flight_requests.contains_key(&5));
+            assert_eq!(app.pending_sagas.is_some(), newer && !switched);
+            if newer {
+                let _ = app.update(reply(4, owner, reserved.clone(), 5, 9));
+                if switched {
+                    assert_eq!(app.fleet_transit_displays(), ["—"; 2]);
+                } else {
+                    assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+                }
+            }
+            assert!(app.pending_sagas.is_none());
+            drop(tasks);
+        }
+    }
+
+    #[test]
+    fn large_transfer_cleanup_is_bounded_and_emits_no_message() {
+        use iced::futures::StreamExt;
+
+        let (snapshot, _) = settled_bridge();
+        let record = snapshot.sagas.first().expect("reserved transfer");
+        let retire = |count| {
+            super::PendingSagas {
+                records: vec![record.clone(); count],
+                conflict_end: super::Instant::now(),
+            }
+            .retire(iced::Task::none())
+        };
+        assert_eq!(retire(64).units(), 0);
+        let busy = retire(1024);
+        assert_eq!(busy.units(), 1);
+        assert_eq!(retire(1024).units(), 0);
+        drop(busy);
+
+        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        assert!(runtime.block_on(cleanup.next()).is_none());
+        assert_eq!(retire(1024).units(), 1);
     }
 
     #[test]
