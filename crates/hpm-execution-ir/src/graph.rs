@@ -108,6 +108,13 @@ impl ActionGraph {
         Self::default()
     }
 
+    /// Reduce spare node, value and edge capacity without changing handles or graph order.
+    pub fn shrink_arena_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.values.shrink_to_fit();
+        self.edges.shrink_to_fit();
+    }
+
     /// Number of nodes in the arena.
     #[must_use]
     pub const fn node_count(&self) -> usize {
@@ -1072,6 +1079,42 @@ mod tests {
             entitlements: smallvec![],
             source_span: None,
         }
+    }
+
+    #[test]
+    fn trimming_arena_preserves_graph_and_program_id() {
+        let mut graph = ActionGraph::new();
+        let last = graph.push_node(dummy_node("last")).expect("last");
+        let first = graph.push_node(dummy_node("first")).expect("first");
+        let value = graph
+            .push_value(first, IrType::Bool, Stage::Const, Availability::Const)
+            .expect("value");
+        graph.alias_output(first, "flag", value).expect("alias");
+        graph
+            .push_edge(first, last, DependencyKind::TokenFlow)
+            .expect("edge");
+        graph.nodes.reserve(128);
+        graph.values.reserve(128);
+        graph.edges.reserve(128);
+        let capacities = (
+            graph.nodes.capacity(),
+            graph.values.capacity(),
+            graph.edges.capacity(),
+        );
+        let mut program = crate::ir::ProgramIr::new(graph, B256::ZERO);
+        let before = program.graph.clone();
+        let id = program.compute_program_id();
+        program.graph.shrink_arena_to_fit();
+        assert_eq!(program.graph, before);
+        assert_eq!(program.compute_program_id(), id);
+        assert_eq!(
+            program.graph.resolve_output_alias(first, "flag"),
+            Some(value)
+        );
+        assert_eq!(program.graph.topo_order().expect("order"), [first, last]);
+        assert!(program.graph.nodes.capacity() < capacities.0);
+        assert!(program.graph.values.capacity() < capacities.1);
+        assert!(program.graph.edges.capacity() < capacities.2);
     }
 
     #[test]

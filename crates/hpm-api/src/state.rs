@@ -868,6 +868,13 @@ pub(crate) enum MietteRenderMode {
     UnicodeNoColor,
 }
 
+/// A plan can retain the program even if its compile cache entry is compact or oversized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramUse {
+    CacheOnly,
+    Plan,
+}
+
 /// Content-addressed, domain-separated BLAKE3 cache key for deterministic Stage-1 HCL compilation.
 ///
 /// Incorporates:
@@ -1083,7 +1090,21 @@ impl CachedCompileArtifact {
         bindings_bytes: usize,
         render_mode: MietteRenderMode,
     ) -> Self {
-        Self::with_program(outcome, path, source, bindings_bytes, render_mode).0
+        Self::build(
+            outcome,
+            path,
+            source,
+            bindings_bytes,
+            render_mode,
+            ProgramUse::CacheOnly,
+        )
+        .0
+    }
+
+    /// The cache charges arena lengths. Trim retained programs before creating any weak links.
+    pub(crate) fn share_program(mut program: CompiledProgram) -> Arc<CompiledProgram> {
+        program.ir.graph.shrink_arena_to_fit();
+        Arc::new(program)
     }
 
     /// Planning needs the original program even when the cache can only retain a weak link.
@@ -1093,6 +1114,24 @@ impl CachedCompileArtifact {
         source: &str,
         bindings_bytes: usize,
         render_mode: MietteRenderMode,
+    ) -> (Self, Option<Arc<CompiledProgram>>) {
+        Self::build(
+            outcome,
+            path,
+            source,
+            bindings_bytes,
+            render_mode,
+            ProgramUse::Plan,
+        )
+    }
+
+    fn build(
+        outcome: CompileOutcome,
+        path: &str,
+        source: &str,
+        bindings_bytes: usize,
+        render_mode: MietteRenderMode,
+        usage: ProgramUse,
     ) -> (Self, Option<Arc<CompiledProgram>>) {
         let has_errors = outcome.diagnostics.has_errors();
         let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
@@ -1119,11 +1158,7 @@ impl CachedCompileArtifact {
             let resp_m = CompileResponse::from_outcome(&outcome, source, rendered);
             let _ = response_miette_json.set(Self::miette_bytes(&resp_m));
         }
-        let program = if has_errors {
-            None
-        } else {
-            outcome.program.map(Arc::new)
-        };
+        let program = outcome.program.filter(|_| !has_errors);
         let wire_bytes = size_of::<Self>()
             .saturating_add(size_of::<CompileCacheKey>())
             .saturating_add(source.len())
@@ -1138,32 +1173,41 @@ impl CachedCompileArtifact {
         // originally oversized entry (including retained outputs) must still bypass.
         let mut base_bytes = wire_bytes;
         let mut retain_program = None;
-        let diff_response = program.as_ref().map(|program| {
+        let (program, diff_response) = if let Some(program) = program {
             base_bytes = wire_bytes
                 .saturating_add(estimate_compile_response_dto_bytes(&response))
-                .saturating_add(estimate_program_without_provenance(program));
+                .saturating_add(estimate_program_without_provenance(&program));
             let prior = base_bytes.saturating_add(miette_extra);
             let provenance = estimate_ir_provenance_bytes(&program.ir);
-            let compact = if prior <= MAX_COMPILE_CACHE_ENTRY_BYTES
-                && prior.saturating_add(provenance) > MAX_COMPILE_CACHE_ENTRY_BYTES
-                && check_result.is_some()
-            {
-                Some(CompactProgram::new(
-                    program,
-                    &response.diagnostics,
-                    wire_bytes,
-                ))
+            let full_bytes = prior.saturating_add(provenance);
+            // Compile-only requests discard the graph on compact entries and bypasses.
+            let fits = full_bytes <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+            let program = if usage == ProgramUse::Plan || fits {
+                Self::share_program(program)
             } else {
-                base_bytes = base_bytes.saturating_add(provenance);
-                retain_program = Some(Arc::clone(program));
-                None
+                Arc::new(program)
             };
-            Arc::new(CompileDiff {
+            let compact =
+                if prior <= MAX_COMPILE_CACHE_ENTRY_BYTES && !fits && check_result.is_some() {
+                    Some(CompactProgram::new(
+                        &program,
+                        &response.diagnostics,
+                        wire_bytes,
+                    ))
+                } else {
+                    base_bytes = base_bytes.saturating_add(provenance);
+                    retain_program = Some(Arc::clone(&program));
+                    None
+                };
+            let diff = Arc::new(CompileDiff {
                 program_id: program.program_id,
                 diagnostics: response.diagnostics,
                 compact,
-            })
-        });
+            });
+            (Some(program), Some(diff))
+        } else {
+            (None, None)
+        };
         let artifact = Self {
             program: retain_program,
             has_diagnostics,
