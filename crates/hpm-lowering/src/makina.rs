@@ -25,6 +25,7 @@ use hpm_execution_ir::{
     BackendCapFlags, LoweredPayload, MakinaAccountingDispatch, MakinaCaliberDispatch,
     MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, backend_capabilities,
 };
+use smallvec::SmallVec;
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
@@ -661,6 +662,225 @@ const fn total_merkle_nodes(leaf_count: usize) -> usize {
     total
 }
 
+const PARALLEL_MERKLE_MIN_LEAVES: usize = 4_096;
+const PARALLEL_MERKLE_MIN_LEAVES_PER_WORKER: usize = 2_048;
+const PARALLEL_MERKLE_MAX_WORKERS: usize = 16;
+
+#[inline]
+fn hash_level_slice(prev: &[B256], next: &mut [B256], padding: MerkleOddPadding) {
+    let (pairs, remainder) = prev.as_chunks::<2>();
+    let mut dst_iter = next.iter_mut();
+    for (&[left, right], dst) in pairs.iter().zip(&mut dst_iter) {
+        *dst = hash_sorted_pair(left, right);
+    }
+    if let ([left], Some(dst)) = (remainder, dst_iter.next()) {
+        *dst = match padding {
+            MerkleOddPadding::PromoteOdd => *left,
+            MerkleOddPadding::PadWithSentinel(sentinel) => hash_sorted_pair(*left, sentinel),
+        };
+    }
+}
+
+fn hash_upper_levels_in_place(
+    nodes: &mut [B256],
+    mut level_start: usize,
+    mut level_len: usize,
+    padding: MerkleOddPadding,
+) {
+    while level_len > 1 {
+        let next_start = level_start.saturating_add(level_len);
+        let next_len = level_len.div_ceil(2);
+        if let Some((head, tail)) = nodes.split_at_mut_checked(next_start)
+            && let (Some(prev), Some(next)) =
+                (head.get(level_start..next_start), tail.get_mut(..next_len))
+        {
+            hash_level_slice(prev, next, padding);
+        }
+        level_start = next_start;
+        level_len = next_len;
+    }
+}
+
+#[inline]
+fn build_merkle_sequential(leaves: &[B256], padding: MerkleOddPadding) -> MakinaMerkleTree {
+    let leaf_count = leaves.len();
+    let mut nodes = Vec::with_capacity(total_merkle_nodes(leaf_count));
+    nodes.extend_from_slice(leaves);
+    let mut level_start = 0usize;
+    let mut level_len = leaf_count;
+    while level_len > 1 {
+        let level_end = level_start.saturating_add(level_len);
+        let mut idx = level_start;
+        while idx.saturating_add(1) < level_end {
+            if let (Some(&left), Some(&right)) = (nodes.get(idx), nodes.get(idx.saturating_add(1)))
+            {
+                nodes.push(hash_sorted_pair(left, right));
+            }
+            idx = idx.saturating_add(2);
+        }
+        if idx < level_end
+            && let Some(&left) = nodes.get(idx)
+        {
+            match padding {
+                MerkleOddPadding::PromoteOdd => nodes.push(left),
+                MerkleOddPadding::PadWithSentinel(sentinel) => {
+                    nodes.push(hash_sorted_pair(left, sentinel));
+                }
+            }
+        }
+        level_start = level_end;
+        level_len = level_len.div_ceil(2);
+    }
+    MakinaMerkleTree {
+        nodes,
+        leaf_count,
+        padding,
+    }
+}
+
+fn run_subtree_worker(
+    worker_leaves: &[B256],
+    worker_levels: &mut [&mut [B256]],
+    padding: MerkleOddPadding,
+) {
+    if let Some(lvl0) = worker_levels.first_mut()
+        && lvl0.len() == worker_leaves.len()
+    {
+        lvl0.copy_from_slice(worker_leaves);
+    }
+    for lvl in 0..worker_levels.len().saturating_sub(1) {
+        if let Some((left_part, right_part)) =
+            worker_levels.split_at_mut_checked(lvl.saturating_add(1))
+            && let (Some(prev), Some(next)) = (left_part.last(), right_part.first_mut())
+        {
+            hash_level_slice(prev, next, padding);
+        }
+    }
+}
+
+type SubtreeWorkerJob<'a> = (&'a [B256], SmallVec<[&'a mut [B256]; 32]>);
+
+/// Builds a Merkle tree using a single-barrier `std::thread::scope` over `2^k`-aligned subtree
+/// ranges so every non-final worker has even-aligned slices at every level `< k` and the final
+/// worker handles any odd trailing node identically to [`build_merkle_sequential`].
+fn build_merkle_parallel(
+    leaves: &[B256],
+    padding: MerkleOddPadding,
+    workers: usize,
+) -> MakinaMerkleTree {
+    let leaf_count = leaves.len();
+    let target_block = leaf_count.checked_div(workers).unwrap_or(0);
+    if target_block < 2 {
+        return build_merkle_sequential(leaves, padding);
+    }
+    let k = usize::try_from(target_block.ilog2()).unwrap_or(1).max(1);
+    let Some(block_size) = u32::try_from(k)
+        .ok()
+        .and_then(|shift| 1usize.checked_shl(shift))
+    else {
+        return build_merkle_sequential(leaves, padding);
+    };
+    let num_blocks = leaf_count.div_ceil(block_size);
+    if num_blocks < workers {
+        return build_merkle_sequential(leaves, padding);
+    }
+
+    let mut nodes = vec![B256::ZERO; total_merkle_nodes(leaf_count)];
+    let mut level_k_start = 0usize;
+    let mut level_k_len = leaf_count;
+    let mut rem_levels: SmallVec<[&mut [B256]; 32]> = SmallVec::new();
+    {
+        let mut tail = nodes.as_mut_slice();
+        let mut cur_len = leaf_count;
+        for lvl in 0..=k {
+            if lvl == k {
+                level_k_len = cur_len;
+            } else {
+                level_k_start = level_k_start.saturating_add(cur_len);
+            }
+            let Some((slice, rest)) = tail.split_at_mut_checked(cur_len) else {
+                return build_merkle_sequential(leaves, padding);
+            };
+            rem_levels.push(slice);
+            tail = rest;
+            cur_len = cur_len.div_ceil(2);
+        }
+    }
+
+    let base_blocks = num_blocks.checked_div(workers).unwrap_or(1);
+    let rem_blocks = num_blocks.checked_rem(workers).unwrap_or(0);
+    let mut rem_leaves = leaves;
+    let mut jobs: SmallVec<[SubtreeWorkerJob<'_>; PARALLEL_MERKLE_MAX_WORKERS]> = SmallVec::new();
+
+    for w in 0..workers {
+        let b_count = base_blocks.saturating_add(usize::from(w < rem_blocks));
+        let leaf_take = b_count.saturating_mul(block_size).min(rem_leaves.len());
+        let Some((w_leaves, next_leaves)) = rem_leaves.split_at_checked(leaf_take) else {
+            return build_merkle_sequential(leaves, padding);
+        };
+        rem_leaves = next_leaves;
+
+        let mut w_levels: SmallVec<[&mut [B256]; 32]> = SmallVec::new();
+        for (lvl, rem_lvl) in rem_levels.iter_mut().enumerate() {
+            let shift = u32::try_from(k.saturating_sub(lvl)).unwrap_or(0);
+            let stride = 1usize.checked_shl(shift).unwrap_or(1);
+            let take = b_count.saturating_mul(stride).min(rem_lvl.len());
+            let full = core::mem::take(rem_lvl);
+            let Some((head, tail)) = full.split_at_mut_checked(take) else {
+                return build_merkle_sequential(leaves, padding);
+            };
+            *rem_lvl = tail;
+            w_levels.push(head);
+        }
+        jobs.push((w_leaves, w_levels));
+    }
+    drop(rem_levels);
+
+    if !execute_subtree_jobs_parallel(jobs, padding) {
+        return build_merkle_sequential(leaves, padding);
+    }
+
+    hash_upper_levels_in_place(&mut nodes, level_k_start, level_k_len, padding);
+    MakinaMerkleTree {
+        nodes,
+        leaf_count,
+        padding,
+    }
+}
+
+fn execute_subtree_jobs_parallel(
+    jobs: SmallVec<[SubtreeWorkerJob<'_>; PARALLEL_MERKLE_MAX_WORKERS]>,
+    padding: MerkleOddPadding,
+) -> bool {
+    let mut worker_failed = false;
+    std::thread::scope(|scope| {
+        let mut handles: SmallVec<
+            [std::thread::ScopedJoinHandle<'_, ()>; PARALLEL_MERKLE_MAX_WORKERS],
+        > = SmallVec::new();
+        let mut iter = jobs.into_iter();
+        let first_job = iter.next();
+        for (w_leaves, mut w_levels) in iter {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                run_subtree_worker(w_leaves, &mut w_levels, padding);
+            }) {
+                handles.push(handle);
+            } else {
+                worker_failed = true;
+                break;
+            }
+        }
+        if !worker_failed && let Some((w_leaves, mut w_levels)) = first_job {
+            run_subtree_worker(w_leaves, &mut w_levels, padding);
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                worker_failed = true;
+            }
+        }
+    });
+    !worker_failed
+}
+
 impl MakinaMerkleTree {
     /// Builds a Merkle tree from `leaves` (must be non-empty).
     ///
@@ -675,44 +895,24 @@ impl MakinaMerkleTree {
         }
 
         let leaf_count = leaves.len();
-        let mut nodes = Vec::with_capacity(total_merkle_nodes(leaf_count));
-        nodes.extend_from_slice(leaves);
+        let workers = if leaf_count >= PARALLEL_MERKLE_MIN_LEAVES {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(
+                    leaf_count
+                        .checked_div(PARALLEL_MERKLE_MIN_LEAVES_PER_WORKER)
+                        .unwrap_or(1),
+                )
+                .clamp(1, PARALLEL_MERKLE_MAX_WORKERS)
+        } else {
+            1
+        };
 
-        let mut level_start = 0usize;
-        let mut level_len = leaf_count;
-        while level_len > 1 {
-            let mut idx = 0usize;
-            while idx < level_len {
-                let left = nodes
-                    .get(level_start.saturating_add(idx))
-                    .copied()
-                    .unwrap_or(B256::ZERO);
-                let right_pos = idx.saturating_add(1);
-                if right_pos < level_len {
-                    let right = nodes
-                        .get(level_start.saturating_add(right_pos))
-                        .copied()
-                        .unwrap_or(B256::ZERO);
-                    nodes.push(hash_sorted_pair(left, right));
-                } else {
-                    match padding {
-                        MerkleOddPadding::PromoteOdd => nodes.push(left),
-                        MerkleOddPadding::PadWithSentinel(sentinel) => {
-                            nodes.push(hash_sorted_pair(left, sentinel));
-                        }
-                    }
-                }
-                idx = idx.saturating_add(2);
-            }
-            level_start = level_start.saturating_add(level_len);
-            level_len = level_len.div_ceil(2);
+        if workers <= 1 {
+            Ok(build_merkle_sequential(leaves, padding))
+        } else {
+            Ok(build_merkle_parallel(leaves, padding, workers))
         }
-
-        Ok(Self {
-            nodes,
-            leaf_count,
-            padding,
-        })
     }
 
     /// Returns the Merkle root.
@@ -2062,5 +2262,42 @@ mod zero_alloc_parity_tests {
             flash_sol.as_slice(),
             "Caliber manageFlashLoan mismatch"
         );
+    }
+
+    #[test]
+    fn makina_merkle_subtree_parallel_matches_sequential_across_odd_prime_and_pow2_sizes() {
+        let sentinel = B256::repeat_byte(0xA5);
+        for leaf_count in [2_047usize, 2_048, 2_049, 3_001, 4_095, 4_096, 4_097, 5_003] {
+            let leaves: Vec<B256> = (0..leaf_count)
+                .map(|i| keccak256(u64::try_from(i).expect("idx").to_be_bytes()))
+                .collect();
+            for padding in [
+                MerkleOddPadding::PromoteOdd,
+                MerkleOddPadding::PadWithSentinel(sentinel),
+            ] {
+                let seq = super::build_merkle_sequential(&leaves, padding);
+                let built = MakinaMerkleTree::build(&leaves, padding).expect("build");
+                assert_eq!(
+                    built, seq,
+                    "MakinaMerkleTree::build must match sequential node-for-node (N={leaf_count}, {padding:?})"
+                );
+                // Also verify arbitrary worker counts (even, odd, non-power-of-2).
+                for workers in [2usize, 3, 5, 7, 16] {
+                    let par = super::build_merkle_parallel(&leaves, padding, workers);
+                    assert_eq!(
+                        par, seq,
+                        "parallel worker count {workers} mismatch (N={leaf_count}, {padding:?})"
+                    );
+                }
+                for probe_idx in [0usize, leaf_count / 2, leaf_count.saturating_sub(1)] {
+                    let proof = built.proof(probe_idx).expect("proof");
+                    let leaf = *leaves.get(probe_idx).expect("leaf");
+                    assert!(
+                        verify_merkle_proof(leaf, &proof, built.root()),
+                        "proof failed for idx={probe_idx}, N={leaf_count}, {padding:?}"
+                    );
+                }
+            }
+        }
     }
 }
