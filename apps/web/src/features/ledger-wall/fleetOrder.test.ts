@@ -94,3 +94,46 @@ test("Fleet matches stable filter-then-sort across growth, replacement, ties and
     }
   }
 });
+
+test("Direction switches preserve stable ties across filters, growth and new matches", () => {
+  for (const collator of [null, new Intl.Collator("de-CH"), new Intl.Collator("en-US")]) {
+    const indexed = entries(["b", "A", "a", "A", "ba", "b", ...(collator ? ["Ä", "A\u0308", "Ä"] : [])]);
+    for (const key of ["label", "exitBase", "accruedYieldBps", "gapBps", "markBase"] as const) {
+      const select = createFleetOrder(indexed, key, "desc", collator);
+      const frozen = select(() => true);
+      const original = frozen.slice();
+      for (const ids of ["012345678", "13567", "03478", "", "5", "678", "012345678"]) {
+        const matches = (entry: IndexedFleetRow) => ids.includes(entry.row.positionId);
+        for (const dir of ["asc", "desc", "asc"] as const) {
+          const sorted = select(matches, dir);
+          assert.deepEqual(sorted, createFleetOrder(indexed, key, dir, collator)(matches));
+          assert.equal(select(matches, dir), sorted);
+          assert.deepEqual(frozen, original);
+        }
+      }
+    }
+  }
+});
+
+test("Label toggles compare only adjacent labels once and retain both orders for filtering", () => {
+  const indexed = entries(["b", "A", "a", "A", "ba", "b", "Ä", "A\u0308"]);
+  const collator = new Intl.Collator("de-CH");
+  const compare = collator.compare;
+  let calls = 0;
+  Object.defineProperty(collator, "compare", {
+    value: (a: string, b: string) => {
+      calls++;
+      return compare(a, b);
+    },
+  });
+  const select = createFleetOrder(indexed, "label", "desc", collator);
+  const full = select(() => true);
+  calls = 0;
+  const reverse = select(() => true, "asc");
+  assert.equal(calls, indexed.length - 1);
+  calls = 0;
+  assert.deepEqual(select(() => true, "desc"), full);
+  assert.deepEqual(select(() => true, "asc"), reverse);
+  assert.deepEqual(select((e) => e.sourceIndex < 4, "asc"), reverse.filter((r) => +r.positionId < 4));
+  assert.equal(calls, 0);
+});

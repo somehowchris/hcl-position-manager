@@ -16,8 +16,9 @@
  * - Live Compile -> Plan DAG -> Simulate REVM; simulation unlocks "Open in Review Desk".
  */
 
+import type { Text } from "@codemirror/state";
+import type { ViewUpdate } from "@codemirror/view";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { Kbd } from "@/components/affectui/kbd-tooltip-clean";
@@ -25,7 +26,6 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
 import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
-import type { HclCodeMirrorProps } from "@/features/score/HclCodeMirror";
 import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
 import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
 import { buildStarterHcl, sortModulesCanonically } from "@/features/score/starterHcl";
@@ -33,6 +33,7 @@ import {
   buildProtocolModuleSearchIndex,
   filterProtocolModules,
   findFocusLine,
+  updatedFocusLine,
 } from "@/features/score/scoreEditorHelpers";
 import type {
   DefinitionLocationDto,
@@ -81,13 +82,31 @@ function ScoreEditorLoadingFallback() {
   );
 }
 
-const HclCodeMirror = dynamic<HclCodeMirrorProps>(
-  () => import("@/features/score/HclCodeMirror").then((mod) => mod.HclCodeMirror),
-  {
-    ssr: false,
-    loading: () => <ScoreEditorLoadingFallback />,
-  },
-);
+type EditorModule = typeof import("@/features/score/HclCodeMirror");
+let loadedEditor: EditorModule | null = null;
+
+// A nested Suspense fallback can delay editing after all chunks have arrived.
+// Only load code for a usable catalog. Reuse that code on return while keeping
+// the draft and editor state local to the mounted view.
+function useScoreEditor(enabled: boolean) {
+  const [editor, setEditor] = useState(() => loadedEditor);
+  useEffect(() => {
+    if (!enabled || editor) return;
+    let active = true;
+    void import("@/features/score/HclCodeMirror").then(
+      (module) => {
+        loadedEditor = module;
+        if (active) setEditor(module);
+      },
+      (error: unknown) => {
+        if (active) setEditor(() => { throw error; });
+      },
+    );
+    return () => { active = false; };
+  }, [enabled, editor]);
+  return editor?.HclCodeMirror ?? ScoreEditorLoadingFallback;
+}
+
 const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
   all: "score.kind.all",
   protocol: "score.kind.protocol",
@@ -208,6 +227,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   const [catalogResult, setCatalogResult] = useState<
     ApiResult<readonly ProtocolModuleEntry[]> | null
   >(initialResolved.result);
+  const HclCodeMirror = useScoreEditor(catalogResult?.ok === true);
 
   const [externalDoc, setExternalDoc] = useState<{ readonly text: string; readonly version: number }>(
     () => ({
@@ -271,6 +291,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   const hasDraftRef = useRef(false);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const latestDocGetterRef = useRef<() => string>(() => externalDoc.text);
+  const checkedFocus = useRef<{ doc: Text; line: number | null } | null>(null);
   const focusIdRef = useRef<string | null>(focusId);
   focusIdRef.current = focusId;
   const starterHclRef = useRef<string>(externalDoc.text);
@@ -338,6 +359,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   }, []);
 
   const applyExternalSource = useCallback((next: string, markDraft: boolean) => {
+    checkedFocus.current = null;
     latestDocGetterRef.current = () => next;
     setExternalDoc((prev) => ({ text: next, version: prev.version + 1 }));
     setIsDirtyDraft(next !== starterHclRef.current);
@@ -356,7 +378,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     applyExternalSource(next, true);
   }, [invalidateChecks, applyExternalSource]);
 
-  const handleEditorEdit = useCallback((getValue: () => string, docLength: number) => {
+  const handleEditorEdit = useCallback((getValue: () => string, docLength: number, update: ViewUpdate) => {
     latestDocGetterRef.current = getValue;
     invalidateChecks();
     hasDraftRef.current = true;
@@ -370,9 +392,18 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
       setIsDirtyDraft((prev) => (prev === dirty ? prev : dirty));
     }
     const activeFocusId = focusIdRef.current;
-    if (activeFocusId !== null) {
-      const nextLine = findFocusLine(getValue(), activeFocusId);
-      setFocusLine((prev) => (prev === nextLine ? prev : nextLine));
+    if (activeFocusId === null) {
+      checkedFocus.current = null;
+    } else {
+      // External source strings may use different line endings from the editor.
+      // Only reuse a result verified against this exact CodeMirror document.
+      const prev = checkedFocus.current;
+      const updated = prev?.doc === update.startState.doc
+        ? updatedFocusLine(update, activeFocusId, prev.line)
+        : undefined;
+      const line = updated === undefined ? findFocusLine(getValue(), activeFocusId) : updated;
+      checkedFocus.current = { doc: update.state.doc, line };
+      if (line !== prev?.line) setFocusLine(line);
     }
   }, [invalidateChecks]);
 
@@ -770,6 +801,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
             {reviewHref && (
               <Link
                 href={reviewHref}
+                prefetch={true}
                 data-testid="score-open-review-link"
                 data-variant="primary"
                 className="score-action operate-poppy-btn"

@@ -254,6 +254,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
+    if app.bridge_unavailable {
+        return column![
+            sub_bar,
+            operate_hero_band(
+                "Cross-Chain Sagas",
+                crate::store::BRIDGE_UNAVAILABLE,
+                None,
+                theme
+            )
+        ]
+        .width(Length::Fill)
+        .into();
+    }
     let in_transit: Cow<'_, str> = if sg.in_transit_usdc_display.is_empty() {
         Cow::Borrowed("0.00 USDC")
     } else {

@@ -1540,20 +1540,51 @@ impl DiagCode {
             .wrapping_add(n3)
     }
 
+    /// Compact 16-bit canonical ordering key matching [`Self::cmp_canonical`] (`(number << 2) | prefix`),
+    /// computed in a single pass over the 5-byte ASCII code string.
+    #[inline]
+    const fn canonical_rank(self) -> u16 {
+        let &[p, b0, b1, b2, b3] = self.as_str().as_bytes() else {
+            return u16::MAX;
+        };
+        let d0 = b0.wrapping_sub(b'0');
+        let d1 = b1.wrapping_sub(b'0');
+        let d2 = b2.wrapping_sub(b'0');
+        let d3 = b3.wrapping_sub(b'0');
+        if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+            return u16::MAX;
+        }
+        let n0 = u16::from_le_bytes([d0, 0]);
+        let n1 = u16::from_le_bytes([d1, 0]);
+        let n2 = u16::from_le_bytes([d2, 0]);
+        let n3 = u16::from_le_bytes([d3, 0]);
+        let num = n0
+            .wrapping_mul(1000)
+            .wrapping_add(n1.wrapping_mul(100))
+            .wrapping_add(n2.wrapping_mul(10))
+            .wrapping_add(n3);
+        let prefix: u16 = match p {
+            b'E' => 0,
+            b'N' => 1,
+            b'W' => 2,
+            _ => 3,
+        };
+        num.wrapping_shl(2) | prefix
+    }
+
     #[inline]
     fn cmp_canonical(self, other: Self) -> core::cmp::Ordering {
         if self == other {
             return core::cmp::Ordering::Equal;
         }
-        self.number().cmp(&other.number()).then_with(|| {
-            let a_str = self.as_str();
-            let b_str = other.as_str();
-            a_str
-                .as_bytes()
-                .first()
-                .cmp(&b_str.as_bytes().first())
-                .then_with(|| a_str.cmp(b_str))
-        })
+        let ra = self.canonical_rank();
+        let rb = other.canonical_rank();
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        self.number()
+            .cmp(&other.number())
+            .then_with(|| self.as_str().cmp(other.as_str()))
     }
 }
 
@@ -1732,6 +1763,26 @@ impl DiagnosticEnvelope {
     /// output across runs. Codes compare by number (`E1201` before `E2002`), not by the
     /// registry order of [`DiagCode`]'s `Ord`.
     pub fn sort_canonical(&mut self) {
+        let len = self.diagnostics.len();
+        if len <= 1 {
+            return;
+        }
+        if len <= 24 {
+            self.sort_canonical_direct();
+            return;
+        }
+        let Ok(len_u32) = u32::try_from(len) else {
+            self.sort_canonical_direct();
+            return;
+        };
+        if len_u32 == u32::MAX {
+            self.sort_canonical_direct();
+            return;
+        }
+        self.sort_canonical_indirect(len);
+    }
+
+    fn sort_canonical_direct(&mut self) {
         self.diagnostics.sort_by(|a, b| {
             let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
             let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
@@ -1742,6 +1793,425 @@ impl DiagnosticEnvelope {
         });
     }
 
+    /// Indirect 16-byte key sort + fused-histogram 8-bit LSD radix on `(file_id, start)` +
+    /// in-place `O(N)` cycle permutation (zero `Diagnostic` scratch allocation, zero `realloc`,
+    /// and a dedicated compact 8B bucket for `None`-span diagnostics).
+    fn sort_canonical_indirect(&mut self, len: usize) {
+        let use_radix = len >= 256;
+        let alloc_len = if use_radix {
+            len.saturating_mul(2)
+        } else {
+            len
+        };
+        let mut none_entries: Vec<(u16, u32)> = Vec::new();
+        let mut storage: Vec<DiagSortEntry> = Vec::with_capacity(alloc_len);
+
+        let mut first_file = 0u32;
+        let mut first_start = 0u32;
+        let mut file_diff = 0u32;
+        let mut start_diff = 0u32;
+        let mut start_b0 = [0u32; 256];
+        let mut start_b1 = [0u32; 256];
+        let mut start_b2 = [0u32; 256];
+        let mut file_b0 = [0u32; 256];
+
+        for (i, d) in self.diagnostics.iter().enumerate() {
+            let idx = u32::try_from(i).unwrap_or(0);
+            match d.primary_span {
+                None => {
+                    if none_entries.is_empty() {
+                        none_entries.reserve((len / 8).saturating_add(8));
+                    }
+                    none_entries.push((d.code.canonical_rank(), idx));
+                }
+                Some(s) => {
+                    let fk = s.file_id.0;
+                    if storage.is_empty() {
+                        first_file = fk;
+                        first_start = s.start;
+                    } else {
+                        file_diff |= fk ^ first_file;
+                        start_diff |= s.start ^ first_start;
+                    }
+                    if use_radix {
+                        inc_hist(&mut start_b0, s.start & 0xFF);
+                        inc_hist(&mut start_b1, (s.start >> 8) & 0xFF);
+                        inc_hist(&mut start_b2, (s.start >> 16) & 0xFF);
+                        inc_hist(&mut file_b0, fk & 0xFF);
+                    }
+                    storage.push(DiagSortEntry {
+                        file_key: fk,
+                        start: s.start,
+                        end: s.end,
+                        idx,
+                    });
+                }
+            }
+        }
+
+        let diags = self.diagnostics.as_slice();
+        if none_entries.len() > 1 {
+            none_entries
+                .sort_unstable_by(|&(ra, ia), &(rb, ib)| cmp_none_tie(diags, ra, ia, rb, ib));
+        }
+
+        let some_len = storage.len();
+        let active_half = if use_radix && some_len >= 256 {
+            radix_sort_diag_entries(
+                &mut storage,
+                some_len,
+                RadixPlan {
+                    start_diff,
+                    file_diff,
+                    start_b0: &start_b0,
+                    start_b1: &start_b1,
+                    start_b2: &start_b2,
+                    file_b0: &file_b0,
+                },
+                diags,
+            )
+        } else {
+            storage.sort_unstable_by(|a, b| {
+                a.file_key
+                    .cmp(&b.file_key)
+                    .then_with(|| a.start.cmp(&b.start))
+                    .then_with(|| a.end.cmp(&b.end))
+                    .then_with(|| cmp_span_code_msg_tie(diags, a.idx, b.idx))
+            });
+            RadixHalf::First
+        };
+
+        apply_sorted_order(
+            &mut self.diagnostics,
+            &none_entries,
+            &mut storage,
+            some_len,
+            active_half,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RadixHalf {
+    First,
+    Second,
+}
+
+fn apply_sorted_order(
+    diags: &mut [Diagnostic],
+    none_entries: &[(u16, u32)],
+    storage: &mut [DiagSortEntry],
+    some_len: usize,
+    active_half: RadixHalf,
+) {
+    if none_entries.is_empty() {
+        let keys_slice = match active_half {
+            RadixHalf::Second => storage.get_mut(some_len..some_len.saturating_mul(2)),
+            RadixHalf::First => storage.get_mut(..some_len),
+        };
+        if let Some(keys) = keys_slice {
+            permute_diagnostics_in_place(diags, keys);
+        }
+        return;
+    }
+
+    let mut perm = Vec::with_capacity(diags.len());
+    for &(_, idx) in none_entries {
+        perm.push(idx);
+    }
+    let some_keys = match active_half {
+        RadixHalf::Second => storage.get(some_len..some_len.saturating_mul(2)),
+        RadixHalf::First => storage.get(..some_len),
+    };
+    if let Some(keys) = some_keys {
+        for entry in keys {
+            perm.push(entry.idx);
+        }
+    }
+    permute_diagnostics_by_indices(diags, &mut perm);
+}
+
+/// Applies target permutation `keys[dst].idx = src` in place in `O(N)` swaps.
+fn permute_diagnostics_in_place(diags: &mut [Diagnostic], keys: &mut [DiagSortEntry]) {
+    const DONE: u32 = u32::MAX;
+    let len = keys.len();
+    for start in 0..len {
+        let Some(first_src) = keys.get(start).map(|e| e.idx) else {
+            break;
+        };
+        let start_u32 = u32::try_from(start).unwrap_or(DONE);
+        if first_src == DONE || first_src == start_u32 {
+            if let Some(slot) = keys.get_mut(start) {
+                slot.idx = DONE;
+            }
+            continue;
+        }
+        let mut cur = start;
+        while let Some(slot) = keys.get_mut(cur) {
+            let next_u32 = slot.idx;
+            slot.idx = DONE;
+            if next_u32 == start_u32 || next_u32 == DONE {
+                break;
+            }
+            let next = usize::try_from(next_u32).unwrap_or(start);
+            diags.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
+/// Applies target permutation `perm[dst] = src` in place in `O(N)` swaps.
+fn permute_diagnostics_by_indices(diags: &mut [Diagnostic], perm: &mut [u32]) {
+    const DONE: u32 = u32::MAX;
+    let len = perm.len();
+    for start in 0..len {
+        let Some(&first_src) = perm.get(start) else {
+            break;
+        };
+        let start_u32 = u32::try_from(start).unwrap_or(DONE);
+        if first_src == DONE || first_src == start_u32 {
+            if let Some(slot) = perm.get_mut(start) {
+                *slot = DONE;
+            }
+            continue;
+        }
+        let mut cur = start;
+        while let Some(slot) = perm.get_mut(cur) {
+            let next_u32 = *slot;
+            *slot = DONE;
+            if next_u32 == start_u32 || next_u32 == DONE {
+                break;
+            }
+            let next = usize::try_from(next_u32).unwrap_or(start);
+            diags.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DiagSortEntry {
+    file_key: u32,
+    start: u32,
+    end: u32,
+    idx: u32,
+}
+
+#[derive(Clone, Copy)]
+enum RadixField {
+    FileKey,
+    Start,
+}
+
+#[derive(Clone, Copy)]
+struct RadixPlan<'a> {
+    start_diff: u32,
+    file_diff: u32,
+    start_b0: &'a [u32; 256],
+    start_b1: &'a [u32; 256],
+    start_b2: &'a [u32; 256],
+    file_b0: &'a [u32; 256],
+}
+
+#[inline]
+fn inc_hist(hist: &mut [u32; 256], byte: u32) {
+    let bucket = usize::try_from(byte).unwrap_or(0);
+    if let Some(c) = hist.get_mut(bucket) {
+        *c = c.wrapping_add(1);
+    }
+}
+
+#[inline]
+fn cmp_none_tie(diags: &[Diagnostic], ra: u16, ia: u32, rb: u16, ib: u32) -> core::cmp::Ordering {
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    let a_idx = usize::try_from(ia).unwrap_or(0);
+    let b_idx = usize::try_from(ib).unwrap_or(0);
+    let (Some(da), Some(db)) = (diags.get(a_idx), diags.get(b_idx)) else {
+        return ia.cmp(&ib);
+    };
+    let code_ord = if ra == u16::MAX {
+        da.code.cmp_canonical(db.code)
+    } else {
+        core::cmp::Ordering::Equal
+    };
+    code_ord
+        .then_with(|| da.message.cmp(&db.message))
+        .then_with(|| ia.cmp(&ib))
+}
+
+#[inline]
+fn cmp_span_code_msg_tie(diags: &[Diagnostic], a_raw: u32, b_raw: u32) -> core::cmp::Ordering {
+    let a_idx = usize::try_from(a_raw).unwrap_or(0);
+    let b_idx = usize::try_from(b_raw).unwrap_or(0);
+    let (Some(da), Some(db)) = (diags.get(a_idx), diags.get(b_idx)) else {
+        return a_raw.cmp(&b_raw);
+    };
+    da.code
+        .cmp_canonical(db.code)
+        .then_with(|| da.message.cmp(&db.message))
+        .then_with(|| a_raw.cmp(&b_raw))
+}
+
+#[inline]
+fn cmp_diag_tie(diags: &[Diagnostic], a: &DiagSortEntry, b: &DiagSortEntry) -> core::cmp::Ordering {
+    a.end
+        .cmp(&b.end)
+        .then_with(|| cmp_span_code_msg_tie(diags, a.idx, b.idx))
+}
+
+#[inline]
+fn radix_scatter_from_counts(
+    src: &[DiagSortEntry],
+    dst: &mut [DiagSortEntry],
+    counts: &[u32; 256],
+    shift: u32,
+    field: RadixField,
+) {
+    let mut offsets = [0usize; 256];
+    let mut sum = 0usize;
+    for (slot, &count) in offsets.iter_mut().zip(counts.iter()) {
+        *slot = sum;
+        sum = sum.saturating_add(usize::try_from(count).unwrap_or(0));
+    }
+    for &entry in src {
+        let word = match field {
+            RadixField::FileKey => entry.file_key,
+            RadixField::Start => entry.start,
+        };
+        let bucket = usize::try_from((word >> shift) & 0xFF).unwrap_or(0);
+        if let Some(pos) = offsets.get_mut(bucket) {
+            if let Some(out) = dst.get_mut(*pos) {
+                *out = entry;
+            }
+            *pos = pos.saturating_add(1);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn radix_pass_unfused(
+    src: &[DiagSortEntry],
+    dst: &mut [DiagSortEntry],
+    shift: u32,
+    field: RadixField,
+) {
+    let mut counts = [0u32; 256];
+    for entry in src {
+        let word = match field {
+            RadixField::FileKey => entry.file_key,
+            RadixField::Start => entry.start,
+        };
+        inc_hist(&mut counts, (word >> shift) & 0xFF);
+    }
+    radix_scatter_from_counts(src, dst, &counts, shift, field);
+}
+
+fn radix_sort_diag_entries(
+    storage: &mut Vec<DiagSortEntry>,
+    len: usize,
+    plan: RadixPlan<'_>,
+    diags: &[Diagnostic],
+) -> RadixHalf {
+    let mut in_b = false;
+    if (plan.start_diff | plan.file_diff) != 0 {
+        let dummy = DiagSortEntry {
+            file_key: 0,
+            start: 0,
+            end: 0,
+            idx: 0,
+        };
+        storage.resize(len.saturating_mul(2), dummy);
+        let (a_buf, b_buf) = storage.split_at_mut(len);
+
+        for (shift, hist) in [
+            (0u32, plan.start_b0),
+            (8, plan.start_b1),
+            (16, plan.start_b2),
+        ] {
+            if ((plan.start_diff >> shift) & 0xFF) != 0 {
+                if in_b {
+                    radix_scatter_from_counts(b_buf, a_buf, hist, shift, RadixField::Start);
+                } else {
+                    radix_scatter_from_counts(a_buf, b_buf, hist, shift, RadixField::Start);
+                }
+                in_b = !in_b;
+            }
+        }
+        if ((plan.start_diff >> 24) & 0xFF) != 0 {
+            if in_b {
+                radix_pass_unfused(b_buf, a_buf, 24, RadixField::Start);
+            } else {
+                radix_pass_unfused(a_buf, b_buf, 24, RadixField::Start);
+            }
+            in_b = !in_b;
+        }
+        if (plan.file_diff & 0xFF) != 0 {
+            if in_b {
+                radix_scatter_from_counts(b_buf, a_buf, plan.file_b0, 0, RadixField::FileKey);
+            } else {
+                radix_scatter_from_counts(a_buf, b_buf, plan.file_b0, 0, RadixField::FileKey);
+            }
+            in_b = !in_b;
+        }
+        for shift in [8u32, 16, 24] {
+            if ((plan.file_diff >> shift) & 0xFF) != 0 {
+                if in_b {
+                    radix_pass_unfused(b_buf, a_buf, shift, RadixField::FileKey);
+                } else {
+                    radix_pass_unfused(a_buf, b_buf, shift, RadixField::FileKey);
+                }
+                in_b = !in_b;
+            }
+        }
+    }
+
+    let active_half = if in_b {
+        RadixHalf::Second
+    } else {
+        RadixHalf::First
+    };
+    let keys_opt = match active_half {
+        RadixHalf::Second => storage.get_mut(len..len.saturating_mul(2)),
+        RadixHalf::First => storage.get_mut(..len),
+    };
+    let Some(keys) = keys_opt else {
+        return active_half;
+    };
+
+    let mut run_start = 0usize;
+    while run_start < len {
+        let Some(head) = keys.get(run_start).copied() else {
+            break;
+        };
+        let mut run_end = run_start.saturating_add(1);
+        while let Some(cur) = keys.get(run_end) {
+            if cur.file_key == head.file_key && cur.start == head.start {
+                run_end = run_end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let run_len = run_end.saturating_sub(run_start);
+        if run_len == 2 {
+            if let Some(second) = keys.get(run_start.saturating_add(1)).copied()
+                && cmp_diag_tie(diags, &head, &second) == core::cmp::Ordering::Greater
+            {
+                keys.swap(run_start, run_start.saturating_add(1));
+            }
+        } else if run_len > 2
+            && let Some(run) = keys.get_mut(run_start..run_end)
+        {
+            run.sort_unstable_by(|x, y| cmp_diag_tie(diags, x, y));
+        }
+        run_start = run_end;
+    }
+    active_half
+}
+
+impl DiagnosticEnvelope {
     /// Returns `true` iff at least one [`Severity::Error`] diagnostic is present.
     #[must_use]
     pub fn has_errors(&self) -> bool {
@@ -2134,5 +2604,124 @@ mod tests {
             env.diagnostics, reference.diagnostics,
             "sort_canonical must match reference str::parse comparator bit-for-bit"
         );
+    }
+
+    #[test]
+    fn diag_sort_canonical_handles_radix_boundaries_high_bytes_and_stability() {
+        let reference_sort = |env: &mut DiagnosticEnvelope| {
+            env.diagnostics.sort_by(|a, b| {
+                let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+                let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+                let num_a = a
+                    .code
+                    .as_str()
+                    .get(1..)
+                    .and_then(|d| d.parse::<u16>().ok())
+                    .unwrap_or(u16::MAX);
+                let num_b = b
+                    .code
+                    .as_str()
+                    .get(1..)
+                    .and_then(|d| d.parse::<u16>().ok())
+                    .unwrap_or(u16::MAX);
+                key_a
+                    .cmp(&key_b)
+                    .then_with(|| num_a.cmp(&num_b))
+                    .then_with(|| a.code.as_str().cmp(b.code.as_str()))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+        };
+
+        // Cover empty, tiny, direct/indirect cutoff (24/25), radix cutoff (255/256/257),
+        // high-byte FileId/start (including u32::MAX), all-None, and duplicate stability!
+        for &count in &[0usize, 1, 2, 24, 25, 255, 256, 257, 1024] {
+            let mut env = DiagnosticEnvelope::new();
+            let mut rng = 0x9e37_79b9_7f4a_7c15_u64.wrapping_add(u64::try_from(count).unwrap_or(0));
+            for i in 0..count {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let code_idx = usize::try_from(rng >> 32).unwrap_or(0) % DiagCode::ALL.len();
+                let code = DiagCode::ALL
+                    .get(code_idx)
+                    .copied()
+                    .unwrap_or(DiagCode::E0001);
+                let msg = format!("dup-{}", i % 7);
+                let mut d = Diagnostic::new(code, msg).with_help(format!("orig-order-{i}"));
+                match i % 9 {
+                    0 => {} // None span
+                    1 => {
+                        // Exercise upper 3 bytes of file_id and start (incl. u32::MAX)
+                        let fid = if i == 1 {
+                            u32::MAX
+                        } else {
+                            u32::try_from(rng & 0x7FFF_FFFF).unwrap_or(0)
+                        };
+                        let st = u32::try_from((rng >> 17) & 0xFFFF_FFFF).unwrap_or(0);
+                        d = d.with_span(SourceSpan::new(crate::source::FileId(fid), st, st));
+                    }
+                    2 | 3 => {
+                        // Identical span + code + message to prove stability preserves `help` order
+                        d = Diagnostic::new(DiagCode::E2103, "exact-tie")
+                            .with_span(SourceSpan::new(crate::source::FileId(1), 42, 99))
+                            .with_help(format!("tie-order-{i}"));
+                    }
+                    _ => {
+                        let fid = u32::try_from((rng >> 8) % 5).unwrap_or(0);
+                        let st = u32::try_from((rng >> 16) % 70_000).unwrap_or(0);
+                        let en = st.saturating_add(u32::try_from(rng % 64).unwrap_or(0));
+                        d = d.with_span(SourceSpan::new(crate::source::FileId(fid), st, en));
+                    }
+                }
+                env.push(d);
+            }
+
+            let mut expected = env.clone();
+            reference_sort(&mut expected);
+            env.sort_canonical();
+            assert_eq!(
+                env.diagnostics, expected.diagnostics,
+                "canonical sort mismatch at count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn diag_sort_canonical_handles_all_none_and_all_some_above_radix_threshold() {
+        let mut all_none = DiagnosticEnvelope::new();
+        for i in (0usize..300).rev() {
+            let code = DiagCode::ALL
+                .get(i % DiagCode::ALL.len())
+                .copied()
+                .unwrap_or(DiagCode::E0001);
+            all_none
+                .push(Diagnostic::new(code, format!("none-{}", i % 11)).with_help(format!("{i}")));
+        }
+        let mut all_none_ref = all_none.clone();
+        all_none_ref.sort_canonical_direct();
+        all_none.sort_canonical();
+        assert_eq!(all_none.diagnostics, all_none_ref.diagnostics);
+
+        let mut all_some = DiagnosticEnvelope::new();
+        for i in (0usize..400).rev() {
+            let code = DiagCode::ALL
+                .get(i % DiagCode::ALL.len())
+                .copied()
+                .unwrap_or(DiagCode::E0001);
+            let st = u32::try_from((i.wrapping_mul(2_654_435_761)) % 100_000).unwrap_or(0);
+            all_some.push(
+                Diagnostic::new(code, format!("some-{}", i % 13))
+                    .with_span(SourceSpan::new(
+                        crate::source::FileId(u32::try_from(i % 4).unwrap_or(0)),
+                        st,
+                        st.saturating_add(5),
+                    ))
+                    .with_help(format!("{i}")),
+            );
+        }
+        let mut all_some_ref = all_some.clone();
+        all_some_ref.sort_canonical_direct();
+        all_some.sort_canonical();
+        assert_eq!(all_some.diagnostics, all_some_ref.diagnostics);
     }
 }

@@ -24,6 +24,90 @@ fn parse_hex_u64(raw: &str) -> u64 {
     u64::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0)
 }
 
+/// Keeps Tokio's paused-clock auto-advance from jumping straight to `reqwest`'s
+/// `request_timeout` if the OS kernel briefly defers a loopback TCP delivery between
+/// non-blocking `epoll` polls on a loaded host. Virtual time still advances past real
+/// backoff/delay timers in sub-millisecond wall time, and the guard aborts cleanly on drop.
+struct PausedClockPacingGuard(tokio::task::AbortHandle);
+
+impl Drop for PausedClockPacingGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_paused_clock_pacing_guard() -> PausedClockPacingGuard {
+    let handle = tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::thread::yield_now();
+        }
+    });
+    PausedClockPacingGuard(handle.abort_handle())
+}
+
+fn append_synthetic_log(buf: &mut String, block: u64, log_index: u64) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        buf,
+        concat!(
+            r#"{{"address":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
+            r#""topics":["0x0101010101010101010101010101010101010101010101010101010101010101"],"#,
+            r#""data":"0x{block:016x}{log_index:016x}","#,
+            r#""blockHash":"0x{block:064x}","#,
+            r#""blockNumber":"0x{block:x}","#,
+            r#""transactionHash":"0x0202020202020202020202020202020202020202020202020202020202020202","#,
+            r#""transactionIndex":"0x0","#,
+            r#""logIndex":"0x{log_index:x}","#,
+            r#""removed":false}}"#,
+        ),
+        block = block,
+        log_index = log_index,
+    );
+}
+
+fn append_rpc_ok_logs(buf: &mut String, id: &Value, pairs: &[(u64, u64)]) {
+    use std::fmt::Write as _;
+    buf.reserve(pairs.len().saturating_mul(320).saturating_add(48));
+    let _ = write!(buf, r#"{{"jsonrpc":"2.0","id":{id},"result":["#);
+    for (idx, &(block, log_index)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            buf.push(',');
+        }
+        append_synthetic_log(buf, block, log_index);
+    }
+    buf.push_str("]}");
+}
+
+fn append_rpc_err(buf: &mut String, id: &Value, code: i64, message: &str) {
+    use std::fmt::Write as _;
+    let msg = Value::String(message.to_owned());
+    let _ = write!(
+        buf,
+        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{msg}}}}}"#,
+    );
+}
+
+fn format_batch_or_single<F>(req: &Value, mut eval_one: F) -> String
+where
+    F: FnMut(&Value, &mut String),
+{
+    let mut out = String::new();
+    if let Some(arr) = req.as_array() {
+        out.push('[');
+        for (idx, item) in arr.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            eval_one(item, &mut out);
+        }
+        out.push(']');
+    } else {
+        eval_one(req, &mut out);
+    }
+    out
+}
+
 fn synthetic_log(block: u64, log_index: u64) -> Value {
     json!({
         "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -85,12 +169,12 @@ fn test_client(chain: Chain, url: Url) -> Result<ErpcClient, RpcError> {
     ErpcClient::new(config)
 }
 
-/// Spawns a keep-alive HTTP/1.1 mock JSON-RPC server supporting both single objects and array
-/// batches with async custom handlers.
-async fn spawn_batch_capable_mock<F, Fut>(chain: Chain, handler: F) -> Result<Url, String>
+/// Spawns a keep-alive HTTP/1.1 mock JSON-RPC server whose handler returns an optional
+/// `(status_code, reason, json_body)` triple (`None` drops the connection before headers).
+async fn spawn_raw_http_mock<F, Fut>(chain: Chain, handler: F) -> Result<Url, String>
 where
     F: Fn(Value) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Value> + Send + 'static,
+    Fut: Future<Output = Option<(u16, &'static str, String)>> + Send + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -104,8 +188,10 @@ where
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let mut body = Vec::new();
+                let mut wire = String::new();
                 loop {
-                    let mut line = String::new();
                     let mut content_length = None;
                     loop {
                         line.clear();
@@ -126,23 +212,27 @@ where
                     let Some(length) = content_length else {
                         return;
                     };
-                    let mut body = vec![0_u8; length];
+                    body.resize(length, 0);
                     if reader.read_exact(&mut body).await.is_err() {
                         return;
                     }
                     let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
                         return;
                     };
-                    let response = handler(req_json).await;
-                    if response.is_null() {
+                    let Some((status_code, reason, resp_str)) = handler(req_json).await else {
                         // Simulate a dropped connection before the response headers.
                         return;
-                    }
-                    let resp_str = response.to_string();
-                    let wire = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
-                        resp_str.len()
+                    };
+                    wire.clear();
+                    wire.reserve(resp_str.len().saturating_add(128));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut wire,
+                        format_args!(
+                            "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            resp_str.len()
+                        ),
                     );
+                    wire.push_str(&resp_str);
                     let sock = reader.get_mut();
                     if sock.write_all(wire.as_bytes()).await.is_err() {
                         return;
@@ -159,12 +249,60 @@ where
     .map_err(|e| e.to_string())
 }
 
+/// Spawns a keep-alive HTTP/1.1 mock JSON-RPC server supporting both single objects and array
+/// batches with async custom handlers.
+async fn spawn_batch_capable_mock<F, Fut>(chain: Chain, handler: F) -> Result<Url, String>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send + 'static,
+{
+    let handler = Arc::new(handler);
+    spawn_raw_http_mock(chain, move |req| {
+        let handler = Arc::clone(&handler);
+        async move {
+            let response = handler(req).await;
+            (!response.is_null()).then(|| (200, "OK", response.to_string()))
+        }
+    })
+    .await
+}
+
 #[derive(Debug)]
 struct ScanStats {
     posts: usize,
     items: usize,
     max_span: u64,
     elapsed: Duration,
+}
+
+fn collect_dense_prefix_pairs(
+    from: u64,
+    to: u64,
+    dense_end_excl: u64,
+    pairs: &mut Vec<(u64, u64)>,
+) {
+    pairs.clear();
+    if from < dense_end_excl {
+        let d_end = to.min(dense_end_excl - 1);
+        for blk in from..=d_end {
+            pairs.push((blk, 0));
+            pairs.push((blk, 1));
+            if pairs.len() > 30 {
+                return;
+            }
+        }
+    }
+    let sparse_from = from.max(dense_end_excl);
+    if sparse_from <= to {
+        let mut blk = sparse_from.next_multiple_of(2_000);
+        while blk <= to {
+            pairs.push((blk, 0));
+            if pairs.len() > 30 {
+                return;
+            }
+            blk = blk.saturating_add(2_000);
+        }
+    }
 }
 
 async fn scan_dense_prefix(
@@ -184,7 +322,7 @@ async fn scan_dense_prefix(
     let rpc_items = Arc::new(AtomicUsize::new(0));
     let max_span_observed = Arc::new(AtomicU64::new(0));
 
-    let url = spawn_batch_capable_mock(chain, {
+    let url = spawn_raw_http_mock(chain, {
         let http_posts = Arc::clone(&http_posts);
         let rpc_items = Arc::clone(&rpc_items);
         let max_span_observed = Arc::clone(&max_span_observed);
@@ -198,49 +336,28 @@ async fn scan_dense_prefix(
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
                 if post < dropped_posts {
-                    return Value::Null;
+                    return None;
                 }
-                let eval_one = |item: &Value| -> Value {
+                let mut pairs = Vec::with_capacity(32);
+                let body = format_batch_or_single(&req, |item, buf| {
                     rpc_items.fetch_add(1, Ordering::SeqCst);
-                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let id = item.get("id").unwrap_or(&Value::Null);
                     let (from, to) = extract_filter_range(item);
                     let span = to.saturating_sub(from).saturating_add(1);
                     if hard_cap.is_some_and(|cap| span > cap) {
-                        return rpc_err(&id, -32005, "block range too large");
+                        append_rpc_err(buf, id, -32005, "block range too large");
+                        return;
                     }
-                    let mut out = Vec::new();
-                    if from < dense_end_excl {
-                        let d_end = to.min(dense_end_excl - 1);
-                        for blk in from..=d_end {
-                            out.push(synthetic_log(blk, 0));
-                            out.push(synthetic_log(blk, 1));
-                        }
-                    }
-                    let sparse_from = from.max(dense_end_excl);
-                    if sparse_from <= to {
-                        let first = if sparse_from.is_multiple_of(2_000) {
-                            sparse_from
-                        } else {
-                            sparse_from + (2_000 - (sparse_from % 2_000))
-                        };
-                        let mut blk = first;
-                        while blk <= to {
-                            out.push(synthetic_log(blk, 0));
-                            blk = blk.saturating_add(2_000);
-                        }
-                    }
+                    collect_dense_prefix_pairs(from, to, dense_end_excl, &mut pairs);
                     // At two logs per dense block, only 15 dense blocks fit.
-                    if out.len() > 30 {
-                        return rpc_err(&id, -32005, "Log response size exceeded");
+                    if pairs.len() > 30 {
+                        append_rpc_err(buf, id, -32005, "Log response size exceeded");
+                        return;
                     }
                     max_span_observed.fetch_max(span, Ordering::SeqCst);
-                    rpc_ok(&id, &Value::Array(out))
-                };
-
-                req.as_array().map_or_else(
-                    || eval_one(&req),
-                    |arr| Value::Array(arr.iter().map(eval_one).collect()),
-                )
+                    append_rpc_ok_logs(buf, id, &pairs);
+                });
+                Some((200, "OK", body))
             }
         }
     })
@@ -306,24 +423,18 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn short_log_scans_pipeline_only_after_a_limit_shrinks_the_window() {
+    let _clock_guard = spawn_paused_clock_pacing_guard();
     // Measure actual HTTP and JSON-RPC work separately. Elapsed time is diagnostic only.
-    let sparse = scan_dense_prefix(4_000, 0, 1_000, None, 10, 0)
-        .await
-        .unwrap();
-    let mild_cap = scan_dense_prefix(4_000, 0, 1_000, Some(999), 0, 0)
-        .await
-        .unwrap();
-    let mixed = scan_dense_prefix(4_000, 1_000, 1_000, None, 25, 1)
-        .await
-        .unwrap();
-    let dense = scan_dense_prefix(4_000, 4_000, 1_000, None, 10, 0)
-        .await
-        .unwrap();
-    let factory = scan_dense_prefix(20_001, 0, 10_000, Some(500), 15, 0)
-        .await
-        .unwrap();
+    let (sparse, mild_cap, mixed, dense, factory) = tokio::try_join!(
+        scan_dense_prefix(4_000, 0, 1_000, None, 10, 0),
+        scan_dense_prefix(4_000, 0, 1_000, Some(999), 0, 0),
+        scan_dense_prefix(4_000, 1_000, 1_000, None, 25, 1),
+        scan_dense_prefix(4_000, 4_000, 1_000, None, 10, 0),
+        scan_dense_prefix(20_001, 0, 10_000, Some(500), 15, 0),
+    )
+    .unwrap();
     for (label, stats) in [
         ("sparse", &sparse),
         ("mixed", &mixed),
@@ -622,6 +733,51 @@ async fn hard_cap_2000_converges_without_thrashing_on_explicit_and_generic_32005
 }
 
 #[tokio::test]
+async fn dropped_log_batch_preserves_batching_once_then_falls_back_to_singles() {
+    for drops in [1, usize::MAX] {
+        let chain = Chain::Base;
+        let arrays = Arc::new(AtomicUsize::new(0));
+        let url = spawn_batch_capable_mock(chain, {
+            let arrays = Arc::clone(&arrays);
+            move |request| {
+                let arrays = Arc::clone(&arrays);
+                async move {
+                    let reply = |item: &Value| {
+                        let (from, to) = extract_filter_range(item);
+                        let rows = (from..=to)
+                            .filter(|height| height.is_multiple_of(10))
+                            .map(|height| synthetic_log(height, 0))
+                            .collect();
+                        rpc_ok(item.get("id").unwrap(), &Value::Array(rows))
+                    };
+                    match request.as_array() {
+                        Some(_) if arrays.fetch_add(1, Ordering::SeqCst) < drops => Value::Null,
+                        Some(items) => Value::Array(items.iter().rev().map(reply).collect()),
+                        None => reply(&request),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let client = test_client(chain, url).unwrap();
+        let scan = LogScanRequest::new(chain, 1, 5_000).with_max_chunk_size(10);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (1..=500).map(|n| (n * 10, 0)).collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), drops == 1);
+        let attempts = arrays.load(Ordering::SeqCst);
+        if drops == 1 {
+            assert!(attempts > 17);
+        } else {
+            // No more than 16 initial POSTs and one replay, even if every array loses its reply.
+            assert!((2..=17).contains(&attempts));
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_rejection_disables_batching_and_falls_back_with_exact_parity() {
     let chain = Chain::Optimism;
     let batch_rejections = Arc::new(AtomicUsize::new(0));
@@ -735,34 +891,41 @@ async fn batch_partial_32005_splits_only_failing_item_without_dropping_siblings(
     );
 }
 
+fn one_log_per_window(item: &Value) -> Value {
+    let (from, _) = extract_filter_range(item);
+    rpc_ok(
+        item.get("id").unwrap_or(&Value::Null),
+        &json!([synthetic_log(from, 0)]),
+    )
+}
+
 #[tokio::test]
-async fn batch_missing_response_id_retries_dropped_subrange_with_zero_loss() {
+async fn batch_missing_response_id_replays_the_whole_array_once_per_scan() {
     let chain = Chain::EthereumMainnet;
-    let dropped_once = Arc::new(AtomicBool::new(false));
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let singles = Arc::new(AtomicUsize::new(0));
     let url = spawn_batch_capable_mock(chain, {
-        let dropped_once = Arc::clone(&dropped_once);
+        let remaining = Arc::clone(&remaining);
+        let singles = Arc::clone(&singles);
         move |req| {
-            let dropped_once = Arc::clone(&dropped_once);
+            let remaining = Arc::clone(&remaining);
+            let singles = Arc::clone(&singles);
             async move {
-                let eval_one = |item: &Value| -> Value {
-                    let id = item.get("id").cloned().unwrap_or(Value::Null);
-                    let (from, to) = extract_filter_range(item);
-                    let out: Vec<Value> = (from..=to)
-                        .filter(|b| b.is_multiple_of(10))
-                        .map(|b| synthetic_log(b, 0))
-                        .collect();
-                    rpc_ok(&id, &Value::Array(out))
+                let Some(arr) = req.as_array() else {
+                    singles.fetch_add(1, Ordering::SeqCst);
+                    return one_log_per_window(&req);
                 };
-                req.as_array().map_or_else(
-                    || eval_one(&req),
-                    |arr| {
-                        let mut replies: Vec<Value> = arr.iter().map(eval_one).collect();
-                        if !dropped_once.swap(true, Ordering::SeqCst) && replies.len() > 1 {
-                            let _ = replies.pop();
-                        }
-                        Value::Array(replies)
-                    },
-                )
+                let mut replies: Vec<_> = arr.iter().rev().map(one_log_per_window).collect();
+                if remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    let _ = replies.pop();
+                    // Even a matched sibling from the incomplete array must be discarded.
+                    let sibling = replies.first_mut().unwrap();
+                    *sibling.get_mut("result").unwrap() = json!([synthetic_log(9_999, 0)]);
+                }
+                Value::Array(replies)
             }
         }
     })
@@ -770,18 +933,77 @@ async fn batch_missing_response_id_retries_dropped_subrange_with_zero_loss() {
     .unwrap();
 
     let client = test_client(chain, url).unwrap();
-    let mut scan = LogScanRequest::new(chain, 2_000, 2_499).with_max_chunk_size(10);
-    scan.initial_chunk_size = 10;
-    let logs = client
-        .get_logs_adaptive(&scan)
+    // One initial probe followed by two waves of 16 full, 16-item batches.
+    let scan = LogScanRequest::new(chain, 1, 513).with_max_chunk_size(1);
+    let expected: Vec<_> = (1..=513).map(|block| (block, 0)).collect();
+    for omissions in [1, 1, 2] {
+        remaining.store(omissions, Ordering::SeqCst);
+        singles.store(0, Ordering::SeqCst);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), omissions == 1);
+        if omissions == 1 {
+            assert_eq!(singles.load(Ordering::SeqCst), 1 + 16);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_rejected_log_batches_still_disable_batching() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        OneOfTwo,
+        TwoMissing,
+        MixedRejection,
+        NodeError,
+        Dropped,
+    }
+
+    let chain = Chain::Base;
+    for (fault, windows) in [
+        (Fault::OneOfTwo, 33),
+        (Fault::TwoMissing, 65),
+        (Fault::MixedRejection, 65),
+        (Fault::NodeError, 65),
+        (Fault::Dropped, 65),
+    ] {
+        let url = spawn_batch_capable_mock(chain, move |req| async move {
+            let Some(arr) = req.as_array() else {
+                return one_log_per_window(&req);
+            };
+            let mut replies: Vec<_> = arr.iter().map(one_log_per_window).collect();
+            let first = arr.first().unwrap();
+            // Only damage the array immediately after the initial single probe.
+            if extract_filter_range(first).0 == 2 {
+                let id = first.get("id").unwrap();
+                match fault {
+                    Fault::OneOfTwo => {
+                        let _ = replies.pop();
+                    }
+                    Fault::TwoMissing => replies.truncate(arr.len() - 2),
+                    Fault::MixedRejection => {
+                        let _ = replies.pop();
+                        *replies.first_mut().unwrap() = rpc_err(id, -32601, "method not found");
+                    }
+                    Fault::NodeError => {
+                        *replies.first_mut().unwrap() =
+                            rpc_err(id, -32001, "missing response for request with ID 0");
+                    }
+                    Fault::Dropped => return Value::Null,
+                }
+            }
+            Value::Array(replies)
+        })
         .await
-        .expect("missing batch response ID must recover with zero dropped blocks");
-    let expected: Vec<(u64, u64)> = (2_000_u64..=2_499)
-        .filter(|b| b.is_multiple_of(10))
-        .map(|b| (b, 0))
-        .collect();
-    assert_exact_log_pairs(&logs, &expected);
-    assert!(dropped_once.load(Ordering::SeqCst));
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let scan = LogScanRequest::new(chain, 1, windows).with_max_chunk_size(1);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (1..=windows).map(|block| (block, 0)).collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert!(!client.is_json_rpc_batch_supported(chain), "{fault:?}");
+    }
 }
 
 #[tokio::test]
@@ -789,49 +1011,78 @@ async fn out_of_order_latency_injection_preserves_strict_ascending_order_and_com
     let chain = Chain::Base;
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let concurrency_ready = Arc::new(AtomicBool::new(false));
+    let concurrency_notify = Arc::new(tokio::sync::Notify::new());
+    let release_early = Arc::new(AtomicBool::new(false));
+    let release_notify = Arc::new(tokio::sync::Notify::new());
 
-    let url = spawn_batch_capable_mock(chain, {
+    let url = spawn_raw_http_mock(chain, {
         let max_in_flight = Arc::clone(&max_in_flight);
         let in_flight = Arc::clone(&in_flight);
+        let concurrency_ready = Arc::clone(&concurrency_ready);
+        let concurrency_notify = Arc::clone(&concurrency_notify);
+        let release_early = Arc::clone(&release_early);
+        let release_notify = Arc::clone(&release_notify);
         move |req| {
             let max_in_flight = Arc::clone(&max_in_flight);
             let in_flight = Arc::clone(&in_flight);
+            let concurrency_ready = Arc::clone(&concurrency_ready);
+            let concurrency_notify = Arc::clone(&concurrency_notify);
+            let release_early = Arc::clone(&release_early);
+            let release_notify = Arc::clone(&release_notify);
             async move {
                 let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 max_in_flight.fetch_max(active, Ordering::SeqCst);
+                if active >= 4 && !concurrency_ready.swap(true, Ordering::SeqCst) {
+                    concurrency_notify.notify_waiters();
+                }
 
                 let first_from = req.as_array().map_or_else(
                     || extract_filter_range(&req).0,
                     |arr| arr.first().map_or(0, |item| extract_filter_range(item).0),
                 );
-                // Invert latency: earlier block ranges sleep much longer than later ranges so
-                // responses arrive drastically out of order!
-                let delay_ms = if first_from < 10_200 {
-                    60
-                } else if first_from < 10_400 {
-                    35
-                } else {
-                    2
-                };
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-
-                let eval_one = |item: &Value| -> Value {
-                    let id = item.get("id").cloned().unwrap_or(Value::Null);
-                    let (from, to) = extract_filter_range(item);
-                    let mut out = Vec::new();
-                    for blk in from..=to {
-                        if blk.is_multiple_of(3) {
-                            out.push(synthetic_log(blk, 0));
-                            out.push(synthetic_log(blk, 1));
+                // Deterministic barrier: hold earlier pipelined batches until >= 4 requests are
+                // concurrently in flight and a later range (>= 10_400) has completed first, so
+                // responses deterministically arrive out of order without wall-clock sleeps.
+                if req.is_array() {
+                    if first_from < 10_400 {
+                        let notified = release_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !release_early.load(Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                        }
+                    } else {
+                        let notified = concurrency_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !concurrency_ready.load(Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
                         }
                     }
-                    rpc_ok(&id, &Value::Array(out))
-                };
-                req.as_array().map_or_else(
-                    || eval_one(&req),
-                    |arr| Value::Array(arr.iter().map(eval_one).collect()),
-                )
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let mut pairs = Vec::with_capacity(8);
+                let body = format_batch_or_single(&req, |item, buf| {
+                    let id = item.get("id").unwrap_or(&Value::Null);
+                    let (from, to) = extract_filter_range(item);
+                    pairs.clear();
+                    for blk in from..=to {
+                        if blk.is_multiple_of(3) {
+                            pairs.push((blk, 0));
+                            pairs.push((blk, 1));
+                        }
+                    }
+                    append_rpc_ok_logs(buf, id, &pairs);
+                });
+                if req.is_array()
+                    && first_from >= 10_400
+                    && !release_early.swap(true, Ordering::SeqCst)
+                {
+                    release_notify.notify_waiters();
+                }
+                Some((200, "OK", body))
             }
         }
     })
@@ -919,8 +1170,9 @@ async fn dense_middle_pocket_splits_locally_without_freezing_global_chunk_size()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rate_limit_429_and_transient_timeouts_recover_and_single_block_limit_fails_closed() {
+    let _clock_guard = spawn_paused_clock_pacing_guard();
     // 1. Periodic 429 rate-limits + transient timeouts recover cleanly with exact log parity.
     {
         let chain = Chain::Base;
@@ -1022,7 +1274,7 @@ async fn verify_dense_upward_probe_pocket_recovers_to_50k(
     let post_dense_max_span = Arc::new(AtomicU64::new(0));
     let http_posts = Arc::new(AtomicUsize::new(0));
 
-    let url = spawn_batch_capable_mock(chain, {
+    let url = spawn_raw_http_mock(chain, {
         let post_dense_max_span = Arc::clone(&post_dense_max_span);
         let http_posts = Arc::clone(&http_posts);
         move |req| {
@@ -1030,14 +1282,15 @@ async fn verify_dense_upward_probe_pocket_recovers_to_50k(
             let http_posts = Arc::clone(&http_posts);
             async move {
                 http_posts.fetch_add(1, Ordering::SeqCst);
-                let eval_one = |item: &Value| -> Value {
-                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                let mut pairs = Vec::with_capacity(204);
+                let body = format_batch_or_single(&req, |item, buf| {
+                    let id = item.get("id").unwrap_or(&Value::Null);
                     let (from, to) = extract_filter_range(item);
                     let span = to.saturating_sub(from).saturating_add(1);
 
                     // Dense pocket emits 1 log every 10 blocks (200 logs / 2k blocks => Dense,
                     // capped at 200 logs/call) while sparse tail emits 1 log every 50_000 blocks.
-                    let mut out = Vec::new();
+                    pairs.clear();
                     if from < dense_end_excl && to >= 1_000 {
                         let lo = from.max(1_000);
                         let hi = to.min(dense_end_excl - 1);
@@ -1048,11 +1301,14 @@ async fn verify_dense_upward_probe_pocket_recovers_to_50k(
                         };
                         let mut blk = first;
                         while blk <= hi {
-                            out.push(synthetic_log(blk, 0));
+                            pairs.push((blk, 0));
+                            if pairs.len() > 200 {
+                                break;
+                            }
                             blk = blk.saturating_add(10);
                         }
                     }
-                    if to >= dense_end_excl {
+                    if pairs.len() <= 200 && to >= dense_end_excl {
                         let lo = from.max(dense_end_excl);
                         let first = if lo.is_multiple_of(50_000) {
                             lo
@@ -1061,22 +1317,23 @@ async fn verify_dense_upward_probe_pocket_recovers_to_50k(
                         };
                         let mut blk = first;
                         while blk <= to {
-                            out.push(synthetic_log(blk, 0));
+                            pairs.push((blk, 0));
+                            if pairs.len() > 200 {
+                                break;
+                            }
                             blk = blk.saturating_add(50_000);
                         }
                     }
-                    if out.len() > 200 {
-                        return rpc_err(&id, -32005, "Log response size exceeded");
+                    if pairs.len() > 200 {
+                        append_rpc_err(buf, id, -32005, "Log response size exceeded");
+                        return;
                     }
                     if from >= dense_end_excl {
                         post_dense_max_span.fetch_max(span, Ordering::SeqCst);
                     }
-                    rpc_ok(&id, &Value::Array(out))
-                };
-                req.as_array().map_or_else(
-                    || eval_one(&req),
-                    |arr| Value::Array(arr.iter().map(eval_one).collect()),
-                )
+                    append_rpc_ok_logs(buf, id, &pairs);
+                });
+                Some((200, "OK", body))
             }
         }
     })
@@ -1119,97 +1376,29 @@ async fn verify_dense_upward_probe_pocket_recovers_to_50k(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sparse_prefix_then_dense_upward_probe_pocket_recovers_to_50k_over_1_3m_blocks() {
     // Reproduces the exact Codex review scenario: 1.3M blocks with sparse [0..1_000), a dense
     // pocket at [1_000..63_000) (plus an extended [1_000..120_000) variant where even the 50k
     // ladder probe fails with generic -32005), and a sparse tail up to 1.3M blocks.
-    verify_dense_upward_probe_pocket_recovers_to_50k(63_000)
-        .await
-        .unwrap();
-    verify_dense_upward_probe_pocket_recovers_to_50k(120_000)
-        .await
-        .unwrap();
+    tokio::try_join!(
+        verify_dense_upward_probe_pocket_recovers_to_50k(63_000),
+        verify_dense_upward_probe_pocket_recovers_to_50k(120_000),
+    )
+    .unwrap();
 }
 
-/// Spawns a keep-alive HTTP/1.1 mock JSON-RPC server that can return arbitrary HTTP status codes
-/// (such as HTTP 429 Too Many Requests on oversized JSON-RPC batches).
-async fn spawn_status_capable_mock<F, Fut>(chain: Chain, handler: F) -> Result<Url, String>
-where
-    F: Fn(Value) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = (u16, &'static str, Value)> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let _ = stream.set_nodelay(true);
-            let handler = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                loop {
-                    let mut line = String::new();
-                    let mut content_length = None;
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => {
-                                if line == "\r\n" || line == "\n" {
-                                    break;
-                                }
-                                if let Some((name, val)) = line.split_once(':')
-                                    && name.eq_ignore_ascii_case("content-length")
-                                {
-                                    content_length = val.trim().parse::<usize>().ok();
-                                }
-                            }
-                        }
-                    }
-                    let Some(length) = content_length else {
-                        return;
-                    };
-                    let mut body = vec![0_u8; length];
-                    if reader.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                    let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
-                        return;
-                    };
-                    let (status_code, reason, resp_val) = handler(req_json).await;
-                    let resp_str = resp_val.to_string();
-                    let wire = format!(
-                        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
-                        resp_str.len()
-                    );
-                    let sock = reader.get_mut();
-                    if sock.write_all(wire.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-
-    Url::parse(&format!(
-        "http://127.0.0.1:{port}/main/evm/{}",
-        chain.chain_id().0
-    ))
-    .map_err(|e| e.to_string())
-}
-
-fn build_stride_15_reply(item: &Value) -> Value {
-    let id = item.get("id").cloned().unwrap_or(Value::Null);
+fn append_stride_15_reply(buf: &mut String, item: &Value, pairs: &mut Vec<(u64, u64)>) {
+    let id = item.get("id").unwrap_or(&Value::Null);
     let (from, to) = extract_filter_range(item);
-    let out: Vec<Value> = (from..=to)
-        .filter(|b| b.is_multiple_of(15))
-        .map(|b| synthetic_log(b, 0))
-        .collect();
-    rpc_ok(&id, &Value::Array(out))
+    pairs.clear();
+    let first = from.next_multiple_of(15);
+    let mut blk = first;
+    while blk <= to {
+        pairs.push((blk, 0));
+        blk = blk.saturating_add(15);
+    }
+    append_rpc_ok_logs(buf, id, pairs);
 }
 
 #[derive(Clone, Copy)]
@@ -1236,7 +1425,7 @@ async fn verify_cu_limited_429_batch_halving(mode: RateLimitMode) -> Result<(), 
     let max_rejected_batch = Arc::new(AtomicUsize::new(0));
     let succeeded_small_batches = Arc::new(AtomicUsize::new(0));
 
-    let url = spawn_status_capable_mock(chain, {
+    let url = spawn_raw_http_mock(chain, {
         let rejected_oversized = Arc::clone(&rejected_oversized);
         let max_rejected_batch = Arc::clone(&max_rejected_batch);
         let succeeded_small_batches = Arc::clone(&succeeded_small_batches);
@@ -1245,41 +1434,42 @@ async fn verify_cu_limited_429_batch_halving(mode: RateLimitMode) -> Result<(), 
             let max_rejected_batch = Arc::clone(&max_rejected_batch);
             let succeeded_small_batches = Arc::clone(&succeeded_small_batches);
             async move {
+                let mut pairs = Vec::with_capacity(4);
                 if let Some(arr) = req.as_array() {
                     if arr.len() > 4 {
                         rejected_oversized.fetch_add(1, Ordering::SeqCst);
                         max_rejected_batch.fetch_max(arr.len(), Ordering::SeqCst);
                         if matches!(mode, RateLimitMode::Http429) {
-                            return (
+                            return Some((
                                 429,
                                 "Too Many Requests",
-                                json!({
-                                    "code": 429,
-                                    "message": "Your app has exceeded its compute units per second capacity"
-                                }),
-                            );
+                                r#"{"code":429,"message":"Your app has exceeded its compute units per second capacity"}"#
+                                    .to_owned(),
+                            ));
                         }
-                        let errs: Vec<Value> = arr
-                            .iter()
-                            .map(|item| {
-                                let id = item.get("id").cloned().unwrap_or(Value::Null);
-                                rpc_err(
-                                    &id,
-                                    -32005,
-                                    "429 Too Many Requests: compute units per second limit exceeded",
-                                )
-                            })
-                            .collect();
-                        return (200, "OK", Value::Array(errs));
+                        let body = format_batch_or_single(&req, |item, buf| {
+                            let id = item.get("id").unwrap_or(&Value::Null);
+                            append_rpc_err(
+                                buf,
+                                id,
+                                -32005,
+                                "429 Too Many Requests: compute units per second limit exceeded",
+                            );
+                        });
+                        return Some((200, "OK", body));
                     }
                     if arr.len() >= 2 {
                         succeeded_small_batches.fetch_add(1, Ordering::SeqCst);
                     }
-                    let replies: Vec<Value> = arr.iter().map(build_stride_15_reply).collect();
-                    return (200, "OK", Value::Array(replies));
+                    let body = format_batch_or_single(&req, |item, buf| {
+                        append_stride_15_reply(buf, item, &mut pairs);
+                    });
+                    return Some((200, "OK", body));
                 }
 
-                (200, "OK", build_stride_15_reply(&req))
+                let mut body = String::new();
+                append_stride_15_reply(&mut body, &req, &mut pairs);
+                Some((200, "OK", body))
             }
         }
     })
@@ -1317,14 +1507,14 @@ async fn verify_cu_limited_429_batch_halving(mode: RateLimitMode) -> Result<(), 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cu_limited_upstream_429_on_batches_over_4_halves_batch_size_and_recovers_all_logs() {
+    let _clock_guard = spawn_paused_clock_pacing_guard();
     // Tests both JSON-RPC per-item 429 and transport-level HTTP 429 against a CU/s-throttled
     // upstream that rejects every batch > 4 windows while succeeding on <= 4-window batches.
-    verify_cu_limited_429_batch_halving(RateLimitMode::JsonRpc429)
-        .await
-        .unwrap();
-    verify_cu_limited_429_batch_halving(RateLimitMode::Http429)
-        .await
-        .unwrap();
+    tokio::try_join!(
+        verify_cu_limited_429_batch_halving(RateLimitMode::JsonRpc429),
+        verify_cu_limited_429_batch_halving(RateLimitMode::Http429),
+    )
+    .unwrap();
 }
