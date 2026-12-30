@@ -2990,20 +2990,23 @@ async fn execute_counterparty_swap_batch(
     client: &ErpcClient,
     chain: Chain,
     span_cap: u64,
-    initial: CounterpartySwapBatch,
+    mut initial: CounterpartySwapBatch,
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
 ) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut out = Vec::new();
     if let Some((left_end, right_start)) = initial.isolated_gap {
-        let mut left = initial.request.clone();
+        // Reuse the wide request for the left read. Restore its exact bounds
+        // if either response requires the original adaptive scan.
+        let left = &mut initial.request;
+        let original = (left.to_block, left.initial_chunk_size);
+        let mut right = left.clone();
         left.to_block = left_end;
         left.initial_chunk_size = left_end.saturating_sub(left.from_block).saturating_add(1);
-        let mut right = initial.request.clone();
         right.from_block = right_start;
         right.initial_chunk_size = right.to_block.saturating_sub(right_start).saturating_add(1);
         match tokio::try_join!(
             biased;
-            client.get_logs_adaptive(&left),
+            client.get_logs_adaptive(left),
             client.get_logs_adaptive(&right),
         ) {
             Ok((a, b)) if a.iter().chain(&b).all(|log| log.block_number.is_some()) => {
@@ -3014,7 +3017,9 @@ async fn execute_counterparty_swap_batch(
             // Only the original scan can tell whether a provider limit inside
             // the gap would force single-block fallback and allow inference
             // for logs with no block number. Discard both partial results.
-            Ok(_) | Err(RpcError::ChunkLimitExhausted { .. }) => {}
+            Ok(_) | Err(RpcError::ChunkLimitExhausted { .. }) => {
+                (left.to_block, left.initial_chunk_size) = original;
+            }
             Err(err) => return Err(IndexerError::Rpc(err)),
         }
     }
