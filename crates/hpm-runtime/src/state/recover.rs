@@ -30,9 +30,9 @@ use super::store::{
     unsettled_binding_block_prefix,
 };
 use super::tables::{
-    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
-    IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING, IDX_LANDED_PENDING_BY_BLOCK, IDX_UNSETTLED_BINDINGS,
-    META, PENDING, RUNS,
+    ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS,
+    IDX_EARMARKS_BY_BLOCK, IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING, IDX_LANDED_PENDING_BY_BLOCK,
+    IDX_UNSETTLED_BINDINGS, META, PENDING, RUNS,
 };
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
 
@@ -49,6 +49,10 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn unsettled_sources(&self) -> Result<Vec<(Chain, B256, u64)>, StateError> {
+        use std::ops::Bound::{Excluded, Included};
+
+        const PREFIX_LEN: usize = ACTIVE_EARMARK_BLOCK_KEY_LEN - EARMARK_KEY_LEN;
+
         self.read(|txn| {
             let meta = txn.open_table(META)?;
             let mut finals = BTreeMap::new();
@@ -91,8 +95,34 @@ impl StateStore {
                     }
                 }
                 let (e_first, e_last) = active_earmark_above_bounds(chain, min_block);
-                for entry in active_earmarks.range(&e_first..=&e_last)? {
+                let mut rows = active_earmarks.range(&e_first..=&e_last)?;
+                let mut previous = None;
+                let mut count = 0_u8;
+                let mut dense = false;
+                while let Some(entry) = rows.next() {
                     let (idx_key, _) = entry?;
+                    // The entire source is in the (chain, block, hash) prefix. A
+                    // single receipt can fill many pages with identical sources.
+                    // Walk short runs in place and seek past the rest of long runs.
+                    let prefix = idx_key.value().first_chunk::<PREFIX_LEN>();
+                    if previous.as_ref() == prefix {
+                        count = count.saturating_add(1);
+                        // After seeing a long run, seek earlier once, then
+                        // sample again. At exactly 48 keys per block the
+                        // earlier seek still skips 32 rows every other block.
+                        if count == 48 || (dense && count == 16) {
+                            dense = count == 48;
+                            let mut last = *idx_key.value();
+                            if let Some(suffix) = last.last_chunk_mut::<EARMARK_KEY_LEN>() {
+                                suffix.fill(0xff);
+                                rows =
+                                    active_earmarks.range((Excluded(&last), Included(&e_last)))?;
+                            }
+                        }
+                        continue;
+                    }
+                    previous = prefix.copied();
+                    count = 1;
                     if let Some((c, block_hash, block_number)) =
                         parse_active_earmark_block_key(idx_key.value())
                     {
@@ -962,5 +992,70 @@ mod mark_final_tests {
             store.mark_final(Chain::Base, 100),
             Err(StateError::Corrupt { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod active_source_tests {
+    use alloy_primitives::B256;
+    use hpm_domain::{Chain, EarmarkKey};
+
+    use super::super::store::active_earmark_block_key;
+    use super::{IDX_ACTIVE_EARMARK_BLOCKS, StateStore};
+
+    #[test]
+    fn dense_earmark_scan_preserves_neighboring_hashes_heights_and_chains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let store = StateStore::open(&path).expect("open");
+        let lo = B256::ZERO;
+        let next = B256::with_last_byte(1);
+        let hi = B256::repeat_byte(0xff);
+        let expected = [
+            (Chain::EthereumMainnet, hi, 0),
+            (Chain::Base, lo, 9),
+            (Chain::Base, next, 9),
+            (Chain::Base, hi, 9),
+            (Chain::Base, lo, 10),
+            (Chain::Base, hi, u64::MAX),
+        ];
+        // Populate just this index so a matching pending row cannot mask a missing source.
+        store
+            .write(|txn| {
+                let mut table = txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?;
+                for ((chain, hash, block), width) in
+                    expected.into_iter().zip([48, 200, 1, 49, 15, 100])
+                {
+                    for log_index in 0..width {
+                        let key = EarmarkKey {
+                            chain,
+                            tx_hash: hash,
+                            log_index,
+                            leg: 0,
+                            part: 0,
+                        };
+                        table.insert(&active_earmark_block_key(chain, block, hash, &key), ())?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("seed active earmarks");
+        drop(store);
+        let store = StateStore::open(&path).expect("reopen");
+        assert_eq!(store.unsettled_sources().expect("all"), expected);
+        store.mark_final(Chain::Base, 9).expect("advance");
+        assert_eq!(
+            store.unsettled_sources().expect("above safe"),
+            [
+                (Chain::EthereumMainnet, hi, 0),
+                (Chain::Base, lo, 10),
+                (Chain::Base, hi, u64::MAX)
+            ]
+        );
+        store.mark_final(Chain::Base, u64::MAX).expect("max");
+        assert_eq!(
+            store.unsettled_sources().expect("other chain"),
+            [(Chain::EthereumMainnet, hi, 0)]
+        );
     }
 }
