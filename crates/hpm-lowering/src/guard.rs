@@ -4,8 +4,6 @@
 //! Guarantees that lowering seals ONLY allowlisted `HpmPostConditionGuard` view selectors whose
 //! concrete ABI-decoded checks match `PostConditionCommitment` counts 1:1.
 
-use std::collections::{HashMap, HashSet};
-
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
@@ -563,125 +561,457 @@ impl DecodedGuardDetails {
 /// Minimum decoded check entries before building `O(1)` hash indexes for repeated queries.
 pub(crate) const GUARD_INDEX_THRESHOLD: usize = 32;
 
+/// Contiguous power-of-two bucket slice `(start, len)` inside [`DecodedGuardIndex::buckets`].
+///
+/// `len == 0` indicates an empty sub-index (zero probes on lookup).
+#[derive(Clone, Copy, Debug, Default)]
+struct BucketSpan {
+    start: usize,
+    len: usize,
+}
+
+impl BucketSpan {
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    const fn end(self) -> usize {
+        self.start.saturating_add(self.len)
+    }
+
+    #[inline]
+    const fn mask(self) -> usize {
+        self.len.saturating_sub(1)
+    }
+}
+
+/// Bitmask for the low 24-bit dense entry index packed inside each 4-byte hash bucket.
+const BUCKET_INDEX_MASK: u32 = 0x00ff_ffff;
+/// Maximum dense entries representable in a packed 24-bit bucket index (`16_777_215`).
+const MAX_PACKED_ENTRIES: usize = 0x00ff_ffff;
+
+/// Packs a non-zero 8-bit hash tag (`tag >= 1`) and 24-bit dense entry index into one `u32`.
+///
+/// `0` is reserved strictly as the empty-bucket sentinel.
+#[inline]
+const fn pack_bucket(tag: u8, idx: u32) -> u32 {
+    (u32::from_le_bytes([0, 0, 0, tag])) | (idx & BUCKET_INDEX_MASK)
+}
+
+#[inline]
+const fn unpack_bucket_tag(slot: u32) -> u8 {
+    let [_, _, _, tag] = slot.to_le_bytes();
+    tag
+}
+
+#[inline]
+fn unpack_bucket_index(slot: u32) -> usize {
+    usize::try_from(slot & BUCKET_INDEX_MASK).unwrap_or(0)
+}
+
+/// Dense `(Address, Address) -> U256` entry stored without empty padding slots.
+///
+/// For max-bound tables (`max_output_floor_or_delta`, `max_health_target`), only non-zero bounds
+/// are recorded. For min-bound tables (`min_max_spend`, `min_debt_cap`), only strict bounds
+/// `< U256::MAX` are recorded and stored bitwise-inverted (`!v`), mapping `v < U256::MAX`
+/// bijectively onto `!v > U256::ZERO` and reversing `<` into `>`.
+#[derive(Clone, Copy, Debug)]
+struct PairEntry {
+    a: Address,
+    b: Address,
+    val: U256,
+}
+
+/// Dense `(token, owner, spender)` zero-allowance entry.
+#[derive(Clone, Copy, Debug)]
+struct TripleKey {
+    token: Address,
+    owner: Address,
+    spender: Address,
+}
+
+#[inline]
+fn eq_addr(x: Address, y: Address) -> bool {
+    let [
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+        x16,
+        x17,
+        x18,
+        x19,
+    ] = x.0.0;
+    let [
+        y0,
+        y1,
+        y2,
+        y3,
+        y4,
+        y5,
+        y6,
+        y7,
+        y8,
+        y9,
+        y10,
+        y11,
+        y12,
+        y13,
+        y14,
+        y15,
+        y16,
+        y17,
+        y18,
+        y19,
+    ] = y.0.0;
+    let d0 = u64::from_ne_bytes([x0, x1, x2, x3, x4, x5, x6, x7])
+        ^ u64::from_ne_bytes([y0, y1, y2, y3, y4, y5, y6, y7]);
+    let d1 = u64::from_ne_bytes([x8, x9, x10, x11, x12, x13, x14, x15])
+        ^ u64::from_ne_bytes([y8, y9, y10, y11, y12, y13, y14, y15]);
+    let d2 = u64::from(
+        u32::from_ne_bytes([x16, x17, x18, x19]) ^ u32::from_ne_bytes([y16, y17, y18, y19]),
+    );
+    (d0 | d1 | d2) == 0
+}
+
+#[inline]
+fn mix_addr(addr: Address) -> u64 {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let lo = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let mid = u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let hi = u64::from(u32::from_ne_bytes([b16, b17, b18, b19]));
+    lo ^ mid.rotate_left(21) ^ hi.rotate_left(42)
+}
+
+#[inline]
+fn hash_addr_pair(a: Address, b: Address) -> (usize, u8) {
+    let h = (mix_addr(a).wrapping_mul(0x517c_c1b7_2722_0a95) ^ mix_addr(b))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = h ^ (h >> 32);
+    let [b0, b1, b2, b3, _, _, _, top] = mixed.to_le_bytes();
+    let idx = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).unwrap_or(0);
+    (idx, top | 1)
+}
+
+#[inline]
+fn hash_addr_triple(a: Address, b: Address, c: Address) -> (usize, u8) {
+    let h = ((mix_addr(a).wrapping_mul(0x517c_c1b7_2722_0a95) ^ mix_addr(b))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ mix_addr(c))
+    .wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mixed = h ^ (h >> 32);
+    let [b0, b1, b2, b3, _, _, _, top] = mixed.to_le_bytes();
+    let idx = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).unwrap_or(0);
+    (idx, top | 1)
+}
+
+#[inline]
+const fn open_bucket_cap(count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let doubled = count.saturating_mul(2);
+    let min_cap = if doubled < 4 { 4 } else { doubled };
+    match min_cap.checked_next_power_of_two() {
+        Some(pow2) => pow2,
+        None => 1usize << (usize::BITS - 1),
+    }
+}
+
+#[inline]
+fn insert_pair_max_nonzero(
+    table: &mut [u32],
+    entries: &mut Vec<PairEntry>,
+    a: Address,
+    b: Address,
+    val: U256,
+) {
+    if val.is_zero() || table.is_empty() {
+        return;
+    }
+    let mask = table.len().saturating_sub(1);
+    let (h, tag) = hash_addr_pair(a, b);
+    let mut pos = h & mask;
+    for _ in 0..table.len() {
+        let Some(&slot) = table.get(pos) else {
+            return;
+        };
+        if slot == 0 {
+            let entry_idx = entries.len();
+            if entry_idx > MAX_PACKED_ENTRIES {
+                return;
+            }
+            let Ok(idx_u32) = u32::try_from(entry_idx) else {
+                return;
+            };
+            entries.push(PairEntry { a, b, val });
+            if let Some(bucket) = table.get_mut(pos) {
+                *bucket = pack_bucket(tag, idx_u32);
+            }
+            return;
+        }
+        if unpack_bucket_tag(slot) == tag
+            && let Some(entry) = entries.get_mut(unpack_bucket_index(slot))
+            && eq_addr(entry.a, a)
+            && eq_addr(entry.b, b)
+        {
+            if val > entry.val {
+                entry.val = val;
+            }
+            return;
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+}
+
+#[inline]
+fn lookup_pair(
+    buckets: &[u32],
+    entries: &[PairEntry],
+    span: BucketSpan,
+    a: Address,
+    b: Address,
+) -> Option<U256> {
+    if span.is_empty() {
+        return None;
+    }
+    let mask = span.mask();
+    let (h, tag) = hash_addr_pair(a, b);
+    let mut pos = h & mask;
+    for _ in 0..span.len {
+        let &slot = buckets.get(span.start.wrapping_add(pos))?;
+        if slot == 0 {
+            return None;
+        }
+        if unpack_bucket_tag(slot) == tag
+            && let Some(entry) = entries.get(unpack_bucket_index(slot))
+            && eq_addr(entry.a, a)
+            && eq_addr(entry.b, b)
+        {
+            return Some(entry.val);
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+    None
+}
+
+#[inline]
+fn insert_triple(
+    table: &mut [u32],
+    entries: &mut Vec<TripleKey>,
+    token: Address,
+    owner: Address,
+    spender: Address,
+) {
+    if table.is_empty() {
+        return;
+    }
+    let mask = table.len().saturating_sub(1);
+    let (h, tag) = hash_addr_triple(token, owner, spender);
+    let mut pos = h & mask;
+    for _ in 0..table.len() {
+        let Some(&slot) = table.get(pos) else {
+            return;
+        };
+        if slot == 0 {
+            let entry_idx = entries.len();
+            if entry_idx > MAX_PACKED_ENTRIES {
+                return;
+            }
+            let Ok(idx_u32) = u32::try_from(entry_idx) else {
+                return;
+            };
+            entries.push(TripleKey {
+                token,
+                owner,
+                spender,
+            });
+            if let Some(bucket) = table.get_mut(pos) {
+                *bucket = pack_bucket(tag, idx_u32);
+            }
+            return;
+        }
+        if unpack_bucket_tag(slot) == tag
+            && let Some(entry) = entries.get(unpack_bucket_index(slot))
+            && eq_addr(entry.token, token)
+            && eq_addr(entry.owner, owner)
+            && eq_addr(entry.spender, spender)
+        {
+            return;
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+}
+
+#[inline]
+fn contains_triple(
+    buckets: &[u32],
+    entries: &[TripleKey],
+    span: BucketSpan,
+    token: Address,
+    owner: Address,
+    spender: Address,
+) -> bool {
+    if span.is_empty() {
+        return false;
+    }
+    let mask = span.mask();
+    let (h, tag) = hash_addr_triple(token, owner, spender);
+    let mut pos = h & mask;
+    for _ in 0..span.len {
+        let Some(&slot) = buckets.get(span.start.wrapping_add(pos)) else {
+            return false;
+        };
+        if slot == 0 {
+            return false;
+        }
+        if unpack_bucket_tag(slot) == tag
+            && let Some(entry) = entries.get(unpack_bucket_index(slot))
+            && eq_addr(entry.token, token)
+            && eq_addr(entry.owner, owner)
+            && eq_addr(entry.spender, spender)
+        {
+            return true;
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+    false
+}
+
 /// Pre-indexed `O(1)` view over [`DecodedGuardDetails`] eliminating `O(C * G)` repeated scans.
+///
+/// Packs all five hash tables into a single compact 4-byte-per-bucket `(tag8 | idx24)` array
+/// (`buckets`, typically `< 6 KiB` L1-resident) pointing into densely populated entry vectors with
+/// zero `SipHash` overhead and zero empty-slot zeroing of 72-byte entries.
 #[derive(Debug)]
 pub(crate) struct DecodedGuardIndex {
+    /// Single contiguous 4-byte-per-bucket open-addressed index backing all 5 sub-tables.
+    buckets: Vec<u32>,
+    /// Densely packed `(Address, Address, U256)` entries referenced by the 4 pair sub-tables.
+    pair_entries: Vec<PairEntry>,
+    /// Densely packed `(token, owner, spender)` entries referenced by `zero_allowances`.
+    triple_entries: Vec<TripleKey>,
     /// Maximum non-zero `minPostBal` or `minIncrease` per `(token, account)`.
-    max_output_floor_or_delta: HashMap<(Address, Address), U256>,
-    /// Minimum strict (`< U256::MAX`) `maxSpend` or `maxDecrease` per `(token, account)`.
-    min_max_spend: HashMap<(Address, Address), U256>,
-    /// Minimum strict (`< U256::MAX`) `maxDebtBalance` per `(debt_token, account)`.
-    min_debt_cap: HashMap<(Address, Address), U256>,
+    max_output_floor_or_delta: BucketSpan,
+    /// Bitwise-inverted (`!v`) minimum strict (`< U256::MAX`) `maxSpend` / `maxDecrease`.
+    min_max_spend: BucketSpan,
+    /// Bitwise-inverted (`!v`) minimum strict (`< U256::MAX`) `maxDebtBalance`.
+    min_debt_cap: BucketSpan,
     /// Maximum non-zero `minHealthFactor` or `minLiquidity` per `(market, account)`.
-    max_health_target: HashMap<(Address, Address), U256>,
+    max_health_target: BucketSpan,
     /// Present `(token, owner, spender)` zero-allowance assertions.
-    zero_allowances: HashSet<(Address, Address, Address)>,
-}
-
-fn record_max_nonzero(
-    map: &mut HashMap<(Address, Address), U256>,
-    key: (Address, Address),
-    v: U256,
-) {
-    if v.is_zero() {
-        return;
-    }
-    map.entry(key)
-        .and_modify(|cur| {
-            if v > *cur {
-                *cur = v;
-            }
-        })
-        .or_insert(v);
-}
-
-fn record_min_bounded(
-    map: &mut HashMap<(Address, Address), U256>,
-    key: (Address, Address),
-    v: U256,
-) {
-    if v == U256::MAX {
-        return;
-    }
-    map.entry(key)
-        .and_modify(|cur| {
-            if v < *cur {
-                *cur = v;
-            }
-        })
-        .or_insert(v);
+    zero_allowances: BucketSpan,
 }
 
 impl DecodedGuardIndex {
-    /// Builds `O(1)` hash indexes over all non-vacuous checks in `details` in `O(G)` time.
+    /// Builds `O(1)` packed open-addressed indexes over all non-vacuous checks in `details` in
+    /// `O(G)` time with compact L1-resident 4-byte buckets and zero `SipHash` overhead.
     pub(crate) fn from_details(details: &DecodedGuardDetails) -> Self {
-        let floor_cap = details
+        let floor_raw = details
             .balance_floors
             .len()
             .saturating_add(details.balance_deltas.len());
-        let mut max_output_floor_or_delta = HashMap::with_capacity(floor_cap);
-        for c in &details.balance_floors {
-            record_max_nonzero(
-                &mut max_output_floor_or_delta,
-                (c.token, c.account),
-                c.minPostBal,
-            );
-        }
-        for c in &details.balance_deltas {
-            record_max_nonzero(
-                &mut max_output_floor_or_delta,
-                (c.token, c.account),
-                c.minIncrease,
-            );
-        }
-
-        let spend_cap = details
+        let spend_raw = details
             .max_spends
             .len()
             .saturating_add(details.balance_deltas.len());
-        let mut min_max_spend = HashMap::with_capacity(spend_cap);
-        for c in &details.max_spends {
-            record_min_bounded(&mut min_max_spend, (c.token, c.account), c.maxSpend);
-        }
-        for c in &details.balance_deltas {
-            record_min_bounded(&mut min_max_spend, (c.token, c.account), c.maxDecrease);
-        }
-
-        let mut min_debt_cap = HashMap::with_capacity(details.debt_token_caps.len());
-        for c in &details.debt_token_caps {
-            record_min_bounded(
-                &mut min_debt_cap,
-                (c.debtToken, c.account),
-                c.maxDebtBalance,
-            );
-        }
-
-        let health_cap = details
+        let debt_raw = details.debt_token_caps.len();
+        let health_raw = details
             .aave_health_checks
             .len()
             .saturating_add(details.compound_liquidity_checks.len());
-        let mut max_health_target = HashMap::with_capacity(health_cap);
-        for c in &details.aave_health_checks {
-            record_max_nonzero(
-                &mut max_health_target,
-                (c.pool, c.account),
-                c.minHealthFactor,
-            );
-        }
-        for c in &details.compound_liquidity_checks {
-            record_max_nonzero(
-                &mut max_health_target,
-                (c.comptroller, c.account),
-                c.minLiquidity,
-            );
-        }
+        let allow_raw = details.zero_allowances.len();
 
-        let mut zero_allowances = HashSet::with_capacity(details.zero_allowances.len());
-        for c in &details.zero_allowances {
-            zero_allowances.insert((c.token, c.owner, c.spender));
+        let max_output_floor_or_delta = BucketSpan {
+            start: 0,
+            len: open_bucket_cap(floor_raw),
+        };
+        let min_max_spend = BucketSpan {
+            start: max_output_floor_or_delta.end(),
+            len: open_bucket_cap(spend_raw),
+        };
+        let min_debt_cap = BucketSpan {
+            start: min_max_spend.end(),
+            len: open_bucket_cap(debt_raw),
+        };
+        let max_health_target = BucketSpan {
+            start: min_debt_cap.end(),
+            len: open_bucket_cap(health_raw),
+        };
+        let zero_allowances = BucketSpan {
+            start: max_health_target.end(),
+            len: open_bucket_cap(allow_raw),
+        };
+
+        let total_buckets = zero_allowances.end();
+        let mut buckets = if total_buckets == 0 {
+            Vec::new()
+        } else {
+            vec![0u32; total_buckets]
+        };
+
+        let est_pairs = floor_raw
+            .saturating_add(spend_raw)
+            .saturating_add(debt_raw)
+            .saturating_add(health_raw);
+        let mut pair_entries = Vec::with_capacity(est_pairs);
+
+        populate_pair_indexes(
+            details,
+            &mut buckets,
+            &mut pair_entries,
+            max_output_floor_or_delta,
+            min_max_spend,
+            min_debt_cap,
+            max_health_target,
+        );
+
+        let mut triple_entries = Vec::with_capacity(allow_raw);
+        if let Some(table) = buckets.get_mut(zero_allowances.start..zero_allowances.end()) {
+            for c in &details.zero_allowances {
+                insert_triple(table, &mut triple_entries, c.token, c.owner, c.spender);
+            }
         }
 
         Self {
+            buckets,
+            pair_entries,
+            triple_entries,
             max_output_floor_or_delta,
             min_max_spend,
             min_debt_cap,
@@ -701,10 +1031,14 @@ impl DecodedGuardIndex {
             } => {
                 !account.is_zero()
                     && !min_bound.is_zero()
-                    && self
-                        .max_output_floor_or_delta
-                        .get(&(token, account))
-                        .is_some_and(|&best| best >= min_bound)
+                    && lookup_pair(
+                        &self.buckets,
+                        &self.pair_entries,
+                        self.max_output_floor_or_delta,
+                        token,
+                        account,
+                    )
+                    .is_some_and(|best| best >= min_bound)
             }
             GuardBoundTarget::MaxSpend {
                 token,
@@ -713,10 +1047,14 @@ impl DecodedGuardIndex {
             } => {
                 !account.is_zero()
                     && max_bound < U256::MAX
-                    && self
-                        .min_max_spend
-                        .get(&(token, account))
-                        .is_some_and(|&best| best <= max_bound)
+                    && lookup_pair(
+                        &self.buckets,
+                        &self.pair_entries,
+                        self.min_max_spend,
+                        token,
+                        account,
+                    )
+                    .is_some_and(|inv_best| inv_best >= !max_bound)
             }
             GuardBoundTarget::DebtCap {
                 debt_token,
@@ -726,10 +1064,14 @@ impl DecodedGuardIndex {
                 !debt_token.is_zero()
                     && !account.is_zero()
                     && max_debt_bound < U256::MAX
-                    && self
-                        .min_debt_cap
-                        .get(&(debt_token, account))
-                        .is_some_and(|&best| best <= max_debt_bound)
+                    && lookup_pair(
+                        &self.buckets,
+                        &self.pair_entries,
+                        self.min_debt_cap,
+                        debt_token,
+                        account,
+                    )
+                    .is_some_and(|inv_best| inv_best >= !max_debt_bound)
             }
             GuardBoundTarget::HealthTarget {
                 market,
@@ -739,10 +1081,14 @@ impl DecodedGuardIndex {
                 !market.is_zero()
                     && !account.is_zero()
                     && !min_health_or_liquidity.is_zero()
-                    && self
-                        .max_health_target
-                        .get(&(market, account))
-                        .is_some_and(|&best| best >= min_health_or_liquidity)
+                    && lookup_pair(
+                        &self.buckets,
+                        &self.pair_entries,
+                        self.max_health_target,
+                        market,
+                        account,
+                    )
+                    .is_some_and(|best| best >= min_health_or_liquidity)
             }
         }
     }
@@ -755,7 +1101,69 @@ impl DecodedGuardIndex {
         owner: Address,
         spender: Address,
     ) -> bool {
-        self.zero_allowances.contains(&(token, owner, spender))
+        contains_triple(
+            &self.buckets,
+            &self.triple_entries,
+            self.zero_allowances,
+            token,
+            owner,
+            spender,
+        )
+    }
+}
+
+#[inline]
+fn populate_pair_indexes(
+    details: &DecodedGuardDetails,
+    buckets: &mut [u32],
+    pair_entries: &mut Vec<PairEntry>,
+    max_output_floor_or_delta: BucketSpan,
+    min_max_spend: BucketSpan,
+    min_debt_cap: BucketSpan,
+    max_health_target: BucketSpan,
+) {
+    if let Some(table) =
+        buckets.get_mut(max_output_floor_or_delta.start..max_output_floor_or_delta.end())
+    {
+        for c in &details.balance_floors {
+            insert_pair_max_nonzero(table, pair_entries, c.token, c.account, c.minPostBal);
+        }
+        for c in &details.balance_deltas {
+            insert_pair_max_nonzero(table, pair_entries, c.token, c.account, c.minIncrease);
+        }
+    }
+    if let Some(table) = buckets.get_mut(min_max_spend.start..min_max_spend.end()) {
+        for c in &details.max_spends {
+            insert_pair_max_nonzero(table, pair_entries, c.token, c.account, !c.maxSpend);
+        }
+        for c in &details.balance_deltas {
+            insert_pair_max_nonzero(table, pair_entries, c.token, c.account, !c.maxDecrease);
+        }
+    }
+    if let Some(table) = buckets.get_mut(min_debt_cap.start..min_debt_cap.end()) {
+        for c in &details.debt_token_caps {
+            insert_pair_max_nonzero(
+                table,
+                pair_entries,
+                c.debtToken,
+                c.account,
+                !c.maxDebtBalance,
+            );
+        }
+    }
+    if let Some(table) = buckets.get_mut(max_health_target.start..max_health_target.end()) {
+        for c in &details.aave_health_checks {
+            insert_pair_max_nonzero(table, pair_entries, c.pool, c.account, c.minHealthFactor);
+        }
+        for c in &details.compound_liquidity_checks {
+            insert_pair_max_nonzero(
+                table,
+                pair_entries,
+                c.comptroller,
+                c.account,
+                c.minLiquidity,
+            );
+        }
     }
 }
 
@@ -770,10 +1178,11 @@ pub(crate) enum DecodedGuardLookup<'a> {
 }
 
 impl<'a> DecodedGuardLookup<'a> {
-    /// Returns an indexed lookup when `details` exceeds [`GUARD_INDEX_THRESHOLD`], else a
-    /// zero-allocation direct view.
+    /// Returns an indexed lookup when `details` exceeds [`GUARD_INDEX_THRESHOLD`] (and fits within
+    /// packed 24-bit entry indices), else a zero-allocation direct view.
     pub(crate) fn adaptive(details: &'a DecodedGuardDetails) -> Self {
-        if details.total_check_entries() > GUARD_INDEX_THRESHOLD {
+        let total = details.total_check_entries();
+        if total > GUARD_INDEX_THRESHOLD && total <= MAX_PACKED_ENTRIES {
             Self::Indexed(Box::new(DecodedGuardIndex::from_details(details)))
         } else {
             Self::Direct(details)
@@ -3911,5 +4320,178 @@ mod v2_tests {
                 "DecodedGuardIndex zero-allowance mismatch at {i}"
             );
         }
+    }
+
+    fn empty_guard_details() -> DecodedGuardDetails {
+        DecodedGuardDetails::empty(DecodedGuardChecks {
+            selector: [0u8; 4],
+            deadline: None,
+            min_output_checks: 0,
+            health_checks: 0,
+            codehash_pins: 0,
+            zero_allowance_checks: 0,
+        })
+    }
+
+    fn build_boundary_guard_details(
+        tok_eth: Address,
+        tok_a: Address,
+        tok_b: Address,
+        acc: Address,
+        spender: Address,
+        u256_max_m1: U256,
+    ) -> DecodedGuardDetails {
+        let mut details = empty_guard_details();
+        details.balance_floors.extend([
+            BalanceFloorCheck {
+                token: tok_eth,
+                account: acc,
+                minPostBal: U256::ZERO,
+            },
+            BalanceFloorCheck {
+                token: tok_eth,
+                account: acc,
+                minPostBal: U256::MAX,
+            },
+            BalanceFloorCheck {
+                token: tok_a,
+                account: acc,
+                minPostBal: U256::from(1u64),
+            },
+        ]);
+        details.max_spends.extend([
+            MaxSpendCheck {
+                token: tok_eth,
+                account: acc,
+                preBalance: U256::ZERO,
+                maxSpend: U256::MAX,
+            },
+            MaxSpendCheck {
+                token: tok_eth,
+                account: acc,
+                preBalance: U256::ZERO,
+                maxSpend: u256_max_m1,
+            },
+            MaxSpendCheck {
+                token: tok_a,
+                account: acc,
+                preBalance: U256::ZERO,
+                maxSpend: U256::from(50u64),
+            },
+            MaxSpendCheck {
+                token: tok_a,
+                account: acc,
+                preBalance: U256::ZERO,
+                maxSpend: U256::ZERO,
+            },
+            MaxSpendCheck {
+                token: tok_b,
+                account: acc,
+                preBalance: U256::ZERO,
+                maxSpend: U256::MAX,
+            },
+        ]);
+        details.debt_token_caps.extend([
+            DebtTokenCapCheck {
+                debtToken: tok_a,
+                account: acc,
+                maxDebtBalance: u256_max_m1,
+            },
+            DebtTokenCapCheck {
+                debtToken: tok_b,
+                account: acc,
+                maxDebtBalance: U256::ZERO,
+            },
+        ]);
+        details.zero_allowances.extend([
+            ZeroAllowanceCheck {
+                token: tok_eth,
+                owner: acc,
+                spender,
+            },
+            ZeroAllowanceCheck {
+                token: tok_eth,
+                owner: acc,
+                spender,
+            },
+        ]);
+        details
+    }
+
+    #[test]
+    fn decoded_guard_index_bitwise_inversion_and_empty_boundary_parity() {
+        let tok_eth = Address::ZERO;
+        let tok_a = test_guard_addr(0x91, 1);
+        let tok_b = test_guard_addr(0x91, 2);
+        let acc = test_guard_addr(0x92, 1);
+        let spender = test_guard_addr(0x93, 1);
+        let u256_max_m1 = U256::MAX.saturating_sub(U256::from(1u64));
+
+        // 1. Empty details must allocate zero buckets and match linear scan on every probe.
+        let empty = empty_guard_details();
+        let empty_idx = DecodedGuardIndex::from_details(&empty);
+        assert_eq!(empty_idx.buckets.len(), 0);
+        assert_eq!(empty_idx.pair_entries.len(), 0);
+        assert_eq!(empty_idx.triple_entries.len(), 0);
+        for target in probe_targets_for(1) {
+            assert_eq!(
+                empty_idx.satisfies_bound_target(target),
+                empty.satisfies_bound_target(target),
+                "empty guard mismatch for {target:?}"
+            );
+        }
+        assert!(!empty_idx.has_zero_allowance_check(tok_eth, acc, spender));
+
+        // 2. Extreme U256 boundaries (0, 1, U256::MAX - 1, U256::MAX) and duplicate-key tightening
+        //    proving bitwise inversion `!v` preserves exact min/max semantics on all 256-bit bounds.
+        let details =
+            build_boundary_guard_details(tok_eth, tok_a, tok_b, acc, spender, u256_max_m1);
+        let idx = DecodedGuardIndex::from_details(&details);
+        let probe_vals = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(50u64),
+            u256_max_m1.saturating_sub(U256::from(1u64)),
+            u256_max_m1,
+            U256::MAX,
+        ];
+        let mut parity_hash = alloy_primitives::Keccak256::new();
+        for tok in [tok_eth, tok_a, tok_b, test_guard_addr(0x99, 9)] {
+            for &v in &probe_vals {
+                for target in [
+                    GuardBoundTarget::OutputFloorOrDelta {
+                        token: tok,
+                        account: acc,
+                        min_bound: v,
+                    },
+                    GuardBoundTarget::MaxSpend {
+                        token: tok,
+                        account: acc,
+                        max_bound: v,
+                    },
+                    GuardBoundTarget::DebtCap {
+                        debt_token: tok,
+                        account: acc,
+                        max_debt_bound: v,
+                    },
+                    GuardBoundTarget::HealthTarget {
+                        market: tok,
+                        account: acc,
+                        min_health_or_liquidity: v,
+                    },
+                ] {
+                    let got = idx.satisfies_bound_target(target);
+                    let want = details.satisfies_bound_target(target);
+                    assert_eq!(got, want, "boundary mismatch for {target:?}");
+                    parity_hash.update([u8::from(got)]);
+                }
+            }
+            assert_eq!(
+                idx.has_zero_allowance_check(tok, acc, spender),
+                details.has_zero_allowance_check(tok, acc, spender),
+                "zero_allowance boundary mismatch for {tok}"
+            );
+        }
+        assert_ne!(parity_hash.finalize(), B256::ZERO);
     }
 }

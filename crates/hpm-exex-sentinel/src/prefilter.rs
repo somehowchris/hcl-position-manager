@@ -568,7 +568,23 @@ impl WatchlistRegistry {
     }
 
     #[inline]
-    fn matched_critical_selector(&self, input: &[u8]) -> Option<[u8; 4]> {
+    pub(crate) fn has_watched_addresses(&self) -> bool {
+        !self.all_watched_addresses.is_empty()
+    }
+
+    #[inline]
+    pub(crate) const fn has_watched_storage_slots(&self) -> bool {
+        self.slot_bloom.inserted_count() > 0
+    }
+
+    #[inline]
+    pub(crate) fn is_watched_storage_slot(&self, addr: Address, slot: B256) -> bool {
+        self.slot_bloom.might_contain_storage_slot(addr, slot)
+            && self.watched_storage_slots.contains(&(addr, slot))
+    }
+
+    #[inline]
+    pub(crate) fn matched_critical_selector(&self, input: &[u8]) -> Option<[u8; 4]> {
         extract_selector(input).filter(|&sel| self.is_critical_selector(sel))
     }
 
