@@ -238,10 +238,13 @@ impl CachedRun {
         Self::Open(Arc::new(run))
     }
 
-    /// Release unusually large unused intent buffers on a cursor retry.
+    /// An unchanged cursor may be the first read of a run. Release unusually
+    /// large spare capacity before copying its row or sharing its plan.
     /// A real advance consumes the plan, so trimming it then would waste work.
-    fn trim_intents(&mut self) {
-        if let Self::Open(run) = self
+    fn trim_on_retry(&mut self, access: RunAccess<'_>) {
+        if let RunAccess::Advance(step, state) = access
+            && self.at(step, state)
+            && let Self::Open(run) = self
             && let Some(run) = Arc::get_mut(run)
         {
             let intents = &mut run.artifact.intent_set.intents;
@@ -340,11 +343,8 @@ impl RunCache {
                 // Promote once so alternating inputs cannot thrash the cache.
                 if !cached.run.matches(access) {
                     cached.run = CachedRun::of(decode_row(bytes)?, None);
-                } else if let RunAccess::Advance(step, state) = access
-                    && cached.run.at(step, state)
-                {
-                    cached.run.trim_intents();
                 }
+                cached.run.trim_on_retry(access);
                 return Ok(cached.run.share());
             }
             // A terminal retry may repeat, but drop its plan on the first
@@ -363,7 +363,8 @@ impl RunCache {
             RunAccess::Pending(rec) => Some(rec),
             RunAccess::Holder | RunAccess::Advance(..) | RunAccess::Full => None,
         };
-        let run = CachedRun::of(decode_row(bytes)?, pending);
+        let mut run = CachedRun::of(decode_row(bytes)?, pending);
+        run.trim_on_retry(access);
         // Recycle the buffer when callers switch plans in short bursts.
         let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
         encoded.clear();
@@ -2788,22 +2789,33 @@ fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
     store
         .advance_run(run.run, 0, RunState::Active)
         .expect("retry");
-    let cached = store
-        .run_cache
-        .0
-        .lock()
-        .as_ref()
-        .expect("cached")
-        .run
-        .share()
-        .open()
-        .expect("open run");
-    assert_eq!(*cached, run);
-    assert!(cached.artifact.intent_set.intents.capacity() < 8_192);
-    drop(cached);
+    let assert_trimmed = |expected: &ApplyRun| {
+        let cached = store
+            .run_cache
+            .0
+            .lock()
+            .as_ref()
+            .expect("cached")
+            .run
+            .share()
+            .open()
+            .expect("open run");
+        assert_eq!(&*cached, expected);
+        assert!(cached.artifact.intent_set.intents.capacity() < 8_192);
+    };
+    assert_trimmed(&run);
     store
         .advance_run(run.run, 0, RunState::AwaitingSignatures)
         .expect("advance");
+    // The advance consumed the entry. This retry has to decode and admit it.
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("retry on an empty cache");
+    run.state = RunState::AwaitingSignatures;
+    assert_trimmed(&run);
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("resume");
     store.verify_invariants().expect("valid store");
 }
 
