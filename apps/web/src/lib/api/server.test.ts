@@ -238,3 +238,48 @@ test("route.ts demo fallback preserves exact headers, status, and body across al
     globalThis.fetch = prevFetch;
   }
 });
+
+test("disconnects stop buffered report reads and leave writes and streams alone", async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    await withEnvAndCwd({ HPM_DEMO: "0" }, null, async () => {
+      for (const [method, route, expected] of [
+        ["GET", "positions", true],
+        ["GET", "protocols", true],
+        ["GET", "review/latest", true],
+        ["POST", "analyze", true],
+        ["POST", "execute", false],
+        ["POST", "simulate", false],
+        ["POST", "plan", false],
+        ["POST", "compile", false],
+        ["POST", "positions", false],
+        ["GET", "events", false],
+        ["GET", "other", false],
+      ] as const) {
+        const client = new AbortController();
+        const request = new NextRequest(`http://127.0.0.1:3000/api/hpm/v1/${route}`, {
+          method,
+          signal: client.signal,
+          headers: { "X-HPM-Session": "caller-test-session" },
+          body: method === "POST" ? "{}" : undefined,
+        });
+        let upstream: AbortSignal | null | undefined;
+        globalThis.fetch = async (_input, init) => {
+          upstream = init?.signal;
+          return new Response(new ReadableStream({
+            pull(controller) {
+              client.abort();
+              controller.close();
+            },
+          }, { highWaterMark: 0 }));
+        };
+        const handler = method === "POST" ? proxyPOST : proxyGET;
+        const response = await handler(request, { params: Promise.resolve({ path: ["v1", ...route.split("/")] }) });
+        await response.arrayBuffer();
+        assert.equal(upstream?.aborted, expected, `${method} /v1/${route}`);
+      }
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});

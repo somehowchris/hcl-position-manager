@@ -331,12 +331,12 @@ pub struct SimulationRequest<'a> {
 }
 
 impl SimulationRequest<'_> {
-    /// Copies this request into an owned `'static` request when `registry` is `None`.
-    pub(super) fn clone_without_registry(&self) -> Option<SimulationRequest<'static>> {
-        if self.registry.is_some() {
-            return None;
-        }
-        Some(SimulationRequest {
+    /// Copies this request into a new lifetime `'b` borrowing the supplied `registry`.
+    pub(super) fn clone_with_registry<'b>(
+        &self,
+        registry: Option<&'b ContractRegistry>,
+    ) -> SimulationRequest<'b> {
+        SimulationRequest {
             plan_id: self.plan_id,
             header: self.header,
             block_mode: self.block_mode,
@@ -348,7 +348,7 @@ impl SimulationRequest<'_> {
             expected_execution_id: self.expected_execution_id,
             postcondition_enforcement: self.postcondition_enforcement,
             registry_enforcement: self.registry_enforcement,
-            registry: None,
+            registry,
             contract_checks: self.contract_checks.clone(),
             tracked_balances: Vec::from(self.tracked_balances.as_slice()),
             tracked_allowances: Vec::from(self.tracked_allowances.as_slice()),
@@ -363,7 +363,7 @@ impl SimulationRequest<'_> {
             health_probes: self.health_probes.clone(),
             expected_outputs: self.expected_outputs.clone(),
             max_call_frames: self.max_call_frames,
-        })
+        }
     }
 }
 

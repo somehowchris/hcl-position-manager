@@ -4964,12 +4964,16 @@ policy "protect" "onnx_e2e_shield" {{
         server.await.expect("server clean");
     }
 
+    // Keep separate runtimes so synchronous fixture writes cannot stall the other
+    // case's acknowledgement while its request timeout is running.
     #[tokio::test]
-    async fn reorg_cancel_batch_uds_ipc_r8_and_r64_preserve_order_and_clear_store() {
-        tokio::join!(
-            run_reorg_cancel_batch_uds_ipc_case(8),
-            run_reorg_cancel_batch_uds_ipc_case(64),
-        );
+    async fn reorg_cancel_batch_uds_ipc_r8_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(8).await;
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r64_preserves_order_and_clears_store() {
+        run_reorg_cancel_batch_uds_ipc_case(64).await;
     }
 
     async fn serve_cancel_statuses(

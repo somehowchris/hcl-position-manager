@@ -343,6 +343,10 @@ impl OtlpSpanExporter {
     /// Other failures reset the limit to 16, doubling with each success. A failed POST can lose
     /// the whole batch. Only explicit HTTP 413 rejections of batches larger than 16 trigger a
     /// split and a permanent 16-span ceiling for this exporter.
+    ///
+    /// Dropping the sender lets the worker drain the queue while the runtime is alive.
+    /// Cancelling an in-flight POST counts as one failed attempt. Acceptance is unknown,
+    /// and spans still waiting to be sent do not count as attempts.
     #[must_use]
     pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
         let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -382,6 +386,21 @@ impl OtlpSpanExporter {
     }
 }
 
+// Settle each attempt once, even if Tokio drops the worker during send().await.
+struct OtlpExportAttempt<'a> {
+    metrics: &'a ApiMetrics,
+    acknowledged_spans: Option<u64>,
+}
+
+impl Drop for OtlpExportAttempt<'_> {
+    fn drop(&mut self) {
+        match self.acknowledged_spans {
+            Some(count) => self.metrics.record_otlp_exported(count),
+            None => self.metrics.record_otlp_failure(),
+        }
+    }
+}
+
 async fn export_otlp_queue(
     mut rx: mpsc::Receiver<CompletedHttpSpan>,
     client: reqwest::Client,
@@ -395,10 +414,10 @@ async fn export_otlp_queue(
     let mut first_post = true;
     // recv_many waits for the first span only, including when draining a closed queue.
     while rx.recv_many(&mut batch, limit).await != 0 {
-        let mut pending = batch.as_slice();
-        let mut size = pending.len();
-        while !pending.is_empty() {
-            let (chunk, rest) = pending.split_at(size);
+        let mut size = batch.len();
+        let mut pending = batch.drain(..size);
+        while size > 0 {
+            let (chunk, _) = pending.as_slice().split_at(size);
             let body = encode_otlp_json_bytes(chunk);
             if body.is_none() && size > 1 {
                 // Fit a shorter prefix before sending or counting an export attempt.
@@ -408,6 +427,10 @@ async fn export_otlp_queue(
             let oversized = body
                 .as_ref()
                 .is_some_and(|b| b.len() > OTLP_MAX_BATCH_BYTES);
+            let mut attempt = OtlpExportAttempt {
+                metrics: &metrics,
+                acknowledged_spans: None,
+            };
             let status = match body {
                 Some(body) => client
                     .post(&traces_url)
@@ -421,15 +444,13 @@ async fn export_otlp_queue(
             };
             let size_rejected = status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE);
             if status.is_some_and(|s| s.is_success()) {
-                let count = u64::try_from(size).unwrap_or(1);
-                metrics.record_otlp_exported(count);
+                attempt.acknowledged_spans = Some(u64::try_from(size).unwrap_or(1));
                 limit = if first_post {
                     ceiling
                 } else {
                     limit.saturating_mul(2).min(ceiling)
                 };
             } else {
-                metrics.record_otlp_failure();
                 // Rejection of a standalone span above the byte cap says nothing about
                 // ordinary batches. Transport failures still reduce the next request.
                 if !(oversized && size_rejected) {
@@ -444,10 +465,11 @@ async fn export_otlp_queue(
                 }
             }
             first_post = false;
-            pending = rest;
+            // Keep spans through a possible 413 split, then drop their strings before
+            // waiting for the next reply. The vector keeps its backing allocation.
+            pending.by_ref().take(size).for_each(drop);
             size = limit.min(pending.len());
         }
-        batch.clear();
     }
 }
 

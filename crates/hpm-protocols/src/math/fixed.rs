@@ -4520,7 +4520,9 @@ pub fn icbrt_u512(n: U512) -> U512 {
 mod tests {
     use alloy_primitives::{I256, U256, U512};
     use hpm_kernel::{KernelMathError, Rounding};
-    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq, proptest};
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
 
     use super::{
         E24_TO_WAD_DIV, FOUR_WAD, HALF_LN2_E24_I128, HALF_WAD, INV_SQRT2_E24_U128, LN2_E24_U128,
@@ -4533,6 +4535,103 @@ mod tests {
         signed_from_u256, u256_to_u512, u512_to_u256,
     };
     use crate::error::ProtocolError;
+
+    fn run_parallel_range(total: usize, batch: usize, work: impl Fn(usize) + Sync) {
+        const MAX_WORKERS: usize = 8;
+        let batch = batch.max(1);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(total.div_ceil(batch));
+        if workers <= 1 {
+            for idx in 0..total {
+                work(idx);
+            }
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                loop {
+                    let start = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = start.saturating_add(batch).min(total);
+                    for idx in start..end {
+                        work(idx);
+                    }
+                }
+            };
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    fn run_proptest_parallel<S, F>(cases: u32, strategy: S, check: F)
+    where
+        S: Strategy,
+        S::Value: Sync + core::fmt::Debug,
+        F: Fn(&S::Value) -> Result<(), String> + Sync,
+    {
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let count = usize::try_from(cases).unwrap_or(0);
+        let mut trees = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tree = strategy
+                .new_tree(&mut runner)
+                .expect("proptest strategy generation");
+            values.push(tree.current());
+            trees.push(tree);
+        }
+        let first_fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        run_parallel_range(values.len(), 8, |idx| {
+            if let Some(val) = values.get(idx)
+                && check(val).is_err()
+            {
+                first_fail.fetch_min(idx, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let fail_idx = first_fail.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(tree) = trees.get_mut(fail_idx) {
+            let mut best = tree.current();
+            let mut err = check(&best).unwrap_err();
+            let max_shrink = runner.config().max_shrink_iters();
+            let mut iters = 0u32;
+            if tree.simplify() {
+                while iters < max_shrink {
+                    iters = iters.saturating_add(1);
+                    let cand = tree.current();
+                    match check(&cand) {
+                        Err(e) => {
+                            best = cand;
+                            err = e;
+                            if !tree.simplify() {
+                                break;
+                            }
+                        }
+                        Ok(()) => {
+                            if !tree.complicate() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                Ok(()),
+                Err::<(), String>(err),
+                "proptest failed on minimal input {best:?}"
+            );
+        }
+    }
 
     fn assert_exact_isqrt_u256(n: U256) {
         let r = isqrt_u256(n);
@@ -4570,29 +4669,31 @@ mod tests {
 
     #[test]
     fn isqrt_and_icbrt_exact_small_and_power_of_two_boundaries() {
-        for v in 0u64..10_000 {
-            assert_exact_isqrt_u256(U256::from(v));
-            assert_exact_isqrt_u512(U512::from(v));
-            assert_exact_icbrt_u512(U512::from(v));
-        }
-        for b in 1usize..256 {
-            let p = U256::ONE << b;
-            assert_exact_isqrt_u256(p - U256::ONE);
-            assert_exact_isqrt_u256(p);
-            assert_exact_isqrt_u256(p + U256::ONE);
-        }
+        run_parallel_range(10_000 + 511, 128, |idx| {
+            if idx < 10_000 {
+                let v = u64::try_from(idx).unwrap();
+                assert_exact_isqrt_u256(U256::from(v));
+                assert_exact_isqrt_u512(U512::from(v));
+                assert_exact_icbrt_u512(U512::from(v));
+            } else {
+                let b = (idx - 10_000) + 1;
+                if b < 256 {
+                    let p = U256::ONE << b;
+                    assert_exact_isqrt_u256(p - U256::ONE);
+                    assert_exact_isqrt_u256(p);
+                    assert_exact_isqrt_u256(p + U256::ONE);
+                }
+                let p512 = U512::ONE << b;
+                assert_exact_isqrt_u512(p512 - U512::ONE);
+                assert_exact_isqrt_u512(p512);
+                assert_exact_isqrt_u512(p512 + U512::ONE);
+                assert_exact_icbrt_u512(p512 - U512::ONE);
+                assert_exact_icbrt_u512(p512);
+                assert_exact_icbrt_u512(p512 + U512::ONE);
+            }
+        });
         assert_exact_isqrt_u256(U256::MAX - U256::ONE);
         assert_exact_isqrt_u256(U256::MAX);
-
-        for b in 1usize..512 {
-            let p = U512::ONE << b;
-            assert_exact_isqrt_u512(p - U512::ONE);
-            assert_exact_isqrt_u512(p);
-            assert_exact_isqrt_u512(p + U512::ONE);
-            assert_exact_icbrt_u512(p - U512::ONE);
-            assert_exact_icbrt_u512(p);
-            assert_exact_icbrt_u512(p + U512::ONE);
-        }
         assert_exact_isqrt_u512(U512::MAX - U512::ONE);
         assert_exact_isqrt_u512(U512::MAX);
         assert_exact_icbrt_u512(U512::MAX - U512::ONE);
@@ -4608,11 +4709,22 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        for i in 0usize..2_048 {
-            let l0 = next_u64();
-            let l1 = next_u64();
-            let l2 = next_u64();
-            let l3 = next_u64();
+        let seeds: Vec<[u64; 8]> = (0usize..2_048)
+            .map(|_| {
+                [
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                    next_u64(),
+                ]
+            })
+            .collect();
+        run_parallel_range(seeds.len(), 32, |i| {
+            let [l0, l1, l2, l3, l4, l5, l6, l7] = seeds.get(i).copied().unwrap();
             let x256 = U256::from_limbs([l0, l1, l2, l3]) >> (i % 256);
             assert_exact_isqrt_u256(x256);
 
@@ -4626,16 +4738,7 @@ mod tests {
                 assert_exact_isqrt_u256(sq256 + U256::ONE);
             }
 
-            let x512 = U512::from_limbs([
-                l0,
-                l1,
-                l2,
-                l3,
-                next_u64(),
-                next_u64(),
-                next_u64(),
-                next_u64(),
-            ]) >> (i % 512);
+            let x512 = U512::from_limbs([l0, l1, l2, l3, l4, l5, l6, l7]) >> (i % 512);
             assert_exact_isqrt_u512(x512);
             assert_exact_icbrt_u512(x512);
 
@@ -4659,7 +4762,7 @@ mod tests {
                     assert_exact_icbrt_u512(c512 + U512::ONE);
                 }
             }
-        }
+        });
     }
 
     #[test]
@@ -4898,73 +5001,82 @@ mod tests {
             prop_assert_eq!(div_ceil_u256(U256::from(a), U256::from(b)).unwrap(), U256::from(expected));
             prop_assert_eq!(div_ceil_u512(U512::from(a), U512::from(b)).unwrap(), U512::from(expected));
         }
+    }
 
-        #[test]
-        fn proptest_ln_wad_zero_wei_parity_u128_and_u256(
-            l0 in 0u64..u64::MAX,
-            l1 in 0u64..u64::MAX,
-            l2 in 0u64..u64::MAX,
-            l3 in 0u64..u64::MAX,
-            mode in 0u8..4u8,
-        ) {
+    #[test]
+    fn proptest_ln_wad_zero_wei_parity_u128_and_u256() {
+        let strat = (
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u64..u64::MAX,
+            0u8..4u8,
+        );
+        run_proptest_parallel(256, strat, |&(l0, l1, l2, l3, mode)| {
             let x = match mode {
                 0 => U256::from(l0.max(1)),
                 1 => U256::from_limbs([l0, l1 & 0x03ff_ffff_ffff, 0, 0]).max(U256::ONE),
                 2 => U256::from_limbs([l0, l1, 0, 0]).max(U256::ONE),
                 _ => U256::from_limbs([l0, l1, l2, l3]).max(U256::ONE),
             };
-            prop_assert_eq!(
-                res_key(ln_wad_to_e24(x).map(i128_to_i256)),
-                res_key(ref_ln_wad_to_e24(x)),
-                "ln_wad_to_e24 0-wei mismatch for x={}",
-                x
-            );
-            prop_assert_eq!(
-                res_key(ln_wad(x)),
-                res_key(ref_ln_wad(x)),
-                "ln_wad 0-wei mismatch for x={}",
-                x
-            );
-        }
+            let got_e24 = res_key(ln_wad_to_e24(x).map(i128_to_i256));
+            let want_e24 = res_key(ref_ln_wad_to_e24(x));
+            if got_e24 != want_e24 {
+                return Err(format!(
+                    "ln_wad_to_e24 0-wei mismatch for x={x}: got={got_e24:?} want={want_e24:?}"
+                ));
+            }
+            let got = res_key(ln_wad(x));
+            let want = res_key(ref_ln_wad(x));
+            if got != want {
+                return Err(format!(
+                    "ln_wad 0-wei mismatch for x={x}: got={got:?} want={want:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn proptest_exp_wad_zero_wei_parity(
-            raw in -135_000_000_000_000_000_000i128..=135_000_000_000_000_000_000i128,
-        ) {
+    #[test]
+    fn proptest_exp_wad_zero_wei_parity() {
+        let strat = -135_000_000_000_000_000_000i128..=135_000_000_000_000_000_000i128;
+        run_proptest_parallel(256, strat, |&raw| {
             let x = i128_to_i256(raw);
             for rounding in [Rounding::Down, Rounding::Up] {
-                prop_assert_eq!(
-                    res_key(exp_wad(x, rounding)),
-                    res_key(ref_exp_wad(x, rounding)),
-                    "exp_wad 0-wei mismatch for x={}, rounding={:?}",
-                    raw,
-                    rounding
-                );
+                let got = res_key(exp_wad(x, rounding));
+                let want = res_key(ref_exp_wad(x, rounding));
+                if got != want {
+                    return Err(format!(
+                        "exp_wad 0-wei mismatch for x={raw}, rounding={rounding:?}: got={got:?} want={want:?}"
+                    ));
+                }
             }
-        }
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn proptest_pow_wad_zero_wei_parity(
-            base_raw in 0u128..=(500u128 * WAD_U128),
-            exp_raw in 0u128..=(50u128 * WAD_U128),
-        ) {
+    #[test]
+    fn proptest_pow_wad_zero_wei_parity() {
+        let strat = (0u128..=(500u128 * WAD_U128), 0u128..=(50u128 * WAD_U128));
+        run_proptest_parallel(256, strat, |&(base_raw, exp_raw)| {
             let base = U256::from(base_raw);
             let exp = U256::from(exp_raw);
-            prop_assert_eq!(
-                res_key(pow_wad_up(base, exp)),
-                res_key(ref_pow_wad_up(base, exp)),
-                "pow_wad_up 0-wei mismatch for base={}, exp={}",
-                base,
-                exp
-            );
-            prop_assert_eq!(
-                res_key(pow_wad_down(base, exp)),
-                res_key(ref_pow_wad_down(base, exp)),
-                "pow_wad_down 0-wei mismatch for base={}, exp={}",
-                base,
-                exp
-            );
-        }
+            let got_up = res_key(pow_wad_up(base, exp));
+            let want_up = res_key(ref_pow_wad_up(base, exp));
+            if got_up != want_up {
+                return Err(format!(
+                    "pow_wad_up 0-wei mismatch for base={base}, exp={exp}: got={got_up:?} want={want_up:?}"
+                ));
+            }
+            let got_down = res_key(pow_wad_down(base, exp));
+            let want_down = res_key(ref_pow_wad_down(base, exp));
+            if got_down != want_down {
+                return Err(format!(
+                    "pow_wad_down 0-wei mismatch for base={base}, exp={exp}: got={got_down:?} want={want_down:?}"
+                ));
+            }
+            Ok(())
+        });
     }
 
     fn res_key<T>(r: Result<T, ProtocolError>) -> Result<T, String> {
@@ -5451,38 +5563,34 @@ mod tests {
             U256::from(u128::MAX),
             U256::MAX,
         ];
-        for base in bases {
-            for exp in exps {
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "pow_wad_up boundary mismatch for base={base}, exp={exp}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "pow_wad_down boundary mismatch for base={base}, exp={exp}"
-                );
-            }
-        }
-
-        // Dense grid over typical DeFi (base, exp) domain: 24 x 24 = 576 pairs.
-        for bi in 1u64..=24u64 {
-            let base = U256::from(bi * 100_000_000_000_000_000u64 + 13_579u64);
-            for ei in 1u64..=24u64 {
-                let exp = U256::from(ei * 210_000_000_000_000_000u64 + 7_777u64);
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "dense pow_wad_up mismatch at bi={bi}, ei={ei}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "dense pow_wad_down mismatch at bi={bi}, ei={ei}"
-                );
-            }
-        }
+        // Boundary grid (14 x 18 = 252) + dense DeFi grid (24 x 24 = 576) in one parallel sweep.
+        let boundary_pairs = bases.len() * exps.len();
+        run_parallel_range(boundary_pairs + 24 * 24, 16, |idx| {
+            let (base, exp) = if idx < boundary_pairs {
+                (
+                    bases.get(idx / exps.len()).copied().unwrap(),
+                    exps.get(idx % exps.len()).copied().unwrap(),
+                )
+            } else {
+                let dense_idx = idx - boundary_pairs;
+                let bi = u64::try_from((dense_idx / 24) + 1).unwrap();
+                let ei = u64::try_from((dense_idx % 24) + 1).unwrap();
+                (
+                    U256::from(bi * 100_000_000_000_000_000u64 + 13_579u64),
+                    U256::from(ei * 210_000_000_000_000_000u64 + 7_777u64),
+                )
+            };
+            assert_eq!(
+                res_key(pow_wad_up(base, exp)),
+                res_key(ref_pow_wad_up(base, exp)),
+                "pow_wad_up mismatch for base={base}, exp={exp}"
+            );
+            assert_eq!(
+                res_key(pow_wad_down(base, exp)),
+                res_key(ref_pow_wad_down(base, exp)),
+                "pow_wad_down mismatch for base={base}, exp={exp}"
+            );
+        });
 
         // Guard margin boundaries including u64/u128/U256 transitions.
         for raw in [
@@ -5609,27 +5717,27 @@ mod tests {
             LN_LUT_STEP_SHIFT, MAX_BASE_HALF_WAD_U128, MAX_BASE_QUARTER_WAD_U128,
         };
         // Exhaustive check of ALL 150 LN_LUT and 149 EXP_LUT_Q127 bucket endpoints!
-        for i in 0u128..150u128 {
-            let m_lo = INV_SQRT2_E24_U128 + (i << LN_LUT_STEP_SHIFT);
-            let m_mid = m_lo + LN_LUT_HALF_STEP;
-            let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
-            for m in [m_lo, m_mid.min(SQRT2_E24_U128), m_hi] {
-                let x = U256::from(m / u128::from(E24_TO_WAD_DIV));
-                assert_eq!(
-                    res_key(ln_wad(x)),
-                    res_key(ref_ln_wad(x)),
-                    "ln_wad LUT bucket {i} mismatch for x={x}"
-                );
-            }
-        }
-        for i in 0i128..149i128 {
-            let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
-            for off in [-EXP_LUT_HALF_STEP, 0, EXP_LUT_HALF_STEP] {
-                let r = ri + off;
+        let exp_offs = [-EXP_LUT_HALF_STEP, 0, EXP_LUT_HALF_STEP];
+        run_parallel_range(150 + 149 * 3, 4, |idx| {
+            if idx < 150 {
+                let i = u128::try_from(idx).unwrap();
+                let m_lo = INV_SQRT2_E24_U128 + (i << LN_LUT_STEP_SHIFT);
+                let m_mid = (m_lo + LN_LUT_HALF_STEP).min(SQRT2_E24_U128);
+                let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
+                for m in [m_lo, m_mid, m_hi] {
+                    let x = U256::from(m / u128::from(E24_TO_WAD_DIV));
+                    assert_eq!(res_key(ln_wad(x)), res_key(ref_ln_wad(x)), "ln bucket {i}");
+                }
+            } else {
+                let exp_idx = idx - 150;
+                let i = i128::try_from(exp_idx / 3).unwrap();
+                let r = ((i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT)
+                    + exp_offs.get(exp_idx % 3).copied().unwrap();
                 if r.abs() <= HALF_LN2_E24_I128 {
                     for k_mul in [-10i128, -1, 0, 5, 6, 10, 14, 20] {
-                        let x_e24 = r + k_mul * (LN2_E24_U128.cast_signed());
-                        let x_wad = i128_to_i256(x_e24 / i128::from(E24_TO_WAD_DIV));
+                        let x_wad = i128_to_i256(
+                            (r + k_mul * LN2_E24_U128.cast_signed()) / i128::from(E24_TO_WAD_DIV),
+                        );
                         for rounding in [Rounding::Down, Rounding::Up] {
                             assert_eq!(
                                 res_key(exp_wad(x_wad, rounding)),
@@ -5640,7 +5748,7 @@ mod tests {
                     }
                 }
             }
-        }
+        });
         // HALF_WAD & QUARTER_WAD exact threshold transitions (`MAX_BASE_* +/- 1`, exact 4th powers, `r == u64::MAX`).
         let root_edge_bases = [
             U256::ONE,
@@ -5787,13 +5895,13 @@ mod tests {
 
         // 3. Sweep clean decimal multiples across [0.075 WAD .. 0.3465 WAD] where r^2 >= 2^152 AND
         //    r^2 / (2 * 10^24) is exact so mul_q128_certified misses whenever the LUT guard misses.
-        let mut exp_lut_misses: u32 = 0;
-        let mut step_val: i128 = 75_000;
-        while step_val <= 346_500 {
+        let exp_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        run_parallel_range(346_500 - 75_000 + 1, 2_048, |offset| {
+            let step_val = 75_000_i128 + i128::try_from(offset).unwrap();
             let x_wad_i128 = step_val * 1_000_000_000_000_i128;
             let x_e24 = x_wad_i128 * i128::from(E24_TO_WAD_DIV);
             if exp_e24_to_wad_i128_certified(x_e24, 0, Rounding::Down).is_none() {
-                exp_lut_misses += 1;
+                exp_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for signed_x in [x_wad_i128, -x_wad_i128] {
                     let x = i128_to_i256(signed_x);
                     for rounding in [Rounding::Down, Rounding::Up] {
@@ -5805,8 +5913,8 @@ mod tests {
                     }
                 }
             }
-            step_val += 1;
-        }
+        });
+        let exp_lut_misses = exp_lut_misses.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             exp_lut_misses >= 10,
             "expected >= 10 exp_wad LUT-guard misses across clean decimals, observed {exp_lut_misses}"
@@ -5822,105 +5930,87 @@ mod tests {
 
         let e24 = U256::from(SCALE_E24_U128);
 
-        // 1. Verify EXP_LUT_Q127 + Estrin Taylor error strictly <= EXP_LUT_ERR_GUARD across all
-        //    149 buckets (33 points per bucket) against exact U256 24-term series.
-        for i in 0i128..149i128 {
-            let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
-            for step in 0i128..=32i128 {
-                let offset = -EXP_LUT_HALF_STEP + ((EXP_LUT_HALF_STEP * 2) * step) / 32;
-                let r = ri + offset;
-                if r.abs() > HALF_LN2_E24_I128 {
-                    continue;
-                }
-                let r_abs = U256::from(r.unsigned_abs());
-                let mut ref_sum = e24;
-                let mut term = e24;
-                for n in 1u64..=24u64 {
-                    term = (term * r_abs) / (e24 * U256::from(n));
-                    if term.is_zero() {
-                        break;
+        // Verify EXP_LUT_Q127 (149 buckets) + LN_LUT (150 buckets) Estrin Taylor error bounds
+        // (33 points per bucket) against exact U256 series in one parallel sweep.
+        run_parallel_range(149 + LN_LUT.len(), 4, |work_idx| {
+            if work_idx < 149 {
+                let i = i128::try_from(work_idx).unwrap();
+                let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
+                for step in 0i128..=32i128 {
+                    let offset = -EXP_LUT_HALF_STEP + ((EXP_LUT_HALF_STEP * 2) * step) / 32;
+                    let r = ri + offset;
+                    if r.abs() > HALF_LN2_E24_I128 {
+                        continue;
                     }
-                    if r < 0 && (n & 1) == 1 {
-                        ref_sum -= term;
-                    } else {
-                        ref_sum += term;
+                    let r_abs = U256::from(r.unsigned_abs());
+                    let mut ref_sum = e24;
+                    let mut term = e24;
+                    for n in 1u64..=24u64 {
+                        term = (term * r_abs) / (e24 * U256::from(n));
+                        if term.is_zero() {
+                            break;
+                        }
+                        if r < 0 && (n & 1) == 1 {
+                            ref_sum -= term;
+                        } else {
+                            ref_sum += term;
+                        }
                     }
+                    let ref_u128 = u128::try_from(ref_sum).unwrap();
+                    let fast_u128 = fast_exp_r_e24(r);
+                    let err = fast_u128.abs_diff(ref_u128);
+                    assert!(
+                        err <= EXP_LUT_ERR_GUARD,
+                        "fast_exp_r_e24 exceeded EXP_LUT_ERR_GUARD ({EXP_LUT_ERR_GUARD}) at bucket={i}, step={step}: err={err}"
+                    );
                 }
-                let ref_u128 = u128::try_from(ref_sum).unwrap();
-                let fast_u128 = fast_exp_r_e24(r);
-                let err = fast_u128.abs_diff(ref_u128);
-                assert!(
-                    err <= EXP_LUT_ERR_GUARD,
-                    "fast_exp_r_e24 exceeded EXP_LUT_ERR_GUARD ({EXP_LUT_ERR_GUARD}) at bucket={i}, step={step}: err={err}"
-                );
+            } else {
+                let idx = work_idx - 149;
+                let (_, _, bnd) = LN_LUT.get(idx).copied().unwrap();
+                let m_lo = INV_SQRT2_E24_U128 + (u128::try_from(idx).unwrap() << LN_LUT_STEP_SHIFT);
+                let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
+                for step in 0u128..=32u128 {
+                    let m = m_lo + ((m_hi - m_lo) * step) / 32;
+                    let m_u = U256::from(m);
+                    let z_neg = m < SCALE_E24_U128;
+                    let num = m_u.abs_diff(e24);
+                    let den = m_u + e24;
+                    let z = (num * e24) / den;
+                    let z2 = (z * z) / e24;
+                    let mut term = z;
+                    let mut sum = U256::ZERO;
+                    for j in 0u64..12u64 {
+                        sum += term / U256::from(2 * j + 1);
+                        term = (term * z2) / e24;
+                        if term.is_zero() {
+                            break;
+                        }
+                    }
+                    let ref_mag = i128::try_from(sum * U256::from(2u64)).unwrap();
+                    let ref_ln = if z_neg { -ref_mag } else { ref_mag };
+                    let (fast_ln, fast_bnd) = fast_ln_m_e24(m);
+                    assert_eq!(fast_bnd, bnd);
+                    let err = fast_ln.abs_diff(ref_ln);
+                    assert!(
+                        err <= u128::from(bnd),
+                        "fast_ln_m_e24 exceeded LN_LUT[{idx}].2 ({bnd}) at step={step}: err={err}"
+                    );
+                }
             }
-        }
-
-        // 2. Verify LN_LUT + Estrin Taylor error strictly <= LN_LUT[i].2 across all 150 buckets
-        //    (33 points per bucket) against exact U256 odd hyperbolic series.
-        for (idx, &(_, _, bnd)) in LN_LUT.iter().enumerate() {
-            let m_lo = INV_SQRT2_E24_U128 + (u128::try_from(idx).unwrap() << LN_LUT_STEP_SHIFT);
-            let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
-            for step in 0u128..=32u128 {
-                let m = m_lo + ((m_hi - m_lo) * step) / 32;
-                let m_u = U256::from(m);
-                let z_neg = m < SCALE_E24_U128;
-                let num = m_u.abs_diff(e24);
-                let den = m_u + e24;
-                let z = (num * e24) / den;
-                let z2 = (z * z) / e24;
-                let mut term = z;
-                let mut sum = U256::ZERO;
-                for j in 0u64..12u64 {
-                    sum += term / U256::from(2 * j + 1);
-                    term = (term * z2) / e24;
-                    if term.is_zero() {
-                        break;
-                    }
-                }
-                let ref_mag = i128::try_from(sum * U256::from(2u64)).unwrap();
-                let ref_ln = if z_neg { -ref_mag } else { ref_mag };
-                let (fast_ln, fast_bnd) = fast_ln_m_e24(m);
-                assert_eq!(fast_bnd, bnd);
-                let err = fast_ln.abs_diff(ref_ln);
-                assert!(
-                    err <= u128::from(bnd),
-                    "fast_ln_m_e24 exceeded LN_LUT[{idx}].2 ({bnd}) at step={step}: err={err}"
-                );
-            }
-        }
+        });
     }
 
     #[test]
     fn lut_guard_miss_sweeps_for_ln_and_pow_zero_wei_parity() {
         use super::{exp_e24_to_wad_i128_certified, fast_ln_m_e24, reduce_ln_mantissa_e24_inner};
 
-        // 1. Hunt ln_wad LUT-guard misses across [0.71 WAD .. 1.41 WAD] and verify 0-wei parity.
-        let mut ln_lut_misses: u32 = 0;
-        let mut x_raw: u64 = 710_000_000_000_000_000;
-        while x_raw <= 1_410_000_000_000_000_000 {
-            let x = U256::from(x_raw);
-            let (m, _) = reduce_ln_mantissa_e24_inner(x).unwrap();
-            let (ln_fast, bnd) = fast_ln_m_e24(m);
-            let rem = ln_fast.unsigned_abs() % u128::from(E24_TO_WAD_DIV);
-            let b = u128::from(bnd);
-            if rem <= b || rem >= u128::from(E24_TO_WAD_DIV) - b {
-                ln_lut_misses += 1;
-                assert_eq!(
-                    res_key(ln_wad(x)),
-                    res_key(ref_ln_wad(x)),
-                    "ln_wad LUT-miss parity mismatch at x={x_raw}"
-                );
-            }
-            x_raw += 37_000_000_000_003;
-        }
-        assert!(
-            ln_lut_misses >= 5,
-            "expected >= 5 ln_wad LUT-guard misses, observed {ln_lut_misses}"
-        );
-
-        // 2. Verify pow_wad_up & pow_wad_down across inputs whose ln(base) * exp / WAD triggers
-        //    pow_wad_general_exact_cold (including P1's 0.076497 target and worst-case bnd_m=6117).
+        const LN_SWEEP_START: u64 = 710_000_000_000_000_000;
+        const LN_SWEEP_END: u64 = 1_410_000_000_000_000_000;
+        const LN_SWEEP_STEP: u64 = 37_000_000_000_003;
+        const LN_CHUNK: usize = 512;
+        let ln_sweep_count =
+            usize::try_from((LN_SWEEP_END - LN_SWEEP_START) / LN_SWEEP_STEP + 1).unwrap();
+        let ln_chunks = ln_sweep_count.div_ceil(LN_CHUNK);
         let target_bases = [
             U256::from(1_079_498_951_835_452_241u128), // exp(0.076497)
             U256::from(1_079_498_951_835_452_242u128),
@@ -5929,62 +6019,82 @@ mod tests {
             U256::from(1_250_000_000_000_000_000u128),
             U256::from(750_000_000_000_000_000u128),
         ];
-        let mut pow_lut_misses: u32 = 0;
-        for &base in &target_bases {
-            let ln_ref = ref_ln_wad_to_e24(base).unwrap();
-            let ln_abs = ln_ref.unsigned_abs();
-            let (m, _) = reduce_ln_mantissa_e24_inner(base).unwrap();
-            let (_, bnd_m) = fast_ln_m_e24(m);
-            let exp_p1 =
-                (U256::from(76_497_000_000_000_000u128) * U256::from(E24_TO_WAD_DIV) * WAD)
-                    / ln_abs;
-            for delta in 0u64..8u64 {
-                let exp = exp_p1 + U256::from(delta);
-                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
-                let exp_u128 = u128::try_from(exp).unwrap();
-                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
-                if let Ok(prod_i128) = i128::try_from(prod_up)
-                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
-                {
-                    pow_lut_misses += 1;
+        let ln_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        let pow_lut_misses = std::sync::atomic::AtomicU32::new(0);
+        run_parallel_range(ln_chunks + target_bases.len(), 1, |work_idx| {
+            if work_idx < ln_chunks {
+                let start = work_idx * LN_CHUNK;
+                let end = (start + LN_CHUNK).min(ln_sweep_count);
+                for idx in start..end {
+                    let x_raw = LN_SWEEP_START + u64::try_from(idx).unwrap() * LN_SWEEP_STEP;
+                    let x = U256::from(x_raw);
+                    let (m, _) = reduce_ln_mantissa_e24_inner(x).unwrap();
+                    let (ln_fast, bnd) = fast_ln_m_e24(m);
+                    let rem = ln_fast.unsigned_abs() % u128::from(E24_TO_WAD_DIV);
+                    let b = u128::from(bnd);
+                    if rem <= b || rem >= u128::from(E24_TO_WAD_DIV) - b {
+                        ln_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(
+                            res_key(ln_wad(x)),
+                            res_key(ref_ln_wad(x)),
+                            "ln_wad LUT-miss parity mismatch at x={x_raw}"
+                        );
+                    }
                 }
-                assert_eq!(
-                    res_key(pow_wad_up(base, exp)),
-                    res_key(ref_pow_wad_up(base, exp)),
-                    "pow_wad_up P1-target parity mismatch for base={base}, exp={exp}"
-                );
-                assert_eq!(
-                    res_key(pow_wad_down(base, exp)),
-                    res_key(ref_pow_wad_down(base, exp)),
-                    "pow_wad_down P1-target parity mismatch for base={base}, exp={exp}"
-                );
-            }
-            for k in 1u64..=120u64 {
-                let exp =
-                    U256::from(k) * U256::from(167_000_000_000_000_000u64) + U256::from(997u64);
-                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
-                let exp_u128 = u128::try_from(exp).unwrap();
-                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
-                if let Ok(prod_i128) = i128::try_from(prod_up)
-                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
-                {
-                    pow_lut_misses += 1;
+            } else {
+                let base = target_bases.get(work_idx - ln_chunks).copied().unwrap();
+                let ln_ref = ref_ln_wad_to_e24(base).unwrap();
+                let (m, _) = reduce_ln_mantissa_e24_inner(base).unwrap();
+                let (_, bnd_m) = fast_ln_m_e24(m);
+                let exp_p1 =
+                    (U256::from(76_497_000_000_000_000u128) * U256::from(E24_TO_WAD_DIV) * WAD)
+                        / ln_ref.unsigned_abs();
+                let check_miss = |exp: U256| -> bool {
+                    let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
+                    let exp_u128 = u128::try_from(exp).unwrap();
+                    let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
+                    i128::try_from(prod_up).is_ok_and(|p| {
+                        exp_e24_to_wad_i128_certified(p, e_prod, Rounding::Up).is_none()
+                    })
+                };
+                for delta in 0u64..8u64 {
+                    let exp = exp_p1 + U256::from(delta);
+                    if check_miss(exp) {
+                        pow_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     assert_eq!(
                         res_key(pow_wad_up(base, exp)),
-                        res_key(ref_pow_wad_up(base, exp)),
-                        "pow_wad_up LUT-miss parity mismatch for base={base}, exp={exp}"
+                        res_key(ref_pow_wad_up(base, exp))
                     );
                     assert_eq!(
                         res_key(pow_wad_down(base, exp)),
-                        res_key(ref_pow_wad_down(base, exp)),
-                        "pow_wad_down LUT-miss parity mismatch for base={base}, exp={exp}"
+                        res_key(ref_pow_wad_down(base, exp))
                     );
                 }
+                for k in 1u64..=120u64 {
+                    let exp =
+                        U256::from(k) * U256::from(167_000_000_000_000_000u64) + U256::from(997u64);
+                    if check_miss(exp) {
+                        pow_lut_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(
+                            res_key(pow_wad_up(base, exp)),
+                            res_key(ref_pow_wad_up(base, exp))
+                        );
+                        assert_eq!(
+                            res_key(pow_wad_down(base, exp)),
+                            res_key(ref_pow_wad_down(base, exp))
+                        );
+                    }
+                }
             }
-        }
+        });
         assert!(
-            pow_lut_misses >= 10,
-            "expected >= 10 pow_wad LUT-guard misses, observed {pow_lut_misses}"
+            ln_lut_misses.load(std::sync::atomic::Ordering::Relaxed) >= 5,
+            "expected >= 5 ln_wad LUT-guard misses"
+        );
+        assert!(
+            pow_lut_misses.load(std::sync::atomic::Ordering::Relaxed) >= 10,
+            "expected >= 10 pow_wad LUT-guard misses"
         );
     }
 

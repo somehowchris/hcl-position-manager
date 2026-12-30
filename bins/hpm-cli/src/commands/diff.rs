@@ -535,8 +535,6 @@ pub(crate) async fn query_erc20_balances_pinned_batch(
     results
 }
 
-const TARGET_INDEX_MIN_POSITIONS: usize = 25;
-const TARGET_INDEX_MIN_NODES: usize = 129;
 const NO_NEXT_TARGET_EVENT: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
@@ -824,7 +822,6 @@ struct ContractCallTotals {
 struct ContractCallIndex {
     by_chain_addr: std::collections::HashMap<(hpm_domain::Chain, Address), ContractCallTotals>,
     native_by_chain: std::collections::HashMap<hpm_domain::Chain, U256>,
-    saturated: bool,
 }
 
 fn contract_call_matched_amount(call: &hpm_hcl::CompiledContractCall) -> U256 {
@@ -841,6 +838,7 @@ fn contract_call_matched_amount(call: &hpm_hcl::CompiledContractCall) -> U256 {
     }
 }
 
+#[cfg(test)]
 fn sum_contract_calls_for_position_linear(
     calls: &[hpm_hcl::CompiledContractCall],
     pos: &hpm_hcl::CompiledPosition,
@@ -873,7 +871,6 @@ impl ContractCallIndex {
         > = std::collections::HashMap::with_capacity(calls.len());
         let mut native_by_chain: std::collections::HashMap<hpm_domain::Chain, U256> =
             std::collections::HashMap::with_capacity(4);
-        let mut saturated = false;
 
         for call in calls {
             let call_amt = contract_call_matched_amount(call);
@@ -887,39 +884,25 @@ impl ContractCallIndex {
                         matched_amount: U256::ZERO,
                         native_amount: U256::ZERO,
                     });
-            let (sum_matched, ov_matched) = entry.matched_amount.overflowing_add(call_amt);
-            entry.matched_amount = if ov_matched { U256::MAX } else { sum_matched };
-            saturated |= ov_matched;
-
+            entry.matched_amount = entry.matched_amount.saturating_add(call_amt);
             if !call.native_value.is_zero() {
-                let (sum_native, ov_native) =
-                    entry.native_amount.overflowing_add(call.native_value);
-                entry.native_amount = if ov_native { U256::MAX } else { sum_native };
-                saturated |= ov_native;
-
+                entry.native_amount = entry.native_amount.saturating_add(call.native_value);
                 let chain_entry = native_by_chain.entry(call.chain).or_insert(U256::ZERO);
-                let (sum_chain, ov_chain) = chain_entry.overflowing_add(call.native_value);
-                *chain_entry = if ov_chain { U256::MAX } else { sum_chain };
-                saturated |= ov_chain;
+                *chain_entry = chain_entry.saturating_add(call.native_value);
             }
         }
 
         Self {
             by_chain_addr,
             native_by_chain,
-            saturated,
         }
     }
 
     fn evaluate_position(
         &self,
-        calls: &[hpm_hcl::CompiledContractCall],
         pos: &hpm_hcl::CompiledPosition,
         receipt_addr: Option<Address>,
     ) -> U256 {
-        if self.saturated {
-            return sum_contract_calls_for_position_linear(calls, pos, receipt_addr);
-        }
         let mut total = U256::ZERO;
         let mut matched_native = U256::ZERO;
         if let Some(pool_addr) = pos.pool_address
@@ -941,6 +924,9 @@ impl ContractCallIndex {
                 .get(&pos.chain)
                 .copied()
                 .unwrap_or(U256::ZERO);
+            // Below MAX both native sums are exact. If chain_native reaches MAX,
+            // total already includes at least matched_native, so adding their
+            // complement still yields MAX. No overflow requires a replay.
             let unmatched_native = chain_native.saturating_sub(matched_native);
             total = total.saturating_add(unmatched_native);
         }
@@ -948,22 +934,661 @@ impl ContractCallIndex {
     }
 }
 
+const EMPTY_PACKED_BUCKET: u32 = u32::MAX;
+const PACKED_INDEX_MASK: u32 = 0x00FF_FFFF;
+const MAX_PACKED_MAP_LEN: usize = 0x00FF_FFFE;
+const NO_POS_LINK: u32 = u32::MAX;
+const MAX_STREAM_FANOUT: u32 = 32;
+const INLINE_STREAM_POSITIONS: usize = 32;
+const MAX_INLINE_PROTOS_PER_CHAIN: usize = 8;
+
+#[inline]
+const fn chain_slot(chain: hpm_domain::Chain) -> usize {
+    match chain {
+        hpm_domain::Chain::EthereumMainnet => 0,
+        hpm_domain::Chain::Base => 1,
+        hpm_domain::Chain::Optimism => 2,
+        hpm_domain::Chain::ArbitrumOne => 3,
+    }
+}
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn addr_words(addr: Address) -> (u64, u64, u32) {
+    let (&[c0, c1], rem) = addr.0.0.as_chunks::<8>() else {
+        return (0, 0, 0);
+    };
+    let tail = <[u8; 4]>::try_from(rem).unwrap_or([0; 4]);
+    (
+        u64::from_ne_bytes(c0),
+        u64::from_ne_bytes(c1),
+        u32::from_ne_bytes(tail),
+    )
+}
+
+#[inline]
+fn hash_addr_words(addr: Address) -> u64 {
+    let (w0, w1, w2) = addr_words(addr);
+    w0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ w1.rotate_left(17) ^ u64::from(w2).rotate_left(37)
+}
+
+#[inline]
+fn eq_addr(a: Address, b: Address) -> bool {
+    let ((a0, a1, a2), (b0, b1, b2)) = (addr_words(a), addr_words(b));
+    ((a0 ^ b0) | (a1 ^ b1) | u64::from(a2 ^ b2)) == 0
+}
+
+trait StreamKey {
+    fn hash64(&self) -> u64;
+    fn fast_eq(&self, other: &Self) -> bool;
+}
+
+impl StreamKey for (hpm_domain::Chain, Address) {
+    #[inline]
+    fn hash64(&self) -> u64 {
+        let tag = u64::try_from(chain_slot(self.0)).unwrap_or(0);
+        mix64(hash_addr_words(self.1) ^ tag.wrapping_mul(0x517c_c1b7_2722_0a95))
+    }
+
+    #[inline]
+    fn fast_eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && eq_addr(self.1, other.1)
+    }
+}
+
+impl StreamKey for (hpm_domain::Chain, hpm_domain::AssetId) {
+    #[inline]
+    fn hash64(&self) -> u64 {
+        let tag = (u64::try_from(chain_slot(self.0)).unwrap_or(0) << 4)
+            | u64::try_from(chain_slot(self.1.chain)).unwrap_or(0);
+        let kind_h = match self.1.kind {
+            AssetKind::Native => 0x243f_6a88_85a3_08d3u64,
+            AssetKind::Erc20(addr) => hash_addr_words(addr) ^ 0x1319_8a2e_0370_7344u64,
+        };
+        mix64(kind_h ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    #[inline]
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PosList {
+    first: u32,
+    extra_head: u32,
+    count: u32,
+}
+
+impl PosList {
+    const EMPTY: Self = Self {
+        first: 0,
+        extra_head: NO_POS_LINK,
+        count: 0,
+    };
+
+    #[inline]
+    fn append(&mut self, pos_idx: u32, extra_links: &mut Vec<(u32, u32)>) -> bool {
+        if self.count == 0 {
+            *self = Self {
+                first: pos_idx,
+                extra_head: NO_POS_LINK,
+                count: 1,
+            };
+            return true;
+        }
+        let Ok(link_idx) = u32::try_from(extra_links.len()) else {
+            return false;
+        };
+        extra_links.push((pos_idx, self.extra_head));
+        self.extra_head = link_idx;
+        self.count = self.count.saturating_add(1);
+        self.count <= MAX_STREAM_FANOUT
+    }
+}
+
+/// Fixed-capacity open-addressed `K -> PosList` map storing 4-byte `(tag8 | idx24)` buckets
+/// (zero `SipHash`, zero mid-build rehashing when sized to exact key upper bound).
+struct FixedPosMap<K> {
+    buckets: Vec<u32>,
+    entries: Vec<(K, PosList)>,
+}
+
+impl<K: StreamKey> FixedPosMap<K> {
+    fn with_max_entries(max_entries: usize) -> Option<Self> {
+        let cap = (max_entries <= MAX_PACKED_MAP_LEN).then(|| {
+            max_entries
+                .saturating_mul(2)
+                .max(8)
+                .checked_next_power_of_two()
+        })??;
+        Some(Self {
+            buckets: vec![EMPTY_PACKED_BUCKET; cap],
+            entries: Vec::with_capacity(max_entries),
+        })
+    }
+
+    #[inline]
+    fn probe(&self, key: &K, hash: u64) -> Option<Result<usize, usize>> {
+        let mask = self.buckets.len().checked_sub(1)?;
+        let tag = u32::try_from(hash >> 56).unwrap_or(0).min(0xFE) << 24;
+        let mut slot = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+        for _ in 0..self.buckets.len() {
+            let p = self
+                .buckets
+                .get(slot)
+                .copied()
+                .unwrap_or(EMPTY_PACKED_BUCKET);
+            if p == EMPTY_PACKED_BUCKET {
+                return Some(Err(slot));
+            }
+            if (p & !PACKED_INDEX_MASK) == tag {
+                let idx = usize::try_from(p & PACKED_INDEX_MASK).unwrap_or(usize::MAX);
+                if self.entries.get(idx).is_some_and(|(k, _)| k.fast_eq(key)) {
+                    return Some(Ok(idx));
+                }
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<PosList> {
+        let Ok(idx) = self.probe(key, key.hash64())? else {
+            return None;
+        };
+        self.entries.get(idx).map(|(_, v)| *v)
+    }
+
+    #[inline]
+    fn push(&mut self, key: K, pos_idx: u32, extra_links: &mut Vec<(u32, u32)>) -> Option<()> {
+        let hash = key.hash64();
+        match self.probe(&key, hash)? {
+            Ok(idx) => self
+                .entries
+                .get_mut(idx)?
+                .1
+                .append(pos_idx, extra_links)
+                .then_some(()),
+            Err(slot) => {
+                let idx = self.entries.len();
+                let idx_u32 = u32::try_from(idx)
+                    .ok()
+                    .filter(|_| idx < MAX_PACKED_MAP_LEN)?;
+                let tag = u32::try_from(hash >> 56).unwrap_or(0).min(0xFE) << 24;
+                self.entries.push((
+                    key,
+                    PosList {
+                        first: pos_idx,
+                        extra_head: NO_POS_LINK,
+                        count: 1,
+                    },
+                ));
+                if let Some(b) = self.buckets.get_mut(slot) {
+                    *b = tag | idx_u32;
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+/// Stack-first `ValueId -> U256` table (zero heap allocation for `ValueId(0..64)`, spilling lazily).
+struct ConstValueTable {
+    inline: [Option<U256>; 64],
+    spilled: Option<std::collections::HashMap<ValueId, U256>>,
+}
+
+impl ConstValueTable {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 64],
+            spilled: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: ValueId, val: U256) {
+        if let Some(slot) = usize::try_from(id.0)
+            .ok()
+            .and_then(|i| self.inline.get_mut(i))
+        {
+            *slot = Some(val);
+        } else {
+            let _ = self
+                .spilled
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(id, val);
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: ValueId) -> Option<U256> {
+        if let Some(&slot) = usize::try_from(id.0).ok().and_then(|i| self.inline.get(i)) {
+            return slot;
+        }
+        self.spilled.as_ref().and_then(|m| m.get(&id).copied())
+    }
+}
+
+struct StreamEvalState<'a> {
+    net_targets: &'a mut [U256],
+    last_seen: &'a mut [u32],
+    stamp: u32,
+}
+
+struct PositionStreamIndex {
+    by_addr: FixedPosMap<(hpm_domain::Chain, Address)>,
+    proto_inline: [[(ProtocolId, PosList); MAX_INLINE_PROTOS_PER_CHAIN]; 4],
+    proto_len: [usize; 4],
+    by_swap: FixedPosMap<(hpm_domain::Chain, hpm_domain::AssetId)>,
+    extra_links: Vec<(u32, u32)>,
+    has_any_proto: bool,
+    has_any_parent: bool,
+}
+
+impl PositionStreamIndex {
+    fn build(positions: &[hpm_hcl::CompiledPosition]) -> Option<Self> {
+        let pos_len = positions.len();
+        u32::try_from(pos_len).ok()?;
+        let mut idx = Self {
+            by_addr: FixedPosMap::with_max_entries(pos_len.saturating_mul(2))?,
+            proto_inline: [[(ProtocolId::Weth, PosList::EMPTY); MAX_INLINE_PROTOS_PER_CHAIN]; 4],
+            proto_len: [0; 4],
+            by_swap: FixedPosMap::with_max_entries(pos_len)?,
+            extra_links: Vec::new(),
+            has_any_proto: false,
+            has_any_parent: false,
+        };
+        for (raw_idx, pos) in positions.iter().enumerate() {
+            let pos_idx = u32::try_from(raw_idx).ok()?;
+            idx.has_any_parent |= pos.parent.is_some();
+            if let Some(a) = pos.pool_address {
+                idx.by_addr
+                    .push((pos.chain, a), pos_idx, &mut idx.extra_links)?;
+            }
+            if let AssetKind::Erc20(rcpt) = pos.receipt_asset.kind
+                && pos.pool_address.is_none_or(|p| !eq_addr(p, rcpt))
+            {
+                idx.by_addr
+                    .push((pos.chain, rcpt), pos_idx, &mut idx.extra_links)?;
+            }
+            if let Some(proto) = pos.protocol {
+                idx.has_any_proto = true;
+                idx.push_proto(pos.chain, proto, pos_idx)?;
+            }
+            idx.by_swap.push(
+                (pos.chain, pos.receipt_asset),
+                pos_idx,
+                &mut idx.extra_links,
+            )?;
+        }
+        Some(idx)
+    }
+
+    #[inline]
+    fn push_proto(
+        &mut self,
+        chain: hpm_domain::Chain,
+        proto: ProtocolId,
+        pos_idx: u32,
+    ) -> Option<()> {
+        let c = chain_slot(chain);
+        let len = self.proto_len.get(c).copied().unwrap_or(0);
+        let bucket = self.proto_inline.get_mut(c)?;
+        if let Some(e) = bucket
+            .get_mut(..len)
+            .and_then(|s| s.iter_mut().find(|e| e.0 == proto))
+        {
+            return e.1.append(pos_idx, &mut self.extra_links).then_some(());
+        }
+        *bucket.get_mut(len)? = (
+            proto,
+            PosList {
+                first: pos_idx,
+                extra_head: NO_POS_LINK,
+                count: 1,
+            },
+        );
+        if let Some(l) = self.proto_len.get_mut(c) {
+            *l = len.saturating_add(1);
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn for_each_pos(&self, list: PosList, mut f: impl FnMut(usize)) {
+        if let Ok(first) = usize::try_from(list.first) {
+            f(first);
+        }
+        let mut cursor = list.extra_head;
+        while cursor != NO_POS_LINK
+            && let Some(&(p_u32, next)) = usize::try_from(cursor)
+                .ok()
+                .and_then(|i| self.extra_links.get(i))
+        {
+            if let Ok(p) = usize::try_from(p_u32) {
+                f(p);
+            }
+            cursor = next;
+        }
+    }
+
+    #[inline]
+    fn apply_protocol_op(
+        &self,
+        chain: hpm_domain::Chain,
+        protocol: ProtocolId,
+        target: Address,
+        amount: U256,
+        op: IrTargetOp,
+        state: &mut StreamEvalState<'_>,
+    ) {
+        let addr_list = self.by_addr.get(&(chain, target));
+        let proto_list = self
+            .has_any_proto
+            .then(|| {
+                let c = chain_slot(chain);
+                let len = self.proto_len.get(c).copied().unwrap_or(0);
+                self.proto_inline
+                    .get(c)?
+                    .get(..len)?
+                    .iter()
+                    .find_map(|&(p, l)| (p == protocol).then_some(l))
+            })
+            .flatten();
+        let apply = |targets: &mut [U256], p: usize| {
+            if let Some(dst) = targets.get_mut(p) {
+                *dst = match op {
+                    IrTargetOp::Add => dst.saturating_add(amount),
+                    IrTargetOp::Sub => dst.saturating_sub(amount),
+                };
+            }
+        };
+        match (addr_list, proto_list) {
+            (Some(a), None) | (None, Some(a)) => {
+                self.for_each_pos(a, |p| apply(state.net_targets, p));
+            }
+            (Some(a), Some(b)) if a.extra_head == NO_POS_LINK => {
+                let skip_p = usize::try_from(a.first).unwrap_or(usize::MAX);
+                apply(state.net_targets, skip_p);
+                self.for_each_pos(b, |p| {
+                    if p != skip_p {
+                        apply(state.net_targets, p);
+                    }
+                });
+            }
+            (Some(a), Some(b)) => {
+                state.stamp = state.stamp.wrapping_add(1);
+                let cur = state.stamp;
+                self.for_each_pos(a, |p| {
+                    if let Some(s) = state.last_seen.get_mut(p) {
+                        *s = cur;
+                    }
+                    apply(state.net_targets, p);
+                });
+                self.for_each_pos(b, |p| {
+                    if state.last_seen.get(p).copied() != Some(cur) {
+                        apply(state.net_targets, p);
+                    }
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    #[inline]
+    fn apply_op_node(
+        &self,
+        ir_node: &hpm_execution_ir::IrNode,
+        const_u256: &ConstValueTable,
+        state: &mut StreamEvalState<'_>,
+    ) {
+        let Some(amt) = ir_node
+            .inputs
+            .iter()
+            .find_map(|&v| const_u256.get(v))
+            .filter(|a| !a.is_zero())
+        else {
+            return;
+        };
+        let c = ir_node.chain;
+        match &ir_node.op {
+            IrOp::Deposit {
+                protocol, target, ..
+            } => self.apply_protocol_op(c, *protocol, *target, amt, IrTargetOp::Add, state),
+            IrOp::Withdraw { protocol, target } => {
+                self.apply_protocol_op(c, *protocol, *target, amt, IrTargetOp::Sub, state);
+            }
+            IrOp::Swap { asset_out, .. } => {
+                if let Some(swap_list) = self.by_swap.get(&(c, *asset_out)) {
+                    self.for_each_pos(swap_list, |p| {
+                        if let Some(dst) = state.net_targets.get_mut(p) {
+                            *dst = dst.saturating_add(amt);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_ir_nodes_single_pass(
+        &self,
+        nodes: &[hpm_execution_ir::IrNode],
+        net_targets: &mut [U256],
+        last_seen: &mut [u32],
+    ) {
+        let mut const_u256 = ConstValueTable::new();
+        let (mut seen_op, mut late_const) = (false, false);
+        let mut state = StreamEvalState {
+            net_targets,
+            last_seen,
+            stamp: 0,
+        };
+        for ir_node in nodes {
+            match &ir_node.op {
+                IrOp::ConstLiteral { canonical_bytes } => {
+                    if let Some(val) = decode_const_literal_u256(canonical_bytes)
+                        && let Some(&out_val) = ir_node.outputs.first()
+                    {
+                        const_u256.insert(out_val, val);
+                        late_const |= seen_op;
+                    }
+                }
+                IrOp::Deposit { .. } | IrOp::Withdraw { .. } | IrOp::Swap { .. } => {
+                    seen_op = true;
+                    if !late_const {
+                        self.apply_op_node(ir_node, &const_u256, &mut state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if late_const {
+            state.net_targets.fill(U256::ZERO);
+            state.last_seen.fill(0);
+            state.stamp = 0;
+            for ir_node in nodes {
+                self.apply_op_node(ir_node, &const_u256, &mut state);
+            }
+        }
+    }
+
+    fn apply_contract_calls(
+        &self,
+        positions: &[hpm_hcl::CompiledPosition],
+        calls: &[hpm_hcl::CompiledContractCall],
+        net_targets: &mut [U256],
+        last_seen: &mut [u32],
+    ) {
+        let (mut any_eligible, mut native_mask) = (false, 0u8);
+        let mut native_roots: Vec<(u8, usize)> = Vec::new();
+        for (p, (pos, (target, st))) in positions
+            .iter()
+            .zip(net_targets.iter().zip(last_seen.iter_mut()))
+            .enumerate()
+        {
+            if !target.is_zero() {
+                *st = u32::MAX;
+                continue;
+            }
+            *st = 0;
+            any_eligible = true;
+            if pos.layer_depth == 0 && matches!(pos.receipt_asset.kind, AssetKind::Native) {
+                let c = u8::try_from(chain_slot(pos.chain)).unwrap_or(0);
+                native_mask |= 1u8 << c;
+                native_roots.push((c, p));
+            }
+        }
+        if !any_eligible {
+            return;
+        }
+        let mut stamp: u32 = 0;
+        for call in calls {
+            let call_amt = contract_call_matched_amount(call);
+            if call_amt.is_zero() && call.native_value.is_zero() {
+                continue;
+            }
+            let c = u8::try_from(chain_slot(call.chain)).unwrap_or(0);
+            let need_stamp = !call.native_value.is_zero() && (native_mask & (1u8 << c)) != 0;
+            if need_stamp {
+                stamp = stamp.wrapping_add(1);
+            }
+            if let Some(addr_list) = self.by_addr.get(&(call.chain, call.target)) {
+                self.for_each_pos(addr_list, |p| {
+                    if let Some(st) = last_seen.get_mut(p)
+                        && *st != u32::MAX
+                    {
+                        if need_stamp {
+                            *st = stamp;
+                        }
+                        if let Some(dst) = net_targets.get_mut(p) {
+                            *dst = dst.saturating_add(call_amt);
+                        }
+                    }
+                });
+            }
+            if need_stamp {
+                for &(root_chain, p) in &native_roots {
+                    if root_chain == c
+                        && last_seen.get(p).copied() != Some(stamp)
+                        && let Some(dst) = net_targets.get_mut(p)
+                    {
+                        *dst = dst.saturating_add(call.native_value);
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_into(
+        &self,
+        program: &CompiledProgram,
+        net_targets: &mut [U256],
+        last_seen: &mut [u32],
+    ) -> BTreeMap<String, U256> {
+        self.apply_ir_nodes_single_pass(program.ir.graph.nodes(), net_targets, last_seen);
+        if !program.contract_calls.is_empty() {
+            self.apply_contract_calls(
+                &program.positions,
+                &program.contract_calls,
+                net_targets,
+                last_seen,
+            );
+        }
+        let mut targets: BTreeMap<String, U256> = if program.positions.len() >= 32 {
+            let mut order: Vec<(&str, usize)> = program
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, pos)| (pos.id.as_str(), i))
+                .collect();
+            order.sort_unstable();
+            order
+                .into_iter()
+                .map(|(id, i)| {
+                    (
+                        String::from(id),
+                        net_targets.get(i).copied().unwrap_or(U256::ZERO),
+                    )
+                })
+                .collect()
+        } else {
+            program
+                .positions
+                .iter()
+                .zip(net_targets.iter())
+                .map(|(pos, &amt)| (String::from(pos.id.as_str()), amt))
+                .collect()
+        };
+        if self.has_any_parent {
+            propagate_parent_targets(&program.positions, &mut targets);
+        }
+        targets
+    }
+}
+
+fn derive_desired_position_targets_stream(
+    program: &CompiledProgram,
+) -> Option<BTreeMap<String, U256>> {
+    let fits_u32 = |n: usize| u32::try_from(n).is_ok_and(|v| v < u32::MAX);
+    if !fits_u32(program.ir.graph.nodes().len()) || !fits_u32(program.contract_calls.len()) {
+        return None;
+    }
+    let pos_index = PositionStreamIndex::build(&program.positions)?;
+    let pos_len = program.positions.len();
+    if pos_len <= INLINE_STREAM_POSITIONS {
+        let mut net_buf = [U256::ZERO; INLINE_STREAM_POSITIONS];
+        let mut seen_buf = [0u32; INLINE_STREAM_POSITIONS];
+        return Some(pos_index.execute_into(
+            program,
+            net_buf.get_mut(..pos_len)?,
+            seen_buf.get_mut(..pos_len)?,
+        ));
+    }
+    let mut net_targets = vec![U256::ZERO; pos_len];
+    let mut last_seen = if pos_index.has_any_proto || !program.contract_calls.is_empty() {
+        vec![0u32; pos_len]
+    } else {
+        Vec::new()
+    };
+    Some(pos_index.execute_into(program, &mut net_targets, &mut last_seen))
+}
+
 fn propagate_parent_targets(
     positions: &[hpm_hcl::CompiledPosition],
     targets: &mut BTreeMap<String, U256>,
 ) {
     for pos in positions {
+        let Some(parent_id) = pos.parent.as_ref() else {
+            continue;
+        };
         let cur = targets.get(pos.id.as_str()).copied().unwrap_or(U256::ZERO);
         if cur.is_zero()
-            && let Some(parent_id) = pos.parent.as_ref()
             && let Some(&parent_amt) = targets.get(parent_id.as_str())
             && !parent_amt.is_zero()
         {
-            let _ = targets.insert(String::from(pos.id.as_str()), parent_amt);
+            if let Some(slot) = targets.get_mut(pos.id.as_str()) {
+                *slot = parent_amt;
+            } else {
+                let _ = targets.insert(String::from(pos.id.as_str()), parent_amt);
+            }
         }
     }
 }
 
+#[cfg(test)]
 fn derive_desired_position_targets_linear(program: &CompiledProgram) -> BTreeMap<String, U256> {
     let mut const_u256: BTreeMap<ValueId, U256> = BTreeMap::new();
     for ir_node in program.ir.graph.nodes() {
@@ -1030,6 +1655,12 @@ fn derive_desired_position_targets_linear(program: &CompiledProgram) -> BTreeMap
 }
 
 fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMap<String, U256> {
+    if program.positions.is_empty() {
+        return BTreeMap::new();
+    }
+    if let Some(targets) = derive_desired_position_targets_stream(program) {
+        return targets;
+    }
     let ir_index = IrTargetIndex::build(program.ir.graph.nodes());
     // Only IR replay is shared. Call fallback and inheritance are position-specific.
     let mut ir_totals = std::collections::HashMap::new();
@@ -1047,7 +1678,7 @@ fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMa
         if net_target.is_zero() && !program.contract_calls.is_empty() {
             let calls_idx =
                 call_index.get_or_insert_with(|| ContractCallIndex::build(&program.contract_calls));
-            net_target = calls_idx.evaluate_position(&program.contract_calls, pos, receipt_addr);
+            net_target = calls_idx.evaluate_position(pos, receipt_addr);
         }
         let _ = targets.insert(String::from(pos.id.as_str()), net_target);
     }
@@ -1057,13 +1688,6 @@ fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMa
 }
 
 pub(crate) fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
-    let nodes = program.ir.graph.nodes();
-    if program.positions.len() < TARGET_INDEX_MIN_POSITIONS
-        || (nodes.len() < TARGET_INDEX_MIN_NODES
-            && program.contract_calls.len() < TARGET_INDEX_MIN_NODES)
-    {
-        return derive_desired_position_targets_linear(program);
-    }
     derive_desired_position_targets_indexed(program)
 }
 
@@ -2030,6 +2654,53 @@ mod tests {
     }
 
     #[test]
+    fn saturated_call_totals_match_linear_replay_across_chains() -> Result<(), String> {
+        let chain = Chain::Base;
+        let a = make_addr(0xDD, 1);
+        let b = make_addr(0xDD, 2);
+        let arg = |amount| hpm_hcl::CompiledCallArg {
+            abi_type: String::from("uint256"),
+            value_id: hpm_execution_ir::ValueId(0),
+            value: hpm_hcl::CompiledCallArgValue::Uint256(amount),
+        };
+        for big in [U256::ZERO, U256::from(3u64), U256::MAX] {
+            let calls = [
+                make_test_call(0, chain, a, U256::ZERO, vec![arg(U256::MAX)]),
+                make_test_call(1, chain, a, U256::ZERO, vec![arg(U256::from(1u64))]),
+                make_test_call(2, chain, a, big, Vec::new()),
+                make_test_call(3, chain, b, U256::from(5u64), vec![arg(U256::MAX)]),
+                make_test_call(4, chain, b, U256::ZERO, vec![arg(U256::from(2u64))]),
+                make_test_call(5, Chain::Optimism, a, U256::from(11u64), Vec::new()),
+            ];
+            let index = super::ContractCallIndex::build(&calls);
+            for chain in [chain, Chain::Optimism, Chain::ArbitrumOne] {
+                for pool in [None, Some(a), Some(b)] {
+                    for receipt in [None, Some(a), Some(b)] {
+                        let asset = receipt.map_or_else(
+                            || hpm_domain::AssetId::native(chain),
+                            |addr| hpm_domain::AssetId::erc20(chain, addr),
+                        );
+                        for depth in [0, 1] {
+                            let pos =
+                                make_test_position("p", None, depth, chain, None, asset, pool)?;
+                            let expected = super::sum_contract_calls_for_position_linear(
+                                &calls, &pos, receipt,
+                            );
+                            let actual = index.evaluate_position(&pos, receipt);
+                            if actual != expected {
+                                return Err(format!(
+                                    "call target mismatch for {pos:?}, big={big}: expected {expected}, got {actual}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn derive_desired_position_targets_preserves_u256_max_saturation_parity() -> Result<(), String>
     {
         let chain = Chain::EthereumMainnet;
@@ -2166,6 +2837,240 @@ mod tests {
         if !(2..=5).contains(&peak) {
             return Err(format!("expected peak concurrency in 2..=5, got {peak}"));
         }
+        Ok(())
+    }
+
+    fn build_late_const_spill_graph(
+        chain: Chain,
+        addr_a: Address,
+        addr_b: Address,
+    ) -> Result<hpm_execution_ir::ActionGraph, String> {
+        use hpm_domain::ProtocolId;
+
+        let mut graph = hpm_execution_ir::ActionGraph::new();
+        let mut consts = Vec::new();
+        for i in 0..70u64 {
+            consts.push(push_const_node(
+                &mut graph,
+                chain,
+                U256::from(i.saturating_add(1)),
+            )?);
+        }
+        let early_v = consts.first().copied().ok_or("missing early const")?;
+        let spilled_v = consts.get(67).copied().ok_or("missing spilled const")?;
+        let late_v = hpm_execution_ir::ValueId(70);
+        let dep = |protocol, target| hpm_execution_ir::IrOp::Deposit {
+            protocol,
+            target,
+            pool_id: None,
+        };
+        let _ = push_op_node(
+            &mut graph,
+            chain,
+            dep(ProtocolId::AaveV3, addr_a),
+            spilled_v,
+        )?;
+        let _ = push_op_node(
+            &mut graph,
+            chain,
+            dep(ProtocolId::CompoundV3, addr_b),
+            late_v,
+        )?;
+        let _ = push_op_node(
+            &mut graph,
+            chain,
+            hpm_execution_ir::IrOp::Swap {
+                asset_in: hpm_domain::AssetId::erc20(chain, make_addr(0x62, 1)),
+                asset_out: hpm_domain::AssetId::erc20(chain, make_addr(0x62, 2)),
+                max_slippage_bps: 50,
+                min_amount_out: None,
+            },
+            early_v,
+        )?;
+        let actual_late_v = push_const_node(&mut graph, chain, U256::from(777u64))?;
+        if actual_late_v != late_v {
+            return Err(format!("expected late_v={late_v:?}, got {actual_late_v:?}"));
+        }
+        Ok(graph)
+    }
+
+    #[test]
+    fn position_stream_index_edge_cases_match_linear() -> Result<(), String> {
+        use hpm_domain::ProtocolId;
+
+        let chain = Chain::Base;
+        let (addr_a, addr_b, native_matched_addr) =
+            (make_addr(0x61, 1), make_addr(0x61, 2), make_addr(0x64, 1));
+        let graph = build_late_const_spill_graph(chain, addr_a, addr_b)?;
+
+        let mut positions = Vec::with_capacity(38);
+        for i in 0..34usize {
+            let id = if i == 33 {
+                String::from("pos_005")
+            } else {
+                format!("pos_{i:03}")
+            };
+            positions.push(make_test_position(
+                &id,
+                None,
+                1,
+                chain,
+                (i < 2).then_some(ProtocolId::AaveV3),
+                hpm_domain::AssetId::erc20(chain, make_addr(0x62, (i % 5).saturating_add(1))),
+                Some(make_addr(0x63, i.saturating_add(1))),
+            )?);
+        }
+        for (id, depth, proto, asset, pool) in [
+            (
+                "native_matched_zero_amt",
+                0,
+                None,
+                hpm_domain::AssetId::native(chain),
+                Some(native_matched_addr),
+            ),
+            (
+                "native_unmatched",
+                0,
+                None,
+                hpm_domain::AssetId::native(chain),
+                Some(make_addr(0x64, 9)),
+            ),
+            (
+                "late_const_target",
+                1,
+                Some(ProtocolId::CompoundV3),
+                hpm_domain::AssetId::erc20(chain, make_addr(0x65, 1)),
+                Some(addr_b),
+            ),
+        ] {
+            positions.push(make_test_position(
+                id, None, depth, chain, proto, asset, pool,
+            )?);
+        }
+
+        let calls = vec![
+            make_test_call(
+                0,
+                chain,
+                native_matched_addr,
+                U256::MAX.saturating_sub(U256::from(2u64)),
+                Vec::new(),
+            ),
+            make_test_call(1, chain, make_addr(0x64, 5), U256::from(9u64), Vec::new()),
+        ];
+        let prog = make_test_program(graph, positions, calls);
+        if super::derive_desired_position_targets_stream(&prog).is_none() {
+            return Err(String::from(
+                "expected stream path to handle edge-case program",
+            ));
+        }
+        let expected = super::derive_desired_position_targets_linear(&prog);
+        let actual = super::derive_desired_position_targets(&prog);
+        if actual != expected {
+            return Err(format!(
+                "stream edge mismatch:\nexpected={expected:?}\nactual={actual:?}"
+            ));
+        }
+        if actual.get("late_const_target").copied() != Some(U256::from(777u64)) {
+            return Err(format!(
+                "expected late_const_target=777, got {:?}",
+                actual.get("late_const_target")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn position_stream_index_fanout_and_protocol_fallbacks_match_linear() -> Result<(), String> {
+        use hpm_domain::ProtocolId;
+
+        let chain = Chain::Base;
+        // 1. High fanout (> 32 positions sharing one protocol) triggers clean IrTargetIndex fallback.
+        let mut g_fan = hpm_execution_ir::ActionGraph::new();
+        let v10 = push_const_node(&mut g_fan, chain, U256::from(10u64))?;
+        let _ = push_op_node(
+            &mut g_fan,
+            chain,
+            hpm_execution_ir::IrOp::Deposit {
+                protocol: ProtocolId::AaveV3,
+                target: make_addr(0x70, 1),
+                pool_id: None,
+            },
+            v10,
+        )?;
+        let mut fan_positions = Vec::with_capacity(35);
+        for i in 0..35usize {
+            fan_positions.push(make_test_position(
+                &format!("fan_{i:02}"),
+                None,
+                1,
+                chain,
+                Some(ProtocolId::AaveV3),
+                hpm_domain::AssetId::erc20(chain, make_addr(0x71, i.saturating_add(1))),
+                None,
+            )?);
+        }
+        let fan_prog = make_test_program(g_fan, fan_positions, Vec::new());
+        if super::derive_desired_position_targets_stream(&fan_prog).is_some() {
+            return Err(String::from(
+                "expected >32 fanout to fall back to IrTargetIndex",
+            ));
+        }
+        if super::derive_desired_position_targets(&fan_prog)
+            != super::derive_desired_position_targets_linear(&fan_prog)
+        {
+            return Err(String::from("high-fanout fallback mismatch"));
+        }
+
+        // 3. > 8 distinct protocols on one chain triggers clean IrTargetIndex fallback.
+        let protos = [
+            ProtocolId::Weth,
+            ProtocolId::AaveV3,
+            ProtocolId::CompoundV3,
+            ProtocolId::UniswapV3,
+            ProtocolId::UniswapV2,
+            ProtocolId::UniswapV4,
+            ProtocolId::AerodromeV2,
+            ProtocolId::MorphoBlue,
+            ProtocolId::PendleV4,
+        ];
+        let mut g_pro = hpm_execution_ir::ActionGraph::new();
+        let v5 = push_const_node(&mut g_pro, chain, U256::from(5u64))?;
+        let mut pro_positions = Vec::new();
+        for (i, &proto) in protos.iter().enumerate() {
+            let target = make_addr(0x75, i.saturating_add(1));
+            let _ = push_op_node(
+                &mut g_pro,
+                chain,
+                hpm_execution_ir::IrOp::Deposit {
+                    protocol: proto,
+                    target,
+                    pool_id: None,
+                },
+                v5,
+            )?;
+            pro_positions.push(make_test_position(
+                &format!("proto_{i}"),
+                None,
+                1,
+                chain,
+                Some(proto),
+                hpm_domain::AssetId::erc20(chain, make_addr(0x76, i.saturating_add(1))),
+                Some(target),
+            )?);
+        }
+        let pro_prog = make_test_program(g_pro, pro_positions, Vec::new());
+        if super::derive_desired_position_targets_stream(&pro_prog).is_some() {
+            return Err(String::from(
+                "expected >8 protocols/chain to fall back to IrTargetIndex",
+            ));
+        }
+        if super::derive_desired_position_targets(&pro_prog)
+            != super::derive_desired_position_targets_linear(&pro_prog)
+        {
+            return Err(String::from("many-protocol fallback mismatch"));
+        }
+
         Ok(())
     }
 }
