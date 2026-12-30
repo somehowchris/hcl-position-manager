@@ -142,7 +142,7 @@ async fn an_error_never_names_the_credentials_of_the_endpoint() {
         raw(400, "Connection: close", &echo_rpc),
         Node::Refuses(echo),
     ] {
-        for error in errors_of(node.clone()).await {
+        for error in Box::pin(errors_of(node.clone())).await {
             for text in [error.to_string(), format!("{error:?}")] {
                 assert!(!text.contains(PATH_KEY), "{node:?}: {text}");
                 assert!(!text.contains(QUERY_KEY), "{node:?}: {text}");
@@ -159,7 +159,7 @@ async fn the_page_of_a_proxy_is_quoted_in_part() {
         "HTTP/1.1 502 X\r\nConnection: close\r\n\r\n{}",
         "x".repeat(5_000)
     );
-    let [call, ..] = errors_of(Node::Sends(page)).await;
+    let [call, ..] = Box::pin(errors_of(Node::Sends(page))).await;
     let text = call.to_string();
     assert!(text.contains("502") && text.contains("xxx"), "{text}");
     // The error quotes the page once for each of the two attempts.
